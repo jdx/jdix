@@ -78,9 +78,12 @@ runs and no project files are exposed. It writes `develop.json`.
 the same online and offline mirror runs with local builds. `before` stages its inputs from the cache alone with
 `LocalFlake::dev_shell_recorded`, as `mise flake develop` did. `cold` plans
 them with `LocalFlake::plan_dev_shell_recorded`, which builds what the cache
-lacks in the sandbox, into empty directories. It then runs
-`bash -c 'echo dev-shell-ok'` in the shell (stdenv setup, no hook or
-project files). `warm` restores the inputs offline from the receipt with
+lacks in the sandbox, into empty directories. Trees that evaluation fetched
+itself are supplied as sources, for planning and for the restore. It then
+runs `/bin/sh -c 'echo dev-shell-ok'` in the shell (stdenv setup, no hook or
+project files). Setup runs in the same process as the command, so a passing
+check shows that the sandboxed invocation succeeded and printed the marker,
+not on its own that setup handed over to the command. `warm` restores the inputs offline from the receipt with
 `LocalBuildReceipt::restore_dev_shell` and runs the command again. Results go
 to `results/develop-local.json`.
 
@@ -343,15 +346,83 @@ seeded path, the harness verifies it with `nix-store --verify-path` and
 checks that the database's narHash still matches the one its marker
 expects. If not, the state starts afresh. A tree that cannot be seeded makes
 the row a setup error, and so does a seeded path that a build changed
-during the comparison, which the harness checks again after each kind's
-official side. Narinfo misses are not cached, since the mirror can
+during the comparison, which the harness checks after enumerating the
+outputs and after each kind's official side. Narinfo misses are not cached, since the mirror can
 fill between kinds. `--ifd` writes `results-ifd/` unless `--results` names
 another directory, so `--realize`, which evaluates without import from
 derivation, never selects its rows. It runs on Linux only and refuses
 `--fetch`, so an unsandboxed build never shares the host network, and
 `--realize`, `--develop` and `--recorded-nix`. Its rows are marked `ifd`,
 and `--realize`, `--develop` and `--recorded-nix` never select one,
-whatever `--results` says. Each invocation merges its rows into the
-results file as it stands when it finishes.
+whatever `--results` says. Their logs and graphs go in `<id>-ifd/`.
+Each invocation merges its rows into the results file as it stands when
+it finishes, keeping a row from a comparison that started later, and a
+`--recorded-nix` row replaces only the row it reran.
 
 The results from 2026-12-18 are in the pull request that added this harness.
+
+## nixpkgs sweep
+
+`nixpkgs.py` measures how much of nixpkgs itself the native evaluator
+handles. It reuses this harness's sandboxes, private Nix store and native
+`eval` subcommand. Both sides evaluate `legacyPackages.<system>.<attr>` of a
+wrapper flake whose only input is nixpkgs at `REV` in `nixpkgs.py`
+(nixpkgs-unstable of 2026-12-15, as cohort project 26 locks it). That is
+the selection `nix build nixpkgs#<attr>` makes. Each attribute runs in its
+own process on each side. Nix runs `nix eval --apply` for `drvPath`,
+`outPath` and `outputName`. An attribute **matches** when the native root
+`.drv`, the selected output's name and its path all equal Nix's. The root
+`.drv` path covers every input-addressed derivation below it. For a
+fixed-output input it covers only the declared hash and output path, not
+the fetcher's recipe. For a mismatch the driver also records `nix derivation show --recursive` and
+compares it with the native closure, as `run.py` does.
+
+The fixed sample (`sample.tsv`, written by `sample`) has 4,800 attributes:
+
+- **top**: `nixpkgs-top.txt`, the 1,000 most installed Homebrew formulae
+  (install-on-request, 365 days, fetched 2026-12-18) whose name is also a
+  top-level nixpkgs attribute, in rank order. It stands in for the
+  command-line tools people use. `top BREW_JSON` regenerates it from
+  `https://formulae.brew.sh/api/analytics/install-on-request/365d.json`.
+- **random**: 3,000 other top-level attributes and **python**: 500 of
+  `python3Packages`, both drawn with a fixed seed.
+- **darwin**: the first 300 top names for `aarch64-darwin`, which Nix
+  evaluates on Linux as in `--system aarch64-darwin` above.
+
+`sample --wide` writes `sample-wide.tsv` instead: every top-level attribute
+for `x86_64-linux`, 3,000 random ones for `aarch64-darwin` and up to 200
+from each package set in `NESTED` (about 35,000 rows).
+
+```sh
+python3 -I $tool/nixpkgs.py "$data" "$bin" prepare      # wrapper flake, nixpkgs NAR
+python3 -I $tool/nixpkgs.py "$data" "$bin" sample       # or: sample --wide
+python3 -I $tool/nixpkgs.py "$data" "$bin" run --jobs 32 --results baseline
+python3 -I $tool/nixpkgs.py "$data" "$bin" run --sample sample-wide.tsv --results wide
+python3 -I $tool/nixpkgs.py "$data" "$bin" report --results wide --baseline baseline
+```
+
+`prepare` needs the network once, to download nixpkgs unless its NAR is
+already in `nars/`. Everything after it is offline. Rows are appended to
+`nixpkgs/<results>/rows.jsonl` as attributes finish, so an interrupted run
+resumes. A results directory belongs to the binary and sample that started
+it and to one run at a time: `run` refuses another binary or sample, so
+after a rebuild pass a new `--results` name and compare with `--baseline`.
+It evaluates a copy of the binary staged in the results directory, so a
+rebuild during a run does not mix binaries.
+On resume, rows from an older verdict rule and mismatches without a
+closure diff are evaluated again. Only failures keep their logs, under
+`nixpkgs/<results>/<system>/<attr>/`. With 32 jobs on a 32-core machine the
+fixed sample takes about five minutes and the wide one one to two hours.
+
+The report counts verdicts per set. **Native coverage** is matches over the
+attributes Nix evaluates. It then groups native-only failures, attributes
+where only Nix fails, and pairs of different error messages by a
+normalized first error line. It lists every mismatch, and the matches
+whose native time or peak RSS is far above Nix's. Nix's figures come from
+a shared private store, after `sample` has evaluated nothing: the first
+run writes its `.drv` files and is slower than later ones.
+
+A "both fail" row usually means nixpkgs refuses the package (unfree,
+broken, insecure, another platform, a removed alias) or the attribute is not
+a derivation. Nix reports the latter from the `--apply` probe as a missing
+`drvPath`, so those messages differ by construction.

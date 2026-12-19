@@ -98,61 +98,70 @@ impl<'a> Eval<'a> {
                 self.raw_path(tree, &suffix)?
             }
             #[cfg(feature = "verified-sources")]
-            (Arithmetic::Add, Head::LexicalPath(base, origin), Head::String(suffix))
-                if base.as_ref() == "/" =>
-            {
-                self.charge(128 + suffix.len())?;
-                // Module types inspect absolute option strings with
-                // /. + text. Keep only lexical components, without a
-                // source tree or the authority to read or copy files.
-                if origin.is_none()
-                    && self.identities.records.is_some()
-                    && suffix.starts_with('/')
-                    && !suffix.contains('\0')
-                    && suffix.len() <= crate::bundle::MAX_PATH
-                {
-                    let mut components = Vec::new();
-                    for part in suffix.split('/') {
-                        match part {
-                            "" | "." => (),
-                            ".." => {
-                                components.pop();
-                            }
-                            _ => components.push(part),
-                        }
-                    }
-                    return Ok(Head::LexicalPath(
-                        format!("/{}", components.join("/")).into(),
-                        None,
-                    ));
-                }
-                let name = suffix.strip_prefix("/.").unwrap_or(&suffix);
-                // lib.fileset ascends to / with dirOf, then reconstructs
-                // its common base. Recover only the original typed path.
-                // The suffix cannot select another input or a descendant.
-                if let Some(path) = origin {
-                    let (tree, relative) = path.target();
-                    if relative.is_empty() && self.archive(tree)?.1 == name {
-                        return Ok(Head::Path(path));
-                    }
-                }
-                let Some((tree, "")) = self.archive_tree_of(name) else {
-                    return Err(Error::InvalidSourcePath);
-                };
-                let (_, root) = self.archive(tree)?;
-                if root != name {
-                    return Err(Error::InvalidSourcePath);
-                }
-                Head::LexicalPath(root.into(), None)
-            }
-            #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::Path(base), Head::String(suffix)) if self.archive_mode() => {
                 if suffix.is_empty() {
                     Head::Path(base)
                 } else {
                     self.charge(128 + base.target_len() + suffix.len())?;
-                    Head::Path(Rc::new(base.append_archive_path(&suffix)?))
+                    self.append_to_path(base, &suffix)?
                 }
+            }
+            // Nix appends the right path's text without copying it, so
+            // ./patches + /a/b.patch names ./patches/a/b.patch.
+            #[cfg(feature = "verified-sources")]
+            (Arithmetic::Add, Head::Path(base), Head::LexicalPath(suffix, _))
+                if self.archive_mode() =>
+            {
+                if suffix.as_ref() == "/" {
+                    Head::Path(base)
+                } else {
+                    self.charge(128 + base.target_len() + suffix.len())?;
+                    self.append_to_path(base, &suffix)?
+                }
+            }
+            // An absolute literal or an archive root's ancestor on the left
+            // joins lexically, as in Nix: /nix + "pkgs" is /nixpkgs and
+            // /a + /b is /a/b. Module types inspect option strings with
+            // /. + text. A path on the right contributes its store text,
+            // uncopied. The result stays inert, without a source tree or
+            // the authority to read or copy files. The one exception is
+            // lib.fileset, which ascends from an archive root with dirOf
+            // and rebuilds its common base: exactly that typed root comes
+            // back. The suffix cannot select another input or a descendant.
+            #[cfg(feature = "verified-sources")]
+            (Arithmetic::Add, Head::LexicalPath(base, origin), right)
+                if self.archive_mode()
+                    && matches!(
+                        right,
+                        Head::String(_) | Head::LexicalPath(..) | Head::Path(_)
+                    ) =>
+            {
+                let suffix: Rc<str> = match right {
+                    Head::String(text) => text.text.clone(),
+                    Head::LexicalPath(text, _) => text,
+                    Head::Path(path) if base.as_ref() == "/" => return Ok(Head::Path(path)),
+                    Head::Path(path) => {
+                        let (tree, relative) = path.target();
+                        let (_, root) = self.archive(tree)?;
+                        if relative.is_empty() {
+                            root.into()
+                        } else {
+                            format!("{root}/{relative}").into()
+                        }
+                    }
+                    _ => unreachable!("matched above"),
+                };
+                self.charge(128 + base.len() + suffix.len())?;
+                let joined = lexical_join(&format!("{base}{suffix}"))?;
+                // Keep the origin through intermediate joins, such as
+                // dirOf ./. + "/" + baseNameOf ./., which pass through /nix/store.
+                if let Some(path) = &origin {
+                    let (tree, relative) = path.target();
+                    if relative.is_empty() && self.archive(tree)?.1 == joined {
+                        return Ok(Head::Path(path.clone()));
+                    }
+                }
+                Head::LexicalPath(joined.into(), origin)
             }
             (Arithmetic::Add, Head::Path(_), _) | (Arithmetic::Add, _, Head::Path(_)) => {
                 return Err(Error::Unsupported("path addition"));
@@ -167,4 +176,61 @@ impl<'a> Eval<'a> {
             }
         })
     }
+}
+
+#[cfg(feature = "verified-sources")]
+impl<'a> Eval<'a> {
+    /// `path + text` in an archive. Nix joins lexically and checks names
+    /// only when it reads. No file has a component over 255 bytes, so a
+    /// join whose only fault is such a component, possibly the base's own
+    /// name extended by the text, is an inert lexical path with the text
+    /// `toString` shows. Non-canonical joins (`.`, `..`, `//`) and other
+    /// invalid names still fail, as for short names.
+    fn append_to_path(
+        &mut self,
+        base: Rc<crate::bundle::SourcePath>,
+        suffix: &str,
+    ) -> Result<Head<'a>> {
+        let error = match base.append_archive_path(suffix) {
+            Ok(path) => return Ok(Head::Path(Rc::new(path))),
+            Err(error @ Error::InvalidSourcePath) => error,
+            Err(error) => return Err(error),
+        };
+        let (tree, relative) = base.target();
+        let joined = if relative.is_empty() {
+            match suffix.strip_prefix('/') {
+                Some(rest) => rest.to_owned(),
+                None => return Err(error),
+            }
+        } else {
+            format!("{relative}{suffix}")
+        };
+        let ordinary = !joined.contains(['\0', '\\', ':'])
+            && joined
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."));
+        if !ordinary || !joined.split('/').any(|part| part.len() > 255) {
+            return Err(error);
+        }
+        let (_, root) = self.archive(tree)?;
+        let text = format!("{root}/{joined}");
+        if text.len() > crate::bundle::MAX_PATH {
+            return Err(error);
+        }
+        Ok(Head::LexicalPath(text.into(), None))
+    }
+}
+
+/// The canonical text of a lexical join. Its input is bounded by the work
+/// already charged, and its result by the longest path an archive allows.
+#[cfg(feature = "verified-sources")]
+fn lexical_join(text: &str) -> Result<String> {
+    if text.contains('\0') || text.len() > 2 * crate::bundle::MAX_PATH {
+        return Err(Error::InvalidSourcePath);
+    }
+    let joined = crate::parse::canonical_absolute(text);
+    if joined.len() > crate::bundle::MAX_PATH {
+        return Err(Error::InvalidSourcePath);
+    }
+    Ok(joined)
 }

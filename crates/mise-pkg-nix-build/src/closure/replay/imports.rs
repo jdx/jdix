@@ -1,5 +1,5 @@
 //! Import from derivation: realize each derivation output evaluation reads.
-use super::{Extra, LocalBuildReceipt, RecordedPlan, Target};
+use super::{LocalBuildReceipt, RecordedPlan, Target};
 use crate::{BuildCache, BuildError, LocalFlake, LockedFetcher, LockedFetches, Request};
 use mise_pkg_nix_eval::verified::{FetchedArchive, FlakeClosure, LockedFetch};
 use mise_pkg_store::{Client, source::SourceSnapshot};
@@ -217,7 +217,6 @@ impl<'a> DerivationImports<'a> {
             Some(fetches) => fetches.sources(producer)?,
             None => BTreeMap::new(),
         };
-        let extra = (!fetched.is_empty()).then_some(Extra::Sources(&fetched));
         let target = Target::source(producer)?;
         match &mut self.mode {
             Mode::Disabled => Err(BuildError::Invalid(
@@ -229,13 +228,13 @@ impl<'a> DerivationImports<'a> {
                 upstream,
                 builds,
             } => {
-                let plan = RecordedPlan::prepare(
+                let plan = RecordedPlan::prepare_with(
                     root,
                     producer,
                     target,
                     store.client,
                     (store.store, store.builds),
-                    extra,
+                    (None, &fetched),
                     |key| cache(key),
                 )?;
                 let (snapshot, receipt) =
@@ -260,13 +259,13 @@ impl<'a> DerivationImports<'a> {
                         && inputs.target == target
                 }) {
                     let restored = receipt
-                        .restore(
+                        .restore_with(
                             root,
                             producer,
                             Target::source(producer)?,
                             store.client,
                             (store.store, store.builds),
-                            extra,
+                            (None, &fetched),
                         )
                         .and_then(|(plan, result)| plan.capture_source(&result.closure));
                     match restored {

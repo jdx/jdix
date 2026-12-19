@@ -1,5 +1,5 @@
 use super::{input, jq, private};
-use crate::paths::{MAX_DANGLING, Paths};
+use crate::paths::{MAX_DANGLING, MAX_DANGLING_BYTES, Paths};
 use crate::relocate;
 use std::collections::BTreeSet;
 use std::fs;
@@ -87,8 +87,9 @@ fn only_references_to_no_object_of_the_closure_dangle() {
     assert!(paths.rewrite(&mut text).unwrap());
     assert!(text.starts_with(b"/home/user/.p/_"));
     assert_eq!(paths.dangling(), BTreeSet::from([HELLO.to_owned()]));
-    // A path that shares an object's hash names that object to Nix.
-    let mut renamed = format!("{}-extra", objects[0].store_path).into_bytes();
+    // A path that shares an object's hash names that object to Nix. Unless
+    // it continues that object's path, it names nothing relocation maps.
+    let mut renamed = format!("{}-extra", &objects[0].store_path[..43]).into_bytes();
     assert_eq!(
         paths.rewrite(&mut renamed).unwrap_err().kind(),
         ErrorKind::InvalidData
@@ -100,10 +101,15 @@ fn only_references_to_no_object_of_the_closure_dangle() {
     let error = short.rewrite(&mut SOURCE.as_bytes().to_vec()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     assert!(error.to_string().contains("maximum 48 bytes"), "{error}");
-    // Names longer than the output audit accepts are refused too.
-    let long = format!("{}-{}", &HELLO[..43], "a".repeat(4096));
-    let error = paths.rewrite(&mut long.into_bytes()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    // However long the name, a path whose hash names no object is text to
+    // Nix. nixpkgs' wrapper tests mention one with 5000 bytes. Its alias
+    // keeps the length, so it is too long to be any file's name.
+    let long = format!("{}-l{}ng", &HELLO[..43], "o".repeat(5000));
+    let mut text = format!("PATH={long}:/bin").into_bytes();
+    assert!(paths.rewrite(&mut text).unwrap());
+    assert_eq!(text.len(), long.len() + 10);
+    assert!(text.starts_with(b"PATH=/home/user/.p/_") && text.ends_with(b"_:/bin"));
+    assert!(paths.dangling().contains(&long));
     // A store directory keeps every name, so a path outside the closure
     // moves with the directory, where it is just as absent, and records
     // nothing as dangling.
@@ -136,4 +142,18 @@ fn dangling_references_are_bounded() {
         paths.rewrite(&mut text).unwrap_err().kind(),
         ErrorKind::Unsupported
     );
+    // So is their total length, which a single name can use up.
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    let name = |n| format!("{}-{}", &HELLO[..43], "o".repeat(n));
+    let fits = name(MAX_DANGLING_BYTES - 44);
+    assert_eq!(fits.len(), MAX_DANGLING_BYTES);
+    assert!(paths.rewrite(&mut fits.into_bytes()).unwrap());
+    let error = paths.rewrite(&mut SOURCE.as_bytes().to_vec()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    let error = paths
+        .rewrite(&mut name(MAX_DANGLING_BYTES - 43).into_bytes())
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().len() < 200, "{error}");
 }

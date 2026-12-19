@@ -67,3 +67,35 @@ fn scratch_never_reuses_an_existing_tree() {
     assert_eq!(fs::read(&tool).unwrap(), expected);
     installed.verify_at(prefix).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn durable_relocation_flushes_the_device_cache_once() {
+    use crate::relocate_scratch;
+    use crate::tree::DEVICE_FLUSHES;
+
+    let objects = jq();
+    let source = private();
+    for object in &objects {
+        let root = input(source.path(), object);
+        fs::create_dir(&root).unwrap();
+        for j in 0..3 {
+            fs::write(root.join(j.to_string()), j.to_string()).unwrap();
+        }
+    }
+    let output = private();
+    let prefix = output.path();
+    DEVICE_FLUSHES.with(|n| n.set(0));
+    relocate(source.path(), prefix, prefix, &objects).unwrap();
+    // Not one per file: each file is only handed to the device.
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+
+    // Scratch is discarded after use and never asks for a flush.
+    let trees: Vec<_> = objects
+        .iter()
+        .map(|object| (object.clone(), input(source.path(), object)))
+        .collect();
+    let scratch = private();
+    relocate_scratch(&trees, scratch.path()).unwrap();
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+}

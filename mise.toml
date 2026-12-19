@@ -25,7 +25,7 @@ run = "cargo run --locked --quiet -p mise-pkg-cli -- usage > mise-pkg.usage.kdl"
 description = "Run the Rust and Bats suites"
 # Cargo tests build both executables. Finish that build before Bats reads them.
 depends = ["test:cargo"]
-run = ["bats test", "python3 -B -m unittest catalog.test_refresh catalog.test_r2"]
+run = ["bats test", "python3 -B -m unittest catalog.test_refresh catalog.test_r2 catalog.test_select"]
 
 [tasks."test:bats"]
 description = "Exercise the local CLI from Bash"
@@ -74,7 +74,10 @@ run = [
   "arbitre",
   # Catch release packaging failures on PRs rather than mid-release. Local
   # runs may have uncommitted changes; the release itself stays strict.
-  "bash scripts/package-publishable.sh --allow-dirty",
+  # Skip the build: until release-plz raises the versions, Cargo builds each
+  # crate against the already published members of the same version, so any
+  # PR using new API from another member would fail.
+  "bash scripts/package-publishable.sh --allow-dirty --no-verify",
 ]
 
 [tasks.lint-fix]
@@ -98,4 +101,8 @@ depends = ["lint", "test"]
 
 [tasks."catalog:check"]
 description = "Verify and install the approved outputs for this Buildkite host without executing them"
-run = "bash catalog/check-platform.sh"
+usage = '''
+flag "--since <rev>" help="Install only rows added since this revision's review, plus a fixed sample"
+flag "--shard <part>" help="Install part I/N of each system's rows, counting from 0"
+'''
+run = 'bash catalog/check-platform.sh ${usage_since:+--since "$usage_since"} ${usage_shard:+--shard "$usage_shard"}'

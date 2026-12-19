@@ -418,6 +418,35 @@ fn a_shell_plan_rejects_what_it_cannot_build_before_anything_runs() {
         matches!(&error, BuildError::Invalid(m) if m == "stdenv is not a direct input"),
         "{error}"
     );
+    // So does a stdenv shell path that leaves its store object or holds NUL.
+    for suffix in ["/../../x", "\0x"] {
+        let mut shell = closure();
+        let stdenv = &mut shell.derivations.get_mut(STDENV_DRV).unwrap().json;
+        let path = format!("{}{suffix}", stdenv["env"]["shell"].as_str().unwrap());
+        stdenv["env"]["shell"] = json!(path);
+        let error = plan_shell(&dirs, &cache, &shell).err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Invalid(m) if m.starts_with("unsupported sandbox path source")),
+            "{error}"
+        );
+    }
+    // So do a builder the graph does not declare and a NUL in a value.
+    let mut shell = closure();
+    let root = &mut shell.derivations.get_mut(ROOT_DRV).unwrap().json;
+    root["builder"] = json!("/nix/store/00000000000000000000000000000000-other/bin/sh");
+    root["env"]["builder"] = root["builder"].clone();
+    let error = plan_shell(&dirs, &cache, &shell).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m.starts_with("builder outside the closure")),
+        "{error}"
+    );
+    let mut shell = closure();
+    shell.derivations.get_mut(ROOT_DRV).unwrap().json["env"]["note"] = json!("a\0b");
+    let error = plan_shell(&dirs, &cache, &shell).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m == "NUL in argument or environment"),
+        "{error}"
+    );
     // Dynamic outputs fail before any request.
     let mut shell = closure();
     shell.derivations.get_mut(ROOT_DRV).unwrap().json["inputs"]["drvs"][base(TOOL_DRV)]["dynamicOutputs"] =

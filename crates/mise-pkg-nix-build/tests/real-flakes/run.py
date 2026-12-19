@@ -839,6 +839,9 @@ def recorded_project(data, results, binary, rows, system):
     updated = []
     for recorded in rows:
         row = dict(recorded)
+        # Publish only over the row this rerun read, not a successor.
+        row["recorded_from"] = recorded.get("started")
+        row["started"] = time.time()
         row.pop("diff", None)
         row.pop("program_mismatch", None)
         row["native"] = native_eval(data, binary, row["id"], row["kind"], row["name"], out, system, nix_root_hash)
@@ -877,8 +880,16 @@ def run_project(data, results, binary, nix, pid, slug, kinds, system):
 
 
 def compare_project(data, results, binary, nix, pid, slug, kinds, system):
+    # Taken under the project's lock: publishing keeps the later comparison.
+    started = time.time()
+
+    def failed(error):
+        return [dict(row, started=started) for row in setup_error(pid, slug, kinds, error)]
+
     dirs = Dirs(data, pid, nix.ifd)
-    out = results / pid
+    # An IFD run's sidecars never sit behind an ordinary row, even when
+    # `--results` names the ordinary directory.
+    out = results / (f"{pid}-ifd" if nix.ifd else pid)
     out.mkdir(parents=True, exist_ok=True)
     try:
         if nix.ifd:
@@ -886,11 +897,11 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
         else:
             dirs.make()
     except OSError as error:
-        return setup_error(pid, slug, kinds, f"preparing {dirs.work.parent}: {error}")
+        return failed(f"preparing {dirs.work.parent}: {error}")
     rows = []
     error = seed(nix, data, pid, dirs)
     if error:
-        return setup_error(pid, slug, kinds, error)
+        return failed(error)
     project = data / "git" / pid
     rc, *_ = nix.run(dirs, project, ["flake", "metadata", "--json", FLAKE], out / "metadata.json", out / "metadata.err")
     try:
@@ -907,6 +918,11 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
         else:
             names[category] = json.loads((out / f"names.{category}.json").read_text())
     enumerate_error = enumerate_errors or None
+    # A build during metadata or enumeration that changed a seeded input
+    # may have changed the selection too, whatever later checks find.
+    if nix.ifd and not intact(nix, project, dirs):
+        return failed("an import-from-derivation build changed a seeded input "
+                                             "while the outputs were enumerated")
     for kind in kinds:
         row = {"project": slug, "id": pid, "kind": kind, "names": names.get(CATEGORY[kind]),
                "enumerate_error": enumerate_error}
@@ -916,6 +932,7 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
             attribute = "unknown: " + " | ".join(f"{k}: {v[-600:]}" for k, v in enumerate_errors.items())
         compare_selection(data, binary, nix, dirs, pid, out, kind, name, attribute, system, nix_root_hash, row,
                           dirs.own / f"native-{kind}" if nix.ifd else None)
+        row["started"] = started
         rows.append(row)
     return rows
 
@@ -933,6 +950,10 @@ def compare_selection(data, binary, nix, dirs, pid, out, kind, name, attribute, 
     row["native"] = native
     if nix.ifd:
         ifd_cache(data)
+        # Before `seed` repairs it: a change from the previous selection's
+        # official side still makes this row a setup error.
+        if not native.get("setup_error") and not intact(nix, project, dirs):
+            native["setup_error"] = "an import-from-derivation build changed a seeded input"
         error = seed(nix, data, pid, dirs, native.get("timing", {}).get("fetched_nar_hashes", []))
         if error:
             native["setup_error"] = error
@@ -1265,12 +1286,13 @@ def main():
                         help="allow import from derivation on both sides: substitution from "
                              "cache.nixos.org, then local builds (see README)")
     args = parser.parse_args()
-    if args.ifd and (DARWIN or args.fetch or args.realize or args.develop or args.develop_local
-                     or args.recorded_nix):
+    if args.ifd and (platform.system() != "Linux" or args.fetch or args.realize or args.develop
+                     or args.develop_local or args.recorded_nix):
         # `--fetch` shares the network, and Nix's IFD builds run unsandboxed.
-        # `--realize` and `--develop` evaluate without import from derivation.
-        parser.error("--ifd runs on Linux only, and not with --fetch, --realize, --develop "
-                     "or --recorded-nix")
+        # `--realize`, `--develop` and `--develop-local` evaluate without
+        # import from derivation.
+        parser.error("--ifd runs on Linux only, and not with --fetch, --realize, --develop, "
+                     "--develop-local or --recorded-nix")
     # Every command's cleanup looks up its process groups.
     if not shutil.which("ps"):
         sys.exit("ps is required to stop each command's process groups")
@@ -1365,7 +1387,16 @@ def publish_rows(results_file, produced):
         if results_file.exists():
             for row in json.loads(results_file.read_text()):
                 current[(row["id"], row["kind"])] = row
-        current.update(produced)
+        for key, row in produced.items():
+            before = current.get(key)
+            if "recorded_from" in row:
+                if before is None or before.get("started") != row.pop("recorded_from"):
+                    continue
+            # A later invocation that owned the project after this one has
+            # already published its newer result.
+            elif before and before.get("started", 0) > row.get("started", 0):
+                continue
+            current[key] = row
         rows = sorted(current.values(), key=lambda r: (r["id"], ["package", "app", "shell"].index(r["kind"])))
         staged = results_file.with_name(f".{results_file.name}.{os.getpid()}")
         staged.write_text(json.dumps(rows, indent=1))

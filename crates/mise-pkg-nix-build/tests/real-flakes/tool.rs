@@ -27,9 +27,9 @@ use std::time::Instant;
 
 mod develop;
 #[cfg(target_os = "linux")]
-mod ifd;
-#[cfg(target_os = "linux")]
 mod develop_local;
+#[cfg(target_os = "linux")]
+mod ifd;
 mod realize;
 
 /// Verified input NARs, keyed by the SHA-256 of the SRI string.
@@ -273,7 +273,7 @@ pub(crate) fn installable<'a>(kind: &str, name: &'a str) -> Installable<'a> {
 /// under `bash -c`, or `default`.
 pub(crate) fn smoke_command(default: &[&str]) -> Vec<String> {
     match std::env::var("REAL_FLAKES_SMOKE") {
-        Ok(script) if !script.is_empty() => vec!["bash".into(), "-c".into(), script],
+        Ok(script) if !script.is_empty() => vec!["/bin/sh".into(), "-c".into(), script],
         _ => default.iter().map(|s| (*s).to_owned()).collect(),
     }
 }

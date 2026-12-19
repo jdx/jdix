@@ -18,7 +18,7 @@ mod registry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{Lease, LeasedInstall, Reclaimed, Registry};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use registry::{check_reuse, lock_publication, preflight};
+pub(crate) use registry::{check_reuse, linked, lock_publication, preflight};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{ApplicationLease, ClaimError};
@@ -42,9 +42,27 @@ pub enum RootKind {
     Receipt,
     Pin,
     Lease,
+    /// A store object whose files a managed prefix still hard-links.
+    /// Removing it would free nothing, and the link shows it is in use.
+    Linked,
+    /// An installed object with any node another user owns, as after a
+    /// restore by another account. It is neither checked nor removed, and
+    /// keeps its dependencies. Installs, pins and repair refuse it until the
+    /// store is given back to the current user or the object is removed.
+    /// GC walks only the objects it may remove and those whose root fails
+    /// its check, so an object already kept by another root, with a sound
+    /// root over another user's file, keeps that root instead.
+    Foreign,
+    /// An installed object with a directory this user cannot search, so
+    /// the files below it cannot be checked for another owner. Kept,
+    /// refused and found like [Self::Foreign].
+    /// [crate::gc::Registry::repair] restores the directory modes and then
+    /// decides.
+    Unverifiable,
 }
 
-/// A live install receipt, explicit offline pin or currently held lease.
+/// A live install receipt, explicit offline pin, currently held lease or
+/// hard-linked object.
 /// Use the original identity, never a relocated path or a shortened hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Root<'a> {
@@ -70,7 +88,7 @@ pub enum Reason<'a> {
     Grace,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision<'a> {
     pub object: &'a Object,
     /// Empty only for a candidate. Identical roots share one attribution.

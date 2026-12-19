@@ -217,8 +217,8 @@ pub fn lock(
 ///
 /// Supply a fresh, empty, canonical directory with mode `0700` for each
 /// attempt. Its parent must be private to the user. On success the root
-/// holds a provider-specific layout: one numbered prefix per Nix output,
-/// one Homebrew prefix or one Conda prefix. On failure, discard the root
+/// holds a provider-specific layout: one numbered prefix per Nix output
+/// plus [NIX_PKG_CONFIG_DIR], one Homebrew prefix or one Conda prefix. On failure, discard the root
 /// once no writer is active. Keep the root short and stable: installed
 /// files can embed its absolute path, so never move it.
 pub fn install(
@@ -316,6 +316,16 @@ pub fn install(
     }
 }
 
+/// The directory of a Nix group root that holds the group's `.pc` files,
+/// with runtime library paths. See [`mise_pkg_env::pkg_config_overlay`],
+/// which explains why it isn't named `pkgconfig`.
+/// It exists only if the group has `.pc` files that could all be copied,
+/// and then [Installed::environment] names it as the group's only
+/// pkg-config directory. A caller that rediscovers an installed group uses
+/// it, when present, in place of the outputs' own pkg-config directories,
+/// and otherwise uses those directories.
+pub const NIX_PKG_CONFIG_DIR: &str = "pc";
+
 // Both catalog pins and evaluated outputs install one verified closure per
 // output. Their different selection and cache checks stay with each caller.
 pub(crate) fn install_nix_outputs<T>(
@@ -346,6 +356,9 @@ pub(crate) fn install_nix_outputs<T>(
         reports.iter().flat_map(|r| &r.objects).map(|o| &o.path),
     )
     .map_err(Error::Local)?;
+    let environment =
+        mise_pkg_env::pkg_config_overlay(&environment, &root.join(NIX_PKG_CONFIG_DIR))
+            .map_err(Error::Local)?;
     Ok(Installed {
         environment,
         local: Local::Nix(reports),

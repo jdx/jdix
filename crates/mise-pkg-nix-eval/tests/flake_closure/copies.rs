@@ -106,6 +106,36 @@ fn absolute_option_paths_are_lexical_and_cannot_open_files() {
 }
 
 #[test]
+fn typed_ancestors_join_lexically_as_in_nix_2_36() {
+    // dirOf of an archive root keeps that root as its origin here. Joins
+    // from it are lexical and inert, except one that spells the root.
+    let flake = FLAKE.replace(
+        "name = nested.name;",
+        r#"name = let store = dirOf ./.; root = dirOf store; in
+          if toString (store + "lib/n") == "/nix/storelib/n"
+            && toString (root + "/etc/../opt") == "/nix/opt"
+            && builtins.isPath (store + "/unverified")
+            && store + ("/" + baseNameOf ./.) == ./.
+            && (builtins.readDir (store + ("/" + baseNameOf ./.))).dev == "directory"
+            && toString (store + "/" + baseNameOf ./.) == "/nix/store" + baseNameOf ./.
+            && (builtins.readDir (root + "/store" + ("/" + baseNameOf ./.))).dev == "directory"
+          then "joined" else throw "incorrect join";"#,
+    );
+    let result = plan(&flake, NESTED).unwrap();
+    assert!(result.drv_path.ends_with("-joined.drv"));
+    for expr in [
+        r#"builtins.readFile (dirOf ./. + "/unverified")"#,
+        r#"import (dirOf (dirOf ./.) + "/etc/passwd")"#,
+    ] {
+        let flake = FLAKE.replace(
+            "name = nested.name;",
+            &format!(r#"name = builtins.seq ({expr}) "bad";"#),
+        );
+        assert!(plan(&flake, NESTED).is_err(), "{expr}");
+    }
+}
+
+#[test]
 fn fileset_can_reconstruct_its_own_archive_from_typed_ancestors() {
     // lib.path.splitRoot walks to /, then lib.path.append reconstructs
     // the common base before lib.fileset enumerates its files.

@@ -108,6 +108,9 @@ pub struct DevShellPlan {
 struct Checked {
     shell: String,
     drv: Derivation,
+    /// The shell's output path, which Linux rewrites to /build/out here.
+    /// macOS rewrites it at execution, once the work directory is known.
+    #[cfg(target_os = "linux")]
     out: String,
     bindings: BTreeMap<Input, String>,
 }
@@ -127,6 +130,7 @@ impl DevShellPlan {
         let Checked {
             shell,
             drv,
+            #[cfg(target_os = "linux")]
             out,
             bindings,
         } = Self::checked(closure)?;
@@ -190,13 +194,29 @@ impl DevShellPlan {
     /// Check everything about the shell that needs no store objects, so a
     /// planner can reject it before any of its inputs are fetched or built.
     pub(crate) fn preflight(closure: &FlakeClosure) -> Result<(), BuildError> {
-        Self::checked(closure).map(drop)
+        let Checked { drv, .. } = Self::checked(closure)?;
+        // Before anything is built, the builder must also be a store object
+        // the graph declares, and no value may hold NUL. Staging, here and
+        // in cache-only callers, checks the builder against the realized
+        // runtime closure instead, which a planner only knows afterwards.
+        let declared = |name: &str| {
+            closure
+                .derivations
+                .values()
+                .flat_map(|node| node.outputs.values())
+                .chain(&closure.sources)
+                .any(|path| path.strip_prefix(STORE) == Some(name))
+        };
+        super::store::check_references(&drv, declared)
     }
 
     /// [Self::preflight], returning the stdenv shell, the parsed shell
     /// derivation with its output, and the store path of each input.
     fn checked(closure: &FlakeClosure) -> Result<Checked, BuildError> {
         let shell = crate::closure::dev_shell(closure)?;
+        // The shell is mounted as /bin/sh, so its path takes the sandbox
+        // path rules: no empty, `.` or `..` component below the store name.
+        super::store::check_sandbox_source(&shell)?;
         let name = closure
             .drv_path
             .strip_prefix(STORE)
@@ -264,11 +284,11 @@ impl DevShellPlan {
         {
             return Err(Invalid("stdenv is not a direct input".into()));
         }
-        let out = out.to_string();
         Ok(Checked {
+            #[cfg(target_os = "linux")]
+            out: out.to_string(),
             shell,
             drv,
-            out,
             bindings,
         })
     }

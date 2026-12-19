@@ -717,6 +717,10 @@ def compare_selection(ctx, nix, online, dirs, pid, out, selection, attribute, ni
     row["native"] = native
     if ifd:
         h.ifd_cache(ctx.data)
+        # Before `seed` repairs it: a change from the previous selection's
+        # official side still makes this row a setup error.
+        if not native.get("setup_error") and not h.intact(nix, project, dirs):
+            native["setup_error"] = "an import-from-derivation build changed a seeded input"
         error = h.seed(nix, ctx.data, pid, dirs, native.get("timing", {}).get("fetched_nar_hashes", []),
                        missing_ok=True)
         if error:

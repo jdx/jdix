@@ -40,6 +40,11 @@ fn verbatim(target: &Path) -> io::Result<PathBuf> {
     Ok(target.to_owned())
 }
 
+/// Starts a relative link that the NAR spells with exactly enough parents to
+/// reach the store directory. It resolves the same, and an absolute link's
+/// private form starts with `../` instead.
+const SIBLING: &str = "./";
+
 pub(super) struct Links<'a> {
     pub store: &'a Path,
     pub dependencies: HashSet<&'a str>,
@@ -94,12 +99,29 @@ impl Links<'_> {
             self.check_dependency(path)?;
             return Ok(format!("{}{path}", "../".repeat(depth)).into());
         }
-        nar::check_link(target.as_os_str().as_bytes(), depth)?;
+        let raw = target.as_os_str().as_bytes();
+        if let Some(offset) = nar::sibling(raw, depth) {
+            self.check_sibling(&raw[offset..])?;
+            let mut local = std::ffi::OsString::from(SIBLING);
+            local.push(target);
+            return Ok(local.into());
+        }
+        nar::check_link(raw, depth)?;
         Ok(target.to_owned())
     }
 
+    /// A relative link into another object is as safe as the absolute link
+    /// to the same file, so it gets the same check. On disk it is spelled
+    /// [SIBLING] followed by its target, which keeps it apart from an
+    /// absolute link's exact `../` form when encoding the object again.
+    fn check_sibling(&self, path: &[u8]) -> io::Result<()> {
+        let path = std::str::from_utf8(path).map_err(|_| invalid("invalid sibling symlink"))?;
+        self.check_dependency(path)
+    }
+
     // Exactly depth parents reaches the private store. Ordinary relative
-    // links permit at most depth - 1, so these representations are disjoint.
+    // links permit at most depth - 1, and links into another object start
+    // with [SIBLING], so these representations are disjoint.
     fn upstream(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
         if self.verbatim {
             return verbatim(target);
@@ -112,7 +134,14 @@ impl Links<'_> {
             self.check_dependency(path)?;
             return Ok(format!("{PREFIX}{path}").into());
         }
-        nar::check_link(target.as_os_str().as_bytes(), depth)?;
+        let raw = target.as_os_str().as_bytes();
+        if let Some(signed) = raw.strip_prefix(SIBLING.as_bytes())
+            && let Some(offset) = nar::sibling(signed, depth)
+        {
+            self.check_sibling(&signed[offset..])?;
+            return Ok(Path::new(OsStr::from_bytes(signed)).to_owned());
+        }
+        nar::check_link(raw, depth)?;
         Ok(target.to_owned())
     }
 }
@@ -186,7 +215,7 @@ impl<R: Read> Sink<R> for Extraction<'_> {
         let mode = if executable { 0o555 } else { 0o444 };
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         normalize_mtime(&path)?;
-        file.sync_all()
+        sync_file(&file)
     }
 
     fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize, _: &R) -> io::Result<()> {
@@ -197,12 +226,58 @@ impl<R: Read> Sink<R> for Extraction<'_> {
     }
 }
 
+// Another user could change a tree they own after it is verified, so every
+// node must belong to the current user. Kind PermissionDenied, never the
+// InvalidData of damage, so repair leaves the tree alone.
+fn check_owner(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if meta.uid() == rustix::process::geteuid().as_raw() {
+        return Ok(());
+    }
+    Err(super::owner::foreign(path))
+}
+
+// On macOS sync_all requests F_FULLFSYNC, a flush of the whole device
+// cache for every file. Hand the file to the device and let the publisher
+// flush the cache once for the object.
+#[cfg(target_os = "macos")]
+fn sync_file(file: &File) -> io::Result<()> {
+    Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+// Check only the root node as [encode] would: owner, sealed mode, store
+// timestamp and type. A store object root is never a link.
+pub(super) fn check_root(path: &Path, shared: bool) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    check_owner(path, &meta)?;
+    let mode = meta.mode() & 0o7777;
+    if meta.mtime() != STORE_MTIME.tv_sec
+        || meta.mtime_nsec() != STORE_MTIME.tv_nsec
+        || !(meta.is_dir() && mode == 0o555
+            || meta.is_file() && matches!(mode, 0o444 | 0o555) && (shared || meta.nlink() == 1))
+    {
+        return Err(invalid("unexpected store object root"));
+    }
+    Ok(())
+}
+
 // Reproduce the canonical NAR stream for an existing object. A path, marker,
 // or matching file size alone does not authenticate the cached contents.
-pub(super) fn encode(path: &Path, out: &mut impl Write, links: &Links) -> io::Result<()> {
+// Files of a `shared` object, one recorded before a managed prefix linked
+// it, may have extra links. Their contents are hashed all the same.
+pub(super) fn encode(
+    path: &Path,
+    out: &mut impl Write,
+    links: &Links,
+    shared: bool,
+) -> io::Result<()> {
     string(out, MAGIC)?;
     let mut remaining = MAX_NODES - 1;
-    encode_node(path, out, 0, &mut remaining, links)
+    encode_node(path, out, 0, &mut remaining, links, shared)
 }
 
 fn encode_node(
@@ -211,11 +286,13 @@ fn encode_node(
     depth: usize,
     remaining: &mut usize,
     links: &Links,
+    shared: bool,
 ) -> io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(invalid("stored tree exceeds depth limit"));
     }
     let meta = path.symlink_metadata()?;
+    check_owner(path, &meta)?;
     if meta.mtime() != STORE_MTIME.tv_sec || meta.mtime_nsec() != STORE_MTIME.tv_nsec {
         return Err(invalid("noncanonical store modification time"));
     }
@@ -238,10 +315,10 @@ fn encode_node(
             string(out, b"name")?;
             string(out, name.as_bytes())?;
             string(out, b"node")?;
-            encode_node(&path.join(name), out, depth + 1, remaining, links)?;
+            encode_node(&path.join(name), out, depth + 1, remaining, links, shared)?;
             string(out, b")")?;
         }
-    } else if meta.is_file() && matches!(mode, 0o444 | 0o555) && meta.nlink() == 1 {
+    } else if meta.is_file() && matches!(mode, 0o444 | 0o555) && (shared || meta.nlink() == 1) {
         string(out, b"regular")?;
         if mode == 0o555 {
             string(out, b"executable")?;

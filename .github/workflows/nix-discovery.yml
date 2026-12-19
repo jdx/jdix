@@ -1,7 +1,10 @@
 name: Nix candidate discovery
 on:
   schedule:
-    - cron: "47 */6 * * *"
+    # GitHub drops or delays many scheduled ticks. Each run resumes the
+    # checkpoint and stays within its page and time limits, so more ticks
+    # only shorten the gaps.
+    - cron: "47 */2 * * *"
   workflow_dispatch:
     inputs:
       restart:

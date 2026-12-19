@@ -215,8 +215,39 @@ fn deeper_closure_calls_still_have_a_hard_limit() {
         &Error::Limit
     );
     count(560, ClosureProfile::Nixpkgs).unwrap();
+    count(2000, ClosureProfile::Nixpkgs).unwrap();
     assert_eq!(
-        count(660, ClosureProfile::Nixpkgs).unwrap_err().root(),
+        count(2100, ClosureProfile::Nixpkgs).unwrap_err().root(),
+        &Error::Limit
+    );
+}
+
+#[test]
+fn nixpkgs_closures_force_long_lazy_list_chains() {
+    // As pub2nix's pubspec-lock.nix groups a Flutter app's dependencies:
+    // each foldl' step leaves `previous ++ [ name ]` unevaluated, and the
+    // derivation forces the whole chain at once. ente-auth has 391.
+    let count = |n: usize, profile| {
+        let flake = r#"{ outputs = { self }: {
+            packages.x86_64-linux.default = derivation {
+                name = "deps-${toString (builtins.length (builtins.foldl'
+                  (acc: x: acc // { l = acc.l ++ [ x ]; }) { l = [ ]; }
+                  (builtins.genList (x: x) COUNT)).l)}";
+                system = "x86_64-linux";
+                builder = "/never";
+            };
+        }; }"#
+            .replace("COUNT", &n.to_string());
+        profiled(&archive(&[("flake.nix", &flake)]), profile)
+    };
+    let plan = count(400, ClosureProfile::Nixpkgs).unwrap();
+    assert!(
+        plan.drv_path.ends_with("-deps-400.drv"),
+        "{}",
+        plan.drv_path
+    );
+    assert_eq!(
+        count(400, ClosureProfile::Standard).unwrap_err().root(),
         &Error::Limit
     );
 }

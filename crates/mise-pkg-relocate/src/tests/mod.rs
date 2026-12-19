@@ -1,10 +1,14 @@
 mod archive;
+mod clone;
 mod compact;
 mod dangling;
 #[cfg(target_os = "linux")]
 mod existing;
 mod fuzz;
 mod gnu_archive;
+#[cfg(target_os = "linux")]
+mod link;
+mod nixpkgs;
 mod sealed;
 mod store;
 mod support;
@@ -268,7 +272,7 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
         assert!(paths.link(Path::new(link), 2).is_err());
     }
     let path = &objects[0].store_path;
-    let mut unmapped = format!("{path}-extra/lib").into_bytes();
+    let mut unmapped = format!("{}-extra/lib", &path[..43]).into_bytes();
     assert!(paths.rewrite(&mut unmapped).is_err());
     let mut scrubbed = b"/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bootstrap/lib".to_vec();
     assert!(!paths.rewrite(&mut scrubbed).unwrap());

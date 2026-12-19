@@ -7,8 +7,12 @@
 //! Activation itself never runs a command or changes the process environment.
 
 mod outputs;
+#[cfg(unix)]
+mod pkgconfig;
 
 pub use outputs::{from_closure_roots, from_output_roots};
+#[cfg(unix)]
+pub use pkgconfig::pkg_config_overlay;
 
 use mise_pkg_core::PackageEnvironment;
 use std::collections::{BTreeMap, HashSet};
@@ -17,6 +21,10 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Every variable [`activation`] can set. A caller that restores an outer
+/// scope's environment must restore or remove each of them.
+pub const VARIABLES: [&str; 3] = ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "CMAKE_PREFIX_PATH"];
+
 /// Compute overrides to apply on top of the caller's environment, e.g. with
 /// [`std::process::Command::envs`]. Recompute from the original environment
 /// when switching scopes. Only variables with package contributions are set.
@@ -24,6 +32,14 @@ use std::path::{Path, PathBuf};
 /// Package directories come first in declaration order, followed by inherited
 /// paths. Keep the first occurrence without accessing the filesystem. Reject
 /// package paths that could inject extra entries or depend on the working directory.
+///
+/// `PKG_CONFIG_LIBDIR` replaces pkg-config's built-in search path, so the
+/// host's `.pc` files stay hidden from a scope with package pkg-config
+/// directories. A package then can't silently resolve a missing dependency
+/// against a host library. An inherited `PKG_CONFIG_LIBDIR` and
+/// `PKG_CONFIG_PATH` follow the package directories and remain visible.
+/// CMake has no environment variable that removes its system prefixes, so
+/// `CMAKE_PREFIX_PATH` only takes precedence over them.
 pub fn activation(
     packages: &[PackageEnvironment],
     inherited: &BTreeMap<OsString, OsString>,
@@ -32,6 +48,10 @@ pub fn activation(
     for (name, dirs) in [
         (
             "PKG_CONFIG_PATH",
+            directories(packages, |p| &p.pkg_config_dirs)?,
+        ),
+        (
+            "PKG_CONFIG_LIBDIR",
             directories(packages, |p| &p.pkg_config_dirs)?,
         ),
         (

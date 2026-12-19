@@ -35,7 +35,11 @@ fn selected_outputs_contribute_only_existing_native_directories_in_order() {
     assert_eq!(
         activation(&[package], &BTreeMap::new()).unwrap(),
         BTreeMap::from([
-            ("PKG_CONFIG_PATH".into(), std::env::join_paths(pc).unwrap()),
+            ("PKG_CONFIG_PATH".into(), std::env::join_paths(&pc).unwrap()),
+            (
+                "PKG_CONFIG_LIBDIR".into(),
+                std::env::join_paths(&pc).unwrap()
+            ),
             (
                 "CMAKE_PREFIX_PATH".into(),
                 std::env::join_paths([dev, runtime]).unwrap()

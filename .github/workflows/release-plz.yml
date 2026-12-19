@@ -38,8 +38,9 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --workspace --locked
-      # Cargo verifies packages against a temporary registry containing the workspace crates.
-      - run: bash scripts/package-publishable.sh
+      # Main's versions match the published crates until a release PR raises
+      # them, and Cargo would build against those. The release job builds.
+      - run: bash scripts/package-publishable.sh --no-verify
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
   # Closed PR events can deploy from refs/pull/*/merge. Keep the crates-io

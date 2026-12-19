@@ -25,9 +25,11 @@ const MIN_HASH_LEN: usize = 26;
 const RESERVED: u8 = b'_';
 /// Distinct dangling references one relocation may rewrite.
 pub(crate) const MAX_DANGLING: usize = 4096;
-/// Longest base name of a dangling reference. The output audit refuses
-/// longer ones too, so both list the same paths.
-const MAX_DANGLING_NAME: usize = 4096;
+/// Total length of the distinct dangling references one relocation may
+/// rewrite: room for [MAX_DANGLING] paths with 4096-byte names. A single
+/// name may use all of it. The output audit has the same bounds, so both
+/// list the same paths.
+pub(crate) const MAX_DANGLING_BYTES: usize = MAX_DANGLING * (STORE.len() + 4096);
 
 /// Whether a name under the prefix belongs to the dangling namespace, which
 /// relocation never creates.
@@ -164,7 +166,8 @@ pub(crate) struct Paths {
 struct Dangling {
     prefix: Vec<u8>,
     hashes: BTreeSet<Vec<u8>>,
-    found: Mutex<BTreeSet<String>>,
+    /// The references rewritten so far and their total length.
+    found: Mutex<(BTreeSet<String>, usize)>,
 }
 
 impl Paths {
@@ -216,7 +219,7 @@ impl Paths {
     pub fn dangling(&self) -> BTreeSet<String> {
         self.dangling
             .as_ref()
-            .map(|d| d.found.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .map(|d| d.found.lock().unwrap_or_else(|e| e.into_inner()).0.clone())
             .unwrap_or_default()
     }
 
@@ -231,12 +234,6 @@ impl Paths {
         if dangling.hashes.contains(hash) {
             return Err(unmapped());
         }
-        if key.len() - STORE.len() > MAX_DANGLING_NAME {
-            return Err(unsupported(format!(
-                "dangling store reference {}... has a name longer than {MAX_DANGLING_NAME} bytes",
-                &key[..STORE.len() + 32]
-            )));
-        }
         // Without room for an alias, no path of the same length is sure
         // not to resolve: dropping the slash makes it relative, and a
         // shorter prefix can name an existing ancestor. Fail closed.
@@ -248,12 +245,20 @@ impl Paths {
             )));
         }
         let mut found = dangling.found.lock().unwrap_or_else(|e| e.into_inner());
+        let (found, bytes) = &mut *found;
         if !found.contains(key) {
             if found.len() == MAX_DANGLING {
                 return Err(unsupported(format!(
                     "more than {MAX_DANGLING} dangling store references"
                 )));
             }
+            if *bytes + key.len() > MAX_DANGLING_BYTES {
+                return Err(unsupported(format!(
+                    "more than {MAX_DANGLING_BYTES} bytes of dangling store references, at {}-...",
+                    &key[..STORE.len() + 32]
+                )));
+            }
+            *bytes += key.len();
             found.insert(key.to_owned());
         }
         let mut target = dangling.prefix.clone();
@@ -320,6 +325,46 @@ impl Paths {
         Some(Cow::Owned(store.join(&source[STORE.len()..])))
     }
 
+    /// The local path of a scanned reference that continues past the path of
+    /// a closure object with the same hash part, such as a wrapper's
+    /// `/nix/store/<hash>-strip.sh-config` built from `<hash>-strip.sh`. The
+    /// scan cannot tell where a name ends, and Nix counts the reference by
+    /// its hash, so map the longest such object path and keep the suffix.
+    ///
+    /// Short aliases are ranks, so an alias and a suffix can spell another
+    /// object's alias, whole or before a separator such as the `?` of a URL
+    /// query (`A` + `AAAA?x=1`). Refuse that, ignoring case as macOS volumes
+    /// do, rather than point at the other object.
+    fn suffixed(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        use std::ops::Bound;
+        let object = &key[..STORE.len() + 33];
+        let Some((path, local)) = self
+            .by_source
+            .range::<str, _>((Bound::Included(object), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(object))
+            .filter(|(path, _)| key.len() > path.len() && key.starts_with(path.as_str()))
+            .max_by_key(|(path, _)| path.len())
+        else {
+            return Ok(None);
+        };
+        let mut target = local.as_os_str().as_bytes().to_vec();
+        target.extend_from_slice(&key.as_bytes()[path.len()..]);
+        if self.by_source.iter().any(|(other, other_local)| {
+            let other_local = other_local.as_os_str().as_bytes();
+            other != path
+                && target.len() >= other_local.len()
+                && target[..other_local.len()].eq_ignore_ascii_case(other_local)
+                && target
+                    .get(other_local.len())
+                    .is_none_or(|b| !b.is_ascii_alphanumeric())
+        }) {
+            return Err(unsupported(format!(
+                "{key} would name another object after relocation"
+            )));
+        }
+        Ok(Some(target))
+    }
+
     /// How much of `bytes`, a part of a longer stream, [Self::rewrite] can
     /// rename now. A reference that reaches the end of `bytes` may continue
     /// past it, and while it is no longer than the longest closure path, its
@@ -369,9 +414,12 @@ impl Paths {
             let key = std::str::from_utf8(&bytes[start..offset]).unwrap();
             let target = match self.target(key) {
                 Some(target) => target.as_os_str().as_bytes().to_vec(),
-                // A store rename maps every valid path it accepts, so this
-                // is unmapped there, as it has no dangling namespace.
-                None => self.dangling_target(key)?,
+                None => match self.suffixed(key)? {
+                    Some(target) => target,
+                    // A store rename maps every valid path it accepts, so
+                    // this is unmapped there, as it has no dangling namespace.
+                    None => self.dangling_target(key)?,
+                },
             };
             if target.len() != offset - start {
                 return Err(invalid(format!("{key} maps to a path of another length")));
@@ -430,6 +478,13 @@ impl Paths {
             return Ok(local.into());
         }
 
+        if depth > 0
+            && let Some(signed) = target.as_os_str().as_bytes().strip_prefix(SIBLING)
+            && let Some(offset) = sibling(signed, depth)
+        {
+            return self.sibling_link(signed, offset);
+        }
+
         // Allow leading ../ within this object only. A parent component
         // following a symlink could escape even if lexically balanced.
         let mut parents = depth.saturating_sub(1);
@@ -446,6 +501,48 @@ impl Paths {
         }
         Ok(target.into())
     }
+
+    /// A relative link that climbs to the store directory and continues into
+    /// another object, as signed, with the object's name at `offset`. It
+    /// stays relative: relocated objects are siblings too, so only the name
+    /// changes.
+    fn sibling_link(&self, signed: &[u8], offset: usize) -> io::Result<PathBuf> {
+        let (climb, path) = signed.split_at(offset);
+        let path = std::str::from_utf8(path).map_err(|_| invalid("invalid sibling symlink"))?;
+        if path.ends_with("/.") || path.split('/').skip(1).any(|c| matches!(c, "" | "..")) {
+            return Err(unsupported("invalid sibling symlink"));
+        }
+        let (name, suffix) = path.split_at(path.find('/').unwrap_or(path.len()));
+        let source = format!("{STORE}{name}");
+        let local = self
+            .target(&source)
+            .ok_or_else(|| invalid(format!("unmapped sibling symlink to {source}")))?;
+        let mut relocated = climb.to_vec();
+        relocated.extend_from_slice(local.file_name().unwrap().as_bytes());
+        relocated.extend_from_slice(suffix.as_bytes());
+        Ok(PathBuf::from(OsStr::from_bytes(&relocated)))
+    }
+}
+
+/// How the private store marks a relative link that the NAR spells with
+/// exactly enough parents to reach the store directory, keeping it apart from
+/// the `../` form of an absolute link (mise-pkg-store's `SIBLING`).
+const SIBLING: &[u8] = b"./";
+
+/// The offset of the object name in a relative link that climbs exactly
+/// `depth` parents to the store directory, as mise-pkg-store finds it.
+fn sibling(target: &[u8], depth: usize) -> Option<usize> {
+    let mut parents = 0;
+    let mut offset = 0;
+    for component in target.split(|b| *b == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => parents += 1,
+            _ => return (parents == depth && !target.starts_with(b"/")).then_some(offset),
+        }
+        offset += component.len() + 1;
+    }
+    None
 }
 
 #[cfg(test)]

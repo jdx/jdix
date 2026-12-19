@@ -14,6 +14,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 mod nar;
+mod owner;
 mod replay;
 pub use replay::VerifiedGroup;
 
@@ -114,6 +115,7 @@ fn install_recursive_nar(
         &links,
         nar.len() as u64,
         &nar_hash,
+        false,
         || Ok(()),
         || Ok(nar),
     )? {
@@ -144,11 +146,17 @@ impl Client {
     /// No relocation or execution takes place.
     ///
     /// Each object may contain up to 100,000 nodes, nested at most 64 levels.
-    /// Relative links must stay inside their object. Absolute Nix links into
-    /// verified direct dependencies are stored relatively. Targets can be real
+    /// Relative links must stay inside their object, or climb exactly to the
+    /// store directory and continue into a verified direct dependency, like
+    /// glibc-bin's `bin/ld.so -> ../../<glibc>/lib/ld-linux-x86-64.so.2`.
+    /// Absolute Nix links into verified direct dependencies are stored
+    /// relatively, and links into a dependency that are relative already are
+    /// stored with a leading `./` to tell the two apart. Targets can be real
     /// directories, regular files or a single alias to a regular sibling file.
     /// Root symlinks, links through symlinked dependency directories and
     /// targets containing `..` after a named component are unsupported.
+    /// Earlier releases refuse relative links into a dependency, so they
+    /// cannot verify, reuse or collect a store that holds such an object.
     pub fn install<R: Read>(
         &self,
         root: &str,
@@ -550,7 +558,17 @@ fn install_one<R: Read>(
         };
         Ok(BufReader::new(archive))
     };
-    install_archive(path, links, object.nar_size, &object.nar_hash, admit, open)
+    // Only a regular store records objects that managed prefixes link.
+    let shared = !links.verbatim && crate::gc::linked(links.store, object)?;
+    install_archive(
+        path,
+        links,
+        object.nar_size,
+        &object.nar_hash,
+        shared,
+        admit,
+        open,
+    )
 }
 
 fn install_archive<R: Read>(
@@ -558,6 +576,7 @@ fn install_archive<R: Read>(
     links: &nar::Links,
     nar_size: u64,
     nar_hash: &str,
+    shared: bool,
     admit: impl FnOnce() -> io::Result<()>,
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<Publication> {
@@ -565,9 +584,13 @@ fn install_archive<R: Read>(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
-    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash);
+    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
     match path.symlink_metadata() {
-        Ok(_) => return verify(path).map(|()| Publication::Reused),
+        Ok(_) => {
+            return verify(path)
+                .map(|()| Publication::Reused)
+                .map_err(|e| damaged(path, shared, e));
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -584,6 +607,8 @@ fn install_archive<R: Read>(
             nar::normalize_mtime(dir)?;
             fsync(File::open(dir)?).map_err(io::Error::from)
         })
+        // Persist the device cache before the rename can publish the object.
+        .and_then(|()| flush_device(&store_dir))
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
         .and_then(|()| verify(&tree))
@@ -614,9 +639,33 @@ fn install_archive<R: Read>(
     Ok(Publication::Published(publication))
 }
 
+/// On macOS, fsync leaves data in the device's volatile write cache, and
+/// F_FULLFSYNC on any descriptor flushes all of it. Extraction syncs each
+/// file and directory, so one request covers the whole staged object.
+/// Elsewhere those syncs already reach stable storage.
+#[cfg(target_os = "macos")]
+fn flush_device(dir: &File) -> io::Result<()> {
+    #[cfg(test)]
+    tests::DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
+    Ok(rustix::io::retry_on_intr(|| {
+        rustix::fs::fcntl_fullfsync(dir)
+    })?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn flush_device(_: &File) -> io::Result<()> {
+    Ok(())
+}
+
 // The registry validates all paths and matches the exact installed name
 // before calling this. Reconstruct the normal installation layout.
 pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Result<()> {
+    verify_inventory_tree(store, object, crate::gc::linked(store, object)?)
+}
+
+// Hash one installed tree, given whether a prefix may link its files. Errors
+// of kind InvalidData mean the tree itself no longer matches.
+pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool) -> io::Result<()> {
     let links = nar::Links {
         store,
         dependencies: object
@@ -626,12 +675,47 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
             .collect(),
         verbatim: false,
     };
-    verify_existing(
-        &store.join(&object.store_path[PREFIX.len()..]),
-        &links,
-        object.nar_size,
-        &object.nar_hash,
+    let path = store.join(&object.store_path[PREFIX.len()..]);
+    verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)
+        .map_err(|e| damaged(&path, shared, e))
+}
+
+// Name the repair for an object that prefixes may have edited through a link.
+fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
+    if !shared || error.kind() != io::ErrorKind::InvalidData {
+        return error;
+    }
+    io::Error::new(
+        error.kind(),
+        format!(
+            "{} no longer matches its signed hash ({error}). Prefixes hard-link its \
+             files, so one of them may have been edited. Repair it with \
+             Registry::repair, then reinstall it and the prefixes that link it",
+            path.display()
+        ),
     )
+}
+
+pub(crate) use owner::{Ownership, set_directory_mode};
+
+// Who owns this installed object's tree, by metadata alone. See
+// [owner::ownership] for `restore`.
+pub(crate) fn ownership(store: &Path, object: &Object, restore: bool) -> io::Result<Ownership> {
+    owner::ownership(&store.join(&object.store_path[PREFIX.len()..]), restore)
+}
+
+// The cheap part of [verify_inventory_object]: an owned, sealed root with
+// the canonical store timestamp. Contents are not read.
+pub(crate) fn check_inventory_root(store: &Path, object: &Object) -> io::Result<()> {
+    let path = store.join(&object.store_path[PREFIX.len()..]);
+    nar::check_root(&path, false).or_else(|error| {
+        // Only a recorded object may have a linked file root.
+        if crate::gc::linked(store, object)? {
+            nar::check_root(&path, true)
+        } else {
+            Err(error)
+        }
+    })
 }
 
 fn verify_existing(
@@ -639,9 +723,13 @@ fn verify_existing(
     links: &nar::Links,
     nar_size: u64,
     nar_hash: &str,
+    shared: bool,
 ) -> io::Result<()> {
+    // Ownership is settled over the whole tree before any shape or hash
+    // check, so another user's tree is always refused as such.
+    owner::ownership(path, false)?.require_own()?;
     let mut hash = CheckedWriter::new(io::sink(), nar_size);
-    nar::encode(path, &mut hash, links)?;
+    nar::encode(path, &mut hash, links, shared)?;
     hash.finish(nar_hash)
 }
 

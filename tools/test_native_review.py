@@ -128,13 +128,13 @@ class Worker(unittest.TestCase):
     def setUp(self):
         worker = review.native_worker
         sha = review.native.sha
-        policy = dict(system="aarch64-darwin", workers=worker.WORKERS, timeout=worker.TIMEOUT,
+        policy = dict(system="aarch64-darwin", workers=worker.WORKERS, timeout=worker.POLICY_TIMEOUT,
                       budget=worker.BUDGET, runner=sha(Path(worker.__file__).read_bytes()),
                       fetcher=sha(worker.FETCHER.read_bytes()), sandbox=sha(worker.PROFILE.read_bytes()))
         row = dict(resolution=dict(attr="sample"), program="sample")
         self.work = dict(approved=False, records=[row], system=policy["system"], budget=worker.BUDGET)
         summary = dict(approved=False, system=policy["system"], budget=worker.BUDGET,
-                       checked=1, blocked=0, native_passes=1)
+                       checked=1, blocked=0, native_passes=1, reasons={})
         plan = review.native.plan([row], sha(json.dumps(policy, sort_keys=True).encode()), "b" * 64, set(), 10)
         receipt = dict(passed=True, status=0, expires_at=10, test_sha256=plan["batches"][0][0]["test_sha256"])
         self.docs = [policy, summary, plan, [receipt]]
@@ -147,11 +147,11 @@ class Worker(unittest.TestCase):
         policy, summary, plan, _ = self.docs
         digest = plan["policy_sha256"]
         rows = [dict(resolution=dict(attr=name), program=name) for name in ("z", "a", "m")]
-        summary.update(checked=3, native_passes=1)
+        summary.update(checked=3, native_passes=1, reasons=dict(other=2))
         plan = review.native.plan(rows, digest, plan["installer_sha256"], set(), 10)
         a, m, z = plan["batches"][0]
-        receipts = [dict(test_sha256=j["test_sha256"], passed=j is m, status=0 if j is m else 1, expires_at=10)
-                    for j in (m, z, a)]
+        receipts = [dict(test_sha256=j["test_sha256"], passed=j is m, status=0 if j is m else 1, expires_at=10,
+                         **({} if j is m else dict(reason="other"))) for j in (m, z, a)]
         for ordered in (rows, rows[::-1]):
             for outcomes in (receipts, receipts[::-1]):
                 work = dict(self.work, records=ordered)
@@ -172,6 +172,8 @@ class Worker(unittest.TestCase):
     def test_worker_binding(self):
         policy, summary, plan, receipts = self.docs
         for docs in ([dict(policy, timeout=0), summary, plan, receipts],
+                     [dict(policy, timeout=dict(policy["timeout"], max=600)), summary, plan, receipts],
+                     [policy, dict(summary, reasons=dict(other=1)), plan, receipts],
                      [policy, dict(summary, checked=2), plan, receipts],
                      [policy, summary, dict(plan, batches=[]), receipts],
                      [policy, summary, plan, receipts * 2],

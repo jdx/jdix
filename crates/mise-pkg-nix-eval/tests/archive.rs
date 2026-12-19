@@ -245,17 +245,119 @@ fn absolute_literals_are_inert_until_demanded() {
         assert_eq!(eval(expr), Ok(Value::Int(42)), "{expr}");
         assert!(Nix2_36.evaluate(expr).is_err(), "{expr}");
     }
+    // Reading one is demanding it: pure Nix forbids that outside the store,
+    // and here no absolute literal names the archive.
+    let store_path = format!("import {}/lib/n", source.source_path().unwrap());
     for expr in [
         "import /lib/n",
         "builtins.readFile /lib/version",
-        "toString /nix",
-        "builtins.isPath /lib/n",
+        r#""${/lib/n}""#,
+        "builtins.path { path = /lib/n; }",
+        &store_path,
     ] {
-        assert_eq!(eval(expr), Err(Error::InvalidSourcePath), "{expr}");
+        assert!(eval(expr).is_err(), "{expr}");
     }
-    let store_path = format!("import {}/lib/n", source.source_path().unwrap());
-    assert_eq!(eval(&store_path), Err(Error::InvalidSourcePath));
+    // Text, type checks and path arithmetic are not, as in Nix 2.36.
+    // nixpkgs builds patch paths as ./patches + /dir/fix.patch (godot3).
+    assert_eq!(eval("toString /nix"), Ok(Value::String("/nix".into())));
+    assert_eq!(
+        eval("toString /a/./b/c/../d"),
+        Ok(Value::String("/a/b/d".into()))
+    );
+    assert_eq!(eval("builtins.isPath /lib/n"), Ok(Value::Bool(true)));
+    assert_eq!(eval("/lib/n == /lib/./n"), Ok(Value::Bool(true)));
+    assert_eq!(eval("import (./lib + /n)"), Ok(Value::Int(42)));
+    assert_eq!(eval("import (./. + /lib/n)"), Ok(Value::Int(42)));
+    assert_eq!(eval("import (./lib/n + /.)"), Ok(Value::Int(42)));
+    assert_eq!(eval("./lib + /n == ./lib/n"), Ok(Value::Bool(true)));
+    // With an absolute literal on the left, Nix 2.36 joins the text. The
+    // result is just as inert, unless it is exactly an archive path.
+    for (expr, text) in [
+        (r#"/nix + "pkgs""#, "/nixpkgs"),
+        ("/a + /b", "/a/b"),
+        ("/a + /.", "/a"),
+        ("/. + /nix", "/nix"),
+        (r#"dirOf /a/b + "/c""#, "/a/c"),
+        (r#"/a + "/../b""#, "/b"),
+        (r#"/a + "/.." + "/b""#, "/b"),
+        (r#"/. + "x""#, "/x"),
+    ] {
+        assert_eq!(
+            eval(&format!("toString ({expr})")),
+            Ok(Value::String(text.into())),
+            "{expr}"
+        );
+    }
+    assert_eq!(eval(r#"builtins.isPath (/a + "b")"#), Ok(Value::Bool(true)));
+    assert_eq!(eval(r#"/a + "/b" == /a/b"#), Ok(Value::Bool(true)));
+    assert_eq!(
+        eval(r#"toString (/tmp + ./lib/n) == "/tmp" + toString ./lib/n"#),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(eval("import (/. + ./lib/n)"), Ok(Value::Int(42)));
+    for expr in [
+        "import (/tmp + ./lib/n)",
+        r#"builtins.readFile (/nix + "/store")"#,
+    ] {
+        assert!(eval(expr).is_err(), "{expr}");
+    }
     assert_eq!(eval("import ./lib/n"), Ok(Value::Int(42)));
+}
+
+#[test]
+fn appended_names_over_255_bytes_stay_lexical_as_in_nix_2_36() {
+    // Nix 2.36.0 joins path + text lexically and checks names only when it
+    // reads, so a 300-byte component still gives a path value.
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |body: &str| {
+        Nix2_36.evaluate_archive(
+            &format!(
+                r#"let l = builtins.concatStringsSep "" (builtins.genList (_: "a") 300);
+                    long = ./. + "/${{l}}"; in {body}"#
+            ),
+            &source,
+        )
+    };
+    assert_eq!(
+        eval(
+            r#"builtins.isPath long
+            && builtins.stringLength (toString long) - builtins.stringLength (toString ./.) == 301
+            && builtins.stringLength (baseNameOf long) == 300
+            && dirOf long == ./.
+            && builtins.stringLength (toString (long + "/b")) - builtins.stringLength (toString ./.) == 303
+            && toString (./lib + (/. + "/${l}")) == toString ./lib + "/" + l
+            && builtins.isPath (./lib + ("/x" + l))"#
+        ),
+        Ok(Value::Bool(true))
+    );
+    // Non-canonical joins stay refused, even where .. removes the long name.
+    for refused in [r#"./lib + "/${l}/../n""#, r#"./lib + "/./${l}""#] {
+        assert_eq!(eval(refused), Err(Error::InvalidSourcePath), "{refused}");
+    }
+    // A short suffix can extend the base's own name past 255 bytes.
+    assert_eq!(
+        eval(
+            r#"let short = builtins.substring 0 254 l; in
+            builtins.stringLength (baseNameOf (./lib + short)) == 257"#
+        ),
+        Ok(Value::Bool(true))
+    );
+    // /. + text is limited by its canonical result, not by its input.
+    assert_eq!(
+        eval(
+            r#"builtins.stringLength (toString (/. + ("/" + l + "/" + builtins.substring 0 210 l))) == 512"#
+        ),
+        Ok(Value::Bool(true))
+    );
+    for read in [
+        "builtins.readFile long",
+        "import long",
+        "builtins.readDir long",
+        r#""${long}""#,
+    ] {
+        assert!(eval(read).is_err(), "{read}");
+    }
 }
 
 #[test]
@@ -393,16 +495,27 @@ fn archive_ancestors_cannot_grant_source_access() {
         "builtins.readDir p",
         "builtins.pathExists p",
         r#"builtins.readFile (p + "lib/n")"#,
-        r#"toString (p + "lib/n")"#,
         r#"import (p + toString ./.)"#,
+        r#"import (p + ("/" + baseNameOf ./.) + "/lib/n")"#,
         "builtins.path { path = p; }",
         r#""${p}""#,
-        r#"toString (p + ("/" + baseNameOf ./.))"#,
         r#"builtins.readFile (toString p + "/" + baseNameOf ./. + "/lib/version")"#,
     ] {
         for parent in ["dirOf ./.", "/."] {
             let expr = format!("let p = {parent}; in {op}");
             assert!(Nix2_36.evaluate_archive(&expr, &source).is_err(), "{expr}");
         }
+    }
+    // Joining text to an ancestor is lexical in Nix 2.36 and yields the same
+    // inert text that toString ./. already gives, never a readable path.
+    for expr in [
+        r#"toString (dirOf ./. + "lib/n") == "/nix/storelib/n""#,
+        r#"toString (dirOf ./. + ("/" + baseNameOf ./.)) == toString ./."#,
+    ] {
+        assert_eq!(
+            Nix2_36.evaluate_archive(expr, &source),
+            Ok(Value::Bool(true)),
+            "{expr}"
+        );
     }
 }
