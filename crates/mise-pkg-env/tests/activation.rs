@@ -42,6 +42,10 @@ fn scoped_paths_precede_user_paths_and_reactivation_is_stable() {
             join_paths([dir("task"), dir("shared"), dir("project"), dir("user")]).unwrap(),
         ),
         (
+            "PKG_CONFIG_LIBDIR".into(),
+            join_paths([dir("task"), dir("shared"), dir("project")]).unwrap(),
+        ),
+        (
             "CMAKE_PREFIX_PATH".into(),
             join_paths([dir("task"), dir("project"), dir("user")]).unwrap(),
         ),
@@ -53,6 +57,45 @@ fn scoped_paths_precede_user_paths_and_reactivation_is_stable() {
         join_paths([dir("project"), dir("user")]).unwrap()
     );
     assert!(activation(&[], &inherited).unwrap().is_empty());
+}
+
+#[test]
+fn package_pkg_config_dirs_replace_the_default_search_path() {
+    let package = PackageEnvironment {
+        pkg_config_dirs: vec![dir("private")],
+        ..Default::default()
+    };
+    let overrides = activation(std::slice::from_ref(&package), &BTreeMap::new()).unwrap();
+    assert_eq!(overrides[OsStr::new("PKG_CONFIG_LIBDIR")], dir("private"));
+    // An explicit search path, e.g. a sysroot's, stays after the packages.
+    for (value, expected) in [
+        (
+            join_paths([dir("sysroot")]).unwrap(),
+            vec![dir("private"), dir("sysroot")],
+        ),
+        (OsString::new(), vec![dir("private")]),
+    ] {
+        let inherited = BTreeMap::from([("PKG_CONFIG_LIBDIR".into(), value)]);
+        assert_eq!(
+            activation(std::slice::from_ref(&package), &inherited).unwrap()
+                [OsStr::new("PKG_CONFIG_LIBDIR")],
+            join_paths(expected).unwrap()
+        );
+    }
+    let keys: Vec<_> = activation(
+        &[PackageEnvironment {
+            pkg_config_dirs: vec![dir("private")],
+            cmake_prefixes: vec![dir("private")],
+            ..Default::default()
+        }],
+        &BTreeMap::new(),
+    )
+    .unwrap()
+    .into_keys()
+    .collect();
+    let mut variables = mise_pkg_env::VARIABLES.map(OsString::from).to_vec();
+    variables.sort();
+    assert_eq!(keys, variables);
 }
 
 #[test]
