@@ -431,10 +431,15 @@ fn forgetting_leaves_what_is_not_a_fingerprint() {
     let fixture = Fixture::new();
     assert_eq!(fixture.reuse().unwrap(), 1);
     let directory = manifests::directory(&fixture.store).unwrap();
-    fs::write(directory.join(".tmp-left"), b"partial").unwrap();
+    fs::write(directory.join(".tmp-1-0"), b"partial").unwrap();
     fs::create_dir(directory.join(".settle-1-0")).unwrap();
+    fs::write(directory.join(".settle-1-1"), b"").unwrap();
     fs::write(directory.join("notes"), b"not a fingerprint").unwrap();
     fs::create_dir(directory.join("kept")).unwrap();
+    // Names that only start like an install's leftovers.
+    for name in [".tmp-notes", ".settle-notes", ".tmp-1-0-x", ".tmp-1"] {
+        fs::write(directory.join(name), b"not a fingerprint").unwrap();
+    }
     forget_verbatim_fingerprints(&fixture.store).unwrap();
     assert!(!fixture.manifest().exists());
     let mut names: Vec<_> = fs::read_dir(&directory)
@@ -442,13 +447,68 @@ fn forgetting_leaves_what_is_not_a_fingerprint() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     names.sort();
-    assert_eq!(names, ["kept", "notes"]);
+    assert_eq!(
+        names,
+        [
+            ".settle-notes",
+            ".tmp-1",
+            ".tmp-1-0-x",
+            ".tmp-notes",
+            "kept",
+            "notes"
+        ]
+    );
     assert_eq!(
         fs::read(directory.join("notes")).unwrap(),
         b"not a fingerprint"
     );
     // The next reuse hashes in full again.
     assert_eq!(fixture.reuse().unwrap(), 1);
+}
+
+// A manifest that can't be read, as at mode 000, fails the reset instead
+// of surviving it: a later change of mode would make it usable again.
+#[test]
+fn forgetting_an_unreadable_manifest_fails() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let manifest = fixture.manifest();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(forget_verbatim_fingerprints(&fixture.store).is_err());
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    forget_verbatim_fingerprints(&fixture.store).unwrap();
+    assert!(!manifest.exists());
+}
+
+// A file at an object's name that is not a manifest is never replaced or
+// removed. Every reuse hashes in full instead.
+#[test]
+fn a_file_at_a_manifest_name_is_left_alone() {
+    let fixture = Fixture::new();
+    let manifest = fixture.manifest();
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    fs::set_permissions(
+        manifest.parent().unwrap().parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::set_permissions(
+        manifest.parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::write(&manifest, b"not a fingerprint").unwrap();
+    for _ in 0..2 {
+        assert_eq!(fixture.reuse().unwrap(), 1);
+    }
+    Fixture::settle();
+    fixture.edit(b"DATA");
+    assert!(fixture.install().is_err());
+    forget_verbatim_fingerprints(&fixture.store).unwrap();
+    assert_eq!(fs::read(&manifest).unwrap(), b"not a fingerprint");
 }
 
 #[test]
