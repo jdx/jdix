@@ -82,3 +82,10 @@ path = "fuzz_targets/relocate_rewrite.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "relocate_zwc"
+path = "fuzz_targets/relocate_zwc.rs"
+test = false
+doc = false
+bench = false

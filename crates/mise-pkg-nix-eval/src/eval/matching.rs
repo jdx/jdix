@@ -89,11 +89,15 @@ impl<F: FnMut(usize) -> Result<()>> Parser<'_, F> {
                     expr.0.push(std::mem::take(&mut terms));
                     continue;
                 }
-                b'^' if terms.is_empty() => {
+                // As in Nix, anchors are assertions anywhere in a branch:
+                // `a$$` matches `a`, `a$b` and `x(^a)` never match. A
+                // quantifier after one is invalid, and the next byte
+                // refuses it.
+                b'^' => {
                     terms.push(Term::Begin);
                     continue;
                 }
-                b'$' if matches!(self.bytes.peek(), None | Some(b'|' | b')')) => {
+                b'$' => {
                     terms.push(Term::End);
                     continue;
                 }

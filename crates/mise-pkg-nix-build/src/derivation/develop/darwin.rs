@@ -10,6 +10,7 @@ use crate::derivation::store::{
 };
 use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
+use mise_pkg_relocate::RelocatedObject;
 use mise_pkg_store::source::LargeSource;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -37,7 +38,7 @@ impl DevShellPlan {
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
     ) -> Result<Output, BuildError> {
-        self.invoke_relocated(scratch, argv, None)
+        self.invoke_relocated(scratch, argv, None, None)
     }
 
     /// Like [Self::run_relocated_trusted], with a disposable writable copy
@@ -60,7 +61,62 @@ impl DevShellPlan {
         snapshot: &LargeSource<'_>,
         cwd: &Path,
     ) -> Result<Output, BuildError> {
-        self.invoke_relocated(scratch, argv, Some(Snapshot::new(snapshot, cwd)?))
+        self.invoke_relocated(scratch, argv, Some(Snapshot::new(snapshot, cwd)?), None)
+    }
+
+    /// Like [Self::run_relocated_trusted], keeping the relocated inputs in
+    /// `inputs` for later runs instead of copying them for each command.
+    /// An empty `inputs` receives a durable, read-only relocation. A
+    /// populated one is verified against the inputs as
+    /// [mise_pkg_relocate::verify_relocated_trees] does, reading every byte
+    /// and trusting no earlier result, and is never changed. Only the
+    /// command's build directory is created under `scratch` and removed.
+    ///
+    /// Supply a canonical, private (0700), user-owned directory dedicated
+    /// to this exact input closure, outside `scratch` and the inputs, and
+    /// short enough to relocate into, as for `scratch`. Hold exclusive
+    /// access while it may be empty, and keep it unchanged while any run
+    /// uses it; runs that verify it only read it and can share it. A failed
+    /// relocation empties it again, or its error says that it could not. A
+    /// mismatch, such as an interrupted
+    /// relocation or another closure, is an error, and the directory is
+    /// left as found: remove it (for example with
+    /// [mise_pkg_relocate::remove_tree]) under exclusive access to start
+    /// over.
+    pub fn run_reused_trusted(
+        &self,
+        inputs: &Path,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+    ) -> Result<Output, BuildError> {
+        self.invoke_relocated(scratch, argv, None, Some(inputs))
+    }
+
+    /// Like [Self::run_reused_trusted], with a disposable writable copy of
+    /// the selected project as in [Self::run_relocated_trusted_in_snapshot].
+    pub fn run_reused_trusted_in_snapshot(
+        &self,
+        inputs: &Path,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: &LargeSource<'_>,
+        cwd: &Path,
+    ) -> Result<Output, BuildError> {
+        let snapshot = Some(Snapshot::new(snapshot, cwd)?);
+        self.invoke_relocated(scratch, argv, snapshot, Some(inputs))
+    }
+
+    // Relocate the inputs durably into an empty directory, or verify an
+    // earlier relocation there.
+    fn reused_inputs(&self, inputs: &Path) -> Result<Vec<RelocatedObject>, BuildError> {
+        let trees = relocation_trees(self.plan.closure.values());
+        if inputs.read_dir()?.next().is_some() {
+            return Ok(mise_pkg_relocate::verify_relocated_trees(&trees, inputs)?.objects);
+        }
+        match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
+            Ok(report) => Ok(report.objects),
+            Err(err) => Err(rolled_back(inputs, err)),
+        }
     }
 
     fn invoke_relocated(
@@ -68,6 +124,7 @@ impl DevShellPlan {
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
         snapshot: Option<Snapshot<'_>>,
+        reuse: Option<&Path>,
     ) -> Result<Output, BuildError> {
         if argv.first().is_none_or(|arg| {
             let program = arg.as_ref().as_encoded_bytes();
@@ -76,12 +133,17 @@ impl DevShellPlan {
             return Err(Invalid("expected a development command name".into()));
         }
         private_dir(scratch)?;
+        if let Some(inputs) = reuse {
+            private_dir(inputs)?;
+            if inputs.starts_with(scratch) || scratch.starts_with(inputs) {
+                return Err(Invalid("scratch overlaps the reused inputs".into()));
+            }
+        }
         let plan = &self.plan;
-        if plan
-            .closure
-            .values()
-            .any(|object| scratch.starts_with(&object.path))
-        {
+        if plan.closure.values().any(|object| {
+            scratch.starts_with(&object.path)
+                || reuse.is_some_and(|inputs| inputs.starts_with(&object.path))
+        }) {
             return Err(Invalid("scratch overlaps a shell input".into()));
         }
         check_sandbox()?;
@@ -90,10 +152,15 @@ impl DevShellPlan {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(scratch)?;
         let temp = Scratch(Some(temp.keep()));
-        let prefix = temp.path().join("s");
+        let prefix = match reuse {
+            Some(inputs) => inputs.to_owned(),
+            None => temp.path().join("s"),
+        };
         let build = temp.path().join("b");
         let work = build.join("work");
-        fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+        if reuse.is_none() {
+            fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+        }
         fs::create_dir(&build)?;
         fs::create_dir(&work)?;
 
@@ -103,8 +170,13 @@ impl DevShellPlan {
             None => work.clone(),
         };
 
-        let trees = relocation_trees(plan.closure.values());
-        let objects = mise_pkg_relocate::relocate_scratch(&trees, &prefix)?;
+        let objects = match reuse {
+            Some(inputs) => self.reused_inputs(inputs)?,
+            None => {
+                let trees = relocation_trees(plan.closure.values());
+                mise_pkg_relocate::relocate_scratch(&trees, &prefix)?
+            }
+        };
         let mut names = BTreeMap::new();
         let mut inputs = Vec::new();
         for object in &objects {
@@ -180,6 +252,51 @@ fn an_abandoned_scratch_removes_its_sealed_trees() {
     assert!(!directory.exists());
 }
 
+/// Empty `inputs` after a failed relocation into it. Report the relocation
+/// error, and also any failure to empty the directory: what remains fails
+/// the next run's verification until it is removed.
+fn rolled_back(inputs: &Path, err: std::io::Error) -> BuildError {
+    let empty = || -> std::io::Result<()> {
+        for entry in inputs.read_dir()? {
+            remove_tree(&entry?.path())?;
+        }
+        Ok(())
+    };
+    match empty() {
+        Ok(()) => err.into(),
+        Err(cleanup) => BuildError::Io(std::io::Error::new(
+            cleanup.kind(),
+            format!(
+                "relocating development inputs failed ({err}), and {} could not be \
+                 emptied again: {cleanup}",
+                inputs.display()
+            ),
+        )),
+    }
+}
+
+#[test]
+fn a_failed_relocation_empties_the_inputs_or_says_it_could_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inputs = tmp.path().join("inputs");
+    let object = inputs.join("object");
+    fs::create_dir_all(&object).unwrap();
+    fs::write(object.join("file"), b"sealed").unwrap();
+    for path in [object.join("file"), object.clone()] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let failed = || std::io::Error::other("relocation failed");
+    let error = rolled_back(&inputs, failed());
+    assert_eq!(error.to_string(), BuildError::from(failed()).to_string());
+    assert_eq!(inputs.read_dir().unwrap().count(), 0);
+    // A directory that cannot be listed keeps both errors.
+    let file = tmp.path().join("file");
+    fs::write(&file, b"").unwrap();
+    let message = rolled_back(&file, failed()).to_string();
+    assert!(message.contains("relocation failed"), "{message}");
+    assert!(message.contains("could not be emptied again"), "{message}");
+}
+
 fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output, BuildError> {
     if let Err(source) = remove_tree(&directory) {
         return Err(BuildError::DevShellCleanup(Box::new(
@@ -197,33 +314,38 @@ fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output
 fn cleanup_failure_preserves_the_command_result_without_logging_it() {
     use std::os::unix::process::ExitStatusExt;
 
-    // An ordinary file makes remove_dir_all fail deterministically.
+    // A path below an ordinary file makes removal fail deterministically.
     let file = tempfile::NamedTempFile::new().unwrap();
+    let directory = file.path().join("scratch");
     let output = Output {
         status: std::process::ExitStatus::from_raw(7 << 8),
         stdout: b"private stdout".to_vec(),
         stderr: b"private stderr".to_vec(),
     };
-    let error = finish(file.path().to_owned(), Ok(output.clone())).unwrap_err();
+    let error = finish(directory.clone(), Ok(output.clone())).unwrap_err();
     let message = format!("{error} {error:?}");
     assert!(!message.contains("private stdout") && !message.contains("private stderr"));
     let BuildError::DevShellCleanup(cleanup) = error else {
         panic!("{error}");
     };
-    assert_eq!(cleanup.directory, file.path());
+    assert_eq!(cleanup.directory, directory);
     assert_eq!(cleanup.outcome.unwrap(), output);
 }
 
 // The shell environment can also contain plain text mentioning the store
 // directory. Replace only complete references, once, in the original value.
+// Like Nix, and like Linux dev shells, leave a store path outside the
+// closure as it is: without string context it is text, and the sandbox
+// hides the host's store.
 fn environment_value(value: &str, names: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
     let mut result = String::with_capacity(value.len());
     let mut copied = 0;
     // Bind references as planning checked them, so text right after a
     // store path stays text.
     for (start, name) in references(value)? {
-        let bound = bound_name(name, |name| names.contains_key(name))
-            .ok_or_else(|| Invalid(format!("unbound {STORE}{name}")))?;
+        let Some(bound) = bound_name(name, |name| names.contains_key(name)) else {
+            continue;
+        };
         // Relocated aliases are chosen per width, so an alias followed by
         // that text could spell another selected object's path. The text
         // then means something other than in the store: refuse it. Default
@@ -264,7 +386,12 @@ fn rewrites_only_complete_selected_references() {
         "/private/tool. /private/tool-other"
     );
     let other = "cccccccccccccccccccccccccccccccc-tool";
-    assert!(environment_value(&format!("{STORE}{other}"), &names).is_err());
+    // A path outside the closure is text.
+    let outside = format!("{STORE}{other}/bin:{STORE}{name}");
+    assert_eq!(
+        environment_value(&outside, &names).unwrap(),
+        format!("{STORE}{other}/bin:/private/tool")
+    );
     // Text that would turn one alias into another selected one is refused.
     let names = BTreeMap::from([(name, "/private/AB"), (other, "/private/ABX")]);
     assert!(environment_value(&format!("{STORE}{name}X"), &names).is_err());

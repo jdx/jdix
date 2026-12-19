@@ -5,7 +5,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::{fs, io, process::Command};
 
 pub(super) fn package(message: &str) -> (LocalFlake, FlakeClosure) {
-    let system = format!("{}-linux", std::env::consts::ARCH);
+    let system = format!("{}-{}", std::env::consts::ARCH, super::OS);
     let flake = r#"{
       outputs = { self }:
         let
@@ -118,7 +118,10 @@ fn planning_reserves_space_for_the_complete_encoded_receipt() {
 }
 
 #[test]
-#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to trusted static BusyBox"]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"
+)]
 fn fresh_process() {
     let (root, closure) = package("world\n");
     if let Some(pin) = std::env::var_os("MISE_PKG_TEST_REPLAY_PIN") {
@@ -182,7 +185,7 @@ fn fresh_process() {
         return;
     }
 
-    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let shell = super::build_shell();
     let cache = cache(&closure, shell);
     let dirs = Dirs::new();
     let dir = dirs.store.parent().unwrap();
@@ -204,7 +207,7 @@ fn fresh_process() {
         .create(dir.join("again"))
         .unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "replay::fresh_process"])
+        .args(["--include-ignored", "--exact", "replay::fresh_process"])
         .env_clear()
         .env("MISE_PKG_TEST_REPLAY_PIN", hex::encode(pin))
         .current_dir(dir)
@@ -244,6 +247,8 @@ fn fresh_process() {
     assert_eq!(dest.read_dir().unwrap().count(), 0);
 }
 
+// Only Linux runs apps from a local package.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_fixed_file_receipt_does_not_authorize_an_app() {
     use super::{SRC_DRV, SRC_TEXT, src};
@@ -412,10 +417,13 @@ fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
 }
 
 #[test]
-#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to trusted static BusyBox"]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"
+)]
 fn mixed_downloads_replay() {
     use super::{BUILDER, BUSYBOX, ROOT_DRV, SRC_DRV, SRC_TEXT, SRC_URL, STDENV, src};
-    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let shell = super::build_shell();
     let mut cache = FakeCache::new();
     super::populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV]);
     let mut closure = super::with_second_source();

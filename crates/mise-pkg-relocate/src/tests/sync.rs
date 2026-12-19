@@ -86,11 +86,53 @@ fn durable_relocation_flushes_the_device_cache_once() {
     let output = private();
     let prefix = output.path();
     DEVICE_FLUSHES.with(|n| n.set(0));
-    relocate(source.path(), prefix, prefix, &objects).unwrap();
+    crate::tree::SEALED_UNFLUSHED.with(|n| n.set(0));
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
     // Not one per file: each file is only handed to the device.
     assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+    // The output is sealed, and the flush came after sealing, so it covers
+    // the sealed modes and cleared ACLs too.
+    let root = prefix.join(report.objects[0].path.file_name().unwrap());
+    assert_eq!(
+        root.symlink_metadata().unwrap().permissions().mode() & 0o7777,
+        0o555
+    );
+    assert_eq!(crate::tree::SEALED_UNFLUSHED.with(|n| n.get()), 0);
 
     // Scratch is discarded after use and never asks for a flush.
+    let trees: Vec<_> = objects
+        .iter()
+        .map(|object| (object.clone(), input(source.path(), object)))
+        .collect();
+    let scratch = private();
+    relocate_scratch(&trees, scratch.path()).unwrap();
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+}
+
+/// A durable copy of only directories and symbolic links, which are never
+/// synced, still ends with the one device cache flush, after sealing.
+#[cfg(target_os = "macos")]
+#[test]
+fn durable_relocation_of_directories_and_links_flushes_the_device_cache() {
+    use crate::relocate_scratch;
+    use crate::tree::{DEVICE_FLUSHES, SEALED_UNFLUSHED};
+
+    let objects = jq();
+    let source = private();
+    for object in &objects {
+        let root = input(source.path(), object);
+        fs::create_dir_all(root.join("share/empty")).unwrap();
+        std::os::unix::fs::symlink("share", root.join("link")).unwrap();
+    }
+    let output = private();
+    let prefix = output.path();
+    DEVICE_FLUSHES.with(|n| n.set(0));
+    SEALED_UNFLUSHED.with(|n| n.set(0));
+    relocate(source.path(), prefix, prefix, &objects).unwrap();
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+    assert_eq!(SEALED_UNFLUSHED.with(|n| n.get()), 0);
+
+    // Scratch still never asks for one.
     let trees: Vec<_> = objects
         .iter()
         .map(|object| (object.clone(), input(source.path(), object)))

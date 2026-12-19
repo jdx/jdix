@@ -5,12 +5,17 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 // Probe the clean fixture independently so an unexpected verification
 // failure on a supported host cannot turn a positive test into a skip.
 fn supports_reuse(prefix: &Path) -> bool {
-    use rustix::fs::{AtFlags, CWD, StatxFlags, llistxattr, statx};
-
-    let id = StatxFlags::MNT_ID;
-    statx(CWD, prefix, AtFlags::SYMLINK_NOFOLLOW, id)
-        .is_ok_and(|info| info.stx_mask & id.bits() != 0)
-        && llistxattr(prefix, &mut [0; 1][..]) == Ok(0)
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+        let id = StatxFlags::MNT_ID;
+        if !statx(CWD, prefix, AtFlags::SYMLINK_NOFOLLOW, id)
+            .is_ok_and(|info| info.stx_mask & id.bits() != 0)
+        {
+            return false;
+        }
+    }
+    rustix::fs::llistxattr(prefix, &mut [0; 1][..]) == Ok(0)
 }
 
 pub(super) fn check_reuse(prefix: &Path, verified: std::io::Result<Report>, expected: &Report) {
@@ -178,4 +183,289 @@ fn rejects_additional_file_metadata() {
             .kind(),
         std::io::ErrorKind::InvalidData
     );
+}
+
+#[cfg(target_os = "macos")]
+fn chflags(flag: &str, path: &Path) {
+    let status = std::process::Command::new("/usr/bin/chflags")
+        .args(["-h", flag])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rejects_file_flags() {
+    let source = private();
+    let output = private();
+    let objects = objects();
+    for object in &objects {
+        fs::write(input(source.path(), object), b"inert").unwrap();
+    }
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    let verify = || verify_relocated(source.path(), prefix, &objects);
+    check_reuse(prefix, verify(), &report);
+    if !supports_reuse(prefix) {
+        return;
+    }
+    let file = &report.objects[0].path;
+    chflags("nodump", file);
+    assert_eq!(
+        verify().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    chflags("dump", file);
+    check_reuse(prefix, verify(), &report);
+}
+
+// Reuse signs each image on a private copy, which holds a directory open
+// until its group is signed. A group ends before a subdirectory, so the
+// copies never pile up with depth.
+#[cfg(target_os = "macos")]
+#[test]
+fn signs_reused_copies_before_descending() {
+    use std::process::Command;
+    let source = private();
+    let output = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let image = source.path().join("image");
+    fs::write(source.path().join("main.c"), "int main(void) { return 0; }").unwrap();
+    let built = Command::new("/usr/bin/cc")
+        .arg(source.path().join("main.c"))
+        .arg("-o")
+        .arg(&image)
+        .arg(format!("-Wl,-rpath,{}/lib", library.store_path))
+        .status()
+        .unwrap();
+    assert!(built.success());
+    // Each level holds an image, then a directory with the next level.
+    let mut dir = input(source.path(), program);
+    for _ in 0..6 {
+        fs::create_dir_all(dir.join("b")).unwrap();
+        fs::copy(&image, dir.join("a")).unwrap();
+        dir = dir.join("b");
+    }
+    fs::remove_file(&image).unwrap();
+    fs::remove_file(source.path().join("main.c")).unwrap();
+    fs::write(input(source.path(), library), b"inert").unwrap();
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    assert_eq!(report.macho_files_signed, 6);
+    crate::binary::LIVE_SCRATCH.with(|(_, peak)| peak.set(0));
+    check_reuse(
+        prefix,
+        verify_relocated(source.path(), prefix, &objects),
+        &report,
+    );
+    let (live, peak) = crate::binary::LIVE_SCRATCH.with(|(live, peak)| (live.get(), peak.get()));
+    assert_eq!((live, peak), (0, 1));
+}
+
+// Everything created under a directory with an inheritable ACL inherits its
+// entries. Relocation clears them, so its own prefixes stay reusable and
+// any ACL found later is still a mismatch.
+#[cfg(target_os = "macos")]
+#[test]
+fn clears_inherited_access_control_lists() {
+    use std::process::Command;
+    let source = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let root = input(source.path(), program);
+    fs::create_dir_all(root.join("share")).unwrap();
+    fs::write(root.join("share/data"), b"inert").unwrap();
+    symlink("share/data", root.join("link")).unwrap();
+    fs::write(input(source.path(), library), b"inert").unwrap();
+    let user = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    let user = String::from_utf8(user.stdout).unwrap();
+    let parent = private();
+    let entry = format!(
+        "user:{} allow list,add_file,file_inherit,directory_inherit",
+        user.trim()
+    );
+    let status = Command::new("/bin/chmod")
+        .args(["+a", &entry])
+        .arg(parent.path())
+        .status();
+    assert!(status.unwrap().success());
+    let prefix = parent.path().join("p");
+    fs::create_dir(&prefix).unwrap();
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+    let acl = |path: &Path| exacl::getfacl(path, exacl::AclOption::SYMLINK_ACL).unwrap();
+    // The prefix inherited the entry, as anything created there would.
+    assert!(!acl(&prefix).is_empty());
+    let report = relocate(source.path(), &prefix, &prefix, &objects).unwrap();
+    let mut pending = vec![prefix.clone()];
+    let mut seen = 0;
+    while let Some(path) = pending.pop() {
+        assert!(acl(&path).is_empty(), "{}", path.display());
+        seen += 1;
+        if path.symlink_metadata().unwrap().is_dir() {
+            for entry in fs::read_dir(&path).unwrap() {
+                pending.push(entry.unwrap().path());
+            }
+        }
+    }
+    // The prefix, both objects, the directory, the file and the link.
+    assert_eq!(seen, 6);
+    check_reuse(
+        &prefix,
+        verify_relocated(source.path(), &prefix, &objects),
+        &report,
+    );
+    crate::remove_tree(&prefix).unwrap();
+}
+
+// An ACL entry can let another user write to a prefix whose mode bits look
+// sealed. Any entry, on a file, a directory or a link, is a mismatch.
+#[cfg(target_os = "macos")]
+#[test]
+fn rejects_access_control_lists() {
+    use std::process::Command;
+    let source = private();
+    let output = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let root = input(source.path(), program);
+    fs::create_dir_all(root.join("share")).unwrap();
+    fs::write(root.join("share/data"), b"inert").unwrap();
+    symlink("share/data", root.join("link")).unwrap();
+    fs::write(input(source.path(), library), b"inert").unwrap();
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    let verify = || verify_relocated(source.path(), prefix, &objects);
+    check_reuse(prefix, verify(), &report);
+    if !supports_reuse(prefix) {
+        return;
+    }
+    let acl = |op: &str, path: &Path| {
+        let mut chmod = Command::new("/bin/chmod");
+        // -h acts on a link itself.
+        if path.is_symlink() {
+            chmod.arg("-h");
+        }
+        let status = chmod.arg(op).arg("everyone allow write").arg(path).status();
+        assert!(status.unwrap().success());
+    };
+    let root = &report.objects[0].path;
+    for path in [
+        root.clone(),
+        root.join("share"),
+        root.join("share/data"),
+        root.join("link"),
+        report.objects[1].path.clone(),
+    ] {
+        acl("+a", &path);
+        assert_eq!(
+            verify().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "{}",
+            path.display()
+        );
+        acl("-a", &path);
+        check_reuse(prefix, verify(), &report);
+    }
+}
+
+// Relocation signs every rewritten Mach-O image. Reuse signs a private copy
+// and compares, leaving the prefix as it was, and a different signature
+// over the same code is a mismatch.
+#[cfg(target_os = "macos")]
+#[test]
+fn reproduces_signed_images_without_changing_them() {
+    use std::process::Command;
+    let source = private();
+    let output = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let root = input(source.path(), program);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let main = source.path().join("main.c");
+    fs::write(&main, "int main(void) { return 0; }").unwrap();
+    // Two images, signed together.
+    for name in ["tool", "other"] {
+        let built = Command::new("/usr/bin/cc")
+            .arg(&main)
+            .arg("-o")
+            .arg(root.join("bin").join(name))
+            .arg(format!("-Wl,-rpath,{}/lib", library.store_path))
+            .status()
+            .unwrap();
+        assert!(built.success());
+    }
+    fs::remove_file(main).unwrap();
+    fs::write(input(source.path(), library), b"inert").unwrap();
+
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    assert_eq!(report.macho_files_signed, 2);
+    let verify = || verify_relocated(source.path(), prefix, &objects);
+    let file = report.objects[0].path.join("bin/tool");
+    let before = (fs::read(&file).unwrap(), file.metadata().unwrap().ino());
+    check_reuse(prefix, verify(), &report);
+    assert_eq!(
+        (fs::read(&file).unwrap(), file.metadata().unwrap().ino()),
+        before
+    );
+    if !supports_reuse(prefix) {
+        return;
+    }
+    // codesign replaces the file through its directory.
+    let dir = file.parent().unwrap();
+    writable(dir, 0o555);
+    writable(&file, 0o555);
+    let signed = Command::new("/usr/bin/codesign")
+        .args([
+            "--force",
+            "--sign",
+            "-",
+            "--identifier",
+            "org.example.other",
+        ])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(signed.success());
+    for path in [&file, dir] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    assert_ne!(fs::read(&file).unwrap(), before.0);
+    assert_eq!(
+        verify().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn verifies_trees_relocated_from_separate_directories() {
+    use crate::{relocate_trees, verify_relocated_trees};
+    let sources = private();
+    let output = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let root = sources.path().join("program");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("config"), format!("{}/lib\n", library.store_path)).unwrap();
+    let file = sources.path().join("library");
+    fs::write(&file, b"inert").unwrap();
+    let trees = [(program.clone(), root), (library.clone(), file)];
+    let prefix = output.path();
+    let report = relocate_trees(&trees, prefix, prefix).unwrap();
+    let verify = || verify_relocated_trees(&trees, prefix);
+    check_reuse(prefix, verify(), &report);
+    // Each object is compared with its own tree.
+    let swapped = [
+        (program.clone(), trees[1].1.clone()),
+        (library.clone(), trees[0].1.clone()),
+    ];
+    assert!(verify_relocated_trees(&swapped, prefix).is_err());
+    let config = report.objects[0].path.join("config");
+    writable(&config, 0o444);
+    fs::write(&config, format!("{}/lib\n", library.store_path)).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(verify().is_err());
 }

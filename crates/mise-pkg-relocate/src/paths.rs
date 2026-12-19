@@ -10,8 +10,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-const STORE: &str = "/nix/store/";
-const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+pub(crate) const STORE: &str = "/nix/store/";
+pub(crate) const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// [next_reference] decides a reference within its first bytes: the store
 /// directory, a 32-character hash part, a dash and one name byte.
@@ -105,7 +105,7 @@ fn compact_alias(len: usize, mut rank: usize) -> io::Result<String> {
     Ok(String::from_utf8(alias).expect("ASCII base32 digits"))
 }
 
-fn name_byte(b: u8) -> bool {
+pub(crate) fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)
 }
 

@@ -50,10 +50,55 @@ pub mod fuzzing {
         let paths = Paths::new(prefix, closure)?;
         binary::rewrite(bytes, &paths, &mut Report::default())
     }
+
+    /// The paths for a relocation into `prefix`, or for renaming the store
+    /// directory to it when `rename`.
+    fn paths(prefix: &Path, closure: &[StoreObject], rename: bool) -> io::Result<Paths> {
+        if rename {
+            Paths::store(prefix, closure)
+        } else {
+            Paths::new(prefix, closure)
+        }
+    }
+
+    /// Rewrite store references in a zsh wordcode dump (`.zwc`) in place,
+    /// whatever its leading bytes, as relocation does once it recognizes
+    /// one. Returns whether any changed, or `None` if it is not a dump.
+    pub fn zsh_wordcode(
+        prefix: &Path,
+        closure: &[StoreObject],
+        rename: bool,
+        bytes: &mut [u8],
+    ) -> io::Result<Option<bool>> {
+        let paths = paths(prefix, closure, rename)?;
+        binary::zsh::rewrite(bytes, |text| paths.rewrite(text))
+    }
+
+    /// A dump's bytes with zsh's tokens read back as text, and the same
+    /// rewritten as a whole by the plain reference scan: what a rewrite of
+    /// every reference in the dump must give.
+    pub fn zsh_detokenized(
+        prefix: &Path,
+        closure: &[StoreObject],
+        rename: bool,
+        bytes: &[u8],
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let paths = paths(prefix, closure, rename)?;
+        let text = binary::zsh::detokenized(bytes);
+        let mut rewritten = text.clone();
+        paths.rewrite(&mut rewritten)?;
+        Ok((text, rewritten))
+    }
+
+    /// The ranges of a zsh wordcode dump that no rewrite may change: its
+    /// preludes, header words and instructions.
+    pub fn zsh_instructions(bytes: &[u8]) -> io::Result<Vec<std::ops::Range<usize>>> {
+        binary::zsh::instructions(bytes)
+    }
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 12;
+pub const TRANSFORM_VERSION: u32 = 14;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,6 +132,8 @@ pub struct Report {
     pub python_source_hashes_changed: usize,
     pub macho_files_signed: usize,
     pub archives_changed: usize,
+    /// zsh wordcode (`.zwc`) from `zcompile`.
+    pub zsh_wordcode_changed: usize,
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.
@@ -151,7 +198,10 @@ impl Report {
 ///
 /// Both directories must already exist, be empty, private (0700), user-owned
 /// and exclusively held by the caller. Use a short, stable absolute prefix
-/// such as `$HOME/.p`. No fallback to shared locations is attempted.
+/// such as `$HOME/.p`. No fallback to shared locations is attempted. On
+/// macOS, relocation removes any ACL from the output directory and from
+/// everything it creates there, which could otherwise inherit entries
+/// granting access its modes do not show.
 ///
 /// The prefix may contain the Unicode characters [has_safe_prefix_chars]
 /// accepts. Its bytes replace store references verbatim, including in text
@@ -259,19 +309,23 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     tree::remove(path)
 }
 
-/// On Linux, verify an existing private prefix against an independently verified,
-/// immutable verbatim store. Returns the same report as [relocate] without
-/// creating files, signing images or trusting a previously stored report.
+/// On Linux and macOS, verify an existing private prefix against an
+/// independently verified, immutable verbatim store. Returns the same report
+/// as [relocate] without creating or changing files in the prefix or
+/// trusting a previously stored report.
 ///
 /// Hold exclusive access to both trees and keep the result immutable while
 /// using it. The caller authenticates the complete ordered closure and its
 /// source trees, and ensures stable, trusted mounts. Checks every alias,
 /// directory entry, link target, file mode and byte against the transformation
-/// for this exact prefix. Requires Linux statx mount IDs and inspectable
+/// for this exact prefix. On macOS each image that relocation signs is signed
+/// again as a private copy, which ad hoc signing reproduces byte for byte.
+/// Requires Linux statx mount IDs or macOS device numbers, and inspectable
 /// extended attributes. Nested mounts, additional links to files, extended
-/// attributes and images requiring ad hoc signing are rejected. This includes
-/// automatically assigned SELinux labels, which a NAR cannot authenticate.
-/// Use fresh [relocate] into a separate empty prefix on unsupported hosts.
+/// attributes, macOS ACLs and macOS file flags are rejected. This includes automatically
+/// assigned SELinux labels and macOS provenance attributes, which a NAR
+/// cannot authenticate: those return [io::ErrorKind::Unsupported]. Use fresh
+/// [relocate] into a separate empty prefix on unsupported hosts.
 pub fn verify_relocated(
     extracted: &Path,
     prefix: &Path,
@@ -280,6 +334,29 @@ pub fn verify_relocated(
     let paths = paths::Paths::new(prefix, closure)?;
     let existing = tree::Existing::open(prefix, &paths)?;
     walk_store(extracted, prefix, prefix, &paths, closure, Some(existing))
+}
+
+/// Like [verify_relocated], reading each object from its own tree as for
+/// [relocate_trees]. Verifies a prefix that [relocate_trees] wrote.
+pub fn verify_relocated_trees(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+) -> io::Result<Report> {
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    let paths = paths::Paths::new(prefix, &closure)?;
+    let existing = tree::Existing::open(prefix, &paths)?;
+    let mut sources = Vec::with_capacity(objects.len());
+    for (source, tree) in objects {
+        let tree = tree.canonicalize()?;
+        check_overlap(&tree, prefix, prefix)?;
+        if tree.starts_with(prefix) {
+            return Err(invalid("relocation contains its source tree"));
+        }
+        sources.push((source, tree));
+    }
+    let mut state = tree::CopyState::default();
+    state.existing = Some(existing);
+    copy_all(&sources, &paths, prefix, state)
 }
 
 fn walk_store(
@@ -452,7 +529,18 @@ fn copy_all(
     mut state: tree::CopyState,
 ) -> io::Result<Report> {
     state.report.transform_version = TRANSFORM_VERSION;
+    // The caller checked that the output is private.
+    #[cfg(target_os = "macos")]
+    {
+        state.stage = output.to_owned();
+    }
     let sealing = state.existing.is_none();
+    // Nothing created in the private output inherits an ACL from it. Its
+    // contents are cleared again when sealed.
+    #[cfg(target_os = "macos")]
+    if sealing {
+        tree::clear_acl(output)?;
+    }
     for (source, input) in sources {
         #[cfg(target_os = "linux")]
         if let Some(linkable) = &state.linkable {
@@ -474,13 +562,16 @@ fn copy_all(
         });
     }
     state.report.dangling = paths.dangling();
-    let report = state.finish(output)?;
-    if sealing {
-        for object in &report.objects {
-            tree::seal(&output.join(object.path.file_name().unwrap()))?;
+    // Seal before the device cache flush, which then covers the sealed
+    // modes and cleared ACLs too.
+    state.finish(output, |report| {
+        if sealing {
+            for object in &report.objects {
+                tree::seal(&output.join(object.path.file_name().unwrap()))?;
+            }
         }
-    }
-    Ok(report)
+        Ok(())
+    })
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

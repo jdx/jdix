@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt as _;
 fn selects_and_stages_a_shell_with_a_local_source() {
     let (_, cache, path, nar) = local_app(b"not executable shell code");
     let snapshot = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
-    let system = format!("{}-linux", std::env::consts::ARCH);
+    let system = format!("{}-{}", std::env::consts::ARCH, super::OS);
     let shell = installable_closure(
         r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}"#,
         &snapshot,
@@ -393,7 +393,16 @@ fn a_shell_plan_rejects_what_it_cannot_build_before_anything_runs() {
             "() { :; }",
             "shell startup variable BASH_FUNC_x%%",
         ),
-        ("passAsFile", "shellHook", "passAsFile for shellHook"),
+        // macOS development commands stage no attribute files at all.
+        (
+            "passAsFile",
+            "shellHook",
+            if cfg!(target_os = "macos") {
+                "passAsFile"
+            } else {
+                "passAsFile for shellHook"
+            },
+        ),
     ] {
         let mut shell = closure();
         let env = &mut shell.derivations.get_mut(ROOT_DRV).unwrap().json["env"];
@@ -517,9 +526,12 @@ fn a_recorded_shell_fetches_an_uncached_input_then_restores_offline() {
 }
 
 #[test]
-#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"
+)]
 fn a_shell_builds_an_uncached_input_in_the_sandbox_and_replays_it() {
-    let shell_bytes = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let shell_bytes = super::build_shell();
     let mut cache = FakeCache::new();
     populate(&mut cache, &shell_bytes, &[BUSYBOX, BUILDER, STDENV, src()]);
     let shell = closure();

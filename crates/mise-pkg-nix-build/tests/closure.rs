@@ -1,10 +1,10 @@
 //! Substitute or build a synthetic flake closure against a fake, signed
-//! binary cache. The submodules and BusyBox cases are Linux only; macOS runs
-//! the planning cases and builds `src = self` under Seatbelt.
+//! binary cache. The submodules and most BusyBox cases are Linux only. macOS
+//! runs the planning cases, builds `src = self` under Seatbelt, and builds
+//! and replays recorded packages and development shell inputs there.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
 
-#[cfg(target_os = "linux")]
 #[path = "closure/develop.rs"]
 mod develop;
 #[cfg(target_os = "linux")]
@@ -34,7 +34,6 @@ mod multi;
 #[cfg(target_os = "linux")]
 #[path = "closure/program.rs"]
 mod program;
-#[cfg(target_os = "linux")]
 #[path = "closure/replay.rs"]
 mod replay;
 #[cfg(target_os = "linux")]
@@ -263,7 +262,7 @@ fn populate(cache: &mut FakeCache, shell: &[u8], wanted: &[&str]) {
     if has(BUSYBOX) {
         let mut bin = vec![("sh", Node::File(shell.to_vec(), true))];
         for applet in ["mkdir", "chmod"] {
-            bin.push((applet, Node::Link("sh")));
+            bin.push((applet, applet_node(applet)));
         }
         cache.add(BUSYBOX, Node::Dir(vec![("bin", Node::Dir(bin))]), &[]);
     }
@@ -1089,16 +1088,35 @@ fn src_self_binds_the_verified_root_without_a_cache_request() {
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
 }
 
+/// A BusyBox applet on Linux. macOS has no multi-call shell, so use a signed
+/// copy of the host's tool, which also needs only libSystem.
+fn applet_node(name: &str) -> Node {
+    if cfg!(target_os = "linux") {
+        return Node::Link("sh");
+    }
+    static TOOLS: LazyLock<BTreeMap<&str, Vec<u8>>> = LazyLock::new(|| {
+        ["mkdir", "chmod"]
+            .map(|name| (name, signed_copy(&format!("/bin/{name}"))))
+            .into()
+    });
+    Node::File(TOOLS[name].clone(), true)
+}
+
 /// A trusted shell for the sandbox: a static BusyBox on Linux, and on macOS
-/// a copy of the host's `dash`, which needs only libSystem. macOS kills a
-/// copied platform binary at exec unless it is signed again.
+/// a signed copy of the host's `dash`, which needs only libSystem.
 fn build_shell() -> Vec<u8> {
     if cfg!(target_os = "linux") {
         return fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     }
+    signed_copy("/bin/dash")
+}
+
+/// Copy a host program and sign it ad hoc. macOS kills a copied platform
+/// binary at exec unless it is signed again.
+fn signed_copy(source: &str) -> Vec<u8> {
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("sh");
-    fs::write(&path, fs::read("/bin/dash").unwrap()).unwrap();
+    let path = tmp.path().join("tool");
+    fs::write(&path, fs::read(source).unwrap()).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let signed = std::process::Command::new("/usr/bin/codesign")
         .env_clear()

@@ -59,7 +59,12 @@ pub(super) fn capture(store: &File, name: &str, size: u64) -> io::Result<Nodes> 
         remove: false,
         remaining: MAX_NODES - 1,
     };
-    scan.visit(store, OsStr::new(name), 0, store_stamp(store)?)?;
+    scan.visit(
+        &mut store.try_clone()?,
+        OsStr::new(name),
+        0,
+        store_stamp(store)?,
+    )?;
     Ok(scan.nodes)
 }
 
@@ -70,7 +75,12 @@ pub(super) fn purge(store: &File, name: &str, size: u64, nodes: Nodes) -> io::Re
         remove: true,
         remaining: MAX_NODES - 1,
     };
-    pass.visit(store, OsStr::new(name), 0, store_stamp(store)?)
+    pass.visit(
+        &mut store.try_clone()?,
+        OsStr::new(name),
+        0,
+        store_stamp(store)?,
+    )
 }
 
 fn open_child(
@@ -109,7 +119,7 @@ struct Walk {
 impl Walk {
     fn visit(
         &mut self,
-        parent: &File,
+        parent: &mut File,
         name: &OsStr,
         depth: usize,
         ancestry: Stamp,
@@ -117,12 +127,12 @@ impl Walk {
         if depth > MAX_DEPTH {
             return Err(invalid("reclamation tree exceeds limits"));
         }
-        let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let stat = statat(&*parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if stat.st_uid != rustix::process::geteuid().as_raw() {
             return Err(invalid("unexpected reclamation owner"));
         }
         #[cfg(target_os = "macos")]
-        if stat.st_dev != fstat(parent)?.st_dev {
+        if stat.st_dev != fstat(&*parent)?.st_dev {
             return Err(invalid("unexpected reclamation device"));
         }
         // Only the root changes name on detach.
@@ -140,7 +150,7 @@ impl Walk {
                 }
                 hash.update(b"d");
                 directory = Some(open_child(
-                    parent,
+                    &*parent,
                     name,
                     OFlags::RDONLY | OFlags::DIRECTORY,
                     &stat,
@@ -149,7 +159,7 @@ impl Walk {
             FileType::RegularFile => {
                 hash.update(b"f");
                 hash.update(stat.st_mode.to_be_bytes());
-                let file = open_child(parent, name, OFlags::RDONLY | OFlags::NONBLOCK, &stat)?;
+                let file = open_child(&*parent, name, OFlags::RDONLY | OFlags::NONBLOCK, &stat)?;
                 let bytes = io::copy(&mut file.take(self.bytes + 1), &mut HashWriter(&mut hash))?;
                 self.bytes = self
                     .bytes
@@ -160,11 +170,11 @@ impl Walk {
                 hash.update(b"l");
                 #[cfg(target_os = "linux")]
                 let target = {
-                    let link = open_child(parent, name, OFlags::PATH, &stat)?;
+                    let link = open_child(&*parent, name, OFlags::PATH, &stat)?;
                     readlinkat(&link, "", Vec::new())?
                 };
                 #[cfg(target_os = "macos")]
-                let target = readlinkat(parent, name, Vec::new())?;
+                let target = readlinkat(&*parent, name, Vec::new())?;
                 hash.update(target.as_bytes());
             }
             _ => return Err(invalid("unexpected detached node")),
@@ -182,25 +192,26 @@ impl Walk {
             if self.remove {
                 fchmod(&dir, Mode::RWXU)?;
             }
-            self.children(&dir, depth, id)?;
+            // Hold only the directory being walked, whatever the depth.
+            crate::dirs::within(parent, dir, |dir| self.children(dir, depth, id))?;
             flags = AtFlags::REMOVEDIR;
         }
         if self.remove {
-            let current = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let current = statat(&*parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
             if (stat.st_dev, stat.st_ino) != (current.st_dev, current.st_ino) {
                 return Err(invalid("detached entry replaced before unlink"));
             }
-            unlinkat(parent, name, flags)?;
+            unlinkat(&*parent, name, flags)?;
             #[cfg(test)]
             super::INTERRUPT.get()("unlinked")?;
         }
         Ok(())
     }
 
-    fn children(&mut self, dir: &File, depth: usize, id: Stamp) -> io::Result<()> {
+    fn children(&mut self, dir: &mut File, depth: usize, id: Stamp) -> io::Result<()> {
         // Finish enumeration before unlinking any child of this directory.
         let mut names = Vec::new();
-        for entry in Dir::read_from(dir)? {
+        for entry in Dir::read_from(&*dir)? {
             let entry = entry?;
             let name = entry.file_name().to_bytes();
             if matches!(name, b"." | b"..") {
@@ -230,4 +241,25 @@ fn remount_can_renumber_devices_but_not_replace_inodes() -> io::Result<()> {
     stat.st_ino ^= 1;
     assert_ne!(stamp(&stat), expected);
     Ok(())
+}
+
+#[test]
+fn walks_deep_trees_with_few_descriptors() {
+    // Detached trees are NAR trees, at most 64 levels deep. Fewer
+    // descriptors than levels still suffice.
+    if !crate::dirs::with_descriptor_limit(32) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let store = tempfile::tempdir().unwrap();
+    let mut dir = crate::dirs::nest(&store.path().join("x"), 60);
+    // Stored directories are sealed, or unsealed by an interrupted purge.
+    while dir != store.path() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir.pop();
+    }
+    let held = File::open(store.path()).unwrap();
+    let nodes = capture(&held, "x", 1 << 20).unwrap();
+    purge(&held, "x", 1 << 20, nodes).unwrap();
+    assert!(!store.path().join("x").exists());
 }

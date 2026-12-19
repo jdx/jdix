@@ -22,13 +22,14 @@ const PIECES: &[&[u8]] = &[
     b"\xff",
 ];
 
-/// Leading bytes that select the archive, ELF and Mach-O checks.
+/// Leading bytes that select the archive, ELF, Mach-O and zsh wordcode checks.
 const MAGIC: &[&[u8]] = &[
     b"!<arch>\n",
     b"!<thin>\n",
     b"\x7fELF\x02\x01\x01\0",
     b"\xcf\xfa\xed\xfe",
     b"\xca\xfe\xba\xbe",
+    b"\x07\x06\x05\x04",
 ];
 
 #[derive(Clone, Debug)]

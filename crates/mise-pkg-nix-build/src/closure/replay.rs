@@ -1,8 +1,8 @@
 //! Offline reuse of an explicitly authorized local build.
 use super::{Body, Transport, execute::Realization};
 use crate::{
-    AppProgram, BuildCache, BuildError, ClosurePlan, ClosureReport, DevShellPlan, FetchedOutput,
-    LocalBuild, LocalFlake, PublicGoProxy, ResolvedInstallable, SandboxedProgram,
+    BuildCache, BuildError, ClosurePlan, ClosureReport, DevShellPlan, FetchedOutput, LocalBuild,
+    LocalFlake, PublicGoProxy,
 };
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -54,7 +54,10 @@ fn with_fetched<'a>(mut sources: Fetched<'a>, fetched: &Fetched<'a>) -> Fetched<
 // Bound the complete wire format, including JSON escaping and local records.
 const LIMIT: usize = 16 * 1024 * 1024;
 
+// Vendoring runs the signed Go toolchain in the Linux program sandbox.
+#[cfg(target_os = "linux")]
 mod go_vendor;
+#[cfg(target_os = "linux")]
 pub use go_vendor::GoVendorPackage;
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -97,16 +100,22 @@ pub struct RecordedPlan {
 pub struct LocalPackage {
     plan: ClosurePlan,
     result: Realization,
+    // The selection an app must match. Only Linux runs apps from here.
+    #[cfg(target_os = "linux")]
     attribute: String,
+    #[cfg(target_os = "linux")]
     drv: String,
 }
 
 impl LocalPackage {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn new(plan: ClosurePlan, result: Realization, inputs: &Inputs) -> Self {
         Self {
             plan,
             result,
+            #[cfg(target_os = "linux")]
             attribute: inputs.attribute.clone(),
+            #[cfg(target_os = "linux")]
             drv: inputs.drv.clone(),
         }
     }
@@ -124,15 +133,16 @@ impl LocalPackage {
         )
     }
 
+    #[cfg(target_os = "linux")]
     /// Select a program without relocation or execution. Supply the same
     /// independently authenticated app resolution used for planning or
     /// replay. The receipt authenticates the output, never the command.
     /// The caller must authorize the current program and its arguments.
     pub fn sandboxed_app(
         self,
-        resolved: &ResolvedInstallable,
-    ) -> Result<SandboxedProgram, BuildError> {
-        let app = AppProgram::new(resolved)?;
+        resolved: &crate::ResolvedInstallable,
+    ) -> Result<crate::SandboxedProgram, BuildError> {
+        let app = crate::AppProgram::new(resolved)?;
         if resolved.closure.attribute != self.attribute
             || resolved.closure.drv_path != self.drv
             || app.output() != self.plan.output
@@ -140,7 +150,7 @@ impl LocalPackage {
         {
             return Err(Invalid("local package does not match selected app".into()));
         }
-        SandboxedProgram::local(&app, self.result.closure)
+        crate::SandboxedProgram::local(&app, self.result.closure)
     }
 }
 
@@ -495,8 +505,13 @@ impl RecordedPlan {
             None if target == Target::DevShell => {
                 root.plan_dev_shell(closure, client, directories, fetch)?
             }
+            #[cfg(target_os = "linux")]
             None if matches!(target, Target::GoVendor { .. }) => {
                 target.plan_with_vendor(root, closure, client, directories, fetch)?
+            }
+            #[cfg(not(target_os = "linux"))]
+            None if matches!(target, Target::GoVendor { .. }) => {
+                return Err(Unsupported("vendored Go modules require Linux".into()));
             }
             None => root.plan(
                 closure,

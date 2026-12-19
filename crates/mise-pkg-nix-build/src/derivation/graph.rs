@@ -22,15 +22,15 @@ pub struct BuildCache {
     fixed: BTreeMap<PathBuf, (LocalObject, FixedSource)>,
     // A fresh recorded execution needs the raw hash of every builder output,
     // including copies superseded by signed objects in the final report.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) recording: Option<Vec<crate::LocalBuild>>,
     // The records of each recorded build, so a later recorded execution
     // that reuses the directory can list it in its own receipt.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     records: BTreeMap<PathBuf, Vec<crate::LocalBuild>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl BuildCache {
     pub(crate) fn recording() -> Self {
         Self {
@@ -551,7 +551,7 @@ impl BuildGraph {
 
     // Only the authenticated receipt reader can reach this path. Recompute
     // each recipe with the same graph walk, with no executor or fetcher.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn replay(
         &self,
         records: &[crate::LocalBuild],
@@ -565,7 +565,7 @@ impl BuildGraph {
     }
 
     /// Like [Self::replay], returning every node's outputs in [Self::order].
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn replay_each(
         &self,
         records: &[crate::LocalBuild],
@@ -690,7 +690,7 @@ impl BuildGraph {
                     plan.keep(node.kept.clone(), &pool)?;
                     let outputs = if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
                         let outputs = Self::reuse(&plan, expected)?;
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         if let Some(records) = &mut cache.recording {
                             // A receipt must list every build of its graph.
                             let earlier = cache.records.get(&plan.directory).ok_or_else(|| {
@@ -704,7 +704,7 @@ impl BuildGraph {
                     } else {
                         let directory = plan.directory.clone();
                         let result = execute(plan)?;
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         if let Some(records) = &mut cache.recording {
                             // keep() always leaves at least one effective output.
                             let (_, first) = result

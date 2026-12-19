@@ -26,7 +26,6 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
 mod develop;
-#[cfg(target_os = "linux")]
 mod develop_local;
 #[cfg(target_os = "linux")]
 mod ifd;
@@ -433,7 +432,6 @@ fn main() {
         "root-nar" => root_nar(rest),
         "realize" => realize::realize(rest),
         "develop" => develop::develop(rest),
-        #[cfg(target_os = "linux")]
         "develop-local" => develop_local::develop(rest),
         _ => panic!("unknown subcommand {command}"),
     };
