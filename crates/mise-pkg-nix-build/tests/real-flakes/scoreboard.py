@@ -1226,10 +1226,6 @@ def cold_cache(ctx, pid, prime_dirs, out):
     Returns (cache directory, public key, summary)."""
     root = prime_dirs.base.parent
     cache, keys = root / "k", root / "keys"
-    for path in (cache, keys):
-        h.clear(path)
-    (cache / h.TRACE).mkdir(parents=True)
-    keys.mkdir(mode=0o700)
     project = ctx.data / "git" / pid
     nix = Nix(ctx.data, ctx.system, ifd=True, settings={"substituters": ""},
               mounts=["--bind", str(cache), COLD_CACHE, "--ro-bind", str(keys), "/keys"])
@@ -1240,9 +1236,16 @@ def cold_cache(ctx, pid, prime_dirs, out):
                                    out / f"cache.{label}.err", PHASE_TIMEOUT)
         summary[f"{label}_seconds"] = seconds
         if rc:
+            # A timeout keeps its exit status, so the report lists it.
+            summary["exit"] = rc
             raise RuntimeError(f"{label}: {tail(out / f'cache.{label}.err', 1500)}")
 
+    result = None
     try:
+        for path in (cache, keys):
+            h.clear(path)
+        (cache / h.TRACE).mkdir(parents=True)
+        keys.mkdir(mode=0o700)
         run("paths", ["path-info", "--json", "--all", "--sigs"])
         infos = list(path_infos(json.loads((out / "cache.paths.out").read_text())))
         unsigned = sorted(path for path, info in infos if not info.get("ca") and not any(
@@ -1255,11 +1258,16 @@ def cold_cache(ctx, pid, prime_dirs, out):
         if unsigned:
             run("sign", ["store", "sign", "--key-file", "/keys/secret", *unsigned])
         run("copy", ["copy", "--all", "--to", f"file://{COLD_CACHE}?compression=zstd"])
+        result = cache, public, dict(summary, status="ok")
     except (RuntimeError, OSError, ValueError) as error:
-        return None, None, dict(summary, status="error", stage="cache", error=str(error))
-    finally:
+        result = None, None, dict(summary, status="error", stage="cache", error=str(error))
+    # The signing key goes whatever happened; if it cannot, the cache is
+    # not used.
+    try:
         h.clear(keys)
-    return cache, public, dict(summary, status="ok")
+    except OSError as error:
+        result = None, None, dict(summary, status="error", stage="cache", error=f"removing the prime key: {error}")
+    return result
 
 
 def nix_smoke(store_nix, program, args):
@@ -1443,6 +1451,8 @@ def nix_project(ctx, pid, compared):
         directory, public, prime["cache"] = cold_cache(ctx, pid, prime_dirs, out_root)
         if directory is None:
             prime.update(status="error", stage="cache", error=prime["cache"]["error"])
+            if "exit" in prime["cache"]:
+                prime["exit"] = prime["cache"]["exit"]
         cache = (directory, public)
     results = {}
     for selection, row in chosen:
@@ -1766,7 +1776,9 @@ def timeouts(row, native, nix):
     for phase in ("cold", "warm"):
         value = (nix or {}).get(phase) or {}
         if value.get("stage") == "timeout" or value.get("exit") == 124:
-            found.append(("nix", phase, PHASE_TIMEOUT // 60))
+            # A prime or cache that ran out of time stopped the cold run.
+            stage = value.get("stage")
+            found.append(("nix", stage if stage in ("prime", "cache", "seed") else phase, PHASE_TIMEOUT // 60))
     return found
 
 
@@ -1783,6 +1795,13 @@ def fmt(value):
     return str(value)
 
 
+def ok_seconds(run):
+    """A run's seconds, only if it succeeded: a failed warm run is not a
+    warm time. Rows that record no status succeeded."""
+    run = run or {}
+    return run.get("seconds") if run.get("status", "ok") == "ok" else None
+
+
 def native_metrics(native, eval_seconds):
     if not native or native.get("offline", {}).get("status") != "ok":
         return {}
@@ -1790,21 +1809,21 @@ def native_metrics(native, eval_seconds):
     if native["command"] == "realize":
         runs = off.get("runs", [])
         cold = runs[0].get("seconds") if runs else None
-        warm = runs[1].get("seconds") if len(runs) > 1 else None
+        warm = ok_seconds(runs[1]) if len(runs) > 1 else None
         plan = runs[0].get("plan", {}) if runs else {}
         planning = runs[0].get("plan_seconds") if runs else None
     else:
-        cold, warm, plan = off.get("seconds"), (off.get("warm") or {}).get("seconds"), off.get("plan", {})
+        cold, warm, plan = off.get("seconds"), ok_seconds(off.get("warm")), off.get("plan", {})
         planning = off.get("plan_seconds")
         # `nix develop --command` times the smoke command too, so a shell's
         # times include it on both sides. Rows from before the smoke was
         # timed have no comparable times.
-        smoke_seconds = ((native.get("smoke") or off.get("smoke") or {}).get("seconds"),
-                         (((off.get("warm") or {}).get("smoke")) or {}).get("seconds"))
-        if None in smoke_seconds or cold is None or warm is None:
-            cold = warm = planning = None
-        else:
-            cold, warm = cold + smoke_seconds[0], warm + smoke_seconds[1]
+        cold_smoke = (native.get("smoke") or off.get("smoke") or {}).get("seconds")
+        warm_smoke = (((off.get("warm") or {}).get("smoke")) or {}).get("seconds")
+        cold = cold + cold_smoke if cold is not None and cold_smoke is not None else None
+        warm = warm + warm_smoke if warm is not None and warm_smoke is not None else None
+        if cold is None:
+            planning = None
     add = (lambda s: round(s + (eval_seconds or 0), 2) if s is not None else None)
     return {"cold": add(cold), "warm": add(warm), "planning": planning, "peak": off.get("peak_rss_mib"),
             "disk": sum(v for v in off.get("disk_mib", {}).values() if isinstance(v, int)) or None,
@@ -1815,7 +1834,7 @@ def nix_metrics(nix):
     if not nix or (nix.get("cold") or {}).get("status") != "ok":
         return {}
     plan = nix.get("plan", {})
-    return {"cold": nix["cold"].get("seconds"), "warm": (nix.get("warm") or {}).get("seconds"),
+    return {"cold": nix["cold"].get("seconds"), "warm": ok_seconds(nix.get("warm") or {"status": None}),
             "peak": nix["cold"].get("peak_rss_mib"), "disk": nix.get("disk_mib"),
             "cached": plan.get("cached"), "builds": plan.get("builds"), "fetches": plan.get("fetches")}
 
