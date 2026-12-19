@@ -625,14 +625,19 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     Ok(url)
 }
 
-// Dotted numbers are literal refs, never compared as versions. Keep
-// symbolic names like HEAD and even abbreviated hexadecimal IDs out.
+// Dotted numbers are literal refs, never compared as versions, and so are
+// maintenance branches such as `2.36-maintenance`. Keep symbolic names
+// like HEAD and even abbreviated hexadecimal IDs out.
 pub(super) fn github_ref(name: &str) -> bool {
     name.len() <= 255
         && (name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
             || name
                 .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            || name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && name
+                    .bytes()
+                    .any(|b| b.is_ascii_lowercase() && !b.is_ascii_hexdigit()))
         && component(name)
         && !name.contains("..")
         && !name.ends_with('.')

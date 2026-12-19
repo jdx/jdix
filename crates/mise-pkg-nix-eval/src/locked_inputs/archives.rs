@@ -2,7 +2,9 @@ use super::source::{component, github_owner, revision, sha256_sri};
 use super::{Error, Forge, Source, wire};
 
 const GH: &str = "https://github.com/";
-const HUB: &str = "https://api.flakehub.com/f/pinned/DeterminateSystems/nixpkgs-weekly/";
+const HUB: &str = "https://api.flakehub.com/f/pinned/";
+// FlakeHub's own nixpkgs channel, which a bare `nixpkgs` may name.
+const WEEKLY: (&str, &str) = ("DeterminateSystems", "nixpkgs-weekly");
 
 fn github(path: &str) -> Option<(&str, &str, &str)> {
     let (owner, path) = path.split_once('/')?;
@@ -12,21 +14,49 @@ fn github(path: &str) -> Option<(&str, &str, &str)> {
         .then_some((owner, repo, rev))
 }
 
-fn hub(path: &str, count: u64, rev: &str) -> bool {
-    let Some(key) = path
-        .strip_prefix(&format!("0.1.{count}%2Brev-{rev}/"))
-        .and_then(|rest| rest.strip_suffix("/source.tar.gz"))
-    else {
-        return false;
+/// A pinned FlakeHub release, `ORG/PROJECT/VERSION/UUID/source.tar.gz`,
+/// optionally with the `?rev=REV&revCount=N` query Nix adds to some
+/// locks. Return the organization and project.
+fn hub<'a>(path: &'a str, count: u64, rev: &str) -> Option<(&'a str, &'a str)> {
+    let (path, query) = match path.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path, None),
     };
-    key.len() == 36
+    if query.is_some_and(|query| query != format!("rev={rev}&revCount={count}")) {
+        return None;
+    }
+    let mut parts = path.split('/');
+    let (org, project, version, key) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next()? != "source.tar.gz" || parts.next().is_some() {
+        return None;
+    }
+    // Versions are SemVer with an encoded `+`. A `+rev-` build names
+    // the locked commit.
+    let (release, build) = match version.split_once("%2B") {
+        Some((release, build)) => (release, Some(build)),
+        None => (version, None),
+    };
+    let semver = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 128
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    };
+    let valid = github_owner(org)
+        && component(project)
+        && project.len() <= 100
+        && semver(release)
+        && build.is_none_or(|build| build.strip_prefix("rev-") == Some(rev))
+        && key.len() == 36
         && key.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 8 | 13 | 18 | 23) {
                 b == b'-'
             } else {
                 b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
             }
-        })
+        });
+    valid.then_some((org, project))
 }
 
 pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
@@ -55,16 +85,18 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     } else if let Some(path) = url.strip_prefix(HUB) {
         let count = number("revCount")?;
         let rev = text("rev")?;
-        if attrs.len() != 6 || count == 0 || !revision(rev) || !hub(path, count, rev) {
+        if attrs.len() != 6 || count == 0 || !revision(rev) {
             return Err(unsupported());
         }
-        (
-            Forge::FlakeHub,
-            "DeterminateSystems",
-            path,
-            rev,
-            Some(count),
-        )
+        let (org, project) = hub(path, count, rev).ok_or_else(unsupported)?;
+        let release = &path[org.len() + 1..];
+        // The weekly nixpkgs builds name their revision and count.
+        if (org, project) == WEEKLY
+            && !release.starts_with(&format!("{project}/0.1.{count}%2Brev-{rev}/"))
+        {
+            return Err(unsupported());
+        }
+        (Forge::FlakeHub, org, release, rev, Some(count))
     } else {
         return super::release::source(id, attrs);
     };
@@ -101,11 +133,36 @@ pub(super) fn declaration(
                     return Ok(expected);
                 }
             }
-            (Forge::FlakeHub, Some("indirect")) if text("id") == Some("nixpkgs") => {
+            (Forge::FlakeHub, Some("indirect"))
+                if text("id") == Some("nixpkgs")
+                    && source.repo.starts_with(&format!("{}/", WEEKLY.1))
+                    && source.owner == WEEKLY.0 =>
+            {
                 return Ok("nixpkgs".into());
+            }
+            // The declared version range resolved to the locked release.
+            // Only the lock pins it, as in Nix.
+            (Forge::FlakeHub, Some("tarball")) => {
+                let (project, _) = source.repo.split_once('/').ok_or(Error::InvalidLock)?;
+                let prefix = format!("https://flakehub.com/f/{}/{project}/", source.owner);
+                if let Some(url) = text("url")
+                    && url.strip_prefix(&prefix).is_some_and(version_range)
+                {
+                    return Ok(url.into());
+                }
             }
             _ => {}
         }
     }
     Err(Error::InvalidSource(id.into()))
+}
+
+// A FlakeHub version requirement such as `0`, `0.1`, `*` or `1.tar.gz`.
+fn version_range(range: &str) -> bool {
+    let range = range.strip_suffix(".tar.gz").unwrap_or(range);
+    !range.is_empty()
+        && range.len() <= 64
+        && range
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'*' | b'-' | b'+'))
 }

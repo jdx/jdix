@@ -290,6 +290,8 @@ fn github_names_match_exactly_without_changing_the_pin() {
         "nixos-26.05",
         "24.05",
         "2.6.0",
+        // NixOS/nix maintenance branches.
+        "2.36-maintenance",
     ] {
         let mut named = lock();
         named["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
@@ -356,6 +358,7 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
         REV,
         ".hidden",
         "1234567",
+        "1deadbeef-cafe",
         ".24",
         "24.",
         "24..05",

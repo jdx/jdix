@@ -31,6 +31,8 @@ fn release(url: &str) -> Option<Release<'_>> {
     // the series in the directory and in the channel name before .BUILD.
     let (channel, (series, build)) = if let Some(v) = stem.strip_prefix("nixos/unstable/nixos-") {
         ("nixos-unstable", v.split_once("pre")?)
+    } else if let Some(v) = stem.strip_prefix("nixos/unstable-small/nixos-") {
+        ("nixos-unstable-small", v.split_once("pre")?)
     } else if let Some(v) = stem.strip_prefix("nixpkgs/nixpkgs-") {
         ("nixpkgs-unstable", v.split_once("pre")?)
     } else {
@@ -111,11 +113,12 @@ pub(super) fn declaration(
     match text("type") {
         Some("tarball") if original.len() == 2 => {
             let (_, file) = source.repo.rsplit_once('/').ok_or(Error::InvalidLock)?;
-            let url = format!("https://channels.nixos.org/{channel}/{file}");
-            if text("url") != Some(url.as_str()) {
-                return Err(Error::InvalidSource(id.into()));
-            }
-            Ok(url)
+            // nixos.org/channels redirects to the same channel.
+            ["https://channels.nixos.org", "https://nixos.org/channels"]
+                .into_iter()
+                .map(|origin| format!("{origin}/{channel}/{file}"))
+                .find(|url| text("url") == Some(url.as_str()))
+                .ok_or_else(|| Error::InvalidSource(id.into()))
         }
         Some("indirect")
             if original.len() == 3
