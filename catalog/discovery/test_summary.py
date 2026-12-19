@@ -17,15 +17,15 @@ class Summary(unittest.TestCase):
                     "e.x86_64-linux": "http_502"}
         text = summary.discovery(result, {"a.x86_64-linux"}, outcomes, {"a.x86_64-linux"}, set())
         self.assertIn("Signed jobs for native verification: **1** (1 offered now, 0 deferred)", text)
-        self.assertIn("| `closure\\_limit` | 1 | held: closure has more than 48 objects |", text)
+        self.assertIn("| `closure_limit` | 1 | held: closure has more than 48 objects |", text)
         self.assertIn("retry once: transient network error", text)
         for outcome in ("http_403", "http_502", "unsuccessful_build", "finished_build_failure"):
             self.assertTrue(summary.describe(outcome).startswith("retry once"), outcome)
         self.assertTrue(summary.describe("request_budget_hydra.nixos.org").startswith("retry: request budget"))
         self.assertEqual(summary.describe("http_404"), "held: no Hydra job or cache entry")
-        self.assertIn("- c.aarch64-darwin: `http\\_404`\n", text)
-        self.assertIn("- d.x86\\_64-linux: `transport\\_failure\\_hydra.nixos.org` (retries on the next run)", text)
-        self.assertIn("- e.x86\\_64-linux: `http\\_502` (held after its retry)", text)
+        self.assertIn("- c.aarch64-darwin: `http_404`\n", text)
+        self.assertIn("- d.x86\\_64-linux: `transport_failure_hydra.nixos.org` (retries on the next run)", text)
+        self.assertIn("- e.x86\\_64-linux: `http_502` (held after its retry)", text)
         self.assertNotIn("- a.x86_64-linux", text)
 
     def test_native_lists_failures_with_escaped_diagnostics(self):
@@ -43,8 +43,17 @@ class Summary(unittest.TestCase):
                 (evidence / f"{name}.json").write_text(json.dumps(value))
             text = summary.native(evidence)
             self.assertIn("**1 of 2 passed**, 0 blocked", text)
-            self.assertIn("| bad\\|tool | 1 | `script\\_entry\\_point` | 2 |", text)
+            self.assertIn("| bad\\|tool | 1 | `script_entry_point` | 2 |", text)
             self.assertIn("Error: \\<b\\>found a script\\</b\\> \\`x\\`", text)
+            # Code spans keep labels literal: no backslashes, pipes escaped
+            # for the table, and a longer fence around backticks.
+            self.assertEqual(summary.code("a_b"), "`a_b`")
+            self.assertEqual(summary.code("a|b"), "`a\\|b`")
+            self.assertEqual(summary.code("x`y"), "``x`y``")
+            self.assertEqual(summary.code("`y"), "`` `y ``")
+            replay = summary.discovery(dict(verification_only=True), {"a"}, {}, {"a"}, set())
+            self.assertNotIn("Sweep complete", replay)
+            self.assertNotIn("Held in total", replay)
             self.assertNotIn("\n`x`", text)
             self.assertIn("ok@1", text)
             receipts.pop()

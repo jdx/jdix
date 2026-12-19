@@ -44,6 +44,18 @@ def cell(text, limit=160):
     return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", text)
 
 
+def code(text, limit=160):
+    """A code span. Backslashes show literally inside one, so only a table's
+    pipe is escaped, and the fence outgrows any backtick run in the text."""
+    text = " ".join(str(text).split())
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    text = text.replace("|", "\\|")
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 def describe(outcome):
     # Mirrors the page retry rules in daily_scan.
     if outcome.startswith("request_budget_"):
@@ -60,21 +72,26 @@ def discovery(result, signed, outcomes, offered=(), deferred=()):
     lines = ["## Nix candidate discovery", ""]
     source = result.get("source", {})
     if source:
-        lines.append(f"Release `{cell(source.get('release', '').rsplit('/', 1)[-1])}`, "
+        lines.append(f"Release {code(source.get('release', '').rsplit('/', 1)[-1])}, "
                      f"Hydra evaluation {cell(source.get('evaluation', ''))}.")
-    if result.get("verification_only"):
+    replay = result.get("verification_only")
+    if replay:
         lines.append("This run replayed the deferred native queue and collected nothing new.")
     lines += [
         "",
         f"- Signed jobs for native verification: **{len(signed)}**"
         + (f" ({len(offered)} offered now, {len(deferred)} deferred)" if offered or deferred else ""),
-        f"- Held in total by this sweep: {result.get('held', 0)}",
-        f"- Sweep complete: {'yes' if result.get('complete') else 'no'}",
     ]
+    # A replay does not touch the sweep, so it has no sweep status to show.
+    if not replay:
+        lines += [
+            f"- Held in total by this sweep: {result.get('held', 0)}",
+            f"- Sweep complete: {'yes' if result.get('complete') else 'no'}",
+        ]
     if counts:
         lines += ["", "| Outcome | Jobs | Meaning |", "|---|---:|---|"]
         for outcome, jobs in sorted(counts.items(), key=lambda item: (-len(item[1]), item[0])):
-            lines.append(f"| `{cell(outcome)}` | {len(jobs)} | {describe(outcome)} |")
+            lines.append(f"| {code(outcome)} | {len(jobs)} | {describe(outcome)} |")
         held = sorted(job for job, outcome in outcomes.items() if outcome != "signed_closure")
         if held:
             lines += ["", "<details><summary>Jobs not collected</summary>", ""]
@@ -88,7 +105,7 @@ def discovery(result, signed, outcomes, offered=(), deferred=()):
                     return ""
                 return " (retries on the next run)" if job in retries else " (held after its retry)"
 
-            lines += [f"- {cell(job)}: `{cell(outcomes[job])}`{disposition(job)}" for job in held]
+            lines += [f"- {cell(job)}: {code(outcomes[job])}{disposition(job)}" for job in held]
             lines += ["", "</details>"]
     return "\n".join(lines) + "\n"
 
@@ -112,11 +129,11 @@ def native(evidence):
     if failed:
         lines += ["", "| Reason | Rows | Meaning |", "|---|---:|---|"]
         for label, count in sorted(summary.get("reasons", {}).items(), key=lambda item: (-item[1], item[0])):
-            lines.append(f"| `{cell(label)}` | {count} | {REASONS.get(label, 'failed')} |")
+            lines.append(f"| {code(label)} | {count} | {REASONS.get(label, 'failed')} |")
         lines += ["", "| Tool | Version | Reason | Seconds | Diagnostic |", "|---|---|---|---:|---|"]
         for job, receipt in failed:
             pin = job["resolution"]
-            lines.append(f"| {cell(pin['tool'])} | {cell(pin['version'])} | `{cell(receipt.get('reason', ''))}` "
+            lines.append(f"| {cell(pin['tool'])} | {cell(pin['version'])} | {code(receipt.get('reason', ''))} "
                          f"| {cell(receipt.get('seconds', ''))} | {cell(receipt.get('diagnostic', ''))} |")
     passed = sorted(f"{job['resolution']['tool']}@{job['resolution']['version']}"
                     for job, receipt in zip(jobs, receipts) if receipt["passed"])

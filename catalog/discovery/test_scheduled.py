@@ -225,7 +225,7 @@ class Checkpoints(unittest.TestCase):
                 text = job_summary.read_text()
                 # The first page's repaired job also counts as collected.
                 collected = calls + (outcome == "signed_closure")
-                self.assertIn(f"| `{outcome.replace('_', chr(92) + '_')}` | {collected} |", text)
+                self.assertIn(f"| `{outcome}` | {collected} |", text)
                 self.assertNotIn("- repaired:", text)
                 self.assertNotIn("summary", "".join(p.name for p in root.rglob("*")))
                 checkpoint = json.loads((root / "checkpoint.json").read_bytes())
