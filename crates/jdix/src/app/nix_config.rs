@@ -43,21 +43,43 @@ fn inert_ps1(value: &str) -> bool {
 /// flake's values must be inert on its own, and so must the joined prompt.
 /// A piece the flake leaves to the user (nix.conf's value, or the inherited
 /// PS1 when no `bash-prompt` is set) joins as unknown text: it can end an
-/// escape the flake starts, but the user's own prompt never makes the
-/// flake's untrusted.
+/// escape the flake starts, it can end in `$` or `\$` (as in `\w\$`), which
+/// the flake text after it must not continue, and it can end in a backslash,
+/// which would make the flake's leading digits a numeric escape. A user prompt that
+/// leaves `$(` or a backquote open is already broken, and is not guarded.
 fn inert_prompts(flake: [Option<&str>; 3], conf: [bool; 3]) -> bool {
     const UNKNOWN: &str = "x";
     let mut composed = String::new();
+    let mut after_unknown = false;
     for (index, (own, from_conf)) in flake.into_iter().zip(conf).enumerate() {
         match own {
             Some(value) if !inert_ps1(value) => return false,
-            Some(value) => composed += value,
+            Some("") => {}
+            Some(value) => {
+                if after_unknown && !continues_nothing(value) {
+                    return false;
+                }
+                composed += value;
+                after_unknown = false;
+            }
             // Without `bash-prompt`, the prefix and suffix wrap the inherited PS1.
-            None if from_conf || index == 1 => composed += UNKNOWN,
+            None if from_conf || index == 1 => {
+                composed += UNKNOWN;
+                after_unknown = true;
+            }
             None => {}
         }
     }
     inert_ps1(&composed)
+}
+
+/// Whether inert text can follow unknown text: after a `$` without forming
+/// `$(`, `${` or `$[`, and after a backslash without forming a numeric
+/// escape. Of the display escapes, only `\W`, a directory's own name, can
+/// start with `(`, `{` or `[`.
+fn continues_nothing(value: &str) -> bool {
+    !(value.starts_with(['(', '{', '[', '0', '1', '2', '3', '4', '5', '6', '7'])
+        || value.starts_with("\\W"))
 }
 
 const CACHES: [&str; 4] = [
@@ -204,5 +226,29 @@ mod tests {
             [false, true, false]
         ));
         assert!(inert_prompts([None, Some("\\w\\$"), None], none));
+    }
+
+    #[test]
+    fn unknown_text_can_end_in_a_dollar() {
+        let none = [false; 3];
+        // The inherited PS1 may be `\w\$`, and `\$(id)` runs `id`.
+        // It may also be `x\4`, and `\44(id)` decodes to `$(id)`.
+        for suffix in ["(id)", "{x@P}", "[1]", "\\W", "4(id)", "0"] {
+            assert!(!inert_prompts([None, None, Some(suffix)], none), "{suffix}");
+            assert!(
+                !inert_prompts([None, Some(suffix), None], [true, false, false]),
+                "{suffix}"
+            );
+        }
+        // An empty value does not separate them.
+        assert!(!inert_prompts(
+            [None, Some(""), Some("(id)")],
+            [true, false, false]
+        ));
+        assert!(inert_prompts([None, None, Some(" (dev)")], none));
+        assert!(inert_prompts([None, None, Some("8 ok")], none));
+        assert!(inert_prompts([None, None, Some("\\[\\e[32m\\]>")], none));
+        // Text the flake sets itself is known: `(` after it is fine.
+        assert!(inert_prompts([None, Some("\\w> "), Some("(dev)")], none));
     }
 }
