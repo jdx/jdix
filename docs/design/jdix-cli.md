@@ -65,8 +65,10 @@ jdx decided the crate layout on 2026-12-19. The crate names are reserved on crat
   `NO_PROXY`, as upstream's downloads do, and passes them in. A bare `host:port` means
   `http://`. The schemes are upstream's: `http://` and `https://` proxies tunnel with
   `CONNECT`, and `socks4://`, `socks4a://`, `socks5://` and `socks5h://` are SOCKS
-  proxies. Credentials in the proxy URL go only to the proxy, as Basic authentication,
-  and are redacted from every message. Every download goes through this client, Git
+  proxies. Credentials in the proxy URL go only to the proxy: as Basic authentication to
+  an `http://` or `https://` proxy, and as RFC 1929 username and password to SOCKS5.
+  SOCKS4 has no password, so a `socks4://` or `socks4a://` URL with credentials is an
+  error. Credentials are redacted from every message. Every download goes through this client, Git
   included: `mise-pkg-nix-build` speaks Git's smart HTTP protocol over the caller's
   transport, and jdix builds gix without network features, using it only for local
   repositories. It is a library crate so mise can share it later.
@@ -549,8 +551,9 @@ jdix develop [installable] [-c|--command cmd args...] [-i|--ignore-environment] 
 
 - Same selection and environment as `print-dev-env`.
 - With `-c`, jdix writes the `print-dev-env` script to a temporary file whose first line
-  removes the file and whose last line is `exec -- 'cmd' 'args'...`, each word
-  single-quoted byte for byte, and runs `bash --noprofile --norc <tmp>` on the host with
+  removes the file and whose last line is `exec -- 'cmd' 'args'...`. Each word is
+  single-quoted, with every `'` inside it written as `'\''`, so Bash reads back exactly
+  the original bytes. jdix runs `bash --noprofile --norc <tmp>` on the host with
   the caller's environment. The command is literal text after everything the script
   sources, so no captured variable and no hook (`set --`, an assignment, `unset`) can
   replace it. The shell hook runs, as upstream: the recorded run printed `hook-ran` and
@@ -887,7 +890,7 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
 | `connect-timeout`, `stalled-download-timeout` | HTTP timeouts. |
-| `access-tokens` | Whitespace-separated `scope=token` entries, as upstream: a scope is a host (`github.com`, port included when given) or a host and path prefix (`github.com/ORG` or `github.com/ORG/REPO`), and a host may appear more than once. For an HTTPS request, `mise-pkg-flake` uses the entry whose host equals the request URL's host exactly and whose path is the longest whole-segment prefix of the request's repository path, and adds the token as an `Authorization` header. Never sent to another host, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14, jdx/jdix#515. |
+| `access-tokens` | Whitespace-separated `scope=token` entries, as upstream: a scope is a host (`github.com`, port included when given) or a host and path prefix (`github.com/ORG` or `github.com/ORG/REPO`), and a host may appear more than once. For an HTTPS request, `mise-pkg-flake` uses the entry whose host equals the request URL's host exactly and whose path is the longest whole-segment prefix of the request's repository path, and sends it in the form the forge expects: for GitHub, `Authorization: Bearer <token>`; for GitLab, a `PAT:<token>` value as `PRIVATE-TOKEN: <token>` and an `OAuth2:<token>` value as `Authorization: Bearer <token>`. Phase 1 sends tokens only to these forges' fetchers, never to a plain `https` tarball URL. Never sent to another host, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14, jdx/jdix#515. |
 | `netrc-file` | Not read in phase 1. A private source fails with the server's status. Gap 14. |
 
 Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` at
