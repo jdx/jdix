@@ -568,6 +568,10 @@ mod tests {
             "empty=\nLibs: -L ${empty} /a -Wl,-rpath,/a\n",
         );
         check(
+            "flag=-L\nempty=\nLibs: ${flag} ${empty} /opt/lib -lx\n",
+            "flag=-L\nempty=\nLibs: ${flag} ${empty} /opt/lib -lx -Wl,-rpath,/opt/lib\n",
+        );
+        check(
             "f=-lx -L\nlibdir=/l\nLibs: ${f} ${libdir}\n",
             "f=-lx -L\nlibdir=/l\nLibs: ${f} ${libdir} -Wl,-rpath,${libdir}\n",
         );
