@@ -17,13 +17,14 @@ use super::{
 use crate::Object;
 use crate::metadata::PREFIX;
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, openat, renameat_with,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, chmodat, fstat, openat, renameat_with,
     statat,
 };
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
@@ -60,31 +61,54 @@ pub(crate) fn recorded(store: &Path, object: &Object) -> io::Result<bool> {
     }
 }
 
+/// Which mount a descriptor's inode is on. Stat of a mount point already
+/// reports the mounted filesystem, so a directory is compared with its
+/// parent. Without mount IDs (before Linux 5.8, or off Linux) the device
+/// number stands in, which misses a bind mount of the same filesystem.
+fn mount(fd: impl AsFd) -> io::Result<(bool, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{StatxFlags, statx};
+        let flags = AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW;
+        match statx(&fd, "", flags, StatxFlags::MNT_ID) {
+            Ok(stat)
+                if StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::MNT_ID) =>
+            {
+                return Ok((true, stat.stx_mnt_id));
+            }
+            Ok(_) | Err(Errno::NOSYS) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok((false, fstat(fd)?.st_dev as u64))
+}
+
 /// Whether any regular file in this installed tree has another link. Walks
 /// without following links, crossing mounts or reading contents.
 pub(crate) fn has_extra_links(store: &Path, object: &Object) -> io::Result<bool> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root = store::open_private(store)?;
-    let mut pending = vec![(None::<Arc<File>>, OsString::from(name(object)?))];
+    let root = Arc::new(store::open_private(store)?);
+    let mut pending = vec![(mount(&*root)?, root, OsString::from(name(object)?))];
     let mut remaining = crate::nar::MAX_NODES;
-    while let Some((parent, entry)) = pending.pop() {
+    while let Some((on, parent, entry)) = pending.pop() {
         remaining = remaining
             .checked_sub(1)
             .ok_or_else(|| invalid("linked tree exceeds limits"))?;
-        let parent = parent.as_deref().unwrap_or(&root);
-        let stat = statat(parent, &entry, AtFlags::SYMLINK_NOFOLLOW)?;
+        let stat = statat(&*parent, &entry, AtFlags::SYMLINK_NOFOLLOW)?;
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::RegularFile if stat.st_nlink != 1 => return Ok(true),
             FileType::Directory => {
-                let child = Arc::new(File::from(openat(parent, &entry, flags, Mode::empty())?));
-                if fstat(&*child)?.st_dev != stat.st_dev {
+                let child = Arc::new(File::from(openat(&*parent, &entry, flags, Mode::empty())?));
+                let mount = mount(&*child)?;
+                if mount != on {
                     return Err(invalid("mount inside a linked tree"));
                 }
                 for name in Dir::read_from(&*child)? {
                     let name = name?;
                     let name = name.file_name().to_bytes();
                     if !matches!(name, b"." | b"..") {
-                        pending.push((Some(child.clone()), OsStr::from_bytes(name).to_owned()));
+                        let name = OsStr::from_bytes(name).to_owned();
+                        pending.push((mount, child.clone(), name));
                     }
                 }
             }
@@ -92,6 +116,34 @@ pub(crate) fn has_extra_links(store: &Path, object: &Object) -> io::Result<bool>
         }
     }
     Ok(false)
+}
+
+/// Give the owner of a store directory write access so it can move to
+/// another parent. Needs no read access, so a root left at mode 000 can
+/// still be reached. Never follows a link. Other types are left alone.
+#[cfg(target_os = "linux")]
+fn unseal_directory(store: &File, name: &str) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // An O_PATH descriptor pins the inode without read access. Its /proc
+    // link resolves to exactly that inode.
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = openat(store, name, flags, Mode::empty())?;
+    if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::Directory {
+        return Ok(());
+    }
+    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    Ok(chmodat(CWD, path, Mode::RWXU, AtFlags::empty())?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unseal_directory(store: &File, name: &str) -> io::Result<()> {
+    if FileType::from_raw_mode(statat(store, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode)
+        != FileType::Directory
+    {
+        return Ok(());
+    }
+    // Without following, a directory replaced by a link changes only the link.
+    Ok(chmodat(store, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?)
 }
 
 impl Registry {
@@ -155,7 +207,9 @@ impl Registry {
 
     /// Hash one installed object against its signed metadata and, if it no
     /// longer matches, move it out of the store into the registry's
-    /// quarantine. Returns whether it moved. Then reinstall the object
+    /// quarantine. Returns whether it moved. Invalid metadata, an invalid
+    /// link record, a missing object or a failed read is an error that
+    /// leaves the tree in place. Then reinstall the object
     /// before the next GC pass, which otherwise reports it missing, and
     /// republish the prefixes that linked it: they still share the damaged
     /// inodes. Holds the exclusive store lock and returns WouldBlock while
@@ -170,13 +224,16 @@ impl Registry {
 impl Observation<'_> {
     fn repair(&self, object: &Object) -> io::Result<bool> {
         let store = &self.registry.store;
+        // Check the metadata before forming any path from it.
+        identity(object)?;
         let name = name(object)?;
-        match store::verify_inventory_object(store, object) {
+        // A bad record is not damage to the tree, so it is reported first.
+        let shared = recorded(store, object)?;
+        match store::verify_inventory_tree(store, object, shared) {
             Ok(()) => return Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !store.join(name).exists() => {
-                return Err(e);
-            }
-            Err(_) => {}
+            // Only a tree that no longer matches is moved.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+            Err(e) => return Err(e),
         }
         let registry = store.join(super::DIRECTORY);
         let quarantine = registry.join(QUARANTINE);
@@ -188,13 +245,10 @@ impl Observation<'_> {
         let held = store::open_private(&quarantine)?;
         sync_directory(&store::open_private(&registry)?)?;
         // Moving a directory to another parent updates its `..` entry, which
-        // needs write access. The damaged tree is never read as an object again.
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match openat(&self.activity.0, name, flags, Mode::empty()) {
-            Ok(root) => fchmod(&root, Mode::RWXU)?,
-            Err(Errno::NOTDIR | Errno::LOOP) => {}
-            Err(e) => return Err(e.into()),
-        }
+        // needs write access. The damaged tree is never read as an object
+        // again. A crash before the move leaves a root whose mode every
+        // check refuses as damage, so the next repair moves it.
+        unseal_directory(&self.activity.0, name)?;
         // Name the entry by hash part only, so it fits any name limit. Keep
         // it after the returned handle drops, which would otherwise unlink it.
         let hash = name.get(..32).unwrap_or(name);
@@ -209,5 +263,80 @@ impl Observation<'_> {
         sync_directory(&held)?;
         sync_directory(&self.activity.0)?;
         Ok(true)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    const STORE: &str = "MISE_PKG_TEST_BIND_STORE";
+    const NAME: &str = "00000000000000000000000000000000-example";
+
+    fn object() -> Object {
+        Object {
+            store_path: format!("{PREFIX}{NAME}"),
+            nar_hash: String::new(),
+            nar_size: 0,
+            references: vec![],
+            url: String::new(),
+            compression: crate::Compression::None,
+            file_hash: String::new(),
+            file_size: 0,
+        }
+    }
+
+    // Runs inside the mount namespace that bwrap sets up.
+    #[test]
+    #[ignore = "run by a_mount_inside_a_linked_tree_is_refused"]
+    fn mount_child() {
+        let store = std::env::var_os(STORE).unwrap();
+        let error = has_extra_links(Path::new(&store), &object()).unwrap_err();
+        assert!(error.to_string().contains("mount inside"), "{error}");
+    }
+
+    // A bind mount of the same filesystem keeps its device number, so the
+    // walk compares mount IDs. Without it the walk would count the mounted
+    // file's links. Needs bwrap and user namespaces, and skips without them.
+    #[test]
+    fn a_mount_inside_a_linked_tree_is_refused() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::DirBuilder::new().mode(0o700).create(&store)?;
+        let target = store.join(NAME).join("lib");
+        fs::create_dir_all(&target)?;
+        let mounted = tmp.path().join("mounted");
+        fs::create_dir(&mounted)?;
+        fs::write(mounted.join("file"), b"data")?;
+        fs::hard_link(mounted.join("file"), tmp.path().join("other"))?;
+        assert!(!has_extra_links(&store, &object())?);
+
+        let bwrap = |args: &[&OsStr]| {
+            Command::new("bwrap")
+                .args(["--dev-bind", "/", "/"])
+                .args(args)
+                .env(STORE, &store)
+                .status()
+        };
+        if !bwrap(&["--".as_ref(), "true".as_ref()]).is_ok_and(|s| s.success()) {
+            eprintln!("skipped: bwrap cannot create a mount namespace here");
+            return Ok(());
+        }
+        let test = module_path!().split_once("::").unwrap().1;
+        let exe = std::env::current_exe()?;
+        let status = bwrap(&[
+            "--bind".as_ref(),
+            mounted.as_os_str(),
+            target.as_os_str(),
+            "--".as_ref(),
+            exe.as_os_str(),
+            "--exact".as_ref(),
+            format!("{test}::mount_child").as_ref(),
+            "--ignored".as_ref(),
+            "--quiet".as_ref(),
+        ])?;
+        assert!(status.success());
+        Ok(())
     }
 }

@@ -184,6 +184,82 @@ fn an_edit_through_a_linked_prefix_is_detected_and_repaired() -> io::Result<()> 
 }
 
 #[test]
+fn repair_leaves_an_intact_tree_on_a_record_or_metadata_error() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    let quarantine = store.join(".mise-pkg-roots-v1/quarantine-v1");
+    let kept = || -> io::Result<()> {
+        assert_eq!(fs::read(store.join(NAME).join("bin"))?, b"data");
+        assert_eq!(fs::read_dir(&quarantine)?.count(), 0);
+        Ok(())
+    };
+    // Malformed metadata is an error, not a panic, before any path is used.
+    for (path, references) in [
+        ("/nix", vec![]),
+        // Splits the store prefix inside a character.
+        ("/nix/store\u{e9}", vec![]),
+        (object.store_path.as_str(), vec!["/nix".to_owned()]),
+    ] {
+        let malformed = Object {
+            store_path: path.to_owned(),
+            references,
+            ..object.clone()
+        };
+        assert!(registry.repair(&malformed).is_err());
+    }
+    kept()?;
+    assert!(!registry.repair(&object)?);
+    // A record with an unsafe mode, or for another identity, is reported
+    // without moving the tree, even one that is also damaged.
+    let record = store.join(".mise-pkg-roots-v1/links-v1").join(NAME);
+    registry.record_links(&[&object])?;
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o644))?;
+    assert!(registry.repair(&object).is_err());
+    kept()?;
+    fs::remove_file(&record)?;
+    fs::write(&record, format!("{}\n", "0".repeat(64)))?;
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
+    let root = store.join(NAME);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+    assert!(registry.repair(&object).is_err());
+    assert!(root.join("bin").try_exists()?);
+    assert_eq!(fs::read_dir(&quarantine)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn repair_moves_a_root_left_unreadable_or_unsealed() -> io::Result<()> {
+    // Mode 000 cannot be opened for reading. Mode 0700 is what a crash
+    // between unsealing a damaged root and moving it leaves behind.
+    for mode in [0o000, 0o700] {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let registry = Registry::initialize(&store)?;
+        registry.enable_links()?;
+        let cache = package();
+        let object = install(&registry, &cache);
+        let root = store.join(NAME);
+        fs::set_permissions(&root, fs::Permissions::from_mode(mode))?;
+        assert!(
+            registry
+                .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+                .is_err()
+        );
+        assert!(reclaim(&registry, &cache, 1).is_err());
+        assert!(registry.repair(&object)?);
+        assert!(!root.try_exists()?);
+        install(&registry, &cache);
+        assert_eq!(fs::read(root.join("bin"))?, b"data");
+        assert!(!registry.repair(&object)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn repair_keeps_a_damaged_file_object_in_quarantine() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");

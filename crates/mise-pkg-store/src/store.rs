@@ -639,6 +639,12 @@ fn install_archive<R: Read>(
 // The registry validates all paths and matches the exact installed name
 // before calling this. Reconstruct the normal installation layout.
 pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Result<()> {
+    verify_inventory_tree(store, object, crate::gc::linked(store, object)?)
+}
+
+// Hash one installed tree, given whether a prefix may link its files. Errors
+// of kind InvalidData mean the tree itself no longer matches.
+pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool) -> io::Result<()> {
     let links = nar::Links {
         store,
         dependencies: object
@@ -648,7 +654,6 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
             .collect(),
         verbatim: false,
     };
-    let shared = crate::gc::linked(store, object)?;
     let path = store.join(&object.store_path[PREFIX.len()..]);
     verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)
         .map_err(|e| damaged(&path, shared, e))
