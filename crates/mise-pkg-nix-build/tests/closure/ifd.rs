@@ -1,7 +1,7 @@
 use super::{Dirs, FakeCache, Node, no_upstream};
 use mise_pkg_nix_build::{
     BuildCache, DerivationImports, EvaluationStep, FetchedSources, FlakeClosure, ImportedOutput,
-    Installable, LocalFlake,
+    Installable, LocalFlake, PlanOptions,
 };
 use std::{fs, io};
 
@@ -292,8 +292,8 @@ fn check(generator: &str) {
             &producer,
             producer.output_name.as_deref(),
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| cache.fetch(key),
         )
         .unwrap();

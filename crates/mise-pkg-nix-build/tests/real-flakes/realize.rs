@@ -4,8 +4,8 @@
 //! key the mirror lacks.
 use super::{DirCache, git_snapshot, hex, installable, offline};
 use mise_pkg_nix_build::{
-    BuildCache, BuildError, ClosurePlan, LocalFlake, LockedFetchPolicy,
-    LockedFetches, Request,
+    BuildCache, BuildDirs, BuildError, ClosurePlan, LocalFlake, LockedFetchPolicy, LockedFetches,
+    PlanOptions, Request,
 };
 use mise_pkg_store::Client;
 use serde_json::{Value, json};
@@ -159,9 +159,14 @@ fn attempt(
     let prefix = prefix.as_path();
     let start = Instant::now();
     let plan = root
-        .plan_with_fetches(closure, None, (&client, &store, &builds), fetches, |key| {
-            mirror.cache(key)
-        })
+        .plan(
+            closure,
+            None,
+            &client,
+            BuildDirs::new(&store, &builds),
+            PlanOptions::new().with_fetches(fetches),
+            |key| mirror.cache(key),
+        )
         .map_err(|e| (json!({"plan_seconds": start.elapsed().as_secs_f64()}), e))?;
     let plan_seconds = start.elapsed().as_secs_f64();
     let summary = plan_json(&plan);

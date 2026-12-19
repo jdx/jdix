@@ -44,13 +44,12 @@ fn plan(
     cache: &FakeCache,
     proxy: &PublicGoProxy,
 ) -> Result<ClosurePlan, BuildError> {
-    ClosurePlan::with_public_go_proxy(
+    ClosurePlan::new(
         closure,
         Some("out"),
         &cache.client(),
-        (&dirs.store, &dirs.builds),
-        &BTreeMap::new(),
-        proxy,
+        dirs.build_dirs(),
+        ClosureOptions::new().with_public_go_proxy(proxy),
         |key| cache.fetch(key),
     )
 }
@@ -161,13 +160,14 @@ fn replays_approved_go_module_from_authenticated_receipt_offline() {
     let cache = FakeCache::new();
     let client = cache.client();
     let proxy = PublicGoProxy::new([(MODULE, VERSION)]).unwrap();
-    let directories = (&*dirs.store, &*dirs.builds);
+    let directories = dirs.build_dirs();
     let plan = |policy| {
-        root.plan_recorded_with_public_go_proxy(
-            (&closure, "out"),
+        root.plan_recorded(
+            &closure,
+            "out",
             &client,
             directories,
-            policy,
+            PlanOptions::new().with_public_go_proxy(policy),
             |key| cache.fetch(key),
         )
     };
@@ -202,17 +202,22 @@ fn replays_approved_go_module_from_authenticated_receipt_offline() {
     fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(
         receipt.replay(
-            &root, (&closure, "out"), &client, &dirs.store, &dirs.builds, (&prefix, &prefix)
-        ),
-        Err(BuildError::Unsupported(reason)) if reason.contains("requires host approval")
-    ));
-    let replay = |policy: &PublicGoProxy, destination: &Path| {
-        receipt.replay_with_public_go_proxy(
             &root,
             (&closure, "out"),
             &client,
             directories,
-            policy,
+            PlanOptions::new(),
+            (&prefix, &prefix),
+        ),
+        Err(BuildError::Unsupported(reason)) if reason.contains("requires host approval")
+    ));
+    let replay = |policy: &PublicGoProxy, destination: &Path| {
+        receipt.replay(
+            &root,
+            (&closure, "out"),
+            &client,
+            directories,
+            PlanOptions::new().with_public_go_proxy(policy),
             (destination, destination),
         )
     };
@@ -291,15 +296,16 @@ fn broader_approval_does_not_switch_shared_output_on_replay() {
     populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, TOOL]);
     let client = cache.client();
     let dirs = Dirs::new();
-    let directories = (&*dirs.store, &*dirs.builds);
+    let directories = dirs.build_dirs();
     fs::write(dirs.tmp.path().join("flake.nix"), "{}").unwrap();
     let root = LocalFlake::snapshot(dirs.tmp.path(), |p| p == Path::new("flake.nix")).unwrap();
     let record = |policy| {
-        root.plan_recorded_with_public_go_proxy(
-            (&closure, "out"),
+        root.plan_recorded(
+            &closure,
+            "out",
             &client,
             directories,
-            policy,
+            PlanOptions::new().with_public_go_proxy(policy),
             |key| cache.fetch(key),
         )
         .unwrap()
@@ -324,12 +330,12 @@ fn broader_approval_does_not_switch_shared_output_on_replay() {
         .unwrap();
     let next = Dirs::new();
     let second = receipt
-        .replay_with_public_go_proxy(
+        .replay(
             &root,
             (&closure, "out"),
             &client,
             directories,
-            &broader,
+            PlanOptions::new().with_public_go_proxy(&broader),
             (&next.prefix, &next.prefix),
         )
         .unwrap();
@@ -373,7 +379,7 @@ fn a_dev_shell_downloads_an_approved_go_module_then_restores_offline() {
     );
     let client = cache.client();
     let dirs = Dirs::new();
-    let directories = (&*dirs.store, &*dirs.builds);
+    let directories = dirs.build_dirs();
     let proxy = PublicGoProxy::new([(MODULE, VERSION)]).unwrap();
     let denied = PublicGoProxy::default();
     let changed = PublicGoProxy::new([(MODULE, "v1.2.4")]).unwrap();
@@ -381,16 +387,18 @@ fn a_dev_shell_downloads_an_approved_go_module_then_restores_offline() {
     // Without an approval for the exact module version the shell cannot
     // be planned, so nothing is requested from the Go proxy.
     let unapproved =
-        root.plan_dev_shell_recorded(&shell, &client, directories, |key| cache.fetch(key));
+        root.plan_dev_shell_recorded(&shell, &client, directories, PlanOptions::new(), |key| {
+            cache.fetch(key)
+        });
     assert!(
         matches!(&unapproved, Err(BuildError::Unsupported(m)) if m.contains("requires host approval"))
     );
     let plan = |policy| {
-        root.plan_dev_shell_recorded_with_public_go_proxy(
+        root.plan_dev_shell_recorded(
             &shell,
             &client,
             directories,
-            policy,
+            PlanOptions::new().with_public_go_proxy(policy),
             |key| cache.fetch(key),
         )
     };
@@ -401,9 +409,13 @@ fn a_dev_shell_downloads_an_approved_go_module_then_restores_offline() {
     }
     // The unrecorded planner takes the same approvals.
     let direct = root
-        .plan_dev_shell_with_public_go_proxy(&shell, &client, directories, &proxy, |key| {
-            cache.fetch(key)
-        })
+        .plan_dev_shell(
+            &shell,
+            &client,
+            directories,
+            PlanOptions::new().with_public_go_proxy(&proxy),
+            |key| cache.fetch(key),
+        )
         .unwrap();
     assert_eq!(direct.fetches(), [SRC_DRV]);
     assert!(direct.builds().is_empty());
@@ -430,11 +442,17 @@ fn a_dev_shell_downloads_an_approved_go_module_then_restores_offline() {
     let receipt = LocalBuildReceipt::open(&receipt_path, pin).unwrap();
     // The receipt grants no approval of its own.
     assert!(matches!(
-        receipt.restore_dev_shell(&root, &shell, &client, directories),
+        receipt.restore_dev_shell(&root, &shell, &client, directories, PlanOptions::new()),
         Err(BuildError::Unsupported(m)) if m.contains("requires host approval")
     ));
     let restore = |policy: &PublicGoProxy| {
-        receipt.restore_dev_shell_with_public_go_proxy(&root, &shell, &client, directories, policy)
+        receipt.restore_dev_shell(
+            &root,
+            &shell,
+            &client,
+            directories,
+            PlanOptions::new().with_public_go_proxy(policy),
+        )
     };
     for policy in [&denied, &changed] {
         assert!(
@@ -445,40 +463,34 @@ fn a_dev_shell_downloads_an_approved_go_module_then_restores_offline() {
     // A shell receipt is not a package receipt.
     assert!(
         receipt
-            .restore_package_with_public_go_proxy(
+            .restore_package(
                 &root,
-                (&shell, "out"),
+                &shell,
+                "out",
                 &client,
                 directories,
-                &proxy
+                PlanOptions::new().with_public_go_proxy(&proxy),
             )
             .is_err()
     );
 
-    // The fetch-aware variants agree when evaluation fetched nothing.
+    // The fetch-aware options agree when evaluation fetched nothing.
     let fetches = LockedFetches::new(
         &NoSources,
         LockedFetchPolicy::default(),
         |_: &Request<'_>| -> io::Result<io::Empty> { Err(io::Error::other("no fetches")) },
     );
+    let with_fetches = PlanOptions::new()
+        .with_public_go_proxy(&proxy)
+        .with_fetches(&fetches);
     receipt
-        .restore_dev_shell_with_public_go_proxy_and_fetches(
-            &root,
-            &shell,
-            &client,
-            directories,
-            (&proxy, &fetches),
-        )
+        .restore_dev_shell(&root, &shell, &client, directories, with_fetches)
         .unwrap();
     let next = Dirs::new();
     let again = root
-        .plan_dev_shell_recorded_with_public_go_proxy_and_fetches(
-            &shell,
-            &client,
-            (&next.store, &next.builds),
-            (&proxy, &fetches),
-            |key| cache.fetch(key),
-        )
+        .plan_dev_shell_recorded(&shell, &client, next.build_dirs(), with_fetches, |key| {
+            cache.fetch(key)
+        })
         .unwrap();
     assert_eq!(again.plan().fetches(), [SRC_DRV]);
 
