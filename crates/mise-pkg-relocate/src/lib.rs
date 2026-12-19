@@ -95,10 +95,17 @@ pub mod fuzzing {
     pub fn zsh_instructions(bytes: &[u8]) -> io::Result<Vec<std::ops::Range<usize>>> {
         binary::zsh::instructions(bytes)
     }
+
+    /// Sign a Mach-O image's plain ad hoc signatures again in place, as
+    /// relocation does after changing it. Returns false, with nothing
+    /// changed, for any other image.
+    pub fn adhoc_resign(bytes: &mut [u8]) -> bool {
+        binary::adhoc::resign(bytes)
+    }
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 15;
+pub const TRANSFORM_VERSION: u32 = 16;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -77,6 +77,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "relocate_adhoc"
+path = "fuzz_targets/relocate_adhoc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "relocate_rewrite"
 path = "fuzz_targets/relocate_rewrite.rs"
 test = false

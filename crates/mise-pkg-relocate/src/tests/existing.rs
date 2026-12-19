@@ -263,6 +263,8 @@ fn rejects_file_flags() {
 #[test]
 fn signs_reused_copies_before_descending() {
     use std::process::Command;
+    // Reuse signs a copy only for an image codesign signs.
+    let _codesign = crate::binary::force_codesign();
     let source = private();
     let output = private();
     let objects = objects();
