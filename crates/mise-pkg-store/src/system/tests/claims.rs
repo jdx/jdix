@@ -318,7 +318,7 @@ fn a_claim_covers_every_ascii_case_of_its_name() {
 }
 
 #[test]
-fn a_stale_claim_that_cannot_be_finished_blocks_only_its_name() {
+fn a_stale_claim_over_a_very_deep_tree_is_finished() {
     let root = store_root();
     let store = SystemStore::open_in(root.path()).unwrap();
     sweep(&store);
@@ -334,13 +334,10 @@ fn a_stale_claim_that_cannot_be_finished_blocks_only_its_name() {
             openat(&dir, "a", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap(),
         );
     }
-    // Claims on other names go ahead.
     sweep(&store);
-    let error = store.claim(BUILT).unwrap_err();
-    assert!(error.to_string().contains("cannot be finished"), "{error}");
-    let error = import(&store).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
-    assert_eq!(fs::read_to_string(marker(root.path())).unwrap(), CONFIRMED);
+    assert!(store.path().join(name()).symlink_metadata().is_err());
+    assert!(!marker(root.path()).exists());
+    store.claim(BUILT).unwrap().release().unwrap();
 }
 
 #[test]
@@ -399,4 +396,63 @@ fn gc_refuses_a_claimed_name_even_when_the_inventory_names_it() {
     let error = registry.plan(&inventory, 1, 0).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
     assert!(claim.path().join("lib/sealed/half").exists());
+}
+
+#[test]
+fn gc_candidates_refuse_a_claimed_link() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let registry = Registry::initialize(&store.path()).unwrap();
+    let client =
+        crate::Client::new("cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=")
+            .unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    std::os::unix::fs::symlink("/nowhere", claim.path()).unwrap();
+    let error = registry
+        .with_candidates(&client, 1, 0, || Ok(vec![]), |_, _| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    claim.release().unwrap();
+    assert!(claim_path_is_gone(&store));
+}
+
+fn claim_path_is_gone(store: &SystemStore) -> bool {
+    store.path().join(name()).symlink_metadata().is_err()
+}
+
+#[test]
+fn a_private_store_with_a_long_name_installs_without_claims() {
+    let temp = tempfile::tempdir().unwrap();
+    // The store's name fits, but its state directory's name does not.
+    let store = temp.path().join("s".repeat(240));
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let archive = output_nar("#!/bin/sh\n");
+    let expected = (archive.len() as u64, hash(&archive));
+    for _ in 0..2 {
+        crate::store::import_verbatim(
+            &store,
+            || Ok(()),
+            BUILT,
+            (expected.0, &expected.1),
+            &archive[..],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_stale_marker_this_user_cannot_write_blocks_only_its_name() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    sweep(&store);
+    fs::write(marker(root.path()), CONFIRMED).unwrap();
+    fs::set_permissions(marker(root.path()), fs::Permissions::from_mode(0o400)).unwrap();
+    sweep(&store);
+    let error = store.claim(BUILT).unwrap_err();
+    assert!(error.to_string().contains("cannot be finished"), "{error}");
+    let error = import(&store).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
 }

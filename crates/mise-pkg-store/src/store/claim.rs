@@ -38,12 +38,13 @@
 //!   it. A crash before the emptying leaves the confirmed marker for the
 //!   next sweep. A removal that a crash undoes brings back only an empty,
 //!   unconfirmed marker, never a confirmed one over a name that something
-//!   was published at since. Releasing a claim and failing to confirm one
-//!   retire their marker the same way.
-//! - A confirmed stale marker whose name cannot be removed, such as a tree
-//!   too deep to walk, stays: the name stays refused, and the error is
-//!   reported to the claim that asks for that name. Claims on other names
-//!   go ahead.
+//!   was published at since. If emptying the marker cannot be made durable,
+//!   the confirmation is written back, so the name stays refused. Releasing
+//!   a claim and failing to confirm one retire their marker the same way.
+//! - A stale marker that cannot be finished, such as one this user cannot
+//!   write, stays: the name stays
+//!   refused, and the error is reported to the claim that asks for that
+//!   name. Claims on other names go ahead.
 //! - An unconfirmed stale marker: remove the marker only. Its holder stopped
 //!   before step 4, so the name may hold a valid object that the claim was
 //!   about to be refused for. That object is never touched.
@@ -64,24 +65,67 @@
 //! [Claim::as_fd], can be duplicated into it, which keeps the claim live
 //! until that process exits too.
 //!
+//! Removals go through the descriptor of the locked store directory, after
+//! checking that it is the store the claim was taken in, so a claim never
+//! removes anything from a store that replaced it.
+//!
 //! Every process that writes into the store must honor claims. An earlier
 //! release of mise-pkg does not, and could publish over a claimed name, so
-//! stop or upgrade every such writer before the first claim.
+//! stop or upgrade every such writer before the first claim. Before going
+//! back to such a release, finish every claim: with no build running, take
+//! and release any claim, which sweeps the stale ones. Otherwise a stale
+//! claim over an empty name lets the older release publish there, and the
+//! next sweep after upgrading again removes what it published.
+//!
+//! Claims live only in a state directory that this user owns. Any other
+//! state path, missing, of another type or owner, or too long to name,
+//! holds no claims, as beside a private store that never had any.
 use super::{StoreLock, invalid, open_private, state_directory};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 const CLAIMS: &str = "claims-v1";
 /// The content of a confirmed marker.
 const CONFIRMED: &[u8] = b"mise-pkg claim v1\n";
-/// A deeper tree than any build should write fails its removal instead.
-const MAX_DEPTH: usize = 1024;
+/// How deep a removal descends before it moves a subtree up. Each level
+/// holds a descriptor while its subtree is removed.
+const MAX_DEPTH: usize = 128;
 
-fn claims_directory(store: &Path) -> io::Result<PathBuf> {
-    Ok(state_directory(store)?.join(CLAIMS))
+fn errno(error: rustix::io::Errno) -> io::Error {
+    io::Error::from(error)
+}
+
+fn c_name(name: &[u8]) -> io::Result<CString> {
+    CString::new(name).map_err(|_| invalid("invalid name"))
+}
+
+/// The claims directory of `store`, if its state directory can hold claims:
+/// a directory this user owns. Anything else there holds none.
+fn claims_directory(store: &Path) -> io::Result<Option<PathBuf>> {
+    let state = state_directory(store)?;
+    match state.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw() => {
+            Ok(Some(state.join(CLAIMS)))
+        }
+        Ok(_) => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::InvalidFilename
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Open the claims directory of `store`, creating it, and the state
@@ -89,7 +133,7 @@ fn claims_directory(store: &Path) -> io::Result<PathBuf> {
 /// store, setup creates the state directory, since only root can.
 /// Each directory and its entry in its parent are synced, so a crash cannot
 /// lose the claims written in them.
-fn open_claims(store: &Path) -> io::Result<(PathBuf, File)> {
+fn open_claims(store: &Path) -> io::Result<File> {
     let state = state_directory(store)?;
     // Sync the parent whenever the entry may be new: an earlier claim that
     // created it may have stopped before its sync.
@@ -112,29 +156,63 @@ fn open_claims(store: &Path) -> io::Result<(PathBuf, File)> {
     open_private(&state)?;
     let claims = state.join(CLAIMS);
     create(&claims, &state)?;
-    let dir = open_private(&claims)?;
-    Ok((claims, dir))
+    open_private(&claims)
 }
 
-fn nofollow() -> i32 {
-    rustix::fs::OFlags::NOFOLLOW.bits() as i32
+/// Every entry name in `dir`.
+fn names(dir: &File) -> io::Result<Vec<Vec<u8>>> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(dir).map_err(errno)? {
+        let entry = entry.map_err(errno)?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(name.to_vec());
+        }
+    }
+    Ok(names)
 }
 
-fn open_marker(path: &Path, write: bool) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(write)
-        .custom_flags(nofollow())
-        .open(path)
+/// Open `name` in `dir`, never following a link.
+fn open_at(dir: &File, name: &CStr, flags: OFlags, mode: Mode) -> io::Result<File> {
+    rustix::fs::openat(dir, name, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC, mode)
+        .map(File::from)
+        .map_err(errno)
+}
+
+fn open_marker(dir: &File, name: &CStr, write: bool) -> io::Result<File> {
+    let access = if write { OFlags::RDWR } else { OFlags::RDONLY };
+    open_at(dir, name, access, Mode::empty())
+}
+
+/// Whether `name` in `dir` is still the file `held`.
+fn same_at(dir: &File, name: &CStr, held: &File) -> io::Result<bool> {
+    let now = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+    let held = held.metadata()?;
+    Ok((held.dev(), held.ino()) == (now.st_dev as u64, now.st_ino as u64))
 }
 
 /// Remove a marker so that a crash can only bring it back unconfirmed:
-/// empty it and sync it first.
-fn retire(marker: &File, path: &Path, claims: &File) -> io::Result<()> {
-    marker.set_len(0)?;
-    marker.sync_all()?;
-    fs::remove_file(path)?;
-    claims.sync_all()
+/// empty it and sync it first. If that fails and `confirmed` says the
+/// marker may hold the confirmation, write it back, so that publications
+/// keep refusing the name until a sweep finishes it.
+fn retire(marker: &File, dir: &File, name: &CStr, confirmed: bool) -> io::Result<()> {
+    if let Err(error) = marker.set_len(0).and_then(|()| marker.sync_all()) {
+        if confirmed {
+            let restored = marker
+                .set_len(0)
+                .and_then(|()| marker.write_all_at(CONFIRMED, 0))
+                .and_then(|()| marker.sync_all());
+            if let Err(again) = restored {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{error}, and restoring the claim failed: {again}"),
+                ));
+            }
+        }
+        return Err(error);
+    }
+    rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno)?;
+    dir.sync_all()
 }
 
 fn is_confirmed(marker: &File) -> io::Result<bool> {
@@ -158,103 +236,56 @@ fn busy(store: &Path, name: &str) -> io::Error {
     )
 }
 
-/// Whether a claim covers `name`, in any ASCII case, in `store`. Call only
-/// while holding the store directory's lock, shared or exclusive: then no
-/// claim is being taken, so only a confirmed marker counts.
-pub(crate) fn claimed(store: &Path, name: &str) -> io::Result<bool> {
-    let claims = claims_directory(store)?;
-    let entries = match fs::read_dir(&claims) {
-        Ok(entries) => entries,
-        // No claims directory, or a state path that is no directory at
-        // all, as beside a private store that never had claims.
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .eq_ignore_ascii_case(name.as_bytes())
-        {
-            continue;
-        }
-        match open_marker(&entry.path(), false) {
-            Ok(file) if is_confirmed(&file)? => return Ok(true),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(false)
-}
-
-/// Refuse to publish or reuse `name` in `store` while it is claimed. The
-/// caller holds the store directory's lock.
-/// Every name with a confirmed claim in `store`, in lower case, read once
-/// for a pass over the whole store. The same locking rule as [claimed]
-/// applies.
-pub(crate) struct Claimed(std::collections::BTreeSet<String>);
+/// Every name with a confirmed claim in `store`, in lower case. Read it
+/// only while holding the store directory's lock, shared or exclusive: then
+/// no claim is being taken, so only a confirmed marker counts.
+pub(crate) struct Claimed(std::collections::BTreeSet<Vec<u8>>);
 
 impl Claimed {
     pub(crate) fn read(store: &Path) -> io::Result<Self> {
-        let mut names = std::collections::BTreeSet::new();
-        let claims = claims_directory(store)?;
-        let entries = match fs::read_dir(&claims) {
-            Ok(entries) => entries,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(Self(names));
+        let mut confirmed = std::collections::BTreeSet::new();
+        let Some(claims) = claims_directory(store)? else {
+            return Ok(Self(confirmed));
+        };
+        let dir = match File::open(&claims) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self(confirmed));
             }
             Err(error) => return Err(error),
         };
-        for entry in entries {
-            let entry = entry?;
-            let Some(name) = entry.file_name().to_str().map(str::to_ascii_lowercase) else {
-                continue;
-            };
-            match open_marker(&entry.path(), false) {
+        for name in names(&dir)? {
+            match open_marker(&dir, &c_name(&name)?, false) {
                 Ok(file) if is_confirmed(&file)? => {
-                    names.insert(name);
+                    confirmed.insert(name.to_ascii_lowercase());
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
-        Ok(Self(names))
+        Ok(Self(confirmed))
     }
 
     /// Fail with WouldBlock if a claim covers `name`, in any ASCII case.
     pub(crate) fn refuse(&self, store: &Path, name: &str) -> io::Result<()> {
-        if self.0.contains(&name.to_ascii_lowercase()) {
+        if self.0.contains(&name.as_bytes().to_ascii_lowercase()) {
             return Err(busy(store, name));
         }
         Ok(())
     }
 }
 
+/// Refuse to publish or reuse `name` in `store` while it is claimed. The
+/// caller holds the store directory's lock.
 pub(crate) fn refuse_claimed(store: &Path, name: &str) -> io::Result<()> {
-    if claimed(store, name)? {
-        return Err(busy(store, name));
-    }
-    Ok(())
+    Claimed::read(store)?.refuse(store, name)
 }
 
-fn same_file(file: &File, path: &Path) -> io::Result<bool> {
-    let (held, now) = (file.metadata()?, path.symlink_metadata()?);
-    Ok((held.dev(), held.ino()) == (now.dev(), now.ino()))
+/// The device and inode of a file.
+fn identity(file: &File) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 /// Lock an existing store exclusively, approve it with `check` under the
@@ -271,7 +302,8 @@ fn exclusive(
         StoreLock::try_exclusive(dir)?
     };
     check()?;
-    if !same_file(&lock.0, store)? {
+    let now = store.symlink_metadata()?;
+    if identity(&lock.0)? != (now.dev(), now.ino()) {
         return Err(invalid("the store was replaced while it was locked"));
     }
     Ok(lock)
@@ -282,9 +314,10 @@ fn exclusive(
 /// which leaves the claim stale for the next sweep to finish.
 pub struct Claim {
     store: PathBuf,
+    /// The store directory the claim was taken in.
+    store_id: (u64, u64),
     name: String,
-    marker: PathBuf,
-    claims: PathBuf,
+    claims: File,
     // Unlocks explicitly when dropped, even if a spawned process holds a
     // duplicate of the descriptor.
     lock: Option<StoreLock>,
@@ -310,40 +343,37 @@ pub(crate) fn take(
     if crate::metadata::path_hash(&format!("{}{name}", crate::metadata::PREFIX)).is_none() {
         return Err(invalid("invalid store name"));
     }
-    let (claims, claims_dir) = open_claims(store)?;
-    let _store_lock = exclusive(store, check, true)?;
+    let store_lock = exclusive(store, check, true)?;
+    // One descriptor, opened under the store lock, serves every step below,
+    // so the marker is created in, and synced with, the same directory.
+    let claims = open_claims(store)?;
     // A stale claim that could not be finished keeps only its own name.
-    for (stale, error) in sweep_locked(store, &claims, &claims_dir)? {
-        if stale.eq_ignore_ascii_case(name) {
+    for (stale, error) in sweep_locked(&store_lock.0, &claims)? {
+        if stale.eq_ignore_ascii_case(name.as_bytes()) {
             return Err(io::Error::new(
                 error.kind(),
                 format!(
                     "a crashed build's claim on {} cannot be finished: {error}",
-                    store.join(&stale).display()
+                    store.join(OsStr::from_bytes(&stale)).display()
                 ),
             ));
         }
     }
     // Every marker left is a live claim, perhaps on another spelling of
     // the same name.
-    for entry in fs::read_dir(&claims)? {
-        if entry?
-            .file_name()
-            .as_encoded_bytes()
-            .eq_ignore_ascii_case(name.as_bytes())
-        {
-            return Err(busy(store, name));
-        }
-    }
-    let marker = claims.join(name);
-    let file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nofollow())
-        .open(&marker)
+    if names(&claims)?
+        .iter()
+        .any(|other| other.eq_ignore_ascii_case(name.as_bytes()))
     {
+        return Err(busy(store, name));
+    }
+    let c = c_name(name.as_bytes())?;
+    let file = match open_at(
+        &claims,
+        &c,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+        Mode::RUSR | Mode::WUSR,
+    ) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             return Err(busy(store, name));
@@ -354,103 +384,148 @@ pub(crate) fn take(
     let lock = StoreLock::try_exclusive(file)?;
     // From here a crash leaves an unconfirmed marker, which a sweep removes
     // without touching the name.
-    let confirm = || -> io::Result<()> {
-        match store.join(name).symlink_metadata() {
+    let mut written = false;
+    let mut confirm = || -> io::Result<()> {
+        match rustix::fs::statat(&store_lock.0, &c, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("{} is in the store already", store.join(name).display()),
                 ));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(errno(error)),
         }
-        (&lock.0).write_all(CONFIRMED)?;
+        written = true;
+        lock.0.write_all_at(CONFIRMED, 0)?;
         lock.0.sync_all()?;
-        claims_dir.sync_all()
+        claims.sync_all()
     };
     if let Err(error) = confirm() {
         // The marker may be confirmed already. Retire it so that no crash
         // can bring it back confirmed over something published later.
-        let _ = retire(&lock.0, &marker, &claims_dir);
+        let _ = retire(&lock.0, &claims, &c, written);
         return Err(error);
     }
     Ok(Claim {
         store: store.to_owned(),
+        store_id: identity(&store_lock.0)?,
         name: name.to_owned(),
-        marker,
         claims,
         lock: Some(lock),
     })
 }
 
-/// Finish every stale claim in `store`. The caller holds the exclusive
-/// store lock. Returns each stale claim it could not finish, which stays.
-fn sweep_locked(
-    store: &Path,
-    claims: &Path,
-    claims_dir: &File,
-) -> io::Result<Vec<(String, io::Error)>> {
+/// Finish every stale claim in the store `store_dir`, whose exclusive lock
+/// the caller holds. Returns each stale claim it could not finish, which
+/// stays, with the reason.
+fn sweep_locked(store_dir: &File, claims: &File) -> io::Result<Vec<(Vec<u8>, io::Error)>> {
     let mut stuck = Vec::new();
-    for entry in fs::read_dir(claims)? {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if crate::metadata::path_hash(&format!("{}{name}", crate::metadata::PREFIX)).is_none() {
-            continue;
-        }
-        let marker = entry.path();
-        let file = match open_marker(&marker, true) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        let lock = match StoreLock::try_exclusive(file) {
-            Ok(lock) => lock,
-            // A live claim.
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => return Err(error),
-        };
-        // Finish only the marker at this path, never one it replaced.
-        if !same_file(&lock.0, &marker)? {
+    for name in names(claims)? {
+        let valid = std::str::from_utf8(&name).is_ok_and(|name| {
+            crate::metadata::path_hash(&format!("{}{name}", crate::metadata::PREFIX)).is_some()
+        });
+        if !valid {
             continue;
         }
-        if is_confirmed(&lock.0)? {
-            let removed =
-                remove_tree(&store.join(&name)).and_then(|()| File::open(store)?.sync_all());
-            if let Err(error) = removed {
-                stuck.push((name, error));
-                continue;
+        let c = c_name(&name)?;
+        let finish = || -> io::Result<()> {
+            let file = match open_marker(claims, &c, true) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let lock = match StoreLock::try_exclusive(file) {
+                Ok(lock) => lock,
+                // A live claim.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            // Finish only the marker at this name, never one it replaced.
+            if !same_at(claims, &c, &lock.0)? {
+                return Ok(());
             }
+            let confirmed = is_confirmed(&lock.0)?;
+            if confirmed {
+                remove_tree_at(store_dir, &c)?;
+                store_dir.sync_all()?;
+            }
+            retire(&lock.0, claims, &c, confirmed)
+        };
+        if let Err(error) = finish() {
+            stuck.push((name, error));
         }
-        retire(&lock.0, &marker, claims_dir)?;
     }
     Ok(stuck)
 }
 
-/// Remove whatever is at `path`, making directories writable first, as a
-/// build may have sealed them. Links are removed, never followed.
-fn remove_tree(path: &Path) -> io::Result<()> {
-    fn remove(path: &Path, depth: usize) -> io::Result<()> {
-        if depth > MAX_DEPTH {
-            return Err(invalid("claimed tree exceeds depth limit"));
-        }
-        let meta = match path.symlink_metadata() {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
+/// Remove whatever is at `name` in `dir`, making directories writable
+/// first, as a build may have sealed them. Links are removed, never
+/// followed, and every step is relative to a held directory. A subtree at
+/// [MAX_DEPTH] is moved up to the top of the tree and removed in a later
+/// pass, so a tree of any depth goes, while at most [MAX_DEPTH] descriptors
+/// are open at once.
+fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
+    fn remove(
+        top: &File,
+        dir: &File,
+        name: &CStr,
+        depth: usize,
+        moved: &mut u64,
+    ) -> io::Result<()> {
+        let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(errno(error)),
         };
-        if !meta.is_dir() {
-            return fs::remove_file(path);
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno);
         }
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        for entry in fs::read_dir(path)? {
-            remove(&entry?.path(), depth + 1)?;
+        if depth >= MAX_DEPTH {
+            // Nothing else writes in the tree: its claim is being finished
+            // under the exclusive store lock.
+            loop {
+                let to = c_name(format!(".mise-pkg-deep-{moved}").as_bytes())?;
+                *moved += 1;
+                match rustix::fs::statat(top, &to, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(rustix::io::Errno::NOENT) => {
+                        return rustix::fs::renameat(dir, name, top, &to).map_err(errno);
+                    }
+                    Ok(_) => continue,
+                    Err(error) => return Err(errno(error)),
+                }
+            }
         }
-        fs::remove_dir(path)
+        let sub = open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+        rustix::fs::fchmod(&sub, Mode::RWXU).map_err(errno)?;
+        for entry in names(&sub)? {
+            remove(top, &sub, &c_name(&entry)?, depth + 1, moved)?;
+        }
+        rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(errno)
     }
-    remove(path, 0)
+    let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(errno(error)),
+    };
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno);
+    }
+    let top = open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+    rustix::fs::fchmod(&top, Mode::RWXU).map_err(errno)?;
+    // Each pass empties the top but for the subtrees it moved there, each
+    // MAX_DEPTH levels shallower than it was.
+    let mut moved = 0;
+    loop {
+        let entries = names(&top)?;
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            remove(&top, &top, &c_name(&entry)?, 1, &mut moved)?;
+        }
+    }
+    rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(errno)
 }
 
 impl Claim {
@@ -471,22 +546,27 @@ impl Claim {
 
     fn finish(&mut self, wait: bool) -> io::Result<()> {
         // Dropping the marker's lock unlocks it on every path below.
-        let Some(_marker) = self.lock.take() else {
+        let Some(marker) = self.lock.take() else {
             return Ok(());
         };
-        let _store_lock = exclusive(&self.store, || Ok(()), wait)?;
-        // Touch nothing unless this claim's marker is still the one in
-        // place, as it is unless the store was torn down and set up again.
-        match same_file(&_marker.0, &self.marker) {
+        let store_lock = exclusive(&self.store, || Ok(()), wait)?;
+        let c = c_name(self.name.as_bytes())?;
+        // Touch nothing unless the locked store is the one the claim was
+        // taken in, and this claim's marker is still the one in place. Both
+        // hold unless the store was torn down and set up again.
+        if identity(&store_lock.0)? != self.store_id {
+            return Ok(());
+        }
+        match same_at(&self.claims, &c, &marker.0) {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         }
-        remove_tree(&self.path())?;
-        File::open(&self.store)?.sync_all()?;
+        remove_tree_at(&store_lock.0, &c)?;
+        store_lock.0.sync_all()?;
         // The store lock is held until the marker's removal is durable.
-        retire(&_marker.0, &self.marker, &open_private(&self.claims)?)
+        retire(&marker.0, &self.claims, &c, true)
     }
 
     #[cfg(test)]
