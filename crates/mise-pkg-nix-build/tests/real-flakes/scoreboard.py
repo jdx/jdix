@@ -1284,10 +1284,11 @@ def missing_program(name):
 def nix_smoke(store_nix, program, args):
     """Run a program from a Nix store, mounted read-only at /nix: no
     network, empty home, no credentials."""
-    if not program:
-        return {"status": "no-program"}
+    # A build-only selection is skipped whether or not it has a program.
     if args is None:
         return {"status": "skipped"}
+    if not program:
+        return {"status": "no-program"}
     cmd = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
            "--ro-bind", str(store_nix / "store"), "/nix/store", "--proc", "/proc", "--dev", "/dev",
            "--tmpfs", "/tmp", "--setenv", "HOME", "/tmp", "--setenv", "PATH", str(Path(program).parent),
@@ -1852,7 +1853,8 @@ def native_metrics(native, eval_seconds):
         # times include it on both sides. Rows from before the smoke was
         # timed have no comparable times.
         cold_smoke = (native.get("smoke") or off.get("smoke") or {}).get("seconds")
-        warm_smoke = (((off.get("warm") or {}).get("smoke")) or {}).get("seconds")
+        # As on the Nix side, where a failed command fails the warm run.
+        warm_smoke = ok_seconds(((off.get("warm") or {}).get("smoke")) or {"status": None})
         cold = cold + cold_smoke if cold is not None and cold_smoke is not None else None
         warm = warm + warm_smoke if warm is not None and warm_smoke is not None else None
         if cold is None:
