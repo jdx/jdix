@@ -410,18 +410,24 @@ fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::R
     let name = path
         .file_name()
         .ok_or_else(|| invalid("expected a manifest file name"))?;
-    let mut temporary = OsString::from(".");
-    temporary.push(name);
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    let temporary = parent.join(temporary);
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    // Exclusive, and nothing already there is removed first: the manifest's
-    // directory is the caller's, and only the manifest is ours.
-    let mut file = File::from(rustix::fs::open(
-        &temporary,
-        flags,
-        Mode::from_raw_mode(0o600),
-    )?);
+    // Each write its own name, created exclusively. Nothing already there is
+    // removed: the manifest's directory is the caller's, and only the
+    // manifest is ours. A taken name moves on to the next.
+    static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut attempts = 0;
+    let (temporary, mut file) = loop {
+        let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut temporary = OsString::from(".");
+        temporary.push(name);
+        temporary.push(format!(".{}.{write}.tmp", std::process::id()));
+        let temporary = parent.join(temporary);
+        match rustix::fs::open(&temporary, flags, Mode::from_raw_mode(0o600)) {
+            Ok(file) => break (temporary, File::from(file)),
+            Err(rustix::io::Errno::EXIST) if attempts < 100 => attempts += 1,
+            Err(error) => return Err(error.into()),
+        }
+    };
     // The umask may have left it unreadable.
     let written = rustix::fs::fchmod(&file, Mode::from_raw_mode(0o600))
         .map_err(io::Error::from)
