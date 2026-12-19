@@ -32,15 +32,20 @@ pub fn gc(_ctx: &Context, cmd: StoreGc) -> Result<()> {
             eprintln!("deleted more than {max} bytes; stopping");
             break;
         }
+        // A root registered since the scan keeps its prefix.
+        let Some(size) = store::delete(&garbage)? else {
+            continue;
+        };
         let name = garbage
             .logical
             .clone()
             .unwrap_or_else(|| garbage.dir.display().to_string());
         eprintln!("deleting '{name}'");
-        freed += store::delete(&garbage)?;
+        freed += size;
         count += 1;
     }
     eprintln!("deleting unused links...");
+    store::forget_stale_roots(&root)?;
     println!("{count} store paths deleted, {} freed", store::human(freed));
     Ok(())
 }

@@ -268,8 +268,24 @@ fn gc_keeps_linked_outputs_and_deletes_the_rest() {
     assert_eq!(run_hello(&link, &[]), format!("{HELLO}\n"));
 
     fs::remove_file(&link).unwrap();
+    // A dry run changes nothing, not even the record of the removed link.
+    let records = || fs::read_dir(fx.root.join("roots")).unwrap().count();
+    assert_eq!(records(), 1);
+    let out = fx
+        .shim()
+        .args(["store", "gc", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stdout(&out),
+        format!("{}\n1 store paths would be deleted\n", fx.out_path("hello"))
+    );
+    assert_eq!(records(), 1);
+    assert_eq!(fx.prefixes(), prefixes);
     let out = fx.shim().args(["store", "gc"]).output().unwrap();
     assert_success(&out);
+    assert_eq!(records(), 0);
     let text = stdout(&out);
     assert!(
         text.starts_with("1 store paths deleted, ") && text.ends_with(" freed\n"),

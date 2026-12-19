@@ -56,8 +56,9 @@ pub fn hold_prefixes(dirs: &[PathBuf]) -> io::Result<()> {
     Ok(())
 }
 
-/// The store-wide lock: shared while a prefix is created, exclusive while
-/// `store gc` picks what to delete.
+/// The store-wide lock: shared while a prefix is created or a root is
+/// registered, exclusive while `store gc` picks what to delete and while it
+/// deletes each prefix.
 pub(crate) fn store_lock(root: &Path, operation: FlockOperation) -> io::Result<File> {
     let file = File::options()
         .read(true)
@@ -79,6 +80,12 @@ fn roots_dir(root: &Path) -> Result<PathBuf> {
 /// Point `link` at `target`, replacing an existing symlink, and record it as
 /// a root. Anything other than a symlink at `link` is left alone.
 pub fn link_root(root: &Path, link: &Path, target: &Path) -> Result<()> {
+    // `store gc` deletes only under the exclusive store lock, so a target
+    // that is here now stays until its root is recorded.
+    let _store = store_lock(root, FlockOperation::LockShared)?;
+    if let Err(err) = target.symlink_metadata() {
+        return Err(Error::msg(format!("{}: {err}", target.display())));
+    }
     match link.symlink_metadata() {
         Ok(meta) if !meta.file_type().is_symlink() => {
             return Err(Error::msg(format!(
@@ -105,11 +112,21 @@ pub fn link_root(root: &Path, link: &Path, target: &Path) -> Result<()> {
     fs::rename(&temp, link).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })?;
-    register(root, link)
+    record(root, link)
 }
 
-/// Record `link` as a root. The record is a symlink to the absolute link path.
+/// Record `link` as a root. The record is a symlink to the absolute link
+/// path. What `link` points to must still exist, as for [link_root].
 pub fn register(root: &Path, link: &Path) -> Result<()> {
+    let _store = store_lock(root, FlockOperation::LockShared)?;
+    if let Err(err) = fs::metadata(link) {
+        return Err(Error::msg(format!("{}: {err}", link.display())));
+    }
+    record(root, link)
+}
+
+// Under the shared store lock.
+fn record(root: &Path, link: &Path) -> Result<()> {
     let absolute = std::path::absolute(link)?;
     let dir = roots_dir(root)?;
     let name = hex::encode(Sha256::digest(absolute.as_os_str().as_bytes()));
@@ -178,34 +195,69 @@ pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
     Ok(None)
 }
 
-/// Every realised output a live root points into, by prefix directory.
-fn live_prefixes(root: &Path) -> Result<Vec<PathBuf>> {
+/// The prefixes live roots point into, and the records of roots that are
+/// gone. Reading them changes nothing.
+struct Roots {
+    live: Vec<PathBuf>,
+    stale: Vec<PathBuf>,
+}
+
+/// A link that is missing, or no longer a symlink, is no longer a root.
+/// One that cannot be read may still be: say so rather than guess.
+fn roots(root: &Path) -> Result<Roots> {
     let dir = roots_dir(root)?;
-    let mut live = Vec::new();
+    let mut roots = Roots {
+        live: Vec::new(),
+        stale: Vec::new(),
+    };
     for entry in fs::read_dir(&dir)? {
         let record = entry?.path();
         let Ok(link) = fs::read_link(&record) else {
             continue;
         };
-        // A missing link, or one that no longer points here, is no longer a root.
-        let target = fs::read_link(&link)
-            .ok()
-            .and_then(|t| resolve_profile(&link, t))
-            .filter(|t| t.starts_with(root));
-        match target {
-            Some(target) => {
-                if let Ok(rel) = target.strip_prefix(root)
-                    && let Some(first) = rel.components().next()
-                {
-                    live.push(root.join(first));
+        let target = match fs::read_link(&link) {
+            Ok(target) => resolve_profile(&link, target),
+            Err(err) if gone(&err) => None,
+            Err(err) => {
+                return Err(Error::msg(format!(
+                    "cannot read garbage collector root '{}': {err}",
+                    link.display()
+                )));
+            }
+        };
+        // A link that now points elsewhere is no longer a root either.
+        match target.as_deref().and_then(|t| t.strip_prefix(root).ok()) {
+            Some(rel) => {
+                if let Some(first) = rel.components().next() {
+                    roots.live.push(root.join(first));
                 }
             }
-            None => {
-                let _ = fs::remove_file(&record);
-            }
+            None => roots.stale.push(record),
         }
     }
-    Ok(live)
+    Ok(roots)
+}
+
+fn gone(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput
+    )
+}
+
+/// Drop the records of roots that are gone. `store gc` does this only when
+/// it collects, never for `--dry-run`.
+pub fn forget_stale_roots(root: &Path) -> Result<()> {
+    // No root is registered meanwhile, so a record rewritten for a link
+    // that came back is never dropped.
+    let _store = store_lock(root, FlockOperation::LockExclusive)?;
+    for record in roots(root)?.stale {
+        match fs::remove_file(&record) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 // A profile link points at a generation link beside it; follow that hop.
@@ -252,16 +304,17 @@ pub struct Garbage {
     pub dir: PathBuf,
     /// The logical store path it held, if its marker is readable.
     pub logical: Option<String>,
+    root: PathBuf,
     _lock: File,
 }
 
 /// Every prefix no live root points into and no process uses, in order.
 /// A prefix still being written, or that a running program uses, is
-/// skipped.
+/// skipped. Nothing is changed, so `--dry-run` can use it.
 pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
-    // No prefix is created while this one looks.
+    // No prefix is created and no root registered while this one looks.
     let _store = store_lock(root, FlockOperation::LockExclusive)?;
-    let live = live_prefixes(root)?;
+    let live = roots(root)?.live;
     let mut garbage = Vec::new();
     for (dir, marker) in prefixes(root)? {
         if live.contains(&dir) {
@@ -276,18 +329,25 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
         garbage.push(Garbage {
             dir,
             logical: marker.map(|m| m.logical),
+            root: root.to_owned(),
             _lock: lock,
         });
     }
     Ok(garbage)
 }
 
-/// Delete one prefix and return the bytes it held. Already gone is 0.
-pub fn delete(garbage: &Garbage) -> Result<u64> {
+/// Delete one prefix and return the bytes it held, or `None` if a root
+/// registered since [garbage] now points into it. Already gone is 0.
+pub fn delete(garbage: &Garbage) -> Result<Option<u64>> {
+    // No root is registered while this one looks again and deletes.
+    let _store = store_lock(&garbage.root, FlockOperation::LockExclusive)?;
+    if roots(&garbage.root)?.live.contains(&garbage.dir) {
+        return Ok(None);
+    }
     let size = tree_size(&garbage.dir);
     match realise::remove_tree(&garbage.dir) {
-        Ok(()) => Ok(size),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+        Ok(()) => Ok(Some(size)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Some(0)),
         Err(err) => Err(err.into()),
     }
 }
@@ -303,23 +363,94 @@ mod tests {
         assert_eq!(human(0), "0.0 KiB");
     }
 
-    #[test]
-    fn links_are_roots_until_removed() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().canonicalize().unwrap();
+    fn private_root() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
         std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
+        (dir, root)
+    }
+
+    fn records(root: &Path) -> usize {
+        fs::read_dir(root.join("roots")).unwrap().count()
+    }
+
+    #[test]
+    fn links_are_roots_until_removed() {
+        let (_dir, root) = private_root();
         let prefix = root.join("ab");
         fs::create_dir_all(prefix.join("r/x")).unwrap();
         let work = tempfile::tempdir().unwrap();
         let link = work.path().join("result");
         link_root(&root, &link, &prefix.join("r/x")).unwrap();
-        assert_eq!(live_prefixes(&root).unwrap(), vec![prefix.clone()]);
+        assert_eq!(roots(&root).unwrap().live, vec![prefix.clone()]);
         // Replacing the link keeps one record.
         link_root(&root, &link, &prefix.join("r/x")).unwrap();
-        assert_eq!(fs::read_dir(root.join("roots")).unwrap().count(), 1);
+        assert_eq!(records(&root), 1);
         fs::remove_file(&link).unwrap();
-        assert!(live_prefixes(&root).unwrap().is_empty());
-        assert_eq!(fs::read_dir(root.join("roots")).unwrap().count(), 0);
+        assert!(roots(&root).unwrap().live.is_empty());
+        // Looking, as `store gc --dry-run` does, keeps the record.
+        assert_eq!(garbage(&root).unwrap().len(), 1);
+        assert_eq!(records(&root), 1);
+        forget_stale_roots(&root).unwrap();
+        assert_eq!(records(&root), 0);
+    }
+
+    #[test]
+    fn a_root_registered_after_the_scan_keeps_its_prefix() {
+        let (_dir, root) = private_root();
+        let prefix = root.join("ab");
+        fs::create_dir_all(prefix.join("r/x")).unwrap();
+        let dead = garbage(&root).unwrap();
+        assert_eq!(dead.len(), 1);
+        let work = tempfile::tempdir().unwrap();
+        link_root(&root, &work.path().join("result"), &prefix.join("r/x")).unwrap();
+        assert_eq!(delete(&dead[0]).unwrap(), None);
+        assert!(prefix.join("r/x").is_dir());
+        drop(dead);
+
+        // A collected target cannot become a root.
+        let dead = garbage(&root).unwrap();
+        assert!(dead.is_empty());
+        let other = root.join("cd");
+        fs::create_dir_all(other.join("r/y")).unwrap();
+        let dead = garbage(&root).unwrap();
+        assert!(delete(&dead[0]).unwrap().is_some());
+        drop(dead);
+        let link = work.path().join("late");
+        assert!(link_root(&root, &link, &other.join("r/y")).is_err());
+        assert!(link.symlink_metadata().is_err());
+        symlink(other.join("r/y"), &link).unwrap();
+        assert!(register(&root, &link).is_err());
+        assert_eq!(records(&root), 1);
+    }
+
+    #[test]
+    fn an_unreadable_root_stops_collection() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let (_dir, root) = private_root();
+        fs::create_dir_all(root.join("ab/r/x")).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let project = work.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let link = project.join("result");
+        link_root(&root, &link, &root.join("ab/r/x")).unwrap();
+        let mode = |m| {
+            fs::set_permissions(&project, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap()
+        };
+        mode(0o000);
+        let scanned = garbage(&root).map(|g| g.len());
+        let forgot = forget_stale_roots(&root);
+        mode(0o700);
+        let err = scanned.unwrap_err().to_string();
+        assert!(
+            err.starts_with("cannot read garbage collector root"),
+            "{err}"
+        );
+        assert!(forgot.is_err());
+        assert_eq!(records(&root), 1);
+        assert!(garbage(&root).unwrap().is_empty());
     }
 }
