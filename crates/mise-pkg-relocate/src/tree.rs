@@ -1203,8 +1203,10 @@ fn rejects_damage_in_full_and_partial_signature_batches() {
     fs::copy(&image, &signed).unwrap();
     binary::sign(&image, &signed, dir.path()).unwrap();
 
-    let mut state = CopyState::default();
-    state.stage = dir.path().to_owned();
+    let mut state = CopyState {
+        stage: dir.path().to_owned(),
+        ..CopyState::default()
+    };
     for _ in 0..VERIFY_BATCH {
         state.queue_check(&signed).unwrap();
     }

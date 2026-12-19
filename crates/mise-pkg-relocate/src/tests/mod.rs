@@ -879,10 +879,12 @@ fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
     binary::SIGN_DIRS.with(|dirs| dirs.borrow_mut().clear());
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
     assert_eq!(report.macho_files_signed, 2);
-    // Each bundle executable was signed, then verified, on a copy in the
-    // private output, never in the shared temporary directory. None remain.
+    // Bundle executables are signed and verified on a copy in the private
+    // output, never in the shared temporary directory, and none remain. The
+    // deep image is signed and verified that way. The shallow one is signed
+    // before its Info.plist is copied, so only its verification needs one.
     let dirs = binary::SIGN_DIRS.with(|dirs| dirs.take());
-    assert_eq!(dirs.len(), 4);
+    assert_eq!(dirs.len(), 3);
     for dir in &dirs {
         assert_eq!(dir.parent(), Some(output.path()));
         assert!(!dir.exists());
