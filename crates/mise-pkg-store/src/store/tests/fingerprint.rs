@@ -230,3 +230,96 @@ fn only_verbatim_stores_record_fingerprints() {
     assert!(!store.join(manifests::DIRECTORY).exists());
     make_writable(&store, 0).unwrap();
 }
+
+// Enough entries for the checks to run on several threads.
+#[test]
+fn a_large_object_is_checked_on_several_threads() {
+    let names: Vec<_> = (0..5000).map(|i| format!("f{i:05}")).collect();
+    let mut tokens = vec!["(", "type", "directory"];
+    for name in &names {
+        tokens.extend([
+            "entry", "(", "name", name, "node", "(", "type", "regular", "contents", "", ")", ")",
+        ]);
+    }
+    tokens.push(")");
+    let bytes = nar(&tokens);
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let cache = Cache::new(&bytes, &bytes);
+    let install = || {
+        let before = manifests::FULL.get();
+        let installed = cache
+            .client
+            .install_verbatim(ROOT, &store, |key| Ok(cache.fetch(key)));
+        installed.map(|_| manifests::FULL.get() - before)
+    };
+    install().unwrap();
+    assert_eq!(install().unwrap(), 1);
+    assert_eq!(install().unwrap(), 0);
+    // A file in the last thread's share.
+    let file = store.join(NAME).join("f04999");
+    Fixture::settle();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, b"").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    nar::normalize_mtime(&file).unwrap();
+    assert_eq!(install().unwrap(), 1);
+    assert_eq!(install().unwrap(), 0);
+    make_writable(&store, 0).unwrap();
+}
+
+// The check reads no directory. A removed entry still changes its
+// directory's change time.
+#[test]
+fn a_removed_entry_fails() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let root = fixture.object();
+    Fixture::settle();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(root.join("link")).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    nar::normalize_mtime(&root).unwrap();
+    assert!(fixture.install().is_err());
+    assert!(!fixture.manifest().exists());
+}
+
+#[test]
+fn recorded_paths_stay_inside_the_object() {
+    let entry = |relative: &[u8]| {
+        let mut bytes = (relative.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(relative);
+        bytes.push(b'f');
+        bytes.extend([0; 11 * 8]);
+        bytes
+    };
+    let manifest = |paths: &[&[u8]]| {
+        paths
+            .iter()
+            .flat_map(|path| entry(path))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        manifests::recorded(&manifest(&[b"", b"a/b"]))
+            .unwrap()
+            .len(),
+        2
+    );
+    for paths in [
+        &[][..],
+        &[&b"a"[..]],
+        &[b"", b""],
+        &[b"", b"../a"],
+        &[b"", b"a/.."],
+        &[b"", b"./a"],
+        &[b"", b"/a"],
+        &[b"", b"a//b"],
+    ] {
+        assert!(manifests::recorded(&manifest(paths)).is_none(), "{paths:?}");
+    }
+    // Cut short anywhere but between entries.
+    let whole = manifest(&[b"", b"a"]);
+    for len in (1..whole.len()).filter(|&len| len != entry(b"").len()) {
+        assert!(manifests::recorded(&whole[..len]).is_none(), "{len}");
+    }
+}

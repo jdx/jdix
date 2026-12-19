@@ -1,8 +1,9 @@
 //! Reuse of an unchanged verbatim object without hashing its contents again.
 //!
 //! After an existing object's full NAR hash matches, its metadata is
-//! recorded in a manifest in the store's private state. The next reuse walks
-//! the object with lstat alone. If every entry still has the same path,
+//! recorded in a manifest in the store's private state. The next reuse
+//! checks each recorded path with lstat alone, without listing directories,
+//! on several threads for a large object. If every entry still has the same path,
 //! type, device, inode, size, mode, owner, group, link count, modification
 //! and change times (nanoseconds), and symlink target, the object is reused
 //! without reading its files. Anything else, including a missing or
@@ -58,16 +59,18 @@ pub(super) fn verify(
         .file_name()
         .ok_or_else(|| invalid("invalid store name"))?;
     let manifest = store.join(DIRECTORY).join(name);
-    let mut expected = binding(name, nar_size, nar_hash);
-    let header = expected.len();
-    let before = snapshot(path, &mut expected).map(|()| expected);
-    if let Ok(expected) = &before
-        && read(store, &manifest).is_ok_and(|recorded| recorded == *expected)
+    let binding = binding(name, nar_size, nar_hash);
+    if let Ok(recorded) = read(store, &manifest)
+        && let Some(entries) = recorded.strip_prefix(binding.as_slice())
+        && unchanged(path, entries)
     {
         return Ok(());
     }
     #[cfg(test)]
     FULL.with(|n| n.set(n.get() + 1));
+    let header = binding.len();
+    let mut before = binding;
+    let before = snapshot(path, &mut before).map(|()| before);
     if let Err(error) = full() {
         // Only an unchanged tree can match a manifest, so a stale one could
         // only cost a walk. Remove it anyway.
@@ -138,6 +141,27 @@ fn entry(
     *remaining = remaining
         .checked_sub(1)
         .ok_or_else(|| invalid("too many entries"))?;
+    if describe(path, relative, out)? {
+        let mut names = fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort_unstable();
+        for name in names {
+            let len = relative.len();
+            if len > 0 {
+                relative.push(b'/');
+            }
+            relative.extend(name.as_bytes());
+            entry(&path.join(&name), relative, out, depth + 1, remaining)?;
+            relative.truncate(len);
+        }
+    }
+    Ok(())
+}
+
+/// Append the metadata of the entry at `path` alone. Returns whether it is
+/// a directory.
+fn describe(path: &Path, relative: &[u8], out: &mut Vec<u8>) -> io::Result<bool> {
     let meta = path.symlink_metadata()?;
     let kind = meta.file_type();
     bytes_field(out, relative);
@@ -171,22 +195,95 @@ fn entry(
     if kind.is_symlink() {
         bytes_field(out, fs::read_link(path)?.as_os_str().as_bytes());
     }
-    if kind.is_dir() {
-        let mut names = fs::read_dir(path)?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<io::Result<Vec<_>>>()?;
-        names.sort_unstable();
-        for name in names {
-            let len = relative.len();
-            if len > 0 {
-                relative.push(b'/');
-            }
-            relative.extend(name.as_bytes());
-            entry(&path.join(&name), relative, out, depth + 1, remaining)?;
-            relative.truncate(len);
+    Ok(kind.is_dir())
+}
+
+/// Whether every entry recorded in `entries` still has the recorded
+/// metadata, checking each recorded path with lstat alone.
+///
+/// The directories are not listed. Adding, removing or renaming an entry
+/// changes its directory's change time, so a directory whose metadata
+/// matches holds the same names. Every entry must match, so the order of
+/// the checks does not matter, and a large object is checked on several
+/// threads.
+fn unchanged(root: &Path, entries: &[u8]) -> bool {
+    let Some(entries) = recorded(entries) else {
+        return false;
+    };
+    let check = |entries: &[Recorded<'_>]| {
+        let mut out = Vec::new();
+        entries.iter().all(|entry| {
+            out.clear();
+            let path = match entry.relative {
+                [] => root.to_path_buf(),
+                relative => root.join(OsStr::from_bytes(relative)),
+            };
+            describe(&path, entry.relative, &mut out).is_ok() && out == entry.bytes
+        })
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(CHECK_THREADS);
+    if threads < 2 || entries.len() < PARALLEL_ENTRIES {
+        return check(&entries);
+    }
+    let chunk = entries.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let checks: Vec<_> = entries
+            .chunks(chunk)
+            .map(|entries| scope.spawn(move || check(entries)))
+            .collect();
+        checks
+            .into_iter()
+            .all(|check| check.join().unwrap_or(false))
+    })
+}
+
+/// Objects with at least this many entries are checked on several threads.
+const PARALLEL_ENTRIES: usize = 4096;
+const CHECK_THREADS: usize = 8;
+
+/// One entry of a manifest: its relative path and all of its bytes.
+pub(super) struct Recorded<'a> {
+    relative: &'a [u8],
+    bytes: &'a [u8],
+}
+
+/// Split the entries of a manifest, root first. None if they do not parse
+/// or name a path outside the object.
+pub(super) fn recorded(mut rest: &[u8]) -> Option<Vec<Recorded<'_>>> {
+    fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (len, tail) = rest.split_first_chunk::<8>()?;
+        let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+        let (field, tail) = tail.split_at_checked(len)?;
+        *rest = tail;
+        Some(field)
+    }
+    let mut entries = Vec::new();
+    while !rest.is_empty() {
+        let start = rest;
+        let relative = field(&mut rest)?;
+        let (&kind, tail) = rest.split_first()?;
+        rest = tail.get(11 * 8..)?;
+        if kind == b'l' {
+            field(&mut rest)?;
+        }
+        let root = entries.is_empty();
+        let confined = relative
+            .split(|&byte| byte == b'/')
+            .all(|name| !matches!(name, b"" | b"." | b".."));
+        if root != relative.is_empty() || !root && !confined {
+            return None;
+        }
+        entries.push(Recorded {
+            relative,
+            bytes: &start[..start.len() - rest.len()],
+        });
+        if entries.len() > crate::nar::MAX_NODES {
+            return None;
         }
     }
-    Ok(())
+    (!entries.is_empty()).then_some(entries)
 }
 
 // Only a private manifest in a private directory, both owned by this user,
