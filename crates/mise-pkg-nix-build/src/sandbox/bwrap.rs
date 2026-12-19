@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 pub(super) const LAUNCHER: &str = "/usr/bin/bwrap";
 pub(super) const NAME: &str = "Bubblewrap";
@@ -118,26 +118,48 @@ const NEWER_OPTIONS: [(&str, &str); 7] = [
     ("--tmp-overlay", "0.11.0"),
 ];
 
-/// Run the host's Bubblewrap with `arg` once per process and keep its
-/// standard output, or None if it could not run.
-fn launcher_output(
-    arg: &'static str,
-    cell: &'static OnceLock<Option<String>>,
-) -> Option<&'static str> {
-    cell.get_or_init(|| {
-        let output = Command::new(LAUNCHER)
-            .arg(arg)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+/// The file [LAUNCHER] names: device, inode, size and modification time.
+type Identity = (u64, u64, u64, i64, i64);
+
+/// A launcher output, kept for as long as [LAUNCHER] is the same file.
+type Cached = Mutex<Option<(Identity, Option<String>)>>;
+
+/// Run the host's Bubblewrap with `arg` and keep its standard output, or
+/// None if it could not run. The output is reused until [LAUNCHER] is
+/// replaced, so upgrading Bubblewrap needs no restart. The launch closes
+/// inherited descriptors, as every sandbox launch does.
+fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(LAUNCHER).ok()?;
+    let identity = (
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    );
+    let mut cached = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((seen, output)) = cached.as_ref()
+        && *seen == identity
+    {
+        return output.clone();
+    }
+    let mut command = Command::new(LAUNCHER);
+    command
+        .arg(arg)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    agent_bridle_fdguard::deny_inherited_fds(&mut command);
+    let output = command.output().ok().and_then(|output| {
         output
             .status
             .success()
             .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    })
-    .as_deref()
+    });
+    *cached = Some((identity, output.clone()));
+    output
 }
 
 /// Refuse a command that passes an option the host's Bubblewrap lacks,
@@ -147,16 +169,15 @@ fn launcher_output(
 /// those a distribution backported. If Bubblewrap can't run, launching the
 /// command reports that.
 fn require_options(command: &Command, hidden: &[&str]) -> Result<(), SandboxError> {
-    static HELP: OnceLock<Option<String>> = OnceLock::new();
-    static VERSION: OnceLock<Option<String>> = OnceLock::new();
+    static HELP: Cached = Mutex::new(None);
+    static VERSION: Cached = Mutex::new(None);
     let Some(help) = launcher_output("--help", &HELP) else {
         return Ok(());
     };
-    match missing_option(command, hidden, help) {
+    match missing_option(command, hidden, &help) {
         Some((option, since)) => Err(SandboxError::Outdated {
             version: launcher_output("--version", &VERSION)
-                .unwrap_or("an unknown version")
-                .to_owned(),
+                .unwrap_or_else(|| "an unknown version".to_owned()),
             option,
             since,
         }),
@@ -593,7 +614,10 @@ impl StorePlan {
             }
             // Skip the root. Keep the descriptor path for small snapshots
             // even on systems without unprivileged OverlayFS.
+            // Check the overlay options before staging the lower tree, so a
+            // refusal leaves nothing behind.
             Some(Workspace::Snapshot(source)) if source.entries().nth(512 + 1).is_some() => {
+                require_options(&Command::new(LAUNCHER), &["--overlay-src", "--tmp-overlay"])?;
                 lower = Some(snapshot::overlay(source, &mut sandbox)?);
             }
             // A small snapshot passes --perms inside its --args blob.
