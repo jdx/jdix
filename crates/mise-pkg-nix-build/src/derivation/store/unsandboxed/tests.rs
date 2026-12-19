@@ -687,6 +687,12 @@ fn a_sealed_output_directory_reaches_the_audit() {
         .unwrap();
     assert!(built.outputs["out"].object.path.join("x").exists());
     assert_eq!(fixture.claims(), 0);
+    // Not even its owner can list it.
+    let fixture = Fixture::new();
+    let built = fixture
+        .build(r#"mkdir -p "$out" && echo x > "$out/x" && chmod 111 "$out""#)
+        .unwrap();
+    assert!(built.outputs["out"].object.path.join("x").exists());
 }
 
 #[test]

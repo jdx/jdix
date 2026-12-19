@@ -320,8 +320,8 @@ fn take_output(store: &HeldStore, name: &str, claim: &mut Claim, target: &Path) 
         // Moving a directory to another parent rewrites its `..`, which
         // needs write access to it; the builder may have sealed it. The
         // claim covered the name, or this would have failed with
-        // InvalidData, so open it up and move it again, then restore its
-        // mode.
+        // InvalidData, so open it up and move it again. Its mode stays
+        // open: canonicalization must list it, and resets every mode.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             let Some(mode) = store.sealed(name) else {
                 return Err(error);
@@ -332,8 +332,7 @@ fn take_output(store: &HeldStore, name: &str, claim: &mut Claim, target: &Path) 
                 rustix::fs::Mode::from_raw_mode(mode | 0o700),
                 rustix::fs::AtFlags::empty(),
             )?;
-            claim.move_out(target)?;
-            return fs::set_permissions(target, fs::Permissions::from_mode(mode & 0o7777));
+            return claim.move_out(target);
         }
         moved => moved,
     };
@@ -586,13 +585,29 @@ impl Reap {
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let left = builder_processes(self.group, &self.markers, self.since)?;
+            let (left, unreadable) = match builder_processes(self.group, &self.markers, self.since)
+            {
+                Ok(scan) => scan,
+                Err(error) => {
+                    // Nothing else can be found, but the group can still be
+                    // stopped.
+                    if let Some(group) = self.group {
+                        let _ = rustix::process::kill_process_group(group, Signal::KILL);
+                    }
+                    return Err(error);
+                }
+            };
             // Once the group has no live member, stop signalling it: its ID
             // could then be reused.
             if !left.iter().any(|found| found.member) {
                 self.group = None;
             }
             if left.is_empty() {
+                // Everything found is gone. One whose descriptors can't be
+                // read may still hold a lock, so the claims stay.
+                if let Some(error) = unreadable {
+                    return Err(error);
+                }
                 self.settled = true;
                 return Ok(());
             }
@@ -603,7 +618,8 @@ impl Reap {
                 kill(found.pid, self.group, &self.markers, self.since);
             }
             if Instant::now() > deadline {
-                self.survivors_hold_every_lock = left.iter().all(|found| found.holds_every_lock);
+                self.survivors_hold_every_lock =
+                    unreadable.is_none() && left.iter().all(|found| found.holds_every_lock);
                 return Err(io::Error::other(format!(
                     "processes the builder started are still running after SIGKILL \
                      ({:?}); their outputs stay claimed until they exit",
@@ -640,17 +656,21 @@ struct Found {
 }
 
 /// This user's other processes that are live members of `group` or whose
-/// descriptor shares one of the locks in `markers`. Fails if /proc can't be
-/// read, rather than find nothing.
+/// descriptor shares one of the locks in `markers`, and the error for a
+/// process that may be the builder's but whose descriptors can't be read
+/// ([classify]), if any. That one is listed too if it is in `group`, so the
+/// group is still signalled. Fails if /proc can't be read, rather than find
+/// nothing.
 fn builder_processes(
     group: Option<Pid>,
     markers: &[(u64, u64)],
     since: u64,
-) -> io::Result<Vec<Found>> {
+) -> io::Result<(Vec<Found>, Option<io::Error>)> {
     let me = std::process::id();
     fs::read_dir("/proc/self/fd")?;
     let group = group.map(|group| group.as_raw_nonzero().to_string());
     let mut found = Vec::new();
+    let mut unreadable = None;
     for entry in fs::read_dir("/proc")? {
         let Some(pid) = entry?
             .file_name()
@@ -662,17 +682,29 @@ fn builder_processes(
         if pid == me {
             continue;
         }
-        if let Some((member, held)) = classify(pid, group.as_deref(), markers, since)?
-            && let Some(pid) = Pid::from_raw(pid as i32)
-        {
-            found.push(Found {
-                pid,
+        let Some(id) = Pid::from_raw(pid as i32) else {
+            continue;
+        };
+        match classify(pid, group.as_deref(), markers, since) {
+            Ok(Some((member, held))) => found.push(Found {
+                pid: id,
                 member,
                 holds_every_lock: held == markers.len(),
-            });
+            }),
+            Ok(None) => {}
+            Err(error) => {
+                if process_stat(pid).is_some_and(|stat| Some(&stat.group) == group.as_ref()) {
+                    found.push(Found {
+                        pid: id,
+                        member: true,
+                        holds_every_lock: false,
+                    });
+                }
+                unreadable.get_or_insert(error);
+            }
         }
     }
-    Ok(found)
+    Ok((found, unreadable))
 }
 
 /// Whether `pid` is one of the builder's processes, and if so whether it is
