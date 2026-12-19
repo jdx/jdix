@@ -289,3 +289,33 @@ fn reproduces_signed_images_without_changing_them() {
         std::io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn verifies_trees_relocated_from_separate_directories() {
+    use crate::{relocate_trees, verify_relocated_trees};
+    let sources = private();
+    let output = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let root = sources.path().join("program");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("config"), format!("{}/lib\n", library.store_path)).unwrap();
+    let file = sources.path().join("library");
+    fs::write(&file, b"inert").unwrap();
+    let trees = [(program.clone(), root), (library.clone(), file)];
+    let prefix = output.path();
+    let report = relocate_trees(&trees, prefix, prefix).unwrap();
+    let verify = || verify_relocated_trees(&trees, prefix);
+    check_reuse(prefix, verify(), &report);
+    // Each object is compared with its own tree.
+    let swapped = [
+        (program.clone(), trees[1].1.clone()),
+        (library.clone(), trees[0].1.clone()),
+    ];
+    assert!(verify_relocated_trees(&swapped, prefix).is_err());
+    let config = report.objects[0].path.join("config");
+    writable(&config, 0o444);
+    fs::write(&config, format!("{}/lib\n", library.store_path)).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(verify().is_err());
+}
