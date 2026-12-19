@@ -560,3 +560,107 @@ fn an_abandoned_claim_lasts_while_a_duplicate_holds_its_lock() {
     assert!(!marker(root.path()).exists());
     import(&store).unwrap();
 }
+
+/// Run the calling test again in a child process with at most `limit`
+/// open descriptors. True in that child.
+fn with_descriptor_limit(limit: u64) -> bool {
+    use rustix::process::{Resource, Rlimit, setrlimit};
+    const CHILD: &str = "MISE_TEST_DESCRIPTOR_LIMIT";
+    if std::env::var_os(CHILD).is_some() {
+        let limit = Rlimit {
+            current: Some(limit),
+            maximum: Some(limit),
+        };
+        setrlimit(Resource::Nofile, limit).unwrap();
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CHILD, "1")
+        .args(["--exact", "--test-threads=1"])
+        .arg(thread::current().name().unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    false
+}
+
+/// A tree `levels` deep at `path`, made level by level.
+fn deep(path: &Path, levels: usize) {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    fs::create_dir(path).unwrap();
+    let mut dir = File::open(path).unwrap();
+    for _ in 0..levels {
+        mkdirat(&dir, "a", Mode::RWXU).unwrap();
+        dir = File::from(
+            openat(&dir, "a", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn a_deep_claimed_tree_is_finished_under_a_low_descriptor_limit() {
+    if !with_descriptor_limit(64) {
+        return;
+    }
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    // Released by its holder.
+    let claim = store.claim(BUILT).unwrap();
+    deep(&claim.path(), 200);
+    claim.release().unwrap();
+    assert!(store.path().join(name()).symlink_metadata().is_err());
+    // Left by a holder that crashed.
+    fs::write(marker(root.path()), CONFIRMED).unwrap();
+    deep(&store.path().join(name()), 200);
+    sweep(&store);
+    assert!(store.path().join(name()).symlink_metadata().is_err());
+    assert!(!marker(root.path()).exists());
+    import(&store).unwrap();
+}
+
+#[test]
+fn a_claimed_output_moves_out_and_finishes_its_claim() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    let out = root.path().join("out");
+    // An existing destination is never replaced, and the claim stays.
+    fs::create_dir(&out).unwrap();
+    let error = claim.move_out(&out).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    assert_eq!(
+        import(&store).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    fs::remove_dir(&out).unwrap();
+    claim.move_out(&out).unwrap();
+    assert!(out.join("lib/sealed/half").exists());
+    assert!(store.path().join(name()).symlink_metadata().is_err());
+    assert!(!marker(root.path()).exists());
+    drop(claim);
+    assert!(out.join("lib/sealed/half").exists());
+    import(&store).unwrap();
+}
+
+#[test]
+fn a_move_out_never_takes_what_was_published_after_the_claims_were_replaced() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    let claims = marker(root.path()).parent().unwrap().to_owned();
+    fs::rename(&claims, claims.with_file_name("old-claims")).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&claims).unwrap();
+    // Nothing refuses the name now, so it is installed.
+    import(&store).unwrap();
+    let out = root.path().join("out");
+    let error = claim.move_out(&out).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(!out.exists());
+    claim.release().unwrap();
+    intact(&store);
+}
