@@ -11,6 +11,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+mod clone;
 mod existing;
 pub(crate) use existing::Existing;
 #[cfg(test)]
@@ -71,6 +73,12 @@ pub struct CopyState {
     // A durable file was synced and still needs a device cache flush.
     #[cfg(target_os = "macos")]
     flush: bool,
+    // The current object's directories to clone whole.
+    #[cfg(target_os = "macos")]
+    unchanged: clone::Unchanged,
+    // Set once the filesystem refuses to clone a directory.
+    #[cfg(target_os = "macos")]
+    no_tree_clone: bool,
     // Set once the filesystem refuses to clone, so unchanged files are not
     // compared against their input again.
     #[cfg(target_os = "linux")]
@@ -327,6 +335,23 @@ impl CopyState {
         _: &Path,
         _: &[u8],
     ) -> io::Result<Option<(File, bool)>> {
+        Ok(None)
+    }
+
+    /// Clone `input` whole if the scan found relocation leaves it
+    /// unchanged, returning its digest. See [clone].
+    #[cfg(target_os = "macos")]
+    fn clone_unchanged_entry(&mut self, input: &Path, output: &Path) -> io::Result<Option<Copied>> {
+        let Some((digest, identity)) = self.unchanged.remove(input) else {
+            return Ok(None);
+        };
+        if clone::entry(input, output, identity)? {
+            self.created();
+            return Ok(Some(Copied::Ready(digest)));
+        }
+        // Copy every remaining entry instead.
+        self.no_tree_clone = true;
+        self.unchanged.clear();
         Ok(None)
     }
 
@@ -822,7 +847,23 @@ pub fn copy(
     source: &str,
     state: &mut CopyState,
 ) -> io::Result<[u8; 32]> {
-    let node = copy_node(input, output, paths, source, state, 0)?;
+    #[cfg(target_os = "macos")]
+    if state.existing.is_none()
+        && !state.no_tree_clone
+        && input.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+    {
+        #[cfg(test)]
+        let off = NO_TREE_CLONES.with(|off| off.get());
+        #[cfg(not(test))]
+        let off = false;
+        if !off {
+            state.unchanged = clone::scan(input, paths);
+        }
+    }
+    let node = copy_node(input, output, paths, source, state, 0);
+    #[cfg(target_os = "macos")]
+    state.unchanged.clear();
+    let node = node?;
     // A file can also be the root of a store object.
     #[cfg(target_os = "macos")]
     let node = {
@@ -851,6 +892,12 @@ fn copy_node(
     }
     let meta = input.symlink_metadata()?;
     if meta.is_dir() {
+        // A directory relocation leaves unchanged, cloned with its entries
+        // in their sealed modes.
+        #[cfg(target_os = "macos")]
+        if let Some(copied) = state.clone_unchanged_entry(input, output)? {
+            return Ok(copied);
+        }
         if let Some(existing) = &state.existing {
             existing.directory(output)?;
         } else {
@@ -884,6 +931,10 @@ fn copy_node(
         state.report.links_changed += usize::from(old != target);
         Ok(Copied::Ready(link_digest(&target)))
     } else if meta.is_file() {
+        #[cfg(target_os = "macos")]
+        if let Some(copied) = state.clone_unchanged_entry(input, output)? {
+            return Ok(copied);
+        }
         let executable = meta.mode() & 0o111 != 0;
         if paths.renames_store() && state.existing.is_none() && meta.len() > INPUT_LIMIT {
             return state
@@ -1100,6 +1151,13 @@ thread_local! {
 fn count_clone() {
     #[cfg(test)]
     CLONES.with(|count| count.set(count.get() + 1));
+}
+
+// Entries cloned whole, and a switch that copies every entry instead.
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    pub(crate) static TREE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static NO_TREE_CLONES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
