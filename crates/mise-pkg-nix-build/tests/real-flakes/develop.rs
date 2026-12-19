@@ -3,7 +3,7 @@
 //! shell hook never runs and no project files are exposed. Inputs that are
 //! not in the cache are not built: staging fails instead.
 use super::realize::{Mirror, private_dir};
-use super::{git_snapshot, installable, offline, DirCache};
+use super::{DirCache, git_snapshot, installable, offline, smoke_command};
 use mise_pkg_nix_build::{BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches};
 use mise_pkg_store::Client;
 use serde_json::{Value, json};
@@ -11,7 +11,8 @@ use std::path::Path;
 use std::process::Output;
 use std::time::Instant;
 
-/// The command run in the shell. `uname` comes from stdenv's coreutils.
+/// The command run in the shell, unless `REAL_FLAKES_SMOKE` names a `bash
+/// -c` script. `uname` comes from stdenv's coreutils.
 const COMMAND: [&str; 2] = ["uname", "-m"];
 
 #[cfg(target_os = "macos")]
@@ -19,12 +20,12 @@ fn run(plan: &DevShellPlan, work: &Path) -> Result<Output, BuildError> {
     // Seatbelt has no mounts: the inputs are relocated under a scratch
     // directory, whose prefix must be shorter than every store path.
     let scratch = private_dir(&work.join("x"))?;
-    plan.run_relocated_trusted(&scratch, &COMMAND)
+    plan.run_relocated_trusted(&scratch, &smoke_command(&COMMAND))
 }
 
 #[cfg(target_os = "linux")]
 fn run(plan: &DevShellPlan, _work: &Path) -> Result<Output, BuildError> {
-    plan.run_trusted(&COMMAND)
+    plan.run_trusted(&smoke_command(&COMMAND))
 }
 
 /// `develop <nars> <mirror> <online|offline> <work> <system> <name> <project> <tracked> <rev> <lastModified>`
@@ -129,7 +130,7 @@ pub fn develop(args: &[String]) -> Value {
         "status": if ok { "ok" } else { "error" },
         "stage": "develop",
         "drv_path": closure.drv_path,
-        "command": COMMAND,
+        "command": smoke_command(&COMMAND),
         "stage_seconds": stage_seconds,
         "hook": plan.shell_hook().is_some(),
         "runs": runs,

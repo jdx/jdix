@@ -269,6 +269,21 @@ pub(crate) fn installable<'a>(kind: &str, name: &'a str) -> Installable<'a> {
     }
 }
 
+/// The command a dev shell smoke test runs: the `REAL_FLAKES_SMOKE` script
+/// under `bash -c`, or `default`.
+pub(crate) fn smoke_command(default: &[&str]) -> Vec<String> {
+    match std::env::var("REAL_FLAKES_SMOKE") {
+        Ok(script) if !script.is_empty() => vec!["bash".into(), "-c".into(), script],
+        _ => default.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+/// The last `limit` bytes of command output, lossily decoded.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn tail(bytes: &[u8], limit: usize) -> String {
+    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(limit)..]).into_owned()
+}
+
 pub(crate) fn error_json(stage: &str, err: &dyn std::fmt::Display) -> Value {
     json!({"status": "error", "stage": stage, "error": err.to_string()})
 }

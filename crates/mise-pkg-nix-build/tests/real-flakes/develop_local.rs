@@ -4,24 +4,29 @@
 //! `develop`, which only stages from the cache, this measures what local
 //! builds add.
 use super::realize::{CACHE, Mirror, plan_json, private_dir};
-use super::{DirCache, git_snapshot, installable, offline};
+use super::{DirCache, git_snapshot, installable, offline, smoke_command, tail};
 use mise_pkg_nix_build::{BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches};
 use mise_pkg_store::Client;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 
-/// Run a fixed command in the development shell: stdenv setup, no hook,
-/// no project files, no network.
+/// Run a command in the development shell: stdenv setup, no hook, no
+/// project files, no network. `REAL_FLAKES_SMOKE` replaces the fixed
+/// command with a `bash -c` script that must exit successfully.
 fn smoke_shell(plan: &DevShellPlan) -> Value {
-    match plan.run_trusted(&["bash", "-c", "echo dev-shell-ok"]) {
-        Ok(output) if output.status.success() && output.stdout.starts_with(b"dev-shell-ok") => {
-            json!({"status": "ok"})
+    let argv = smoke_command(&["bash", "-c", "echo dev-shell-ok"]);
+    let custom = std::env::var_os("REAL_FLAKES_SMOKE").is_some_and(|s| !s.is_empty());
+    match plan.run_trusted(&argv) {
+        Ok(output)
+            if output.status.success()
+                && (custom || output.stdout.starts_with(b"dev-shell-ok")) =>
+        {
+            json!({"status": "ok", "stdout": tail(&output.stdout, 300)})
         }
         Ok(output) => {
-            let stderr = &output.stderr[output.stderr.len().saturating_sub(600)..];
-            let tail = String::from_utf8_lossy(stderr);
-            json!({"status": "error", "error": format!("{}: {tail}", output.status)})
+            let stderr = tail(&output.stderr, 600);
+            json!({"status": "error", "error": format!("{}: {stderr}", output.status)})
         }
         Err(err) => json!({"status": "error", "error": err.to_string()}),
     }
@@ -139,6 +144,8 @@ pub fn develop(args: &[String]) -> Value {
         "plan_seconds": plan_seconds,
         "seconds": realize_seconds,
         "smoke": cold_smoke,
+        // The shell hook never runs here; this only records that one exists.
+        "hook": shell.shell_hook().is_some(),
         "warm": warm,
         "mirror_requests": mirror.requests,
         "mirror_downloads": mirror.downloads,

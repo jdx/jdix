@@ -1,11 +1,18 @@
 # Real flake comparison
 
-This local-only harness runs the native evaluator on 28 unchanged developer
-flakes and compares it with official Nix 2.36.0. Each flake uses the commit
-recorded in [cohort.tsv](cohort.tsv). The projects are the purposive sample
+This local-only harness runs the native evaluator on 106 unchanged developer
+projects and compares it with official Nix 2.36.0. Each flake uses the commit
+recorded in [cohort.tsv](cohort.tsv), with its ecosystem, the flake styles
+its lock shows and why it was picked. Rows 01 to 28 are the purposive sample
 frozen on 2026-12-17: libraries, language servers, editors and developer
-tools across Nix, Rust, Haskell, Go, Zig, C++ and Python. HEAD is never
-refreshed. The harness needs the network, official Nix and Bubblewrap, so
+tools across Nix, Rust, Haskell, Go, Zig, C++ and Python. Rows 29 to 106
+were frozen on 2026-12-18 from popular GitHub projects with a root
+`flake.nix` and `flake.lock`, spread over Rust (crane, naersk,
+rust-overlay, fenix), Go (gomod2nix, buildGoModule), Python (uv2nix,
+poetry2nix), Node, Haskell (haskell-flake, haskell.nix), Zig, C/C++,
+OCaml, Lean, Clojure, Scala, Android and Lua, in flake-parts, flake-utils,
+devenv, numtide/devshell, blueprint and plain flakes. No NixOS system
+configurations. HEAD is never refreshed. The harness needs the network, official Nix and Bubblewrap, so
 CI never runs it. Like the parity probe in mise-pkg-nix-runtime, it builds as
 a scratch package and adds no edges to the workspace dependency graph. All
 bulk data lives in a data directory outside Git.
@@ -107,7 +114,10 @@ Files:
 - `run.py`: the driver for both evaluators and for `--realize`.
 - `report.py`: renders the tables.
 - `prepare.sh`: fetches the projects and inputs.
-- `cohort.tsv`: the frozen project list and commits.
+- `cohort.tsv`: the frozen project list and commits: id, repository,
+  commit, ecosystem, flake styles and why it was picked.
+- `scoreboard.py`, `selections.tsv` and [SCOREBOARD.md](SCOREBOARD.md):
+  the per-selection scoreboard; see below.
 
 `prepare.sh` writes `git/<id>` (a shallow clone of exactly the recorded
 commit, checked against it), `git/<id>.tracked` (`git ls-files -s -z`),
@@ -116,6 +126,116 @@ input, verified against its `narHash`). It installs no Git hooks, sends no
 credentials and makes HTTPS requests only. `run.py --only 05 20` limits a run
 to some projects. `report.py RESULTS BASELINE` marks the rows whose verdict
 changed.
+
+## Scoreboard
+
+`scoreboard.py` extends the comparison from one default selection per kind
+to the selections a developer would use, listed in
+[selections.tsv](selections.tsv): the default `nix build`, `nix run` and
+`nix develop` of each project, then its named dev shells, packages and apps,
+each with a smoke command. A package's or app's smoke command is the
+arguments for its program (`-` builds only); a shell's is a `bash -c`
+script run inside it. `select` drafts the file from the enumerated outputs,
+choosing each shell's smoke command from the tools its compared derivation
+lists; it was then reviewed by hand. The defaults are realized, and the
+first named shell or package of a kind with no default; the rest are
+compared only. A selection with the same derivation and smoke command as
+one already realized (a `nix run` of the default package, say) is not
+realized again. It writes
+`scoreboard/` in the data directory (`scoreboard-<system>/` for another
+system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
+
+1. **enumerate**: official Nix lists each project's outputs. It may
+   substitute from cache.nixos.org for import from derivation, with the
+   network, but builds nothing (`max-jobs = 0`), so no project code runs.
+2. **compare**: both evaluators on every selection, as `run.py --ifd`
+   does, with one difference on the official side: Nix first evaluates
+   with the network, fetching what evaluation locks itself and
+   substituting imports from cache.nixos.org, but building nothing. Only
+   if an import needs a local build does it evaluate again offline,
+   building in the outer sandbox (`imports_built`). So a source the native
+   side cannot fetch no longer fails both sides. Inputs the native side
+   could not verify while preparing (`fetch/<id>.json`) are left for Nix to
+   fetch, and that preparation error is the native row's error. A row
+   records `.drv` identity (the verdict) and output path identity
+   (`outputs_match`).
+3. **native**: each matching selection that is realized, with
+   `realize` (packages and apps) or `develop-local` (shells), online then
+   offline as `run.py --realize` does. `REAL_FLAKES_SMOKE` passes the
+   shell's smoke command. The offline invocation, a cold run into empty
+   directories and a warm run with the same directories, runs under
+   `strace -f`, which records every `connect` and `execve`. A
+   non-loopback internet connection that was not refused for lack of a
+   route counts as network use: the builds' own sandbox has no route, so
+   only a process outside it could get further. Any host Nix binary, or a
+   `curl`, `wget`, `git` or `ssh` outside a store, counts too.
+4. **nix**: each realized selection that official Nix evaluates, with
+   Nix's store mounted at `/nix` and `sandbox = false`, as in `--ifd`.
+   Nix's own sandbox cannot nest inside Bubblewrap; the outer sandbox has
+   no network and provides `/bin/sh` from Nix's busybox, as Nix's sandbox
+   would. A **prime** store first substitutes everything cache.nixos.org
+   has (network, `max-jobs = 0`), then builds the fixed-output derivations
+   that would otherwise be built, which get the network as hash-pinned
+   fetches; anything else they need is built before, offline. Each
+   selection then gets an empty **cold** store that substitutes only from
+   the prime store (`local?root=/prime`, read-only and trusted, which Nix
+   needs to use it at all; its paths are cache.nixos.org's, fixed outputs
+   and the few builds those fetchers needed). An untimed setup evaluation with
+   the network, no substituters and no builds fills Nix's fetcher cache
+   first. The cold run is `nix build` (or `nix develop --command` with the
+   smoke script, which runs the shell hook as Nix does), then a **warm**
+   repeat in the same store, both without network. A package's program
+   runs from the store, read-only, in Bubblewrap with no network and an
+   empty home.
+5. **check**: each checkout is still the recorded commit with no changed,
+   extra or ignored files and the same index, with no Git hooks, and the
+   host has no `/nix` and no `nix` on `PATH`.
+6. **report**: totals, bucket counts, per-project rows and the ranked
+   failure buckets in Markdown, plus `selections.tsv` and `buckets.json`
+   (every failure with its exact error) beside the results.
+
+Both sides build with the same parallelism: the library sets
+`NIX_BUILD_CORES=1` and builds one derivation at a time, so Nix gets
+`cores = 1` and `max-jobs = 1`. Native cold and warm times add the
+selection's evaluation time to the realization runs, which the tool times
+after evaluating; Nix's include its evaluation. Native cold substitutes
+from the local mirror of cache.nixos.org's compressed NARs, Nix's from the
+uncompressed prime store, which favours Nix slightly. Cache hits and local
+builds come from each side's plan for the cold run (`nix build --dry-run`
+for Nix). A phase stops after `SCOREBOARD_PHASE_TIMEOUT` seconds (30
+minutes by default), which counts as a timeout, not a verdict.
+
+Each selection stops at its first failure, in this order: setup, the
+comparison (native evaluation error, derivation mismatch, or an error from
+Nix alone), the native online and offline runs, the smoke command, then the
+network audit. The bucket is the stage and the normalized first line of the
+error (store paths, hashes and numbers replaced), with a few named buckets
+for common shapes of one cause. Every derivation mismatch is listed in
+[regressions.tsv](regressions.tsv), which `report` checks: a listed
+selection that no longer matches fails the report.
+
+```sh
+data=~/.cache/mise-pkg-real-flakes
+tool=crates/mise-pkg-nix-build/tests/real-flakes
+export MISE_PKG_TEST_NIX_ARCHIVE=~/Downloads/nix-2.36.0-x86_64-linux.tar.xz
+bin=$(bash $tool/prepare.sh "$data")
+python3 -I $tool/scoreboard.py "$data" "$bin" enumerate --jobs 8
+python3 -I $tool/scoreboard.py "$data" "$bin" compare --jobs 8
+python3 -I $tool/scoreboard.py "$data" "$bin" native --jobs 8 &
+python3 -I $tool/scoreboard.py "$data" "$bin" nix --jobs 8
+wait
+python3 -I $tool/scoreboard.py "$data" "$bin" check
+python3 -I $tool/scoreboard.py "$data" "$bin" report --output $tool/SCOREBOARD.md
+```
+
+`--only 05 20` limits a stage to some projects. For aarch64-darwin, run
+`enumerate` and `compare` with `--system aarch64-darwin` on Linux (Nix
+evaluates the Darwin outputs there and builds nothing, so compare fetches
+as `--fetch` does instead of importing from derivations). Then copy
+`cohort.tsv`, `git/`, `nars/` and `scoreboard-aarch64-darwin/` to the Mac
+and run `compare --recorded-nix`, `native`, `check` and `report` there with
+`--system aarch64-darwin`. Shells use `develop` there, which stages from
+the cache only, and there is no Nix side or strace audit.
 
 ## Other systems and macOS
 
