@@ -434,6 +434,13 @@ impl StorePlan {
                 return Err(BuildError::Output(physical.join(name)));
             }
         }
+        // What a canonical spelling of the store directory may name.
+        let objects: Vec<&str> = self
+            .closure
+            .keys()
+            .map(String::as_str)
+            .chain(outputs.iter().copied())
+            .collect();
         for name in &outputs {
             let built = done.join(name);
             let target = self.directory.join(name);
@@ -443,9 +450,9 @@ impl StorePlan {
             if !(meta.is_dir() || meta.is_file()) {
                 return Err(BuildError::Output(target));
             }
-            mise_pkg_relocate::restore_store(&built, &target, store).map_err(|error| {
-                BuildError::Invalid(format!("restoring {STORE}{name}: {error}"))
-            })?;
+            mise_pkg_relocate::restore_store(&built, &target, store, &objects).map_err(
+                |error| BuildError::Invalid(format!("restoring {STORE}{name}: {error}")),
+            )?;
             output::canonicalize(&target, 0)?;
         }
         self.audit()

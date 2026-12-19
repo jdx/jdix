@@ -369,6 +369,34 @@ fn outputs_naming_the_canonical_store_directory_fail() {
     assert_eq!(builds.read_dir().unwrap().count(), 0);
 }
 
+/// A program that finds its inputs through `realpath`, as Zig finds its
+/// library directory and Python its prefix, records the canonical spelling
+/// of an object's path. It is restored as slashes and `/nix/store`, at the
+/// same length, and stays a reference.
+#[test]
+fn canonical_spellings_of_objects_are_restored_as_aliases() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let mut doc = document("");
+    doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+    let real = r#"$(cd "$tool" && pwd -P)"#;
+    let script = MULTI_SCRIPT.replace("\"$EXTRA\"", &format!("\"{real}/data:/private$out/x\""));
+    doc["derivations"][MULTI]["args"][2] = json!(format!(
+        "case {real} in /private/tmp/*) ;; *) exit 1 ;; esac\n{script}"
+    ));
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
+    let multi = graph.execute_trusted(&mut BuildCache::default()).unwrap();
+    let out = &multi["out"];
+    let text = fs::read_to_string(&out.object.path).unwrap();
+    let expected = format!("////////{TOOL}/data:////////{OUT}/x");
+    assert_eq!(text.lines().nth(3), Some(expected.as_str()));
+    assert!(out.object.references.contains(TOOL));
+    assert!(out.dangling.is_empty());
+}
+
 /// The one sandbox profile that nixpkgs' Python packages add on Darwin
 /// grants the system configuration service, which every other build is
 /// denied. Any other profile is refused.
