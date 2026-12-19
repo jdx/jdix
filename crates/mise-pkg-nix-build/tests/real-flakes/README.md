@@ -95,6 +95,16 @@ relocated copy of its inputs, as `--develop` runs its command there.
 
 ## Run it
 
+These runs build and execute the projects' own code, and the sandbox
+under test is not the security boundary. Run them only on a disposable
+test box with no credentials, off any private network: for this project
+the `e2e` accounts on `elm` (x86_64) and `dogwood` (aarch64), or for
+macOS a throwaway VM cloned for the run. Never run them on a developer
+machine or a host that runs trusted CI. Bring back only results (JSON
+and text), and never execute anything a run produced elsewhere. Give each
+build of the tool its own data directory: every stage installs its
+binary into `bin/` there.
+
 Use Linux x86-64 with working Bubblewrap user namespaces, Rust and Cargo,
 Git, curl, Python 3, GNU time, `prlimit` and `ps`. The tool builds offline, so
 run `cargo fetch --locked` in the repository first. Get the official
@@ -217,7 +227,7 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    empty home.
 5. **check**: each checkout is still the recorded commit with no changed,
    extra or ignored files and the same index, with no Git hooks, and the
-   host has no `/nix` and no `nix` on `PATH`. A Git command that fails is
+   host has no Nix binary: none on `PATH` or in a Nix profile. `/nix` alone is not one, as mise-pkg's opt-in system store lives there; the report notes it. A Git command that fails is
    a check error, not an unchanged checkout. This is one check at the end.
 6. **report**: totals, bucket counts, per-project rows and the ranked
    failure buckets in Markdown, plus `selections.tsv` and `buckets.json`

@@ -1469,8 +1469,20 @@ def check_project(ctx, pid):
     return {"status": "ok" if not problems else "error", "problems": problems}
 
 
+# Where an installed Nix puts its `nix`, besides PATH.
+NIX_BINARIES = ["/nix/var/nix/profiles/default/bin/nix", "/run/current-system/sw/bin/nix",
+                str(Path.home() / ".nix-profile" / "bin" / "nix"),
+                str(Path.home() / ".local" / "state" / "nix" / "profile" / "bin" / "nix")]
+
+
 def stage_check(ctx, ids):
-    host = {"nix_dir": os.path.lexists("/nix"), "nix_on_path": shutil.which("nix") is not None,
+    """`/nix` alone proves nothing: mise-pkg's own opt-in system store
+    (`mise-pkg store setup`) lives there too. What matters is whether a
+    Nix binary exists that a run could have used."""
+    found = [path for path in [shutil.which("nix"), *NIX_BINARIES] if path and os.path.lexists(path)]
+    host = {"nix_binary": sorted(set(found)), "nix_dir": os.path.lexists("/nix"),
+            "mise_pkg_store": os.path.lexists("/nix/.mise-pkg-store"),
+            "nix_on_path": shutil.which("nix") is not None,
             "nix_env": sorted(k for k in os.environ if k.startswith("NIX_"))}
     results = {pid: check_project(ctx, pid) for pid in ids}
     bad = {pid: r for pid, r in results.items() if r["status"] != "ok"}
@@ -1977,9 +1989,7 @@ def report_header(ctx, totals, checks, projects, buckets, timed=(), coverage=Non
         *timing_rows(timed, coverage, darwin),
         "| Checkouts unchanged at the final check | "
         + (f"{unchanged} of {len(project_checks)} | – |" if project_checks else "not checked | – |"),
-        "| Host has `/nix` or `nix` on PATH | "
-        + (("yes" if host.get("nix_dir") or host.get("nix_on_path") else "no") if host else "not checked")
-        + " | – |",
+        "| Host has a Nix binary | " + host_nix(host) + " | – |",
     ]
     if darwin:
         lines += ["", "There is no official Nix side on macOS. Nix needs `/nix`, which a rootless account "
@@ -1992,6 +2002,19 @@ def report_header(ctx, totals, checks, projects, buckets, timed=(), coverage=Non
         by_stage[bucket.split(":", 1)[0]] += len(hits)
     lines += [f"- {stage}: {count}" for stage, count in by_stage.most_common()]
     return lines
+
+
+def host_nix(host):
+    if not host:
+        return "not checked"
+    if "nix_binary" not in host:
+        # Checked before binaries were looked for: `/nix` or `nix` on PATH.
+        return "yes" if host.get("nix_dir") or host.get("nix_on_path") else "no"
+    if host["nix_binary"]:
+        return "yes: " + ", ".join(f"`{path}`" for path in host["nix_binary"])
+    if host.get("mise_pkg_store"):
+        return "no (`/nix` is a mise-pkg store)"
+    return "no" + (" (`/nix` exists)" if host.get("nix_dir") else "")
 
 
 def timing_rows(timed, coverage=None, no_nix=False):
