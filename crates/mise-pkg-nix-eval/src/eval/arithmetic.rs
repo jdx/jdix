@@ -103,7 +103,7 @@ impl<'a> Eval<'a> {
                     Head::Path(base)
                 } else {
                     self.charge(128 + base.target_len() + suffix.len())?;
-                    Head::Path(Rc::new(base.append_archive_path(&suffix)?))
+                    self.append_to_path(base, &suffix)?
                 }
             }
             // Nix appends the right path's text without copying it, so
@@ -116,7 +116,7 @@ impl<'a> Eval<'a> {
                     Head::Path(base)
                 } else {
                     self.charge(128 + base.target_len() + suffix.len())?;
-                    Head::Path(Rc::new(base.append_archive_path(&suffix)?))
+                    self.append_to_path(base, &suffix)?
                 }
             }
             // An absolute literal or an archive root's ancestor on the left
@@ -178,5 +178,41 @@ impl<'a> Eval<'a> {
                 };
             }
         })
+    }
+}
+
+#[cfg(feature = "verified-sources")]
+impl<'a> Eval<'a> {
+    /// `path + text` in an archive. Nix joins lexically and checks names
+    /// only when it reads. No file has a component over 255 bytes, so such
+    /// a join is an inert lexical path with the same text, as `toString`
+    /// shows it. Anything else that is not a valid store name still fails.
+    fn append_to_path(
+        &mut self,
+        base: Rc<crate::bundle::SourcePath>,
+        suffix: &str,
+    ) -> Result<Head<'a>> {
+        match base.append_archive_path(suffix) {
+            Ok(path) => Ok(Head::Path(Rc::new(path))),
+            Err(Error::InvalidSourcePath)
+                if !suffix.contains('\0') && suffix.split('/').any(|part| part.len() > 255) =>
+            {
+                let (tree, relative) = base.target();
+                let (_, root) = self.archive(tree)?;
+                let text = if relative.is_empty() {
+                    format!("{root}{suffix}")
+                } else {
+                    format!("{root}/{relative}{suffix}")
+                };
+                if text.len() > crate::bundle::MAX_PATH {
+                    return Err(Error::InvalidSourcePath);
+                }
+                Ok(Head::LexicalPath(
+                    crate::parse::canonical_absolute(&text).into(),
+                    None,
+                ))
+            }
+            Err(error) => Err(error),
+        }
     }
 }

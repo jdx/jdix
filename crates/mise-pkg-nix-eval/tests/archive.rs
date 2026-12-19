@@ -305,6 +305,43 @@ fn absolute_literals_are_inert_until_demanded() {
 }
 
 #[test]
+fn appended_names_over_255_bytes_stay_lexical_as_in_nix_2_36() {
+    // Nix 2.36.0 joins path + text lexically and checks names only when it
+    // reads, so a 300-byte component still gives a path value.
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |body: &str| {
+        Nix2_36.evaluate_archive(
+            &format!(
+                r#"let l = builtins.concatStringsSep "" (builtins.genList (_: "a") 300);
+                    long = ./. + "/${{l}}"; in {body}"#
+            ),
+            &source,
+        )
+    };
+    assert_eq!(
+        eval(
+            r#"builtins.isPath long
+            && builtins.stringLength (toString long) - builtins.stringLength (toString ./.) == 301
+            && builtins.stringLength (baseNameOf long) == 300
+            && dirOf long == ./.
+            && builtins.stringLength (toString (long + "/b")) - builtins.stringLength (toString ./.) == 303
+            && toString (./lib + (/. + "/${l}")) == toString ./lib + "/" + l
+            && builtins.isPath (./lib + ("/x" + l))"#
+        ),
+        Ok(Value::Bool(true))
+    );
+    for read in [
+        "builtins.readFile long",
+        "import long",
+        "builtins.readDir long",
+        r#""${long}""#,
+    ] {
+        assert!(eval(read).is_err(), "{read}");
+    }
+}
+
+#[test]
 fn absolute_path_tokens_are_distinct_from_division_and_updates() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
