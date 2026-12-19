@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 /// The transport for locked inputs: HTTPS responses streamed as they arrive.
 pub type Send = Box<dyn FnMut(&Request<'_>) -> io::Result<http::Body> + std::marker::Send>;
 
-const MAX_RECEIPT: u64 = 32 << 20;
+pub(crate) const MAX_RECEIPT: u64 = 32 << 20;
 const ID_LEN: usize = 2;
 
 /// Everything a command needs to evaluate and realise.

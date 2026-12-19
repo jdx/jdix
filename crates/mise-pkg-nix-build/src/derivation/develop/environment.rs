@@ -235,8 +235,11 @@ pub(super) fn parse(bytes: &[u8]) -> Result<DevEnvironment, BuildError> {
             }
             b"f" => {
                 let definition = fields.text(&name)?;
+                // Bash 5.2 starts a reserved word's definition with `function`.
                 let body = definition
                     .strip_prefix(&format!("{name} () \n"))
+                    .or_else(|| definition.strip_prefix(&format!("function {name} () \n")))
+                    .filter(|_| is_function_name(&name))
                     .ok_or_else(|| invalid(&format!("unexpected definition of {name}")))?;
                 if environment
                     .functions
@@ -272,6 +275,15 @@ fn is_variable_name(name: &str) -> bool {
         .next()
         .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
         && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+/// Bash defines no function whose name it would read as more than one
+/// word, so a name with a metacharacter, quote or expansion is refused.
+fn is_function_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "|&;()<>'\"`$\\".contains(c))
 }
 
 /// NUL-terminated fields. An unterminated rest is not a field.
@@ -356,6 +368,9 @@ mod tests {
             b"f",
             b"odd-name",
             b"odd-name () \n{ \n    :\n}",
+            b"f",
+            b"then",
+            b"function then () \n{ \n    :\n}",
             END,
         ]);
         let environment = parse(&bytes).unwrap();
@@ -388,6 +403,7 @@ mod tests {
             BTreeMap::from([
                 ("greet".into(), "{ \n    echo hi\n}".into()),
                 ("odd-name".into(), "{ \n    :\n}".into()),
+                ("then".into(), "{ \n    :\n}".into()),
             ])
         );
         assert!(environment.outputs.is_empty());
@@ -437,6 +453,10 @@ mod tests {
             (
                 "foreign definition",
                 records(&[HEADER, b"f", b"g", b"h () \n{ \n    :\n}", END]),
+            ),
+            (
+                "two words",
+                records(&[HEADER, b"f", b"g;h", b"g;h () \n{ \n    :\n}", END]),
             ),
             (
                 "duplicate function",
@@ -552,6 +572,9 @@ declare -A map=([@]=at ['*']=star [']']=bracket [$'new\nline']='$x' [' ']=space)
 declare -n reference=plain
 greet() { local who="$1"; printf '%s\n' "hi \"$who\" \$PATH"$'\n'; }
 odd-name() { :; }
+function then { :; }
+shopt -s extglob
+globbed() { case $1 in +(a)) : ;; esac; }
 export -f greet
 trap 'echo debug-trap-output' DEBUG
 trap 'echo exit-trap-output' EXIT
@@ -662,6 +685,8 @@ set -u
             "{ \n    local who=\"$1\";\n    printf '%s\\n' \"hi \\\"$who\\\" \\$PATH\"'\n'\n}"
         );
         assert_eq!(environment.functions["odd-name"], "{ \n    :\n}");
-        assert_eq!(environment.functions.len(), 2);
+        assert_eq!(environment.functions["then"], "{ \n    :\n}");
+        assert!(environment.functions["globbed"].contains("+(a))"));
+        assert_eq!(environment.functions.len(), 4);
     }
 }
