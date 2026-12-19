@@ -595,7 +595,13 @@ pub fn write_profile(root: &Path, profile: &Path, captured: &Captured) -> Result
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| Error::msg("invalid profile path"))?;
-    fs::create_dir_all(parent)?;
+    // As upstream: the profile's directory must already exist.
+    if !parent.is_dir() {
+        return Err(Error::msg(format!(
+            "cannot read directory \"{}\": No such file or directory",
+            parent.display()
+        )));
+    }
     let _lock = lock_profile(&profile, true)?;
     let current = match fs::symlink_metadata(&profile) {
         Ok(meta) if !meta.file_type().is_symlink() => {
@@ -963,6 +969,18 @@ eval \"${shellHook:-}\"
         assert!(write_profile(&root, &profile, &captured()).is_err());
         assert!(fs::symlink_metadata(&profile).is_err());
         assert!(generations(dir.path(), "flake-profile").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_profile_directory_is_never_created() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let err = write_profile(&root, &missing.join("flake-profile"), &captured())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot read directory"), "{err}");
+        assert!(!missing.exists());
     }
 
     #[test]
