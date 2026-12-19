@@ -487,12 +487,13 @@ its availability or review an approval that removes the affected pin.
 
 Review the proposed batch and run native verification through the approval
 path. Before staging and again before accepting the descriptor change, compare
-the report baseline with the current main branch's approved digest.
+the report baseline with the digest of the current approved rows on main
+(`rows_sha256`; `sha256` names the tree root).
 
 ```sh
 git fetch origin main &&
   baseline=$(jq -er .baseline_sha256 "$proposal/report.json") &&
-  current=$(git show origin/main:catalog/review.json | jq -er .sha256) &&
+  current=$(git show origin/main:catalog/review.json | jq -er .rows_sha256) &&
   test "$baseline" = "$current"
 ```
 

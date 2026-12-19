@@ -526,6 +526,21 @@ class RowsTest(unittest.TestCase):
             self.assertEqual(len([k for k, _ in uploads if k == "buckets"]), len(self.changed()) + 1)
             self.assertEqual(uploads[-1][0], "roots")
 
+    def test_stage_uploads_everything_if_a_reused_base_bucket_is_unreadable(self):
+        bundle = self.bundle(self.changed())
+        slot = hashlib.sha256(b"tool-0").digest()[0]
+        root = next(k for k in self.served if k.startswith("rows/roots/"))
+        bucket = json.loads(self.served[root])["buckets"][slot]
+        self.served.pop(f"rows/buckets/{bucket}.json")
+        uploads = []
+        with patch.object(r2, "_public", side_effect=self.public), patch.object(rows, "verify"), \
+                patch.object(r2, "upload_review_object", side_effect=lambda *a: uploads.append(a)), \
+                contextlib.redirect_stderr(io.StringIO()) as messages:
+            rows.stage(self.cli, bundle, self.base)
+        self.assertIn("cannot read the base rows", messages.getvalue())
+        self.assertIn(("buckets", compact([{"tool": "tool-0", "sha256": digest_of(self.tools["tool-0"])}])), uploads)
+        self.assertEqual(uploads[-1][0], "roots")
+
     def test_stage_uploads_everything_if_a_changed_base_bucket_is_unreadable(self):
         bundle = self.bundle(self.changed())
         slot = hashlib.sha256(b"tool-1").digest()[0]

@@ -17,8 +17,10 @@ const REVIEW_LIMIT: u64 = 4096;
 const SCHEMA: &str = "mise-pkg-approved-rows-v3";
 /// Size limit for one tool's rows across every system.
 const TOOL_LIMIT: usize = 1 << 20;
-/// Size limit for a full approved array, the input to bundling.
-const APPROVED_LIMIT: u64 = 256 << 20;
+/// Size limit for the full canonical array, the input to bundling and the
+/// output of verification. Discovery reads the approved array with the same
+/// limit, so a larger approval would stop it.
+const APPROVED_LIMIT: u64 = 16 << 20;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,6 +117,9 @@ fn canonical(mut rows: Vec<InputRow>) -> Result<Bundle> {
     }
     let tree::Tree { root, buckets } = tree::encode(SCHEMA, entries)?;
     let flat = serde_json::to_vec(&rows)?;
+    if flat.len() as u64 > APPROVED_LIMIT {
+        return Err(format!("approved rows exceed {APPROVED_LIMIT} bytes").into());
+    }
     Ok(Bundle {
         root,
         buckets,

@@ -58,7 +58,12 @@ A missing or damaged object below a served root still fails closed. Each
 `nix-index` run on main checks whether the reviewed root is served. If not,
 after main passes Buildkite, it rebuilds the tree the same way and stages
 it, root last (`python3 -B -m catalog.rows ensure "$cli"`). A manual
-dispatch without `publish` does the same.
+dispatch without `publish` does the same, and so does a new-tool proposal
+before it links the current root. Staging a candidate reads every bucket of
+the current root again from the public origin and uploads the whole tree if
+any is missing or altered. Tool objects below unchanged buckets are reused:
+published objects are immutable and never deleted. If one is lost, every
+fetch of that tree fails closed until its exact bytes are restored.
 For a tool and system with several approved resolutions, wrap exactly one
 as `{"preferred": <resolution>}`. The publisher signs the reviewed choice as
 the default while exact historical versions stay available. Native checks

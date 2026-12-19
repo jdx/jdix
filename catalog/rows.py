@@ -164,8 +164,8 @@ def diff(base: Path, bundle: Path, store: Path) -> list[tuple[str, list[tuple[st
     tools whose objects it adds, changes or removes.
 
     The base is read through digests from its review descriptor. If its
-    root or any bucket this bundle changes is unreadable, for example in an
-    older schema, every bucket counts as changed and every tool as added.
+    root or any of its buckets is unreadable, for example in an older
+    schema, every bucket counts as changed and every tool as added.
     The bundle's own objects must be intact.
     """
     root = r2.review_digest(bundle / "review.json")
@@ -190,16 +190,17 @@ def diff(base: Path, bundle: Path, store: Path) -> list[tuple[str, list[tuple[st
     return changed
 
 
-def _base(base: Path, new: list[str], store: Path) -> list[tuple[str, dict[str, str] | None]]:
-    """Each base bucket's digest, with its tools wherever the bundle's
-    bucket differs. Raises if any of those reads fails."""
+def _base(base: Path, new: list[str], store: Path) -> list[tuple[str, dict[str, str]]]:
+    """Each base bucket's digest and tools. Every base bucket is read from
+    the public origin and checked, so a bucket the new root reuses still
+    resolves; the tool objects below it are immutable and never deleted.
+    Raises if any read fails."""
     old = _children("roots", _object(store, "roots", r2.review_digest(base)))
     if len(old) != len(new):
         raise ValueError("base root lists a different number of buckets")
-    return [
-        (before, None if before == after else _tools(_object(store, "buckets", before)))
-        for before, after in zip(old, new)
-    ]
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        tools = list(pool.map(lambda digest: _tools(_object(store, "buckets", digest)), old))
+    return list(zip(old, tools))
 
 
 def _required(bundle: Path, kind: str, digest: str) -> bytes:

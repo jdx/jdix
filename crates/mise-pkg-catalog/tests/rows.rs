@@ -419,3 +419,28 @@ fn rejects_empty_and_duplicate_approvals_before_creating_a_bundle() {
         assert!(!dest.exists());
     }
 }
+
+#[test]
+fn rejects_a_tree_whose_canonical_array_exceeds_the_discovery_limit() {
+    let dir = tempdir().unwrap();
+    let review = dir.path().join("review.json");
+    let row = fixture();
+    let size = canon(&[&row]).len();
+    let count = (16 << 20) / size + 1;
+    let mut tools: Vec<String> = (0..count).map(|i| format!("tool-{i:06}")).collect();
+    tools.sort();
+    let entries: Vec<(usize, &str, Vec<u8>)> = tools
+        .iter()
+        .map(|tool| {
+            let mut row = row.clone();
+            row["tool"] = json!(tool);
+            (tree::bucket(tool), tool.as_str(), canon(&[&row]))
+        })
+        .collect();
+    let root = write_tree(dir.path(), &entries);
+    write_json(&review, &descriptor(&root, UNCHECKED, count));
+    reject(
+        run("verify-rows", &[&review, dir.path()]),
+        "approved rows exceed 16777216 bytes",
+    );
+}

@@ -55,7 +55,8 @@ schema, row count, resolution validity, preferences and canonical encoding
 before writing the exact verified array to stdout. The array must match
 `rows_sha256`. The commands read local files and require neither a signing
 seed nor network access. Descriptors are limited to 4 KiB, roots to 32 KiB,
-buckets and tool objects to 1 MiB and approval arrays to 256 MiB.
+buckets and tool objects to 1 MiB, and the full approved array to 16 MiB,
+the size discovery reads.
 
 ## Installer metadata
 
