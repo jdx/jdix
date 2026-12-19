@@ -387,7 +387,14 @@ impl LocalFlake {
         Ok(TracedResolution {
             resolved,
             reads: trace.reads(),
-            snapshot,
+            context: TracedContext {
+                snapshot,
+                flake_dir: self.flake_dir.clone(),
+                profile: self.profile,
+                git: self.git.clone(),
+                system: system.to_owned(),
+                installable: format!("{installable:?}"),
+            },
             fetched: counted.is_some_and(|fetcher| fetcher.used.into_inner()),
         })
     }
@@ -408,8 +415,20 @@ impl LocalFlake {
 pub struct TracedResolution {
     resolved: ResolvedInstallable,
     reads: SourceReads,
-    snapshot: String,
+    context: TracedContext,
     fetched: bool,
+}
+
+// Everything besides the reads that the evaluation depended on.
+#[derive(Debug, PartialEq)]
+pub(crate) struct TracedContext {
+    // The NAR hash of the snapshot that was evaluated.
+    pub(crate) snapshot: String,
+    pub(crate) flake_dir: String,
+    pub(crate) profile: ClosureProfile,
+    pub(crate) git: Option<LocalGitRevision>,
+    pub(crate) system: String,
+    pub(crate) installable: String,
 }
 
 impl TracedResolution {
@@ -428,9 +447,9 @@ impl TracedResolution {
         &self.reads
     }
 
-    // The NAR hash of the snapshot that was evaluated.
-    pub(crate) fn snapshot(&self) -> &str {
-        &self.snapshot
+    // What the evaluation was of, besides the reads.
+    pub(crate) fn context(&self) -> &TracedContext {
+        &self.context
     }
 
     // Whether evaluated code fetched a locked source, whose metadata

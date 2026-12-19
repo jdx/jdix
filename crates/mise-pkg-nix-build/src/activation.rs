@@ -316,17 +316,27 @@ impl ActivationCache {
         if flake.git().is_some_and(LocalGitRevision::has_submodules) {
             return Ok(Err(Skipped::Submodules));
         }
-        if key.flake_dir != flake.flake_dir()
-            || key.profile != flake.profile()
-            || self.dir.starts_with(key.root)
-        {
+        if self.dir.starts_with(key.root) {
             return Ok(Err(Skipped::Key));
         }
         let Some(evaluator) = evaluator_identity() else {
             return Ok(Err(Skipped::Evaluator));
         };
+        // The key, the flake and the evaluation must all describe the same
+        // snapshot, selection and Git metadata.
         let source = flake.source()?;
-        if source.nar_hash() != traced.snapshot() {
+        let context = crate::local::TracedContext {
+            snapshot: source.nar_hash().to_owned(),
+            flake_dir: flake.flake_dir().to_owned(),
+            profile: flake.profile(),
+            git: flake.git().cloned(),
+            system: key.system.to_owned(),
+            installable: format!("{:?}", key.installable),
+        };
+        if key.flake_dir != flake.flake_dir()
+            || key.profile != flake.profile()
+            || *traced.context() != context
+        {
             return Ok(Err(Skipped::Key));
         }
         let facts = match record(&source, reads, key.root)? {
@@ -410,7 +420,23 @@ impl ActivationCache {
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )?;
-        rustix::fs::flock(&lock, FlockOperation::LockExclusive)?;
+        if replaces.is_some() {
+            // A refresh is optional. Never hold up a hit waiting on another
+            // writer: try briefly, then leave the entry as it is.
+            let mut tries = 0;
+            loop {
+                match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+                    Ok(()) => break,
+                    Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) if tries < 5 => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => return Ok(false),
+                }
+            }
+        } else {
+            rustix::fs::flock(&lock, FlockOperation::LockExclusive)?;
+        }
         if let Some(id) = replaces {
             match rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) if file_id(&stat) == id => {}
@@ -437,6 +463,7 @@ impl ActivationCache {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |now| now.as_secs() as i64);
         let mut entries = Vec::new();
+        let mut kept = 0;
         for item in dir.flatten() {
             let name = item.file_name().to_bytes();
             let Ok(name) = std::str::from_utf8(name) else {
@@ -458,15 +485,21 @@ impl ActivationCache {
             {
                 continue;
             }
-            entries.push((used, unsigned(stat.st_size), name.to_owned()));
+            if name == keep {
+                kept = unsigned(stat.st_size);
+            } else {
+                entries.push((used, unsigned(stat.st_size), name.to_owned()));
+            }
         }
+        // The new entry is kept whatever the clock says, so reserve its
+        // slot and bytes before keeping older entries by last use.
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        let mut count = 0;
-        let mut bytes = 0u64;
+        let mut count = 1;
+        let mut bytes = kept;
         for (_, len, name) in entries {
             count += 1;
             bytes = bytes.saturating_add(len);
-            if name != keep && (count > self.limits.entries || bytes > self.limits.bytes) {
+            if count > self.limits.entries || bytes > self.limits.bytes {
                 let _ = rustix::fs::unlinkat(&self.fd, name.as_str(), AtFlags::empty());
             }
         }
@@ -891,6 +924,10 @@ fn hash_file(
     Ok(Some((fingerprint, hex(&hash.finalize()))))
 }
 
+// At most this many directories stay open. Past it, all but the root are
+// closed and reopened on demand, still one component at a time.
+const OPEN_DIRS: usize = 64;
+
 // Directories of the host tree, each opened relative to its parent without
 // following links, so no later step can resolve outside the root.
 struct Tree {
@@ -940,6 +977,9 @@ impl Tree {
             Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(false),
             Err(err) => return Err(err.into()),
         };
+        if self.dirs.len() >= OPEN_DIRS {
+            self.dirs.retain(|path, _| path.is_empty());
+        }
         self.dirs.insert(path.to_vec(), fd);
         Ok(true)
     }

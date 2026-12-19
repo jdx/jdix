@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
@@ -239,10 +240,13 @@ fn selection(tracked: &Path) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>
     let mut include = BTreeSet::new();
     let mut gitlinks = BTreeSet::new();
     for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let entry = std::str::from_utf8(entry).expect("UTF-8 path");
-        let (meta, path) = entry.split_once('\t').expect("ls-files -s");
-        let path = PathBuf::from(path);
-        if meta.starts_with("160000 ") {
+        // Paths are raw bytes; split the record at its first tab.
+        let tab = entry.iter().position(|b| *b == b'\t').ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "malformed ls-files -s record")
+        })?;
+        let (meta, path) = (&entry[..tab], &entry[tab + 1..]);
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
+        if meta.starts_with(b"160000 ") {
             gitlinks.insert(path.clone());
         }
         let mut parent = path.as_path();

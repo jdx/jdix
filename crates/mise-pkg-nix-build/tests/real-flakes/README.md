@@ -485,4 +485,5 @@ of each step. On a hit, `check_us` covers comparing the traced files with
 the checkout and `decode_us` reading the saved derivation graph. Start
 with an empty `<dir>` and run it twice to compare a warm evaluation with a
 cache hit, then touch or edit tracked files to see what invalidates the
-entry.
+entry. The second run hits only if the first printed `"stored": "Ok(Ok(()))"`;
+a skip such as `Ok(Err(Fetches))` leaves `<dir>` without an entry.

@@ -858,3 +858,116 @@ fn evaluations_that_fetch_are_not_cached() {
         Err(Skipped::Fetches)
     );
 }
+
+#[test]
+fn a_new_entry_keeps_its_place_even_if_older_ones_look_newer() {
+    let project = Project::new();
+    let flake = project.snapshot();
+    let resolved = traced(&flake, SYSTEM, DEFAULT);
+    let dir = project.cache_dir.path().join("activation");
+    let cache = ActivationCache::with_limits(
+        &dir,
+        ActivationLimits {
+            entries: 1,
+            bytes: u64::MAX,
+        },
+    )
+    .unwrap();
+    let mut old = project.key(DEFAULT, SYSTEM);
+    old.salt = b"old";
+    cache.store(&old, &flake, &resolved, b"").unwrap().unwrap();
+    // As after the clock moved back: the older entry was used "later".
+    for item in fs::read_dir(&dir).unwrap() {
+        let path = item.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "entry") {
+            let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(future)
+                .unwrap();
+        }
+    }
+    cache
+        .store(&project.key(DEFAULT, SYSTEM), &flake, &resolved, b"payload")
+        .unwrap()
+        .unwrap();
+    let entries = fs::read_dir(&dir)
+        .unwrap()
+        .filter(|item| {
+            item.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "entry")
+        })
+        .count();
+    assert_eq!(entries, 1);
+    project.hit(DEFAULT);
+}
+
+#[test]
+fn the_evaluation_must_match_the_key_and_flake_it_is_stored_for() {
+    let mut project = Project::new();
+    let flake = project.snapshot();
+    let resolved = traced(&flake, SYSTEM, DEFAULT);
+    let cache = project.cache();
+    assert_eq!(
+        cache
+            .store(
+                &project.key(DEFAULT, "aarch64-linux"),
+                &flake,
+                &resolved,
+                b""
+            )
+            .unwrap(),
+        Err(Skipped::Key)
+    );
+    assert_eq!(
+        cache
+            .store(
+                &project.key(Installable::Package("other"), SYSTEM),
+                &flake,
+                &resolved,
+                b""
+            )
+            .unwrap(),
+        Err(Skipped::Key)
+    );
+    // The same bytes at another revision can evaluate differently.
+    project.git = Some(LocalGitRevision::clean(REV, 1, None).unwrap());
+    let revised = project.snapshot();
+    assert_eq!(
+        cache
+            .store(&project.key(DEFAULT, SYSTEM), &revised, &resolved, b"")
+            .unwrap(),
+        Err(Skipped::Key)
+    );
+}
+
+#[test]
+fn wide_trees_are_checked_without_keeping_every_directory_open() {
+    let project = Project::new();
+    for n in 0..200 {
+        project.write(&format!("wide/d{n}/f"), &n.to_string());
+    }
+    project.write(
+        "flake.nix",
+        r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = builtins.derivation {
+      name = "probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ self.narHash ];
+    };
+  };
+}
+"#,
+    );
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    assert_eq!(project.hit(DEFAULT), resolved);
+    project.write("wide/d150/f", "edited");
+    assert_eq!(project.miss(DEFAULT), changed("wide/d150/f"));
+}
