@@ -468,12 +468,47 @@ fn a_rooted_local_output_without_a_sound_record_never_stops_reclaim() -> io::Res
     fs::copy(&replaced, tmp.path().join("copy"))?;
     fs::remove_file(&replaced)?;
     fs::rename(tmp.path().join("copy"), &replaced)?;
-    // The leased one is kept, and reclaim still removes the unused one.
+    // The leased one is kept, and reclaim still removes the unused one,
+    // with the caller rooting it too, as a built output's report does.
+    let caller = Root {
+        kind: RootKind::Receipt,
+        store_path: LOCAL_UNUSED,
+        nar_hash: &leased.nar_hash,
+    };
     let mut now = 0;
-    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 1);
+    assert_eq!(
+        reclaim_all(&registry, &library.client, &mut now, &[caller])?,
+        1
+    );
     assert!(replaced.exists());
     assert!(!store.join(name_of(LOCAL_DEP)).exists());
     drop(lease);
+    Ok(())
+}
+
+#[test]
+fn a_caller_inventory_without_a_recorded_local_output_keeps_what_it_names() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    let object = install(&registry, &library);
+    // A recorded output naming the library, which a caller's signed
+    // inventory leaves out.
+    import_local(&store, LOCAL_TOP, &format!("exec {ROOT}/bin"))?;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: Some(0),
+    }];
+    let plan = registry.plan(&inventory(&entries), 1, 0)?;
+    assert_eq!(plan.objects.len(), 1);
+    assert!(!plan.objects[0].is_candidate(), "{plan:?}");
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let observed = registry.observe(&inventory(&entries), 1, 0)?;
+    assert!(!observed.objects[0].is_candidate(), "{observed:?}");
     Ok(())
 }
 

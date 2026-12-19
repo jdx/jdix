@@ -467,17 +467,23 @@ impl Observation<'_> {
         if !missing.is_empty() {
             return Err(invalid(Error::Incomplete));
         }
-        let mut roots = inventory.roots.to_vec();
+        // A local output the inventory leaves out is kept with what it
+        // names below, whatever roots it. A root naming one, from the
+        // caller or the registry, only keeps it. Only a root naming nothing
+        // in the store is missing.
+        let unlisted = |path: &str| {
+            path.strip_prefix(metadata::PREFIX)
+                .is_some_and(|name| local.iter().any(|(entry, _)| entry.as_str() == name))
+        };
+        let mut roots: Vec<_> = inventory
+            .roots
+            .iter()
+            .filter(|root| graph.contains_key(root.store_path) || !unlisted(root.store_path))
+            .cloned()
+            .collect();
         self.registry.check_roots(|path, kind| {
             let Some(decision) = graph.get(path) else {
-                // A local output the inventory leaves out, as its record is
-                // stale or names an entry that is, is kept with what it
-                // names below whatever roots it. Only a root naming nothing
-                // in the store is missing.
-                let unlisted = path
-                    .strip_prefix(metadata::PREFIX)
-                    .is_some_and(|name| local.iter().any(|(entry, _)| entry.as_str() == name));
-                if unlisted {
+                if unlisted(path) {
                     return Ok(None);
                 }
                 return Err(invalid(Error::Missing(path.to_owned())));
@@ -491,26 +497,19 @@ impl Observation<'_> {
             Ok(Some(object))
         })?;
         // A local output left out of the inventory is kept, and so is what
-        // it names. A recorded one is left out only when it names an entry
-        // that is: it keeps what its record names. Every other one has no
-        // record to go by, so what its files and links name is kept, which
-        // can only keep more.
+        // it names. A recorded one keeps what its record names, whether it
+        // was left out for naming an entry that is or by a caller's
+        // inventory. Every other one has no record to go by, so what its
+        // files and links name is kept, which can only keep more.
         let known: Vec<_> = graph.values().map(|decision| decision.object).collect();
         for (name, record) in &local {
             let named = match record {
-                Some(record) => {
-                    let named: Vec<_> = record
-                        .references
-                        .iter()
-                        .filter_map(|reference| graph.get(reference.as_str()))
-                        .map(|decision| decision.object)
-                        .collect();
-                    // Every reference in the inventory, so it belonged there.
-                    if named.len() == record.references.len() {
-                        return Err(invalid(Error::Incomplete));
-                    }
-                    named
-                }
+                Some(record) => record
+                    .references
+                    .iter()
+                    .filter_map(|reference| graph.get(reference.as_str()))
+                    .map(|decision| decision.object)
+                    .collect(),
                 None => local::references(&self.registry.store.join(name), &known)?,
             };
             for object in named {
