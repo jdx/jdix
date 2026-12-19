@@ -5,6 +5,8 @@ use super::setup::{
 use super::*;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+mod claims;
+
 fn uid() -> u32 {
     geteuid().as_raw()
 }
