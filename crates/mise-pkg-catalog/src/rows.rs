@@ -1,5 +1,5 @@
 use crate::{InputRow, LIMIT, Result, digest, persist_directory, read};
-use mise_pkg_index::{Resolution, generate};
+use mise_pkg_index::{Resolution, check_resolutions};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -31,7 +31,7 @@ fn canonical_rows(mut rows: Vec<InputRow>) -> Result<(&'static str, Vec<u8>)> {
         return Err(format!("canonical rows exceed {LIMIT} bytes").into());
     }
     // The index validator checks resolution fields and uniqueness per shard.
-    generate(rows.iter().map(|row| row.resolution().clone()).collect())?;
+    check_resolutions(rows.iter().map(InputRow::resolution))?;
     let mut groups = BTreeMap::new();
     for row in &rows {
         let resolution = row.resolution();

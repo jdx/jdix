@@ -5,9 +5,12 @@ unknown_flags error
 subcommand_required #true
 flag "-h --help" help="Print help" action=help builtin=#true
 flag "-V --version" help="Print version" action=version builtin=#true
-cmd lookup help="Print the Nix store path for an exact output after verifying its index signature and shard digest" effect=read {
-    flag --index help="Directory with manifest.json, manifest.sig and shards/<sha256>" required=#true {
+cmd lookup help="Print the Nix store path for an exact output after verifying the signed snapshot and every digest down to its shard" effect=read {
+    flag --index help="Staged catalog with snapshot.json, snapshot.sig, root.json, buckets/<sha256> and shards/<sha256>" required=#true {
         arg <INDEX>
+    }
+    flag --now help="Unix seconds to check the snapshot's validity window against (defaults to now)" {
+        arg <NOW>
     }
     flag --key help="Independently trusted file containing a raw 32-byte Ed25519 public key" required=#true {
         arg <KEY>
@@ -36,14 +39,6 @@ cmd catalog help="Stage, verify and publish signed package catalogs" subcommand_
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <REVIEW> help="Trusted review descriptor"
         arg <OBJECT> help="Local file containing the immutable row object"
-    }
-    cmd stage help="Stage and sign a catalog from resolution rows, with a raw 32-byte seed on stdin" effect=write {
-        flag "-h --help" help="Print help" action=help builtin=#true
-        arg <DEST> help="New staging directory"
-        arg <SEQUENCE> help="Nonzero snapshot sequence number"
-        arg <ISSUED> help="Start of the snapshot validity window, in Unix seconds"
-        arg <EXPIRES> help="End of the snapshot validity window, in Unix seconds"
-        arg <ROWS>... help="JSON resolution files"
     }
     cmd stage-install help="Stage and sign an install catalog from a cache capture, with a raw 32-byte seed on stdin" effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true

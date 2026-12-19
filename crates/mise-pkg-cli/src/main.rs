@@ -1,6 +1,10 @@
 mod catalog;
 
-use mise_pkg_index::Manifest;
+use mise_pkg_index::{
+    SHARD_LIMIT,
+    feed::Snapshot,
+    tree::{BUCKET_LIMIT, ROOT_LIMIT},
+};
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read};
@@ -23,12 +27,15 @@ struct Cli {
 
 #[derive(Subcommands)]
 enum Command {
-    /// Print the Nix store path for an exact output after verifying its index signature and shard digest
+    /// Print the Nix store path for an exact output after verifying the signed snapshot and every digest down to its shard
     #[usage(effect = "read")]
     Lookup {
-        /// Directory with manifest.json, manifest.sig and shards/<sha256>
+        /// Staged catalog with snapshot.json, snapshot.sig, root.json, buckets/<sha256> and shards/<sha256>
         #[usage(long)]
         index: PathBuf,
+        /// Unix seconds to check the snapshot's validity window against (defaults to now)
+        #[usage(long)]
+        now: Option<u64>,
         /// Independently trusted file containing a raw 32-byte Ed25519 public key
         #[usage(long)]
         key: PathBuf,
@@ -87,6 +94,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
         Command::Lookup {
             index,
+            now,
             key,
             system,
             attr,
@@ -95,9 +103,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             release,
         } => {
             let key = read(&key, 32)?;
-            let signature = read(&index.join("manifest.sig"), 64)?;
-            let manifest = Manifest::verify(
-                &read(&index.join("manifest.json"), 16 << 20)?,
+            let signature = read(&index.join("snapshot.sig"), 64)?;
+            let now = match now {
+                Some(now) => now,
+                None => std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs(),
+            };
+            let snapshot = Snapshot::verify(
+                &read(&index.join("snapshot.json"), 4096)?,
                 signature
                     .as_slice()
                     .try_into()
@@ -105,12 +119,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                 key.as_slice()
                     .try_into()
                     .map_err(|_| "expected a 32-byte public key")?,
+                now,
+                None,
             )?;
-            let digest = manifest
-                .digest(&tool, &system)
+            let root = snapshot.open_root(&read(&index.join("root.json"), ROOT_LIMIT as u64)?)?;
+            let bucket = root.bucket_sha256(&tool);
+            let bucket = root.open_bucket(
+                &tool,
+                &read(&index.join("buckets").join(bucket), BUCKET_LIMIT as u64)?,
+            )?;
+            let digest = bucket
+                .digest(&tool, &system)?
                 .ok_or("tool or system absent from index")?;
-            let bytes = read(&index.join("shards").join(digest), 16 << 20)?;
-            let shard = manifest.open(&tool, &system, &bytes)?;
+            let bytes = read(&index.join("shards").join(digest), SHARD_LIMIT as u64)?;
+            let shard = bucket.open(&tool, &system, &bytes)?;
             let row = shard
                 .lookup(attr.as_deref().unwrap_or(&tool), &release, &output)
                 .ok_or("no matching attribute, version and output")?;

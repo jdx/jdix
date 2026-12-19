@@ -78,7 +78,12 @@ jobs:
         run: bash catalog/propose.sh
 
   rehearse:
-    if: github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main'
+    # A manual dispatch can rehearse any branch. This job holds no secrets,
+    # signs with a disposable key and writes nothing durable. Discovery and
+    # publication stay on main, where the nix-index environment allows them.
+    if: >-
+      github.repository == 'jdx/mise-pkg' &&
+      (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

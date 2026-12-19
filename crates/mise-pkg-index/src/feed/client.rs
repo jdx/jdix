@@ -1,15 +1,15 @@
-//! Read one verified installer shard per request. The transport and clock
-//! belong to the host. Never hold the publication lock during a callback.
+//! Read one verified installer shard per request through the index root and
+//! one bucket. The transport and clock belong to the host. Never hold the
+//! publication lock during a callback.
 
 mod cache;
 
 use super::{Checkpoint, Error, Snapshot};
-use crate::{Shard, digest};
+use crate::tree::{BUCKET_LIMIT, ROOT_LIMIT};
+use crate::{SHARD_LIMIT, Shard, digest};
 use cache::{Cache, Object};
 use std::io::{self, Read};
 use std::path::Path;
-
-const MAX_BYTES: usize = 16 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -17,9 +17,10 @@ pub enum ClientError {
     Feed(#[from] Error),
     #[error(transparent)]
     Index(#[from] crate::Error),
-    /// An offline lookup verified the current manifest and local history.
-    /// This listed shard has never been accepted in this key namespace.
-    #[error("verified feed shard has not been fetched")]
+    /// An offline lookup verified the current root and local history. The
+    /// tool's listed bucket, or the listed shard in its verified bucket, has
+    /// never been accepted in this key namespace.
+    #[error("verified feed object has not been fetched")]
     Unfetched,
     #[error("feed I/O: {0}")]
     Io(#[from] io::Error),
@@ -30,7 +31,8 @@ type Result<T> = std::result::Result<T, ClientError>;
 enum Lookup {
     Found(Shard),
     Absent,
-    Unfetched([u8; 32]),
+    /// The cache path prefix and digest of a listed object never fetched.
+    Unfetched(&'static str, [u8; 32]),
 }
 
 impl Lookup {
@@ -38,7 +40,7 @@ impl Lookup {
         match self {
             Self::Found(shard) => Ok(shard),
             Self::Absent => Err(crate::Error::Missing.into()),
-            Self::Unfetched(_) => Err(ClientError::Unfetched),
+            Self::Unfetched(..) => Err(ClientError::Unfetched),
         }
     }
 }
@@ -95,8 +97,9 @@ impl Client {
     /// A failed refresh never substitutes the previous selection. A final
     /// sync error can leave the new checkpoint visible. Once storage recovers,
     /// read [Self::checkpoint] and use [Self::current] for each required shard.
-    /// A verified [crate::Error::Missing] also persists the signed proof and
-    /// advances the checkpoint even though there is no shard to return.
+    /// A verified [crate::Error::Missing] also persists the signed proof,
+    /// including the tool's bucket, and advances the checkpoint even though
+    /// there is no shard to return.
     /// Never restore the old floor after an uncertain commit.
     pub fn refresh<R: Read>(
         &self,
@@ -138,9 +141,10 @@ impl Client {
     /// Only a borrow is provided, so an installer cannot return the verified
     /// shard for later use. A returned record alone is not authorization.
     /// This checks a point in time. Another writer can advance the checkpoint
-    /// during the callback. [crate::Error::Missing] proves manifest absence.
-    /// [ClientError::Unfetched] is specific to offline reads of a listed but
-    /// never accepted shard. Neither authorizes a different source for a lock.
+    /// during the callback. [crate::Error::Missing] proves absence from the
+    /// tool's verified bucket. [ClientError::Unfetched] is specific to offline
+    /// reads of a listed but never accepted bucket or shard. Neither
+    /// authorizes a different source for a lock.
     ///
     /// ```compile_fail
     /// # use mise_pkg_index::feed::Client;
@@ -169,8 +173,9 @@ impl Client {
         snapshot.doc.check_time(clock()?)?;
         // The clock callback can itself yield to a concurrent refresh or
         // a fill at the same checkpoint. Check both before signaling a miss.
-        if let Lookup::Unfetched(hash) = &lookup {
-            self.cache.confirm_unfetched(snapshot.checkpoint(), hash)?;
+        if let Lookup::Unfetched(kind, hash) = &lookup {
+            self.cache
+                .confirm_unfetched(snapshot.checkpoint(), kind, hash)?;
         } else if snapshot.checkpoint() != &self.floor()? {
             return Err(Error::Rollback.into());
         }
@@ -213,31 +218,46 @@ impl Client {
             Some(&previous),
         )?;
 
-        let base = format!("manifests/{}/manifest", snapshot.manifest_sha256());
-        let doc = proof(format!("{base}.json"), MAX_BYTES)?;
-        let doc_sig = proof(format!("{base}.sig"), 64)?;
-        let manifest = snapshot.verify_manifest(&doc.bytes, doc_sig.signature()?)?;
-        if manifest.format != crate::INSTALL_FORMAT {
-            return Err(crate::Error::MissingInstallMetadata.into());
-        }
-        let (lookup, shard) = match manifest.digest(tool, system) {
-            None => (Lookup::Absent, None),
-            Some(hash) => {
-                let mut id = [0; 32];
-                hex::decode_to_slice(hash, &mut id).map_err(|_| Error::Manifest)?;
-                match get(format!("shards/{hash}"), MAX_BYTES)? {
-                    Some(data) => {
-                        let shard = manifest.open(tool, system, &data.bytes)?;
-                        (Lookup::Found(shard), Some((id, data)))
+        let root = proof(format!("roots/{}", snapshot.root_sha256()), ROOT_LIMIT)?;
+        let index = snapshot.open_root(&root.bytes)?;
+
+        // The bucket and shard are immutable fills. Each is recorded in the
+        // history so an offline read can tell a deletion from a miss.
+        let mut fills = Vec::with_capacity(2);
+        let hash = index.bucket_sha256(tool);
+        let id = object_id(hash)?;
+        let lookup = match get(format!("buckets/{hash}"), BUCKET_LIMIT)? {
+            None => Lookup::Unfetched("buckets", id),
+            Some(data) => {
+                let bucket = index.open_bucket(tool, &data.bytes)?;
+                let listed = bucket.digest(tool, system)?.map(str::to_owned);
+                fills.push((id, data));
+                match listed {
+                    None => Lookup::Absent,
+                    Some(hash) => {
+                        let id = object_id(&hash)?;
+                        match get(format!("shards/{hash}"), SHARD_LIMIT)? {
+                            Some(data) => {
+                                let shard = bucket.open(tool, system, &data.bytes)?;
+                                fills.push((id, data));
+                                Lookup::Found(shard)
+                            }
+                            None => Lookup::Unfetched("shards", id),
+                        }
                     }
-                    None => (Lookup::Unfetched(id), None),
                 }
             }
         };
-        self.cache
-            .commit(&target, [meta, sig, doc, doc_sig], shard)?;
+        self.cache.commit(&target, [meta, sig, root], fills)?;
         Ok((lookup, snapshot))
     }
+}
+
+// Verified roots and buckets only contain canonical lowercase digests.
+fn object_id(hash: &str) -> Result<[u8; 32]> {
+    let mut id = [0; 32];
+    hex::decode_to_slice(hash, &mut id).map_err(|_| crate::Error::Digest)?;
+    Ok(id)
 }
 
 fn bounded(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {

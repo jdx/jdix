@@ -320,17 +320,7 @@ fn nix_catalog_fixture(
         })
         .collect();
     let bundle = generate_install(records).unwrap();
-    let catalog_key = SigningKey::from_bytes(&[42; 32]);
-    let signature = catalog_key.sign(&bundle.manifest).to_bytes();
-    let manifest = catalog::Manifest::verify(
-        &bundle.manifest,
-        &signature,
-        catalog_key.verifying_key().as_bytes(),
-    )
-    .unwrap();
-    let shard = manifest
-        .open("demo", SYSTEM, bundle.shards.values().next().unwrap())
-        .unwrap();
+    let shard = bundle.shard("demo", SYSTEM).unwrap();
 
     NixFixture {
         client,
