@@ -59,8 +59,12 @@ jdx decided the crate layout on 2026-12-19. The crate names are reserved on crat
 - `mise-pkg-http` is the HTTPS client: rustls with the `ring` provider and the system's
   root certificates, blocking and HTTPS only. It never reads credentials itself: a
   caller passes request headers, and `mise-pkg-flake` adds an access token only as
-  [nix.conf](#nixconf) describes. It drops `Authorization` on every redirect. It is a
-  library crate so mise can share it later.
+  [nix.conf](#nixconf) describes. It drops `Authorization` on every redirect. It reads
+  no proxy variables either: jdix reads `https_proxy`, `HTTPS_PROXY`, `all_proxy` or
+  `ALL_PROXY` (first set wins), with `no_proxy` or `NO_PROXY`, as upstream's downloads
+  do, and passes them in. Requests tunnel through an `http://` proxy with `CONNECT`, and
+  the proxy resolves names. A proxy URL with credentials, or another scheme, is an
+  error. It is a library crate so mise can share it later.
 - The trust and grant store is the one jdx/jdix#479 specifies in its Part 3 (proposed
   crate `mise-pkg-trust`, name pending the lead's reservation). jdix and mise read and
   write the same files. jdix owns only its prompts and its `trust` command.
