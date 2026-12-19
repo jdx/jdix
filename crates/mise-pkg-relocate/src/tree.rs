@@ -413,20 +413,22 @@ impl CopyState {
     }
 
     /// Note a directory or symbolic link created in a durable copy. Neither
-    /// is synced, so on macOS only the device cache flush in [Self::finish]
-    /// makes it, and the mode sealing gives it, durable. A copy of only
-    /// directories and links still needs that flush.
+    /// is synced, so only the device cache flush on macOS, or the one sync
+    /// on Linux, in [Self::finish] makes it, and the mode sealing gives it,
+    /// durable. A copy of only directories and links still needs that.
     fn created(&mut self) {
         #[cfg(target_os = "macos")]
         {
             self.flush |= !self.scratch;
         }
+        #[cfg(target_os = "linux")]
+        self.writes.created();
     }
 
     /// Complete the copy into `output`, the directory holding every tree.
-    /// `then` runs on the completed copy before the one device cache flush,
-    /// so what it changes, such as sealed modes and cleared ACLs, is as
-    /// durable as the copy.
+    /// `then` runs on the completed copy before the one device cache flush
+    /// on macOS, or the one sync on Linux, so what it changes, such as
+    /// sealed modes and cleared ACLs, is as durable as the copy.
     pub(crate) fn finish(
         self,
         output: &Path,
@@ -436,14 +438,14 @@ impl CopyState {
         if !self.pending.is_empty() {
             binary::verify(&self.pending, &self.stage)?;
         }
-        #[cfg(target_os = "linux")]
-        self.writes.finish()?;
         then(&self.report)?;
+        #[cfg(target_os = "linux")]
+        self.writes.finish(output)?;
         #[cfg(target_os = "macos")]
         if self.flush {
             flush_device(output)?;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = output;
         Ok(self.report)
     }
