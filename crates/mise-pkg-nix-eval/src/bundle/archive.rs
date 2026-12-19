@@ -23,6 +23,9 @@ pub(super) struct Archives<'a> {
     next_fetched: Cell<usize>,
     imports: BTreeMap<(&'a str, &'a str), TreeId>,
     read_outputs: RefCell<BTreeSet<String>>,
+    // The outputs read through their own context. Two outputs can share a
+    // logical path, so this is kept apart from `read_outputs`.
+    read_imports: RefCell<BTreeSet<TreeId>>,
     copy_index: Cell<usize>,
     slots: Vec<OnceCell<(Rc<str>, Source<'a>)>>,
     // Symlinks to one canonical path share a slot. A copied root has
@@ -128,6 +131,18 @@ impl<'a> Bundle<'a> {
         Some((archive.storage.source(), archive.root.as_str()))
     }
 
+    /// Whether this evaluation already read the imported output through
+    /// its context, which is what lets Nix read it as plain text later.
+    pub(crate) fn output_was_read(&self, drv: &str, name: &str) -> bool {
+        let Some(archives) = self.archive.as_ref() else {
+            return false;
+        };
+        archives
+            .imports
+            .get(&(drv, name))
+            .is_some_and(|tree| archives.read_imports.borrow().contains(tree))
+    }
+
     // This lookup is reserved for context strings whose complete path and
     // output were checked against a freshly evaluated derivation.
     pub(crate) fn imported_output<'t>(
@@ -157,6 +172,7 @@ impl<'a> Bundle<'a> {
         if !read.contains(root) {
             read.insert(root.clone());
         }
+        archives.read_imports.borrow_mut().insert(tree);
         Ok(Some((tree, rest)))
     }
 
@@ -298,6 +314,7 @@ impl<'a> Bundle<'a> {
                     next_fetched: Cell::new(first_fetched),
                     imports,
                     read_outputs: RefCell::default(),
+                    read_imports: RefCell::default(),
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),

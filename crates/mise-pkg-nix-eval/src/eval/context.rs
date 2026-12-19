@@ -85,6 +85,10 @@ impl From<[(Rc<str>, Dependencies); 1]> for Context {
 pub(super) enum ArchiveCopy {
     Root(crate::bundle::TreeId),
     Subpath(Rc<crate::bundle::SourcePath>),
+    /// A directory `builtins.path` copied without a filter, under the name
+    /// it gave. The bundle mounts it on first use, once its store path
+    /// matches that name.
+    Named(Rc<crate::bundle::SourcePath>, Rc<str>),
     /// A directory copied through a path filter. Reads go through a view
     /// of the original tree that the bundle mounts on first use.
     Filtered(Rc<FilteredCopy>),
@@ -163,7 +167,7 @@ impl Eval<'_> {
         let tree = match copy {
             Some(ArchiveCopy::Filtered(_)) => return true,
             Some(ArchiveCopy::Root(tree)) => *tree,
-            Some(ArchiveCopy::Subpath(path)) => path.target().0,
+            Some(ArchiveCopy::Subpath(path) | ArchiveCopy::Named(path, _)) => path.target().0,
             None => return false,
         };
         self.imports

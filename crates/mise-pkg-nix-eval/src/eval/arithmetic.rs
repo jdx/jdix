@@ -73,7 +73,11 @@ impl<'a> Eval<'a> {
             (
                 Arithmetic::Add,
                 x @ (Head::String(_) | Head::ContextString(..) | Head::Set(_)),
-                y @ (Head::String(_) | Head::ContextString(..) | Head::Set(_) | Head::Path(_)),
+                y @ (Head::String(_)
+                | Head::ContextString(..)
+                | Head::Set(_)
+                | Head::Path(_)
+                | Head::LexicalPath(..)),
             ) if self.archive_mode() => {
                 let mut output = StringBuffer::default();
                 // In Nix 2.36 only a string on the left requests a store
@@ -180,30 +184,34 @@ impl<'a> Eval<'a> {
 
 #[cfg(feature = "verified-sources")]
 impl<'a> Eval<'a> {
-    /// `path + text` in an archive. Nix joins lexically and checks names
-    /// only when it reads. No file has a component over 255 bytes, so a
-    /// join whose only fault is such a component, possibly the base's own
-    /// name extended by the text, is an inert lexical path with the text
-    /// `toString` shows. Non-canonical joins (`.`, `..`, `//`) and other
-    /// invalid names still fail, as for short names.
+    /// `path + text` in an archive. Nix joins lexically, resolving `.`,
+    /// `..` and empty components of a child suffix as in nix-filter's
+    /// `root + ("/" + "nix/")`, and checks names only when it reads. A
+    /// parent component never leaves the tree here. No file has a component
+    /// over 255 bytes, so a join whose only fault is such a component,
+    /// possibly the base's own name extended by the text, is an inert
+    /// lexical path with the text `toString` shows. Other invalid names
+    /// still fail, as for short names.
     fn append_to_path(
         &mut self,
         base: Rc<crate::bundle::SourcePath>,
         suffix: &str,
     ) -> Result<Head<'a>> {
-        let error = match base.append_archive_path(suffix) {
+        let joined = if suffix.starts_with('/') {
+            base.join_lexical(suffix)
+        } else {
+            base.append_archive_path(suffix)
+        };
+        let error = match joined {
             Ok(path) => return Ok(Head::Path(Rc::new(path))),
             Err(error @ Error::InvalidSourcePath) => error,
             Err(error) => return Err(error),
         };
         let (tree, relative) = base.target();
-        let joined = if relative.is_empty() {
-            match suffix.strip_prefix('/') {
-                Some(rest) => rest.to_owned(),
-                None => return Err(error),
-            }
-        } else {
-            format!("{relative}{suffix}")
+        let joined = match suffix.strip_prefix('/') {
+            Some(rest) => crate::bundle::lexical_join(relative, rest).ok_or(error.clone())?,
+            None if relative.is_empty() => return Err(error),
+            None => format!("{relative}{suffix}"),
         };
         let ordinary = !joined.contains(['\0', '\\', ':'])
             && joined

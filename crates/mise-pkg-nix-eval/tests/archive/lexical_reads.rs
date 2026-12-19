@@ -78,22 +78,75 @@ fn file_reads_preserve_context_free_string_semantics() {
 #[test]
 fn lexical_reads_require_an_issued_prefix_and_confined_child() {
     for expr in [
-        r#"builtins.readFile text"#,
         r#"builtins.readFile (builtins.fromJSON (builtins.toJSON file))"#,
         r#"builtins.readFile (builtins.substring 0 (-1) file)"#,
-        r#"builtins.readFile (builtins.appendContext text (builtins.getContext file))"#,
         r#"builtins.readFile "/etc/passwd""#,
-        r#"builtins.readFile (root + "/sub/../plain.nix")"#,
         r#"builtins.readFile (root + "/outside")"#,
         r#"builtins.readFile (root + "-other/plain.nix")"#,
         r#"builtins.readFile (toString ./su + "b/n")"#,
-        r#"builtins.readDir root"#,
-        r#"import (builtins.unsafeDiscardStringContext root + "/plain.nix")"#,
-        r#"builtins.pathExists text"#,
+        r#"builtins.readDir (root + "/sub/../..")"#,
+        r#"builtins.readFileType (root + "-other")"#,
         r#"builtins.pathExists (root + "/../sub")"#,
     ] {
         let flake = FLAKE.replace("(builtins.readFile file)", &format!("({expr})"));
         assert!(evaluate(&flake).is_err(), "{expr}");
+    }
+}
+
+// Stock Nix 2.36.0 lists directories and reads file types through the
+// same lexical strings. numtide/devshell walks its modules with
+// `builtins.readDir "${toString ./extra}/${name}"`. readDir follows a final
+// symlink; readFileType reports the entry itself and rejects a symlink
+// ancestor. crane's `findCargoFiles` recurses through
+// `unsafeDiscardStringContext (toString dir + "/${name}")`, which keeps the
+// same text and so the same authority.
+#[test]
+fn lexical_directory_queries_match_paths() {
+    let values = r#"value = builtins.toJSON [
+          (builtins.readDir "${root}/sub")
+          (builtins.attrNames (builtins.readDir root))
+          (builtins.readDir (toString ./ok))
+          (builtins.readFileType file)
+          (builtins.readFileType root)
+          (builtins.readFileType "${root}/alias")
+          (builtins.readFileType (toString ./outside))
+          (builtins.readDir (builtins.unsafeDiscardStringContext "${root}/sub"))
+          (builtins.readFile text)
+          (builtins.pathExists text)
+          (import (builtins.unsafeDiscardStringContext "${root}/ok"))
+          (builtins.readFile (root + "/sub//n"))
+          (builtins.readDir (root + "/sub/"))
+          (builtins.readDir (builtins.dirOf (toString ./sub/n)))
+          (builtins.attrNames (builtins.readDir (builtins.dirOf (toString (./. + "/sub/")))))
+          (builtins.readDir (builtins.dirOf (builtins.dirOf (toString ./sub/n))) ? sub)
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(
+        env["value"],
+        concat!(
+            r#"[{"n":"regular"},["absolute","alias","bad","flake.lock","flake.nix","ok","outside","plain.nix","sub"],"#,
+            r#"{"body.nix":"regular","default.nix":"symlink","number.nix":"regular"},"#,
+            r#""regular","directory","symlink","symlink",{"n":"regular"},"proof\n",true,42,"proof\n",{"n":"regular"},"#,
+            r#"{"n":"regular"},["absolute","alias","bad","flake.lock","flake.nix","ok","outside","plain.nix","sub"],true]"#
+        )
+    );
+    assert!(result.sources.is_empty());
+    for expr in [
+        r#"builtins.readDir "${root}/missing""#,
+        r#"builtins.readDir file"#,
+        r#"builtins.readDir (root + "/outside")"#,
+        r#"builtins.readFileType "${root}/alias/n""#,
+        // Above the tree is the store directory itself.
+        r#"builtins.readDir (builtins.dirOf (toString ./.))"#,
+        r#"builtins.readDir (builtins.dirOf (builtins.dirOf (toString ./sub)))"#,
+    ] {
+        let broken = flake.replace(r#"(builtins.readDir "${root}/sub")"#, &format!("({expr})"));
+        assert!(evaluate(&broken).is_err(), "{expr}");
     }
 }
 
@@ -111,6 +164,9 @@ const IMPORTS: &str = r#"{
           (import (toString ./ok))
           (import "${dir}/body.nix")
           (import (dir + "/number.nix"))
+          (import (dir + "/../ok"))
+          (import (dir + "/./number.nix"))
+          (import "${root}/sub/../ok/body.nix")
         ];
       };
     };
@@ -124,20 +180,16 @@ fn lexical_imports_confine_default_modules_and_relative_imports() {
     let result = evaluate(IMPORTS).unwrap();
     assert_eq!(
         result.drv_path,
-        "/nix/store/83slb8y5qdij5sshr749kfxcapq8y9l0-lexical-import.drv"
+        "/nix/store/bs2jhx4y0qw95b93jl5zsv57kpfwmsxr-lexical-import.drv"
     );
     let env = &result.derivations[&result.drv_path].json["env"];
-    assert_eq!(env["value"], "[42,42,42,42]");
+    assert_eq!(env["value"], "[42,42,42,42,42,42,42]");
     for path in [
         r#"(root + "/absolute")"#,
         r#"(root + "/bad")"#,
         r#"(root + "/outside")"#,
-        r#"(dir + "/../ok")"#,
-        r#"(dir + "/./number.nix")"#,
         r#"(root + "-other/ok")"#,
-        r#"(builtins.unsafeDiscardStringContext dir)"#,
         r#"(builtins.fromJSON (builtins.toJSON dir))"#,
-        r#"(builtins.appendContext (builtins.unsafeDiscardStringContext dir) (builtins.getContext dir))"#,
         r#""/etc/passwd""#,
     ] {
         let flake = IMPORTS.replace("(import dir)", &format!("(import {path})"));
@@ -145,11 +197,12 @@ fn lexical_imports_confine_default_modules_and_relative_imports() {
     }
 }
 
-// Nix 2.36 canonicalizes a store path string before reading it, so `.`
-// components inside an issued copy are harmless. naersk reads its Cargo
-// manifests with `readDir "${root}/."` and `"${root}/./${name}"`.
+// Stock Nix 2.36 resolves `.`, `..` and empty components of a store path
+// string lexically before reading it. naersk reads its Cargo manifests with
+// `readDir "${root}/."` and `"${root}/./${name}"`; blueprint, given a
+// prefix "nix/", reads `"${self}/nix/" + "/packages"`.
 #[test]
-fn copied_paths_ignore_dot_components() {
+fn copied_paths_resolve_lexical_components() {
     let values = r#"value = builtins.toJSON [
           (builtins.readFile "${./sub}/./n")
           (builtins.readFile "${./.}/./sub/./n")
@@ -157,6 +210,13 @@ fn copied_paths_ignore_dot_components() {
           (builtins.readFileType "${./.}/sub/.")
           (builtins.pathExists "${./sub}/./missing")
           (import "${./ok}/.")
+          (builtins.readFile "${./sub}/.//n")
+          (builtins.readFile ("${./.}/sub/" + "/n"))
+          (builtins.readFile "${./.}/ok/../sub/n")
+          (builtins.attrNames (builtins.readDir "${./sub}/./"))
+          (builtins.attrNames (builtins.readDir "${./.}//sub//"))
+          (builtins.readFileType "${./.}/./")
+          (builtins.readFile (builtins.unsafeDiscardStringContext "${./sub}/./n"))
         ];"#;
     let flake = FLAKE.replace(
         &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
@@ -166,27 +226,154 @@ fn copied_paths_ignore_dot_components() {
     let env = &result.derivations[&result.drv_path].json["env"];
     assert_eq!(
         env["value"],
-        r#"["proof\n","proof\n",["n"],"directory",false,42]"#
+        concat!(
+            r#"["proof\n","proof\n",["n"],"directory",false,42,"#,
+            r#""proof\n","proof\n","proof\n",["n"],["n"],"directory","proof\n"]"#
+        )
     );
+    // A parent component never leaves the copy.
     for path in [
         r#""${./sub}/./../plain.nix""#,
-        r#""${./sub}/.//n""#,
-        r#"builtins.unsafeDiscardStringContext "${./sub}/./n""#,
+        r#""${./sub}/..""#,
+        r#""${./.}/sub/../..""#,
+        r#""${./ok}//../plain.nix""#,
     ] {
         let flake = flake.replace(r#""${./sub}/./n""#, path);
         assert!(evaluate(&flake).is_err(), "{path}");
     }
-    // An empty component never collapses to the copy root, for subpath and
-    // whole-root copies alike, even where a directory query on the root
-    // itself would succeed.
-    for (path, valid) in [
-        (r#""${./sub}/./""#, false),
-        (r#""${./sub}/.//.""#, false),
-        (r#""${./sub}/.""#, true),
-        (r#""${./.}/./""#, false),
-        (r#""${./.}/.""#, true),
+}
+
+// crane's source helpers, on a `builtins.path` copy with its own name:
+// `findCargoFiles` lists directories through `unsafeDiscardStringContext
+// (toString dir + "/${name}")`, `vendorCargoDeps` checks
+// `src + "/Cargo.lock"`, and `mkDummySrc` reads `cargoToml + "/../src"`.
+// Stock Nix 2.36.0 gives these values for the same tree.
+#[test]
+fn named_path_copies_read_like_crane_sources() {
+    let values = r#"value = let
+          src = builtins.path { name = "crate-src"; path = ./.; };
+          plain = builtins.path { path = ./ok; };
+          discard = builtins.unsafeDiscardStringContext;
+          sub = discard ((toString src) + "/sub");
+          file = discard ((toString src) + "/sub/n");
+        in builtins.toJSON [
+          (builtins.attrNames (builtins.readDir src))
+          (builtins.readDir sub)
+          (builtins.pathExists (src + "/sub/n"))
+          (builtins.pathExists (src + "/missing"))
+          (builtins.readFile (src + "/sub/n"))
+          (builtins.readDir (file + "/../."))
+          (builtins.readFileType (file + "/../../ok"))
+          (builtins.readDir plain)
+          (builtins.readFile "${discard (toString plain)}/number.nix")
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(
+        env["value"],
+        concat!(
+            r#"[["absolute","alias","bad","flake.lock","flake.nix","ok","outside","plain.nix","sub"],"#,
+            r#"{"n":"regular"},true,false,"proof\n",{"n":"regular"},"directory","#,
+            r#"{"body.nix":"regular","default.nix":"symlink","number.nix":"regular"},"42"]"#
+        )
+    );
+    // A copy's text grants nothing outside it, and plain text nothing at all.
+    for expr in [
+        r#"builtins.readDir (file + "/../../..")"#,
+        r#"builtins.readDir (discard (toString src) + "/..")"#,
+        r#"builtins.readFile (builtins.replaceStrings ["crate-src"] ["source"] file)"#,
+        r#"builtins.readDir (builtins.substring 0 (builtins.stringLength sub) sub)"#,
     ] {
-        let flake = flake.replace(r#""${./sub}/.""#, path);
-        assert_eq!(evaluate(&flake).is_ok(), valid, "{path}");
+        let broken = flake.replace("(builtins.readDir sub)", &format!("({expr})"));
+        assert!(evaluate(&broken).is_err(), "{expr}");
     }
+}
+
+// Stock Nix 2.36.0. An absolute path spelled with an interpolated string
+// is inert, like the literal it spells, until a source path absorbs it.
+// nixos-unified lists its modules with `readDir (root + /${dir})`.
+#[test]
+fn interpolated_absolute_paths_extend_a_source_path() {
+    let values = r#"value = builtins.toJSON [
+          (toString /${"sub"})
+          (toString /${"/a/../b//c/"})
+          (toString /${""})
+          (toString /${"x"}/${"y"})
+          (builtins.typeOf /${"sub"})
+          (builtins.readDir (./. + /${"sub"}))
+          (map (fn: import "${./.}/ok/${fn}") (builtins.filter (n: n != "default.nix") (builtins.attrNames (builtins.readDir (./. + /${"ok"})))))
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(
+        env["value"],
+        r#"["/sub","/b/c","/","/x/y","path",{"n":"regular"},[42,42]]"#
+    );
+    for expr in [
+        r#"builtins.readDir /${"sub"}"#,
+        r#"builtins.readDir /${builtins.unsafeDiscardStringContext (toString ./.)}"#,
+        r#"builtins.readFile (./. + /${"outside"})"#,
+        // The length limit applies whether or not another fragment follows.
+        r#"toString /${builtins.concatStringsSep "" (builtins.genList (_: "x") 4096)}"#,
+        r#"toString /${builtins.concatStringsSep "" (builtins.genList (_: "x") 4096)}${""}"#,
+    ] {
+        let broken = flake.replace(r#"(toString /${"sub"})"#, &format!("({expr})"));
+        assert!(evaluate(&broken).is_err(), "{expr}");
+    }
+}
+
+// Stock Nix 2.36.0. A set plus an absolute path literal coerces the set
+// through outPath, appends the literal's text and keeps the source in the
+// result's context. haskell-template imports
+// `inputs.git-hooks + /flake-module.nix` from a `flake = false` input.
+#[test]
+fn a_set_plus_an_absolute_literal_names_a_file_in_its_source() {
+    let values = r#"value = builtins.toJSON [
+          (builtins.typeOf (self + /sub/n))
+          (builtins.readFile (self + /sub/n))
+          (import (self + /plain.nix))
+          (self + /sub/n == "${self}/sub/n")
+          (builtins.getContext (self + /sub/n) == builtins.getContext self.outPath)
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(env["value"], r#"["string","proof\n",42,true,true]"#);
+    let broken = flake.replace("(import (self + /plain.nix))", "(import (self + /outside))");
+    assert!(evaluate(&broken).is_err());
+}
+
+// Stock Nix 2.36.0 drops a trailing slash, even after a file name.
+#[test]
+fn a_trailing_slash_names_the_path_itself() {
+    let values = r#"value = builtins.toJSON [
+          (builtins.baseNameOf (./sub + "/"))
+          (builtins.readDir (./sub + "/"))
+          (builtins.baseNameOf (./sub + "/" + "n"))
+          (builtins.readDir ./sub/${""})
+          (builtins.readDir ((toString ./sub) + "/"))
+          (builtins.readFile ((toString ./sub) + "/n/"))
+          (builtins.readDir (./. + "/") ? sub)
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(
+        env["value"],
+        r#"["sub",{"n":"regular"},"subn",{"n":"regular"},{"n":"regular"},"proof\n",true]"#
+    );
 }

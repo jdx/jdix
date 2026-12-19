@@ -54,7 +54,6 @@ fn import_input_rejects_forged_context_and_other_paths() {
         r#"builtins.path { path = ./.; name = "source"; }"#,
         r#""${./.}/../elsewhere""#,
         r#""${./.}/./../elsewhere""#,
-        r#""${./.}/.//sub""#,
         r#"builtins.unsafeDiscardStringContext "${./.}/./sub""#,
         r#""${./sub}""#,
         r#""${./.}${builtins.substring 0 0 "${./sub}"}""#,
@@ -102,6 +101,7 @@ fn issued_root_strings_reach_paths_inside_the_verified_root_like_nix() {
           (builtins.pathExists (root + "/sub"))
           (builtins.pathExists "${root}/absent")
           (builtins.readDir "${root}/sub" == { "default.nix" = "regular"; })
+          (builtins.readFile (builtins.unsafeDiscardStringContext "${./.}/sub/default.nix"))
         ]
     "#;
     assert_eq!(
@@ -115,12 +115,13 @@ fn issued_root_strings_reach_paths_inside_the_verified_root_like_nix() {
             Value::Bool(true),
             Value::Bool(false),
             Value::Bool(true),
+            Value::String("42".into()),
         ]))
     );
-    // Reconstructed or plain text never gains that authority.
+    // Discarding context keeps the same text, so the same authority.
+    // Reconstructed or plain text never gains it.
     for expr in [
         r#"builtins.readFile (toString ./sub/default.nix)"#,
-        r#"builtins.readFile (builtins.unsafeDiscardStringContext "${./.}/sub/default.nix")"#,
         r#"let p = "${./.}/sub/default.nix"; in builtins.readFile (builtins.appendContext (builtins.unsafeDiscardStringContext p) (builtins.getContext p))"#,
         r#"import "${./sub}""#,
     ] {

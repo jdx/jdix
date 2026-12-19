@@ -186,6 +186,16 @@ fn replays_a_directory_import_with_the_producer_output_as_its_logical_root() {
         with_imports(r#"mk (import "${generated.dev}/name.nix")"#, inputs).unwrap(),
         expected
     );
+    // crane's findCargoFiles walks a generated source through discarded
+    // strings once the output is imported, as Nix 2.36 does.
+    let walk = r#"let
+        dir = builtins.unsafeDiscardStringContext (toString generated.dev);
+        file = builtins.unsafeDiscardStringContext ((toString generated.dev) + "/data");
+      in mk (if (builtins.readDir generated.dev).data == "regular"
+        && (builtins.readDir dir) ? "name.nix"
+        then builtins.readFile file
+        else "unexpected")"#;
+    assert_eq!(with_imports(walk, inputs).unwrap(), expected);
 }
 
 #[test]
