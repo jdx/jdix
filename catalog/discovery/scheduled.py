@@ -13,7 +13,7 @@ from zipfile import ZipFile
 
 from catalog import rows
 from catalog.r2 import review_digest
-from catalog.discovery import daily_scan, native_pages
+from catalog.discovery import daily_scan, native_pages, summary
 from catalog.discovery.capture import decode, read
 from catalog.discovery.discover import require
 from catalog.discovery.release import BASE, RELEASE
@@ -158,7 +158,7 @@ def download(item, root):
         unpack(archive, root)
 
 
-def collect_pages(workspace, report, cli, started, *, prioritize=False):
+def collect_pages(workspace, report, cli, started, *, prioritize=False, outcomes=None):
     # A final page can spend ten minutes collecting. Leave fifteen more
     # minutes of the 45-minute job for replay, checkpointing and upload.
     if started is None:
@@ -174,6 +174,10 @@ def collect_pages(workspace, report, cli, started, *, prioritize=False):
                                 checks=[], receipts={}, defer_new=True, follow_pin=True, prioritize=prioritize)
         signed.update(result.get("repaired", []))
         signed.update(job for job, outcome in result.get("attempted", {}).items() if outcome == "signed_closure")
+        if outcomes is not None:
+            outcomes.update(result.get("attempted", {}))
+            # A later job's dependency fetch can repair an earlier failure.
+            outcomes.update(dict.fromkeys(result.get("repaired", []), "signed_closure"))
         print(json.dumps(result, sort_keys=True), flush=True)
         if result.get("prepared") or result["complete"]:
             break
@@ -229,18 +233,19 @@ def recover_offers(root, queue):
         daily_scan.document(queue, dict(source=result["source"], jobs=jobs))
 
 
-def scan(root, cli, *, started=None, native=False, recovering=False, prioritize=False):
+def scan(root, cli, *, started=None, native=False, recovering=False, prioritize=False, step_summary=None):
     workspace = root / "workspace"
     report = root / "report"
     queue = workspace / "native-queue.json"
     if native and recovering:
         recover_offers(root, queue)
     draining = native and queue.exists()
+    outcomes = {}
     if draining:
         result, signed = replay_queue(workspace, report, cli, decode(read(queue, daily_scan.STATE_LIMIT)))
     else:
-        result, signed = collect_pages(workspace, report, cli, started, prioritize=prioritize)
-    deferred = set()
+        result, signed = collect_pages(workspace, report, cli, started, prioritize=prioritize, outcomes=outcomes)
+    offered = deferred = set()
     if native and signed:
         plans = native_pages.eligible_pages(report / "candidates", result["candidate_manifest_sha256"], signed)
         offered, deferred = native_pages.coverage(plans)
@@ -256,6 +261,16 @@ def scan(root, cli, *, started=None, native=False, recovering=False, prioritize=
     daily_scan.document(root / "checkpoint.json", dict(result=result, files=inventory(root), signed_jobs=sorted(signed)))
     require(sum(path.stat().st_size for path in root.rglob("*") if path.is_file()) <= MAX_STATE,
             "discovery checkpoint exceeds the upload budget")
+    # The job page shows what this run collected and held, and why. It
+    # lives outside the checkpoint, so resuming never depends on it. Only
+    # the CLI passes the page, so unit tests in the same step never write it.
+    # A reporting failure must not keep a valid checkpoint from being uploaded.
+    if step_summary:
+        try:
+            with open(step_summary, "a", encoding="utf-8") as stream:
+                stream.write(summary.discovery(result, signed, outcomes, offered, deferred))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"job summary skipped: {type(error).__name__}: {error}", file=sys.stderr)
 
 
 if __name__ == "__main__":
@@ -266,6 +281,7 @@ if __name__ == "__main__":
         scan(Path(sys.argv[2]), Path(sys.argv[3]), started=float(os.environ.get("DISCOVERY_STARTED", time.time())),
              prioritize=os.environ.get("NIX_REGISTRY_ORDER") == "true",
              native=os.environ.get("NIX_NATIVE_VERIFY_ENABLED") == "true",
-             recovering=bool(os.environ.get("RECOVER_RUN", "").strip()))
+             recovering=bool(os.environ.get("RECOVER_RUN", "").strip()),
+             step_summary=os.environ.get("GITHUB_STEP_SUMMARY"))
     else:
         sys.exit("usage: scheduled restore ROOT | scheduled scan ROOT CLI")

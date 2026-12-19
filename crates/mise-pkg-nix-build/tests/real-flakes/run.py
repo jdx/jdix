@@ -6,8 +6,9 @@ from the data directory and writes `results/` there (or `--results`). Both
 evaluators run in Bubblewrap with no network, an empty home and no
 credentials. On macOS only the native side runs, under Seatbelt, against the
 official rows a Linux run recorded (`--recorded-nix`). Comparing builds and
-runs nothing from a project; `--realize`, `--develop` and `--develop-local`
-do, sandboxed.
+runs nothing from a project, except the derivations that `--ifd` builds for
+import from derivation; `--realize`, `--develop` and `--develop-local` do,
+sandboxed.
 """
 
 import argparse
@@ -22,6 +23,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,6 +63,16 @@ NIX_OPTIONS = [
 # Selections use explicit attribute paths, so this only matters where an
 # expression consults the evaluating host's system.
 SYSTEM_OPTION = "system"
+# With `--ifd`, as Nix's defaults: realize what evaluation reads by
+# substitution, then local builds. The substituter is a file:// copy of
+# the signed cache.nixos.org objects in the mirror, so Nix needs no
+# network. Nix cannot create its build sandbox inside Bubblewrap (no
+# nested user namespaces), so its builds run in the outer one.
+IFD_OPTIONS = {
+    "substituters": "file:///ifd-cache",
+    "max-jobs": "1",
+    "allow-import-from-derivation": "true",
+}
 CATEGORY = {"package": "packages", "shell": "devShells", "app": "apps"}
 FLAKE = "git+file:///project?shallow=1"
 
@@ -108,14 +120,14 @@ def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.D
     """Run inner inside sandbox and return (exit code, wall seconds, peak RSS in MiB).
     `sandbox` is a Bubblewrap command line ending before `--`."""
     with tempfile.TemporaryDirectory() as report:
-        cmd = [*prlimit(), *sandbox, *mounts, "--bind", report, "/report", "--",
+        # Only the file is writable inside: with `--ifd`, Nix's builds run
+        # in this sandbox, and a tree they left here would have to be removed.
+        time_file = Path(report, "time")
+        time_file.touch()
+        cmd = [*prlimit(), *sandbox, *mounts, "--bind", str(time_file), "/report/time", "--",
                "/usr/bin/time", "-f", "%e %M", "-o", "/report/time", *inner]
         rc = run_limited(cmd, timeout, 5, stdout=stdout, stderr=stderr, stdin=stdin)
-        try:
-            fields = Path(report, "time").read_text().split()
-            return rc, float(fields[-2]), round(int(fields[-1]) / 1024)
-        except (OSError, IndexError, ValueError):
-            return rc, None, None
+        return rc, *read_time(time_file)
 
 
 def prlimit():
@@ -131,17 +143,29 @@ def time_command(report):
 
 def read_time(report):
     """(wall seconds, peak RSS in MiB) from a time_command report, or Nones.
-    GNU time reports KiB; macOS reports bytes."""
+    GNU time reports KiB; macOS reports bytes. With `--ifd`, Nix's builds can
+    write the report directory, so read only a regular file, without
+    following a link or blocking, and only its first 4 KiB."""
     try:
-        text = Path(report).read_text()
+        text = read_small(report)
         if DARWIN:
             seconds = float(re.search(r"([0-9.]+) real", text).group(1))
             rss = int(re.search(r"(\d+)\s+maximum resident set size", text).group(1))
             return seconds, round(rss / (1 << 20))
         fields = text.split()
         return float(fields[-2]), round(int(fields[-1]) / 1024)
-    except (OSError, AttributeError, IndexError, ValueError):
+    except (OSError, AttributeError, IndexError, ValueError, OverflowError, UnicodeDecodeError):
         return None, None
+
+
+def read_small(path, limit=4096):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        return os.read(fd, limit).decode()
+    finally:
+        os.close(fd)
 
 
 def sbpl_string(path):
@@ -360,10 +384,52 @@ ONLINE_MOUNTS = ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
                  "--ro-bind", "/etc/ssl", "/etc/ssl"]
 
 
+class Dirs:
+    """One project's official-Nix state. Without `--ifd` it all lives in
+    `work/<id>`, with the store a chroot at `/work/root`.
+
+    With `--ifd`, Nix's builds run unsandboxed and can write every writable
+    mount. So `ifd-state/<id>` itself is never mounted. `work`, `nix`,
+    `trace` and `seed` are each a mount of their own, so a build cannot
+    replace one with a symlink. `own` holds what the runner trusts: its
+    markers, its logs and the native side's directories. It is never
+    mounted. Each run starts the whole state afresh."""
+
+    def __init__(self, data, pid, ifd):
+        self.ifd = ifd
+        if ifd:
+            self.base = data / "ifd-state" / pid
+            self.work, self.nix, self.trace, self.seed, self.own = (
+                self.base / name for name in ("work", "nix", "trace", "seed", "own"))
+            self.seed_guest = "/seed"
+        else:
+            self.work = self.own = data / "work" / pid
+            self.seed, self.seed_guest = self.work / "tmp", "/work/tmp"
+        self.seeded = self.own / "seeded"
+
+    def make(self):
+        for path in (self.work / "home", self.work / "tmp", self.seeded, self.seed,
+                     *((self.nix / "store", self.trace) if self.ifd else ())):
+            path.mkdir(parents=True, exist_ok=True)
+
+    def reset(self):
+        """Start the `--ifd` state afresh: nothing a build wrote survives."""
+        clear(self.base)
+        self.make()
+
+    def check(self):
+        """Fail closed if a writable mount's source is not a plain directory."""
+        for path in (self.work, self.nix, self.trace, self.seed):
+            if path.is_symlink() or not path.is_dir():
+                raise RuntimeError(f"{path} is not a directory")
+
+
 class Nix:
     """Official Nix in a network-less sandbox with a private chroot store.
     With `online`, the sandbox shares the network so Nix can fill its own
-    fetcher cache for sources that evaluation fetches."""
+    fetcher cache for sources that evaluation fetches. With `ifd`, the
+    same private store is mounted at /nix, where Nix can build without
+    its own sandbox, and Nix's own closure is mounted into it."""
 
     def _unpack(self, data):
         self.data = data
@@ -379,17 +445,44 @@ class Nix:
                  "nix-2.36.0-x86_64-linux/store"],
                 check=True,
             )
+        # Registers Nix's own closure in a store that --ifd mounts at /nix.
+        self.reginfo = data / "nix" / ".reginfo"
+        if self.ifd and not self.reginfo.exists():
+            subprocess.run(
+                ["tar", "-xJf", data / "nix-2.36.0-x86_64-linux.tar.xz", "-C", data / "nix",
+                 "--strip-components=1", "nix-2.36.0-x86_64-linux/.reginfo"],
+                check=True,
+            )
 
-    def __init__(self, data, system, online=False):
+    def __init__(self, data, system, online=False, ifd=False):
         self.system = system
         self.online = online
+        self.ifd = ifd
         self._unpack(data)
 
-    def command(self, work, project, args, extra_mounts=(), program=NIX):
+    def store_mounts(self, dirs):
+        if not self.ifd:
+            return ["--ro-bind", str(self.store), "/nix/store", "--setenv", "NIX_REMOTE", "/work/root"]
+        dirs.check()
+        # Nix skips a file:// substituter it cannot write a build trace to.
+        # Its builds run unsandboxed, so only this project's trace is
+        # writable: never the shared narinfos or NARs, which are hard links
+        # into the mirror.
+        mounts = ["--bind", str(dirs.nix), "/nix", "--setenv", "NIX_REMOTE", "local",
+                  "--ro-bind", str(self.data / "ifd-cache"), "/ifd-cache",
+                  "--bind", str(dirs.trace), f"/ifd-cache/{TRACE}",
+                  "--bind", str(dirs.seed), dirs.seed_guest]
+        for path in sorted(self.store.iterdir()):
+            mounts += ["--ro-bind", str(path), f"/nix/store/{path.name}"]
+        return mounts
+
+    def command(self, dirs, project, args, extra_mounts=(), program=NIX):
         mounts = []
         for source, target in extra_mounts:
             mounts += ["--ro-bind", str(source), target]
         options = NIX_OPTIONS + ["--option", SYSTEM_OPTION, self.system] if program == NIX else []
+        if self.ifd and program == NIX:
+            options = ifd_options(options)
         network = []
         if self.online and program == NIX:
             # Only to fill Nix's own fetcher cache in the work directory.
@@ -403,20 +496,37 @@ class Nix:
         return [
             "/usr/bin/bwrap", "--unshare-all", *(["--share-net"] if network else []),
             "--die-with-parent", "--new-session",
-            "--clearenv", "--ro-bind", str(self.store), "/nix/store",
-            "--ro-bind", str(project), "/project", *mounts, *network,
-            "--bind", str(work), "/work", "--chdir", "/work", "--proc", "/proc",
+            "--clearenv", "--ro-bind", str(project), "/project", *mounts, *network,
+            "--bind", str(dirs.work), "/work", *self.store_mounts(dirs), "--chdir", "/work", "--proc", "/proc",
             "--dev", "/dev", "--setenv", "HOME", "/work/home", "--setenv", "TMPDIR", "/work/tmp",
-            "--setenv", "NIX_REMOTE", "/work/root", "--setenv", "NIX_CONFIG", "",
+            "--setenv", "NIX_CONFIG", "",
         ], [program, *options, *args]
 
-    def run(self, work, project, args, out, err, extra_mounts=(), program=NIX, stdin=None):
+    def run(self, dirs, project, args, out, err, extra_mounts=(), program=NIX, stdin=None):
         with open(out, "wb") as stdout, open(err, "wb") as stderr:
-            sandbox, inner = self.command(work, project, args, extra_mounts, program)
+            sandbox, inner = self.command(dirs, project, args, extra_mounts, program)
             if stdin is None:
                 return measured(sandbox, inner, stdout, stderr)
             with open(stdin, "rb") as source:
                 return measured(sandbox, inner, stdout, stderr, stdin=source)
+
+
+def ifd_options(options):
+    # Without network, Nix also disables substitution unless told otherwise.
+    # Each kind's evaluation follows a mirror refresh, so a miss is not cached.
+    out = ["--option", "sandbox", "false", "--option", "substitute", "true",
+           "--option", "narinfo-cache-negative-ttl", "0"]
+    rest = list(options)
+    while rest:
+        option = rest.pop(0)
+        if option in ("--no-substitute", "--offline"):
+            continue
+        if option == "--option" and rest[0] in IFD_OPTIONS:
+            out += [option, rest[0], IFD_OPTIONS[rest[0]]]
+            del rest[:2]
+            continue
+        out.append(option)
+    return out
 
 
 def lock_nar_hashes(project):
@@ -428,36 +538,144 @@ def lock_nar_hashes(project):
     })
 
 
-def seed(nix, data, pid, work):
+IFD_CACHE_LOCK = threading.Lock()
+# The directory Nix 2.36 writes build traces to in a file:// binary cache.
+TRACE = "build-trace-v2"
+
+
+def publish_text(path, text):
+    """Write a file other projects' Nix may be reading, atomically."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def ifd_cache(data):
+    """A file:// binary cache of the signed cache.nixos.org objects in the
+    mirror: every narinfo by its hash part, every NAR by its URL. Keys the
+    mirror lacks or recorded as 404 are absent here too. Workers refresh it
+    one at a time, across invocations too, and each file appears whole,
+    after its NAR."""
+    (data / "ifd-cache").mkdir(exist_ok=True)
+    with IFD_CACHE_LOCK, open(data / "ifd-cache.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        refresh_ifd_cache(data)
+
+
+def refresh_ifd_cache(data):
+    cache, mirror = data / "ifd-cache", data / "mirror" / "cache"
+    (cache / "nar").mkdir(parents=True, exist_ok=True)
+    # The mount point for each project's own trace.
+    (cache / TRACE).mkdir(exist_ok=True)
+    info = cache / "nix-cache-info"
+    if not info.exists():
+        publish_text(info, "StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 30\n")
+    if not mirror.is_dir():
+        return
+    for entry in mirror.iterdir():
+        if entry.suffix or entry.stat().st_size > 65536:
+            continue
+        try:
+            text = entry.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not text.startswith("StorePath: /nix/store/"):
+            continue
+        fields = dict(line.split(": ", 1) for line in text.splitlines() if ": " in line)
+        url = fields.get("URL", "")
+        nar = mirror / hashlib.sha256(url.encode()).hexdigest()
+        if not url.startswith("nar/") or "/" in url[4:] or not nar.exists():
+            continue
+        target = cache / url
+        if not target.exists():
+            try:
+                os.link(nar, target)
+            except FileExistsError:
+                pass
+        info = cache / (fields["StorePath"][len("/nix/store/"):][:32] + ".narinfo")
+        if not info.exists():
+            publish_text(info, text)
+
+
+NIX_STORE = NIX.replace("/bin/nix", "/bin/nix-store")
+
+
+def intact(nix, project, dirs):
+    """Whether every seeded path still holds the NAR its marker names. The
+    markers are out of the builds' reach. The store and its database are not,
+    so check both the contents against the database and the database's
+    narHash against the marker."""
+    expected = {}
+    for marker in dirs.seeded.iterdir():
+        if marker.name == "reginfo":
+            continue
+        lines = marker.read_text().splitlines()
+        if len(lines) != 2 or not lines[1].startswith("/nix/store/"):
+            return False
+        expected[lines[1]] = lines[0]
+    if not expected:
+        return True
+    paths, own = sorted(expected), dirs.own
+    if nix.run(dirs, project, ["--verify-path", *paths], own / "verify.log", own / "verify.err",
+               program=NIX_STORE)[0]:
+        return False
+    if nix.run(dirs, project, ["path-info", "--json", "--json-format", "1", *paths],
+               own / "verify.json", own / "verify.err")[0]:
+        return False
+    try:
+        infos = json.loads((own / "verify.json").read_text())
+        return all((infos.get(path) or {}).get("narHash") == sri for path, sri in expected.items())
+    except (ValueError, AttributeError):
+        return False
+
+
+def seed(nix, data, pid, dirs, extra=()):
+    """Seed the private store; see `seed_inputs`. Returns an error message,
+    or None."""
+    try:
+        return seed_inputs(nix, data, pid, dirs, extra)
+    except OSError as error:
+        # A reset or cleanup that cannot remove what a build left.
+        return f"seeding failed: {error}"
+
+
+def seed_inputs(nix, data, pid, dirs, extra):
     """Restore each verified input NAR and add it to the private store under
-    the name every fetcher here uses, `source`."""
+    the name every fetcher here uses, `source`. `extra` lists the trees the
+    native side fetched during evaluation, for Nix without network.
+
+    With `--ifd`, builds may have run since the last call: a seeded path
+    that no longer verifies starts the state afresh."""
     project = data / "git" / pid
-    log = work / "seed.log"
-    for sri in lock_nar_hashes(project):
+    seeded, own = dirs.seeded, dirs.own
+    log, err, added = own / "seed.log", own / "seed.err", own / "seed.out"
+    if nix.ifd and not intact(nix, project, dirs):
+        dirs.reset()
+    if nix.ifd and not (seeded / "reginfo").exists():
+        rc, *_ = nix.run(dirs, project, ["--load-db"], log, err, program=NIX_STORE, stdin=nix.reginfo)
+        if rc:
+            return f"registering Nix failed: {err.read_text()[-500:]}"
+        (seeded / "reginfo").write_text("")
+    for sri in sorted(set(lock_nar_hashes(project)) | set(extra)):
         key = hashlib.sha256(sri.encode()).hexdigest()
-        marker = work / "seeded" / key
+        marker = seeded / key
         if marker.exists():
             continue
         nar = data / "nars" / f"{key}.nar"
         if not nar.exists():
             return f"input {sri} is not in the verified cache"
-        dest = work / "tmp" / key
         # An interrupted earlier restore can leave its destination behind.
-        if dest.exists() or dest.is_symlink():
-            subprocess.run(["chmod", "-R", "u+w", dest], check=False)
-            shutil.rmtree(dest, ignore_errors=True)
-            dest.unlink(missing_ok=True)
-        rc, *_ = nix.run(work, project, ["--restore", f"/work/tmp/{key}"], log, work / "seed.err",
-                         program=NIX.replace("/bin/nix", "/bin/nix-store"), stdin=nar)
+        clear(dirs.seed / key)
+        rc, *_ = nix.run(dirs, project, ["--restore", f"{dirs.seed_guest}/{key}"], log, err,
+                         program=NIX_STORE, stdin=nar)
         if rc:
-            return f"unpacking {sri} failed: {(work / 'seed.err').read_text()[-500:]}"
-        rc, *_ = nix.run(work, project, ["store", "add", "--name", "source", "--hash-algo", "sha256",
-                                         f"/work/tmp/{key}"], work / "seed.out", work / "seed.err")
-        subprocess.run(["chmod", "-R", "u+w", dest], check=False)
-        shutil.rmtree(dest, ignore_errors=True)
+            return f"unpacking {sri} failed: {err.read_text()[-500:]}"
+        rc, *_ = nix.run(dirs, project, ["store", "add", "--name", "source", "--hash-algo", "sha256",
+                                         f"{dirs.seed_guest}/{key}"], added, err)
+        clear(dirs.seed / key)
         if rc:
-            return f"adding {sri} failed: {(work / 'seed.err').read_text()[-500:]}"
-        marker.write_text(sri)
+            return f"adding {sri} failed: {err.read_text()[-500:]}"
+        publish_text(marker, f"{sri}\n{added.read_text().strip()}\n")
     return None
 
 
@@ -518,6 +736,24 @@ def compare(native_doc, nix_doc, nix_root):
     }
 
 
+def native_ifd(data, binary, pid, kind, name, out, system, ifd, stdout, stderr):
+    """The native side with import from derivation, outside Bubblewrap: its
+    builds run in the library's own Bubblewrap sandbox, which cannot nest.
+    It may download sources that evaluation locks itself, and fills the
+    cache.nixos.org mirror. Returns (exit code, seconds, peak RSS in MiB)."""
+    project = data / "git" / pid
+    rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
+    (data / "mirror").mkdir(exist_ok=True)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(ifd), "REAL_FLAKES_FETCH": "1",
+           "REAL_FLAKES_MIRROR": str(data / "mirror"), "REAL_FLAKES_IFD": str(ifd)}
+    with tempfile.TemporaryDirectory() as report:
+        time_file = Path(report, "time")
+        cmd = [*prlimit(), *time_command(time_file), str(binary), "eval", str(data / "nars"), system, kind,
+               name, str(out), str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified]
+        rc = run_limited(cmd, TIMEOUT, 5, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, env=env)
+        return rc, *read_time(time_file)
+
+
 def native_command(data, binary, pid, kind, name, out, system, online=False):
     """With `online`, the tool may download sources that evaluation locks
     itself into the NAR cache. Otherwise it has no network and reads the
@@ -544,12 +780,22 @@ def native_command(data, binary, pid, kind, name, out, system, online=False):
     ]
 
 
-def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, online=False):
-    """Evaluate natively, with the same selection rule as the CLI."""
+def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, online=False, ifd=None):
+    """Evaluate natively, with the same selection rule as the CLI. With `ifd`,
+    a fresh directory for import from derivation."""
     native_out = out / f"{kind}.native.json"
     sandbox, inner = native_command(data, binary, pid, kind, name, native_out, system, online)
     with open(out / f"{kind}.native.out", "wb") as so, open(out / f"{kind}.native.err", "wb") as se:
-        if DARWIN:
+        if ifd is not None:
+            try:
+                clear(ifd)
+                ifd.mkdir(mode=0o700)
+            except OSError as error:
+                message = f"preparing {ifd}: {error}"
+                return {"status": "error", "stage": "setup", "error": message, "setup_error": message,
+                        "exit": None, "seconds": None, "rss_mib": None}
+            rc, secs, rss = native_ifd(data, binary, pid, kind, name, native_out, system, ifd, so, se)
+        elif DARWIN:
             with tempfile.TemporaryDirectory() as report:
                 time_file = Path(report, "time")
                 rc = run_limited([*time_command(time_file), *sandbox, *inner], TIMEOUT, 5, stdout=so,
@@ -583,6 +829,9 @@ def recorded_project(data, results, binary, rows, system):
     updated = []
     for recorded in rows:
         row = dict(recorded)
+        # Publish only over the row this rerun read, not a successor.
+        row["recorded_from"] = recorded.get("started")
+        row["started"] = time.time()
         row.pop("diff", None)
         row.pop("program_mismatch", None)
         row["native"] = native_eval(data, binary, row["id"], row["kind"], row["name"], out, system, nix_root_hash)
@@ -595,27 +844,63 @@ def recorded_project(data, results, binary, rows, system):
     return updated
 
 
+def setup_error(pid, slug, kinds, error):
+    return [{"project": slug, "id": pid, "kind": k, "name": "", "nix_attribute": None,
+             "native": {"status": "error", "error": f"setup: {error}"}, "nix": {"status": "skipped"},
+             "verdict": "setup-error"} for k in kinds]
+
+
 def run_project(data, results, binary, nix, pid, slug, kinds, system):
-    work = data / "work" / pid
-    out = results / pid
+    if not nix.ifd:
+        return compare_project(data, results, binary, nix, pid, slug, kinds, system)
+    # Each run resets the project's IFD state, which another invocation
+    # may be using.
+    (data / "ifd-state").mkdir(exist_ok=True)
+    with open(data / "ifd-state" / f"{pid}.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # The owner publishes this project's rows.
+            return [dict(row, busy=True, ifd=True) for row in
+                    setup_error(pid, slug, kinds, "another invocation is comparing it with --ifd")]
+        rows = compare_project(data, results, binary, nix, pid, slug, kinds, system)
+    # Every row of an IFD invocation, setup errors included, so that
+    # `--realize`, `--develop` and `--recorded-nix` never select one.
+    return [dict(row, ifd=True) for row in rows]
+
+
+def compare_project(data, results, binary, nix, pid, slug, kinds, system):
+    # Taken under the project's lock: publishing keeps the later comparison.
+    started = time.time()
+
+    def failed(error):
+        return [dict(row, started=started) for row in setup_error(pid, slug, kinds, error)]
+
+    dirs = Dirs(data, pid, nix.ifd)
+    # An IFD run's sidecars never sit behind an ordinary row, even when
+    # `--results` names the ordinary directory.
+    out = results / (f"{pid}-ifd" if nix.ifd else pid)
     out.mkdir(parents=True, exist_ok=True)
-    for sub in ("home", "tmp", "seeded"):
-        (work / sub).mkdir(parents=True, exist_ok=True)
+    try:
+        if nix.ifd:
+            dirs.reset()
+        else:
+            dirs.make()
+    except OSError as error:
+        return failed(f"preparing {dirs.work.parent}: {error}")
     rows = []
-    error = seed(nix, data, pid, work)
+    error = seed(nix, data, pid, dirs)
     if error:
-        return [{"project": slug, "id": pid, "kind": k, "name": "", "nix_attribute": None,
-                 "native": {"status": "error", "error": f"setup: {error}"}, "nix": {"status": "skipped"},
-                 "verdict": "setup-error"} for k in kinds]
+        return failed(error)
     project = data / "git" / pid
-    rc, *_ = nix.run(work, project, ["flake", "metadata", "--json", FLAKE], out / "metadata.json", out / "metadata.err")
+    rc, *_ = nix.run(dirs, project, ["flake", "metadata", "--json", FLAKE], out / "metadata.json", out / "metadata.err")
     try:
         nix_root_hash = json.loads((out / "metadata.json").read_text())["locked"]["narHash"]
     except (ValueError, KeyError):
         nix_root_hash = None
     names, enumerate_errors = {}, {}
     for category, expr in enumerate_expressions(system).items():
-        rc, *_ = nix.run(work, project, ["eval", "--impure", "--json", "--expr", expr],
+        rc, *_ = nix.run(dirs, project, ["eval", "--impure", "--json", "--expr", expr],
                          out / f"names.{category}.json", out / f"names.{category}.err")
         if rc:
             names[category] = None
@@ -623,16 +908,34 @@ def run_project(data, results, binary, nix, pid, slug, kinds, system):
         else:
             names[category] = json.loads((out / f"names.{category}.json").read_text())
     enumerate_error = enumerate_errors or None
+    # A build during metadata or enumeration that changed a seeded input
+    # may have changed the selection too, whatever later checks find.
+    if nix.ifd and not intact(nix, project, dirs):
+        return failed("an import-from-derivation build changed a seeded input "
+                                             "while the outputs were enumerated")
     for kind in kinds:
         row = {"project": slug, "id": pid, "kind": kind, "names": names.get(CATEGORY[kind]),
                "enumerate_error": enumerate_error}
         attribute, name = nix_attribute(names, kind, system)
         row["nix_attribute"] = attribute
         row["name"] = name
-        row["native"] = native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, nix.online)
+        native = native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, nix.online,
+                             dirs.own / f"native-{kind}" if nix.ifd else None)
+        row["native"] = native
+        if nix.ifd:
+            ifd_cache(data)
+            # Before `seed` repairs it: a change from the previous kind's
+            # official side still makes this row a setup error.
+            if not native.get("setup_error") and not intact(nix, project, dirs):
+                native["setup_error"] = "an import-from-derivation build changed a seeded input"
+            error = seed(nix, data, pid, dirs, native.get("timing", {}).get("fetched_nar_hashes", []))
+            if error:
+                native["setup_error"] = error
         # Official.
         nix_row = {}
-        if attribute is None:
+        if native.get("setup_error"):
+            nix_row = {"status": "skipped"}
+        elif attribute is None:
             nix_row = {"status": "absent"}
         elif attribute == "unknown":
             nix_row = {"status": "error", "error": "enumerating outputs: " + " | ".join(
@@ -642,7 +945,7 @@ def run_project(data, results, binary, nix, pid, slug, kinds, system):
             # A timeout or a failed sandbox start can leave no time report.
             timed, seconds, peak = True, 0.0, 0
             if attribute.startswith(("apps.", "defaultApp.")):
-                rc, secs, rss = nix.run(work, project, ["eval", "--json", f"{FLAKE}#{attribute}",
+                rc, secs, rss = nix.run(dirs, project, ["eval", "--json", f"{FLAKE}#{attribute}",
                                                         "--apply", APP_PROGRAM],
                                         out / f"{kind}.nix.app.json", out / f"{kind}.nix.err")
                 timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
@@ -658,7 +961,7 @@ def run_project(data, results, binary, nix, pid, slug, kinds, system):
                         target = drvs[0] + "^*"
             if not nix_row.get("status"):
                 installable = target if target.startswith("/nix/store/") else f"{FLAKE}#{target}"
-                rc, secs, rss = nix.run(work, project, ["derivation", "show", "--recursive", installable],
+                rc, secs, rss = nix.run(dirs, project, ["derivation", "show", "--recursive", installable],
                                         out / f"{kind}.nix.json", out / f"{kind}.nix.err")
                 timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
                 if rc:
@@ -675,18 +978,45 @@ def run_project(data, results, binary, nix, pid, slug, kinds, system):
             nix_row.update(seconds=round(seconds, 3) if timed else None, rss_mib=peak if timed else None)
             # The program `nix run` would choose; not part of the timing.
             if kind == "package" and nix_row.get("status") == "ok":
-                rc, *_ = nix.run(work, project, ["eval", "--json", f"{FLAKE}#{attribute}", "--apply", MAIN_PROGRAM],
+                rc, *_ = nix.run(dirs, project, ["eval", "--json", f"{FLAKE}#{attribute}", "--apply", MAIN_PROGRAM],
                                  out / f"{kind}.nix.main.json", out / f"{kind}.nix.main.err")
                 if not rc:
                     row["mainProgram"] = json.loads((out / f"{kind}.nix.main.json").read_text())
         row["nix"] = nix_row
+        if nix.ifd:
+            # The official side may have run a build since the last check.
+            if not native.get("setup_error") and not intact(nix, project, dirs):
+                native["setup_error"] = "an import-from-derivation build changed a seeded input"
         row["verdict"] = verdict(row, out, kind)
+        row["started"] = started
         rows.append(row)
     return rows
 
 
+def clear(path):
+    """Remove a tree whose objects may be read-only, such as a private store.
+    With `--ifd`, Nix's builds may plant anything in it. A symlink, FIFO or
+    socket at the top is unlinked, never followed. Below it, GNU chmod and
+    rm walk relative to each directory, so no depth or path length stops
+    them, they follow no symlink, and chmod opens each directory up before
+    rm lists it. Raises OSError if anything is left."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(mode):
+        os.unlink(path)
+        return
+    subprocess.run(["chmod", "-R", "u+rwx", "--", str(path)], stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["rm", "-rf", "--", str(path)], stderr=subprocess.DEVNULL, check=False)
+    if os.path.lexists(path):
+        raise OSError(f"could not remove {path}")
+
+
 def verdict(row, out, kind):
     native, nix = row["native"], row["nix"]
+    if native.get("setup_error"):
+        return "setup-error"
     if nix.get("status") == "absent":
         return "both-absent" if native.get("status") != "ok" else "native-only"
     if native.get("status") != "ok" and nix.get("status") != "ok":
@@ -705,7 +1035,10 @@ def verdict(row, out, kind):
         row["program_mismatch"] = True
         return "mismatch"
     if same_root and not (diff["only_native_count"] or diff["only_nix_count"] or diff["differing_count"]):
-        return "match"
+        # With `--ifd`, a match also needs the offline replay to select the
+        # same closure from the receipts alone.
+        replay = (native.get("timing", {}).get("imports") or {}).get("replay", "ok")
+        return "match" if replay == "ok" else "replay-error"
     return "mismatch"
 
 
@@ -886,12 +1219,14 @@ def publish(path, result):
 
 
 def chosen_rows(compared, ids, kinds):
-    """The first matching row per project, trying `kinds` in order."""
+    """The first matching row per project, trying `kinds` in order. Not one
+    compared with `--ifd`: realizing evaluates without import from
+    derivation."""
     chosen = {}
     for kind in kinds:
         for row in compared:
             if row["id"] in ids and row["id"] not in chosen and row["kind"] == kind \
-                    and row.get("verdict") == "match":
+                    and row.get("verdict") == "match" and not row.get("ifd"):
                 chosen[row["id"]] = row
     return chosen
 
@@ -905,8 +1240,9 @@ def main():
     parser.add_argument("--kinds", nargs="*", default=["package", "app", "shell"])
     parser.add_argument("--system", default="x86_64-linux",
                         help="the flake output system to select and evaluate")
-    parser.add_argument("--results", default="results",
-                        help="results directory name inside the data directory")
+    parser.add_argument("--results",
+                        help="results directory name inside the data directory: by default "
+                             "results, or results-ifd with --ifd")
     parser.add_argument("--recorded-nix", action="store_true",
                         help="evaluate natively only, against the official rows already in the results")
     parser.add_argument("--realize", action="store_true",
@@ -918,7 +1254,15 @@ def main():
     parser.add_argument("--fetch", action="store_true",
                         help="compare with the network, so both sides can fetch and cache "
                              "sources that evaluation locks itself")
+    parser.add_argument("--ifd", action="store_true",
+                        help="allow import from derivation on both sides: substitution from "
+                             "cache.nixos.org, then local builds (see README)")
     args = parser.parse_args()
+    if args.ifd and (platform.system() != "Linux" or args.fetch or args.realize or args.develop or args.recorded_nix):
+        # `--fetch` shares the network, and Nix's IFD builds run unsandboxed.
+        # `--realize` and `--develop` evaluate without import from derivation.
+        parser.error("--ifd runs on Linux only, and not with --fetch, --realize, --develop "
+                     "or --recorded-nix")
     # Every command's cleanup looks up its process groups.
     if not shutil.which("ps"):
         sys.exit("ps is required to stop each command's process groups")
@@ -930,7 +1274,8 @@ def main():
     if DARWIN and args.develop_local:
         parser.error("--develop-local needs Linux local builds")
     data = args.data.resolve()
-    results = data / args.results
+    # IFD rows go apart: `--realize` evaluates without import from derivation.
+    results = data / (args.results or ("results-ifd" if args.ifd else "results"))
     binary = data / "bin" / "real-flakes"
     binary.parent.mkdir(exist_ok=True)
     # Replace by rename: another run may be executing the old copy, and
@@ -970,30 +1315,62 @@ def main():
     if results_file.exists():
         for row in json.loads(results_file.read_text()):
             previous[(row["id"], row["kind"])] = row
+    produced = {}
     with interruptible(args.jobs) as pool:
         if args.recorded_nix:
             if not previous:
                 sys.exit(f"{results_file} has no recorded official rows")
             by_project = {}
             for (pid, kind), row in sorted(previous.items()):
-                if pid in ids and kind in args.kinds:
+                # An IFD row's official side imported from derivations, and
+                # the native side here does not.
+                if pid in ids and kind in args.kinds and not row.get("ifd"):
                     by_project.setdefault(pid, []).append(row)
             futures = [pool.submit(recorded_project, data, results, binary, rows, args.system)
                        for rows in by_project.values()]
         else:
-            nix = Nix(data, args.system, online=args.fetch)
+            nix = Nix(data, args.system, online=args.fetch, ifd=args.ifd)
+            if args.ifd:
+                ifd_cache(data)
             futures = [pool.submit(run_project, data, results, binary, nix, row[0], row[1], args.kinds,
                                    args.system) for row in cohort]
         for future in concurrent.futures.as_completed(futures):
             for row in future.result():
-                previous[(row["id"], row["kind"])] = row
+                if not row.get("busy"):
+                    produced[(row["id"], row["kind"])] = row
                 n, x = row.get("native", {}), row.get("nix", {})
                 print(f"{row['id']} {row['project']:36} {row['kind']:7} {row['verdict']}"
                       f" native={n.get('seconds')}s/{n.get('rss_mib')}MiB nix={x.get('seconds')}s/{x.get('rss_mib')}MiB",
                       file=sys.stderr, flush=True)
-    rows = sorted(previous.values(), key=lambda r: (r["id"], ["package", "app", "shell"].index(r["kind"])))
+    if produced:
+        publish_rows(results_file, produced)
+
+
+def publish_rows(results_file, produced):
+    """Merge this invocation's rows into the results file as it is now, not
+    as it was at startup, so rows another invocation published meanwhile
+    stay."""
     results_file.parent.mkdir(exist_ok=True)
-    results_file.write_text(json.dumps(rows, indent=1))
+    with open(results_file.with_name(results_file.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = {}
+        if results_file.exists():
+            for row in json.loads(results_file.read_text()):
+                current[(row["id"], row["kind"])] = row
+        for key, row in produced.items():
+            before = current.get(key)
+            if "recorded_from" in row:
+                if before is None or before.get("started") != row.pop("recorded_from"):
+                    continue
+            # A later invocation that owned the project after this one has
+            # already published its newer result.
+            elif before and before.get("started", 0) > row.get("started", 0):
+                continue
+            current[key] = row
+        rows = sorted(current.values(), key=lambda r: (r["id"], ["package", "app", "shell"].index(r["kind"])))
+        staged = results_file.with_name(f".{results_file.name}.{os.getpid()}")
+        staged.write_text(json.dumps(rows, indent=1))
+        os.replace(staged, results_file)
 
 
 if __name__ == "__main__":

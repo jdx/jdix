@@ -63,7 +63,7 @@ class NativeWorker(unittest.TestCase):
                                                ({"install_bytes": 23}, False)]):
             calls = []
 
-            def check(host, binary, cache, pins):
+            def check(host, binary, cache, pins, timeout=None):
                 if not pins:
                     return subprocess.CompletedProcess([], 0, b"read-only store publication succeeded\n", b"")
                 tool = pins[0]["tool"]
@@ -86,6 +86,85 @@ class NativeWorker(unittest.TestCase):
             self.assertEqual(receipts[0].get("retried_timeout", False), not budget)
             self.assertEqual(receipts[0]["passed"], not (budget or repeat))
             self.assertFalse(receipts[1]["passed"])
+
+    def test_only_transient_fetch_errors_retry(self):
+        for i, (message, retried) in enumerate([
+            ("OSError: [Errno 104] Connection reset by peer", True),
+            ("RemoteDisconnected: Remote end closed connection without response", True),
+            ("SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol", True),
+            ("SSLCertVerificationError: certificate verify failed", False),
+            (f"ValueError: unexpected cache response for {self.url}: 503", True),
+            (f"ValueError: unexpected cache response for {self.url}: 429", True),
+            (f"ValueError: unexpected cache response for {self.url}: 404", False),
+            ("ValueError: unexpected cache path or size", False),
+        ]):
+            failed = subprocess.CompletedProcess([], 1, b"", message.encode())
+            ok = subprocess.CompletedProcess([], 0, b"data", b"")
+            cache = self.root / str(i)
+            cache.mkdir()
+            with patch.object(worker.subprocess, "run", side_effect=[failed, ok]) as run:
+                failures = worker.stage(self.work, cache)
+            self.assertEqual(run.call_count, 2 if retried else 1, message)
+            self.assertEqual(not failures, retried, message)
+
+    def test_retried_archive_still_needs_the_pinned_digest(self):
+        transient = worker.TransientFetchError("OSError: reset")
+        with patch.object(worker, "fetch", side_effect=[transient, b"evil"]) as fetch:
+            failures = worker.stage(self.work, self.root)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertIn("digest", failures[self.path])
+        self.assertFalse((self.root / self.url).exists())
+
+    def test_timeout_grows_with_installed_bytes(self):
+        job = self.row("a")
+        self.assertEqual(worker.timeout_for(job), worker.TIMEOUT)
+        job["closure"] = {self.path: dict(self.obj, nar_bytes=200 << 20)}
+        self.assertEqual(worker.timeout_for(job), worker.TIMEOUT + 200)
+        job["closure"] = {self.path: dict(self.obj, nar_bytes=4 << 30)}
+        self.assertEqual(worker.timeout_for(job), worker.MAX_TIMEOUT)
+
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_near_the_cutoff_large_checks_wait_and_timeouts_still_retry(self, machine, system):
+        # 150 seconds before the cutoff a 260-second check would overrun
+        # the job, so it never starts, yet a later timeout is retried.
+        big = dict(self.obj, nar_bytes=200 << 20)
+        self.work["records"][0]["closure"] = {self.path: big}
+        self.work["costs"] = worker.costs(self.work["records"])
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        calls = []
+
+        def check(host, binary, cache, pins, timeout=None):
+            if not pins:
+                return subprocess.CompletedProcess([], 0, b"read-only store publication succeeded\n", b"")
+            calls.append((pins[0]["tool"], timeout))
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired([], timeout)
+            message = f"Checking {host} b@1 ({self.path})\n1 verified objects,"
+            return subprocess.CompletedProcess([], 0, message.encode(), b"")
+
+        output = self.root / "out"
+        with patch.object(worker, "stage", return_value={}), patch.object(worker, "check", side_effect=check):
+            worker.verify(self.work, checker, output, "fixture", started=time.time() - worker.INSTALL_CUTOFF + 150)
+        self.assertEqual(calls, [("b", worker.TIMEOUT)] * 2)
+        receipts = json.loads((output / "receipts.json").read_bytes())
+        self.assertEqual([r["status"] for r in receipts], ["worker_deadline", 0])
+        self.assertTrue(receipts[1]["retried_timeout"] and receipts[1]["passed"])
+
+    def test_failure_reasons_label_but_never_pass(self):
+        cases = [
+            ("timeout", "", "timeout"),
+            (1, "Error: \"expected relocated native executable at /w/bin/x, found a script\"", "script_entry_point"),
+            (1, "Error: \"expected relocated native executable at /w/bin/x\"", "executable_not_relocated"),
+            (1, "x.pyc: store reference in an unsupported binary format", "unsupported_file_format"),
+            (1, "libnixf.so: unmapped store reference /nix/store/x-source", "reference_outside_closure"),
+            (1, "symlink may escape store object", "unsupported_symlink"),
+            (1, 'Os { code: 2, kind: NotFound, message: "No such file or directory" }', "missing_executable"),
+            (1, "something new", "other"),
+        ]
+        for status, diagnostic, label in cases:
+            self.assertEqual(worker.reason(dict(status=status, diagnostic=diagnostic, passed=False)), label)
 
     def test_exhausted_staging_budget_stops_requests(self):
         with patch.object(worker, "fetch") as fetch:
@@ -252,7 +331,7 @@ class NativeWorker(unittest.TestCase):
         checker.write_bytes(b"trusted")
         output = self.root / "out"
 
-        def response(host, binary, cache, pins):
+        def response(host, binary, cache, pins, timeout=None):
             if not pins:
                 return subprocess.CompletedProcess([], 0, b"read-only store publication succeeded\n", b"")
             if pins[0]["tool"] == "c":
