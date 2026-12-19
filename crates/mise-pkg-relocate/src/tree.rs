@@ -393,19 +393,27 @@ impl CopyState {
     }
 
     /// Complete the copy into `output`, the directory holding every tree.
-    pub fn finish(self, output: &Path) -> io::Result<Report> {
+    /// `then` runs on the completed copy before the one device cache flush,
+    /// so what it changes, such as sealed modes and cleared ACLs, is as
+    /// durable as the copy.
+    pub(crate) fn finish(
+        self,
+        output: &Path,
+        then: impl FnOnce(&Report) -> io::Result<()>,
+    ) -> io::Result<Report> {
         #[cfg(target_os = "macos")]
         if !self.pending.is_empty() {
             binary::verify(&self.pending, &self.stage)?;
         }
+        #[cfg(target_os = "linux")]
+        self.writes.finish()?;
+        then(&self.report)?;
         #[cfg(target_os = "macos")]
         if self.flush {
             flush_device(output)?;
         }
         #[cfg(not(target_os = "macos"))]
         let _ = output;
-        #[cfg(target_os = "linux")]
-        self.writes.finish()?;
         Ok(self.report)
     }
 }
@@ -416,7 +424,10 @@ impl CopyState {
 #[cfg(target_os = "macos")]
 pub(crate) fn flush_device(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
-    DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
+    {
+        DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
+        SEALED_UNFLUSHED.with(|n| n.set(0));
+    }
     let dir = File::open(dir)?;
     Ok(rustix::io::retry_on_intr(|| {
         rustix::fs::fcntl_fullfsync(&dir)
@@ -426,6 +437,8 @@ pub(crate) fn flush_device(dir: &Path) -> io::Result<()> {
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
     pub(crate) static DEVICE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Entries sealed since the last device cache flush.
+    pub(crate) static SEALED_UNFLUSHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 enum Copied {
@@ -514,6 +527,8 @@ fn sealed_mode(executable: bool) -> u32 {
 /// 0444 or 0555. Programs such as CPython otherwise write caches back into
 /// it. Links are never followed. A directory is changed after its entries.
 pub(crate) fn seal(path: &Path) -> io::Result<()> {
+    #[cfg(all(test, target_os = "macos"))]
+    SEALED_UNFLUSHED.with(|n| n.set(n.get() + 1));
     let meta = path.symlink_metadata()?;
     #[cfg(target_os = "macos")]
     clear_acl(path)?;
@@ -1421,7 +1436,7 @@ fn rejects_damage_in_full_and_partial_signature_batches() {
         state.queue_check(path).unwrap();
     }
     fs::write(&damaged, b"truncated").unwrap();
-    assert!(state.finish(dir.path()).is_err());
+    assert!(state.finish(dir.path(), |_| Ok(())).is_err());
 
     let mut full = CopyState::default();
     full.queue_check(&damaged).unwrap();

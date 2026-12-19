@@ -882,6 +882,7 @@ fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
     binary::SIGN_DIRS.with(|dirs| dirs.borrow_mut().clear());
     binary::SIGNED_SYNCS.with(|synced| synced.borrow_mut().clear());
     crate::tree::DEVICE_FLUSHES.with(|n| n.set(0));
+    crate::tree::SEALED_UNFLUSHED.with(|n| n.set(0));
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
     assert_eq!(report.macho_files_signed, 2);
     // codesign rewrote each image after its first sync, so each is synced
@@ -893,6 +894,8 @@ fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
         assert!(synced.iter().any(|path| path.ends_with(image)), "{image}");
     }
     assert_eq!(crate::tree::DEVICE_FLUSHES.with(|n| n.get()), 1);
+    // Sealing came before that flush.
+    assert_eq!(crate::tree::SEALED_UNFLUSHED.with(|n| n.get()), 0);
     // Bundle executables are signed and verified on a copy in the private
     // output, never in the shared temporary directory, and none remain. The
     // deep image is signed and verified that way. The shallow one is signed
