@@ -257,6 +257,17 @@ impl Runtime {
         self.metadata.with_file_name(format!("{key}.json"))
     }
 
+    /// When the record was last published, in seconds since the epoch.
+    pub fn modified(&self) -> Option<u64> {
+        let modified = self.metadata.metadata().ok()?.modified().ok()?;
+        Some(
+            modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs(),
+        )
+    }
+
     pub fn read<T: for<'de> Deserialize<'de>>(&self) -> Result<Option<T>> {
         Self::read_path(&self.metadata)
     }

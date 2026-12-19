@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision"] }
+base64 = "0.23"
 hex = "0.4"
 jiff = "0.2"
 mise-pkg-nix-build = { version = "=0.0.3", path = "../mise-pkg-nix-build" }
