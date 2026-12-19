@@ -632,17 +632,9 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
     let _placed = Placed::claim();
     let json = multi(None);
     let store = Path::new(MULTI_STORE);
-    let leave = || {
-        fs::DirBuilder::new().mode(0o700).create(store).unwrap();
-        rustix::fs::setxattr(
-            store,
-            super::MARKER,
-            super::VERSION,
-            rustix::fs::XattrFlags::empty(),
-        )
-        .unwrap();
-        fs::write(store.join("left"), "x").unwrap();
-    };
+    let top = build_top();
+    let ours = Path::new(&top).file_name().unwrap().to_str().unwrap();
+    let leave = || leave_store(Some(ours));
     let group = |pid: u32| fs::write(store.join(super::BUILDER), format!("{pid}\n")).unwrap();
     let refused = |result: Result<String, BuildError>| {
         assert!(
@@ -691,31 +683,30 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
         .unwrap();
     gone.wait().unwrap();
     group(gone.id());
-    let top = build_top();
     fs::DirBuilder::new().mode(0o700).create(&top).unwrap();
     fs::write(Path::new(&top).join("work"), "x").unwrap();
     build_multi(&json).unwrap();
     assert!(!store.exists() && !Path::new(&top).exists());
 
     // A detached daemon left the group and closed its standard input, but
-    // its arguments still mention the store directory.
-    leave();
-    drop(super::alive(store).unwrap());
-    group(gone.id());
-    let mut daemon = Command::new("/bin/sh")
-        .args(["-c", "sleep 60; :", &format!("{MULTI_STORE}/daemon")])
-        .stdin(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    refused(build_multi(&json));
-    let _ = rustix::process::kill_process_group(
-        rustix::process::Pid::from_child(&daemon),
-        rustix::process::Signal::KILL,
-    );
-    daemon.wait().unwrap();
-    build_multi(&json).unwrap();
-    assert!(!store.exists());
+    // its arguments still mention the store or build directory, through
+    // /tmp or canonically.
+    let canonical = Path::new("/tmp").canonicalize().unwrap();
+    for named in [
+        format!("{MULTI_STORE}/daemon"),
+        format!("{}/88888/daemon", canonical.display()),
+        format!("{top}/daemon"),
+        format!("/tmp/{ours}/daemon"),
+    ] {
+        leave();
+        drop(super::alive(store).unwrap());
+        group(gone.id());
+        let mut daemon = detached(&named);
+        refused(build_multi(&json));
+        stop(&mut daemon);
+        build_multi(&json).unwrap();
+        assert!(!store.exists());
+    }
 
     // Unreadable process group: left as it is.
     leave();
@@ -751,4 +742,120 @@ fn only_esrch_shows_a_process_group_gone() {
     let signalled = rustix::process::test_kill_process_group(root);
     assert_eq!(signalled, Err(Errno::PERM));
     assert!(!super::group_gone(signalled));
+}
+
+/// Place a private store directory at [MULTI_STORE] as a build of the
+/// current version left it, recording `build` as its build directory.
+fn leave_store(build: Option<&str>) {
+    let store = Path::new(MULTI_STORE);
+    fs::DirBuilder::new().mode(0o700).create(store).unwrap();
+    let set = |name: &str, value: &[u8]| {
+        rustix::fs::setxattr(store, name, value, rustix::fs::XattrFlags::empty()).unwrap()
+    };
+    set(super::MARKER, super::VERSION);
+    if let Some(build) = build {
+        set(super::BUILD_MARKER, build.as_bytes());
+    }
+    fs::write(store.join("left"), "x").unwrap();
+}
+
+/// A process in its own group, without the lock as its standard input,
+/// whose arguments name `path`.
+fn detached(path: &str) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    Command::new("/bin/sh")
+        .args(["-c", "sleep 60; :", path])
+        .stdin(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
+fn stop(child: &mut std::process::Child) {
+    let _ = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(child),
+        rustix::process::Signal::KILL,
+    );
+    child.wait().unwrap();
+}
+
+/// Derivations whose first outputs share five hash characters share the
+/// private store directory, but not the build directory. Recovery removes
+/// and checks the build directory the left one records, never the next
+/// build's, and refuses one that records none.
+#[test]
+fn stale_store_directories_of_another_derivation_use_its_build_directory() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let json = multi(None);
+    let store = Path::new(MULTI_STORE);
+    // Another derivation's first output, 88888…-other, names its own build
+    // directory.
+    let digest = Sha256::digest("mise-pkg build directory\088888888888888888888888888888888-other");
+    let other = format!("mise-pkg-build-{}", hex::encode(&digest[..16]));
+    let tmp = Path::new("/tmp").canonicalize().unwrap();
+    let other_top = tmp.join(&other);
+    let _ = fs::remove_dir_all(&other_top);
+    let refused = |result: Result<String, BuildError>, text: &str| {
+        assert!(
+            matches!(&result, Err(BuildError::Invalid(message)) if message.contains(text)),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(store.join("left")).unwrap(), "x");
+    };
+    let place_other = || {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&other_top)
+            .unwrap();
+        fs::write(other_top.join("work"), "x").unwrap();
+    };
+
+    // Its daemon names its own build directory, not this build's.
+    leave_store(Some(&other));
+    place_other();
+    let mut daemon = detached(&format!("/tmp/{other}/daemon"));
+    refused(build_multi(&json), &other_top.display().to_string());
+    assert_eq!(fs::read_to_string(other_top.join("work")).unwrap(), "x");
+    stop(&mut daemon);
+    // Once it exited, both of its directories go, and this build runs.
+    assert_eq!(build_multi(&json).unwrap().lines().count(), 5);
+    assert!(!store.exists() && !other_top.exists());
+
+    // A directory that does not record its build directory stays.
+    leave_store(None);
+    refused(build_multi(&json), "does not name its build directory");
+    // Nor does one recording something else.
+    fs::remove_dir_all(store).unwrap();
+    leave_store(Some("../../etc"));
+    refused(build_multi(&json), "does not name its build directory");
+}
+
+/// When the build fails after starting its builder, here as recording its
+/// process group runs out of space once the builder runs, the builder is
+/// stopped before the directories are removed.
+#[test]
+fn builders_are_stopped_when_the_build_fails_after_starting_them() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let json = multi(Some(
+        r#"printf x > "$NIX_BUILD_TOP/started"; exec "$probe/bin/probe" -sleep 60"#,
+    ));
+    let started = std::time::Instant::now();
+    let fail = || super::FAIL_RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    *fail() = Some(Path::new(&build_top()).join("started"));
+    let result = build_multi(&json);
+    // Not taken if the build failed before.
+    assert!(fail().take().is_none());
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("No space left"), "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    // No process of this user still names the store directory.
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let status = Command::new("/usr/bin/pgrep")
+        .args(["-lU", &uid, "-f", MULTI_STORE])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert!(!Path::new(MULTI_STORE).exists() && !Path::new(&build_top()).exists());
 }

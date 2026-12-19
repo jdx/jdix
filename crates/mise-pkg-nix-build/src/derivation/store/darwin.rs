@@ -62,6 +62,18 @@ const ALIVE: &str = ".alive";
 /// The builder's process group, written once it started.
 const BUILDER: &str = ".builder";
 
+/// The extended attribute naming the build directory, see [BUILD], of the
+/// derivation a private store directory was made for. Derivations whose
+/// first outputs share five hash characters share the store directory but
+/// not the build directory, so recovery removes and checks the recorded one,
+/// never the one the next build would use.
+const BUILD_MARKER: &str = "dev.mise-pkg.build";
+
+/// Tests make recording the builder's process group fail once the builder
+/// has created this file.
+#[cfg(test)]
+pub(super) static FAIL_RECORD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 impl StorePlan {
     pub(super) fn run(&self) -> Result<Built, BuildError> {
         let host_shell = self.host_shell()?;
@@ -117,6 +129,13 @@ impl StorePlan {
                 rustix::fs::XattrFlags::empty(),
             )
             .map_err(io::Error::from)?;
+            rustix::fs::setxattr(
+                fresh.path(),
+                BUILD_MARKER,
+                self.build_name()?.as_bytes(),
+                rustix::fs::XattrFlags::empty(),
+            )
+            .map_err(io::Error::from)?;
             let lock = fs::File::open(fresh.path())?;
             lock.lock()?;
             let cwd = rustix::fs::CWD;
@@ -159,16 +178,15 @@ impl StorePlan {
             match store.symlink_metadata() {
                 Ok(now) if (now.dev(), now.ino()) == (found.dev(), found.ino()) => {
                     let physical = store.canonicalize()?;
-                    let build = physical
-                        .parent()
-                        .ok_or_else(|| Invalid("private store directory at the root".into()))?
-                        .join(self.build_name()?);
-                    if stale(&store, &physical, &build, uid)? {
-                        remove_tree(&build)?;
+                    let build = recorded_build(&physical);
+                    if let Some(build) = &build
+                        && stale(&store, &physical, build, uid)?
+                    {
+                        remove_tree(build)?;
                         remove_tree(&physical)?;
                         continue;
                     }
-                    return Err(Invalid(left_behind(&store, &physical, &build)));
+                    return Err(Invalid(left_behind(&store, &physical, build.as_deref())));
                 }
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -280,13 +298,9 @@ impl StorePlan {
             .stdout(writer.try_clone()?)
             .stderr(writer)
             .process_group(0);
-        let mut child = sandboxed.spawn().map_err(SandboxError::Launch)?;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(physical.join(BUILDER))?
-            .write_all(format!("{}\n", child.id()).as_bytes())?;
+        let mut child = Reap(Some(sandboxed.spawn().map_err(SandboxError::Launch)?));
+        let group = child.id();
+        record_group(physical, group)?;
         // Close the parent's write ends so the log ends with the build.
         drop(sandboxed);
         let (finished, logged) = mpsc::channel();
@@ -301,12 +315,13 @@ impl StorePlan {
                 let _ = finished.send(());
             }
         });
-        let status = child.wait().map_err(SandboxError::Launch)?;
+        let status = child.wait()?;
         // Stop what the builder left running in its process group, then
         // move the outputs out of reach of anything that left the group
         // before waiting for the rest of the log, which such a process may
         // hold open: stop waiting for it after a moment.
-        let _ = rustix::process::kill_process_group(Pid::from_child(&child), Signal::KILL);
+        let _ = Pid::from_raw(group as i32)
+            .map(|group| rustix::process::kill_process_group(group, Signal::KILL));
         let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
         let done = physical.join(DONE);
         fs::DirBuilder::new().mode(0o700).create(&done)?;
@@ -386,6 +401,73 @@ impl StorePlan {
         result.push_str(&value[copied..]);
         Ok(result)
     }
+}
+
+/// The builder, owned from its start: if the build returns before waiting
+/// for it, as on an error, kill its process group and wait for it, so that
+/// it no longer runs when the directories are removed.
+struct Reap(Option<std::process::Child>);
+
+impl Reap {
+    fn id(&self) -> u32 {
+        self.0.as_ref().map_or(0, std::process::Child::id)
+    }
+
+    fn wait(&mut self) -> Result<std::process::ExitStatus, BuildError> {
+        let status = self.0.as_mut().map(std::process::Child::wait);
+        match status {
+            Some(Ok(status)) => {
+                self.0 = None;
+                Ok(status)
+            }
+            Some(Err(e)) => Err(SandboxError::Launch(e).into()),
+            None => Err(Invalid("builder already waited for".into())),
+        }
+    }
+}
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = rustix::process::kill_process_group(Pid::from_child(&child), Signal::KILL);
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Write the builder's process group to [BUILDER].
+fn record_group(physical: &Path, group: u32) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(started) = FAIL_RECORD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        for _ in 0..300 {
+            if started.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        return Err(io::Error::from_raw_os_error(
+            rustix::io::Errno::NOSPC.raw_os_error(),
+        ));
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(physical.join(BUILDER))?
+        .write_all(format!("{group}\n").as_bytes())
+}
+
+/// The build directory recorded in [BUILD_MARKER] of a private store
+/// directory, next to it, or None when missing or malformed.
+fn recorded_build(physical: &Path) -> Option<PathBuf> {
+    let mut name = [0; 64];
+    let len = rustix::fs::lgetxattr(physical, BUILD_MARKER, &mut name).ok()?;
+    let name = std::str::from_utf8(&name[..len]).ok()?;
+    let digest = name.strip_prefix(BUILD)?;
+    if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(physical.parent()?.join(name))
 }
 
 /// Open a directory without following a link at its path.
@@ -483,7 +565,13 @@ fn stale(store: &Path, physical: &Path, build: &Path, uid: u32) -> Result<bool, 
         }
         _ => return Ok(false),
     }
-    if mentioned(&[store, build], uid)? {
+    // A process may name either directory through /tmp or canonically.
+    let mut spellings = vec![store.to_owned(), physical.to_owned(), build.to_owned()];
+    if let (Some(parent), Some(name)) = (store.parent(), build.file_name()) {
+        spellings.push(parent.join(name));
+    }
+    let spellings: Vec<&Path> = spellings.iter().map(PathBuf::as_path).collect();
+    if mentioned(&spellings, uid)? {
         return Ok(false);
     }
     let name = build
@@ -542,7 +630,7 @@ fn mentioned(paths: &[&Path], uid: u32) -> io::Result<bool> {
 
 /// The error for a private store directory a build left behind that
 /// [stale] could not prove safe to remove.
-fn left_behind(store: &Path, physical: &Path, build: &Path) -> String {
+fn left_behind(store: &Path, physical: &Path, build: Option<&Path>) -> String {
     let group = fs::read_to_string(physical.join(BUILDER))
         .ok()
         .and_then(|text| text.trim_end().parse::<u32>().ok());
@@ -550,14 +638,23 @@ fn left_behind(store: &Path, physical: &Path, build: &Path) -> String {
         Some(group) => format!("`pgrep -lg {group}` and `pgrep -lf {}`", store.display()),
         None => format!("`pgrep -lf {}`", store.display()),
     };
-    format!(
-        "{} was left by a build that did not finish, and its builder may still run. Make \
-         sure none of its processes do ({running} list none), then remove it and its build \
-         directory: `chmod -R u+w {physical} {build}; rm -rf {physical} {build}`",
-        store.display(),
-        physical = physical.display(),
-        build = build.display(),
-    )
+    let physical = physical.display();
+    match build {
+        Some(build) => format!(
+            "{} was left by a build that did not finish, and its builder may still run. \
+             Make sure none of its processes do ({running} list none), then remove it and \
+             its build directory: `chmod -R u+w {physical} {build}; rm -rf {physical} {build}`",
+            store.display(),
+            build = build.display(),
+        ),
+        None => format!(
+            "{} was left by a build that did not finish, and does not name its build \
+             directory, /private/tmp/{BUILD}<digest>. Make sure none of its processes still \
+             run ({running} list none), then remove it and that build directory: \
+             `chmod -R u+w {physical}; rm -rf {physical}`",
+            store.display(),
+        ),
+    }
 }
 
 /// Create `name` in `parent` as a new directory of `uid`, mode 0700, and
