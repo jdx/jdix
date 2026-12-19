@@ -18,6 +18,7 @@ mod history;
 mod install;
 mod inventory;
 mod links;
+mod local;
 mod reclaim;
 pub use install::LeasedInstall;
 pub(crate) use links::recorded as linked;
@@ -429,6 +430,7 @@ impl Observation<'_> {
         // only over-retain objects until the next snapshot.
         let graph = validate(inventory.entries, now).map_err(invalid)?;
         let mut missing: BTreeSet<_> = graph.keys().copied().collect();
+        let mut local = Vec::new();
         let claimed = store::Claimed::read(&self.registry.store)?;
         for entry in fs::read_dir(&self.registry.store)? {
             let name = entry?.file_name();
@@ -441,8 +443,14 @@ impl Observation<'_> {
             // inventory names it and it verifies, so it is never a
             // candidate.
             claimed.refuse(&self.registry.store, name)?;
-            if !missing.remove(format!("{}{name}", metadata::PREFIX).as_str()) {
-                return Err(invalid(Error::Incomplete));
+            let path = format!("{}{name}", metadata::PREFIX);
+            if !missing.remove(path.as_str()) {
+                // An entry with a proof that the inventory leaves out makes
+                // it incomplete. One without is a local output.
+                if inventory::has_record(&self.registry.store.join(DIRECTORY), &path)? {
+                    return Err(invalid(Error::Incomplete));
+                }
+                local.push(name.to_owned());
             }
         }
         if !missing.is_empty() {
@@ -461,6 +469,19 @@ impl Observation<'_> {
             });
             Ok(Some(object))
         })?;
+        // A local output has no signed references. Keep what its files and
+        // links name, which can only keep more. It is itself never in the
+        // graph, so never a candidate.
+        let known = local::by_hash(graph.values().map(|decision| decision.object));
+        for name in &local {
+            for object in local::references(&self.registry.store.join(name), &known)? {
+                roots.push(Root {
+                    kind: RootKind::Local,
+                    store_path: &object.store_path,
+                    nar_hash: &object.nar_hash,
+                });
+            }
+        }
         // Signed proofs, not installed bytes, supply every reference, so a
         // retained object's contents cannot make removing another object
         // unsafe. Check each published root cheaply here and hash only the
@@ -647,7 +668,7 @@ fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
     let tag = match kind {
         RootKind::Receipt => "receipt",
         RootKind::Pin => "pin",
-        RootKind::Linked | RootKind::Foreign | RootKind::Unverifiable => {
+        RootKind::Linked | RootKind::Foreign | RootKind::Unverifiable | RootKind::Local => {
             return Err(invalid("a found root has no root record"));
         }
         RootKind::Lease => "lease",

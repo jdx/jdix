@@ -242,7 +242,9 @@ fn interrupted_evidence_requires_authenticated_warm_reuse() {
     let cache = fixture();
     let expected = cache.install(&store).unwrap().remove(0).object;
     let client = &cache.client;
-    assert!(registry.objects(client).is_err());
+    // Without its proof the object counts as a local output, which GC
+    // keeps, until warm reuse records the proof.
+    assert!(registry.objects(client).unwrap().is_empty());
     let warm = || {
         registry.install(client, ROOT, |key| {
             assert!(key.ends_with(".narinfo"));

@@ -67,6 +67,16 @@ fn parse(record: &str, client: &Client, logical: &str) -> io::Result<Object> {
     Ok(object)
 }
 
+/// Whether the store path has a recorded proof. One without is a local
+/// output: see [super::local].
+pub(super) fn has_record(registry: &Path, path: &str) -> io::Result<bool> {
+    match registry.join(DIRECTORY).join(key(path)?).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn authenticated(directory: &Path, client: &Client, path: &str) -> io::Result<Object> {
     parse(&read_record(&directory.join(key(path)?))?, client, path)
 }
@@ -87,10 +97,13 @@ impl Registry {
     /// but then retains it and its dependencies permanently.
     /// This list alone does not authorize use or deletion.
     ///
-    /// Returns WouldBlock during publication. An interrupted install, a
-    /// pre-registry store or a direct [Client::install] can lack evidence.
-    /// Retry [Self::install] with authenticated narinfos to populate missing
-    /// evidence on warm reuse. Damaged or conflicting records require
+    /// Returns WouldBlock during publication. An entry with no recorded
+    /// proof is a local output, such as one built here, and is left out:
+    /// GC keeps it and every object its files or links name, see
+    /// [crate::gc::RootKind::Local]. An interrupted install, a pre-registry
+    /// store or a direct [Client::install] leave such entries too. Retry
+    /// [Self::install] with authenticated narinfos to record their proofs
+    /// on warm reuse, after which GC can remove them. Damaged or conflicting records require
     /// reconciliation with all writers stopped. Never treat an error as an
     /// empty inventory. Older registry readers reject the new metadata
     /// directory, so only use compatible readers and writers in this store.
@@ -131,6 +144,8 @@ impl Observation<'_> {
         store::open_private(&registry)?;
         let directory = registry.join(DIRECTORY);
         let mut objects = Vec::new();
+        // Whether any proof was ever recorded, checked once.
+        let mut proofs = None;
         let claimed = store::Claimed::read(&self.registry.store)?;
         for entry in fs::read_dir(&self.registry.store)? {
             let entry = entry?;
@@ -146,11 +161,29 @@ impl Observation<'_> {
             if !kind.is_dir() && !kind.is_file() {
                 return Err(invalid("unexpected store object type"));
             }
-            if objects.is_empty() {
-                store::open_private(&directory)?;
+            let recorded = match proofs {
+                Some(recorded) => recorded,
+                None => {
+                    let recorded = match store::open_private(&directory) {
+                        Ok(_) => true,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                        Err(e) => return Err(e),
+                    };
+                    proofs = Some(recorded);
+                    recorded
+                }
+            };
+            if !recorded {
+                continue;
             }
             let path = format!("{}{name}", metadata::PREFIX);
-            objects.push(authenticated(&directory, client, &path)?);
+            match authenticated(&directory, client, &path) {
+                Ok(object) => objects.push(object),
+                // A local output: the snapshot keeps it and what it refers
+                // to. See [super::local].
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
         objects.sort_unstable_by(|a, b| a.store_path.cmp(&b.store_path));
         Ok(objects)
