@@ -204,6 +204,33 @@ fn render_raw_output_only_for_strings_and_store_paths() {
             .unwrap(),
         "/nix/store/x"
     );
+    // A shared set is still the same value when it is coerced.
+    let shared = expr(r#"let p = { outPath = "x"; }; in { a = p; outPath = p; }"#).unwrap();
+    assert_eq!(
+        shared.to_string(),
+        r#"{ a = { outPath = "x"; }; outPath = «repeated»; }"#
+    );
+    assert_eq!(shared.to_raw().unwrap(), "x");
+    assert_eq!(shared.to_json().unwrap(), r#""x""#);
+    let cycle = expr("let s = { outPath = s; }; in s").unwrap();
+    assert_eq!(
+        cycle.to_raw().unwrap_err().to_string(),
+        "infinite recursion encountered"
+    );
+}
+
+#[test]
+fn expressions_see_the_whole_builtins_set() {
+    assert_eq!(
+        show(r#"builtins.elem "attrNames" (builtins.attrNames builtins)"#),
+        "true"
+    );
+    assert_eq!(show("builtins.builtins.null"), "null");
+    assert_eq!(
+        show(r#"builtins.notABuiltin or "fallback""#),
+        r#""fallback""#
+    );
+    assert_eq!(show(r#"builtins ? notABuiltin"#), "false");
 }
 
 #[test]
