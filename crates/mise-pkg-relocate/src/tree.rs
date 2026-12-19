@@ -199,6 +199,17 @@ impl CopyState {
         Ok(Some((file, true)))
     }
 
+    // Other Unix systems write every file.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn clone_unchanged(
+        &mut self,
+        _: &Path,
+        _: &Path,
+        _: &[u8],
+    ) -> io::Result<Option<(File, bool)>> {
+        Ok(None)
+    }
+
     /// Rename the store directory in a file too large to read whole. Refuse
     /// a Mach-O image, which would need the whole file to be signed again.
     fn stream_store_file(
@@ -691,7 +702,9 @@ fn plain_file(file: &File) -> io::Result<bool> {
     Ok(file.metadata()?.st_flags() == 0 && rustix::fs::flistxattr_query(file)? == 0)
 }
 
-// Tests count clones per thread. The copy runs on the calling thread.
+// Tests count files that took the clone path, per thread. The copy runs on
+// the calling thread. On macOS std::fs::copy cannot report whether it cloned
+// or fell back to copying, so this counts the attempts that succeeded.
 #[cfg(test)]
 thread_local! {
     pub(crate) static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
