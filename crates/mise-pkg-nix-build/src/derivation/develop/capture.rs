@@ -43,7 +43,7 @@ macro_rules! list_exports {
 # setup or a hook could have set. `declare -p` describes a nameref itself,
 # not the variable it names. A pattern match, not `=~`, which would replace
 # a hook's `BASH_REMATCH`: the attributes are the declaration's second word.
-builtin set -- mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
+builtin set -- mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value mise_dev_read
 while (( $# )); do
     builtin set -- "$(builtin declare -p "$1" 2>/dev/null)" "$@"
     builtin set -- "${1#declare -}" "${@:2}"
@@ -59,10 +59,10 @@ done
 # nameref itself rather than the variable it names, and leaves an ordinary
 # variable for `unset -v`; Bash before 4.3 has no namerefs.
 if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
-    builtin unset -n mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value &&
-        builtin unset -v mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
+    builtin unset -n mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value mise_dev_read &&
+        builtin unset -v mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value mise_dev_read
 else
-    builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
+    builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value mise_dev_read
 fi || {
     builtin printf 'setup made a mise_dev_ variable read-only\n' >&2
     builtin exit 125
@@ -71,26 +71,7 @@ fi || {
     };
     (@read_errors) => {
         r#"
-# A `passAsFile` read reports a read error only on stderr. From here on the
-# script prints no messages of its own, so stderr becomes the file each read
-# checks: opened once, whatever `noclobber`, the umask or the descriptors
-# setup left, and any message from Bash there fails the capture.
-# `builtin exec` would undo its redirection afterwards; `command exec` keeps
-# it, once no function of that name stands in the way. Setup's own
-# `command` function is put back afterwards, so it is still captured.
-if [[ -n ${NIX_BUILD_TOP-} ]]; then
-    mise_dev_value=
-    if builtin declare -F command > /dev/null; then
-        mise_dev_value=$(builtin declare -f command) || builtin exit 125
-        [[ -n $mise_dev_value ]] || builtin exit 125
-        builtin unset -f command || builtin exit 125
-    fi
-    command exec 2>| "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
-    if [[ -n $mise_dev_value ]]; then
-        builtin eval "$mise_dev_value" || builtin exit 125
-    fi
-    mise_dev_value=
-fi
+mise_dev_read=
 "#
     };
     (@loop) => {
@@ -152,6 +133,28 @@ for mise_dev_name in \
         # fails the capture rather than truncating the value. It returns 0
         # only when it stops at a NUL, which no variable can hold, so the
         # value is reported as dropped rather than cut short.
+        # A `passAsFile` read reports a read error only on stderr. From the
+        # first such read on, the script prints no messages of its own, so
+        # stderr becomes the file each read checks: opened once, and only
+        # when a file is read, whatever `noclobber`, the umask or the
+        # descriptors setup left; any message from Bash there fails the
+        # capture. `builtin exec` would undo its redirection afterwards;
+        # `command exec` keeps it, once no function of that name stands in
+        # the way. Setup's own `command` function is put back afterwards, so
+        # it is still captured.
+        if [[ -z $mise_dev_read ]]; then
+            mise_dev_value=
+            if builtin declare -F command > /dev/null; then
+                mise_dev_value=$(builtin declare -f command) || builtin exit 125
+                [[ -n $mise_dev_value ]] || builtin exit 125
+                builtin unset -f command || builtin exit 125
+            fi
+            command exec 2>| "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
+            if [[ -n $mise_dev_value ]]; then
+                builtin eval "$mise_dev_value" || builtin exit 125
+            fi
+            mise_dev_read=open
+        fi
         mise_dev_value=
         mise_dev_attrs=whole
         { IFS= builtin read -r -d '' mise_dev_value && mise_dev_attrs=nul; builtin true; } \
@@ -692,6 +695,16 @@ mod tests {
         let env = DevShellEnv::parse(output, None, top_str).unwrap();
         assert_eq!(env.variables["text"], "text");
         assert!(env.functions.contains("command ()"), "{}", env.functions);
+    }
+
+    #[test]
+    fn exports_are_captured_when_no_pass_as_file_read_needs_the_build_directory() {
+        // The read-error file is opened only for a `passAsFile` read, so a
+        // build directory setup left unwritable costs nothing else.
+        let setup = format!("export NIX_BUILD_TOP=/nonexistent-build-top PLAIN=value\n{CAPTURE}");
+        let env =
+            DevShellEnv::parse(run_capture(&setup, "/"), None, "/nonexistent-build-top").unwrap();
+        assert_eq!(env.variables["PLAIN"], "value");
     }
 
     fn run_capture(setup: &str, top: &str) -> std::process::Output {
