@@ -340,8 +340,24 @@ fn outputs_move_across_file_systems_by_copy() {
     fs::write(source.join("bin/tool"), "#!/bin/sh\n").unwrap();
     fs::set_permissions(source.join("bin/tool"), fs::Permissions::from_mode(0o755)).unwrap();
     std::os::unix::fs::symlink("/nix/store/x-dep/lib", source.join("lib")).unwrap();
+    // Files and directories the builder left unreadable to their owner.
+    fs::create_dir(source.join("hidden")).unwrap();
+    fs::write(source.join("hidden/data"), "data").unwrap();
+    fs::write(source.join("bin/exec-only"), "#!/bin/sh\n").unwrap();
+    for (path, mode) in [
+        ("bin/exec-only", 0o111),
+        ("hidden/data", 0o000),
+        ("hidden", 0o111),
+    ] {
+        fs::set_permissions(source.join(path), fs::Permissions::from_mode(mode)).unwrap();
+    }
     let target = root.path().join("target");
     copy_tree(&source, &target, 0).unwrap();
+    assert_eq!(fs::read(target.join("hidden/data")).unwrap(), b"data");
+    assert_eq!(
+        fs::read(target.join("bin/exec-only")).unwrap(),
+        b"#!/bin/sh\n"
+    );
     assert_eq!(
         fs::read_link(target.join("lib")).unwrap(),
         Path::new("/nix/store/x-dep/lib")
@@ -352,4 +368,42 @@ fn outputs_move_across_file_systems_by_copy() {
         .mode();
     assert_eq!(mode & 0o111, 0o111);
     assert_eq!(fs::read(target.join("bin/tool")).unwrap(), b"#!/bin/sh\n");
+}
+
+/// Whether `pid` is gone or a zombie, which can't write.
+fn dead(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| matches!(state, "Z" | "X"))
+    })
+}
+
+#[test]
+fn nothing_the_builder_started_outlives_the_build() {
+    let setsid = Path::new("/usr/bin/setsid");
+    if !setsid.exists() {
+        eprintln!("skipping: no {}", setsid.display());
+        return;
+    }
+    let fixture = Fixture::new();
+    let pids = fixture.root.join("pids");
+    // One process stays in the builder's group; the other leaves it with
+    // setsid, keeping the claim's descriptor.
+    let script = r#"sleep 60 & echo $! >> "$PIDS"
+/usr/bin/setsid sleep 60 & echo $! >> "$PIDS"
+mkdir -p "$out" && echo done > "$out/x""#;
+    let mut plan = fixture.plan(script);
+    plan.env.insert("PIDS".into(), pids.display().to_string());
+    plan.execute_unsandboxed_in(&|| fixture.open()).unwrap();
+    let pids: Vec<u32> = fs::read_to_string(&pids)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2);
+    for pid in pids {
+        assert!(dead(pid), "{pid} still runs after the build");
+    }
+    assert_eq!(fixture.claims(), 0);
 }

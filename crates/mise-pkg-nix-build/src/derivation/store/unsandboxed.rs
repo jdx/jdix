@@ -11,10 +11,11 @@ use rustix::process::{Pid, Signal};
 use std::fs;
 use std::io;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The first descriptor at which the builder receives the claims' locks.
 const CLAIM_FDS: i32 = 3;
@@ -32,11 +33,16 @@ impl StorePlan {
     /// empty, and until the claim is released, every installation and import
     /// refuses that path. The builder holds duplicates of the claims' locks
     /// from descriptor 3 on, so if this process dies, the claims stay live
-    /// until every process the builder started has exited, and only then
-    /// does the next claim's sweep remove what it wrote. After a successful
-    /// build, each output moves to the private build directory and its claim
-    /// is released at once, so the store path stays empty until the audit
-    /// has passed and the realization imports the output by its NAR hash.
+    /// while any process that kept that descriptor runs, and only then does
+    /// the next claim's sweep remove what it wrote. When the builder exits,
+    /// its process group and every process still holding a claim's
+    /// descriptor, including one that left the group, are killed and gone
+    /// before any claim is released. A process that both leaves the group
+    /// and closes the descriptor is not tracked: with no sandbox, nothing
+    /// contains it. After a successful build, each output moves to the
+    /// private build directory and its claim is released at once, so the
+    /// store path stays empty until the audit has passed and the realization
+    /// imports the output by its NAR hash.
     pub(crate) fn execute_unsandboxed(self) -> Result<Built, BuildError> {
         self.execute_unsandboxed_in(&|| SystemStore::open().map_err(io::Error::from))
     }
@@ -89,11 +95,31 @@ impl StorePlan {
             fs::write(&path, text)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         }
+        let markers = claims
+            .iter()
+            .map(|(_, claim)| {
+                let stat = rustix::fs::fstat(claim)?;
+                Ok((stat.st_dev as u64, stat.st_ino as u64))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let mut command = self.host_command(&build, &claims)?;
-        let mut child = Reap(Some(command.spawn().map_err(SandboxError::Launch)?));
+        let spawned = command.spawn().map_err(SandboxError::Launch)?;
+        let mut child = Reap {
+            group: Pid::from_child(&spawned),
+            child: Some(spawned),
+            markers,
+        };
         // Close this process's copies of the builder's descriptors.
         drop(command);
-        let status = child.wait()?;
+        let status = child.wait();
+        // Nothing the builder started may write once a claim is released.
+        // If something outlives SIGKILL, keep the claims locked until this
+        // process exits; the sweep after that one exits removes the output.
+        if let Err(error) = child.settle() {
+            std::mem::forget(claims);
+            return Err(error.into());
+        }
+        let status = status?;
         if !status.success() {
             release(claims)?;
             return Err(BuildError::Failed(status));
@@ -193,35 +219,110 @@ fn warn(plan: &StorePlan) {
     );
 }
 
-/// The builder, owned from its start: on every return its process group
-/// is killed, so nothing it started keeps writing to the store, and it is
-/// waited for.
-struct Reap(Option<std::process::Child>);
+/// The builder, owned from its start. On every return its process group,
+/// and any process holding one of the claims' lock files open, is killed.
+struct Reap {
+    child: Option<std::process::Child>,
+    group: Pid,
+    /// The device and inode of each claim's marker.
+    markers: Vec<(u64, u64)>,
+}
 
 impl Reap {
+    /// Wait for the builder itself to exit.
     fn wait(&mut self) -> Result<std::process::ExitStatus, BuildError> {
-        let child = self
-            .0
-            .as_mut()
+        let mut child = self
+            .child
+            .take()
             .ok_or_else(|| Invalid("builder already waited for".into()))?;
-        let status = child.wait().map_err(SandboxError::Launch)?;
-        kill_group(child);
-        self.0 = None;
-        Ok(status)
+        Ok(child.wait().map_err(SandboxError::Launch)?)
+    }
+
+    /// Kill what the builder started until none of it is left: every live
+    /// member of its process group, and every other process holding a
+    /// claim's marker open, such as one that left the group with setsid.
+    /// Zombies don't count: they can't write, and in a container whose init
+    /// doesn't reap, they never go away. A process that left the group and
+    /// closed the descriptor is not found.
+    fn settle(&self) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Once the group has no live member, stop signalling it: its ID
+        // could then be reused.
+        let mut group = Some(self.group);
+        loop {
+            if let Some(group) = group {
+                let _ = rustix::process::kill_process_group(group, Signal::KILL);
+            }
+            let left = builder_processes(group, &self.markers);
+            if !left.iter().any(|(_, member)| *member) {
+                group = None;
+            }
+            if left.is_empty() {
+                return Ok(());
+            }
+            for (pid, _) in &left {
+                let _ = rustix::process::kill_process(*pid, Signal::KILL);
+            }
+            if Instant::now() > deadline {
+                return Err(io::Error::other(format!(
+                    "processes the builder started are still running after SIGKILL \
+                     ({:?}); their outputs stay claimed until they exit",
+                    left.iter()
+                        .map(|(pid, _)| pid.as_raw_nonzero())
+                        .collect::<Vec<_>>()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
 impl Drop for Reap {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            kill_group(&child);
+        if let Some(mut child) = self.child.take() {
+            let _ = rustix::process::kill_process_group(self.group, Signal::KILL);
             let _ = child.wait();
         }
+        let _ = self.settle();
     }
 }
 
-fn kill_group(child: &std::process::Child) {
-    let _ = rustix::process::kill_process_group(Pid::from_child(child), Signal::KILL);
+/// This user's other processes that are live members of `group` or hold
+/// one of `markers` open, from /proc, each with whether it is a member.
+fn builder_processes(group: Option<Pid>, markers: &[(u64, u64)]) -> Vec<(Pid, bool)> {
+    let me = std::process::id();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let group = group.map(|group| group.as_raw_nonzero().to_string());
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != me)
+        .filter_map(|pid| {
+            let proc = Path::new("/proc").join(pid.to_string());
+            // The state and process group follow the command's closing
+            // parenthesis.
+            let member = fs::read_to_string(proc.join("stat")).is_ok_and(|stat| {
+                let mut fields = stat
+                    .rsplit_once(')')
+                    .map_or("", |(_, rest)| rest)
+                    .split_whitespace();
+                let state = fields.next();
+                let pgrp = fields.nth(1);
+                !matches!(state, None | Some("Z" | "X"))
+                    && pgrp.is_some()
+                    && pgrp == group.as_deref()
+            });
+            let holder = fs::read_dir(proc.join("fd")).is_ok_and(|fds| {
+                fds.flatten().any(|fd| {
+                    fs::metadata(fd.path())
+                        .is_ok_and(|meta| markers.contains(&(meta.dev(), meta.ino())))
+                })
+            });
+            (member || holder).then(|| Some((Pid::from_raw(pid as i32)?, member)))?
+        })
+        .collect()
 }
 
 /// Move an output out of the store: a rename, or a copy and removal when
@@ -242,9 +343,20 @@ fn copy_tree(source: &Path, target: &Path, depth: usize) -> io::Result<()> {
         return Err(io::Error::other("output nested too deeply to copy"));
     }
     let meta = source.symlink_metadata()?;
+    // The builder may have left files or directories this user can't read,
+    // such as mode 0111. Canonicalization resets every mode afterwards, so
+    // grant the owner access first.
+    let owner = |access: u32| {
+        let mode = meta.permissions().mode();
+        match mode & access == access {
+            true => Ok(()),
+            false => fs::set_permissions(source, fs::Permissions::from_mode(mode | access)),
+        }
+    };
     if meta.is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(source)?, target)
     } else if meta.is_dir() {
+        owner(0o700)?;
         fs::DirBuilder::new().mode(0o700).create(target)?;
         for entry in fs::read_dir(source)? {
             let entry = entry?;
@@ -252,6 +364,7 @@ fn copy_tree(source: &Path, target: &Path, depth: usize) -> io::Result<()> {
         }
         Ok(())
     } else if meta.is_file() {
+        owner(0o400)?;
         fs::copy(source, target).map(drop)
     } else {
         Err(io::Error::other(format!(

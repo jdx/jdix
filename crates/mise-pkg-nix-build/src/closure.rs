@@ -849,8 +849,13 @@ impl ClosurePlan {
     /// `/build` replaced by a fresh private build directory. Every build
     /// prints a warning to stderr. An output's store path must be empty
     /// before its build, which claims it (see
-    /// [mise_pkg_store::system::SystemStore::claim]). The claim lasts as long as any
-    /// builder process, even if this one is killed. Until the audit passes
+    /// [mise_pkg_store::system::SystemStore::claim]). If this process is
+    /// killed, the claim lasts while any builder process that kept the
+    /// claim's descriptor runs. When a builder exits, its process group and
+    /// every holder of that descriptor are killed before the claim is
+    /// released; a process that left the group and closed the descriptor is
+    /// not tracked. Older programs that write to the store without checking
+    /// claims must not run meanwhile. Until the audit passes
     /// and realization imports it by its NAR hash, the output is held in the
     /// build directory, never at its store path. A failed build removes what
     /// it wrote there, and the next claim removes what a killed one left.
