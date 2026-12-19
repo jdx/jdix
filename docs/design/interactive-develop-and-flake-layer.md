@@ -818,11 +818,15 @@ Where this goes in the code:
   template must not read an inherited or outer-tool value back either.
   Layers 3–6 may still set them, as they could after any unset. The
   output is a list of NUL-terminated records, in order: `name=value` sets
-  a variable, and a bare `name`, with no `=`, unsets one. An unset is
-  printed for a variable the launcher set from `above` that the
-  recomposition no longer sets, such as a template that reads a variable
-  the hook removed; the hook's own unsets need no record, since the live
-  shell already lacks them. `PATH` is always a full value, never a
+  a variable, and a bare `name`, with no `=`, unsets one. For a variable
+  the launcher set from `above` that the recomposition no longer sets,
+  such as a template that reads a variable the hook removed, `__compose`
+  prints the value the base gives it (layers 0–2 with the recorded
+  exports, less the hook's removals), since setting `above` replaced that
+  value in the live shell; it prints an unset only when the base has none.
+  `__compose` already composes that base, so it needs no other input. The
+  hook's own unsets need no record, since the live shell already lacks
+  them. `PATH` is always a full value, never a
   prefix. The launcher applies the records in the same Bash, after
   `above`, with the same checks: each name is cleared first, a set value
   is compared in full afterwards, and a record it cannot apply, a
@@ -969,11 +973,13 @@ evaluates, fetches, builds, runs setup, or runs the hook.
     (stored in the payload) to the session's `watch_files`.
   - **Layer generation.** Every successful prepare (`mise install`, or a
     refreshing `mise x`/`mise run`/`mise nix dev`) rewrites
-    `$MISE_STATE_DIR/flake/<project key>/generation` with a new value: a
-    counter one higher than the file held, written to a temporary file and
-    renamed into place under the project's prepare lock. The session stores
-    the value it last applied (a missing file counts as 0), and every
-    prompt reads the file and compares its value with the stored one. A
+    `$MISE_STATE_DIR/flake/<project key>/generation` with a new value: 128
+    random bits in hex, written to a temporary file and renamed into place
+    under the project's prepare lock. A random value, unlike a counter,
+    never repeats one a session stored, even after the file was deleted or
+    damaged. The session stores the value it last applied (a missing file
+    counts as empty), and every prompt reads the file and compares its
+    value with the stored one. A
     different value recomputes, even when no layer is prepared yet, so after
     a "not prepared" prompt the next prompt picks up the layer as soon as
     `mise install` finishes. This is a direct comparison, not hook-env's
@@ -981,7 +987,7 @@ evaluates, fetches, builds, runs setup, or runs the hook.
     than the newest one it saw, so a watched file with a future timestamp,
     or a rewrite within the same millisecond, could hide the change. The
     read is one small file per prompt; a file that cannot be read or holds
-    no number recomputes too.
+    no valid value recomputes too.
   - **Trace size.** The trace records every path evaluation read (#464 does
     not truncate it). The session watches all of them up to
     `flake.watch_limit` (default 256 files, about 0.3 ms of `stat`s). Beyond
