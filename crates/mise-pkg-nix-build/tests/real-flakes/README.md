@@ -171,7 +171,7 @@ compares the result:
   `LocalFlake::resolve_with_derivation_imports`. Each demanded output
   comes from the cache.nixos.org mirror (filled online, as in
   `--realize`), and any miss is built in the library's Bubblewrap sandbox
-  in fresh private directories under `work/<id>/ifd-<kind>`. Evaluation
+  in fresh private directories under `ifd-state/<id>/own/`. Evaluation
   may also fetch the sources it locks itself, as with `--fetch`. Then the
   same process resolves again with `DerivationImports::replay`, offline
   from the receipts, and reports in `timing.imports` whether that replay
@@ -209,9 +209,10 @@ seeded path, the harness verifies it with `nix-store --verify-path` and
 checks that the database's narHash still matches the one its marker
 expects. If not, the state starts afresh. A tree that cannot be seeded makes
 the row a setup error. Narinfo misses are not cached, since the mirror can
-fill between kinds. `--ifd` writes `results-ifd/`, so `--realize`, which
-evaluates without import from derivation, never selects its rows. It
-refuses `--fetch` and `--realize`, so an unsandboxed build never shares the
-host network.
+fill between kinds. `--ifd` writes `results-ifd/` unless `--results` names
+another directory, so `--realize`, which evaluates without import from
+derivation, never selects its rows. It runs on Linux only and refuses
+`--fetch`, so an unsandboxed build never shares the host network, and
+`--realize`, `--develop` and `--recorded-nix`.
 
 The results from 2026-12-18 are in the pull request that added this harness.
