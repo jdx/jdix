@@ -1008,12 +1008,12 @@ fn verbatim_roots_share_the_path_limit_before_fetching() {
     assert!(matches!(result, Err(Error::Limit)));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 thread_local! {
     pub(super) static DEVICE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn one_device_flush_publishes_an_object_with_many_files() {
     let temp = tempfile::tempdir().unwrap();
@@ -1033,7 +1033,7 @@ fn one_device_flush_publishes_an_object_with_many_files() {
     for name in names {
         assert_eq!(fs::read(installed[0].path.join(name)).unwrap(), b"data");
     }
-    // Not one per file: each file is only handed to the device.
+    // Not one per file: a file is at most handed to the device.
     assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
     // Reusing the published object writes and flushes nothing.
     Cache::new(&bytes, &bytes).install(&store).unwrap();

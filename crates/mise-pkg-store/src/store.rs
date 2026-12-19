@@ -594,20 +594,22 @@ fn install_archive<R: Read>(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    // Open before extraction: on Linux, syncing through this descriptor
+    // reports any writeback error on the filesystem since this point.
     let store_dir = File::open(links.store)?;
     let mut directories = Vec::new();
     let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories)?;
     let mut publication = None;
     let published = directories
         .iter()
-        // Extraction records directories in postorder. Flush their entries
-        // after the files and children, before publishing the root.
+        // Extraction records directories in postorder. Seal them after the
+        // files and children, before publishing the root.
         .try_for_each(|dir| {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
             nar::normalize_mtime(dir)?;
-            fsync(File::open(dir)?).map_err(io::Error::from)
+            sync_directory(dir)
         })
-        // Persist the device cache before the rename can publish the object.
+        // Make the whole object durable before the rename can publish it.
         .and_then(|()| flush_device(&store_dir))
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
@@ -639,10 +641,22 @@ fn install_archive<R: Read>(
     Ok(Publication::Published(publication))
 }
 
+/// On Linux, one syncfs persists every file and directory of the staged
+/// object, where a sync per node cost a journal commit each and dominated
+/// cold installs. It also writes back other dirty data on the filesystem.
+/// Since Linux 5.8 it reports any writeback error on the filesystem since
+/// `dir` was opened, which was before extraction, so a lost write still
+/// fails the installation.
+#[cfg(target_os = "linux")]
+fn flush_device(dir: &File) -> io::Result<()> {
+    #[cfg(test)]
+    tests::DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
+    Ok(rustix::io::retry_on_intr(|| rustix::fs::syncfs(dir))?)
+}
+
 /// On macOS, fsync leaves data in the device's volatile write cache, and
 /// F_FULLFSYNC on any descriptor flushes all of it. Extraction syncs each
 /// file and directory, so one request covers the whole staged object.
-/// Elsewhere those syncs already reach stable storage.
 #[cfg(target_os = "macos")]
 fn flush_device(dir: &File) -> io::Result<()> {
     #[cfg(test)]
@@ -652,9 +666,22 @@ fn flush_device(dir: &File) -> io::Result<()> {
     })?)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Elsewhere the per-node syncs already reach stable storage.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn flush_device(_: &File) -> io::Result<()> {
     Ok(())
+}
+
+/// Persist a staged directory's entries. [flush_device] covers them on
+/// Linux.
+#[cfg(target_os = "linux")]
+fn sync_directory(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_directory(dir: &Path) -> io::Result<()> {
+    Ok(fsync(File::open(dir)?)?)
 }
 
 // The registry validates all paths and matches the exact installed name
