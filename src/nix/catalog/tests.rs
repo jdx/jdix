@@ -13,23 +13,12 @@ use std::{
 
 const ROOT: &str = "/nix/store/00000000000000000000000000000000-demo";
 
-// Detached Ed25519 signature over generate_install's deterministic manifest,
-// using the synthetic seed [42; 32], independent of the cache key.
-const PUBLIC: [u8; 32] = [
-    25, 127, 107, 35, 225, 108, 133, 50, 198, 171, 200, 56, 250, 205, 94, 167, 137, 190, 12, 118,
-    178, 146, 3, 52, 3, 155, 250, 139, 61, 54, 141, 97,
-];
-const SIGNATURE: [u8; 64] = [
-    191, 168, 121, 183, 86, 31, 72, 104, 255, 159, 71, 23, 30, 159, 22, 166, 128, 193, 7, 154, 105,
-    157, 60, 114, 214, 3, 202, 196, 253, 126, 166, 249, 210, 105, 36, 92, 212, 115, 46, 91, 68, 40,
-    65, 100, 71, 43, 245, 14, 10, 255, 52, 3, 73, 175, 168, 40, 119, 18, 98, 9, 241, 237, 29, 0,
-];
-
 fn shard() -> Shard {
-    signed_shard(&["lts/edge", "2024.01"], &SIGNATURE)
+    signed_shard(&["lts/edge", "2024.01"])
 }
 
-fn signed_shard(versions: &[&str], signature: &[u8; 64]) -> Shard {
+// Open through the bundle's digest chain, as a verified root would.
+fn signed_shard(versions: &[&str]) -> Shard {
     let records = versions.iter().map(|&version| InstallRecord {
         resolution: Resolution {
             tool: "demo".into(),
@@ -48,9 +37,7 @@ fn signed_shard(versions: &[&str], signature: &[u8; 64]) -> Shard {
         max_prefix_bytes: 36,
     });
     let bundle = generate_install(records.collect()).unwrap();
-    let manifest = Manifest::verify(&bundle.manifest, signature, &PUBLIC).unwrap();
-    let bytes = bundle.shards.values().next().unwrap();
-    manifest.open("demo", "x86_64-linux", bytes).unwrap()
+    bundle.shard("demo", "x86_64-linux").unwrap()
 }
 
 fn selected(shard: &Shard) -> Output<'_> {
@@ -68,15 +55,7 @@ fn selected(shard: &Shard) -> Output<'_> {
 #[test]
 fn refresh_honors_a_retained_lock_without_using_provider_preference() {
     // The same synthetic publisher before adding lts/edge.
-    let previous = signed_shard(
-        &["2024.01"],
-        &[
-            1, 130, 202, 86, 18, 245, 166, 76, 48, 27, 26, 42, 167, 110, 188, 171, 219, 48, 49, 3,
-            42, 25, 155, 17, 144, 209, 3, 148, 209, 35, 216, 71, 237, 123, 196, 71, 208, 70, 45,
-            42, 136, 197, 22, 251, 155, 149, 153, 132, 50, 21, 94, 167, 167, 209, 44, 235, 49, 181,
-            238, 226, 139, 85, 193, 13,
-        ],
-    );
+    let previous = signed_shard(&["2024.01"]);
     let locked = selected(&previous).record().clone();
     let current = shard();
     let preferred = selected(&current);

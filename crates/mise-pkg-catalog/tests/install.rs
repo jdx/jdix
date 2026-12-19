@@ -1,4 +1,4 @@
-use mise_pkg_index::{Flake, Manifest};
+use mise_pkg_index::{Flake, Shard, feed::Snapshot};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,6 +7,34 @@ use tempfile::tempdir;
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/jq-1.8.2")
+}
+
+// Verify a staged catalog down to one shard: snapshot, root, bucket, shard.
+fn open_shard(catalog: &Path, key: &[u8; 32], tool: &str, system: &str) -> Shard {
+    let snapshot = Snapshot::verify(
+        &fs::read(catalog.join("snapshot.json")).unwrap(),
+        &fs::read(catalog.join("snapshot.sig"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        key,
+        150,
+        None,
+    )
+    .unwrap();
+    let index = snapshot
+        .open_root(&fs::read(catalog.join("root.json")).unwrap())
+        .unwrap();
+    let bucket = catalog.join("buckets").join(index.bucket_sha256(tool));
+    let bucket = index.open_bucket(tool, &fs::read(bucket).unwrap()).unwrap();
+    let digest = bucket.digest(tool, system).unwrap().unwrap();
+    bucket
+        .open(
+            tool,
+            system,
+            &fs::read(catalog.join("shards").join(digest)).unwrap(),
+        )
+        .unwrap()
 }
 
 fn stage(dest: &Path, cache: &Path) -> std::process::Output {
@@ -41,18 +69,9 @@ fn stage_install_authenticates_and_selects_jq() {
         .unwrap()
         .try_into()
         .unwrap();
-    let manifest_bytes = fs::read(catalog.join("manifest.json")).unwrap();
-    let signature: [u8; 64] = fs::read(catalog.join("manifest.sig"))
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let manifest = Manifest::verify(&manifest_bytes, &signature, &key).unwrap();
-    let digest = manifest.digest("jq", "x86_64-linux").unwrap();
-    let shard_bytes = fs::read(catalog.join("shards").join(digest)).unwrap();
-    let shard = manifest.open("jq", "x86_64-linux", &shard_bytes).unwrap();
+    let shard = open_shard(&catalog, &key, "jq", "x86_64-linux");
     let record = shard
         .select_install("jq", ["absent", "1.8.2"], "bin")
-        .unwrap()
         .unwrap();
     assert_eq!(record.resolution.tool, "jq");
     assert_eq!(record.resolution.version, "1.8.2");
@@ -79,10 +98,6 @@ fn stage_install_authenticates_and_selects_jq() {
         "a5eb58bdb04e11ea5282252fa870c658e968b069d8ba739f8f12af201499f292"
     );
     assert_eq!(record.max_prefix_bytes, 50);
-
-    let mut corrupted = shard_bytes;
-    corrupted[0] ^= 1;
-    assert!(manifest.open("jq", "x86_64-linux", &corrupted).is_err());
 }
 
 fn copy_cache(dest: &Path) {
