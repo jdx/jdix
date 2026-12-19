@@ -399,7 +399,7 @@ def enumerate_project(ctx, pid):
 
 def stage_enumerate(ctx, ids):
     done = {}
-    if ctx.system == "x86_64-linux" and not h.DARWIN:
+    if ctx.system == h.HOST_SYSTEM and not h.DARWIN:
         # A category that imports from a derivation is listed again with
         # the import-from-derivation store, which mounts this cache. Only
         # compare built it before, so a fresh data directory could not
