@@ -39,7 +39,7 @@ bzip2 = "0.6"
 ed25519-dalek = { version = "3", default-features = false }
 hex = "0.4"
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -50,7 +50,7 @@ mise-pkg-env = { version = "=0.0.3", path = "crates/mise-pkg-env" }
 mise-pkg-nix-eval = { version = "=0.0.3", path = "crates/mise-pkg-nix-eval", optional = true, features = ["verified-sources"] }
 mise-pkg-store = { version = "=0.0.3", path = "crates/mise-pkg-store" }
 mise-pkg-relocate = { version = "=0.0.3", path = "crates/mise-pkg-relocate" }
-rattler_conda_types = "0.58"
+rattler_conda_types = "0.60"
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 tempfile = "3"
