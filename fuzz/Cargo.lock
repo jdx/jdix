@@ -1279,6 +1279,7 @@ dependencies = [
  "object",
  "rustix",
  "sha2 0.11.3",
+ "tempfile",
 ]
 
 [[package]]
