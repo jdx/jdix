@@ -335,3 +335,163 @@ fn broader_approval_does_not_switch_shared_output_on_replay() {
         .unwrap();
     assert_eq!(first.fetched, second.fetched);
 }
+
+/// The development shell of [closure] whose fixed-output input is the
+/// public Go module of [fixture] instead of a plain `fetchurl`.
+fn shell_fixture() -> (FlakeClosure, String) {
+    let (mut shell, path) = fixture();
+    shell.drv_path = ROOT_DRV.into();
+    shell.derivations.get_mut(ROOT_DRV).unwrap().json["env"]["src"] = json!(path);
+    (shell, path)
+}
+
+/// A source cache without entries, for shells that fetch nothing while
+/// evaluating.
+struct NoSources;
+
+impl mise_pkg_nix_build::SourceCache for NoSources {
+    fn open(&self, _: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        Ok(None)
+    }
+
+    fn store(&self, _: &str, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_dev_shell_downloads_an_approved_go_module_then_restores_offline() {
+    use mise_pkg_nix_build::{LocalBuildReceipt, LockedFetchPolicy, LockedFetches, Request};
+
+    let (root, _) = super::replay::package("root\n");
+    let (shell, path) = shell_fixture();
+    let mut cache = FakeCache::new();
+    populate(
+        &mut cache,
+        b"not executed",
+        &[BUSYBOX, TOOL, STDENV, BUILDER],
+    );
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let directories = (&*dirs.store, &*dirs.builds);
+    let proxy = PublicGoProxy::new([(MODULE, VERSION)]).unwrap();
+    let denied = PublicGoProxy::default();
+    let changed = PublicGoProxy::new([(MODULE, "v1.2.4")]).unwrap();
+
+    // Without an approval for the exact module version the shell cannot
+    // be planned, so nothing is requested from the Go proxy.
+    let unapproved =
+        root.plan_dev_shell_recorded(&shell, &client, directories, |key| cache.fetch(key));
+    assert!(
+        matches!(&unapproved, Err(BuildError::Unsupported(m)) if m.contains("requires host approval"))
+    );
+    let plan = |policy| {
+        root.plan_dev_shell_recorded_with_public_go_proxy(
+            &shell,
+            &client,
+            directories,
+            policy,
+            |key| cache.fetch(key),
+        )
+    };
+    for policy in [&denied, &changed] {
+        assert!(
+            matches!(plan(policy), Err(BuildError::Unsupported(m)) if m.contains("requires host approval"))
+        );
+    }
+    // The unrecorded planner takes the same approvals.
+    let direct = root
+        .plan_dev_shell_with_public_go_proxy(&shell, &client, directories, &proxy, |key| {
+            cache.fetch(key)
+        })
+        .unwrap();
+    assert_eq!(direct.fetches(), [SRC_DRV]);
+    assert!(direct.builds().is_empty());
+    assert_eq!((direct.output(), direct.store_path()), ("", ""));
+
+    let recorded = plan(&proxy).unwrap();
+    assert_eq!(recorded.plan().fetches(), [SRC_DRV]);
+    assert!(recorded.plan().builds().is_empty());
+    // The shell's own output is never requested, and neither is the Go
+    // fetcher's script.
+    assert!(!cache.requested(OUT));
+    assert!(!cache.requested(&format!("/nix/store/{FETCH}")));
+    let upstream = Upstream::new(URL, &archive("go.mod", SRC_TEXT));
+    let (_, receipt) = recorded
+        .realize_dev_shell_trusted_with_downloads(&shell, |url| upstream.get(url))
+        .unwrap();
+    assert_eq!(upstream.requested(), [URL]);
+    assert_eq!(receipt.fetched().len(), 1);
+    assert_eq!(receipt.fetched()[0].store_path, path);
+
+    // Persist the receipt, then restore it with no transport at all.
+    let receipt_path = dirs.tmp.path().join("receipt.json");
+    let pin = receipt.publish(&receipt_path).unwrap();
+    let receipt = LocalBuildReceipt::open(&receipt_path, pin).unwrap();
+    // The receipt grants no approval of its own.
+    assert!(matches!(
+        receipt.restore_dev_shell(&root, &shell, &client, directories),
+        Err(BuildError::Unsupported(m)) if m.contains("requires host approval")
+    ));
+    let restore = |policy: &PublicGoProxy| {
+        receipt.restore_dev_shell_with_public_go_proxy(&root, &shell, &client, directories, policy)
+    };
+    for policy in [&denied, &changed] {
+        assert!(
+            matches!(restore(policy), Err(BuildError::Unsupported(m)) if m.contains("requires host approval"))
+        );
+    }
+    restore(&proxy).unwrap();
+    // A shell receipt is not a package receipt.
+    assert!(
+        receipt
+            .restore_package_with_public_go_proxy(
+                &root,
+                (&shell, "out"),
+                &client,
+                directories,
+                &proxy
+            )
+            .is_err()
+    );
+
+    // The fetch-aware variants agree when evaluation fetched nothing.
+    let fetches = LockedFetches::new(
+        &NoSources,
+        LockedFetchPolicy::default(),
+        |_: &Request<'_>| -> io::Result<io::Empty> { Err(io::Error::other("no fetches")) },
+    );
+    receipt
+        .restore_dev_shell_with_public_go_proxy_and_fetches(
+            &root,
+            &shell,
+            &client,
+            directories,
+            (&proxy, &fetches),
+        )
+        .unwrap();
+    let next = Dirs::new();
+    let again = root
+        .plan_dev_shell_recorded_with_public_go_proxy_and_fetches(
+            &shell,
+            &client,
+            (&next.store, &next.builds),
+            (&proxy, &fetches),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    assert_eq!(again.plan().fetches(), [SRC_DRV]);
+
+    // A damaged module fails closed instead of downloading again.
+    let module = dirs
+        .builds
+        .read_dir()
+        .unwrap()
+        .map(|d| d.unwrap().path().join(base(&path)).join("go.mod"))
+        .find(|p| p.is_file())
+        .unwrap();
+    fs::set_permissions(&module, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&module, b"changed").unwrap();
+    assert!(restore(&proxy).is_err());
+    assert_eq!(upstream.requested(), [URL]);
+}
