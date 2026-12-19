@@ -305,6 +305,10 @@ impl Registry {
 
     fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
         let activity = StoreLock::shared(store::open_private(&self.store)?)?;
+        // The store may have become one that a fresh open refuses, as when
+        // a Nix installation appeared beside the system store. Its records
+        // follow the same admission decision.
+        crate::system::guard(&self.store)?;
         let directory = self.store.join(DIRECTORY);
         let dir = store::open_private(&directory)?;
         let (name, record) = encode(kind, object)?;
@@ -432,6 +436,14 @@ impl Observation<'_> {
             }
             let name = name.to_str().ok_or_else(|| invalid(Error::Incomplete))?;
             if !missing.remove(format!("{}{name}", metadata::PREFIX).as_str()) {
+                // A build writing this name in place holds a claim on it.
+                // It is no object yet, and never a candidate.
+                if store::claimed(&self.registry.store, name)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("{name} is claimed by a build that writes it in place"),
+                    ));
+                }
                 return Err(invalid(Error::Incomplete));
             }
         }

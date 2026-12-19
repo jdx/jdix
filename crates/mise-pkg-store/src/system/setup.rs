@@ -11,8 +11,9 @@
 //! reports whether the store is set up, absent, partly set up (as after a
 //! macOS update, or before a reboot) or broken.
 //!
-//! On Linux the store is a directory: `/nix` owned by root, the [MARKER]
-//! and `/nix/store` owned by the user with mode 0700.
+//! On Linux the store is a directory: `/nix` owned by root, the [MARKER],
+//! and `/nix/store` and its state directory [STATE] owned by the user with
+//! mode 0700.
 //!
 //! macOS keeps `/` read-only, so `/nix` is a mount point that
 //! `/etc/synthetic.conf` asks the system to create (see
@@ -21,16 +22,25 @@
 //! store lives on its own APFS volume, [VOLUME], in the boot volume's
 //! container, mounted at `/nix` through an `/etc/fstab` entry with
 //! `nobrowse` so the Finder does not show it. Ownership is enabled on the
-//! volume, Spotlight indexing is off, and the rest is as on Linux. With
-//! FileVault on, an unencrypted volume would hold the store outside
-//! FileVault's protection, and an encrypted one needs an unlock at every
-//! boot that mise-pkg does not install yet, so setup refuses.
+//! volume, Spotlight indexing is off, and the rest is as on Linux.
+//!
+//! With FileVault on, the volume is encrypted, so the store stays inside
+//! FileVault's protection. Setup first stores a random passphrase in the
+//! System keychain as [UNLOCK_LABEL], usable without a prompt only by
+//! `diskutil` and `security`, then creates the volume with it. The passphrase
+//! goes to the commands through standard input and never appears in a plan,
+//! a command line or a message. A LaunchDaemon of the same label unlocks the
+//! volume at boot, before login, with one fixed command that names only the
+//! volume's UUID. Root owns its plist and everything it runs or reads, and
+//! status reports the store broken if that stops being true.
 //!
 //! Teardown reverses each step that it can attribute to mise-pkg and
 //! leaves anything else alone. On macOS `/nix` itself disappears at the
 //! next reboot, once `/etc/synthetic.conf` no longer names it.
 
-use super::{MARKER, Refusal, STORE, SystemStore, check_marker, marker_text, nix_installation};
+use super::{
+    MARKER, Refusal, STATE, STORE, SystemStore, check_marker, marker_text, nix_installation,
+};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -57,6 +67,18 @@ nl() { if [ -s \"$1\" ] && [ -n \"$(/usr/bin/tail -c 1 \"$1\")\" ]; then echo >>
 nl /etc/synthetic.conf && echo nix >> /etc/synthetic.conf && \
 nl /etc/fstab && echo '# mise-pkg added nix to /etc/synthetic.conf' >> /etc/fstab";
 const APFS_UTIL: &str = "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util";
+/// The launchd label of the daemon that unlocks an encrypted volume at
+/// boot, and the System keychain service of its passphrase.
+pub const UNLOCK_LABEL: &str = "dev.jdx.mise-pkg.nix-volume";
+pub(super) const DAEMON_PLIST: &str = "/Library/LaunchDaemons/dev.jdx.mise-pkg.nix-volume.plist";
+const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
+const SECURITY: &str = "/usr/bin/security";
+const SH: &str = "/bin/sh";
+const PLUTIL: &str = "/usr/bin/plutil";
+/// Replaced, when a step runs, by the plan's passphrase, which is never shown.
+const PASSPHRASE: &str = "{passphrase}";
+/// Replaced, when a step runs, by the UUID of the [VOLUME] volume.
+const VOLUME_UUID: &str = "{volume-uuid}";
 const DISKUTIL: &str = "/usr/sbin/diskutil";
 const NEVER_INDEX: &str = "/nix/.metadata_never_index";
 
@@ -151,6 +173,13 @@ enum Check {
     VolumeAtNixOrAbsent,
     VolumeOwnership,
     IndexingOff,
+    /// The volume's passphrase is in the System keychain.
+    KeychainItem(bool),
+    /// The volume is not locked, or does not exist.
+    UnlockedOrAbsent,
+    /// The unlock daemon's plist holds exactly what setup writes for the
+    /// volume's UUID.
+    DaemonPlist,
 }
 
 impl Check {
@@ -200,6 +229,21 @@ impl Check {
             Check::IndexingOff => mac
                 .and_then(|m| m.volume.as_ref())
                 .is_some_and(|v| v.indexing_off),
+            Check::KeychainItem(want) => mac.is_some_and(|m| m.keychain_item == want),
+            Check::UnlockedOrAbsent => {
+                mac.is_some_and(|m| m.volume.as_ref().is_none_or(|v| !v.locked))
+            }
+            Check::DaemonPlist => {
+                let uuid = mac
+                    .and_then(|m| m.volume.as_ref())
+                    .map(|v| v.uuid.as_str())
+                    .filter(|uuid| is_uuid(uuid));
+                uuid.is_some_and(|uuid| {
+                    meta(DAEMON_PLIST).is_some_and(|m| m.is_file())
+                        && fs::read_to_string(host.at(DAEMON_PLIST))
+                            .is_ok_and(|text| text == daemon_plist(uuid))
+                })
+            }
         }
     }
 }
@@ -295,9 +339,69 @@ pub struct Plan {
     pub steps: Vec<Step>,
     /// Anything the user should know before agreeing, such as a reboot.
     pub notes: Vec<String>,
+    /// The passphrase of a volume this plan encrypts.
+    secret: Option<Secret>,
+}
+
+/// A volume passphrase. It is never shown, logged or put in a command line.
+#[derive(Clone, PartialEq, Eq)]
+struct Secret(String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(hidden)")
+    }
+}
+
+impl Secret {
+    /// 256 random bits, as hex.
+    fn generate() -> io::Result<Self> {
+        use std::io::Read;
+        let mut bytes = [0u8; 32];
+        fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(Self(bytes.iter().map(|b| format!("{b:02x}")).collect()))
+    }
+}
+
+#[cfg(test)]
+impl Step {
+    pub(super) fn check_is_keychain(&self) -> bool {
+        matches!(self.check, Check::KeychainItem(_))
+    }
 }
 
 impl Plan {
+    /// The command to run for a step: its placeholders filled in with the
+    /// plan's passphrase and the volume's current UUID.
+    fn resolve(&self, command: &RootCommand, host: &Host) -> Result<RootCommand, &'static str> {
+        let mut command = command.clone();
+        let mut text = command.args.join("\0");
+        text.push('\0');
+        text.push_str(command.stdin.as_deref().unwrap_or_default());
+        if text.contains(VOLUME_UUID) {
+            let uuid = host
+                .macos
+                .as_ref()
+                .and_then(|mac| mac.volume.as_ref())
+                .map(|volume| volume.uuid.as_str())
+                .filter(|uuid| is_uuid(uuid))
+                .ok_or("the volume has no valid UUID")?;
+            for arg in &mut command.args {
+                *arg = arg.replace(VOLUME_UUID, uuid);
+            }
+            if let Some(stdin) = &mut command.stdin {
+                *stdin = stdin.replace(VOLUME_UUID, uuid);
+            }
+        }
+        if let Some(stdin) = &mut command.stdin
+            && stdin.contains(PASSPHRASE)
+        {
+            let secret = self.secret.as_ref().ok_or("the plan has no passphrase")?;
+            *stdin = stdin.replace(PASSPHRASE, &secret.0);
+        }
+        Ok(command)
+    }
+
     /// The steps still to run.
     pub fn pending(&self) -> impl Iterator<Item = &Step> {
         self.steps.iter().filter(|step| !step.done)
@@ -368,7 +472,10 @@ impl Plan {
                     fresh.steps[position].command
                 )));
             }
-            let ran = runner.run(&step.command);
+            let command = self
+                .resolve(&step.command, &host)
+                .map_err(|reason| failed(reason.into()))?;
+            let ran = runner.run(&command);
             let host = probe().map_err(|e| failed(format!("cannot inspect the host: {e}")))?;
             // The check decides: some tools, such as apfs.util and mdutil,
             // can exit with an error after doing their work.
@@ -411,7 +518,11 @@ pub enum Status {
         /// The `/nix` mount point appears only after a reboot.
         reboot: bool,
     },
-    /// Every step is done but the store is not usable.
+    /// The store's encrypted volume is locked, as after a boot at which
+    /// the unlock daemon did not run or failed.
+    Locked,
+    /// Every step is done but the store is not usable, or the unlock
+    /// daemon is not safe to run as root.
     Broken(Refusal),
     /// `/nix` belongs to a Nix installation or to someone else, so mise-pkg
     /// will neither set it up nor use it.
@@ -446,6 +557,11 @@ impl fmt::Display for Status {
                     )
                 }
             }
+            Status::Locked => write!(
+                f,
+                "the {VOLUME} volume that holds {STORE} is locked: its unlock daemon did not \
+                 unlock it at boot. Run setup again to unlock it"
+            ),
             Status::Broken(refusal) => write!(f, "{STORE} is set up but unusable: {refusal}"),
             Status::Refused(refusal) => write!(f, "{refusal}"),
         }
@@ -479,6 +595,8 @@ pub struct MacHost {
     pub volume: Option<Volume>,
     /// The name of a volume mounted at `/nix`, if any.
     pub at_nix: Option<String>,
+    /// The System keychain holds the passphrase of an encrypted [VOLUME].
+    pub keychain_item: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -486,6 +604,8 @@ pub struct MacHost {
 pub struct Volume {
     pub device: String,
     pub uuid: String,
+    pub encrypted: bool,
+    pub locked: bool,
     pub mount_point: Option<String>,
     pub ownership: bool,
     /// `mdutil -s` does not report indexing enabled at the mount point.
@@ -558,6 +678,10 @@ impl MacHost {
                     device: plist_string(&plist, "DeviceIdentifier")
                         .ok_or_else(|| io::Error::other("volume without a device"))?,
                     uuid: plist_string(&plist, "VolumeUUID").unwrap_or_default(),
+                    // Not "Encryption", which Apple silicon reports for
+                    // every volume, protected by a passphrase or not.
+                    encrypted: plist_bool(&plist, "FileVault") == Some(true),
+                    locked: plist_bool(&plist, "Locked") == Some(true),
                     mount_point: plist_string(&plist, "MountPoint").filter(|m| !m.is_empty()),
                     ownership: plist_bool(&plist, "GlobalPermissionsEnabled") == Some(true),
                     indexing_off: plist_string(&plist, "MountPoint")
@@ -590,7 +714,23 @@ impl MacHost {
                     _ => None,
                 },
             );
+        // Listing an item's attributes needs no access to its secret.
+        let keychain_item = Command::new(SECURITY)
+            .args([
+                "find-generic-password",
+                "-a",
+                VOLUME,
+                "-s",
+                UNLOCK_LABEL,
+                SYSTEM_KEYCHAIN,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
         Ok(Self {
+            keychain_item,
             container,
             filevault,
             synthetic: read(SYNTHETIC)?,
@@ -736,6 +876,16 @@ pub fn status_for(host: &Host) -> Status {
         }
         Err(refusal) => return Status::Refused(refusal),
     };
+    // A daemon that runs as root must run only what root controls.
+    if host.exists(DAEMON_PLIST)
+        && let Err(refusal) = trusted_daemon(host)
+    {
+        return Status::Broken(refusal);
+    }
+    let volume = host.macos.as_ref().and_then(|mac| mac.volume.as_ref());
+    if volume.is_some_and(|volume| volume.locked) {
+        return Status::Locked;
+    }
     let done = plan.steps.iter().filter(|step| step.done).count();
     if done == plan.steps.len() {
         return match SystemStore::open_for(&host.root, host.uid) {
@@ -762,7 +912,13 @@ pub fn status_for(host: &Host) -> Status {
 fn setup(host: &Host) -> Result<Plan, Refusal> {
     real_nix(host)?;
     // Root runs tee, chown and chmod on these, which would follow a link.
-    for (path, dir) in [(STORE, true), (MARKER, false), (NEVER_INDEX, false)] {
+    for (path, dir) in [
+        (STORE, true),
+        (STATE, true),
+        (MARKER, false),
+        (NEVER_INDEX, false),
+        (DAEMON_PLIST, false),
+    ] {
         if let Ok(meta) = host.at(path).symlink_metadata()
             && (meta.file_type().is_symlink() || meta.is_dir() != dir)
         {
@@ -801,15 +957,17 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
         action: Action::Setup,
         steps: Vec::new(),
         notes: Vec::new(),
+        secret: None,
     };
     match &host.macos {
         Some(mac) => mac_setup(&mut plan, mac, marked)?,
         None => {
             if host.exists("/nix") && !host.exists(MARKER) {
                 let unexpected = fs::read_dir(host.at("/nix")).map_or(true, |entries| {
-                    entries
-                        .filter_map(Result::ok)
-                        .any(|entry| entry.file_name() != "store")
+                    entries.filter_map(Result::ok).any(|entry| {
+                        let name = entry.file_name();
+                        name != "store" && Path::new(STATE).file_name() != Some(&name)
+                    })
                 });
                 if unexpected {
                     return Err(Refusal::NotOurs {
@@ -872,6 +1030,21 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
             RootCommand::new("/bin/chmod", &["0700", STORE]),
             Check::Mode(STORE, 0o700),
         ),
+        Step::new(
+            format!("create {STATE} for the store's fingerprints"),
+            RootCommand::new("/bin/mkdir", &["-p", STATE]),
+            Check::Exists(STATE),
+        ),
+        Step::new(
+            format!("give {STATE} to uid {}", host.uid),
+            RootCommand::new(chown, &[&owner, STATE]),
+            Check::UserOwns(STATE),
+        ),
+        Step::new(
+            format!("make {STATE} private to its owner"),
+            RootCommand::new("/bin/chmod", &["0700", STATE]),
+            Check::Mode(STATE, 0o700),
+        ),
     ]);
     Ok(plan)
 }
@@ -892,41 +1065,41 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal
             ),
         });
     }
-    // Only creating a volume needs FileVault to be off. A volume that
-    // exists already is repaired.
-    if mac.volume.is_none() {
-        match mac.filevault {
-            Some(false) => {}
-            Some(true) => {
-                return Err(Refusal::Unsafe {
-                    path: "/nix".into(),
-                    reason: "FileVault is on. An unencrypted store volume would sit \
-                             outside its protection, and mise-pkg cannot yet unlock an \
-                             encrypted one at boot"
-                        .into(),
-                });
-            }
-            None => {
-                return Err(Refusal::Unsafe {
-                    path: "/nix".into(),
-                    reason: "cannot tell whether FileVault is on (`fdesetup isactive` \
-                             gave no answer), so mise-pkg will not create an unencrypted \
-                             store volume"
-                        .into(),
-                });
-            }
+    // With FileVault on, a new volume is encrypted, so the store stays
+    // inside FileVault's protection. A volume that exists keeps what it is.
+    let encrypt = match (&mac.volume, mac.filevault) {
+        (Some(volume), _) => volume.encrypted,
+        (None, Some(on)) => on,
+        (None, None) => {
+            return Err(Refusal::Unsafe {
+                path: "/nix".into(),
+                reason: "cannot tell whether FileVault is on (`fdesetup isactive` gave no \
+                         answer), so mise-pkg cannot choose between an encrypted and a \
+                         plain store volume"
+                    .into(),
+            });
         }
+    };
+    if encrypt && mac.volume.is_some() && !mac.keychain_item {
+        return Err(Refusal::Unsafe {
+            path: "/nix".into(),
+            reason: format!(
+                "the {VOLUME} volume is encrypted, but its passphrase is not in the System \
+                 keychain as {UNLOCK_LABEL}, so it cannot be unlocked at boot. Delete it \
+                 with `diskutil apfs deleteVolume {VOLUME}` and run setup again"
+            ),
+        });
+    }
+    if !is_container(&mac.container) {
+        return Err(Refusal::Unsafe {
+            path: "/".into(),
+            reason: format!("unexpected APFS container {:?}", mac.container),
+        });
     }
     if let Some(name) = mac.at_nix.as_deref().filter(|name| *name != VOLUME) {
         return Err(Refusal::NotOurs {
             path: "/nix".into(),
             reason: format!("the volume {name} is mounted there"),
-        });
-    }
-    if mac.volume.is_none() && !is_container(&mac.container) {
-        return Err(Refusal::Unsafe {
-            path: "/".into(),
-            reason: format!("unexpected APFS container {:?}", mac.container),
         });
     }
     if mac.fstab.as_deref().is_some_and(other_nix_mount) {
@@ -945,6 +1118,24 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal
         Some(text) if !text.is_empty() && !text.ends_with('\n') => format!("\n{FSTAB_LINE}\n"),
         _ => format!("{FSTAB_LINE}\n"),
     };
+    let create = Step::new(
+        if encrypt {
+            format!(
+                "add the encrypted APFS volume {VOLUME} to {} with the passphrase from the \
+                 System keychain, mount it at /nix and record its UUID in {FSTAB}",
+                mac.container
+            )
+        } else {
+            format!(
+                "add the APFS volume {VOLUME} to {}, mount it at /nix and record its UUID \
+                 in {FSTAB}",
+                mac.container
+            )
+        },
+        RootCommand::new(SH, &["-c", &add_volume(&mac.container, encrypt)]),
+        Check::VolumeExists(true),
+    )
+    .remounting();
     let mut stitch = Step::new(
         "create the /nix mount point now instead of at the next boot",
         RootCommand::new(APFS_UTIL, &["-t"]),
@@ -968,16 +1159,40 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal
             Check::SyntheticNamesNix(true),
         ),
         stitch,
-        Step::new(
+    ]);
+    if encrypt {
+        // Only a passphrase that is not stored yet is ever generated.
+        if !mac.keychain_item {
+            plan.secret = Some(Secret::generate().map_err(|source| Refusal::Io {
+                path: "/dev/urandom".into(),
+                source,
+            })?);
+        }
+        // Before the volume, so that no interruption loses its passphrase.
+        plan.steps.push(Step::new(
             format!(
-                "add the APFS volume {VOLUME} to {}, mount it at /nix and record its UUID \
-                 in {FSTAB}",
-                mac.container
+                "store a new random passphrase in the System keychain as {UNLOCK_LABEL}, \
+                 readable only by diskutil and security (it is shown nowhere)"
             ),
-            RootCommand::new("/bin/sh", &["-c", &add_volume(&mac.container)]),
-            Check::VolumeExists(true),
-        )
-        .remounting(),
+            RootCommand::new(SECURITY, &["-i"]).with_stdin(format!(
+                "add-generic-password -a {VOLUME} -s {UNLOCK_LABEL} -l {UNLOCK_LABEL} \
+                 -w {PASSPHRASE} -T {DISKUTIL} -T {SECURITY} {SYSTEM_KEYCHAIN}\n"
+            )),
+            Check::KeychainItem(true),
+        ));
+    }
+    plan.steps.push(create);
+    if encrypt {
+        plan.steps.push(
+            Step::new(
+                format!("unlock {VOLUME} with its passphrase from the System keychain"),
+                RootCommand::new(SH, &["-c", &unlock_command(VOLUME_UUID)]),
+                Check::UnlockedOrAbsent,
+            )
+            .remounting(),
+        );
+    }
+    plan.steps.extend([
         Step::new(
             format!("mount {VOLUME} at /nix"),
             RootCommand::new(DISKUTIL, &["mount", "-mountPoint", "/nix", VOLUME]),
@@ -1010,6 +1225,36 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal
             Check::Mode("/nix", 0o755),
         ),
     ]);
+    if encrypt {
+        plan.steps.extend([
+            Step::new(
+                format!(
+                    "install the LaunchDaemon {UNLOCK_LABEL}, which unlocks {VOLUME} at boot, \
+                     before login"
+                ),
+                RootCommand::new("/usr/bin/tee", &[DAEMON_PLIST])
+                    .with_stdin(daemon_plist(VOLUME_UUID)),
+                Check::DaemonPlist,
+            ),
+            Step::new(
+                "give the LaunchDaemon to root",
+                RootCommand::new("/usr/sbin/chown", &["0:0", DAEMON_PLIST]),
+                Check::RootOwns(DAEMON_PLIST),
+            ),
+            Step::new(
+                "make the LaunchDaemon read-only for other users",
+                RootCommand::new("/bin/chmod", &["0644", DAEMON_PLIST]),
+                Check::Mode(DAEMON_PLIST, 0o644),
+            ),
+        ]);
+        plan.notes.push(format!(
+            "FileVault is on, so the volume is encrypted. Its passphrase is in the System \
+             keychain ({SYSTEM_KEYCHAIN}) as {UNLOCK_LABEL}, where root, and so any \
+             administrator of this Mac through sudo, can read it and unlock the store. At \
+             rest the store is as protected as the System keychain, which FileVault \
+             encrypts. It is not protected from administrators of this Mac."
+        ));
+    }
     if !mac.synthetic.as_deref().is_some_and(names_nix) {
         plan.notes.push(
             "If macOS cannot create /nix right away, setup stops and asks for a reboot. \
@@ -1033,6 +1278,7 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
         action: Action::Teardown,
         steps: Vec::new(),
         notes: Vec::new(),
+        secret: None,
     };
     match &host.macos {
         Some(mac) => {
@@ -1054,6 +1300,14 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                     ),
                 });
             }
+            let encrypted = mac.volume.as_ref().is_some_and(|v| v.encrypted);
+            if encrypted && mac.keychain_item {
+                plan.steps.push(Step::new(
+                    format!("unlock {VOLUME} with its passphrase from the System keychain"),
+                    RootCommand::new(SH, &["-c", &unlock_command(VOLUME_UUID)]),
+                    Check::UnlockedOrAbsent,
+                ));
+            }
             // Its marker, which says whose store it holds, shows only while
             // it is mounted. Running the plan checks it again once it is.
             plan.steps.push(Step::new(
@@ -1061,11 +1315,37 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                 RootCommand::new(DISKUTIL, &["mount", "-mountPoint", "/nix", VOLUME]),
                 Check::VolumeAtNixOrAbsent,
             ));
+            // Before the volume goes, so that nothing tries to unlock it.
+            if host.exists(DAEMON_PLIST) {
+                plan.steps.push(Step::new(
+                    format!("remove the LaunchDaemon {UNLOCK_LABEL}"),
+                    RootCommand::new("/bin/rm", &["-f", DAEMON_PLIST]),
+                    Check::Absent(DAEMON_PLIST),
+                ));
+            }
             plan.steps.push(Step::new(
                 format!("delete the APFS volume {VOLUME} and every object in it"),
                 RootCommand::new(DISKUTIL, &["apfs", "deleteVolume", VOLUME]),
                 Check::VolumeExists(false),
             ));
+            // After the volume, which it alone can unlock.
+            if mac.keychain_item {
+                plan.steps.push(Step::new(
+                    format!("remove the passphrase {UNLOCK_LABEL} from the System keychain"),
+                    RootCommand::new(
+                        SECURITY,
+                        &[
+                            "delete-generic-password",
+                            "-a",
+                            VOLUME,
+                            "-s",
+                            UNLOCK_LABEL,
+                            SYSTEM_KEYCHAIN,
+                        ],
+                    ),
+                    Check::KeychainItem(false),
+                ));
+            }
             let added_nix = mac.fstab.as_deref().is_some_and(has_fstab_note);
             if mac.synthetic.as_deref().is_some_and(names_nix) {
                 if added_nix {
@@ -1114,14 +1394,31 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                         reason: "no marker shows that mise-pkg set it up".into(),
                     });
                 }
-                // Nothing here is attributable to mise-pkg.
+                // Nothing here is attributable to mise-pkg. An empty /nix,
+                // as setup leaves before it writes the marker or teardown
+                // after it removes it, may still be someone's mount point.
+                if fs::read_dir(host.at("/nix")).is_ok_and(|mut entries| entries.next().is_none()) {
+                    plan.notes.push(
+                        "An empty /nix remains, and nothing records that setup created it \
+                         (setup or teardown may have stopped part way), so it stays. If nothing \
+                         needs it, remove it with `sudo rmdir /nix`."
+                            .into(),
+                    );
+                }
                 return Ok(plan);
             }
-            plan.steps.extend([Step::new(
-                "delete /nix/store and every object in it",
-                RootCommand::new("/bin/rm", &["-rf", "--one-file-system", STORE]),
-                Check::Absent(STORE),
-            )]);
+            plan.steps.extend([
+                Step::new(
+                    "delete /nix/store and every object in it",
+                    RootCommand::new("/bin/rm", &["-rf", "--one-file-system", STORE]),
+                    Check::Absent(STORE),
+                ),
+                Step::new(
+                    format!("delete {STATE}, the store's fingerprints"),
+                    RootCommand::new("/bin/rm", &["-rf", "--one-file-system", STATE]),
+                    Check::Absent(STATE),
+                ),
+            ]);
             // One command, so that no retry finds /nix without the marker
             // that attributes it. `rm -d` leaves a /nix holding anything else.
             let mut last = Step::new(
@@ -1155,6 +1452,129 @@ fn own_marker(host: &Host) -> Result<bool, Refusal> {
         }
         Err(refusal) => Err(refusal),
     }
+}
+
+/// Root reads the passphrase from the System keychain and pipes it to
+/// `tail`, so that it is never in a command line.
+fn with_passphrase(tail: &str) -> String {
+    format!(
+        "{SECURITY} find-generic-password -a {VOLUME} -s {UNLOCK_LABEL} -w {SYSTEM_KEYCHAIN} \
+         | {tail}"
+    )
+}
+
+/// The fixed command that unlocks the volume `uuid` if it is locked.
+/// `unlockVolume` mounts it at its fstab mount point, `/nix`, by itself. The
+/// passphrase is read only when needed. It succeeds only when `diskutil`
+/// reports the volume unlocked or unlocks it, and retries for up to a minute while the
+/// volume cannot be inspected or unlocked yet, as early in a boot. The
+/// daemon runs it once per boot, so a failure leaves the volume locked,
+/// which status reports.
+pub(super) fn unlock_command(uuid: &str) -> String {
+    let unlock = with_passphrase(&format!(
+        "{DISKUTIL} apfs unlockVolume {uuid} -stdinpassphrase"
+    ));
+    format!(
+        "i=0; while [ $i -lt 30 ]; do \
+         l=$({DISKUTIL} info -plist {uuid} | {PLUTIL} -extract Locked raw -) && \
+         {{ [ \"$l\" = false ] && exit 0; [ \"$l\" = true ] && {unlock} && exit 0; }}; \
+         i=$((i + 1)); sleep 2; done; exit 1"
+    )
+}
+
+/// The unlock daemon's plist for the volume `uuid`: one fixed command, run
+/// once at boot, before login, with nothing it reads or runs writable by
+/// anyone but root.
+pub(super) fn daemon_plist(uuid: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{UNLOCK_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{SH}</string>
+		<string>-c</string>
+		<string>{}</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+"#,
+        xml_escape(&unlock_command(uuid))
+    )
+}
+
+/// The command as XML text: plist strings take `&`, `<` and `>` escaped.
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// What the unlock daemon runs or reads. Root alone must be able to change
+/// any of them, or the daemon would run what someone else wrote.
+const DAEMON_INPUTS: [&str; 6] = [
+    DAEMON_PLIST,
+    SH,
+    SECURITY,
+    DISKUTIL,
+    PLUTIL,
+    SYSTEM_KEYCHAIN,
+];
+
+/// Refuse the unlock daemon if anyone but root could change what it runs.
+fn trusted_daemon(host: &Host) -> Result<(), Refusal> {
+    for path in DAEMON_INPUTS {
+        // The plist lives under the host's root; the programs are the
+        // system's own, which tests do not fake.
+        let at = if path == DAEMON_PLIST {
+            host.at(path)
+        } else {
+            PathBuf::from(path)
+        };
+        // A link in place of the plist is refused below. The programs are
+        // checked where their links lead.
+        let meta = if path == DAEMON_PLIST {
+            at.symlink_metadata()
+        } else {
+            at.metadata()
+        };
+        let meta = match meta {
+            Ok(meta) => meta,
+            Err(_) if path != DAEMON_PLIST && !cfg!(target_os = "macos") => continue,
+            Err(e) => {
+                return Err(Refusal::Unsafe {
+                    path: path.into(),
+                    reason: format!("the unlock daemon needs it: {e}"),
+                });
+            }
+        };
+        let owner = if path == DAEMON_PLIST {
+            host.superuser
+        } else {
+            0
+        };
+        // Only what someone but root could write is unsafe. A plist setup
+        // has not made readable yet is an unfinished step, not a broken one.
+        let mode_ok = meta.mode() & 0o022 == 0;
+        if meta.file_type().is_symlink() && path == DAEMON_PLIST || meta.uid() != owner || !mode_ok
+        {
+            return Err(Refusal::Unsafe {
+                path: path.into(),
+                reason: format!(
+                    "the unlock daemon runs as root and uses it, but it is owned by uid {} \
+                     with mode {:o}",
+                    meta.uid(),
+                    meta.mode() & 0o7777
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Whether synthetic.conf creates `/nix` as an empty directory.
@@ -1224,10 +1644,16 @@ fn is_container(text: &str) -> bool {
 /// Only a volume this command made carries that record, so a same-named
 /// volume that appears otherwise is never adopted. Stopped between the two,
 /// the volume is unattributed, and setup asks for it to be deleted.
-pub(super) fn add_volume(container: &str) -> String {
+/// An encrypted volume takes its passphrase from the System keychain.
+pub(super) fn add_volume(container: &str, encrypted: bool) -> String {
+    let add = format!("{DISKUTIL} apfs addVolume {container} 'Case-sensitive APFS' {VOLUME}");
+    let add = if encrypted {
+        with_passphrase(&format!("{add} -stdinpassphrase -mountpoint /nix"))
+    } else {
+        format!("{add} -mountpoint /nix")
+    };
     format!(
-        "{DISKUTIL} apfs addVolume {container} 'Case-sensitive APFS' {VOLUME} -mountpoint /nix \
-         && u=$({DISKUTIL} info -plist {VOLUME} | /usr/bin/plutil -extract VolumeUUID raw -) \
+        "{add} && u=$({DISKUTIL} info -plist {VOLUME} | {PLUTIL} -extract VolumeUUID raw -) \
          && {{ [ -z \"$(/usr/bin/tail -c 1 {FSTAB})\" ] || echo >> {FSTAB}; }} \
          && echo \"{VOLUME_RECORD}$u\" >> {FSTAB}"
     )

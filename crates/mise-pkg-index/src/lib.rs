@@ -1,29 +1,29 @@
 //! Immutable Nix package resolutions. See the crate README for the wire format.
-//! Only verified manifests can open shards. Providers can supply a version order
-//! or follow the publisher's preferred installer record.
+//! Only a root opened against an authenticated digest can open buckets, and
+//! only a verified bucket can open shards. Providers can supply a version
+//! order or follow the publisher's preferred installer record.
 
 pub mod feed;
+pub mod tree;
 
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("invalid index manifest signature or public key")]
-    Signature,
     #[error("invalid index JSON: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("invalid or unsupported index manifest")]
-    Manifest,
-    #[error("shard absent from manifest")]
+    #[error("invalid or unsupported index root")]
+    Root,
+    #[error("invalid index bucket or entry outside its bucket")]
+    Bucket,
+    #[error("index object exceeds its size limit")]
+    TooLarge,
+    #[error("shard absent from index")]
     Missing,
-    #[error("shard SHA-256 mismatch")]
+    #[error("index object SHA-256 mismatch")]
     Digest,
-    #[error("index has no authenticated installer metadata")]
-    MissingInstallMetadata,
     #[error("invalid or ambiguous resolution in shard for {tool} on {system}")]
     InvalidShard { tool: String, system: String },
 }
@@ -97,44 +97,61 @@ impl Resolution {
     }
 }
 
-/// Unsigned generation result. Sign the exact manifest bytes outside this crate.
+/// Unsigned generation result. Sign a snapshot over the root outside this crate.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Bundle {
-    pub manifest: Vec<u8>,
+    /// The root document. Its digest is the only value a snapshot signs.
+    pub root: Vec<u8>,
+    /// Full lowercase SHA-256 hex digest to bucket bytes.
+    pub buckets: BTreeMap<String, Vec<u8>>,
     /// Full lowercase SHA-256 hex digest to shard bytes.
     pub shards: BTreeMap<String, Vec<u8>>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Document<'a> {
-    format: String,
-    #[serde(borrow)]
-    shards: Vec<Entry<'a>>,
-}
+impl Bundle {
+    pub fn root_sha256(&self) -> String {
+        digest(&self.root)
+    }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Entry<'a> {
-    #[serde(borrow)]
-    tool: Cow<'a, str>,
-    #[serde(borrow)]
-    system: Cow<'a, str>,
-    #[serde(borrow)]
-    sha256: Cow<'a, str>,
-}
-
-impl Entry<'_> {
-    fn key(&self) -> (&str, &str) {
-        (&self.tool, &self.system)
+    /// Open a shard through this bundle's own digest chain. This checks
+    /// local consistency only. It authenticates nothing.
+    pub fn shard(&self, tool: &str, system: &str) -> Result<Shard, Error> {
+        let index = Index::open(&self.root, &self.root_sha256())?;
+        let bucket = index.bucket_sha256(tool);
+        let bucket = index.open_bucket(tool, self.buckets.get(bucket).ok_or(Error::Bucket)?)?;
+        let hash = bucket.digest(tool, system)?.ok_or(Error::Missing)?;
+        bucket.open(tool, system, self.shards.get(hash).ok_or(Error::Missing)?)
     }
 }
 
-const FORMAT: &str = "mise-pkg-index-v1";
-const INSTALL_FORMAT: &str = "mise-pkg-index-v2";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    tool: String,
+    system: String,
+    sha256: String,
+}
+
+impl tree::Entry for Entry {
+    fn tool(&self) -> &str {
+        &self.tool
+    }
+
+    fn key(&self) -> (&str, &str) {
+        (&self.tool, &self.system)
+    }
+
+    fn valid(&self) -> bool {
+        valid_name(&self.tool) && valid_name(&self.system) && valid_digest(&self.sha256)
+    }
+}
+
+const FORMAT: &str = "mise-pkg-index-v3";
+/// Size limit for one shard in bytes.
+pub const SHARD_LIMIT: usize = 4 << 20;
 
 /// Installer pins from the catalog publisher. Only use records obtained through
-/// a signature-verified manifest and its digest-checked shard.
+/// a digest-checked shard below an authenticated root.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallRecord {
@@ -150,57 +167,38 @@ impl InstallRecord {
     pub fn matches_narinfo(&self, bytes: &[u8]) -> bool {
         digest(bytes) == self.narinfo_sha256
     }
-}
 
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Row {
-    Path(Resolution),
-    Install(InstallRow),
+    fn valid(&self) -> bool {
+        self.resolution.valid()
+            && valid_digest(&self.narinfo_sha256)
+            && (2..=self.resolution.store_path.len() - 2).contains(&self.max_prefix_bytes)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum InstallRow {
+enum Row {
     Preferred { preferred: InstallRecord },
     Plain(InstallRecord),
 }
 
-impl InstallRow {
+impl Row {
     fn record(&self) -> &InstallRecord {
         match self {
             Self::Preferred { preferred } => preferred,
             Self::Plain(record) => record,
         }
     }
-}
 
-impl Row {
     fn resolution(&self) -> &Resolution {
-        match self {
-            Self::Path(row) => row,
-            Self::Install(row) => &row.record().resolution,
-        }
+        &self.record().resolution
     }
 
     fn signed_preference(&self) -> Option<&InstallRecord> {
         match self {
-            Self::Install(InstallRow::Preferred { preferred }) => Some(preferred),
-            _ => None,
+            Self::Preferred { preferred } => Some(preferred),
+            Self::Plain(_) => None,
         }
-    }
-
-    fn valid(&self) -> bool {
-        self.resolution().valid()
-            && match self {
-                Self::Path(_) => true,
-                Self::Install(row) => {
-                    let record = row.record();
-                    valid_digest(&record.narinfo_sha256)
-                        && (2..=record.resolution.store_path.len() - 2)
-                            .contains(&record.max_prefix_bytes)
-                }
-            }
     }
 }
 
@@ -212,9 +210,35 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Generate byte-identical JSON for any permutation of the same unique rows.
-pub fn generate(rows: Vec<Resolution>) -> Result<Bundle, Error> {
-    encode(FORMAT, rows.into_iter().map(Row::Path))
+/// Check approved resolutions with the publisher's rules without building
+/// installer records: valid fields, one flake per attribute and version, and
+/// no duplicate tool, system, attribute, version and output.
+pub fn check_resolutions<'a>(rows: impl IntoIterator<Item = &'a Resolution>) -> Result<(), Error> {
+    let mut groups = BTreeMap::<_, Vec<&Resolution>>::new();
+    for row in rows {
+        groups
+            .entry((row.tool.as_str(), row.system.as_str()))
+            .or_default()
+            .push(row);
+    }
+    for ((tool, system), mut rows) in groups {
+        rows.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+        if rows.iter().any(|row| !row.valid()) || ambiguous(rows.iter().copied()) {
+            return Err(Error::InvalidShard {
+                tool: tool.into(),
+                system: system.into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn ambiguous<'a>(rows: impl Iterator<Item = &'a Resolution>) -> bool {
+    let rows: Vec<_> = rows.collect();
+    rows.windows(2).any(|pair| {
+        let (a, b) = (pair[0], pair[1]);
+        a.key() >= b.key() || (a.attr == b.attr && a.version == b.version && a.flake != b.flake)
+    })
 }
 
 /// Generate installer shards from publisher-verified closure metadata.
@@ -223,51 +247,46 @@ pub fn generate_install(rows: Vec<InstallRecord>) -> Result<Bundle, Error> {
 }
 
 /// Generate installer shards with at most one marked record per tool and
-/// system. The publisher supplies the preference for each record.
+/// system. The publisher supplies the preference for each record. The
+/// result is byte-identical for any permutation of the same records.
 pub fn generate_install_with_preference(
     rows: Vec<InstallRecord>,
     mut preferred: impl FnMut(&InstallRecord) -> bool,
 ) -> Result<Bundle, Error> {
-    encode(
-        INSTALL_FORMAT,
-        rows.into_iter().map(|record| {
-            Row::Install(if preferred(&record) {
-                InstallRow::Preferred { preferred: record }
-            } else {
-                InstallRow::Plain(record)
-            })
-        }),
-    )
-}
-
-fn encode(format: &str, rows: impl Iterator<Item = Row>) -> Result<Bundle, Error> {
     let mut groups = BTreeMap::new();
-    for row in rows {
+    for record in rows {
+        let row = if preferred(&record) {
+            Row::Preferred { preferred: record }
+        } else {
+            Row::Plain(record)
+        };
         let identity = row.resolution();
         groups
             .entry((identity.tool.clone(), identity.system.clone()))
             .or_insert_with(Vec::new)
             .push(row);
     }
-    let mut doc = Document {
-        format: format.into(),
-        shards: Vec::new(),
-    };
+    let mut entries = Vec::with_capacity(groups.len());
     let mut shards = BTreeMap::new();
     for ((tool, system), mut rows) in groups {
         rows.sort_unstable_by(|a, b| a.resolution().key().cmp(&b.resolution().key()));
         validate(&tool, &system, &rows)?;
         let bytes = serde_json::to_vec(&rows)?;
+        if bytes.len() > SHARD_LIMIT {
+            return Err(Error::TooLarge);
+        }
         let sha256 = digest(&bytes);
         shards.insert(sha256.clone(), bytes);
-        doc.shards.push(Entry {
-            tool: tool.into(),
-            system: system.into(),
-            sha256: sha256.into(),
+        entries.push(Entry {
+            tool,
+            system,
+            sha256,
         });
     }
+    let tree::Tree { root, buckets } = tree::encode(FORMAT, entries)?;
     Ok(Bundle {
-        manifest: serde_json::to_vec(&doc)?,
+        root,
+        buckets,
         shards,
     })
 }
@@ -279,13 +298,10 @@ fn validate(tool: &str, system: &str, rows: &[Row]) -> Result<(), Error> {
             .filter_map(Row::signed_preference)
             .nth(1)
             .is_some()
-        || rows
-            .iter()
-            .any(|r| r.resolution().tool != tool || r.resolution().system != system || !r.valid())
-        || rows.windows(2).any(|pair| {
-            let (a, b) = (pair[0].resolution(), pair[1].resolution());
-            a.key() >= b.key() || (a.attr == b.attr && a.version == b.version && a.flake != b.flake)
+        || rows.iter().any(|r| {
+            r.resolution().tool != tool || r.resolution().system != system || !r.record().valid()
         })
+        || ambiguous(rows.iter().map(Row::resolution))
     {
         return Err(Error::InvalidShard {
             tool: tool.into(),
@@ -295,95 +311,77 @@ fn validate(tool: &str, system: &str, rows: &[Row]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Signature-verified directory of immutable shards.
-pub struct Manifest(Document<'static>);
+/// An index root checked against an authenticated digest, such as the one
+/// in a verified snapshot.
+pub struct Index(tree::Root);
 
-impl Manifest {
-    /// Authenticate before parsing. The trust anchor must come from outside the index.
-    pub fn verify(
-        bytes: &[u8],
-        signature: &[u8; 64],
-        trusted_key: &[u8; 32],
-    ) -> Result<Self, Error> {
-        Ok(Document::verify(bytes, signature, trusted_key)?.into_owned())
+impl Index {
+    /// Check the size and exact bytes against `sha256` before parsing.
+    pub fn open(bytes: &[u8], sha256: &str) -> Result<Self, Error> {
+        tree::Root::open(bytes, sha256, FORMAT).map(Self)
     }
 
-    pub fn digest(&self, tool: &str, system: &str) -> Option<&str> {
-        self.0.digest(tool, system)
+    /// The digest of the bucket that must list every shard for `tool`.
+    pub fn bucket_sha256(&self, tool: &str) -> &str {
+        self.0.bucket_sha256(tool)
+    }
+
+    /// Bucket digests in bucket order, for publishers that check every object.
+    pub fn buckets(&self) -> &[String] {
+        self.0.buckets()
+    }
+
+    /// Check the bytes of `tool`'s bucket before decoding any entries.
+    pub fn open_bucket(&self, tool: &str, bytes: &[u8]) -> Result<Bucket, Error> {
+        self.open_bucket_at(tree::bucket(tool), bytes)
+    }
+
+    /// Check the bytes of bucket `index` before decoding any entries.
+    pub fn open_bucket_at(&self, index: usize, bytes: &[u8]) -> Result<Bucket, Error> {
+        Ok(Bucket {
+            index,
+            entries: self.0.open_bucket(index, bytes)?,
+        })
+    }
+}
+
+/// A verified bucket. It lists every tool and system of its tools.
+pub struct Bucket {
+    index: usize,
+    entries: Vec<Entry>,
+}
+
+impl Bucket {
+    /// The shard digest for a tool and system. `None` proves absence. A tool
+    /// that belongs to another bucket is an error, never an absence.
+    pub fn digest(&self, tool: &str, system: &str) -> Result<Option<&str>, Error> {
+        if tree::bucket(tool) != self.index {
+            return Err(Error::Bucket);
+        }
+        Ok(self
+            .entries
+            .binary_search_by(|e| (e.tool.as_str(), e.system.as_str()).cmp(&(tool, system)))
+            .ok()
+            .map(|index| self.entries[index].sha256.as_str()))
+    }
+
+    /// Every listed tool, system and shard digest, in order.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.entries
+            .iter()
+            .map(|e| (e.tool.as_str(), e.system.as_str(), e.sha256.as_str()))
     }
 
     /// Check the exact bytes against this entry before decoding any resolutions.
     pub fn open(&self, tool: &str, system: &str, bytes: &[u8]) -> Result<Shard, Error> {
-        self.0.open(tool, system, bytes)
-    }
-}
-
-impl<'a> Document<'a> {
-    // The feed client needs the directory for one lookup only. Borrow plain
-    // JSON strings and let serde allocate only when unescaping is necessary.
-    fn verify(
-        bytes: &'a [u8],
-        signature: &[u8; 64],
-        trusted_key: &[u8; 32],
-    ) -> Result<Self, Error> {
-        VerifyingKey::from_bytes(trusted_key)
-            .and_then(|key| key.verify_strict(bytes, &Signature::from_bytes(signature)))
-            .map_err(|_| Error::Signature)?;
-        let doc: Document = serde_json::from_slice(bytes)?;
-        if !matches!(doc.format.as_str(), FORMAT | INSTALL_FORMAT)
-            || doc
-                .shards
-                .windows(2)
-                .any(|pair| pair[0].key() >= pair[1].key())
-            || doc.shards.iter().any(|entry| {
-                !valid_name(&entry.tool)
-                    || !valid_name(&entry.system)
-                    || !valid_digest(&entry.sha256)
-            })
-        {
-            return Err(Error::Manifest);
+        let expected = self.digest(tool, system)?.ok_or(Error::Missing)?;
+        if bytes.len() > SHARD_LIMIT {
+            return Err(Error::TooLarge);
         }
-        Ok(doc)
-    }
-
-    fn into_owned(self) -> Manifest {
-        Manifest(Document {
-            format: self.format,
-            shards: self
-                .shards
-                .into_iter()
-                .map(|entry| Entry {
-                    tool: Cow::Owned(entry.tool.into_owned()),
-                    system: Cow::Owned(entry.system.into_owned()),
-                    sha256: Cow::Owned(entry.sha256.into_owned()),
-                })
-                .collect(),
-        })
-    }
-
-    fn digest(&self, tool: &str, system: &str) -> Option<&str> {
-        let entries = &self.shards;
-        let index = entries
-            .binary_search_by(|e| e.key().cmp(&(tool, system)))
-            .ok()?;
-        Some(&entries[index].sha256)
-    }
-
-    fn open(&self, tool: &str, system: &str, bytes: &[u8]) -> Result<Shard, Error> {
-        if self.digest(tool, system).ok_or(Error::Missing)? != digest(bytes) {
+        if digest(bytes) != expected {
             return Err(Error::Digest);
         }
-        let rows: Vec<Row> = if self.format == INSTALL_FORMAT {
-            serde_json::from_slice::<Vec<InstallRow>>(bytes)?
-                .into_iter()
-                .map(Row::Install)
-                .collect()
-        } else {
-            serde_json::from_slice::<Vec<Resolution>>(bytes)?
-                .into_iter()
-                .map(Row::Path)
-                .collect()
-        };
+        let rows: Vec<Row> = serde_json::from_slice(bytes)?;
         validate(tool, system, &rows)?;
         Ok(Shard(rows))
     }
@@ -405,43 +403,35 @@ impl Shard {
     }
 
     pub fn lookup(&self, attr: &str, version: &str, output: &str) -> Option<&Resolution> {
-        self.row(attr, version, output).map(Row::resolution)
+        self.record(attr, version, output).map(|r| &r.resolution)
     }
 
-    fn row(&self, attr: &str, version: &str, output: &str) -> Option<&Row> {
+    fn record(&self, attr: &str, version: &str, output: &str) -> Option<&InstallRecord> {
         let index = self
             .0
             .binary_search_by(|r| r.resolution().key().cmp(&(attr, version, output)))
             .ok()?;
-        Some(&self.0[index])
+        Some(self.0[index].record())
     }
 
-    /// Select the first matching root in provider order. A path-only v1 shard
-    /// cannot safely supply installer inputs, even when no versions match.
+    /// Select the first matching root in provider order.
     pub fn select_install<'a>(
         &self,
         attr: &str,
         versions: impl IntoIterator<Item = &'a str>,
         output: &str,
-    ) -> Result<Option<&InstallRecord>, Error> {
-        if matches!(self.0.first(), Some(Row::Path(_))) {
-            return Err(Error::MissingInstallMetadata);
-        }
-        Ok(versions
+    ) -> Option<&InstallRecord> {
+        versions
             .into_iter()
-            .find_map(|version| match self.row(attr, version, output) {
-                Some(Row::Install(row)) => Some(row.record()),
-                _ => None,
-            }))
+            .find_map(|version| self.record(attr, version, output))
     }
 
     /// Return the publisher's preferred installer record or the sole record.
     /// A multi-record shard without a preference returns None.
-    pub fn preferred_install(&self) -> Result<Option<&InstallRecord>, Error> {
+    pub fn preferred_install(&self) -> Option<&InstallRecord> {
         match self.0.as_slice() {
-            [Row::Install(row)] => Ok(Some(row.record())),
-            [Row::Path(_), ..] => Err(Error::MissingInstallMetadata),
-            rows => Ok(rows.iter().find_map(Row::signed_preference)),
+            [row] => Some(row.record()),
+            rows => rows.iter().find_map(Row::signed_preference),
         }
     }
 
@@ -462,42 +452,5 @@ impl Shard {
                 .map(|output| self.lookup(attr, version, output))
                 .collect()
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
-
-    #[test]
-    fn directory_borrows_plain_strings_and_checks_even_unrequested_escaped_keys() {
-        let key = SigningKey::from_bytes(&[42; 32]);
-        let public = key.verifying_key().to_bytes();
-        let hash = "ab".repeat(32);
-        let bytes = format!(
-            r#"{{"format":"mise-pkg-index-v2","shards":[
-            {{"tool":"demo","system":"linux","sha256":"{hash}"}},
-            {{"tool":"oth\u0065r","system":"linux","sha256":"{hash}"}}
-        ]}}"#
-        );
-        let signature = key.sign(bytes.as_bytes()).to_bytes();
-        let doc = Document::verify(bytes.as_bytes(), &signature, &public).unwrap();
-        let first = &doc.shards[0];
-        assert!(matches!(first.tool, Cow::Borrowed(_)));
-        assert!(matches!(first.system, Cow::Borrowed(_)));
-        assert!(matches!(first.sha256, Cow::Borrowed(_)));
-        assert_eq!(doc.digest("other", "linux"), Some(hash.as_str()));
-        assert_eq!(
-            doc.into_owned().digest("other", "linux"),
-            Some(hash.as_str())
-        );
-
-        let duplicate = bytes.replace(r"oth\u0065r", r"d\u0065mo");
-        let signature = key.sign(duplicate.as_bytes()).to_bytes();
-        assert!(matches!(
-            Document::verify(duplicate.as_bytes(), &signature, &public),
-            Err(Error::Manifest)
-        ));
     }
 }

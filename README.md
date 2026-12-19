@@ -87,6 +87,18 @@ of a Nix installation, such as `/nix/var/nix/db`, a daemon socket or a
 and mise-pkg-nix-build runs this check before writing to a store under
 `/nix`, so mise-pkg never writes into or takes over a store that Nix manages.
 
+A build that writes its output in place in the system store, as an
+unsandboxed one does, first takes `SystemStore::claim(store_path)`. The claim
+is a locked marker in `/nix/.mise-pkg-state-store/claims-v1`, never in the
+store. Taking or releasing one waits for installations into the store to
+finish, as GC does. While it lasts, every installation and import refuses
+that path, so nothing can reuse or publish a half-written output, and GC
+refuses to plan. `Claim::release` removes whatever is left at the path, so
+move a finished output out first, then import it. If a holder crashes, the
+next claim finishes its stale claim: it removes what the build left only if
+the claim was confirmed, which happens only after the path was found empty.
+So a crash while a claim was being taken never costs an existing object.
+
 Setup needs root once. `mise_pkg_store::system::plan(Action::Setup)` and
 `plan(Action::Teardown)` only inspect the host and return an ordered list of
 steps. Each step is one root command, a program with literal arguments and
@@ -111,7 +123,9 @@ Without a terminal to ask on, setup and teardown refuse unless given
 `--yes`.
 
 On Linux, setup creates `/nix` owned by root, the marker, and `/nix/store`
-owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
+and its state directory `/nix/.mise-pkg-state-store` owned by the user with
+mode 0700. The state directory holds fingerprints that let a reuse skip
+hashing an unchanged object again; without it every reuse hashes in full. macOS keeps `/` read-only, so setup:
 
 1. adds `LABEL=mise-pkg-nix /nix apfs rw,nobrowse` to `/etc/fstab`, so the
    volume mounts at `/nix` at boot and stays hidden from the Finder. This
@@ -125,8 +139,8 @@ owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
    container, mounts it at `/nix`, and enables ownership on it;
 4. turns off Spotlight indexing with `mdutil -i off` and
    `/nix/.metadata_never_index`;
-5. makes `/nix` root's, writes the marker and creates `/nix/store` for the
-   user.
+5. makes `/nix` root's, writes the marker and creates `/nix/store` and
+   `/nix/.mise-pkg-state-store` for the user.
 
 Teardown deletes only what that entry or the marker attributes to mise-pkg:
 the `mise-pkg-nix` volume, the `nix` line in `/etc/synthetic.conf` and then
@@ -135,12 +149,36 @@ only if it is missing when that step runs, and then writes a comment in
 fstab saying it did. Teardown removes the line only if that comment is
 there, so a `nix` line that someone else added stays. The empty `/nix` mount point disappears at the next reboot.
 
-With FileVault on, or when `fdesetup isactive` gives no answer, setup will
-not create the volume: an unencrypted volume would sit outside FileVault's
-protection, and an encrypted one needs an unlock at every boot that
-mise-pkg does not install yet. A volume that setup created is still checked
-and repaired. Setup refuses a `mise-pkg-nix` volume that neither its fstab
-entry nor its marker attributes to it, rather than adopting it.
+With FileVault on, setup creates the volume encrypted, so the store stays
+inside FileVault's protection:
+
+- It stores a random 256-bit passphrase in the System keychain as
+  `dev.jdx.mise-pkg.nix-volume`, readable without a prompt only by
+  `/usr/sbin/diskutil` and `/usr/bin/security`. The passphrase reaches those
+  commands through standard input. No plan, command line or message shows it.
+- It creates the volume with that passphrase, then installs the LaunchDaemon
+  `dev.jdx.mise-pkg.nix-volume` (root:wheel, 0644). At boot, before login,
+  the daemon runs one fixed command: if `diskutil info` reports the volume
+  locked, it pipes the passphrase from the keychain to
+  `diskutil apfs unlockVolume <uuid> -stdinpassphrase`, which also mounts
+  it at `/nix`. If it reports it unlocked, it does nothing. While the volume
+  cannot be inspected or unlocked yet, it retries for up to a minute, then
+  fails, and status reports the volume locked. Only the volume's validated
+  UUID varies.
+- Status reports a locked volume, and reports the store broken when the plist
+  or anything the daemon runs or reads could be changed by someone but root.
+  Teardown removes the daemon, then the volume, then the keychain item.
+
+The tradeoff: root, and so any administrator of the Mac through `sudo`, can
+read the passphrase and unlock the store. At rest the store is as protected
+as the System keychain, which FileVault encrypts. It is not protected from
+the Mac's administrators. There is no unencrypted option while FileVault is
+on. When `fdesetup isactive` gives no answer, setup creates no volume.
+
+A volume that setup created is still checked and repaired. Setup refuses a
+`mise-pkg-nix` volume that neither its fstab entry nor its marker attributes
+to it, rather than adopting it, and an encrypted one whose passphrase is not
+in the keychain.
 
 Before each step, running a plan inspects the host and plans again. It stops
 without running anything more if an earlier step was undone or the step's
