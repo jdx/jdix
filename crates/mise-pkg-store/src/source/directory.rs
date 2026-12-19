@@ -45,9 +45,9 @@ fn capture(
     empty_dirs: &BTreeSet<PathBuf>,
     link_bytes: usize,
 ) -> io::Result<Vec<u8>> {
-    let dir = File::from(open(root, READ | OFlags::DIRECTORY, Mode::empty())?);
+    let mut dir = File::from(open(root, READ | OFlags::DIRECTORY, Mode::empty())?);
     let mut snapshot = Snapshot::new(empty_dirs, link_bytes)?;
-    snapshot.directory(&dir, Path::new(""), 0, &mut include)?;
+    snapshot.directory(&mut dir, Path::new(""), 0, &mut include)?;
     Ok(snapshot.out.bytes)
 }
 
@@ -100,13 +100,13 @@ struct Snapshot<'a> {
 impl Snapshot<'_> {
     fn directory(
         &mut self,
-        dir: &File,
+        dir: &mut File,
         path: &Path,
         depth: usize,
         include: &mut impl FnMut(&Path) -> bool,
     ) -> io::Result<()> {
         let mut names = Vec::new();
-        for item in Dir::read_from(dir)? {
+        for item in Dir::read_from(&*dir)? {
             let item = item?;
             let raw = item.file_name().to_bytes();
             if matches!(raw, b"." | b"..") {
@@ -135,20 +135,28 @@ impl Snapshot<'_> {
             let name = OsStr::from_bytes(&raw);
             let child = path.join(name);
             self.tokens(&[b"entry", b"(", b"name", &raw, b"node"])?;
-            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let stat = statat(&*dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
             match FileType::from_raw_mode(stat.st_mode) {
                 _ if self.empty_dirs.contains(&child) => {
                     self.tokens(&[b"(", b"type", b"directory", b")"])?;
                 }
                 FileType::Directory => {
-                    let sub =
-                        File::from(openat(dir, name, READ | OFlags::DIRECTORY, Mode::empty())?);
-                    self.directory(&sub, &child, depth + 1, include)?;
+                    let sub = File::from(openat(
+                        &*dir,
+                        name,
+                        READ | OFlags::DIRECTORY,
+                        Mode::empty(),
+                    )?);
+                    // Hold only the directory being captured, whatever
+                    // the depth.
+                    crate::dirs::within(dir, sub, |sub| {
+                        self.directory(sub, &child, depth + 1, include)
+                    })?;
                 }
                 FileType::RegularFile => {
                     // A concurrent swap to a FIFO must not block the caller.
                     let file = File::from(openat(
-                        dir,
+                        &*dir,
                         name,
                         READ | OFlags::NONBLOCK | OFlags::NOCTTY,
                         Mode::empty(),
@@ -156,7 +164,7 @@ impl Snapshot<'_> {
                     self.regular(file)?;
                 }
                 FileType::Symlink => {
-                    let target = readlinkat(dir, name, Vec::new())?;
+                    let target = readlinkat(&*dir, name, Vec::new())?;
                     let target = target.as_bytes();
                     if target.is_empty() || target.len() > MAX_PATH {
                         return Err(invalid("invalid symlink target"));
@@ -221,5 +229,18 @@ mod tests {
         assert!(all(6).is_ok());
         assert!(all(5).unwrap_err().to_string().contains("link targets"));
         assert!(capture(root, |path| path != Path::new("a"), &BTreeSet::new(), 3).is_ok());
+    }
+
+    // A NAR allows 64 levels. Fewer descriptors than levels still suffice.
+    #[test]
+    fn captures_deep_trees_with_few_descriptors() {
+        if !crate::dirs::with_descriptor_limit(32) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let deepest = crate::dirs::nest(dir.path(), 60);
+        std::fs::write(deepest.join("bottom"), "found").unwrap();
+        let nar = nar_from_directory(dir.path(), |_| true).unwrap();
+        assert!(nar.windows(6).any(|w| w == b"bottom"));
     }
 }
