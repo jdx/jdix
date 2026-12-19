@@ -20,7 +20,7 @@ pub(in crate::sources::fetch) struct LocalCommit {
     /// The full reference name, when the commit was selected by one.
     pub reference: Option<String>,
     pub last_modified: u64,
-    /// `None` in a shallow repository.
+    /// `None` in a shallow repository or when not asked for.
     pub rev_count: Option<u64>,
 }
 
@@ -39,10 +39,12 @@ fn git_error(label: &str, err: impl std::fmt::Display) -> BuildError {
     BuildError::Invalid(format!("{label}: reading the Git repository: {err}"))
 }
 
-/// Read a commit, its tree and history from the repository at `path`.
+/// Read a commit and its tree from the repository at `path`. With
+/// `history`, also count the commits it reaches for `revCount`.
 pub(in crate::sources::fetch) fn read(
     path: &Path,
     selector: Selector<'_>,
+    history: bool,
     limits: TarballLimits,
     label: &str,
 ) -> Result<LocalCommit, BuildError> {
@@ -159,7 +161,7 @@ pub(in crate::sources::fetch) fn read(
     }
     drop(objects);
 
-    let rev_count = if repo.is_shallow().map_err(|err| git_error(label, err))? {
+    let rev_count = if !history || repo.is_shallow().map_err(|err| git_error(label, err))? {
         None
     } else {
         Some(count_history(id, &find, label)?)
@@ -221,7 +223,7 @@ fn load_tree(
         .filter_map(|(_, node)| match node {
             Node::Directory(id) => Some((id, true)),
             Node::Regular(id, _) | Node::Symlink(id) => Some((id, false)),
-            Node::Submodule => None,
+            Node::Submodule(_) => None,
         })
         .collect();
     objects.insert(kind, data);
@@ -300,10 +302,8 @@ fn flatten(
             Node::Symlink(blob) => {
                 out.insert(prefix.clone(), Tracked::Symlink(blob));
             }
-            Node::Submodule => {
-                // The tree records the gitlink's commit, which tree::entries
-                // does not keep. Compare its presence only.
-                out.insert(prefix.clone(), Tracked::Gitlink([0; 20]));
+            Node::Submodule(commit) => {
+                out.insert(prefix.clone(), Tracked::Gitlink(commit));
             }
         }
         prefix.truncate(start);
@@ -330,7 +330,7 @@ fn dirty(
         let path: &[u8] = entry.path(index).as_ref();
         let id = oid(entry.id);
         let tracked = match entry.mode {
-            gix::index::entry::Mode::COMMIT => Tracked::Gitlink([0; 20]),
+            gix::index::entry::Mode::COMMIT => Tracked::Gitlink(id),
             gix::index::entry::Mode::SYMLINK => Tracked::Symlink(id),
             gix::index::entry::Mode::FILE_EXECUTABLE => Tracked::Regular(id, true),
             gix::index::entry::Mode::FILE => Tracked::Regular(id, false),
@@ -348,6 +348,7 @@ fn dirty(
             return Ok(true);
         };
         let matches = match *tracked {
+            // The submodule's own worktree is not compared.
             Tracked::Gitlink(_) => true,
             Tracked::Symlink(id) => {
                 meta.file_type().is_symlink() && {
@@ -358,9 +359,13 @@ fn dirty(
             }
             Tracked::Regular(id, executable) => {
                 use std::os::unix::fs::PermissionsExt;
+                let Some((Kind::Blob, blob)) = objects.get(&id) else {
+                    return Err(invalid("git pack is missing a blob object"));
+                };
                 meta.file_type().is_file()
                     && (meta.permissions().mode() & 0o100 != 0) == executable
-                    && object_id(Kind::Blob, &std::fs::read(&file)?) == id
+                    && meta.len() == blob.len() as u64
+                    && same_contents(&file, blob)?
             }
         };
         if !matches {
@@ -368,4 +373,25 @@ fn dirty(
         }
     }
     Ok(false)
+}
+
+// Compare a file with a committed blob in bounded reads, so a file that
+// grew is never read whole.
+fn same_contents(file: &Path, blob: &[u8]) -> io::Result<bool> {
+    use std::io::Read;
+    let mut reader = std::fs::File::open(file)?.take(blob.len() as u64 + 1);
+    let mut buf = vec![0; (64 << 10).min(blob.len() + 1)];
+    let mut offset = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => return Ok(offset == blob.len()),
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if blob.get(offset..offset + n) != Some(&buf[..n]) {
+            return Ok(false);
+        }
+        offset += n;
+    }
 }

@@ -1145,7 +1145,7 @@ fn git_source<R: Read>(
             (None, Some(name)) => git::local::Selector::Reference(name),
             (None, None) => git::local::Selector::Head,
         };
-        let commit = git::local::read(Path::new(path), selector, limits, label)?;
+        let commit = git::local::read(Path::new(path), selector, !shallow, limits, label)?;
         if named.is_none()
             && let Some(reference) = commit.reference
         {
@@ -1153,7 +1153,7 @@ fn git_source<R: Read>(
         }
         locked.insert("lastModified".into(), commit.last_modified.into());
         locked.insert("rev".into(), commit.rev.into());
-        if let Some(count) = commit.rev_count.filter(|_| !shallow) {
+        if let Some(count) = commit.rev_count {
             locked.insert("revCount".into(), count.into());
         }
         (commit.archive, commit.nar_hash)
@@ -1283,9 +1283,11 @@ fn fetch_locked_source<R: Read>(
             let url = text(locked, "url", label)?;
             let rev = text(locked, "rev", label)?;
             if let Some(path) = url.strip_prefix("file://") {
+                // The lock already records revCount.
                 let commit = git::local::read(
                     Path::new(path),
                     git::local::Selector::Rev(rev),
+                    false,
                     limits,
                     label,
                 )?;

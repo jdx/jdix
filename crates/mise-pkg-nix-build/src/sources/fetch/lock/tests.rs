@@ -987,3 +987,100 @@ fn a_url_nar_hash_pins_a_tarball() {
         .unwrap_err();
     assert!(matches!(err, BuildError::Invalid(_)), "{err}");
 }
+
+#[test]
+fn a_local_git_input_compares_staged_gitlinks_and_counts_history_only_when_needed() {
+    use gix::objs::tree::{Entry, EntryKind};
+    let repo = GitRepo::new();
+    let path = repo.path();
+    let git = gix::open_opts(&path, gix::open::Options::isolated()).unwrap();
+    let blob = git.write_blob(LEAF).unwrap().detach();
+    std::fs::write(path.join("flake.nix"), LEAF).unwrap();
+    std::fs::create_dir(path.join("sub")).unwrap();
+    let tree_with = |link: &str| {
+        let mut entries = vec![
+            Entry {
+                mode: EntryKind::Blob.into(),
+                filename: "flake.nix".into(),
+                oid: blob,
+            },
+            Entry {
+                mode: EntryKind::Commit.into(),
+                filename: "sub".into(),
+                oid: gix::ObjectId::from_hex(link.as_bytes()).unwrap(),
+            },
+        ];
+        entries.sort();
+        git.write_object(gix::objs::Tree { entries })
+            .unwrap()
+            .detach()
+    };
+    let stage = |tree: &gix::ObjectId| {
+        git.index_from_tree(tree)
+            .unwrap()
+            .write(Default::default())
+            .unwrap();
+    };
+    let tree = tree_with(REV_A);
+    let signature = gix::actor::SignatureRef {
+        name: "T".into(),
+        email: "t@example.com".into(),
+        time: "1797707685 +0000",
+    };
+    // The parent is not in the repository, as after a partial copy.
+    let commit = gix::objs::Commit {
+        tree,
+        parents: [gix::ObjectId::from_hex(REV_B.as_bytes()).unwrap()]
+            .into_iter()
+            .collect(),
+        author: signature.to_owned().unwrap(),
+        committer: signature.to_owned().unwrap(),
+        encoding: None,
+        message: "commit".into(),
+        extra_headers: Vec::new(),
+    };
+    let id = git.write_object(&commit).unwrap().detach();
+    std::fs::write(path.join(".git").join(repo.head_ref()), format!("{id}\n")).unwrap();
+    stage(&tree);
+    let url = format!("git+file://{}", path.display());
+    let flake = |query: &str| {
+        format!(
+            r#"{{ inputs.dep = {{ url = "{url}{query}"; flake = false; }}; outputs = _: {{ }}; }}"#
+        )
+    };
+
+    // revCount needs the whole history; a shallow input does not.
+    let err = FlakeLocker::new(&flake(""), None)
+        .resolve(offline)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("reading the Git repository"),
+        "{err}"
+    );
+    let shallow = flake("?shallow=1");
+    let outcome = FlakeLocker::new(&shallow, None).resolve(offline).unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    assert_eq!(lock["nodes"]["dep"]["locked"].get("revCount"), None);
+    assert_eq!(lock["nodes"]["dep"]["locked"]["shallow"], true);
+
+    // A staged submodule commit makes the tree dirty.
+    stage(&tree_with(REV_C));
+    let err = FlakeLocker::new(&shallow, None)
+        .resolve(offline)
+        .unwrap_err();
+    assert!(err.to_string().contains("dirty"), "{err}");
+    stage(&tree);
+
+    // So do a changed file of the same size and a file that grew.
+    let mut changed = LEAF.to_vec();
+    changed[0] = b'#';
+    for contents in [changed, [LEAF, b"# more\n"].concat()] {
+        std::fs::write(path.join("flake.nix"), contents).unwrap();
+        let err = FlakeLocker::new(&shallow, None)
+            .resolve(offline)
+            .unwrap_err();
+        assert!(err.to_string().contains("dirty"), "{err}");
+    }
+    std::fs::write(path.join("flake.nix"), LEAF).unwrap();
+    FlakeLocker::new(&shallow, None).resolve(offline).unwrap();
+}
