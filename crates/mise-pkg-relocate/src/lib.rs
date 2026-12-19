@@ -50,10 +50,55 @@ pub mod fuzzing {
         let paths = Paths::new(prefix, closure)?;
         binary::rewrite(bytes, &paths, &mut Report::default())
     }
+
+    /// The paths for a relocation into `prefix`, or for renaming the store
+    /// directory to it when `rename`.
+    fn paths(prefix: &Path, closure: &[StoreObject], rename: bool) -> io::Result<Paths> {
+        if rename {
+            Paths::store(prefix, closure)
+        } else {
+            Paths::new(prefix, closure)
+        }
+    }
+
+    /// Rewrite store references in a zsh wordcode dump (`.zwc`) in place,
+    /// whatever its leading bytes, as relocation does once it recognizes
+    /// one. Returns whether any changed, or `None` if it is not a dump.
+    pub fn zsh_wordcode(
+        prefix: &Path,
+        closure: &[StoreObject],
+        rename: bool,
+        bytes: &mut [u8],
+    ) -> io::Result<Option<bool>> {
+        let paths = paths(prefix, closure, rename)?;
+        binary::zsh::rewrite(bytes, |text| paths.rewrite(text))
+    }
+
+    /// A dump's bytes with zsh's tokens read back as text, and the same
+    /// rewritten as a whole by the plain reference scan: what a rewrite of
+    /// every reference in the dump must give.
+    pub fn zsh_detokenized(
+        prefix: &Path,
+        closure: &[StoreObject],
+        rename: bool,
+        bytes: &[u8],
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let paths = paths(prefix, closure, rename)?;
+        let text = binary::zsh::detokenized(bytes);
+        let mut rewritten = text.clone();
+        paths.rewrite(&mut rewritten)?;
+        Ok((text, rewritten))
+    }
+
+    /// The ranges of a zsh wordcode dump that no rewrite may change: its
+    /// preludes, header words and instructions.
+    pub fn zsh_instructions(bytes: &[u8]) -> io::Result<Vec<std::ops::Range<usize>>> {
+        binary::zsh::instructions(bytes)
+    }
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 12;
+pub const TRANSFORM_VERSION: u32 = 13;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,6 +132,8 @@ pub struct Report {
     pub python_source_hashes_changed: usize,
     pub macho_files_signed: usize,
     pub archives_changed: usize,
+    /// zsh wordcode (`.zwc`) from `zcompile`.
+    pub zsh_wordcode_changed: usize,
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.

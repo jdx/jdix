@@ -16,6 +16,7 @@ mod support;
 mod sync;
 mod terminfo;
 mod universal;
+mod zsh;
 
 use crate::{
     Report, StoreObject, TRANSFORM_VERSION, binary, paths::Paths, relocate, relocate_trees,

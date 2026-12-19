@@ -1,5 +1,6 @@
 mod archive;
 pub(crate) mod python;
+pub(crate) mod zsh;
 
 use crate::{
     Report, invalid,
@@ -40,6 +41,11 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
         }
         report.python_bytecode_changed += 1;
         return Ok(false);
+    }
+    if zsh::is_wordcode(bytes)
+        && let Some(sign) = wordcode(bytes, paths, archive_in(bytes)?, report)?
+    {
+        return Ok(sign);
     }
     if !paths.rewrite(bytes)? {
         return Ok(false);
@@ -183,6 +189,11 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
             Err(_) => {}
         }
     }
+    if zsh::is_wordcode(bytes)
+        && let Some(sign) = wordcode(bytes, paths, archive, report)?
+    {
+        return Ok(sign);
+    }
     if !paths.rewrite(bytes)? && !walked {
         return Ok(false);
     }
@@ -199,6 +210,29 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         report,
     )?;
     Ok(false)
+}
+
+/// Rewrite a zsh wordcode dump, or `None` if the file is not one, to be
+/// read as any other file. A dump can also be a prefixed ZIP, `archive`,
+/// read from the original bytes, whose checksums a change would leave
+/// stale, so it is refused if anything changed.
+fn wordcode(
+    bytes: &mut [u8],
+    paths: &Paths,
+    archive: Option<&'static str>,
+    report: &mut Report,
+) -> io::Result<Option<bool>> {
+    match zsh::rewrite(bytes, |text| paths.rewrite(text))? {
+        None => Ok(None),
+        Some(false) => Ok(Some(false)),
+        Some(true) => {
+            if let Some(kind) = archive {
+                return Err(stale_archive(kind));
+            }
+            report.zsh_wordcode_changed += 1;
+            Ok(Some(false))
+        }
+    }
 }
 
 /// [checksummed_archive] of a file read whole.
