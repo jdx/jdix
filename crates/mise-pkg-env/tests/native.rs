@@ -115,7 +115,7 @@ fn pkg_config_links_a_private_library_with_its_runtime_path() {
     fs::write(
         dev.join("lib/pkgconfig/fixture-native.pc"),
         format!(
-            "libdir={}/lib\nincludedir=${{pcfiledir}}/../../include\n\
+            "prefix={0}\nlibdir={0}/lib\nincludedir=${{pcfiledir}}/../../include\n\
              Name: fixture-native\nDescription: fixture\nVersion: 1\n\
              Libs: -L${{libdir}} -lfixture_native\nCflags: -I${{includedir}}\n",
             runtime.display()
@@ -148,7 +148,7 @@ fn pkg_config_links_a_private_library_with_its_runtime_path() {
         .arg(runtime.join("lib").join(filename)));
 
     let package = from_output_roots([&dev, &runtime]).unwrap();
-    let overlay = work.join("overlay");
+    let overlay = work.join("pc");
     let package = pkg_config_overlay(&package, &overlay).unwrap();
     assert_eq!(package.pkg_config_dirs, std::slice::from_ref(&overlay));
     let overrides = activation(&[package], &Default::default()).unwrap();
@@ -157,6 +157,15 @@ fn pkg_config_links_a_private_library_with_its_runtime_path() {
             .envs(&overrides)
             .args(["--cflags", "--libs", "fixture-native"]));
     let flags = String::from_utf8(probe.stdout).unwrap();
+    // Some pkg-config builds redefine the prefix from the file's location
+    // by default. The overlay's absolute paths must survive that.
+    let redefined = run(tool("pkg-config").envs(&overrides).args([
+        "--define-prefix",
+        "--cflags",
+        "--libs",
+        "fixture-native",
+    ]));
+    assert_eq!(String::from_utf8(redefined.stdout).unwrap(), flags);
     assert!(
         flags.contains(&format!("-Wl,-rpath,{}/lib", runtime.display())),
         "{flags}"

@@ -33,6 +33,12 @@ const MAX_PC_FILE: u64 = 1 << 20;
 /// The runtime path is absolute, so the installed outputs must stay where
 /// they are. Write the overlay after the outputs reach their final location.
 ///
+/// `dest` must not be named `pkgconfig`. pkg-config and pkgconf with
+/// `--define-prefix`, the default in some builds such as conda-forge's,
+/// recompute `prefix` from the location of a file in a `pkgconfig`
+/// directory and rewrite variables that started with the old value. In the
+/// overlay that location is no installation prefix at all.
+///
 /// `dest` must not exist and its parent must. On success the directory and
 /// its files are read-only. Returns `env` with `dest` as its only pkg-config
 /// directory, or with none if the group has no `.pc` files. Symbolic links
@@ -42,6 +48,9 @@ pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<P
     let dirs = crate::directories(std::slice::from_ref(env), |p| &p.pkg_config_dirs)?;
     if !dest.is_absolute() {
         return Err(invalid(dest, "expected an absolute overlay directory"));
+    }
+    if dest.file_name().is_some_and(|name| name == "pkgconfig") {
+        return Err(invalid(dest, "an overlay directory named pkgconfig"));
     }
     fs::DirBuilder::new().mode(0o700).create(dest)?;
     let mut names = HashSet::new();

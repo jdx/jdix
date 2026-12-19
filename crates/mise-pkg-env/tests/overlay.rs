@@ -98,6 +98,8 @@ fn links_outside_the_output_and_relative_paths_are_refused() {
     };
     assert!(pkg_config_overlay(&env, &root.join("overlay")).is_err());
     assert!(pkg_config_overlay(&PackageEnvironment::default(), Path::new("relative")).is_err());
+    assert!(pkg_config_overlay(&PackageEnvironment::default(), &root.join("pkgconfig")).is_err());
+    assert!(!root.join("pkgconfig").exists());
     let relative = PackageEnvironment {
         pkg_config_dirs: vec!["relative".into()],
         ..Default::default()
