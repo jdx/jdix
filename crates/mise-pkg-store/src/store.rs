@@ -8,6 +8,7 @@ use crate::{
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -112,6 +113,7 @@ fn install_recursive_nar(
         store,
         dependencies: HashSet::new(),
         verbatim,
+        fingerprinted: false,
     };
     let expected = (nar.len() as u64, nar_hash.as_str());
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
@@ -169,6 +171,7 @@ pub(crate) fn import_verbatim<R: Read>(
         store,
         dependencies: HashSet::new(),
         verbatim: true,
+        fingerprinted: false,
     };
     let open = || Ok(BufReader::new(nar));
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), open)?;
@@ -396,6 +399,36 @@ impl Client {
             .iter()
             .map(|record| (record.object.store_path.as_str(), record))
             .collect();
+        // Check every verbatim object's fingerprint at once, on shared
+        // threads, rather than each in turn below. The answers are used only
+        // when every object is present and matched. Then no fetch runs
+        // between this check and the reuse it allows, and the check is as
+        // recent as one made in turn. Otherwise each is checked in turn.
+        let fingerprinted: HashSet<&str> = if verbatim
+            && objects.iter().all(|record| {
+                let name = &record.object.store_path[PREFIX.len()..];
+                !missing.contains(name) && store.join(name).symlink_metadata().is_ok()
+            }) {
+            let keys: Vec<_> = objects
+                .iter()
+                .map(|record| {
+                    let object = &record.object;
+                    let name = OsStr::new(&object.store_path[PREFIX.len()..]);
+                    (name, object.nar_size, object.nar_hash.as_str())
+                })
+                .collect();
+            let matched = fingerprint::matched(&store, &keys);
+            if matched.iter().all(|matched| *matched) {
+                objects
+                    .iter()
+                    .map(|record| record.object.store_path.as_str())
+                    .collect()
+            } else {
+                HashSet::new()
+            }
+        } else {
+            HashSet::new()
+        };
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
         let mut transfer_budget = MAX_CLOSURE_SIZE;
@@ -422,6 +455,7 @@ impl Client {
                     .map(|r| &r[PREFIX.len()..])
                     .collect(),
                 verbatim,
+                fingerprinted: fingerprinted.contains(object.store_path.as_str()),
             };
             let local = |source| Error::Store {
                 path: object.store_path.clone(),
@@ -768,7 +802,9 @@ fn install_archive<R: Read>(
     let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
     match path.symlink_metadata() {
         // Prefixes never link a verbatim object, so its fingerprint covers
-        // every link to its files.
+        // every link to its files. One that matched before the walk is
+        // reused at once.
+        Ok(_) if links.verbatim && links.fingerprinted => return Ok(Publication::Reused),
         Ok(_) if links.verbatim => {
             return fingerprint::verify(links.store, path, (nar_size, nar_hash), || verify(path))
                 .map(|()| Publication::Reused);
@@ -963,6 +999,7 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
             .collect(),
         // The system store keeps every link as signed.
         verbatim: crate::system::is_system_store(store),
+        fingerprinted: false,
     };
     let path = store.join(&object.store_path[PREFIX.len()..]);
     verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)
