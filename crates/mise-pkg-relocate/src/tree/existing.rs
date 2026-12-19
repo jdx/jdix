@@ -8,18 +8,28 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::thread;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Existing {
     mount: u64,
+    // The first host label seen. A label cannot be authenticated, so the
+    // tree is not reused, but every byte is still compared first: a
+    // difference is an edit, not a limit of the host.
+    labels: Arc<Labels>,
 }
+
+type Labels = OnceLock<&'static str>;
 
 impl Existing {
     pub(crate) fn open(prefix: &Path, paths: &Paths) -> io::Result<Self> {
         super::check_prefix(prefix)?;
+        let labels = Arc::new(Labels::new());
         let target = Self {
-            mount: checked_mount(prefix)?,
+            mount: checked_mount(prefix, &labels)?,
+            labels,
         };
         target.directory_mode(prefix, 0o700)?;
         names(
@@ -29,7 +39,15 @@ impl Existing {
         Ok(target)
     }
 
-    fn metadata(self, path: &Path) -> io::Result<fs::Metadata> {
+    /// After the whole tree matched: whether a host label prevents reuse.
+    pub(crate) fn finish(&self) -> io::Result<()> {
+        match self.labels.get() {
+            Some(label) => Err(unsupported(*label)),
+            None => Ok(()),
+        }
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
         let meta = self.linked_metadata(path)?;
         if !meta.is_dir() && meta.nlink() != 1 {
             return Err(mismatch(path));
@@ -38,20 +56,22 @@ impl Existing {
     }
 
     // Like [Self::metadata], with any number of links.
-    fn linked_metadata(self, path: &Path) -> io::Result<fs::Metadata> {
+    fn linked_metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
         let meta = path.symlink_metadata()?;
-        if meta.uid() != rustix::process::geteuid().as_raw() || checked_mount(path)? != self.mount {
+        if meta.uid() != rustix::process::geteuid().as_raw()
+            || checked_mount(path, &self.labels)? != self.mount
+        {
             return Err(mismatch(path));
         }
         Ok(meta)
     }
 
     /// A directory of a published object, which [super::seal] left read-only.
-    pub(super) fn directory(self, path: &Path) -> io::Result<()> {
+    pub(super) fn directory(&self, path: &Path) -> io::Result<()> {
         self.directory_mode(path, 0o555)
     }
 
-    fn directory_mode(self, path: &Path, mode: u32) -> io::Result<()> {
+    fn directory_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
         let meta = self.metadata(path)?;
         if !meta.is_dir() || meta.mode() & 0o7777 != mode {
             return Err(mismatch(path));
@@ -59,7 +79,7 @@ impl Existing {
         Ok(())
     }
 
-    pub(super) fn link(self, path: &Path, target: &Path) -> io::Result<()> {
+    pub(super) fn link(&self, path: &Path, target: &Path) -> io::Result<()> {
         if !self.metadata(path)?.is_symlink()
             || fs::read_link(path)?.as_os_str() != target.as_os_str()
         {
@@ -72,7 +92,7 @@ impl Existing {
     /// inode as its input: an unchanged store file a prefix hard-linked.
     /// Its bytes are compared either way.
     pub(super) fn file(
-        self,
+        &self,
         input: &Path,
         path: &Path,
         mode: u32,
@@ -109,6 +129,187 @@ impl Existing {
     }
 }
 
+/// Byte-for-byte comparisons of existing files with their expected bytes,
+/// run on a bounded set of threads while the walk goes on. Comparisons are
+/// numbered in walk order, and [Checks::finish] reports the failure that
+/// comes first in that order: the one a walk comparing each file in turn
+/// reports, whichever thread finishes first.
+pub(crate) struct Checks {
+    shared: Arc<Shared>,
+    jobs: Option<mpsc::Sender<Job>>,
+    workers: Vec<thread::JoinHandle<()>>,
+    next: usize,
+}
+
+struct Shared {
+    /// Expected bytes queued or being compared.
+    queued: Mutex<usize>,
+    room: Condvar,
+    /// The first failure in walk order so far, by its number.
+    failed: Mutex<Option<(usize, io::Error)>>,
+}
+
+struct Job {
+    at: usize,
+    existing: Existing,
+    input: PathBuf,
+    path: PathBuf,
+    mode: u32,
+    expected: Vec<u8>,
+}
+
+/// At most this many threads compare files.
+const CHECK_THREADS: usize = 8;
+/// At most this many expected bytes wait for comparison, unless one file
+/// alone is larger.
+const QUEUED_BYTES: usize = 256 << 20;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn failed_before(&self, at: usize) -> bool {
+        lock(&self.failed)
+            .as_ref()
+            .is_some_and(|(first, _)| *first < at)
+    }
+
+    fn fail(&self, at: usize, error: io::Error) {
+        let mut failed = lock(&self.failed);
+        if failed.as_ref().is_none_or(|(first, _)| at < *first) {
+            *failed = Some((at, error));
+        }
+    }
+}
+
+/// Returns a job's bytes to the queue's budget, even if comparing panicked.
+struct Release<'a>(&'a Shared, usize);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.queued) -= self.1;
+        self.0.room.notify_all();
+    }
+}
+
+impl Checks {
+    pub(crate) fn new() -> Self {
+        let threads = thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(CHECK_THREADS);
+        let shared = Arc::new(Shared {
+            queued: Mutex::new(0),
+            room: Condvar::new(),
+            failed: Mutex::new(None),
+        });
+        let (jobs, receiver) = mpsc::channel::<Job>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        let workers = (0..threads)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                let receiver = Arc::clone(&receiver);
+                thread::spawn(move || {
+                    loop {
+                        // Hold the receiver only while waiting for a job.
+                        let job = lock(&receiver).recv();
+                        let Ok(job) = job else { break };
+                        let _release = Release(&shared, job.expected.len());
+                        // A later file cannot change which failure is first.
+                        if shared.failed_before(job.at) {
+                            continue;
+                        }
+                        let compared =
+                            job.existing
+                                .file(&job.input, &job.path, job.mode, &job.expected);
+                        if let Err(error) = compared {
+                            shared.fail(job.at, error);
+                        }
+                    }
+                })
+            })
+            .collect();
+        Self {
+            shared,
+            jobs: Some(jobs),
+            workers,
+            next: 0,
+        }
+    }
+
+    /// Queue a comparison of the existing file at `path` with `expected`,
+    /// as [Existing::file] does. Once a queued comparison has failed, this
+    /// returns an error to stop the walk, and [Self::finish] reports the
+    /// failure.
+    pub(crate) fn file(
+        &mut self,
+        existing: Existing,
+        input: &Path,
+        path: &Path,
+        mode: u32,
+        expected: Vec<u8>,
+    ) -> io::Result<()> {
+        if lock(&self.shared.failed).is_some() {
+            return Err(io::Error::other("an existing file did not match"));
+        }
+        let len = expected.len();
+        let mut queued = lock(&self.shared.queued);
+        while *queued > 0 && *queued + len > QUEUED_BYTES {
+            queued = self
+                .shared
+                .room
+                .wait(queued)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *queued += len;
+        drop(queued);
+        let job = Job {
+            at: self.next,
+            existing,
+            input: input.to_owned(),
+            path: path.to_owned(),
+            mode,
+            expected,
+        };
+        self.next += 1;
+        let sent = self.jobs.as_ref().map(|jobs| jobs.send(job));
+        if !matches!(sent, Some(Ok(()))) {
+            *lock(&self.shared.queued) -= len;
+            return Err(io::Error::other("file comparisons stopped"));
+        }
+        Ok(())
+    }
+
+    /// Wait for every queued comparison, and report the first failure in
+    /// walk order.
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        self.join()?;
+        match lock(&self.shared.failed).take() {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn join(&mut self) -> io::Result<()> {
+        drop(self.jobs.take());
+        let mut panicked = false;
+        for worker in self.workers.drain(..) {
+            panicked |= worker.join().is_err();
+        }
+        match panicked {
+            true => Err(io::Error::other("a file comparison panicked")),
+            false => Ok(()),
+        }
+    }
+}
+
+impl Drop for Checks {
+    // A walk that stops early still waits for its threads.
+    fn drop(&mut self) {
+        let _ = self.join();
+    }
+}
+
 pub(super) fn names<'a>(dir: &Path, expected: impl Iterator<Item = &'a OsStr>) -> io::Result<()> {
     let mut remaining = expected.collect::<BTreeSet<_>>();
     for entry in dir.read_dir()? {
@@ -125,7 +326,7 @@ pub(super) fn names<'a>(dir: &Path, expected: impl Iterator<Item = &'a OsStr>) -
 // OverlayFS files and their parent can have different device numbers.
 // Check the actual mount instead, which also rejects same-device bind mounts.
 #[cfg(target_os = "linux")]
-fn checked_mount(path: &Path) -> io::Result<u64> {
+fn checked_mount(path: &Path, labels: &Labels) -> io::Result<u64> {
     use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 
     let id = StatxFlags::MNT_ID;
@@ -135,7 +336,15 @@ fn checked_mount(path: &Path) -> io::Result<u64> {
     }
     let mut buf = [0; SELINUX.len()];
     let names = rustix::fs::llistxattr(path, &mut buf[..]).map(|size| &buf[..size]);
-    check_attributes(names)?;
+    #[cfg(test)]
+    let names = if labeled_for_tests() {
+        Ok(SELINUX)
+    } else {
+        names
+    };
+    if let Some(label) = check_attributes(names)? {
+        labels.get_or_init(|| label);
+    }
     Ok(info.stx_mnt_id)
 }
 
@@ -146,14 +355,46 @@ const SELINUX: &[u8] = b"security.selinux\0";
 // from a later edit without a trusted policy for this prefix. Distinguish
 // that limitation from unexpected metadata such as capabilities or ACLs.
 #[cfg(target_os = "linux")]
-fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<()> {
+fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<Option<&'static str>> {
     use rustix::io::Errno;
     match names {
-        Ok([]) => Ok(()),
-        Ok(SELINUX) => Err(unsupported("cannot authenticate SELinux labels for reuse")),
+        Ok([]) => Ok(None),
+        Ok(SELINUX) => Ok(Some("cannot authenticate SELinux labels for reuse")),
         Err(Errno::NOTSUP) => Err(unsupported("reuse requires extended attribute inspection")),
         Ok(_) | Err(Errno::RANGE) => Err(invalid("unexpected relocated extended attributes")),
         Err(e) => Err(e.into()),
+    }
+}
+
+// The slowest comparison comes first, and every later one fails at once.
+// The first in walk order is reported anyway.
+#[cfg(test)]
+#[test]
+fn checks_report_the_first_failure_in_walk_order() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let labels = Arc::new(Labels::new());
+    let existing = Existing {
+        mount: checked_mount(dir.path(), &labels).unwrap(),
+        labels,
+    };
+    let first = dir.path().join("first");
+    let mut expected = vec![0; 64 << 20];
+    fs::write(&first, &expected).unwrap();
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o444)).unwrap();
+    *expected.last_mut().unwrap() = 1;
+    for _ in 0..3 {
+        let mut checks = Checks::new();
+        checks
+            .file(existing.clone(), &first, &first, 0o444, expected.clone())
+            .unwrap();
+        for i in 0..64 {
+            let missing = dir.path().join(format!("missing{i}"));
+            // Refused once a comparison failed, as the walk then stops.
+            let _ = checks.file(existing.clone(), &missing, &missing, 0o444, Vec::new());
+        }
+        let error = checks.finish().unwrap_err();
+        assert_eq!(error.to_string(), mismatch(&first).to_string());
     }
 }
 
@@ -162,12 +403,11 @@ fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<()> {
 fn distinguishes_platform_limits_from_unexpected_metadata() {
     use rustix::io::Errno;
     use std::io::ErrorKind;
-    for result in [Ok(SELINUX), Err(Errno::NOTSUP)] {
-        assert_eq!(
-            check_attributes(result).unwrap_err().kind(),
-            ErrorKind::Unsupported
-        );
-    }
+    assert!(check_attributes(Ok(SELINUX)).unwrap().is_some());
+    assert_eq!(
+        check_attributes(Err(Errno::NOTSUP)).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
     for result in [Ok(b"security.capability\0".as_slice()), Err(Errno::RANGE)] {
         assert_eq!(
             check_attributes(result).unwrap_err().kind(),
@@ -184,14 +424,22 @@ fn distinguishes_platform_limits_from_unexpected_metadata() {
 // have no file flags, extended attributes or access control lists, and
 // relocation sets none.
 #[cfg(target_os = "macos")]
-fn checked_mount(path: &Path) -> io::Result<u64> {
+fn checked_mount(path: &Path, labels: &Labels) -> io::Result<u64> {
     let info = rustix::fs::lstat(path)?;
     if info.st_flags != 0 {
         return Err(invalid("unexpected relocated file flags"));
     }
     let mut buf = [0; PROVENANCE.len()];
     let names = rustix::fs::llistxattr(path, &mut buf[..]).map(|size| &buf[..size]);
-    check_attributes(names)?;
+    #[cfg(test)]
+    let names = if labeled_for_tests() {
+        Ok(PROVENANCE)
+    } else {
+        names
+    };
+    if let Some(label) = check_attributes(names)? {
+        labels.get_or_init(|| label);
+    }
     check_acl(exacl::getfacl(path, exacl::AclOption::SYMLINK_ACL).map(|acl| acl.len()))?;
     Ok(info.st_dev as u64)
 }
@@ -222,13 +470,11 @@ fn check_acl(entries: io::Result<usize>) -> io::Result<()> {
 const PROVENANCE: &[u8] = b"com.apple.provenance\0";
 
 #[cfg(target_os = "macos")]
-fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<()> {
+fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<Option<&'static str>> {
     use rustix::io::Errno;
     match names {
-        Ok([]) => Ok(()),
-        Ok(PROVENANCE) => Err(unsupported(
-            "cannot authenticate macOS provenance for reuse",
-        )),
+        Ok([]) => Ok(None),
+        Ok(PROVENANCE) => Ok(Some("cannot authenticate macOS provenance for reuse")),
         Err(Errno::NOTSUP) => Err(unsupported("reuse requires extended attribute inspection")),
         Ok(_) | Err(Errno::RANGE) => Err(invalid("unexpected relocated extended attributes")),
         Err(e) => Err(e.into()),
@@ -240,12 +486,11 @@ fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<()> {
 fn distinguishes_platform_limits_from_unexpected_metadata() {
     use rustix::io::Errno;
     use std::io::ErrorKind;
-    for result in [Ok(PROVENANCE), Err(Errno::NOTSUP)] {
-        assert_eq!(
-            check_attributes(result).unwrap_err().kind(),
-            ErrorKind::Unsupported
-        );
-    }
+    assert!(check_attributes(Ok(PROVENANCE)).unwrap().is_some());
+    assert_eq!(
+        check_attributes(Err(Errno::NOTSUP)).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
     for result in [Ok(b"com.apple.quarantine\0".as_slice()), Err(Errno::RANGE)] {
         assert_eq!(
             check_attributes(result).unwrap_err().kind(),
@@ -262,10 +507,22 @@ fn distinguishes_platform_limits_from_unexpected_metadata() {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn checked_mount(_: &Path) -> io::Result<u64> {
+fn checked_mount(_: &Path, _: &Labels) -> io::Result<u64> {
     Err(unsupported(
         "cannot verify relocated metadata on this platform",
     ))
+}
+
+// Tests cannot give files a real SELinux label or macOS provenance, so
+// they can make every path look labeled on the current thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LABELED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn labeled_for_tests() -> bool {
+    LABELED.get()
 }
 
 fn mismatch(path: &Path) -> io::Error {

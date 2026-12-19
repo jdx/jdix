@@ -50,15 +50,19 @@ fn only_the_two_path_fields_change() {
     for name in ["std", "vt100"] {
         fs::write(root.join("share/tabset").join(name), b"data").unwrap();
     }
+    // Also as a macOS build restores a path it found through `realpath`.
+    const PADS: [&str; 2] = ["", "////////"];
     for ext in [false, true] {
-        fs::write(
-            entries.join(format!("x{ext}")),
-            record(&objects[0].store_path, ext),
-        )
-        .unwrap();
+        for pad in PADS {
+            fs::write(
+                entries.join(format!("x{ext}{}", pad.len())),
+                record(&format!("{pad}{}", objects[0].store_path), ext),
+            )
+            .unwrap();
+        }
     }
     let report = relocate(source.path(), output.path(), output.path(), &objects).unwrap();
-    assert_eq!(report.terminfo_files_changed, 2);
+    assert_eq!(report.terminfo_files_changed, 4);
     #[cfg(target_os = "linux")]
     super::existing::check_reuse(
         output.path(),
@@ -67,15 +71,17 @@ fn only_the_two_path_fields_change() {
     );
     let target = &report.objects[0].path;
     for ext in [false, true] {
-        let file = format!("share/terminfo/x/x{ext}");
-        assert_eq!(
-            fs::read(root.join(&file)).unwrap(),
-            record(&objects[0].store_path, ext)
-        );
-        assert_eq!(
-            fs::read(target.join(file)).unwrap(),
-            record(target.to_str().unwrap(), ext)
-        );
+        for pad in PADS {
+            let file = format!("share/terminfo/x/x{ext}{}", pad.len());
+            assert_eq!(
+                fs::read(root.join(&file)).unwrap(),
+                record(&format!("{pad}{}", objects[0].store_path), ext)
+            );
+            assert_eq!(
+                fs::read(target.join(file)).unwrap(),
+                record(&format!("{pad}{}", target.display()), ext)
+            );
+        }
     }
 }
 
@@ -133,6 +139,11 @@ fn malformed_or_aliased_fields_fail_before_any_edit() {
     reject(wrong_slot);
     reject(record("/nix/store/other", false));
     reject(record(&format!("{}/..", objects[0].store_path), false));
+    // Only the eight slashes a macOS build restores.
+    for pad in ["/", "///////", "/////////"] {
+        reject(record(&format!("{pad}{}", objects[0].store_path), false));
+    }
+    reject(record("/////////nix/store/other", false));
     let mut extra = full.clone();
     extra.extend_from_slice(b"/nix/store/");
     reject(extra);
