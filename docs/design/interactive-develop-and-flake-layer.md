@@ -456,10 +456,11 @@ classifies them in `mise_pkg_core::is_code_bearing` (`crates/mise-pkg-core/src/e
 The list is best-effort: programs keep adding variables like these. A
 consumer that must not miss one uses the allowlist mode below.
 
-Names compare without ASCII case. Two names a prefix catches are data:
-`GIT_CONFIG_NOSYSTEM` (it only skips the system config) and `LD_DYLD_PATH`
-(a setting of Nix's macOS linker wrapper, which stdenv exports in every
-shell).
+Names compare without ASCII case. One name a prefix catches is data:
+`LD_DYLD_PATH`, a setting of Nix's macOS linker wrapper, which stdenv exports
+in every shell. `GIT_CONFIG_NOSYSTEM` is not exempt: it turns off the
+machine's system Git config, and any controls an administrator keeps there,
+so it stays with the rest of `GIT_CONFIG_*`.
 
 Search paths such as `PATH`, `PKG_CONFIG_PATH` or `NODE_PATH` stay data:
 like `PATH`, they choose what runs only when the user starts that program.
@@ -791,8 +792,14 @@ when `[flake]` is set. Without `[flake]`, nothing changes.
 | `never` | doesn't run it (same as `--no-hook`) | setup env only |
 
 - **`--hook` in tasks.** With `mise run --hook`, each task that uses the layer
-  runs the hook in its own bash before its command, so no hook state crosses
-  tasks.
+  runs the hook in its own bash before its command, so no hook *environment*
+  crosses tasks: variables, functions and options stay in that task's bash.
+  Side effects on the checkout do cross: hooks share the live checkout, and
+  many write to it (git-hooks.nix installs `.git/hooks`). mise therefore
+  runs hooks one at a time per checkout, under a lock in the runtime
+  directory, so two tasks never run the same hook at once. The task commands
+  still run in parallel. A hook that writes a file a sibling task reads
+  affects that task, as it would under `nix develop` in two terminals.
 
 - **Diff rules for a capture.** Changes are diffed against the env the hook
   started with, as `_.source`'s `EnvDiff::from_bash_script` does, before the
@@ -930,7 +937,10 @@ something would need the network. Activation needs no network at all.
   digest mise derived from the checkout.
   - `mise flake go-modules [FLAKE]` lists every `module@version` that the
     build would request from proxy.golang.org, sorted, one per line, and
-    prints the SHA-256 of that list. It sends nothing.
+    prints the SHA-256 of that list. It sends nothing. The list is exactly
+    what the fetch is allowed to request, metadata-only (`/go.mod`) entries
+    included. mise-pkg refuses any request outside it, so reviewing the list
+    reviews every name that can leave the machine.
   - In a TTY, the first build that needs the proxy shows the same list
     (paged when it is long, with the count first) and asks once. `y` records
     `{project, list digest}`.
@@ -938,7 +948,10 @@ something would need the network. Activation needs no network at all.
     run: `mise flake go-modules` to review, then
     `mise trust --allow go-proxy=<sha256>`. The digest is supplied by the
     user after their review, as `reviewed_go_modules` requires today, and
-    mise records the grant only if it matches the current list.
+    mise records the grant only if it matches the current list. The digest is
+    the evidence of review: it can only be learned from the printed list,
+    and it binds the grant to exactly those names. mise never fills it in
+    itself, and nothing in the project can supply it.
   - Any change to the list (a new module, a new version) re-asks. Offline
     runs reuse the recorded grant.
 - **Where grants live.** Grants go in mise's trust store, next to the
