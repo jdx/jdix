@@ -40,7 +40,7 @@ source .buildkite/bootstrap.sh
 case $task in
   lint) tools=(mr-boxington cargo-deny arbitre) ;;
   test) tools=(mr-boxington bats) ;;
-  test:cargo) tools=(mr-boxington) ;;
+  test:cargo | catalog:check) tools=(mr-boxington) ;;
   *)
     echo "No CI tool list for task $task" >&2
     exit 1
@@ -67,23 +67,37 @@ advisories_needed() {
   ! git diff --quiet "origin/$base...HEAD" -- ':(glob)**/Cargo.lock' ':(glob)**/Cargo.toml' deny.toml
 }
 
-# The publisher trusts final on the exact main commit. Always validate that
-# tree on both platforms, even when one push contains several commits.
-catalog_check_needed() {
-  [[ ${BUILDKITE_PULL_REQUEST:-false} == false ]] && return 0
-  local branch=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}
-  git fetch --quiet --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 0
-  local base="origin/$branch...HEAD"
-  ! git diff --quiet "$base" -- catalog/review.json catalog/build.py catalog/rows.py catalog/r2.py catalog/check-platform.sh examples/check_platform.rs
+# The publisher trusts final on the exact main commit, so branch builds install
+# every approved row on both platforms. A pull request that leaves the install
+# path alone installs only the rows it adds, plus a fixed sample. Print the
+# merge base to compare against, or fail to check every row.
+catalog_check_since() {
+  [[ ${BUILDKITE_PULL_REQUEST:-false} == false ]] && return 1
+  local branch=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main} base
+  git fetch --quiet --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 1
+  base=$(git merge-base "origin/$branch" HEAD) || return 1
+  # Code that fetches, verifies, relocates or selects rows, and this CI.
+  git diff --quiet "$base" HEAD -- .buildkite Cargo.lock Cargo.toml mise.toml mise.lock src \
+    catalog/build.py catalog/rows.py catalog/r2.py catalog/select.py catalog/check-platform.sh \
+    examples/check_platform.rs crates/mise-pkg-core crates/mise-pkg-index crates/mise-pkg-store \
+    crates/mise-pkg-relocate crates/mise-pkg-nix-runtime crates/mise-pkg-catalog crates/mise-pkg-cli ||
+    return 1
+  echo "$base"
 }
+
+args=()
+if [[ $task == catalog:check ]]; then
+  if since=$(catalog_check_since); then
+    echo "Checking rows added since $since and a fixed sample"
+    args=(--since "$since")
+  else
+    echo "Checking every approved row"
+  fi
+fi
 
 status=0
 echo "+++ mise run $task"
-mise run "$task" || status=$?
-if [[ $task == test* && $status == 0 ]] && catalog_check_needed; then
-  echo "+++ Check approved Nix installs"
-  mise run catalog:check || status=$?
-fi
+mise run "$task" ${args[@]+"${args[@]}"} || status=$?
 if [[ $task == lint && $status == 0 ]] && advisories_needed; then
   echo "+++ mise run advisories"
   mise run advisories || status=$?
@@ -94,8 +108,19 @@ fi
 # restore current tools and builds.
 echo "--- Save caches"
 # Drop managed targets left by earlier jobs' checkouts and other stale state,
-# so the saved mbx cache does not grow with every build that replaces it.
-mise x mr-boxington -- mbx gc || echo "mbx gc failed; saving the cache as it is"
+# so the saved mbx cache does not grow with every build that replaces it. Keep
+# this checkout's target: the next job copies registry builds from it. Then
+# cap the store, which otherwise grows to mbx's 20 GiB default and costs
+# restore time in every later job. A build's working set is about 2 GiB on
+# Linux and 3 GiB on macOS. mbx ranks recency coarsely, so leave headroom
+# rather than trim to the working set.
+case $(uname -s) in
+  Darwin) budget=7GiB ;;
+  *) budget=5GiB ;;
+esac
+mbx() { mise x mr-boxington -- mbx "$@"; }
+mbx gc --max-size "$budget" || echo "mbx gc failed; saving the cache as it is"
+mbx cache stats || true
 caches=(cargo mise rustup mbx)
 if [[ ${BUILDKITE_BRANCH:-} == main && ${BUILDKITE_PULL_REQUEST:-false} == false ]]; then
   cache save --force "${caches[@]}" || echo "Caches were not saved"

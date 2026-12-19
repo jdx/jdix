@@ -31,17 +31,33 @@ def build(*extra):
     return [json.loads(line) for line in output.splitlines()]
 
 
-if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--check":
-        from catalog.rows import approved, resolution
+def check_rows(cli, base_review=None):
+    """The approved rows to install: all of them, or a pull request's share."""
+    from catalog import rows, select
 
+    head = [rows.resolution(row) for row in json.loads(rows.approved(cli))]
+    if base_review is None:
+        return head
+    try:
+        base = [rows.resolution(row) for row in json.loads(rows.approved(cli, base_review))]
+    except Exception as error:  # noqa: BLE001 - any failure falls back to all rows
+        print(f"Checking every row: cannot read the base rows ({error})", file=sys.stderr)
+        return head
+    chosen = select.partial(head, base)
+    print(f"Checking {len(select.changed(head, base))} changed and "
+          f"{len(chosen)} total of {len(head)} approved rows", file=sys.stderr)
+    return chosen
+
+
+if __name__ == "__main__":
+    if len(sys.argv) in (3, 5) and sys.argv[1] == "--check" and sys.argv[3:4] in ([], ["--since"]):
         # Resolve both targets together so mbx never has to overwrite a
         # read-only artifact from a different feature set in a second build.
         artifacts = build("-p", "mise-pkg", "--example", "check_platform")
         checker = executable(artifacts, "example", "check_platform")
         cli = executable(artifacts, "bin", "mise-pkg")
-        rows = [resolution(row) for row in json.loads(approved(cli))]
-        Path(sys.argv[2]).write_text(json.dumps(rows) + "\n")
+        since = Path(sys.argv[4]) if len(sys.argv) == 5 else None
+        Path(sys.argv[2]).write_text(json.dumps(check_rows(cli, since)) + "\n")
         print(checker)
     elif len(sys.argv) == 1:
         # Each signing and verification pass checks every row's full closure
@@ -49,4 +65,4 @@ if __name__ == "__main__":
         artifacts = build("--config", "profile.dev.package.curve25519-dalek.opt-level=3")
         print(executable(artifacts, "bin", "mise-pkg"))
     else:
-        sys.exit("usage: python3 -m catalog.build [--check ROWS]")
+        sys.exit("usage: python3 -m catalog.build [--check ROWS [--since BASE_REVIEW]]")

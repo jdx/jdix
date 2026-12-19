@@ -1,7 +1,20 @@
 #!/usr/bin/env bash
 # Install the approved host outputs as data. Never run a package or its loader.
+# Usage: check-platform.sh [--since REV]
+# With --since, install only the rows added since REV's catalog/review.json,
+# plus a fixed sample. Without it, install every approved row.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+since=()
+case $# in
+    0) ;;
+    2)
+        [[ $1 == --since ]] || { echo "usage: $0 [--since REV]" >&2; exit 2; }
+        since=("$2")
+        ;;
+    *) echo "usage: $0 [--since REV]" >&2; exit 2 ;;
+esac
 
 cargo test --locked -p mise-pkg -p mise-pkg-cli --example check_platform
 
@@ -16,9 +29,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Check every resolution in the same verified object used by the publisher.
-checker=$(python3 -B -m catalog.build --check "$work/approved.json")
+# Check resolutions from the same verified object used by the publisher.
+select=()
+if ((${#since[@]})); then
+    git show "${since[0]}:catalog/review.json" >"$work/base-review.json"
+    select=(--since "$work/base-review.json")
+fi
+checker=$(python3 -B -m catalog.build --check "$work/approved.json" ${select[@]+"${select[@]}"})
 
-# Keep the job environment out of the installer.
-env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin \
+# Keep the job environment out of the installer. CHECK_JOBS sets its workers.
+env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin ${CHECK_JOBS:+CHECK_JOBS="$CHECK_JOBS"} \
     "$checker" "$work" <"$work/approved.json"

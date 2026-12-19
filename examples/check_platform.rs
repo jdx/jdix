@@ -282,32 +282,162 @@ mod native {
     // Bound the reusable upstream store as well as the relocated copies.
     // Share downloads within a batch, as in tools/native_batches.py.
     const STORE_BATCH: usize = 10;
+    // Each worker owns one store and one prefix. A single-digit worker index
+    // keeps every prefix as short as p0, within the relocation budget.
+    const MAX_JOBS: usize = 8;
 
-    fn check_rows(
+    /// Installs mostly wait on the network, so run two per core, up to
+    /// MAX_JOBS. CHECK_JOBS overrides this for measurement.
+    fn jobs() -> Result<usize> {
+        match env::var("CHECK_JOBS") {
+            Ok(value) => match value.parse() {
+                Ok(jobs @ 1..=MAX_JOBS) => Ok(jobs),
+                _ => Err(format!("CHECK_JOBS must be between 1 and {MAX_JOBS}").into()),
+            },
+            Err(env::VarError::NotPresent) => Ok(std::thread::available_parallelism()
+                .map_or(1, |cores| cores.get() * 2)
+                .min(MAX_JOBS)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// What checking one row printed, and why it failed if it did.
+    #[derive(Debug)]
+    struct Outcome {
+        log: String,
+        error: Option<String>,
+    }
+
+    /// Check `rows` on up to `jobs` workers, each taking whole store batches.
+    /// `report` receives every checked row's outcome in input order, whatever
+    /// order the workers finish in. A failed row does not stop the others.
+    /// A failure to create or reclaim a worker's own directories stops every
+    /// worker and fails the check, leaving the remainder to the caller.
+    fn check_rows<V>(
         work: &Path,
         rows: &[Resolution],
-        mut verify: impl FnMut(&Resolution, &Path, &Path) -> Result<()>,
-    ) -> Result<()> {
-        let store = work.join("store");
-        let prefix = work.join("p0");
+        jobs: usize,
+        worker: impl Fn() -> V + Sync,
+        mut report: impl FnMut(&Resolution, Outcome),
+    ) -> Result<()>
+    where
+        V: FnMut(&Resolution, &Path, &Path, &mut String) -> Result<()>,
+    {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+
+        let batches: Vec<_> = rows.chunks(STORE_BATCH).collect();
+        let jobs = jobs.clamp(1, MAX_JOBS).min(batches.len());
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let (send, receive) = mpsc::channel();
+        let (worker, batches) = (&worker, &batches);
+        let (next, stop) = (&next, &stop);
+        let errors = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut errors = Vec::new();
+            for index in 0..jobs {
+                let send = send.clone();
+                // Give workers the main thread's usual stack for deep trees.
+                let spawned = thread::Builder::new()
+                    .name(format!("check-{index}"))
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let result = run_batches(work, index, batches, next, stop, worker(), send);
+                        if result.is_err() {
+                            stop.store(true, Ordering::SeqCst);
+                        }
+                        result
+                    });
+                match spawned {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        stop.store(true, Ordering::SeqCst);
+                        errors.push(format!("cannot start check worker {index}: {error}"));
+                        break;
+                    }
+                }
+            }
+            drop(send);
+            // Print in input order as soon as every earlier row is done.
+            let mut pending = BTreeMap::new();
+            let mut reported = 0;
+            for (index, outcome) in receive {
+                pending.insert(index, outcome);
+                while let Some(outcome) = pending.remove(&reported) {
+                    report(&rows[reported], outcome);
+                    reported += 1;
+                }
+            }
+            // After a stop, still report every row that was checked.
+            for (index, outcome) in pending {
+                report(&rows[index], outcome);
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(result) => errors.extend(result.err()),
+                    Err(_) => errors.push("a check worker panicked".to_owned()),
+                }
+            }
+            errors
+        });
+        match errors.as_slice() {
+            [] => Ok(()),
+            _ => Err(errors.join("\n").into()),
+        }
+    }
+
+    fn run_batches<V>(
+        work: &Path,
+        index: usize,
+        batches: &[&[Resolution]],
+        next: &std::sync::atomic::AtomicUsize,
+        stop: &std::sync::atomic::AtomicBool,
+        mut verify: V,
+        send: std::sync::mpsc::Sender<(usize, Outcome)>,
+    ) -> std::result::Result<(), String>
+    where
+        V: FnMut(&Resolution, &Path, &Path, &mut String) -> Result<()>,
+    {
+        use std::sync::atomic::Ordering;
+
+        let store = work.join(format!("store{index}"));
+        let prefix = work.join(format!("p{index}"));
+        let fatal = |error: io::Error| format!("check worker {index}: {error}");
         let mut private = fs::DirBuilder::new();
         private.mode(0o700);
-        for batch in rows.chunks(STORE_BATCH) {
+        while !stop.load(Ordering::SeqCst) {
+            let batch = next.fetch_add(1, Ordering::SeqCst);
+            let Some(rows) = batches.get(batch) else {
+                break;
+            };
             // Never adopt or clean up an existing store or prefix. The caller
             // owns the private work directory exclusively. On any error stop
             // here and let check-platform.sh's EXIT trap reclaim the remainder.
-            private.create(&store)?;
-            for row in batch {
-                private.create(&prefix)?;
-                verify(row, &store, &prefix)?;
+            private.create(&store).map_err(fatal)?;
+            for (offset, row) in rows.iter().enumerate() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                private.create(&prefix).map_err(fatal)?;
+                let mut log = String::new();
+                // install leaves verified upstream objects reusable on error,
+                // so the batch's later rows still share this store.
+                let error = verify(row, &store, &prefix, &mut log)
+                    .err()
+                    .map(|error| error.to_string());
                 // Relocation seals each object tree read-only. remove_tree
                 // restores access only to directories inside the prefix and
                 // unlinks package symlinks without following them. It accepts
                 // a missing path, so require the prefix the check created.
-                fs::symlink_metadata(&prefix)?;
-                mise_pkg_relocate::remove_tree(&prefix)?;
+                fs::symlink_metadata(&prefix).map_err(fatal)?;
+                mise_pkg_relocate::remove_tree(&prefix).map_err(fatal)?;
+                // The receiver only goes away once every worker has returned.
+                let _ = send.send((batch * STORE_BATCH + offset, Outcome { log, error }));
             }
-            remove_store(&store)?;
+            remove_store(&store).map_err(fatal)?;
         }
         Ok(())
     }
@@ -366,44 +496,75 @@ mod native {
             return Ok(());
         }
         let rows = approvals(io::stdin().lock(), system)?;
-        let client = Client::default();
-        let mut downloads = Downloads::default();
-        check_rows(&work, &rows, |row, store, prefix| {
-            println!(
-                "Checking {system} {}@{} ({})",
-                row.tool, row.version, row.store_path
-            );
-            let report = install(
-                &client,
-                &row.store_path,
-                store,
-                prefix,
-                |key| match &cache {
+        let jobs = jobs()?.min(rows.len().div_ceil(STORE_BATCH));
+        let (work, cache) = (&work, &cache);
+        // Each worker keeps its own client and downloads. Workers share no
+        // store, prefix or cached response.
+        let worker = || {
+            let client = Client::default();
+            let mut downloads = Downloads::default();
+            move |row: &Resolution, store: &Path, prefix: &Path, log: &mut String| {
+                use std::fmt::Write;
+
+                writeln!(
+                    log,
+                    "Checking {system} {}@{} ({})",
+                    row.tool, row.version, row.store_path
+                )?;
+                let report = install(&client, &row.store_path, store, prefix, |key| match cache {
                     Some(dir) => File::open(dir.join(key)),
-                    None => downloads.fetch(key, || download(&work, key)),
-                },
-            )?;
-            let root = report.objects.first().ok_or("missing installed output")?;
-            // check_bin requires the executable to be relocated or to need
-            // no relocation at all, so other files may stay unchanged.
-            if root.source.store_path != row.store_path || root.path.parent() != Some(prefix) {
-                return Err("expected the pinned output".into());
+                    None => downloads.fetch(key, || download(work, key)),
+                })?;
+                let root = report.objects.first().ok_or("missing installed output")?;
+                // check_bin requires the executable to be relocated or to need
+                // no relocation at all, so other files may stay unchanged.
+                if root.source.store_path != row.store_path || root.path.parent() != Some(prefix) {
+                    return Err("expected the pinned output".into());
+                }
+                check_bin(row, &root.path, prefix)?;
+                writeln!(
+                    log,
+                    "{} verified objects, {} ELF changed, {} Mach-O signed",
+                    report.objects.len(),
+                    report.elf_files_changed,
+                    report.macho_files_signed
+                )?;
+                Ok(())
             }
-            check_bin(row, &root.path, prefix)?;
-            println!(
-                "{} verified objects, {} ELF changed, {} Mach-O signed",
-                report.objects.len(),
-                report.elf_files_changed,
-                report.macho_files_signed
-            );
-            Ok(())
-        })
+        };
+        let mut failed = Vec::new();
+        let mut checked = 0;
+        let result = check_rows(work, &rows, jobs, worker, |row, outcome| {
+            checked += 1;
+            print!("{}", outcome.log);
+            if let Some(error) = outcome.error {
+                println!("FAILED: {error}");
+                failed.push(format!(
+                    "{system} {}@{} ({}): {error}",
+                    row.tool, row.version, row.store_path
+                ));
+            }
+        });
+        // List every failing row, even when a worker could not continue.
+        for failure in &failed {
+            eprintln!("FAILED {failure}");
+        }
+        result?;
+        if !failed.is_empty() {
+            return Err(format!("{} of {checked} approved outputs failed", failed.len()).into());
+        }
+        if checked != rows.len() {
+            return Err(format!("checked {checked} of {} approved outputs", rows.len()).into());
+        }
+        println!("{checked} approved outputs verified on {jobs} workers");
+        Ok(())
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
         #[test]
         fn can_publish_a_read_only_directory_without_leaving_a_store() -> Result<()> {
@@ -538,54 +699,152 @@ mod native {
             fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
 
             let rows = vec![fixture(); 2 * STORE_BATCH + 1];
-            let mut checked = 0;
-            check_rows(work.path(), &rows, |_, store, prefix| {
-                assert_eq!(work.path().read_dir()?.count(), 2);
-                assert!(prefix.read_dir()?.next().is_none());
-                assert_eq!(store.read_dir()?.count(), checked % STORE_BATCH);
-                let object = store.join(checked.to_string());
-                fs::create_dir(&object)?;
-                symlink(&target, object.join("link"))?;
-                fs::set_permissions(&object, fs::Permissions::from_mode(0o555))?;
-                symlink(&target, prefix.join("link"))?;
-                fs::write(prefix.join("data"), b"relocated")?;
-                // A relocated object is sealed like a published tree.
-                let sealed = prefix.join("object");
-                fs::create_dir(&sealed)?;
-                fs::write(sealed.join("bin"), b"relocated")?;
-                symlink(&target, sealed.join("link"))?;
-                fs::set_permissions(sealed.join("bin"), fs::Permissions::from_mode(0o555))?;
-                fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555))?;
-                checked += 1;
-                Ok(())
+            let checked = AtomicUsize::new(0);
+            let mut reported = 0;
+            let worker = || {
+                |_: &Resolution, store: &Path, prefix: &Path, _: &mut String| -> Result<()> {
+                    let count = checked.load(SeqCst);
+                    assert_eq!(work.path().read_dir()?.count(), 2);
+                    assert!(prefix.read_dir()?.next().is_none());
+                    assert_eq!(store.read_dir()?.count(), count % STORE_BATCH);
+                    let object = store.join(count.to_string());
+                    fs::create_dir(&object)?;
+                    symlink(&target, object.join("link"))?;
+                    fs::set_permissions(&object, fs::Permissions::from_mode(0o555))?;
+                    symlink(&target, prefix.join("link"))?;
+                    fs::write(prefix.join("data"), b"relocated")?;
+                    // A relocated object is sealed like a published tree.
+                    let sealed = prefix.join("object");
+                    fs::create_dir(&sealed)?;
+                    fs::write(sealed.join("bin"), b"relocated")?;
+                    symlink(&target, sealed.join("link"))?;
+                    fs::set_permissions(sealed.join("bin"), fs::Permissions::from_mode(0o555))?;
+                    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555))?;
+                    checked.fetch_add(1, SeqCst);
+                    Ok(())
+                }
+            };
+            check_rows(work.path(), &rows, 1, worker, |_, outcome| {
+                assert!(outcome.error.is_none());
+                reported += 1;
             })?;
-            assert_eq!(checked, rows.len());
+            assert_eq!(checked.load(SeqCst), rows.len());
+            assert_eq!(reported, rows.len());
             assert!(work.path().read_dir()?.next().is_none());
             assert_eq!(target.metadata()?.permissions().mode() & 0o777, 0o755);
             assert_eq!(fs::read(target.join("data"))?, b"unchanged");
             Ok(())
         }
 
+        fn numbered(count: usize) -> Vec<Resolution> {
+            (0..count)
+                .map(|i| Resolution {
+                    version: i.to_string(),
+                    ..fixture()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn reports_rows_in_order_and_lists_every_failure() -> Result<()> {
+            let work = tempfile::tempdir()?;
+            let rows = numbered(4 * STORE_BATCH + 3);
+            let worker = || {
+                |row: &Resolution, store: &Path, prefix: &Path, log: &mut String| -> Result<()> {
+                    use std::fmt::Write;
+
+                    // Workers never share a prefix or a store.
+                    assert!(prefix.read_dir()?.next().is_none());
+                    let marker = store.join(&row.version);
+                    fs::File::create_new(&marker)?;
+                    fs::write(prefix.join("owner"), &row.version)?;
+                    let n: usize = row.version.parse()?;
+                    // Let later batches finish first.
+                    if n < STORE_BATCH {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    assert_eq!(fs::read_to_string(prefix.join("owner"))?, row.version);
+                    writeln!(log, "checked {n}")?;
+                    if n % 7 == 3 {
+                        return Err(format!("row {n} failed").into());
+                    }
+                    Ok(())
+                }
+            };
+            let mut order = Vec::new();
+            let mut failures = Vec::new();
+            check_rows(work.path(), &rows, 4, worker, |row, outcome| {
+                assert_eq!(outcome.log, format!("checked {}\n", row.version));
+                order.push(row.version.clone());
+                if let Some(error) = outcome.error {
+                    failures.push(error);
+                }
+            })?;
+            let expected: Vec<_> = rows.iter().map(|row| row.version.clone()).collect();
+            assert_eq!(order, expected);
+            let expected: Vec<_> = (0..rows.len())
+                .filter(|n| n % 7 == 3)
+                .map(|n| format!("row {n} failed"))
+                .collect();
+            assert_eq!(failures, expected);
+            assert!(work.path().read_dir()?.next().is_none());
+            Ok(())
+        }
+
         #[test]
         fn refuses_existing_work_and_stops_on_cleanup_failure() -> Result<()> {
-            for name in ["store", "p0"] {
+            for name in ["store0", "p0"] {
                 let work = tempfile::tempdir()?;
                 let existing = work.path().join(name);
                 fs::create_dir(&existing)?;
                 fs::write(existing.join("keep"), b"mine")?;
-                assert!(check_rows(work.path(), &[fixture()], |_, _, _| panic!()).is_err());
+                let worker = || {
+                    |_: &Resolution, _: &Path, _: &Path, _: &mut String| -> Result<()> {
+                        panic!("no row is checked in an existing directory")
+                    }
+                };
+                assert!(check_rows(work.path(), &[fixture()], 1, worker, |_, _| panic!()).is_err());
                 assert_eq!(fs::read(existing.join("keep"))?, b"mine");
             }
 
             let work = tempfile::tempdir()?;
-            let mut calls = 0;
-            let result = check_rows(work.path(), &[fixture(), fixture()], |_, _, prefix| {
-                calls += 1;
-                fs::remove_dir(prefix)?;
-                Ok(())
+            let calls = AtomicUsize::new(0);
+            let worker = || {
+                |_: &Resolution, _: &Path, prefix: &Path, _: &mut String| -> Result<()> {
+                    calls.fetch_add(1, SeqCst);
+                    fs::remove_dir(prefix)?;
+                    Ok(())
+                }
+            };
+            let result = check_rows(work.path(), &[fixture(), fixture()], 1, worker, |_, _| {
+                panic!("a row without a reclaimed prefix is not reported")
             });
             assert!(result.is_err());
-            assert_eq!(calls, 1);
+            assert_eq!(calls.load(SeqCst), 1);
+
+            // One worker's failure stops the others from taking more batches.
+            let work = tempfile::tempdir()?;
+            let rows = numbered(8 * STORE_BATCH);
+            let calls = AtomicUsize::new(0);
+            let worker = || {
+                |row: &Resolution, _: &Path, prefix: &Path, _: &mut String| -> Result<()> {
+                    calls.fetch_add(1, SeqCst);
+                    if row.version == "0" {
+                        fs::remove_dir(prefix)?;
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Ok(())
+                }
+            };
+            let mut reported = 0;
+            let result = check_rows(work.path(), &rows, 2, worker, |_, outcome| {
+                assert!(outcome.error.is_none());
+                reported += 1;
+            });
+            assert!(result.unwrap_err().to_string().starts_with("check worker "));
+            assert!(calls.load(SeqCst) < rows.len());
+            assert!(reported < rows.len());
             Ok(())
         }
 

@@ -36,3 +36,21 @@ steps:
     timeout_in_minutes: 25
     command: bash .buildkite/run.sh test:cargo
     retry: *retry
+
+  # Installs approved Nix outputs beside the tests rather than after them.
+  # run.sh decides how many rows a build checks.
+  - label: ":linux: catalog"
+    key: linux-catalog
+    agents:
+      queue: linux
+    timeout_in_minutes: 25
+    command: bash .buildkite/run.sh catalog:check
+    retry: *retry
+
+  - label: ":mac: catalog"
+    key: macos-catalog
+    agents:
+      queue: macos
+    timeout_in_minutes: 25
+    command: bash .buildkite/run.sh catalog:check
+    retry: *retry

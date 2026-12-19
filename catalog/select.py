@@ -1,0 +1,45 @@
+"""Choose which approved rows a pull request's native install check covers.
+
+Main builds check every row. A pull request that leaves the install code
+alone checks only the rows its review descriptor adds or changes, plus a
+small fixed sample on each system, so a broken host still fails the check.
+"""
+
+from hashlib import sha256
+import json
+
+# Rows per system that every partial check installs.
+SAMPLE = 3
+
+
+def _key(row):
+    return json.dumps(row, sort_keys=True, separators=(",", ":"))
+
+
+def changed(head, base):
+    """Rows in head that base does not have, in head order."""
+    old = {_key(row) for row in base}
+    return [row for row in head if _key(row) not in old]
+
+
+def sample(rows, size=SAMPLE):
+    """A deterministic sample of each system's rows.
+
+    Ranking by a hash of the store path keeps a row's place when others are
+    added or removed, so the sample changes only when the catalog does.
+    """
+    systems = {}
+    for row in rows:
+        systems.setdefault(row["system"], []).append(row)
+    chosen = set()
+    for group in systems.values():
+        group.sort(key=lambda row: sha256(row["store_path"].encode()).hexdigest())
+        chosen.update(_key(row) for row in group[:size])
+    return [row for row in rows if _key(row) in chosen]
+
+
+def partial(head, base):
+    """The changed rows and the sample, without duplicates, in head order."""
+    keep = {_key(row) for row in changed(head, base)}
+    keep.update(_key(row) for row in sample(head))
+    return [row for row in head if _key(row) in keep]
