@@ -52,18 +52,26 @@ pub struct DevShellOverrides {
 /// removed, then the hook's `PATH` entries ahead of them, before the inherited entries, keeping the first
 /// occurrence. Empty entries are dropped: they would mean the working
 /// directory. Every other variable replaces the inherited value.
-pub fn dev_shell_layer(
-    layer: DevShellLayer<'_>,
+pub fn dev_shell_layer<'a>(
+    layer: DevShellLayer<'a>,
     inherited: &BTreeMap<OsString, OsString>,
 ) -> io::Result<DevShellOverrides> {
     let allowed = |name: &str| layer.policy.is_none_or(|policy| policy.allows(name));
+    // On Windows, `Path` is `PATH`: one spelling, so that the hook's value
+    // still replaces setup's.
+    let canonical = |name: &'a str| -> &'a str {
+        PREPENDED
+            .into_iter()
+            .find(|prepended| same_name(OsStr::new(name), prepended))
+            .unwrap_or(name)
+    };
     let mut values: BTreeMap<&str, &str> = layer
         .variables
         .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .map(|(k, v)| (canonical(k), v.as_str()))
         .collect();
     if let Some(hook) = layer.hook_variables {
-        values.extend(hook.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        values.extend(hook.iter().map(|(k, v)| (canonical(k), v.as_str())));
     }
     let invalid = |what: &str| {
         io::Error::new(
@@ -136,6 +144,10 @@ pub fn dev_shell_layer(
             .chain(theirs)
             .filter(|path| !path.as_os_str().is_empty() && seen.insert(path.clone()))
             .collect();
+        // An empty value would mean the working directory.
+        if paths.is_empty() {
+            continue;
+        }
         let value = env::join_paths(paths)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, format!("{name}: {err}")))?;
         let key = inherited_entry.map_or_else(|| OsString::from(name), |(key, _)| key.clone());
@@ -306,6 +318,20 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_that_leaves_no_entries_sets_no_search_path() {
+        let variables = map(&[("PATH", "/path-not-set")]);
+        let layer = DevShellLayer {
+            variables: &variables,
+            hook_variables: None,
+            hook_path_prepend: None,
+            hook_path_remove: Some("/path-not-set"),
+            policy: None,
+        };
+        let overrides = dev_shell_layer(layer, &BTreeMap::new()).unwrap();
+        assert!(overrides.variables.is_empty(), "{overrides:?}");
+    }
+
+    #[test]
     fn hook_path_changes_are_checked_and_reported() {
         let empty = BTreeMap::new();
         let layer = |prepend, remove, policy| DevShellLayer {
@@ -407,5 +433,33 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+}
+
+// Windows spells `PATH` in any case.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn path_spellings_are_one_variable() {
+        let variables: BTreeMap<String, String> =
+            [("Path".to_owned(), r"C:\shell".to_owned())].into();
+        let hook: BTreeMap<String, String> = [("PATH".to_owned(), r"C:\hook".to_owned())].into();
+        let inherited: BTreeMap<OsString, OsString> =
+            [("Path".into(), r"C:\Windows".into())].into();
+        let layer = DevShellLayer {
+            variables: &variables,
+            hook_variables: Some(&hook),
+            hook_path_prepend: None,
+            hook_path_remove: None,
+            policy: None,
+        };
+        let overrides = dev_shell_layer(layer, &inherited).unwrap();
+        assert_eq!(overrides.variables.len(), 1, "{overrides:?}");
+        assert_eq!(
+            overrides.variables[OsStr::new("Path")],
+            r"C:\hook;C:\Windows"
+        );
     }
 }
