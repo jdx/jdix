@@ -172,10 +172,10 @@ fn remove_recorded(directory: &Path) -> io::Result<()> {
         }
         let name = entry.file_name();
         let name = name.as_bytes();
-        let removed = if name.starts_with(b".settle-") && meta.is_dir() {
+        let removed = if is_scratch(name, SETTLE) && meta.is_dir() {
             fs::remove_dir(&path)
-        } else if (name.starts_with(b".settle-") || name.starts_with(b".tmp-")) && meta.is_file()
-            || meta.is_file() && is_manifest(&path)
+        } else if meta.is_file()
+            && (is_scratch(name, SETTLE) || is_scratch(name, TEMPORARY) || is_manifest(&path)?)
         {
             fs::remove_file(&path)
         } else {
@@ -192,18 +192,71 @@ fn remove_recorded(directory: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether the regular file at `path` starts like a manifest.
-fn is_manifest(path: &Path) -> bool {
+/// Whether the regular file at `path` starts like a manifest. A file that
+/// can't be read, as at mode 000, is an error: it may be a manifest that a
+/// later change of mode makes usable again.
+fn is_manifest(path: &Path) -> io::Result<bool> {
     use rustix::fs::{Mode, OFlags};
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let Ok(file) = rustix::fs::open(path, flags, Mode::empty()) else {
-        return false;
+    let file = match rustix::fs::open(path, flags, Mode::empty()) {
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        file => File::from(file?),
     };
     let mut start = Vec::with_capacity(MAGIC.len());
-    File::from(file)
-        .take(MAGIC.len() as u64)
-        .read_to_end(&mut start)
-        .is_ok_and(|_| start == MAGIC)
+    file.take(MAGIC.len() as u64).read_to_end(&mut start)?;
+    Ok(start == MAGIC)
+}
+
+/// Settle probes and temporary manifests: `.<kind>-<pid>-<n>`.
+const SETTLE: &str = "settle";
+const TEMPORARY: &str = "tmp";
+
+/// Whether `name` is exactly a scratch name of `kind`, as [scratch] makes.
+fn is_scratch(name: &[u8], kind: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(b".")
+        .and_then(|rest| rest.strip_prefix(kind.as_bytes()))
+        .and_then(|rest| rest.strip_prefix(b"-"))
+    else {
+        return false;
+    };
+    let number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    let mut parts = rest.split(|&byte| byte == b'-');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(pid), Some(n), None) if number(pid) && number(n))
+}
+
+/// Create a scratch entry of `kind` in `directory` with `create`, which
+/// must fail with `AlreadyExists` when the name is taken. Nothing at a
+/// name is removed: a taken one moves on to the next.
+fn scratch<T>(
+    directory: &Path,
+    kind: &str,
+    create: impl Fn(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NAMES: AtomicUsize = AtomicUsize::new(0);
+    for _ in 0..100 {
+        let n = NAMES.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(".{kind}-{}-{n}", std::process::id()));
+        match create(&path) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => return result.map(|made| (path, made)),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+/// Whether a manifest may be written or removed at `path`: nothing is
+/// there, a symlink is (replacing it leaves its target alone), or a
+/// manifest is. An unrelated file or directory at an object's name stays.
+fn replaceable(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+        Ok(meta) if meta.is_symlink() => Ok(true),
+        Ok(meta) if !meta.is_file() => Ok(false),
+        Ok(_) => is_manifest(path),
+    }
 }
 
 /// The directory of fingerprints for the objects in `store`. It may not
@@ -259,12 +312,26 @@ fn discard(directory: &Path, manifest: &Path) {
             .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0)
     };
     if owned(directory.parent().unwrap()) && owned(directory) {
-        let _ = fs::remove_file(manifest);
+        let _ = remove_manifest(manifest);
     }
 }
 
 fn forget(directory: &Path, manifest: &Path) -> io::Result<()> {
     open(directory)?;
+    remove_manifest(manifest)
+}
+
+/// Remove the manifest at `manifest` to invalidate it. A regular file
+/// there that can't be read is removed too, since it may be a manifest a
+/// later change of mode makes usable. A readable file that is not a
+/// manifest stays.
+fn remove_manifest(manifest: &Path) -> io::Result<()> {
+    match replaceable(manifest) {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(_) if !manifest.symlink_metadata().is_ok_and(|meta| meta.is_file()) => return Ok(()),
+        Err(_) => {}
+    }
     match fs::remove_file(manifest) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -503,7 +570,6 @@ const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
 /// timestamps' granularity.
 pub(super) fn settle(directory: &Path, entries: &[u8]) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let entries = self::entries(entries).ok_or_else(|| invalid("unreadable snapshot"))?;
     // Fields after the path and type: dev, ino, size, mode, uid, gid,
@@ -518,27 +584,23 @@ pub(super) fn settle(directory: &Path, entries: &[u8]) -> io::Result<()> {
         .map(|entry| (field(entry, 9), field(entry, 10)))
         .max()
         .unwrap_or_default();
-    static PROBES: AtomicUsize = AtomicUsize::new(0);
-    let probe = PROBES.fetch_add(1, Ordering::Relaxed);
-    let name = directory.join(format!(".settle-{}-{probe}", std::process::id()));
     // The same kind as the object's root: overlayfs over layers on
     // different filesystems gives files their layer's device but
     // directories its own.
     let dir = entries[0].bytes[8] == b'd';
+    let (name, ()) = scratch(directory, SETTLE, |name| match dir {
+        true => fs::DirBuilder::new().mode(0o700).create(name),
+        false => fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(name)
+            .map(drop),
+    })?;
     let remove = || match dir {
         true => fs::remove_dir(&name),
         false => fs::remove_file(&name),
     };
-    let _ = remove();
-    if dir {
-        fs::DirBuilder::new().mode(0o700).create(&name)?;
-    } else {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&name)?;
-    }
     let settled = (|| {
         // The umask may have left it unreadable.
         fs::set_permissions(
@@ -619,13 +681,25 @@ fn write(directory: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
     // Creates the state directory too, both 0700.
     create(directory)?;
     open(directory)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".tmp-")
-        .tempfile_in(directory)?;
-    temp.write_all(bytes)?;
-    // The umask may have left it unreadable.
-    temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    temp.persist(directory.join(name))?;
-    Ok(())
+    let manifest = directory.join(name);
+    if !replaceable(&manifest)? {
+        return Err(invalid("not a store fingerprint"));
+    }
+    let (temporary, mut file) = scratch(directory, TEMPORARY, |path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    })?;
+    let written = (|| {
+        file.write_all(bytes)?;
+        // The umask may have left it unreadable.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        fs::rename(&temporary, &manifest)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }
