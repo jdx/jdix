@@ -421,26 +421,45 @@ fn rejects_empty_and_duplicate_approvals_before_creating_a_bundle() {
 }
 
 #[test]
-fn rejects_a_tree_whose_canonical_array_exceeds_the_discovery_limit() {
+fn limits_the_canonical_array_to_what_discovery_reads() {
     let dir = tempdir().unwrap();
     let review = dir.path().join("review.json");
     let row = fixture();
-    let size = canon(&[&row]).len();
-    let count = (16 << 20) / size + 1;
+    let count = (16 << 20) / canon(&[&row]).len() + 1;
     let mut tools: Vec<String> = (0..count).map(|i| format!("tool-{i:06}")).collect();
     tools.sort();
-    let entries: Vec<(usize, &str, Vec<u8>)> = tools
+    let rows: Vec<Value> = tools
         .iter()
         .map(|tool| {
             let mut row = row.clone();
             row["tool"] = json!(tool);
-            (tree::bucket(tool), tool.as_str(), canon(&[&row]))
+            row
         })
+        .collect();
+
+    // Verification refuses a tree whose array is just over the limit.
+    let entries: Vec<(usize, &str, Vec<u8>)> = tools
+        .iter()
+        .zip(&rows)
+        .map(|(tool, row)| (tree::bucket(tool), tool.as_str(), canon(&[row])))
         .collect();
     let root = write_tree(dir.path(), &entries);
     write_json(&review, &descriptor(&root, UNCHECKED, count));
     reject(
         run("verify-rows", &[&review, dir.path()]),
+        "approved rows exceed 16777216 bytes",
+    );
+
+    // Bundling accepts a pretty-printed input above the limit when its
+    // canonical array fits, and refuses one whose canonical array does not.
+    let input = dir.path().join("pretty.json");
+    let mut half = serde_json::to_vec_pretty(&rows[..count / 2]).unwrap();
+    half.resize(half.len().max(17 << 20), b' ');
+    fs::write(&input, &half).unwrap();
+    success(run("bundle-rows", &[&dir.path().join("fits"), &input]));
+    fs::write(&input, serde_json::to_vec(&rows).unwrap()).unwrap();
+    reject(
+        run("bundle-rows", &[&dir.path().join("too-large"), &input]),
         "approved rows exceed 16777216 bytes",
     );
 }

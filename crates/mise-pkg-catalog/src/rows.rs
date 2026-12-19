@@ -17,10 +17,12 @@ const REVIEW_LIMIT: u64 = 4096;
 const SCHEMA: &str = "mise-pkg-approved-rows-v3";
 /// Size limit for one tool's rows across every system.
 const TOOL_LIMIT: usize = 1 << 20;
-/// Size limit for the full canonical array, the input to bundling and the
-/// output of verification. Discovery reads the approved array with the same
-/// limit, so a larger approval would stop it.
+/// Size limit for the full canonical array that verification returns.
+/// Discovery reads the approved array with the same limit, so a larger
+/// approval would stop it.
 const APPROVED_LIMIT: u64 = 16 << 20;
+/// Size limit for a bundling input, which may be pretty-printed.
+const INPUT_LIMIT: u64 = 256 << 20;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,7 +132,7 @@ fn canonical(mut rows: Vec<InputRow>) -> Result<Bundle> {
 }
 
 pub(super) fn bundle(dest: &Path, approved: &Path) -> Result<()> {
-    let rows: Vec<InputRow> = serde_json::from_slice(&read(approved, APPROVED_LIMIT)?)?;
+    let rows: Vec<InputRow> = serde_json::from_slice(&read(approved, INPUT_LIMIT)?)?;
     let bundle = canonical(rows)?;
     let review = Review {
         schema: SCHEMA.into(),
