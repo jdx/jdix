@@ -16,6 +16,8 @@ use {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod offline;
+#[cfg(test)]
+mod tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use offline::{GoProxyInput, GoProxyLimits};
 
@@ -79,8 +81,12 @@ pub(super) struct GoModule {
 }
 
 impl GoModule {
+    // Go module paths are slash-separated elements whose first element
+    // is a dotted host-like name; it may be the whole path, as in
+    // go.opencensus.io. Elements stay within the characters the proxy
+    // escaping and the store snapshot layout handle.
     fn new(path: &str, version: &str) -> Option<Self> {
-        let (domain, _) = path.split_once('/')?;
+        let domain = path.split('/').next()?;
         let valid_domain = domain.contains('.')
             && domain.split('.').all(|label| {
                 !label.is_empty()
