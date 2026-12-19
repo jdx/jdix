@@ -374,10 +374,10 @@ fn record_fingerprint(prefix: &Path, report: &mise_pkg_relocate::Report) {
 }
 
 /// Remove the fingerprint of `prefix`, which is being emptied or replaced,
-/// if it can.
+/// if it can. A file at that name that is not a fingerprint is left alone.
 fn forget_fingerprint(prefix: &Path) {
     if let Some(manifest) = fingerprint(prefix) {
-        let _ = fs::remove_file(manifest);
+        mise_pkg_relocate::forget_fingerprint(&manifest);
     }
 }
 
