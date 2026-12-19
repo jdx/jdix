@@ -13,6 +13,10 @@ use std::sync::Mutex;
 const STORE: &str = "/nix/store/";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
+/// [next_reference] decides a reference within its first bytes: the store
+/// directory, a 32-character hash part, a dash and one name byte.
+pub(super) const SHORTEST_REFERENCE: usize = STORE.len() + 34;
+
 // Keep existing hash aliases stable across the introduction of compact names.
 const HASH_ALIAS_VERSION: u32 = 1;
 const MIN_HASH_LEN: usize = 26;
@@ -314,6 +318,23 @@ impl Paths {
             return None;
         }
         Some(Cow::Owned(store.join(&source[STORE.len()..])))
+    }
+
+    /// How much of `bytes`, a part of a longer stream, [Self::rewrite] can
+    /// rename now. A reference that reaches the end of `bytes` may continue
+    /// past it, and while it is no longer than the longest closure path, its
+    /// full name decides whether it is a case alias of one. Leave it out.
+    pub(super) fn settled(&self, bytes: &[u8]) -> usize {
+        let run = bytes.iter().rev().take_while(|&&b| name_byte(b)).count();
+        let longest = self.by_source.keys().map(String::len).max().unwrap_or(0);
+        match (bytes.len() - run).checked_sub(STORE.len()) {
+            Some(start)
+                if bytes[start..].starts_with(STORE.as_bytes()) && STORE.len() + run <= longest =>
+            {
+                start
+            }
+            _ => bytes.len(),
+        }
     }
 
     /// Whether `source`, a valid store path outside the closure, starts

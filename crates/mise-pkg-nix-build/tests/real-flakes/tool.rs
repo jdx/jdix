@@ -5,7 +5,9 @@
 //! `REAL_FLAKES_FETCH=1` lets it download the sources evaluation locks
 //! itself (`fetchTree`, `fetchTarball`) into the same cache. `realize`
 //! plans and realizes one package through `ClosurePlan` against a local
-//! binary cache mirror.
+//! binary cache mirror, and `develop` stages a dev shell from that mirror
+//! and runs one command in it. Each takes the system to evaluate for, such
+//! as `aarch64-darwin`.
 use mise_pkg_nix_build::{
     BuildError, ClosureProfile, Installable, LocalFlake, LockedFetchPolicy, LockedFetches,
     Request, SourceCache,
@@ -19,6 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
+mod develop;
+#[cfg(target_os = "linux")]
+mod develop_local;
 mod realize;
 
 /// Verified input NARs, keyed by the SHA-256 of the SRI string.
@@ -259,9 +264,9 @@ pub(crate) fn error_json(stage: &str, err: &dyn std::fmt::Display) -> Value {
 }
 
 fn eval(args: &[String]) -> Value {
-    let [cache, kind, name, out, git @ ..] = args else {
+    let [cache, system, kind, name, out, git @ ..] = args else {
         panic!(
-            "eval <cache> <package|app|shell> <name> <out.json> <project> <tracked> <rev> <lastModified>"
+            "eval <cache> <system> <package|app|shell> <name> <out.json> <project> <tracked> <rev> <lastModified>"
         )
     };
     let cache = DirCache(cache.into());
@@ -284,7 +289,7 @@ fn eval(args: &[String]) -> Value {
     let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
     let resolved = root.resolve_installable_with_fetches(
         &inputs,
-        "x86_64-linux",
+        system,
         installable(kind, name),
         &fetches,
     );
@@ -365,7 +370,9 @@ fn main() {
         "eval" => eval(rest),
         "root-nar" => root_nar(rest),
         "realize" => realize::realize(rest),
-        "develop" => realize::develop(rest),
+        "develop" => develop::develop(rest),
+        #[cfg(target_os = "linux")]
+        "develop-local" => develop_local::develop(rest),
         _ => panic!("unknown subcommand {command}"),
     };
     println!("{value}");
