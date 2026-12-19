@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -107,11 +108,26 @@ def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.D
                "--bind", report, "/report", "--",
                "/usr/bin/time", "-f", "%e %M", "-o", "/report/time", *inner]
         rc = subprocess.run(cmd, stdout=stdout, stderr=stderr, stdin=stdin).returncode
-        try:
-            fields = Path(report, "time").read_text().split()
-            return rc, float(fields[-2]), round(int(fields[-1]) / 1024)
-        except (OSError, IndexError, ValueError):
-            return rc, None, None
+        return rc, *report_time(report)
+
+
+def report_time(report):
+    """GNU time's (wall seconds, peak RSS in MiB). With `--ifd`, Nix's builds
+    can write the report directory, so read only a regular file, without
+    following a link or blocking, and only its first 4 KiB."""
+    try:
+        fd = os.open(Path(report, "time"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None, None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, None
+        fields = os.read(fd, 4096).decode().split()
+        return float(fields[-2]), round(int(fields[-1]) / 1024)
+    except (OSError, IndexError, ValueError, UnicodeDecodeError):
+        return None, None
+    finally:
+        os.close(fd)
 
 
 def prlimit():
@@ -187,7 +203,7 @@ class Nix:
             )
         # Registers Nix's own closure in a store that --ifd mounts at /nix.
         self.reginfo = data / "nix" / ".reginfo"
-        if not self.reginfo.exists():
+        if self.ifd and not self.reginfo.exists():
             subprocess.run(
                 ["tar", "-xJf", data / "nix-2.36.0-x86_64-linux.tar.xz", "-C", data / "nix",
                  "--strip-components=1", "nix-2.36.0-x86_64-linux/.reginfo"],
@@ -477,11 +493,7 @@ def native_ifd(data, binary, pid, kind, name, out, ifd, stdout, stderr):
                "-o", f"{report}/time", str(binary), "eval", str(data / "nars"), kind, name, str(out),
                str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified]
         rc = subprocess.run(cmd, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, env=env).returncode
-        try:
-            fields = Path(report, "time").read_text().split()
-            return rc, float(fields[-2]), round(int(fields[-1]) / 1024)
-        except (OSError, IndexError, ValueError):
-            return rc, None, None
+        return rc, *report_time(report)
 
 
 def native_command(data, binary, pid, kind, name, out, online=False):
@@ -510,7 +522,27 @@ def results(data, ifd):
     return data / ("results-ifd" if ifd else "results")
 
 
+def setup_error(pid, slug, kinds, error):
+    return [{"project": slug, "id": pid, "kind": k, "name": "", "nix_attribute": None,
+             "native": {"status": "error", "error": f"setup: {error}"}, "nix": {"status": "skipped"},
+             "verdict": "setup-error"} for k in kinds]
+
+
 def run_project(data, binary, nix, pid, slug, kinds):
+    if not nix.ifd:
+        return compare_project(data, binary, nix, pid, slug, kinds)
+    # Each run resets the project's IFD state, which another invocation
+    # may be using.
+    (data / "ifd-state").mkdir(exist_ok=True)
+    with open(data / "ifd-state" / f"{pid}.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return setup_error(pid, slug, kinds, "another invocation is comparing it with --ifd")
+        return compare_project(data, binary, nix, pid, slug, kinds)
+
+
+def compare_project(data, binary, nix, pid, slug, kinds):
     dirs = Dirs(data, pid, nix.ifd)
     out = results(data, nix.ifd) / pid
     out.mkdir(parents=True, exist_ok=True)
@@ -521,9 +553,7 @@ def run_project(data, binary, nix, pid, slug, kinds):
     rows = []
     error = seed(nix, data, pid, dirs)
     if error:
-        return [{"project": slug, "id": pid, "kind": k, "name": "", "nix_attribute": None,
-                 "native": {"status": "error", "error": f"setup: {error}"}, "nix": {"status": "skipped"},
-                 "verdict": "setup-error"} for k in kinds]
+        return setup_error(pid, slug, kinds, error)
     project = data / "git" / pid
     rc, *_ = nix.run(dirs, project, ["flake", "metadata", "--json", FLAKE], out / "metadata.json", out / "metadata.err")
     try:
@@ -629,16 +659,23 @@ def run_project(data, binary, nix, pid, slug, kinds):
 
 
 def clear(path):
-    """Remove a tree whose objects may be read-only, such as a private store,
-    without following symlinks: with `--ifd`, Nix's builds may plant them."""
-    if path.is_symlink() or path.is_file():
-        path.unlink()
+    """Remove a tree whose objects may be read-only, such as a private store.
+    With `--ifd`, Nix's builds may plant anything in it: symlinks are
+    unlinked, never followed, as are FIFOs and sockets, and each directory
+    is made accessible before it is listed."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
         return
-    if not path.exists():
+    if not stat.S_ISDIR(mode):
+        os.unlink(path)
         return
-    for root, _, _ in os.walk(path):
-        os.chmod(root, 0o700)
-    shutil.rmtree(path)
+    os.chmod(path, 0o700)
+    with os.scandir(path) as entries:
+        children = [Path(entry.path) for entry in entries]
+    for child in children:
+        clear(child)
+    os.rmdir(path)
 
 
 def verdict(row, out, kind):

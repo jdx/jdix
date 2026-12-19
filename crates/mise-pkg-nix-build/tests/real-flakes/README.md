@@ -143,11 +143,13 @@ compares the result:
   substitution from a `file://` binary cache that `ifd-cache/` rebuilds
   from the signed narinfos and NARs in the mirror. Nix's sandbox still has
   no network. The trees the native side fetched during evaluation are
-  added to Nix's store as `source`, like the locked inputs. Run `--fetch`
-  first for any fetches Nix makes before reaching them. Nix enumerates
-  outputs before the native side warms the mirror. An enumeration that
-  forces an import on a cold mirror reports the row as an enumeration
-  error, never a verdict. Run again with the warm mirror.
+  added to Nix's store as `source`, like the locked inputs, after Nix
+  enumerates the outputs. Nix's own fetcher cache from `--fetch` does not
+  carry over, since each `--ifd` run starts with a fresh home. So an
+  enumeration that needs a source outside the root lock, or forces an
+  import on a cold mirror, reports the row as an enumeration error, never
+  a verdict. Only the second case recovers by running again with the warm
+  mirror. One invocation at a time compares a project with `--ifd`.
 
 Unprivileged user namespaces cannot nest inside Bubblewrap on hosts that
 restrict them with AppArmor, as Ubuntu does. So in this mode the native tool
