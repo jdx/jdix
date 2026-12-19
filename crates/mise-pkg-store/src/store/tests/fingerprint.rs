@@ -378,6 +378,33 @@ fn a_manifest_cut_between_entries_is_hashed_in_full() {
 }
 
 // Resetting a store that has recorded nothing, or twice, succeeds.
+// Forgetting removes the manifests and what an interrupted install leaves,
+// and nothing else in the fingerprint directory.
+#[test]
+fn forgetting_leaves_what_is_not_a_fingerprint() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let directory = manifests::directory(&fixture.store).unwrap();
+    fs::write(directory.join(".tmp-left"), b"partial").unwrap();
+    fs::create_dir(directory.join(".settle-1-0")).unwrap();
+    fs::write(directory.join("notes"), b"not a fingerprint").unwrap();
+    fs::create_dir(directory.join("kept")).unwrap();
+    forget_verbatim_fingerprints(&fixture.store).unwrap();
+    assert!(!fixture.manifest().exists());
+    let mut names: Vec<_> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["kept", "notes"]);
+    assert_eq!(
+        fs::read(directory.join("notes")).unwrap(),
+        b"not a fingerprint"
+    );
+    // The next reuse hashes in full again.
+    assert_eq!(fixture.reuse().unwrap(), 1);
+}
+
 #[test]
 fn forgetting_without_fingerprints_succeeds() {
     let fixture = Fixture::new();
