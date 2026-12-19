@@ -90,8 +90,13 @@ fn fetch_tree_never_substitutes_a_different_pin_or_ignores_options() {
         format!(r#"{REQUEST} ref = "main";"#),
         format!("{REQUEST} submodules = true;"),
     ] {
+        // A pin the lock lacks would need a fetch, never a substitute.
         let err = resolve(&files, node(&files), &request).unwrap_err();
-        assert!(err.to_string().contains("fetchTree"), "{request}: {err}");
+        assert!(
+            err.to_string().contains("fetchTree")
+                || matches!(err.root(), Error::FetchUnavailable(_)),
+            "{request}: {err}"
+        );
     }
     let other = archive(&[("tree-sitter.json", "{}")]);
     assert!(matches!(
@@ -143,12 +148,12 @@ fn incomplete_or_inapplicable_github_metadata_does_not_authorize_lookup() {
         .remove("lastModified");
     let mut count = node(&files);
     count["locked"]["revCount"] = json!(1);
+    // The lock fixes the hash but cannot supply sourceInfo, so only a
+    // fetch could serve the commit.
     for pin in [missing, count] {
-        assert!(
-            resolve(&files, pin, REQUEST)
-                .unwrap_err()
-                .to_string()
-                .contains("fetchTree")
+        assert_eq!(
+            resolve(&files, pin, REQUEST).unwrap_err().root(),
+            &Error::FetchUnavailable(format!("github:example/grammars/{REV}"))
         );
     }
     let mut zero = node(&files);
