@@ -130,10 +130,14 @@ impl Existing {
 }
 
 /// The checks of [Existing] that do not depend on the expected bytes, for
-/// every one of `paths` in `prefix`: each is this user's, on the prefix's
-/// mount, without file flags, unexpected extended attributes or ACLs. A
-/// host label returns `Unsupported`, as [Existing::finish] does.
+/// every one of `paths` in `prefix`: the prefix has exactly mode 0700, and
+/// each path is this user's, on the prefix's mount, without file flags,
+/// unexpected extended attributes or ACLs. A host label returns
+/// `Unsupported`, as [Existing::finish] does.
 pub(crate) fn check_host(prefix: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    if prefix.symlink_metadata()?.mode() & 0o7777 != 0o700 {
+        return Err(mismatch(prefix));
+    }
     let labels = Labels::new();
     let mount = checked_mount(prefix, &labels)?;
     let uid = rustix::process::geteuid().as_raw();
