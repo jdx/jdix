@@ -75,11 +75,14 @@ fn inert_prompts(flake: [Option<&str>; 3], conf: [bool; 3]) -> bool {
 
 /// Whether inert text can follow unknown text: after a `$` without forming
 /// `$(`, `${` or `$[`, and after a backslash without forming a numeric
-/// escape. Of the display escapes, only `\W`, a directory's own name, can
-/// start with `(`, `{` or `[`.
+/// escape. Most display escapes insert text from the host (`\u`, `\h`,
+/// `\W`, the time), which could start with one of those, so only escapes
+/// with fixed output may come first.
 fn continues_nothing(value: &str) -> bool {
-    !(value.starts_with(['(', '{', '[', '0', '1', '2', '3', '4', '5', '6', '7'])
-        || value.starts_with("\\W"))
+    match value.strip_prefix('\\') {
+        Some(escape) => escape.starts_with(['[', ']', 'e', 'a', 'n', 'r']),
+        None => !value.starts_with(['(', '{', '[', '0', '1', '2', '3', '4', '5', '6', '7']),
+    }
 }
 
 const CACHES: [&str; 4] = [
@@ -233,7 +236,11 @@ mod tests {
         let none = [false; 3];
         // The inherited PS1 may be `\w\$`, and `\$(id)` runs `id`.
         // It may also be `x\4`, and `\44(id)` decodes to `$(id)`.
-        for suffix in ["(id)", "{x@P}", "[1]", "\\W", "4(id)", "0"] {
+        // Escapes that insert host text, such as a user or directory name,
+        // could too.
+        for suffix in [
+            "(id)", "{x@P}", "[1]", "4(id)", "0", "\\W", "\\u", "\\h", "\\w", "\\t", "\\\\",
+        ] {
             assert!(!inert_prompts([None, None, Some(suffix)], none), "{suffix}");
             assert!(
                 !inert_prompts([None, Some(suffix), None], [true, false, false]),
@@ -248,6 +255,7 @@ mod tests {
         assert!(inert_prompts([None, None, Some(" (dev)")], none));
         assert!(inert_prompts([None, None, Some("8 ok")], none));
         assert!(inert_prompts([None, None, Some("\\[\\e[32m\\]>")], none));
+        assert!(inert_prompts([None, None, Some("\\n> ")], none));
         // Text the flake sets itself is known: `(` after it is fine.
         assert!(inert_prompts([None, Some("\\w> "), Some("(dev)")], none));
     }
