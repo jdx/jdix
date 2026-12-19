@@ -86,7 +86,7 @@ fn restores_deep_trees_with_few_descriptors() {
     let deepest = dirs.last().unwrap().strip_prefix(&built).unwrap();
     let targets = tempfile::tempdir().unwrap();
     let target = targets.path().join("out");
-    restore_store(&built, &target, store.path()).unwrap();
+    restore_store(&built, &target, store.path(), &[]).unwrap();
     assert_eq!(fs::read(target.join(deepest).join("f")).unwrap(), b"x");
     assert!(target.join(deepest).join("e").is_dir());
     remove_tree(&target).unwrap();

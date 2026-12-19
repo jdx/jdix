@@ -11,7 +11,11 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
+use crate::paths::NIX32;
+use std::collections::BTreeSet;
+
 const STORE_DIR: &[u8] = b"/nix/store";
+const HASH_LEN: usize = 32;
 const CHUNK: usize = 1 << 20;
 
 /// What [restore_store] changed.
@@ -30,25 +34,53 @@ pub struct Restored {
 /// rewriting of hash parts. Changed Mach-O images are signed again ad hoc on
 /// macOS, preserving entitlements, and checked strictly. They fail elsewhere.
 ///
+/// The canonical spelling of `store`, when it differs (macOS resolves
+/// `/tmp/abcde` to `/private/tmp/abcde`), is an alias of it: programs that
+/// locate themselves through `realpath`, such as Zig and Python, record it.
+/// Where it is followed by `/`, the 32-character hash part of one of
+/// `objects` and `-`, it becomes the same number of bytes: as many extra
+/// slashes as it is longer, then `/nix/store`, so the path still resolves
+/// to the same place and keeps its length. A later relocation finds the
+/// ordinary reference after the slashes. The canonical spelling anywhere
+/// else, or one that would leave exactly two leading slashes, fails with
+/// [io::ErrorKind::InvalidData] or [io::ErrorKind::Unsupported].
+///
+/// `objects` names the store objects the output may refer to, the build's
+/// closure and its outputs, each as `<hash>-<name>`.
+///
 /// The result is what a builder that saw `/nix/store` would have written,
 /// unless it computed something from the path that the bytes no longer
-/// show, such as a checksum or compressed text. The canonical spelling of
-/// `store`, when it differs (macOS `/private/tmp/...`), cannot be restored
-/// without changing lengths and fails with [io::ErrorKind::InvalidData].
-/// `target` must not exist. Its parent must, and be private (0700): it also
-/// holds the short-lived copies of bundle executables made for signing.
-/// Symlinks are never followed: each entry is opened through its parent
-/// directory's descriptor.
-pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<Restored> {
+/// show, such as a checksum or compressed text, or it compares the extra
+/// slashes as text. `target` must not exist. Its parent must, and be private
+/// (0700): it also holds the short-lived copies of bundle executables made
+/// for signing. Symlinks are never followed: each entry is opened through
+/// its parent directory's descriptor.
+pub fn restore_store(
+    source: &Path,
+    target: &Path,
+    store: &Path,
+    objects: &[&str],
+) -> io::Result<Restored> {
     let from = store.as_os_str().as_bytes();
     if from.len() != STORE_DIR.len() || !store.is_absolute() {
         return Err(invalid("expected a store directory as long as /nix/store"));
     }
+    let mut hashes = BTreeSet::new();
+    for name in objects {
+        let hash = name.as_bytes().get(..HASH_LEN);
+        match (hash, name.as_bytes().get(HASH_LEN)) {
+            (Some(hash), Some(b'-')) if hash.iter().all(|b| NIX32.contains(b)) => {
+                hashes.insert(hash);
+            }
+            _ => return Err(invalid(format!("invalid store object name {name}"))),
+        }
+    }
     let physical = store.canonicalize()?;
-    let forbidden = (physical != store).then(|| physical.into_os_string().into_vec());
+    let canonical = (physical != store).then(|| physical.into_os_string().into_vec());
     let rewriter = Rewriter {
         from,
-        forbidden: forbidden.as_deref(),
+        canonical: canonical.as_deref(),
+        hashes,
     };
     let (Some(parent), Some(name)) = (source.parent(), source.file_name()) else {
         return Err(invalid("expected a named source"));
@@ -187,7 +219,8 @@ fn restore_node(
         }
         FileType::Symlink => {
             let mut target = rfs::readlinkat(&*input.dir, input.name, Vec::new())?.into_bytes();
-            let changed = rewriter.rewrite(&mut target).map_err(context)?;
+            let end = target.len();
+            let changed = rewriter.rewrite(&mut target, end).map_err(context)?;
             symlink(OsStr::from_bytes(&target), output)?;
             #[cfg(target_os = "linux")]
             state.writes.created();
@@ -257,27 +290,92 @@ fn sync_file(file: &File) -> io::Result<()> {
 
 struct Rewriter<'a> {
     from: &'a [u8],
-    forbidden: Option<&'a [u8]>,
+    /// The canonical spelling of `from`, when it differs.
+    canonical: Option<&'a [u8]>,
+    /// Hash parts of the objects an alias may name.
+    hashes: BTreeSet<&'a [u8]>,
 }
 
 impl Rewriter<'_> {
-    fn rewrite(&self, bytes: &mut [u8]) -> io::Result<bool> {
-        // Look for the longer canonical spelling before rewriting the
-        // logical path it contains.
-        if let Some(forbidden) = self.forbidden
-            && memmem::find(bytes, forbidden).is_some()
-        {
-            return Err(invalid(format!(
-                "build output refers to the private store as {}",
-                String::from_utf8_lossy(forbidden)
-            )));
+    /// Bytes a match needs to be decided: the canonical spelling, a slash,
+    /// a hash part and a dash.
+    fn window(&self) -> usize {
+        match self.canonical {
+            Some(canonical) => self.from.len().max(canonical.len() + HASH_LEN + 2),
+            None => self.from.len(),
+        }
+    }
+
+    /// Rewrite the matches that start before `limit`, which must leave
+    /// [Self::window] bytes after it unless it is the end. Returns whether
+    /// anything changed.
+    fn rewrite(&self, bytes: &mut [u8], limit: usize) -> io::Result<bool> {
+        // The next match of each spelling at or after `at`, cached until
+        // `at` passes it. `usize::MAX` records that there is none.
+        fn next(bytes: &[u8], needle: &[u8], at: usize, last: &mut Option<usize>) -> Option<usize> {
+            match *last {
+                Some(found) if found >= at => {}
+                _ => {
+                    *last = Some(memmem::find(&bytes[at..], needle).map_or(usize::MAX, |i| at + i))
+                }
+            }
+            last.filter(|&found| found != usize::MAX)
         }
         let mut changed = false;
-        let mut offset = 0;
-        while let Some(found) = memmem::find(&bytes[offset..], self.from) {
-            let start = offset + found;
-            bytes[start..start + STORE_DIR.len()].copy_from_slice(STORE_DIR);
-            offset = start + STORE_DIR.len();
+        let mut at = 0;
+        let (mut plain_at, mut alias_at) = (None, None);
+        loop {
+            let plain = next(bytes, self.from, at, &mut plain_at);
+            let alias = self
+                .canonical
+                .and_then(|c| Some((next(bytes, c, at, &mut alias_at)?, c)));
+            let found = (plain, alias);
+            let (start, canonical) = match found {
+                (Some(p), Some((a, c))) if a <= p => (a, Some(c)),
+                (Some(p), Some((a, _))) if a < p + self.from.len() => {
+                    return Err(invalid(format!(
+                        "build output names the private store {} overlapping its canonical spelling",
+                        String::from_utf8_lossy(self.from)
+                    )));
+                }
+                (Some(p), _) => (p, None),
+                (None, Some((a, c))) => (a, Some(c)),
+                (None, None) => break,
+            };
+            if start >= limit {
+                break;
+            }
+            let Some(canonical) = canonical else {
+                bytes[start..start + STORE_DIR.len()].copy_from_slice(STORE_DIR);
+                at = start + STORE_DIR.len();
+                changed = true;
+                continue;
+            };
+            let end = start + canonical.len();
+            let hash = bytes.get(end + 1..end + 1 + HASH_LEN);
+            let known = bytes.get(end) == Some(&b'/')
+                && bytes.get(end + 1 + HASH_LEN) == Some(&b'-')
+                && hash.is_some_and(|hash| self.hashes.contains(hash));
+            if !known {
+                return Err(invalid(format!(
+                    "build output refers to the private store as {} without naming an object of the build",
+                    String::from_utf8_lossy(canonical)
+                )));
+            }
+            // More than two leading slashes are one; exactly two may not be.
+            let Some(extra) = canonical
+                .len()
+                .checked_sub(STORE_DIR.len())
+                .filter(|&extra| extra >= 2)
+            else {
+                return Err(unsupported(format!(
+                    "the canonical spelling {} is too short for an alias",
+                    String::from_utf8_lossy(canonical)
+                )));
+            };
+            bytes[start..start + extra].fill(b'/');
+            bytes[start + extra..end].copy_from_slice(STORE_DIR);
+            at = end;
             changed = true;
         }
         Ok(changed)
@@ -286,13 +384,8 @@ impl Rewriter<'_> {
     /// Rewrite a whole file in bounded memory. Returns whether anything
     /// changed and whether it starts like a Mach-O image.
     fn stream(&self, reader: &mut impl Read, writer: &mut impl Write) -> io::Result<(bool, bool)> {
-        // Keep enough of each chunk to see a match across the boundary.
-        let keep = self
-            .forbidden
-            .unwrap_or(self.from)
-            .len()
-            .max(self.from.len())
-            - 1;
+        // Keep enough of each chunk to decide a match across the boundary.
+        let keep = self.window() - 1;
         let mut buffer = Vec::with_capacity(CHUNK + keep);
         let mut changed = false;
         let mut image = None;
@@ -310,12 +403,12 @@ impl Rewriter<'_> {
             if image.is_none() && (buffer.len() >= 8 || read == 0) {
                 image = Some(binary::is_macho(&buffer));
             }
-            changed |= self.rewrite(&mut buffer)?;
             let emit = if read == 0 {
                 buffer.len()
             } else {
                 buffer.len().saturating_sub(keep)
             };
+            changed |= self.rewrite(&mut buffer, emit)?;
             writer.write_all(&buffer[..emit])?;
             buffer.drain(..emit);
             if read == 0 {
@@ -329,8 +422,20 @@ impl Rewriter<'_> {
 mod tests {
     use super::*;
 
-    fn rewriter<'a>(from: &'a [u8], forbidden: Option<&'a [u8]>) -> Rewriter<'a> {
-        Rewriter { from, forbidden }
+    const HASH: &[u8; 32] = b"0cd870ipzzq3ayc2dfj32f5if8cjhijy";
+
+    fn rewriter<'a>(from: &'a [u8], canonical: Option<&'a [u8]>) -> Rewriter<'a> {
+        Rewriter {
+            from,
+            canonical,
+            hashes: BTreeSet::from([&HASH[..]]),
+        }
+    }
+
+    fn stream(rewriter: &Rewriter<'_>, data: &[u8]) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        rewriter.stream(&mut &data[..], &mut out)?;
+        Ok(out)
     }
 
     #[test]
@@ -350,24 +455,91 @@ mod tests {
         }
     }
 
+    /// The canonical spelling followed by a known hash part becomes as many
+    /// slashes as it is longer, then `/nix/store`, wherever chunks split it.
     #[test]
-    fn rejects_the_canonical_spelling_across_chunk_boundaries() {
+    fn aliases_the_canonical_spelling_across_chunk_boundaries() {
         let store = b"/tmp/abcde";
         let physical = b"/private/tmp/abcde";
-        for offset in [0, CHUNK - 17, CHUNK - 9, CHUNK - 1, CHUNK + 4] {
+        let reference = [&physical[..], b"/", HASH, b"-zig/lib"].concat();
+        let restored = [&b"/////////nix/store/"[..], HASH, b"-zig/lib"].concat();
+        assert_eq!(restored.len(), reference.len());
+        for offset in [
+            0,
+            CHUNK - 51,
+            CHUNK - 30,
+            CHUNK - 17,
+            CHUNK - 9,
+            CHUNK - 1,
+            CHUNK + 4,
+        ] {
             let mut data = vec![b'x'; 2 * CHUNK];
-            data[offset..offset + physical.len()].copy_from_slice(physical);
-            let error = rewriter(store, Some(physical))
-                .stream(&mut data.as_slice(), &mut Vec::new())
-                .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{offset}");
+            data[offset..offset + reference.len()].copy_from_slice(&reference);
+            // A plain reference right behind it.
+            let plain = offset + reference.len();
+            data[plain..plain + store.len()].copy_from_slice(store);
+            let mut expected = data.clone();
+            expected[offset..offset + restored.len()].copy_from_slice(&restored);
+            expected[plain..plain + store.len()].copy_from_slice(STORE_DIR);
+            let out = stream(&rewriter(store, Some(physical)), &data).unwrap();
+            assert!(out == expected, "{offset}");
         }
-        let mut out = Vec::new();
-        let (changed, _) = rewriter(store, Some(physical))
-            .stream(&mut &b"/tmp/abcde/x private/tmp"[..], &mut out)
-            .unwrap();
-        assert!(changed);
+        // At the very end of the input too.
+        let out = stream(&rewriter(store, Some(physical)), &reference).unwrap();
+        assert_eq!(out, restored);
+    }
+
+    /// Without a known hash part right after it, the canonical spelling
+    /// names nothing the build can restore: the bare directory, one of its
+    /// entries, or an object outside the build. It is never rewritten.
+    #[test]
+    fn refuses_the_canonical_spelling_without_a_known_object() {
+        let store = b"/tmp/abcde";
+        let physical = b"/private/tmp/abcde";
+        let other = b"1cd870ipzzq3ayc2dfj32f5if8cjhijy";
+        for tail in [
+            &b""[..],
+            b"/",
+            b"/.done",
+            &[&b"/"[..], other, b"-zig"].concat(),
+            &[&b"/"[..], HASH].concat(),
+            &[&b"/"[..], HASH, b"/"].concat(),
+            &[&b"x"[..], HASH, b"-zig"].concat(),
+        ] {
+            for offset in [0, CHUNK - 17, CHUNK - 9, CHUNK - 1, CHUNK + 4] {
+                let mut data = vec![b'x'; 2 * CHUNK];
+                let text = [&physical[..], tail].concat();
+                data[offset..offset + text.len()].copy_from_slice(&text);
+                let error = stream(&rewriter(store, Some(physical)), &data).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{offset}");
+            }
+            let mut text = [&physical[..], tail].concat();
+            let end = text.len();
+            let error = rewriter(store, Some(physical))
+                .rewrite(&mut text, end)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            // Left as it was.
+            assert_eq!(text, [&physical[..], tail].concat());
+        }
+        let out = stream(
+            &rewriter(store, Some(physical)),
+            b"/tmp/abcde/x private/tmp",
+        )
+        .unwrap();
         assert_eq!(out, b"/nix/store/x private/tmp");
+    }
+
+    /// One extra byte would leave exactly two leading slashes, whose meaning
+    /// POSIX leaves to the system.
+    #[test]
+    fn refuses_an_alias_with_two_leading_slashes() {
+        let reference = [&b"/atmp/abcde/"[..], HASH, b"-x"].concat();
+        let mut text = reference.clone();
+        let error = rewriter(b"/tmp/abcde", Some(b"/atmp/abcde"))
+            .rewrite(&mut text, reference.len())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
