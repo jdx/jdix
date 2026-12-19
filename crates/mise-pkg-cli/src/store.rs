@@ -103,7 +103,8 @@ fn apply(action: Action, dry_run: bool, yes: bool) -> Result<()> {
     };
     if plan.is_done() {
         return match action {
-            Action::Setup => report(system::status()),
+            // As after running steps: only a healthy store is set up.
+            Action::Setup => finish(action),
             Action::Teardown => {
                 println!("Nothing to remove");
                 Ok(())

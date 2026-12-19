@@ -48,6 +48,14 @@ pub(super) const FSTAB_LINE: &str = "LABEL=mise-pkg-nix /nix apfs rw,nobrowse";
 /// Written with [FSTAB_LINE] when setup adds `nix` to synthetic.conf, so
 /// teardown removes only a line that setup added.
 pub(super) const FSTAB_NOTE: &str = "# mise-pkg added nix to /etc/synthetic.conf";
+/// Adds `nix` to synthetic.conf unless it is there when this runs, and
+/// records in fstab that setup added it only once it has. Stopped between
+/// the two, the line is unattributed, and teardown leaves it.
+pub(super) const ADD_NIX: &str = "\
+nl() { if [ -s \"$1\" ] && [ -n \"$(/usr/bin/tail -c 1 \"$1\")\" ]; then echo >> \"$1\"; fi; }; \
+/usr/bin/grep -q '^nix[[:space:]]*$' /etc/synthetic.conf 2>/dev/null && exit 0; \
+nl /etc/synthetic.conf && echo nix >> /etc/synthetic.conf && \
+nl /etc/fstab && echo '# mise-pkg added nix to /etc/synthetic.conf' >> /etc/fstab";
 const APFS_UTIL: &str = "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util";
 const DISKUTIL: &str = "/usr/sbin/diskutil";
 const NEVER_INDEX: &str = "/nix/.metadata_never_index";
@@ -71,7 +79,7 @@ pub struct RootCommand {
 }
 
 impl RootCommand {
-    fn new(program: &str, args: &[&str]) -> Self {
+    pub(super) fn new(program: &str, args: &[&str]) -> Self {
         Self {
             program: program.to_owned(),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -337,6 +345,10 @@ impl Plan {
                      command again to see the new plan"
                 ))
             };
+            // A step shown as done was never agreed to run.
+            if step.done {
+                return Err(changed("the step, shown as done, was undone".into()));
+            }
             let Some(position) = fresh.steps.iter().position(|s| s.check == step.check) else {
                 return Err(changed(
                     "the host changed and the step is no longer planned".into(),
@@ -422,10 +434,15 @@ impl fmt::Display for Status {
                     "{STORE} is partly set up. Still to do: {}",
                     pending.join("; ")
                 )?;
+                // It may be a setup or a teardown that stopped part way.
                 if *reboot {
-                    write!(f, ". Reboot, then run setup again")?;
+                    write!(f, ". Reboot, then run setup again to finish it")
+                } else {
+                    write!(
+                        f,
+                        ". Run setup to finish it, or teardown to remove the rest"
+                    )
                 }
-                Ok(())
             }
             Status::Broken(refusal) => write!(f, "{STORE} is set up but unusable: {refusal}"),
             Status::Refused(refusal) => write!(f, "{refusal}"),
@@ -828,7 +845,9 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal
             path: "/nix".into(),
             reason: format!(
                 "a volume named {VOLUME} exists, but neither the fstab entry nor the \
-                 marker that setup writes says setup created it. If it is not in use, \
+                 marker that setup writes says setup created it. If setup created it \
+                 for you, mount it with `sudo diskutil mount -mountPoint /nix {VOLUME}` \
+                 so that its marker shows, and run setup again. If it is not in use, \
                  delete it with `diskutil apfs deleteVolume {VOLUME}`"
             ),
         });
@@ -876,19 +895,9 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal
             reason: "it makes /nix a link to somewhere else".into(),
         });
     }
-    let synthetic = match mac.synthetic.as_deref() {
-        Some(text) if !text.is_empty() && !text.ends_with('\n') => "\nnix\n",
-        _ => "nix\n",
-    };
-    // A nix line that is there already is someone else's to keep.
-    let entry = if mac.synthetic.as_deref().is_some_and(names_nix) {
-        format!("{FSTAB_LINE}\n")
-    } else {
-        format!("{FSTAB_NOTE}\n{FSTAB_LINE}\n")
-    };
     let fstab = match mac.fstab.as_deref() {
-        Some(text) if !text.is_empty() && !text.ends_with('\n') => format!("\n{entry}"),
-        _ => entry,
+        Some(text) if !text.is_empty() && !text.ends_with('\n') => format!("\n{FSTAB_LINE}\n"),
+        _ => format!("{FSTAB_LINE}\n"),
     };
     let mut stitch = Step::new(
         "create the /nix mount point now instead of at the next boot",
@@ -909,7 +918,7 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal
         ),
         Step::new(
             "ask macOS for an empty /nix mount point",
-            RootCommand::new("/usr/bin/tee", &["-a", SYNTHETIC]).with_stdin(synthetic),
+            RootCommand::new("/bin/sh", &["-c", ADD_NIX]),
             Check::SyntheticNamesNix(true),
         ),
         stitch,
@@ -1004,7 +1013,9 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                     path: "/nix".into(),
                     reason: format!(
                         "the volume {VOLUME} has neither the fstab entry nor the marker \
-                         that setup writes"
+                         that setup writes. If setup created it for you, mount it with \
+                         `sudo diskutil mount -mountPoint /nix {VOLUME}` so that its marker \
+                         shows, and run teardown again"
                     ),
                 });
             }

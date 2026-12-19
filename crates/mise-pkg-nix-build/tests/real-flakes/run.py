@@ -1131,7 +1131,9 @@ def realize_locked(data, binary, row, project, rev, last_modified, out, result, 
     tag = command
     # In the opt-in system store mode, objects go to the shared /nix/store,
     # so the offline run finds what the online run installed.
-    system_store = "REAL_FLAKES_SYSTEM_STORE" in os.environ
+    # Only develop-local supports it, and only with a nonempty value, as in
+    # develop_local.rs. Other commands keep their store under `work`.
+    system_store = command == "develop-local" and bool(os.environ.get("REAL_FLAKES_SYSTEM_STORE"))
     for mode in ("online", "offline"):
         cold = store_is_empty() if system_store else True
         # Relocation needs a private prefix shorter than every store path
