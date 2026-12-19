@@ -130,3 +130,22 @@ fn relocates_and_seals_deep_trees_with_few_descriptors() {
     let mode = tool.metadata().unwrap().permissions().mode();
     assert_eq!(mode & 0o7777, 0o444);
 }
+
+/// A parent with search and write but no read still lets a tree in it be
+/// removed: the walk only searches it.
+#[test]
+fn removes_trees_from_parents_without_read_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let top = parent.join("tree");
+    nest(&top, 3, true);
+    fs::write(parent.join("file"), "x").unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+    remove_tree(&top).unwrap();
+    remove_tree(&parent.join("file")).unwrap();
+    let mode = parent.symlink_metadata().unwrap().permissions().mode();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    assert_eq!(mode & 0o7777, 0o300);
+}

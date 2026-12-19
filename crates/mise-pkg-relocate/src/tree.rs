@@ -579,7 +579,8 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    // The parent may allow search and write but not read (mode 0300).
+    let flags = search_only() | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let removed = openat(CWD, parent, flags, Mode::empty())
         .map_err(io::Error::from)
         .and_then(|parent| remove_in(parent, name));
@@ -622,7 +623,10 @@ fn remove_in(parent: std::os::fd::OwnedFd, name: &OsStr) -> io::Result<()> {
         let Some(name) = levels.pop().unwrap().name else {
             return Ok(());
         };
-        current = reopen_parent(&current, levels.last().unwrap().id)?;
+        // The names below the parent are listed already, so search is
+        // enough, as for the top, which need not be readable.
+        let id = levels.last().unwrap().id;
+        current = reopen_parent_with(&current, id, search_only())?;
         unlinkat(&current, &name, AtFlags::REMOVEDIR)?;
     }
 }
@@ -704,6 +708,21 @@ pub(crate) fn within<T>(
     Ok(result)
 }
 
+/// Access to a directory that needs only search permission, for a
+/// descriptor used as the base of `*at` calls but never listed: `O_PATH` on
+/// Linux and `O_SEARCH` on macOS (`O_EXEC` with `O_DIRECTORY`, which rustix
+/// does not name; libc defines `O_EXEC` as 0x40000000). Elsewhere a
+/// directory must also be readable.
+fn search_only() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    return OFlags::from_bits_retain(0x4000_0000);
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    return OFlags::RDONLY;
+}
+
 /// A directory's device and inode.
 pub(crate) type Identity = (rustix::fs::Dev, u64);
 
@@ -718,9 +737,18 @@ pub(crate) fn reopen_parent(
     dir: impl std::os::fd::AsFd,
     id: Identity,
 ) -> io::Result<std::os::fd::OwnedFd> {
+    reopen_parent_with(dir, id, rustix::fs::OFlags::RDONLY)
+}
+
+/// [reopen_parent], opening it with `access`, such as [search_only].
+fn reopen_parent_with(
+    dir: impl std::os::fd::AsFd,
+    id: Identity,
+    access: rustix::fs::OFlags,
+) -> io::Result<std::os::fd::OwnedFd> {
     use rustix::fs::{Mode, OFlags, fstat, openat};
 
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let parent = openat(dir, "..", flags, Mode::empty())?;
     if identity(&fstat(&parent)?) != id {
         return Err(invalid("directory moved during the walk"));
