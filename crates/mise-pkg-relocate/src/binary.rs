@@ -757,7 +757,8 @@ pub fn sign_from(original: &[u8], path: &Path, stage: &Path) -> io::Result<Vec<u
 pub fn signed_copy(input: &Path, name: &std::ffi::OsStr, data: &[u8]) -> io::Result<Vec<u8>> {
     use crate::tree::{INPUT_LIMIT, read_file};
 
-    let before = check_macho(&read_file(input, INPUT_LIMIT)?)?;
+    let original = read_file(input, INPUT_LIMIT)?;
+    let before = check_macho(&original)?;
     let mut sign = SIGN.to_vec();
     if before
         .iter()
