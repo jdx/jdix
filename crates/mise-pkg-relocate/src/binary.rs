@@ -489,6 +489,75 @@ fn check_slice(bytes: &[u8]) -> object::read::Result<Slice<'_>> {
 
 #[cfg(target_os = "macos")]
 fn codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
+    let (alone, here): (Vec<&Path>, Vec<&Path>) = paths
+        .iter()
+        .map(AsRef::as_ref)
+        .partition(|path| bundle_executable(path));
+    if !here.is_empty() {
+        run_codesign(args, &here)?;
+    }
+    for path in alone {
+        codesign_alone(args, path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+/// Whether codesign would take `path` for the main executable of a bundle
+/// (`*/Contents/MacOS/*`) or framework (`*.framework/Versions/*/*` or
+/// `*.framework/*`) and sign or verify the whole bundle instead.
+#[cfg(target_os = "macos")]
+pub(crate) fn bundle_executable(path: &Path) -> bool {
+    use std::ffi::OsStr;
+
+    fn named(path: Option<&Path>, name: &str) -> bool {
+        path.and_then(Path::file_name) == Some(OsStr::new(name))
+    }
+    fn framework(path: Option<&Path>) -> bool {
+        path.and_then(Path::extension) == Some(OsStr::new("framework"))
+    }
+    let parent = path.parent();
+    let grandparent = parent.and_then(Path::parent);
+    (named(parent, "MacOS") && named(grandparent, "Contents"))
+        || framework(parent)
+        || (named(grandparent, "Versions") && framework(grandparent.and_then(Path::parent)))
+}
+
+/// Signing the main executable of a bundle adds `Contents/_CodeSignature`
+/// and seals every resource, and strict verification then demands that
+/// seal. Nix bundles carry neither, and a relocated tree must contain
+/// exactly the files of its source. Run codesign on a copy in a private
+/// directory outside any bundle, and copy a signed result back.
+#[cfg(target_os = "macos")]
+fn codesign_alone(args: &[&str], path: &Path) -> io::Result<()> {
+    use crate::tree::{FINAL_LIMIT, read_file};
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("expected a named Mach-O image"))?;
+    let dir = tempfile::Builder::new().prefix("mise-pkg-sign").tempdir()?;
+    let copy = dir.path().join(name);
+    let before = read_file(path, FINAL_LIMIT)?;
+    let mut file = std::fs::File::create_new(&copy)?;
+    file.write_all(&before)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    drop(file);
+    run_codesign(args, &[&copy])?;
+    let after = read_file(&copy, FINAL_LIMIT)?;
+    if after != before {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        file.write_all(&after)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
     let result = std::process::Command::new("/usr/bin/codesign")
         .env_clear()
         .args(args)

@@ -824,6 +824,91 @@ fn check_signed_rpath(arch_flags: &[&str]) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
+    use std::process::Command;
+    let objects = jq();
+    let source = private();
+    let root = input(source.path(), &objects[0]);
+    let contents = root.join("Applications/T.app/Contents");
+    fs::create_dir_all(contents.join("MacOS")).unwrap();
+    fs::create_dir_all(contents.join("Resources")).unwrap();
+    fs::write(
+        contents.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>T</string>
+<key>CFBundleIdentifier</key><string>org.example.t</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    // Copied after the executable, so a bundle seal made then would miss it.
+    fs::write(contents.join("Resources/text"), "resource").unwrap();
+    let main = source.path().join("main.c");
+    fs::write(&main, "int main(void) { return 0; }").unwrap();
+    assert!(
+        Command::new("/usr/bin/cc")
+            .arg(&main)
+            .arg("-o")
+            .arg(contents.join("MacOS/T"))
+            .arg(format!("-Wl,-rpath,{}/lib", objects[0].store_path))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = private_prefix(50);
+    let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
+    assert_eq!(report.macho_files_signed, 1);
+    let scratch = private_prefix(50);
+    let trees = [(objects[0].clone(), root)];
+    let temporary = crate::relocate_scratch(&trees, scratch.path()).unwrap();
+    for object in [&report.objects[0], &temporary[0]] {
+        let contents = object.path.join("Applications/T.app/Contents");
+        assert!(!contents.join("_CodeSignature").exists());
+        // The image is valid on its own, as exec checks it.
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("T");
+        fs::copy(contents.join("MacOS/T"), &copy).unwrap();
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--all-architectures"])
+                .arg(&copy)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new(contents.join("MacOS/T"))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recognizes_bundle_and_framework_executables() {
+    for path in [
+        "/p/A.app/Contents/MacOS/A",
+        "/p/A.app/Contents/PlugIns/B.bundle/Contents/MacOS/helper",
+        "/p/F.framework/Versions/A/F",
+        "/p/F.framework/F",
+    ] {
+        assert!(binary::bundle_executable(Path::new(path)), "{path}");
+    }
+    for path in [
+        "/p/bin/A",
+        "/p/A.app/Contents/Frameworks/libz.dylib",
+        "/p/F.framework/Versions/A/Libraries/libz.dylib",
+        "/p/MacOS/A",
+    ] {
+        assert!(!binary::bundle_executable(Path::new(path)), "{path}");
+    }
+}
+
 #[test]
 fn private_store_links_use_the_dependency_alias() {
     let objects = jq();
