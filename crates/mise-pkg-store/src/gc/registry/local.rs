@@ -317,6 +317,23 @@ pub(crate) fn record(
     super::sync_directory(&dir)
 }
 
+impl super::Registry {
+    /// The recorded local output at `store_path`, as
+    /// [Self::objects] lists it, to lease, pin or root while it is in use.
+    /// None if nothing is there, or what is there has no record or one for
+    /// an entry it replaced: GC keeps such an entry anyway.
+    pub fn local(&self, store_path: &str) -> io::Result<Option<Object>> {
+        key(store_path)?;
+        let name = &store_path[metadata::PREFIX.len()..];
+        let entry = match self.store.join(name).symlink_metadata() {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        current(&self.store.join(super::DIRECTORY), store_path, &entry)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

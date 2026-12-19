@@ -75,6 +75,18 @@ fn import(store: &SystemStore, object: &LocalObject) -> Result<std::path::PathBu
     Ok(path)
 }
 
+/// A caller root for each of `objects`, as an install receipt would be.
+pub(super) fn roots(objects: &[LocalObject]) -> Vec<mise_pkg_store::gc::Root<'_>> {
+    objects
+        .iter()
+        .map(|object| mise_pkg_store::gc::Root {
+            kind: mise_pkg_store::gc::RootKind::Receipt,
+            store_path: &object.store_path,
+            nar_hash: &object.nar_hash,
+        })
+        .collect()
+}
+
 /// Counts the bytes written through it.
 struct Counted<W>(W, u64);
 
@@ -168,6 +180,63 @@ mod tests {
         assert_eq!(mode & 0o777, 0o555);
         // Publishing again reuses the verified object.
         publish_with(vec![object], open).unwrap();
+    }
+
+    #[test]
+    fn a_built_output_survives_reclaim_while_its_report_roots_it() {
+        use mise_pkg_store::gc::Registry;
+        let (root, store) = system_root();
+        let registry = Registry::initialize(&store.path()).unwrap();
+        let builds = tempfile::tempdir().unwrap();
+        // Only regular files: a store outside /nix keeps no links verbatim.
+        let path = builds.path().join(&BUILT[11..]);
+        fs::create_dir_all(path.join("bin")).unwrap();
+        fs::write(
+            path.join("bin/tool"),
+            "#!/bin/sh
+",
+        )
+        .unwrap();
+        let digest = crate::output::nar_digest::<sha2::Sha256>(&path).unwrap();
+        let object = LocalObject {
+            store_path: BUILT.into(),
+            nar_hash: nix32(&digest.into()),
+            path,
+            references: Default::default(),
+        };
+        let open = || SystemStore::open_in(root.path());
+        let published = publish_with(vec![object], open).unwrap();
+        let installed = store.path().join(&BUILT[11..]);
+        assert_eq!(
+            registry.local(BUILT).unwrap().unwrap().nar_hash,
+            published[0].nar_hash
+        );
+        let client = mise_pkg_store::Client::default();
+        let reclaim = |now, kept: bool| {
+            let roots = if kept { roots(&published) } else { vec![] };
+            registry
+                .reclaim(&client, now, 10, 10, || Ok(roots))
+                .unwrap()
+                .objects
+        };
+        // Rooted by its report, it stays long past the grace period.
+        for now in [1, 20, 100] {
+            assert_eq!(reclaim(now, true), 0);
+        }
+        assert!(installed.join("bin/tool").exists());
+        // A lease keeps it as well, as for a build's imported input.
+        let leased = registry.local(BUILT).unwrap().unwrap();
+        let lease = registry.lease(&leased).unwrap();
+        for now in [101, 200] {
+            assert_eq!(reclaim(now, false), 0);
+        }
+        drop(lease);
+        // Unrooted, it goes only once the grace period has passed.
+        assert_eq!(reclaim(201, false), 0);
+        assert_eq!(reclaim(205, false), 0);
+        assert!(installed.join("bin/tool").exists());
+        assert_eq!(reclaim(212, false), 1);
+        assert!(!installed.exists());
     }
 
     #[test]

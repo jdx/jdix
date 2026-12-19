@@ -185,8 +185,10 @@ impl SystemStore {
     /// If the store has a GC registry, the object is recorded there with
     /// its NAR hash and the store entries it names, and GC removes it once
     /// nothing keeps it, after the grace period, as it does signed objects.
-    /// Root what must stay, with a lease, pin or caller root on the
-    /// object [crate::gc::Registry::objects] lists for it.
+    /// Root what must stay: a caller root with its store path and NAR hash,
+    /// or a lease or pin on the object [crate::gc::Registry::local] returns
+    /// for it. A build that uses an imported input for longer than the
+    /// grace period must lease it.
     pub fn import_nar(
         &self,
         store_path: &str,

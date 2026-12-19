@@ -179,6 +179,17 @@ pub struct SystemReport {
     pub built: Vec<LocalBuild>,
 }
 
+impl SystemReport {
+    /// A caller root for each object the report keeps. Outputs built or
+    /// fetched here are local outputs, which GC removes once nothing roots
+    /// them if the system store has a GC registry. Pass these to
+    /// [mise_pkg_store::gc::Registry::reclaim] for as long as the package is
+    /// installed, as for an install receipt.
+    pub fn roots(&self) -> Vec<mise_pkg_store::gc::Root<'_>> {
+        system::roots(&self.objects)
+    }
+}
+
 /// The result of [ClosurePlan::execute_trusted].
 #[derive(Debug)]
 pub struct ClosureReport {
