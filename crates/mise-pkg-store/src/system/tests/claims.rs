@@ -1,0 +1,261 @@
+//! Claims on store names that a build writes in place.
+use super::*;
+use crate::gc::{Inventory, Registry};
+use crate::store::{StoreLock, open_private};
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+const OTHER: &str = "/nix/store/22222222222222222222222222222222-other";
+const CONFIRMED: &str = "mise-pkg claim v1\n";
+
+fn name() -> &'static str {
+    &BUILT["/nix/store/".len()..]
+}
+
+fn claims(root: &Path) -> PathBuf {
+    root.join("nix/.mise-pkg-state-store/claims-v1")
+}
+
+fn marker(root: &Path) -> PathBuf {
+    claims(root).join(name())
+}
+
+fn import(store: &SystemStore) -> io::Result<PathBuf> {
+    let archive = output_nar("#!/bin/sh\n");
+    store.import_nar(BUILT, archive.len() as u64, &hash(&archive), &archive[..])
+}
+
+fn intact(store: &SystemStore) {
+    assert_eq!(
+        fs::read(store.path().join(name()).join("bin")).unwrap(),
+        b"#!/bin/sh\n"
+    );
+}
+
+/// A partial build output, with a directory the build sealed.
+fn partial(path: &Path) {
+    fs::create_dir_all(path.join("lib/sealed")).unwrap();
+    fs::write(path.join("lib/sealed/half"), "half").unwrap();
+    fs::set_permissions(path.join("lib/sealed"), fs::Permissions::from_mode(0o555)).unwrap();
+}
+
+/// Sweep stale claims, as every claim does first.
+fn sweep(store: &SystemStore) {
+    store.claim(OTHER).unwrap().release().unwrap();
+}
+
+#[test]
+fn a_claim_and_an_import_of_the_same_name_never_both_succeed() {
+    let mut claims_won = 0;
+    for _ in 0..300 {
+        let root = store_root();
+        let store = Arc::new(SystemStore::open_in(root.path()).unwrap());
+        let barrier = Arc::new(Barrier::new(2));
+        let claimer = {
+            let (store, barrier) = (store.clone(), barrier.clone());
+            thread::spawn(move || {
+                barrier.wait();
+                store.claim(BUILT)
+            })
+        };
+        barrier.wait();
+        let imported = import(&store);
+        match (claimer.join().unwrap(), imported) {
+            (Ok(claim), Err(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+                assert!(!claim.path().exists());
+                claim.release().unwrap();
+                claims_won += 1;
+            }
+            (Err(error), Ok(_)) => {
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+                intact(&store);
+                assert!(!marker(root.path()).exists());
+            }
+            (claim, import) => panic!("{claim:?} {import:?}"),
+        }
+    }
+    // Both orders ran; this only guards against a test that races nothing.
+    eprintln!("the claim won {claims_won} of 300");
+}
+
+#[test]
+fn a_claim_refuses_an_existing_object() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    import(&store).unwrap();
+    let error = store.claim(BUILT).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    intact(&store);
+    assert!(!marker(root.path()).exists());
+    import(&store).unwrap();
+}
+
+#[test]
+fn an_unconfirmed_marker_never_costs_an_object() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    import(&store).unwrap();
+    // A claim that crashed after creating its marker, before it found the
+    // object and gave up.
+    fs::create_dir_all(claims(root.path())).unwrap();
+    fs::set_permissions(claims(root.path()), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(marker(root.path()), "").unwrap();
+    // It is no claim: the object is still reused.
+    import(&store).unwrap();
+    sweep(&store);
+    assert!(!marker(root.path()).exists());
+    intact(&store);
+}
+
+#[test]
+fn a_stale_confirmed_claim_is_finished_by_the_next_sweep() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    // A build that crashed while writing in place.
+    sweep(&store);
+    fs::write(marker(root.path()), CONFIRMED).unwrap();
+    partial(&store.path().join(name()));
+    // Until a sweep, the name stays claimed.
+    let error = import(&store).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    sweep(&store);
+    assert!(!marker(root.path()).exists());
+    assert!(!store.path().join(name()).exists());
+    import(&store).unwrap();
+    intact(&store);
+}
+
+#[test]
+fn a_live_claim_survives_sweeps_and_refuses_everyone_else() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    sweep(&store);
+    assert!(marker(root.path()).exists());
+    assert!(claim.path().join("lib/sealed/half").exists());
+    let error = store.claim(BUILT).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    let error = import(&store).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    assert!(claim.path().join("lib/sealed/half").exists());
+    claim.release().unwrap();
+    import(&store).unwrap();
+}
+
+#[test]
+fn sweeps_never_take_a_live_claim_or_an_object() {
+    for valid in [false, true] {
+        let root = store_root();
+        let store = Arc::new(SystemStore::open_in(root.path()).unwrap());
+        if valid {
+            import(&store).unwrap();
+        }
+        let builder = {
+            let (store, marker) = (store.clone(), marker(root.path()));
+            thread::spawn(move || {
+                for _ in 0..200 {
+                    match store.claim(BUILT) {
+                        Ok(claim) => {
+                            assert!(!valid);
+                            fs::create_dir(claim.path()).unwrap();
+                            assert_eq!(fs::read_to_string(&marker).unwrap(), CONFIRMED);
+                            assert!(claim.path().exists());
+                            claim.release().unwrap();
+                        }
+                        Err(error) => {
+                            assert!(valid);
+                            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+                        }
+                    }
+                }
+            })
+        };
+        for _ in 0..200 {
+            sweep(&store);
+        }
+        builder.join().unwrap();
+        if valid {
+            intact(&store);
+        } else {
+            assert!(!store.path().join(name()).exists());
+        }
+        assert!(!marker(root.path()).exists());
+    }
+}
+
+#[test]
+fn release_removes_only_what_is_at_the_claimed_path() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    claim.release().unwrap();
+    assert!(!store.path().join(name()).exists());
+    assert!(!marker(root.path()).exists());
+
+    // A finished output moved out of the store first is left alone.
+    let claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    let out = root.path().join("out");
+    fs::rename(claim.path(), &out).unwrap();
+    claim.release().unwrap();
+    assert!(out.join("lib/sealed/half").exists());
+    assert!(!marker(root.path()).exists());
+}
+
+#[test]
+fn gc_never_plans_over_a_claimed_name() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let registry = Registry::initialize(&store.path()).unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    let inventory = Inventory {
+        complete: true,
+        entries: &[],
+        roots: &[],
+    };
+    let error = registry.plan(&inventory, 1, 0).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    assert!(error.to_string().contains("claimed"), "{error}");
+    assert!(claim.path().join("lib/sealed/half").exists());
+    claim.release().unwrap();
+    assert!(registry.plan(&inventory, 1, 0).is_ok());
+}
+
+#[test]
+fn a_claim_is_never_inherited_and_unlocks_on_drop() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    let flags = rustix::io::fcntl_getfd(claim.marker()).unwrap();
+    assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    partial(&claim.path());
+    // A spawn between fork and exec can hold a duplicate descriptor.
+    let duplicate = claim.marker().try_clone().unwrap();
+    // While an installation holds the store, dropping the claim cannot
+    // release it. It still unlocks the marker, leaving a stale claim.
+    let installing = StoreLock::shared(open_private(&store.path()).unwrap()).unwrap();
+    drop(claim);
+    drop(installing);
+    assert!(marker(root.path()).exists());
+    let error = import(&store).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    sweep(&store);
+    assert!(!marker(root.path()).exists());
+    assert!(!store.path().join(name()).exists());
+    drop(duplicate);
+    import(&store).unwrap();
+}
+
+#[test]
+fn a_claim_takes_only_a_store_path() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    for path in ["built", "/nix/store/x", "/nix/store/../etc"] {
+        assert!(store.claim(path).is_err(), "{path}");
+    }
+    assert!(!claims(root.path()).join("x").exists());
+}

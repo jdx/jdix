@@ -81,6 +81,18 @@ of a Nix installation, such as `/nix/var/nix/db`, a daemon socket or a
 and mise-pkg-nix-build runs this check before writing to a store under
 `/nix`, so mise-pkg never writes into or takes over a store that Nix manages.
 
+A build that writes its output in place in the system store, as an
+unsandboxed one does, first takes `SystemStore::claim(store_path)`. The claim
+is a locked marker in `/nix/.mise-pkg-state-store/claims-v1`, never in the
+store. Taking or releasing one waits for installations into the store to
+finish, as GC does. While it lasts, every installation and import refuses
+that path, so nothing can reuse or publish a half-written output, and GC
+refuses to plan. `Claim::release` removes whatever is left at the path, so
+move a finished output out first, then import it. If a holder crashes, the
+next claim finishes its stale claim: it removes what the build left only if
+the claim was confirmed, which happens only after the path was found empty.
+So a crash while a claim was being taken never costs an existing object.
+
 Setup needs root once. `mise_pkg_store::system::plan(Action::Setup)` and
 `plan(Action::Teardown)` only inspect the host and return an ordered list of
 steps. Each step is one root command, a program with literal arguments and

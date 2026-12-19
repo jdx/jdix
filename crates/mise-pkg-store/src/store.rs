@@ -13,9 +13,13 @@ use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+mod claim;
 mod nar;
 mod owner;
 mod replay;
+
+pub use claim::Claim;
+pub(crate) use claim::{claimed, take as claim};
 pub use replay::VerifiedGroup;
 
 const STAGE_PREFIX: &str = ".mise-pkg-stage-";
@@ -738,6 +742,9 @@ fn install_archive<R: Read>(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
+    // A build writing this name in place owns whatever is there. The
+    // caller's store lock keeps claims from changing until this returns.
+    claim::refuse_claimed(links.store, basename)?;
     let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
     match path.symlink_metadata() {
         Ok(_) => {

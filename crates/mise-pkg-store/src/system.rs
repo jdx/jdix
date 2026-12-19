@@ -197,7 +197,31 @@ impl SystemStore {
         };
         crate::store::import_verbatim(&self.path(), check, store_path, (nar_size, nar_hash), nar)
     }
+
+    /// Claim `store_path` for a build that writes it in place, such as an
+    /// unsandboxed one. Until the claim is released, every installation and
+    /// import refuses that path, and GC refuses to plan. See [Claim] for
+    /// how a crashed holder's claim is finished.
+    ///
+    /// Fails with WouldBlock if the path is claimed already, and with
+    /// AlreadyExists if anything is at it. This waits for installations
+    /// into the store to finish, so never call it while installing into
+    /// the store in the same process. The claim lives in [super::STATE],
+    /// which setup creates.
+    pub fn claim(&self, store_path: &str) -> io::Result<Claim> {
+        let name = store_path
+            .strip_prefix(crate::metadata::PREFIX)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid store path"))?;
+        let check = || {
+            Self::open_for(&self.root, self.user)
+                .map(drop)
+                .map_err(io::Error::from)
+        };
+        crate::store::claim(&self.path(), name, check)
+    }
 }
+
+pub use crate::store::Claim;
 
 /// Whether `path` spells the system store, [STORE]. It says nothing about
 /// whether that store may be used: see [SystemStore::open].

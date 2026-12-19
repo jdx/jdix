@@ -436,6 +436,14 @@ impl Observation<'_> {
             }
             let name = name.to_str().ok_or_else(|| invalid(Error::Incomplete))?;
             if !missing.remove(format!("{}{name}", metadata::PREFIX).as_str()) {
+                // A build writing this name in place holds a claim on it.
+                // It is no object yet, and never a candidate.
+                if store::claimed(&self.registry.store, name)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("{name} is claimed by a build that writes it in place"),
+                    ));
+                }
                 return Err(invalid(Error::Incomplete));
             }
         }
