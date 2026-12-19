@@ -119,8 +119,10 @@ Files:
 - `prepare.sh`: fetches the projects and inputs.
 - `cohort.tsv`: the frozen project list and commits: id, repository,
   commit, ecosystem, flake styles and why it was picked.
-- `scoreboard.py`, `selections.tsv` and [SCOREBOARD.md](SCOREBOARD.md):
-  the per-selection scoreboard; see below.
+- `scoreboard.py`, `selections.tsv`, [SCOREBOARD.md](SCOREBOARD.md) (Linux),
+  [SCOREBOARD-darwin.md](SCOREBOARD-darwin.md) (a 20-project
+  aarch64-darwin subset) and `regressions.tsv`: the per-selection
+  scoreboard; see below.
 
 `prepare.sh` writes `git/<id>` (a shallow clone of exactly the recorded
 commit, checked against it), `git/<id>.tracked` (`git ls-files -s -z`),
@@ -228,7 +230,8 @@ python3 -I $tool/scoreboard.py "$data" "$bin" native --jobs 8 &
 python3 -I $tool/scoreboard.py "$data" "$bin" nix --jobs 8
 wait
 python3 -I $tool/scoreboard.py "$data" "$bin" check
-python3 -I $tool/scoreboard.py "$data" "$bin" report --output $tool/SCOREBOARD.md
+python3 -I $tool/scoreboard.py "$data" "$bin" report --record \
+  --revision $(git rev-parse --short HEAD) --output $tool/SCOREBOARD.md
 ```
 
 `--only 05 20` limits a stage to some projects. `native` and `nix` keep the
@@ -236,14 +239,25 @@ results already recorded and realize only the rest, so a stopped run
 resumes; `--redo` realizes everything again. To measure a new mise-pkg
 build without running official Nix again, rebuild the tool and run
 `compare --recorded-nix`, which evaluates only the native side against the
-recorded official rows, then `native --redo`. For aarch64-darwin, run
+recorded official rows, then `native --redo`.
+
+The warm offline proof on Linux observes rather than enforces: the native
+runs are not wrapped in a namespace of the harness (an unprivileged nested
+user namespace is refused on hosts with Ubuntu's
+`apparmor_restrict_unprivileged_userns`, and mise-pkg's own Bubblewrap is
+already one), so they run under `strace` and fail on any non-loopback
+`connect` or any `nix` program executed, and the harness mirror refuses
+every fetch offline. Official Nix runs in one Bubblewrap without a
+network and with its own sandbox off. For aarch64-darwin, run
 `enumerate` and `compare` with `--system aarch64-darwin` on Linux (Nix
 evaluates the Darwin outputs there and builds nothing, so compare fetches
 as `--fetch` does instead of importing from derivations). Then copy
 `cohort.tsv`, `git/`, `nars/` and `scoreboard-aarch64-darwin/` to the Mac
-and run `compare --recorded-nix`, `native`, `check` and `report` there with
-`--system aarch64-darwin`. Shells use `develop` there, which stages from
-the cache only, and there is no Nix side or strace audit. The Nix
+and run `compare --recorded-nix`, `native`, `check` and `report --title
+"Real-project scoreboard: aarch64-darwin subset" --output
+SCOREBOARD-darwin.md` there with `--system aarch64-darwin` and the same
+`--only` ids. Shells use `develop` there, which stages from the cache only,
+and there is no Nix side or strace audit. The Nix
 evaluation times in a Darwin report were measured on the Linux host.
 
 ## Other systems and macOS
