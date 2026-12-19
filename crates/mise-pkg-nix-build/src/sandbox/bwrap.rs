@@ -59,13 +59,18 @@ impl SandboxHint {
         // Ubuntu: "unprivileged_userns (enforce)" or
         // "bwrap//&unpriv_bwrap (enforce)". Match those profile names, not a
         // substring, so another profile with a similar name isn't taken for
-        // them.
+        // them. Profile names may contain spaces, so drop only the final
+        // " (mode)".
         let nested = sysctl("/proc/self/attr/apparmor/current").is_some_and(|label| {
-            label.split_whitespace().next().is_some_and(|stack| {
-                stack
-                    .split("//&")
-                    .any(|profile| matches!(profile, "unprivileged_userns" | "unpriv_bwrap"))
-            })
+            let stack = match label.strip_suffix(')') {
+                Some(rest) => rest
+                    .rsplit_once(" (")
+                    .map_or(label.as_str(), |(stack, _)| stack),
+                None => label.as_str(),
+            };
+            stack
+                .split("//&")
+                .any(|profile| matches!(profile, "unprivileged_userns" | "unpriv_bwrap"))
         });
         // Bubblewrap reports ENOSPC from clone(2) this way: one of the
         // namespace limits it needs (user, mount, pid, net, ipc, uts or
@@ -784,6 +789,7 @@ mod tests {
             "bwrap//&unpriv_bwrap (enforce)\n",
             "unprivileged_userns (enforce)\n",
             "unpriv_bwrap (enforce)\n",
+            "custom profile//&unpriv_bwrap (enforce)\n",
         ] {
             assert_eq!(
                 classify_failure(nested, &[apparmor, (label, current)]),
@@ -796,6 +802,7 @@ mod tests {
         for current in [
             "unpriv-dev (enforce)\n",
             "my_unprivileged_userns (complain)\n",
+            "unpriv_bwrap helper (enforce)\n",
         ] {
             assert_eq!(
                 classify_failure(nested, &[apparmor, (label, current)]),

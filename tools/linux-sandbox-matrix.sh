@@ -6,8 +6,9 @@
 #
 # MISE_BIN is a mise built with mise-pkg (the Nix stack). WORK holds the
 # homes, stores and logs (default /tmp/lsm, kept short so relocated store
-# paths fit the private prefix). Results go to WORK/results.tsv and
-# WORK/results.md.
+# paths fit the private prefix). It must be absent or a directory this user
+# owns that no one else can write, and is locked for the run. Results go to
+# WORK/results.tsv and WORK/results.md.
 #
 # ENVS picks the environments (default: every one this host can run):
 #   host        this host as it is (on Ubuntu 23.10+ that includes the
@@ -23,8 +24,8 @@
 # Container images come from MATRIX_IMAGE (default ubuntu:26.04, whose glibc
 # runs a mise built on Ubuntu 26.04) with bubblewrap, git and CA
 # certificates added, and MISE_BIN copied in. Container rows mount no host
-# directory: each keeps its state in a named volume, removed at the end
-# with this run's image.
+# directory: each keeps its state in a named volume. The image and volumes
+# are named for this run and removed when it exits, even if interrupted.
 #
 # The probe section runs the exact namespace request a build makes with
 # /usr/bin/bwrap and with a copy of it at another path. On Ubuntu that copy
@@ -39,16 +40,32 @@
 set -uo pipefail
 umask 022
 
+die() {
+	echo "$0: $*" >&2
+	exit 1
+}
+
 mise_bin=$(realpath "${1:?usage: $0 MISE_BIN [WORK]}")
 work=${2:-/tmp/lsm}
-mkdir -p "$work"
-chmod 755 "$work"
+# WORK, especially the default under /tmp, may have been created by another
+# user: its bin directory goes first on PATH. Use it only if it is a real
+# directory this user owns that no one else can write.
+if [[ ! -e $work && ! -L $work ]]; then
+	mkdir -m 755 "$work" || die "can't create $work"
+fi
+[[ -d $work && ! -L $work ]] || die "$work is not a directory"
+[[ $(stat -c %u "$work") == "$(id -u)" ]] || die "$work belongs to another user"
+((8#$(stat -c %a "$work") & 8#022)) && die "$work is writable by others"
 work=$(realpath "$work")
+# One run per WORK: two would reset each other's fixtures and results.
+exec 9>"$work/.lock"
+flock -n 9 || die "another run is using $work"
 image=${MATRIX_IMAGE:-ubuntu:26.04}
 system=$(uname -m)-linux
 results=$work/results.tsv
 # Every environment runs this copy as `mise`, whatever MISE_BIN is called.
-mkdir -p "$work/bin"
+rm -rf "${work:?}/bin"
+mkdir -m 755 "$work/bin"
 cp "$mise_bin" "$work/bin/mise"
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -120,8 +137,27 @@ lockfile = true
 TOML
 }
 
-image_tag=mise-pkg-matrix-run:$(echo "$image" | tr ':/' '--')
+# This run's image and volumes, named for it alone, so concurrent runs
+# can't remove or replace each other's. The tag doesn't depend on
+# MATRIX_IMAGE, which may be a digest reference.
+run_id=$(date +%s)-$$
+image_tag=mise-pkg-matrix-run:$run_id
 built_images=""
+created_volumes=""
+
+# Remove this run's volumes and images on any exit. The base image stays.
+cleanup() {
+	local item
+	for item in $created_volumes; do
+		"${item%%/*}" volume rm -f "${item#*/}" >/dev/null 2>&1
+	done
+	for item in $built_images; do
+		"$item" rmi -f "$image_tag" >/dev/null 2>&1
+	done
+	rm -rf "$work/image"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 # build_image ENGINE: build this run's matrix image once: MATRIX_IMAGE with
 # bubblewrap, git and CA certificates, and the mise binary copied in. The
@@ -135,14 +171,14 @@ build_image() {
 	cp "$mise_bin" "$context/mise"
 	printf 'FROM %s\nRUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap ca-certificates git && rm -rf /var/lib/apt/lists/*\nCOPY mise /opt/mise-bin/mise\n' \
 		"$image" >"$context/Dockerfile"
+	built_images+=" $1"
 	"$1" build -q -t "$image_tag" "$context" >/dev/null || return 1
 	rm -rf "$context"
-	built_images+=" $1"
 }
 
 # Container rows keep their homes, stores and fixture in a named volume at
 # /lsm, owned by the container's user. No host directory is mounted.
-volume() { echo "mise-pkg-matrix-$1"; }
+volume() { echo "mise-pkg-matrix-$run_id-$1"; }
 
 # in_env ENV DIR HOME CWD LOG COMMAND...: run COMMAND in ENV with a clean
 # environment. stdout and stderr go to LOG.out and LOG.err.
@@ -246,15 +282,18 @@ fill_volume() {
 	engine=$(engine_of "$env")
 	build_image "$engine" || return 1
 	vol=$(volume "$env")
-	"$engine" volume rm -f "$vol" >/dev/null 2>&1
-	"$engine" volume create "$vol" >/dev/null
-	cid=$("$engine" create -v "$vol:/lsm" "$image_tag" true)
+	"$engine" volume create "$vol" >/dev/null || return 1
+	created_volumes+=" $engine/$vol"
+	cid=$("$engine" create -v "$vol:/lsm" "$image_tag" true) || return 1
 	for d in flake pkgs empty home root; do
-		"$engine" cp -a "$dir/$d" "$cid:/lsm/$d" >/dev/null
+		if ! "$engine" cp -a "$dir/$d" "$cid:/lsm/$d" >/dev/null; then
+			"$engine" rm "$cid" >/dev/null 2>&1
+			return 1
+		fi
 	done
-	"$engine" rm "$cid" >/dev/null
+	"$engine" rm "$cid" >/dev/null || return 1
 	if [[ $env == docker-root ]]; then
-		docker run --rm -v "$vol:/lsm" "$image_tag" chown -R 0:0 /lsm
+		docker run --rm -v "$vol:/lsm" "$image_tag" chown -R 0:0 /lsm || return 1
 	fi
 }
 
@@ -325,11 +364,3 @@ done
 	tail -n +2 "$results" | awk -F'\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, ($4 == "" ? "" : "`" $4 "`") }'
 } >"$work/results.md"
 echo "wrote $work/results.md"
-# Remove this run's volumes and images. The base image stays.
-for env in $envs; do
-	[[ $env == host || $env == userns-off ]] && continue
-	"$(engine_of "$env")" volume rm -f "$(volume "$env")" >/dev/null
-done
-for engine in $built_images; do
-	"$engine" rmi -f "$image_tag" >/dev/null
-done
