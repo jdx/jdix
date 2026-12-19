@@ -446,13 +446,30 @@ fn transferred_bytes_count_against_the_closure_budget() {
     let size = cache.file.len() as u64;
     let mut fetch = |key: &str| Ok(cache.fetch(key));
     let mut budget = size - 1;
-    let error = install_one(&object, &path, &links, &mut fetch, &mut budget, || Ok(()))
-        .err()
-        .unwrap();
+    let error = install_one(
+        &object,
+        &path,
+        &links,
+        &mut fetch,
+        &mut budget,
+        None,
+        || Ok(()),
+    )
+    .err()
+    .unwrap();
     assert_eq!(error.to_string(), "closure transfer limit exceeded");
     assert!(!path.exists());
     let mut budget = size + 7;
-    install_one(&object, &path, &links, &mut fetch, &mut budget, || Ok(())).unwrap();
+    install_one(
+        &object,
+        &path,
+        &links,
+        &mut fetch,
+        &mut budget,
+        None,
+        || Ok(()),
+    )
+    .unwrap();
     assert_eq!(budget, 7);
 
     let uncompressed = Object {
@@ -468,6 +485,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
         &links,
         &mut never,
         &mut budget,
+        None,
         || Ok(()),
     )
     .err()
@@ -1012,6 +1030,108 @@ fn verbatim_roots_share_the_path_limit_before_fetching() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 thread_local! {
     pub(super) static DEVICE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Each rename into the store and each sync that covers renames, in order.
+    pub(super) static SYNC_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// A batched installation may leave a rename to a later sync, so reusing a
+// source object syncs it before returning, as publishing one does.
+#[test]
+fn reused_sources_are_durable() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let bytes = tree("bin", "bin");
+    let path = crate::identity::nar("demo-src", Sha256::digest(&bytes).into(), &[]).unwrap();
+    SYNC_LOG.with(|log| log.borrow_mut().clear());
+    let installed = install_source(&store, &path, &bytes).unwrap();
+    let published = SYNC_LOG.with(|log| log.take());
+    let renamed = published
+        .iter()
+        .position(|e| e.starts_with("rename "))
+        .unwrap();
+    assert_eq!(published.last().unwrap(), "sync", "{published:?}");
+    assert!(renamed < published.len() - 1);
+    assert_eq!(install_source(&store, &path, &bytes).unwrap(), installed);
+    let reused = SYNC_LOG.with(|log| log.take());
+    let batched = super::batched_sync(&fs::File::open(&store).unwrap()).unwrap();
+    let expected: &[&str] = if batched { &["sync"] } else { &[] };
+    assert_eq!(reused, expected);
+    fs::set_permissions(&installed.path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn verified_objects_are_durable() {
+    let dep_name = &DEP[PREFIX.len()..];
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let bytes = tree("bin", &format!("{DEP}/file"));
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let install = || {
+        SYNC_LOG.with(|log| log.borrow_mut().clear());
+        root.client
+            .install_roots(
+                &[ROOT],
+                &store,
+                |key| {
+                    if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                        Ok(dep.fetch(key))
+                    } else {
+                        Ok(root.fetch(key))
+                    }
+                },
+                false,
+                |event| {
+                    if let InstallEvent::Verified(object, _) = event {
+                        let name = &object.store_path[PREFIX.len()..];
+                        SYNC_LOG.with(|log| log.borrow_mut().push(format!("verified {name}")));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        SYNC_LOG.with(|log| log.take())
+    };
+    let log = install();
+    // Each object is reported once, dependency first, and only after a
+    // sync that followed its rename.
+    let at = |entry: &str| log.iter().position(|e| e == entry).unwrap();
+    for name in [dep_name, NAME] {
+        let (renamed, verified) = (
+            at(&format!("rename {name}")),
+            at(&format!("verified {name}")),
+        );
+        assert!(
+            log[renamed..verified].iter().any(|e| e == "sync"),
+            "{name}: {log:?}"
+        );
+    }
+    assert!(at(&format!("verified {dep_name}")) < at(&format!("verified {NAME}")));
+    let batched = super::batched_sync(&fs::File::open(&store).unwrap()).unwrap();
+    // Batched, each object's staging sync covers the rename before it and
+    // one last sync covers the root: no sync per rename.
+    if batched {
+        let syncs = log.iter().filter(|e| *e == "sync").count();
+        assert_eq!(syncs, 3, "{log:?}");
+    }
+    // Reuse renames nothing. Batched, another installer may have left a
+    // reused rename to a sync of its own, so one sync precedes the reports.
+    let log = install();
+    let reports = [format!("verified {dep_name}"), format!("verified {NAME}")];
+    if batched {
+        assert_eq!(log[0], "sync");
+        assert_eq!(log[1..], reports);
+    } else {
+        assert_eq!(log, reports);
+    }
+    for name in [NAME, dep_name] {
+        fs::set_permissions(store.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
