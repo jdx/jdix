@@ -26,6 +26,17 @@ function isHttpUrl(value: string): boolean {
   }
 }
 
+function clearOffset(clearCache: boolean): void {
+  document.documentElement.style.removeProperty("--vp-layout-top-height");
+  if (clearCache) {
+    try {
+      localStorage.removeItem(cacheKey);
+    } catch {
+      // Ignore storage access errors.
+    }
+  }
+}
+
 export function initBanner(): void {
   if (typeof window === "undefined") return;
 
@@ -36,13 +47,19 @@ export function initBanner(): void {
       const response = await fetch("https://jdx.dev/banner.json", {
         signal: controller.signal,
       });
-      if (!response.ok) return;
-      const banner = (await response.json()) as BannerData;
-      if (!banner?.id || !isCurrent(banner)) {
-        localStorage.removeItem(cacheKey);
+      if (!response.ok) {
+        clearOffset(true);
         return;
       }
-      if (localStorage.getItem(dismissedKey) === banner.id) return;
+      const banner = (await response.json()) as BannerData;
+      if (!banner?.id || !isCurrent(banner)) {
+        clearOffset(true);
+        return;
+      }
+      if (localStorage.getItem(dismissedKey) === banner.id) {
+        clearOffset(true);
+        return;
+      }
 
       const element = document.createElement("div");
       element.className = "jdx-banner";
@@ -67,10 +84,13 @@ export function initBanner(): void {
       dismiss.setAttribute("aria-label", "Dismiss announcement");
       dismiss.textContent = "×";
       dismiss.addEventListener("click", () => {
-        localStorage.setItem(dismissedKey, banner.id);
-        localStorage.removeItem(cacheKey);
+        try {
+          localStorage.setItem(dismissedKey, banner.id);
+        } catch {
+          // Ignore storage quota issues.
+        }
         element.remove();
-        document.documentElement.style.removeProperty("--vp-layout-top-height");
+        clearOffset(true);
       });
       element.appendChild(dismiss);
       document.body.prepend(element);
@@ -101,7 +121,9 @@ export function initBanner(): void {
       new ResizeObserver(syncHeight).observe(element);
       syncHeight();
     } catch {
-      // Announcements should never prevent documentation from loading.
+      // Announcements should never prevent documentation from loading, and a
+      // failed fetch should not leave a stale reserved offset above the nav.
+      clearOffset(true);
     } finally {
       window.clearTimeout(timeout);
     }

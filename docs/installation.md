@@ -32,6 +32,14 @@ brew install jdx/tap/jdix
 ```
 :::
 
+Verify your installation and host capabilities at any time:
+
+```sh
+jdix doctor
+```
+
+`jdix doctor` checks sandbox availability (`bwrap` or Seatbelt), store health, relocation prefix length, configured binary caches, and `nix` symlink status.
+
 ## Platform requirements
 
 ### Linux
@@ -86,7 +94,7 @@ By default, `jdix` keeps everything inside your user directories and never touch
 | Private Nix store | `$XDG_DATA_HOME/jdix/store` (or `~/.mpkg` when `$HOME` is long) |
 | Relocated prefixes & live roots | `$XDG_DATA_HOME/jdix/prefixes` |
 | Source & evaluation cache | `$XDG_CACHE_HOME/jdix` |
-| Configuration & trust grants | `$XDG_CONFIG_HOME/jdix` |
+| Configuration & shared trust store | `$XDG_CONFIG_HOME/jdix/config.toml` (plus `nix.conf`) |
 
 Override the root directory with `JDIX_ROOT` (or `MISE_NIX_ROOT` when invoked through `mise`).
 

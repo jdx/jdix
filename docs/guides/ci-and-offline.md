@@ -14,46 +14,57 @@ Because `jdix` is a single user-space binary with a self-contained store under `
 ```yaml
 - uses: jdx/mise-action@v3
 - run: |
-    mise use -g jdix
-    jdix develop -c cargo test
+    mise trust --allow project
+    mise nix dev -- cargo test
+```
+
+Or with standalone `jdix`:
+
+```sh
+jdix trust --allow project
+jdix dev --no-hook -- cargo test
 ```
 
 Cache `~/.local/share/jdix/store` and `~/.cache/jdix` across runs for fast warm builds. On self-hosted runners where you control the host, running `jdix store setup` once unlocks zero-relocation `/nix/store` speed.
+
+### Non-interactive trust grants
+
+In non-interactive shells and CI, `jdix` never prompts and always fails closed if a required grant (`project`, `hook`, `nix-config`, `go-proxy`, or `env:<VAR>`) is missing, printing the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed.
 
 ### Linux containers & Bubblewrap
 
 On Linux, local builds run inside Bubblewrap (`/usr/bin/bwrap`) with unprivileged user namespaces (`--unshare-all --unshare-user`).
 
-- **Standard Linux hosts:** Works out of the box once `bubblewrap` is installed.
+- **Standard Linux hosts:** Works out of the box once `bubblewrap` is installed (verify with `jdix doctor`).
 - **Ubuntu 24.04+ AppArmor:** If `kernel.apparmor_restrict_unprivileged_userns=1` blocks `bwrap`, install or enable Ubuntu's standard `bwrap` AppArmor profile.
-- **Docker / Podman containers:** Enable user namespaces (`--security-opt seccomp=unconfined --security-opt apparmor=unconfined` or rootless Podman) when local builds are needed. If all dependencies come from signed binary caches, substitution works without user namespaces.
+- **Docker / Podman containers:** Enable user namespaces (`--security-opt seccomp=unconfined --security-opt apparmor=unconfined` or rootless Podman) when local builds are needed. If all dependencies come from signed binary caches, substitution (`--no-build`) works without user namespaces.
 
 `jdix` always fails closed when a sandbox cannot be initialized — it never silently falls back to unsandboxed builds.
 
 ## Hermetic execution flags
 
-For reproducible scripts, tests, or untrusted projects, isolate commands with explicit denial flags:
+For reproducible scripts, tests, or untrusted projects, isolate commands with `--deny-*` flags (matching `mise`):
 
 ```sh
 # Block network access during execution
-jdix develop --deny-net -c ./scripts/build.sh
+jdix dev --deny-net -- ./scripts/build.sh
 
 # Run against a disposable copy of the checkout (writes disappear on exit)
-jdix develop --deny-write -c make check
+jdix dev --deny-write -- make check
 
 # Full hermetic sandbox (no network, disposable checkout, clean environment)
 jdix run --deny-all .#tool -- --version
 ```
 
-In `mise`, the same `--deny-net`, `--deny-write`, and `--deny-all` flags apply seamlessly across `mise flake develop`, `mise x --flake .`, and `mise run --flake .`.
+In `mise`, the exact same `--deny-net`, `--deny-write`, and `--deny-all` flags apply across `mise nix dev`, `mise x --flake .`, and `mise run --flake .`.
 
 ## Offline workflows
 
-Once a flake's inputs and closure have been realized once, every operation works completely offline with zero network calls:
+Once a flake's inputs, closure, and trust grants are in place, every operation works completely offline with zero network calls and without re-supplying approval flags:
 
 ```sh
 jdix build --offline
-jdix develop --offline -c cargo test
+jdix dev --offline -- cargo test
 jdix run --offline .#app -- --version
 ```
 
@@ -70,8 +81,8 @@ jdix store gc
 # Preview what would be removed without deleting anything
 jdix store gc --dry-run
 
-# Inspect store paths and closure sizes
-jdix path-info -Sh .#default
+# Inspect store paths, NAR hashes, references, and closure sizes
+jdix store info .#default
 ```
 
-When used through `mise`, `mise prune` automatically collects unused Nix store objects while preserving active tool installs, `[packages]` library groups, and live flake roots.
+When used through `mise`, `mise prune` and `mise nix store gc` operate on the same shared store while preserving active tool installs, `[packages]` library groups, and live flake roots.

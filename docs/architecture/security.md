@@ -1,18 +1,51 @@
 ---
 title: Security & trust model
-description: How jdix isolates builds, authenticates binary caches and the signed catalog, guards shellHook and code-bearing env vars, and fails closed.
+description: How jdix isolates builds, authenticates binary caches and the signed catalog, enforces one unified persistent trust store, and fails closed.
 ---
 
 # Security & trust model
 
-`jdix` is built around **fail-closed verification**, **explicit trust boundaries**, and **zero ambient side effects**.
+`jdix` is built around **fail-closed verification**, **one unified persistent trust model**, and **zero ambient side effects**.
 
 ## Core invariants
 
 1. **Fail closed everywhere:** Any signature failure, NAR hash mismatch, unexpected network failure, sandbox initialization error, or lock mismatch aborts immediately rather than falling back to unverified bytes or unsandboxed execution.
-2. **Never execute code during discovery or activation:** Entering a directory, running `mise activate`, or calling `jdix flake show` / `jdix flake metadata` never executes package code, `shellHook`, or code-bearing environment variables.
+2. **Never execute code during discovery or activation:** Entering a directory, running `mise activate`, or calling `jdix info` / `jdix ls` never executes package code, `shellHook`, or code-bearing environment variables.
 3. **Immutable upstream identities:** Lockfiles (`flake.lock` and `mise.lock`) record only immutable upstream identities and full cryptographic hashes — never credentials, tokens, or machine-local paths.
 4. **Zero `unsafe` & clean-room MIT:** `unsafe_code = "forbid"` is enforced across the entire Rust workspace, and `cargo-deny` enforces permissive licensing and RustSec advisory checks on every build.
+
+## Unified persistent trust & grant model
+
+Rather than scattering separate CLI approval flags across commands, `jdix trust` and `mise trust` share **one scoped, persistent per-project trust store**.
+
+### Grant kinds
+
+| Grant | Scope & pinning |
+|---|---|
+| `project` | Base trust for a directory: flake evaluation, realization, and sandboxed `stdenv` env capture |
+| `hook` | Pinned to the SHA-256 of `shellHook` (auto-reprompts if the hook text changes) |
+| `nix-config` | Exact substituter URLs and trusted public keys declared in `flake.nix` `nixConfig` |
+| `go-proxy` | Reviewed `go.sum` SHA-256 or explicit Go module patterns (prevents leaking private module paths to `proxy.golang.org`, and automatically recognizes Go vendor/toolchain derivations once granted) |
+| `env:<VAR>` | Per-project approval for a specific code-bearing environment variable exported by a flake |
+
+### Interactive vs. CI behavior
+
+- **Interactive TTY:** Prompts once showing the concrete artifact being approved (the hook text via `[v]iew`, exact substituter/key, actual Go module names/count + `go.sum` hash, or specific variable names) and persists the grant so it **never needs to be repeated online or offline** until the pinned hash or value changes.
+- **Non-interactive / CI:** Fails closed with the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed.
+- **Inspect & revoke anytime:**
+  ```sh
+  jdix trust --show                # list active grants and pinned digests
+  jdix trust --allow env:PYTHONPATH
+  jdix trust --revoke hook
+  jdix trust --untrust             # revoke all grants for the project
+  ```
+
+### Code-bearing environment variables
+
+On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise x` without `--hook`), code-bearing variables are dropped by default and reported on stderr with an actionable `trust --allow env:<VAR>` hint:
+
+- **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`): offered as per-project `env:<VAR>` trust grants when a flake exports them.
+- **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`): strictly gated behind explicit `--hook` / `dev` or an explicit `env:<VAR>` grant.
 
 ## Single-user store model
 
@@ -45,15 +78,6 @@ Every local build runs under `/usr/bin/sandbox-exec` with:
 ::: info Known macOS single-user boundary
 Because macOS builds run as your user UID without a daemon, a malicious builder process that deliberately detaches from its process group and closes inherited descriptors cannot be distinguished from your own processes by the kernel. Moving outputs to `.done` protects output integrity; treat untrusted local builds with the same caution you would apply to `cargo build` or `npm install`.
 :::
-
-## Explicit trust boundaries
-
-| Feature | Default behavior | How to opt in |
-|---|---|---|
-| `flake.nix` `shellHook` | Skipped in passive/env commands | Explicit `jdix develop` or `--hook` on a trusted project |
-| Code-bearing env vars (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `GIT_SSH_COMMAND`, `NODE_OPTIONS`, exported bash functions) | Dropped and reported in activation / passive env layers | Explicit trusted `--hook` or `develop` |
-| `flake.nix` `nixConfig` substituters & keys | Ignored with stderr warning | `--accept-flake-config` or saved trust grant |
-| Public Go module proxy (`proxy.golang.org`) | Blocked by default to prevent leaking private module names | Explicit approval of reviewed modules / `go.sum` |
 
 ## Signed binary caches & catalog
 

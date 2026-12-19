@@ -1,11 +1,11 @@
 ---
 title: Flake projects
-description: Build packages, run apps, inspect outputs, and manage flake.lock directly from any Nix flake with zero extra config.
+description: Build packages, execute tools, run apps, inspect outputs, and manage flake.lock directly from any Nix flake with zero checkout clutter.
 ---
 
 # Flake projects
 
-`jdix` treats existing `flake.nix` and `flake.lock` repositories as first-class projects. Clone any flake and run it immediately — no `mise.toml`, no generated files, no edits to the working tree, and no host Nix installation.
+`jdix` treats existing `flake.nix` and `flake.lock` repositories as first-class projects. Clone any flake and run it immediately — no `mise.toml`, no generated files, no automatic `./result` symlinks, and no host Nix installation.
 
 ## Building packages
 
@@ -15,32 +15,41 @@ Build the default package (`packages.<system>.default`, falling back to `default
 jdix build
 ```
 
-Build a named package or specific derivation outputs with `^`:
+Unlike upstream `nix build`, `jdix build` prints realized output paths and **does not** create a `./result` symlink in your checkout by default. Pass `-o` / `--out-link` when you want a symlink:
 
 ```sh
-jdix build .#server
+jdix build .#server -o ./result
 jdix build .#zlib^dev
 jdix build .#openssl^out,dev
 jdix build .#pkg^*
 ```
 
-Inspect what would be fetched or built without executing anything:
+Inspect what would be fetched or built without executing anything, or fail closed if any derivation requires a local build:
 
 ```sh
 jdix build --dry-run
-jdix build --print-out-paths --no-link
 jdix build --json
+jdix build --no-build
 ```
 
-When invoked with `--json`, `jdix` emits upstream-compatible JSON:
+When invoked with `--json`, `jdix` emits:
 
 ```json
 [{"drvPath":"/nix/store/...-app.drv","outputs":{"out":"/nix/store/...-app"}}]
 ```
 
-## Running flake apps
+*(Need upstream `nix build` behavior including automatic `./result` symlinks? Use `jdix nix build` or the `nix` symlink.)*
 
-Run the default app (`apps.<system>.default`, falling back to the matching package's `mainProgram`) or a named app:
+## Executing tools & running flake apps
+
+Run a command with a flake dev shell or ad-hoc packages on `PATH` using `jdix x` (alias `exec`):
+
+```sh
+jdix x nixpkgs#ripgrep nixpkgs#fd -- rg TODO src/
+jdix x .#ci -- cargo clippy
+```
+
+Run a flake app (`apps.<system>.default`, falling back to the matching package's `mainProgram`) or a named app directly with `jdix run`:
 
 ```sh
 jdix run -- --help
@@ -48,39 +57,35 @@ jdix run .#formatter -- --check .
 jdix run nixpkgs#jq -- '.version' package.json
 ```
 
-Everything after `--` is forwarded verbatim to the application.
-
-## Ad-hoc package shells
-
-Drop into a shell with one or more packages on `PATH` without modifying your project:
-
-```sh
-jdix shell nixpkgs#jq nixpkgs#hyperfine
-jdix shell nixpkgs#ripgrep -c rg TODO src/
-```
+Everything after `--` is forwarded verbatim to the command or application.
 
 ## Inspecting and managing `flake.lock`
 
-`jdix` never mutates `flake.lock` silently during `build`, `run`, or `develop`. Lockfile updates happen only when you ask for them:
+`jdix` flattens Nix's nested `flake` subcommands into clean top-level commands and never mutates `flake.lock` silently during `build`, `run`, `x`, or `dev`:
 
 ```sh
-# Inspect locked inputs and revisions
-jdix flake metadata
-jdix flake metadata --json
+# Inspect resolved URL, revision metadata, and locked inputs
+jdix info
+jdix info --json
 
-# Show flake outputs (packages, devShells, apps, checks)
-jdix flake show
+# List flake outputs (packages, devShells, apps, checks)
+jdix ls
+jdix ls --all-systems --json
 
 # Create or refresh flake.lock
-jdix flake lock
-jdix flake update
-jdix flake update nixpkgs
+jdix lock
+jdix update
+jdix update nixpkgs
 
 # Override an input for a single invocation without editing flake.lock
 jdix build --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
 
 # Prefetch a flake archive into the local store
-jdix flake prefetch github:NixOS/nixpkgs/nixos-25.05
+jdix prefetch github:NixOS/nixpkgs/nixos-25.05
+
+# Evaluate arbitrary flake attributes or Nix expressions
+jdix eval .#packages.x86_64-linux.default.version --raw
+jdix eval --expr '1 + 2' --json
 ```
 
 ## Git source selection & fidelity
@@ -105,5 +110,5 @@ jdix flake prefetch github:NixOS/nixpkgs/nixos-25.05
 
 ## Offline & checkout guarantees
 
-- **Zero checkout edits:** Build outputs, receipts, evaluation caches, and relocated prefixes live outside the repository. Only an explicit `jdix build` symlink (`result` or `-o <path>`) touches the working directory — omit it with `--no-link`.
-- **Offline replay:** Once evaluated and realized, `jdix build --offline`, `jdix run --offline`, and `jdix develop --offline` verify cached NARs and receipts locally with zero network requests.
+- **Zero checkout edits:** Build outputs, receipts, evaluation caches, and relocated prefixes live outside the repository.
+- **Offline replay:** Once evaluated and realized, `jdix build --offline`, `jdix run --offline`, `jdix x --offline`, and `jdix dev --offline` verify cached NARs and receipts locally with zero network requests.

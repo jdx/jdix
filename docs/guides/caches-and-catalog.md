@@ -14,12 +14,22 @@ description: Configure Nix binary caches like cache.nixos.org and Cachix, and un
 
 By default, `jdix` substitutes from `https://cache.nixos.org` using the official NixOS public key (`cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=`).
 
-Add team or project caches in `~/.config/jdix/nix.conf` (or `/etc/nix/nix.conf`):
+Add team or project caches in `~/.config/jdix/config.toml` (`jdix.toml`) or standard `nix.conf` (`~/.config/nix/nix.conf`, `/etc/nix/nix.conf`):
 
+::: tabs
+== jdix.toml / config.toml
+```toml
+extra_substituters = ["https://my-team.cachix.org"]
+extra_trusted_public_keys = [
+  "my-team.cachix.org-1:BASE64_PUBLIC_KEY_HERE=",
+]
+```
+== nix.conf
 ```ini
 extra-substituters = https://my-team.cachix.org
 extra-trusted-public-keys = my-team.cachix.org-1:BASE64_PUBLIC_KEY_HERE=
 ```
+:::
 
 ### Verification guarantees
 
@@ -35,7 +45,8 @@ Every substituted object passes four checks before entering the store:
 Flakes can suggest custom `extra-substituters` and `extra-trusted-public-keys` in `nixConfig`. `jdix` **never** trusts them silently:
 
 - By default, suggested substituters are ignored with a clear warning on stderr.
-- You can accept them interactively (`--accept-flake-config`) or persist an explicit trust grant per flake revision in `~/.config/jdix/trusted-settings.json`.
+- On an interactive TTY, `jdix` prompts once showing the exact substituter URLs and public keys and saves a scoped `nix-config` grant in the shared trust store (`jdix trust` / `mise trust`).
+- In CI or non-interactive runs, grant them explicitly with `jdix trust --allow nix-config` (or `--accept-flake-config` in Nix-compat mode).
 
 ## The signed catalog (`nix.jdx.dev`)
 

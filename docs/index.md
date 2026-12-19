@@ -30,12 +30,12 @@ features:
     details: Native lazy Nix evaluator producing identical .drv closures and store paths to upstream Nix 2.36 — verified continuously across 106 real developer flakes on Linux and macOS with zero mismatches.
     link: /architecture/parity
     linkText: View parity suite
-  - title: Drop-in nix CLI & direnv support
-    details: Use jdix directly or enable an opt-in nix symlink so direnv, devenv, Makefiles, and CI scripts run unchanged with matching flags, JSON output, and exit codes.
+  - title: Clean CLI + drop-in nix shim
+    details: A modern native CLI (jdix dev, x, run, env, build, info, ls, lock, update, store, trust, doctor) plus strict Nix 2.36 compatibility via an opt-in nix symlink or jdix nix for direnv, devenv, and CI scripts.
     link: /cli/
     linkText: CLI reference
   - title: Built into mise
-    details: Powers mise's native Nix engine. Compose a flake's dev shell underneath mise.toml tools, tasks, and [packages] libraries while keeping flake.lock and mise.lock independently authoritative.
+    details: Powers mise's native Nix engine under one unified mise nix namespace — sharing one store and trust model while composing [flake] with mise.toml tools, tasks, and [packages].
     link: /guides/mise-integration
     linkText: mise integration
   - title: Sandboxed builds & fail-closed trust

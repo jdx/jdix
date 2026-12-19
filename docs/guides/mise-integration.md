@@ -1,32 +1,43 @@
 ---
 title: Using jdix with mise
-description: Use jdix inside mise across flake-only repos, mise projects with nix tools and [packages], and mixed flake + mise.toml workspaces.
+description: Use the unified mise nix namespace alongside [tools], [packages], [flake], and --flake with predictable precedence and a shared store and trust model.
 ---
 
 # Using `jdix` with `mise`
 
-`jdix` and [mise](https://mise.jdx.dev) share the same Rust engine (`mise-pkg` and `mise-pkg-flake`) and the same local store. You get three first-class workflows that work both independently and together.
+[mise](https://mise.jdx.dev) embeds the `jdix` engine (`mise-pkg` and `mise-pkg-flake`) directly — you do not need to install `jdix` separately. If you install both, `mise` and `jdix` share the exact same store, opt-in `/nix/store` state, and trust grants so objects and approvals are never duplicated.
 
-## Workflow 1: Flake-only projects
+## One unified namespace: `mise nix`
+
+Standalone Nix operations inside `mise` live under `mise nix <cmd>`, mirroring the native `jdix <cmd>` CLI 1:1:
+
+```sh
+mise nix dev                  # interactive dev shell (alias: develop)
+mise nix build .#server       # build package outputs
+mise nix run .#formatter -- --check
+mise nix eval .#packages.x86_64-linux.default.version --raw
+mise nix info                 # flake metadata
+mise nix ls                   # flake outputs
+mise nix lock                 # create/update missing lock entries
+mise nix update nixpkgs       # refresh inputs in flake.lock
+mise nix store setup|status|teardown|gc
+mise nix doctor               # check sandbox, store, prefix & caches
+```
+
+## Three first-class workflows
+
+### 1. Flake-only projects
 
 Clone any repository with `flake.nix` and `flake.lock` and use it directly through `mise` — no `mise.toml`, no generated `mise.lock`, and no checkout edits:
 
 ```sh
-# Run a command inside the flake's devShell
+mise nix dev
+mise nix dev -- cargo test
 mise x --flake . -- cargo test
-
-# Enter an interactive devShell (with shellHook enabled)
-mise flake develop
-mise flake develop .#ci
-
-# Build packages or run flake apps
-mise flake build .#server
-mise flake run .#formatter -- --check
+mise nix build .#server
 ```
 
-`mise` keeps caches, receipts, and local preferences outside the repository and respects Git tracked-file selection and `flake.lock` pins.
-
-## Workflow 2: `mise` projects (`nix:` tools & `[packages]`)
+### 2. `mise` projects (`nix:` tools & `[packages]`)
 
 In a `mise.toml` project, use Nix for CLI tools (`[tools]`) and native C/C++/system libraries (`[packages]`):
 
@@ -45,7 +56,7 @@ packages = { "nix:sqlite" = "*" }
 run = "cargo test"
 ```
 
-Lock and install reproducibly across Linux and macOS with a single `mise.lock`:
+Lock and install reproducibly across Linux and macOS with one `mise.lock`:
 
 ```sh
 mise lock --platform linux-x64,macos-arm64
@@ -53,20 +64,18 @@ mise install --locked
 mise run test
 ```
 
-Key guarantees:
+- **Tools and libraries stay separate:** `[tools]` populate `PATH`; `[packages]` expose `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, headers, and library rpaths (without global `LD_LIBRARY_PATH` overrides or host `.pc` leaks) scoped to the project or task.
+- **Multi-provider harmony:** `nix:` works alongside Conda (`conda:`) and Homebrew (`brew:`) in `[packages]` and alongside Aqua/Cargo/core backends in `[tools]`.
+- **Opt-in Nix preference:** Set `nix.prefer = true` to prefer the signed Nix catalog for supported registry tools while keeping explicit backends and existing `mise.lock` pins authoritative.
 
-- **Tools and libraries stay separate:** `[tools]` go onto `PATH`. `[packages]` expose `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, headers, and library rpaths (without global `LD_LIBRARY_PATH` overrides or host `.pc` leaks) and stay scoped to the project or the specific task that declared them.
-- **Multi-provider harmony:** `nix:` works alongside Conda (`conda:`) and Homebrew (`brew:`) providers in `[packages]` and alongside Aqua/Cargo/core backends in `[tools]`.
-- **Opt-in Nix preference:** Set `nix.prefer = true` in your mise settings to prefer the signed Nix catalog automatically for supported registry tools while letting explicit backends and existing `mise.lock` pins keep precedence.
-- **Catalog speedup with native fallback:** Lookups hit the signed [R2 catalog](/guides/caches-and-catalog) first (instant, zero evaluation) and fall back cleanly to pinned nixpkgs evaluation when a tool isn't listed or the catalog is offline.
+### 3. Mixed projects (`flake.nix` + `mise.toml`)
 
-## Workflow 3: Mixed projects (`flake.nix` + `mise.toml`)
-
-Extend an existing Nix flake with `mise` tools, tasks, `[packages]`, and `[env]` settings — without migrating away from `flake.nix`:
+Extend an existing Nix flake with `mise` tools, tasks, `[packages]`, and `[env]` settings using `[flake]` in `mise.toml` (or `MISE_FLAKE`):
 
 ```toml
 # mise.toml alongside an existing flake.nix + flake.lock
-flake = "."              # or ".#ci"
+[flake]
+ref = "."          # or ".#ci"
 
 [tools]
 just = "latest"
@@ -79,31 +88,26 @@ RUST_LOG = "debug"
 run = "cargo clippy --all-targets && cargo test"
 ```
 
-Now every standard `mise` command composes the flake's dev shell as a layer automatically:
+Every standard `mise` command composes the flake layer automatically — and you can override or attach any flake ad hoc with `--flake[=ref]` on `mise x`, `mise run`, `mise shell`, `mise env`, and `mise activate`:
 
 ```sh
 mise x -- cargo test
 mise run check
-mise env
-mise shell
-```
-
-You can also layer any flake ad hoc with `--flake` on `mise x`, `mise run`, `mise shell`, or `mise env` (matching the exact precedence of the `flake` key):
-
-```sh
+mise x --flake .#nightly -- cargo test
 mise run --flake .#ci check
 ```
 
-### Predictable precedence & lock authority
+## Predictable precedence
 
-| Layer (lowest → highest) | Source |
-|---|---|
-| 1. Host environment | Inherited shell |
-| 2. Flake devShell layer | `flake.nix` + `flake.lock` (path prepends + exported vars, code-bearing vars filtered unless `--hook`) |
-| 3. `mise.toml` `[packages]` | Project or task native libraries (`PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`) |
-| 4. `mise.toml` `[tools]` & `[env]` | Explicit project tools and environment variables |
-| 5. Task overrides | Task-specific `env`, `tools`, and `packages` (never leak across tasks) |
+Precedence follows `mise`'s universal rule (**explicit CLI flag > project `mise.toml` > base layers**):
 
-- **`flake.lock`** remains authoritative for all flake inputs. Running `mise lock` or `mise pkg add` never edits `flake.lock`.
-- **`mise.lock`** remains authoritative for `mise.toml` `[tools]` and `[packages]`. Updating `flake.lock` never rewrites `mise.lock`.
-- **Sandboxed runs:** Fold sandboxing into `mise`'s existing flags (`--deny-net`, `--deny-write`, `--deny-all`) whenever you want hermetic execution.
+- **Persistent `[flake]` in `mise.toml`** sits **below** `[tools]` and `[env]`, so your `mise.toml` cleanly extends or overrides the flake's environment.
+- **Explicit `--flake` on the command line** (`mise x --flake .#nightly`, `mise run --flake .#ci`) sits **above** `mise.toml` `[tools]` and `[env]` (just like `mise x node@24` overrides `[tools] node = "20"`).
+- **`mise nix dev`** puts the flake shell on top as the primary interactive environment (add `--with-packages` to opt in `[packages]` libraries).
+- **Independent lock authority:** `flake.lock` stays authoritative for flake inputs; `mise.lock` stays authoritative for `mise.toml` `[tools]` and `[packages]`. Neither edits the other.
+- **Zero cross-task leakage:** Task-scoped `packages`, `tools`, and `env` never bleed into sibling tasks or interactive shells.
+
+## Shared trust & sandboxing
+
+- **Unified trust:** `mise trust` and `jdix trust` share one persistent per-project grant store (`project`, `hook`, `nix-config`, `go-proxy`, `env:<VAR>`). When a data-only path (`mise activate`, `mise env`, `mise x` without `--hook`) drops a code-bearing variable like `PYTHONPATH`, `mise` prints the exact `mise trust --allow env:PYTHONPATH` command on stderr.
+- **Sandboxing:** Use `mise`'s existing `--deny-net`, `--deny-write`, and `--deny-all` flags whenever you want hermetic execution.

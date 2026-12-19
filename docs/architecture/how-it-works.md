@@ -74,7 +74,7 @@ When a derivation output is absent from your configured binary caches, `jdix` bu
 
 | Crate | Responsibility |
 |---|---|
-| `jdix` | Standalone Nix-compatible CLI binary (with opt-in `nix` symlink) |
+| `jdix` | Standalone CLI binary with two faces: clean native `jdix` UX + strict Nix 2.36 compat shim (`argv[0] == "nix"` / `jdix nix`) |
 | `mise-pkg` | Root public Rust library API (`nix` installation, `group` resolution, `narinfo_path`) |
 | `mise-pkg-flake` | Shared flake orchestration (`develop`, `build`, `run`, `shell`, activation cache) for `jdix` and `mise` |
 | `mise-pkg-http` | Verified HTTP/TLS transport layer (`rustls`) |

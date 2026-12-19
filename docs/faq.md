@@ -1,9 +1,13 @@
 ---
 title: FAQ
-description: Answers to common questions about jdix — coexistence with Nix, FileVault, Docker, Cachix, direnv, NixOS, licensing, and the name.
+description: Answers to common questions about jdix — coexistence with Nix, mise integration, FileVault, Docker, Cachix, direnv, NixOS, licensing, and the name.
 ---
 
 # FAQ
+
+## Do I need to install `jdix` separately if I already use `mise`?
+
+No. `mise` embeds the `jdix` engine (`mise-pkg` and `mise-pkg-flake`) directly under one unified `mise nix <cmd>` namespace mirroring `jdix <cmd>` 1:1. If you install standalone `jdix` as well (for example to provide a `nix` symlink for `direnv` or Makefiles), both tools share the exact same store and persistent trust grants.
 
 ## Can `jdix` coexist with an existing Nix or Lix installation?
 
@@ -15,7 +19,7 @@ No. `jdix` targets **developer workflows and CI** — flakes, dev shells, packag
 
 ## Does it work with `direnv` and `devenv`?
 
-Yes. Install the opt-in `nix` symlink (`jdix shim install`) and `direnv`'s `use flake` (as well as `nix-direnv` and `devenv`) runs directly against `jdix` via `nix print-dev-env`, `nix flake metadata`, and `nix profile wipe-history`.
+Yes. Install the opt-in `nix` symlink (`jdix shim install`), or invoke `jdix nix <args...>`. In strict Nix-compatibility mode (`argv[0] == "nix"`), `direnv`'s `use flake` (as well as `nix-direnv` and `devenv`) runs directly against `jdix` via `nix print-dev-env`, `nix flake metadata`, and `nix profile wipe-history`.
 
 ## Does `/nix/store` work with FileVault on macOS?
 
@@ -23,7 +27,7 @@ Yes. When FileVault is enabled, `jdix store setup` automatically creates an encr
 
 ## Can I use Cachix, Attic, or a private binary cache?
 
-Yes. Configure `extra-substituters` and `extra-trusted-public-keys` in `~/.config/jdix/nix.conf`, or accept a flake's `nixConfig` settings with `--accept-flake-config`. Every `.narinfo` signature and NAR digest is verified before extraction.
+Yes. Configure `extra_substituters` and `extra_trusted_public_keys` in `~/.config/jdix/config.toml` (or standard `nix.conf`), or approve a flake's `nixConfig` via `jdix trust --allow nix-config`. Every `.narinfo` signature and NAR digest is verified before extraction.
 
 ## Why does Linux local building need Bubblewrap?
 
