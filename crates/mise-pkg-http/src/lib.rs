@@ -64,16 +64,7 @@ const PROXY_SCHEMES: [&str; 6] = ["http", "https", "socks4", "socks4a", "socks5"
 impl Proxy {
     /// The URL with any credentials replaced, for messages.
     pub fn redacted(&self) -> String {
-        match self.url.split_once("://") {
-            Some((scheme, rest)) => {
-                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-                match rest[..end].rfind('@') {
-                    Some(at) => format!("{scheme}://***@{}", &rest[at + 1..]),
-                    None => self.url.clone(),
-                }
-            }
-            None => self.url.clone(),
-        }
+        redact_url(&self.url)
     }
 
     fn agent_proxy(&self) -> io::Result<ureq::Proxy> {
@@ -108,6 +99,54 @@ impl Proxy {
         builder
             .build()
             .map_err(|_| invalid("not a valid proxy URL"))
+    }
+}
+
+/// `url` with anything that may be credentials replaced by `***`, for
+/// messages. When the URL is malformed, as with an unescaped `/` in a
+/// password, more is replaced rather than less.
+pub fn redact_url(url: &str) -> String {
+    match userinfo(url) {
+        Some(range) => format!("{}***{}", &url[..range.start], &url[range.end..]),
+        None => url.to_owned(),
+    }
+}
+
+/// `text` with the credentials of `url` replaced by `***` wherever they
+/// appear, for messages that may quote `url` in another form.
+fn scrub(text: &str, url: &str) -> String {
+    match userinfo(url) {
+        Some(range) if !range.is_empty() => text.replace(&url[range], "***"),
+        _ => text.to_owned(),
+    }
+}
+
+/// The byte range of the userinfo before the last `@` of the authority.
+/// A password with an unescaped `/`, `?` or `#` ends the authority early,
+/// so when the text before such a character is not a plain `host[:port]`,
+/// everything up to the last `@` counts. Without a `://` (a proxy written
+/// as `user:pass@host:port`), so does everything up to the last `@`.
+fn userinfo(url: &str) -> Option<std::ops::Range<usize>> {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let rest = &url[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let at = match rest[..end].rfind('@') {
+        Some(at) => at,
+        None if start == 0 || !plain_authority(&rest[..end]) => rest.rfind('@')?,
+        None => return None,
+    };
+    Some(start..start + at)
+}
+
+fn plain_authority(text: &str) -> bool {
+    let host_end = if text.starts_with('[') {
+        text.find(']').map_or(text.len(), |i| i + 1)
+    } else {
+        text.find(':').unwrap_or(text.len())
+    };
+    match text[host_end..].strip_prefix(':') {
+        Some(port) => port.bytes().all(|b| b.is_ascii_digit()),
+        None => host_end == text.len(),
     }
 }
 
@@ -175,11 +214,15 @@ impl Http {
     fn check(&self, url: &str) -> io::Result<()> {
         if self.offline {
             return Err(io::Error::other(format!(
-                "cannot download '{url}' in offline mode"
+                "cannot download '{}' in offline mode",
+                redact_url(url)
             )));
         }
         if !url.starts_with("https://") {
-            return Err(io::Error::other(format!("refusing non-HTTPS URL '{url}'")));
+            return Err(io::Error::other(format!(
+                "refusing non-HTTPS URL '{}'",
+                redact_url(url)
+            )));
         }
         Ok(())
     }
@@ -188,7 +231,9 @@ impl Http {
 /// Read a whole body with a limit.
 pub fn read_limited(mut r: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    r.by_ref().take(limit + 1).read_to_end(&mut buf)?;
+    r.by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)?;
     if buf.len() as u64 > limit {
         return Err(io::Error::other("response is too large"));
     }
@@ -309,14 +354,19 @@ fn request(
 fn download_error(url: &str, err: ureq::Error) -> io::Error {
     let kind = match &err {
         ureq::Error::RequireHttpsOnly(target) => {
-            return io::Error::other(format!("refusing non-HTTPS URL '{target}'"));
+            return io::Error::other(format!("refusing non-HTTPS URL '{}'", redact_url(target)));
         }
         ureq::Error::Io(err) => err.kind(),
         ureq::Error::Timeout(_) => io::ErrorKind::TimedOut,
         ureq::Error::BadUri(_) | ureq::Error::Http(_) => io::ErrorKind::InvalidInput,
         _ => io::ErrorKind::Other,
     };
-    io::Error::new(kind, format!("unable to download '{url}': {err}"))
+    // ureq's own message can quote the URL, credentials included.
+    let reason = scrub(&err.to_string(), url);
+    io::Error::new(
+        kind,
+        format!("unable to download '{}': {reason}", redact_url(url)),
+    )
 }
 
 #[cfg(test)]
@@ -370,6 +420,7 @@ mod tests {
     fn read_limited_allows_exactly_the_limit() {
         assert_eq!(read_limited(&b"abcd"[..], 4).unwrap(), b"abcd");
         assert_eq!(read_limited(&b""[..], 0).unwrap(), b"");
+        assert_eq!(read_limited(&b"x"[..], u64::MAX).unwrap(), b"x");
         let err = read_limited(&b"abcde"[..], 4).unwrap_err();
         assert_eq!(err.to_string(), "response is too large");
     }
@@ -729,6 +780,44 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "proxy 'socks4a://***@p:1080': SOCKS4 proxies take no password; use socks5:// for an authenticated proxy"
+        );
+    }
+
+    #[test]
+    fn redacts_credentials_even_in_malformed_urls() {
+        for (url, expected) in [
+            ("https://example.com/a@b", "https://example.com/a@b"),
+            ("https://[::1]:8443/x", "https://[::1]:8443/x"),
+            ("https://user:secret@h/x", "https://***@h/x"),
+            ("https://tok@h:1/x?y=@", "https://***@h:1/x?y=@"),
+            // An unescaped `/` or `#` in the password ends the authority.
+            (
+                "ftp://user:pass/secret@proxy.invalid:21",
+                "ftp://***@proxy.invalid:21",
+            ),
+            ("https://user:pa#secret@h/x", "https://***@h/x"),
+            ("user:secret@proxy:8080", "***@proxy:8080"),
+            ("proxy:8080", "proxy:8080"),
+        ] {
+            assert_eq!(redact_url(url), expected, "{url}");
+        }
+        let proxy = Proxy {
+            url: "ftp://user:pass/secret@proxy.invalid:21".into(),
+            no_proxy: Vec::new(),
+        };
+        let err = new_agent(5, RootCerts::WebPki, Some(&proxy)).unwrap_err();
+        assert!(!err.to_string().contains("secret"), "{err}");
+        let http = Http {
+            offline: true,
+            connect_timeout: 1,
+            proxy: None,
+        };
+        let err = http
+            .get("https://user:secret@example.invalid/x")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "cannot download 'https://***@example.invalid/x' in offline mode"
         );
     }
 
