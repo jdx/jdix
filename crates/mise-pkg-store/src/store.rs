@@ -14,6 +14,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 mod nar;
+mod owner;
 mod replay;
 pub use replay::VerifiedGroup;
 
@@ -606,6 +607,8 @@ fn install_archive<R: Read>(
             nar::normalize_mtime(dir)?;
             fsync(File::open(dir)?).map_err(io::Error::from)
         })
+        // Persist the device cache before the rename can publish the object.
+        .and_then(|()| flush_device(&store_dir))
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
         .and_then(|()| verify(&tree))
@@ -636,6 +639,24 @@ fn install_archive<R: Read>(
     Ok(Publication::Published(publication))
 }
 
+/// On macOS, fsync leaves data in the device's volatile write cache, and
+/// F_FULLFSYNC on any descriptor flushes all of it. Extraction syncs each
+/// file and directory, so one request covers the whole staged object.
+/// Elsewhere those syncs already reach stable storage.
+#[cfg(target_os = "macos")]
+fn flush_device(dir: &File) -> io::Result<()> {
+    #[cfg(test)]
+    tests::DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
+    Ok(rustix::io::retry_on_intr(|| {
+        rustix::fs::fcntl_fullfsync(dir)
+    })?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn flush_device(_: &File) -> io::Result<()> {
+    Ok(())
+}
+
 // The registry validates all paths and matches the exact installed name
 // before calling this. Reconstruct the normal installation layout.
 pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Result<()> {
@@ -661,7 +682,7 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
 
 // Name the repair for an object that prefixes may have edited through a link.
 fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
-    if !shared || error.kind() == io::ErrorKind::NotFound {
+    if !shared || error.kind() != io::ErrorKind::InvalidData {
         return error;
     }
     io::Error::new(
@@ -673,6 +694,14 @@ fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
             path.display()
         ),
     )
+}
+
+pub(crate) use owner::{Ownership, set_directory_mode};
+
+// Who owns this installed object's tree, by metadata alone. See
+// [owner::ownership] for `restore`.
+pub(crate) fn ownership(store: &Path, object: &Object, restore: bool) -> io::Result<Ownership> {
+    owner::ownership(&store.join(&object.store_path[PREFIX.len()..]), restore)
 }
 
 // The cheap part of [verify_inventory_object]: an owned, sealed root with
@@ -696,6 +725,9 @@ fn verify_existing(
     nar_hash: &str,
     shared: bool,
 ) -> io::Result<()> {
+    // Ownership is settled over the whole tree before any shape or hash
+    // check, so another user's tree is always refused as such.
+    owner::ownership(path, false)?.require_own()?;
     let mut hash = CheckedWriter::new(io::sink(), nar_size);
     nar::encode(path, &mut hash, links, shared)?;
     hash.finish(nar_hash)

@@ -1007,3 +1007,35 @@ fn verbatim_roots_share_the_path_limit_before_fetching() {
         });
     assert!(matches!(result, Err(Error::Limit)));
 }
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    pub(super) static DEVICE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn one_device_flush_publishes_an_object_with_many_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let names = ["a", "b", "c", "d"];
+    let mut tokens = vec!["(", "type", "directory"];
+    for name in names {
+        tokens.extend([
+            "entry", "(", "name", name, "node", "(", "type", "regular", "contents", "data", ")",
+            ")",
+        ]);
+    }
+    tokens.push(")");
+    let bytes = nar(&tokens);
+    DEVICE_FLUSHES.with(|n| n.set(0));
+    let installed = Cache::new(&bytes, &bytes).install(&store).unwrap();
+    for name in names {
+        assert_eq!(fs::read(installed[0].path.join(name)).unwrap(), b"data");
+    }
+    // Not one per file: each file is only handed to the device.
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+    // Reusing the published object writes and flushes nothing.
+    Cache::new(&bytes, &bytes).install(&store).unwrap();
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+}

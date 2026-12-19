@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 use std::io::BufRead;
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
+mod foreign;
 mod history;
 mod install;
 mod links;
