@@ -22,14 +22,17 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-/// The build directory inside the private store directory is this and a
-/// digest of the first output's name, the same in every build of a
-/// derivation. It cannot name a store object, and no reference scan takes
-/// it for one, as it is not any object's hash part. Anything a build
-/// records about it is restored as `/nix/store/.build-<digest>`. A process
-/// that outlived a build of another derivation whose store directory has
-/// the same name cannot reach it.
-const BUILD: &str = ".build-";
+/// The build directory is this and a digest of the first output's name,
+/// the same in every build of a derivation, in the canonical temporary
+/// directory: `/private/tmp`, not `/tmp`. Programs that call `getcwd` or
+/// `realpath` there, as cargo and compilers do, see the path the builder
+/// was given, so what they record matches `NIX_BUILD_TOP`. Inside the
+/// private store directory they would see its canonical spelling, which
+/// cannot be restored and fails the build. Like Nix's own build directory,
+/// what a build records about it stays as it is. A process that outlived a
+/// build of another derivation whose store directory has the same name
+/// cannot reach it.
+const BUILD: &str = "mise-pkg-build-";
 
 #[cfg(test)]
 mod tests;
@@ -49,10 +52,16 @@ impl StorePlan {
         let host_shell = self.host_shell()?;
         let (store, lock) = self.reserve()?;
         let physical = store.canonicalize()?;
-        let result = self.run_in(&store, &physical, host_shell);
-        // Builders can leave read-only directories behind. Remove the
-        // directory before unlocking it, so that a waiting build of the
-        // same derivation starts again in a new one.
+        // Builders can leave read-only directories behind. Remove both
+        // directories before unlocking, so that a waiting build of the same
+        // derivation starts again in new ones.
+        let result = self.build_directory(&physical).and_then(|build| {
+            let result = self.run_in(&store, &physical, &build, host_shell);
+            let cleanup = remove_tree(&build);
+            let built = result?;
+            cleanup?;
+            Ok(built)
+        });
         let cleanup = remove_tree(&physical);
         drop(lock);
         let built = result?;
@@ -156,6 +165,27 @@ impl StorePlan {
         Ok(host_shell)
     }
 
+    /// Create the build directory, see [BUILD], next to the canonical
+    /// private store directory. The store directory's lock covers it, as
+    /// every build of the derivation takes that lock, so one already there
+    /// was left by a build that did not finish, or made by someone else:
+    /// fail without touching it.
+    fn build_directory(&self, physical: &Path) -> Result<PathBuf, BuildError> {
+        let tmp = physical
+            .parent()
+            .ok_or_else(|| Invalid("private store directory at the root".into()))?;
+        let build = tmp.join(self.build_name()?);
+        match fs::DirBuilder::new().mode(0o700).create(&build) {
+            Ok(()) => Ok(build),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(Invalid(format!(
+                "{} already exists. A build that did not finish may have left it: make sure \
+                 none of its processes still run, then remove it.",
+                build.display()
+            ))),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// See [BUILD].
     fn build_name(&self) -> Result<String, BuildError> {
         use sha2::{Digest, Sha256};
@@ -169,22 +199,27 @@ impl StorePlan {
         Ok(format!("{BUILD}{}", hex::encode(&digest[..16])))
     }
 
-    fn run_in(&self, store: &Path, physical: &Path, host_shell: bool) -> Result<Built, BuildError> {
+    fn run_in(
+        &self,
+        store: &Path,
+        physical: &Path,
+        build: &Path,
+        host_shell: bool,
+    ) -> Result<Built, BuildError> {
         let store_text = store
             .to_str()
             .ok_or_else(|| Invalid("non-UTF-8 store directory".into()))?;
         let trees = relocation_trees(self.closure.values());
         mise_pkg_relocate::relocate_store(&trees, store)?;
 
-        let build_name = self.build_name()?;
-        let build = physical.join(&build_name);
-        fs::DirBuilder::new().mode(0o700).create(&build)?;
         for (file, text) in &self.build_files {
             let path = build.join(file);
             fs::write(&path, self.local(text, store_text)?)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         }
-        let top = format!("{store_text}/{build_name}");
+        let top = build
+            .to_str()
+            .ok_or_else(|| Invalid("non-UTF-8 build directory".into()))?;
         let mut command = Command::new(self.local(&self.builder, store_text)?);
         command.env_clear();
         for arg in &self.args {
@@ -208,10 +243,10 @@ impl StorePlan {
             .outputs
             .values()
             .map(|name| physical.join(name))
-            .chain([build.clone()])
+            .chain([build.to_owned()])
             .collect();
         let mut sandboxed =
-            sandbox::isolate_store_command(&read, &write, store, &build, host_shell, &command)?;
+            sandbox::isolate_store_command(&read, &write, store, build, host_shell, &command)?;
         // Like Nix, give the builder a pipe for its output, never this
         // process's stderr: LLVM tools fail when they cannot inspect their
         // output stream, and a log file outside the sandbox hides it.
@@ -271,10 +306,7 @@ impl StorePlan {
         for entry in fs::read_dir(physical)? {
             let name = entry?.file_name();
             let known = name.to_str().is_some_and(|name| {
-                name == build_name
-                    || name == DONE
-                    || outputs.contains(name)
-                    || self.closure.contains_key(name)
+                name == DONE || outputs.contains(name) || self.closure.contains_key(name)
             });
             if !known {
                 return Err(BuildError::Output(physical.join(name)));
@@ -297,11 +329,12 @@ impl StorePlan {
         self.audit()
     }
 
-    /// Point complete store references at the private store directory. The
-    /// plan already checked that each one names an object in the closure or
-    /// an output, or starts with one and continues with name bytes, as in
-    /// `<path>.` ending a sentence. Only the directory changes, so that text
-    /// stays as it is.
+    /// Point complete store references to an object in the closure or an
+    /// output at the private store directory, also one continued by name
+    /// bytes, as in `<path>.` ending a sentence. Only the directory changes,
+    /// so that text stays as it is. Like Nix and Linux builds, leave any
+    /// other store path as it is: without string context it is text, and
+    /// the sandbox hides the host's store, so it names nothing in the build.
     fn local(&self, value: &str, store: &str) -> Result<String, BuildError> {
         let known = |name: &str| {
             self.closure.contains_key(name) || self.outputs.values().any(|o| o == name)
@@ -310,7 +343,7 @@ impl StorePlan {
         let mut copied = 0;
         for (start, name) in references(value)? {
             if bound_name(name, known).is_none() {
-                return Err(Invalid(format!("unbound {STORE}{name}")));
+                continue;
             }
             result.push_str(&value[copied..start]);
             result.push_str(store);

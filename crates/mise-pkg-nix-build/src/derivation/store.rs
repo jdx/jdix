@@ -237,9 +237,10 @@ pub(super) fn references(mut value: &str) -> Result<Vec<(usize, &str)>, BuildErr
 /// Such a path is never mounted, and the sandbox's private `/nix/store`
 /// hides the host's, so it names nothing inside the build. Whatever the
 /// builder creates there besides its outputs fails the build. Linux dev
-/// shells run in the same sandbox and accept them too. Relocated builds,
-/// macOS store builds and macOS dev shells still refuse them, as they
-/// cannot rewrite them.
+/// shells run in the same sandbox and accept them too. On macOS, store
+/// builds and dev shells leave them as they are while relocating the rest,
+/// and Seatbelt hides the host's store. Relocated builds still refuse them,
+/// as they cannot rewrite them.
 /// Check a sandbox path source, a store object with an optional plain
 /// relative path below it, without resolving it.
 pub(super) fn check_sandbox_source(source: &str) -> Result<(), BuildError> {

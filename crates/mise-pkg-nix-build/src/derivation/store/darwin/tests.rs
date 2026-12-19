@@ -72,6 +72,10 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  setsid();\n\
                  return sleep(atoi(argv[2]));\n\
                }}\n\
+               if (argc == 2 && !strcmp(argv[1], \"-cwd\")) {{\n\
+                 char cwd[1024];\n\
+                 return !getcwd(cwd, sizeof cwd) || puts(cwd) < 0;\n\
+               }}\n\
                if (argc == 2)\n\
                  return fstat(1, &out) || fstat(2, &err) || !S_ISFIFO(out.st_mode) || !S_ISFIFO(err.st_mode);\n\
                if (argc == 3) {{\n\
@@ -116,7 +120,9 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
 /// `attrs` uses structured attributes and both of its outputs.
 const MULTI_SCRIPT: &str = r#"
 test "${#NIX_STORE}" = 10
-test "$NIX_BUILD_TOP" = "$NIX_STORE/$BUILD_NAME"
+test "$NIX_BUILD_TOP" = "$BUILD_TOP"
+# getcwd reports the path the builder was given.
+test "$("$probe/bin/probe" -cwd)" = "$NIX_BUILD_TOP"
 test "$TMPDIR" = "$NIX_BUILD_TOP" && test "$PWD" = "$NIX_BUILD_TOP"
 test "$HOME" = /homeless-shelter
 test "$out" = "$NIX_STORE/77777777777777777777777777777777-multi"
@@ -135,7 +141,7 @@ test "$("$probe/bin/probe")" = "$tool/data"
 # The builder writes its output to a pipe.
 "$probe/bin/probe" pipes
 "$probe/bin/probe" "$probe/bin/probe" "$dev"
-printf '%s\n' "$dev" "$tool/data" "$NIX_BUILD_TOP/x" "$EXTRA" "${NIX_STORE#/tmp/}" > "$out"
+printf '%s\n' "$dev" "$tool/data" "$("$probe/bin/probe" -cwd)/x" "$EXTRA" "${NIX_STORE#/tmp/}" > "$out"
 "#;
 
 const ATTRS_SCRIPT: &str = r#"
@@ -173,7 +179,7 @@ fn document(extra: &str) -> Value {
                     "dev": DEV,
                     "tool": TOOL,
                     "probe": PROBE,
-                    "BUILD_NAME": build_name(),
+                    "BUILD_TOP": build_top(),
                     "EXTRA": extra,
                     "passAsFile": "selfPath",
                     "selfPath": format!("{OUT}\n"),
@@ -246,13 +252,14 @@ fn builds_in_a_relocated_store_and_restores_original_paths() {
         [
             DEV,
             &format!("{TOOL}/data"),
-            &format!("/nix/store/{}/x", build_name()),
+            &format!("{}/x", build_top()),
             "plain"
         ]
     );
-    // The private store directory is gone.
+    // The private store and build directories are gone.
     assert_eq!(format!("/tmp/{}", lines[4]), MULTI_STORE);
     assert!(!Path::new(MULTI_STORE).exists());
+    assert!(!Path::new(&build_top()).exists());
 
     // The probe image now embeds the original path and is signed again.
     // codesign names the image after its file, so it refers to itself.
@@ -300,6 +307,27 @@ fn references_continued_by_name_bytes_bind_to_their_input() {
     };
     let text = fs::read_to_string(&multi["out"].object.path).unwrap();
     assert_eq!(text.lines().nth(3), Some("bound"));
+}
+
+/// Like Nix, a store path outside the closure is text. The builder sees it
+/// unchanged, cannot reach it, and the output keeps it.
+#[test]
+fn store_paths_outside_the_closure_are_text() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let outside = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-source";
+    let mut doc = document(outside);
+    doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+    doc["derivations"][MULTI]["args"][2] = json!(format!("! test -e \"$EXTRA\"\n{MULTI_SCRIPT}"));
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
+    let outputs = graph.execute_trusted(&mut BuildCache::default()).unwrap();
+    let out = &outputs["out"].object;
+    let text = fs::read_to_string(&out.path).unwrap();
+    assert_eq!(text.lines().nth(3), Some(outside));
+    assert_eq!(out.references, [DEV, TOOL].map(String::from).into());
 }
 
 #[test]
@@ -353,10 +381,13 @@ fn failed_builders_report_their_status() {
     ));
 }
 
-/// The build directory of [MULTI], named after its first output, `dev`.
-fn build_name() -> String {
+/// The build directory of [MULTI], named after its first output, `dev`, in
+/// the canonical temporary directory.
+fn build_top() -> String {
     let digest = Sha256::digest(format!("mise-pkg build directory\0{}", &DEV[11..]));
-    format!(".build-{}", hex::encode(&digest[..16]))
+    let tmp = Path::new("/tmp").canonicalize().unwrap();
+    let top = tmp.join(format!("mise-pkg-build-{}", hex::encode(&digest[..16])));
+    top.into_os_string().into_string().unwrap()
 }
 
 /// Removes whatever a test placed at [MULTI_STORE], even on a panic. Every
@@ -374,9 +405,11 @@ impl Placed {
             .open(&lock)
             .unwrap_or_else(|e| panic!("{} is held by another test run: {e}", lock.display()));
         // Arm the guard only once nothing else is at the path.
-        if Path::new(MULTI_STORE).symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&lock);
-            panic!("{MULTI_STORE} exists; remove it to run this test");
+        for path in [MULTI_STORE, &build_top()] {
+            if Path::new(path).symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&lock);
+                panic!("{path} exists; remove it to run this test");
+            }
         }
         Placed(lock)
     }
@@ -385,6 +418,7 @@ impl Placed {
 impl Drop for Placed {
     fn drop(&mut self) {
         let _ = crate::derivation::store::remove_tree(Path::new(MULTI_STORE));
+        let _ = crate::derivation::store::remove_tree(Path::new(&build_top()));
         let _ = fs::remove_file(&self.0);
     }
 }
@@ -454,6 +488,22 @@ fn leftover_and_foreign_store_directories_fail_untouched() {
     fs::set_permissions(store, fs::Permissions::from_mode(0o755)).unwrap();
     rejected(build_multi(&json));
     fs::remove_dir(store).unwrap();
+
+    // A build directory left by a build that did not finish.
+    let top = build_top();
+    fs::DirBuilder::new().mode(0o700).create(&top).unwrap();
+    fs::write(Path::new(&top).join("work"), "keep").unwrap();
+    let result = build_multi(&json);
+    assert!(
+        matches!(&result, Err(BuildError::Invalid(message)) if message.contains(&top)),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(Path::new(&top).join("work")).unwrap(),
+        "keep"
+    );
+    assert!(!store.exists());
+    crate::derivation::store::remove_tree(Path::new(&top)).unwrap();
 
     // A link, even to a marked directory.
     let elsewhere = tempfile::tempdir().unwrap();
