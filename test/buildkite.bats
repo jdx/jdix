@@ -97,7 +97,7 @@ make_pr_repo() {
   git -C "$base/work" config user.email fixture@example.com
   git -C "$base/work" config core.hooksPath /dev/null
   git -C "$base/work" remote add origin "$base/origin.git"
-  mkdir -p "$base/work/.buildkite" "$base/work/docs" "$base/work/src"
+  mkdir -p "$base/work/.buildkite" "$base/work/docs" "$base/work/src" "$base/work/catalog" "$base/work/crates/mise-pkg-nix-eval/src"
   cp "$BATS_TEST_DIRNAME/../.buildkite/run.sh" "$base/work/.buildkite/run.sh"
   cat > "$base/work/.buildkite/bootstrap.sh" <<'SH'
 echo "REACHED_BOOTSTRAP"
@@ -106,6 +106,8 @@ SH
   printf '# root\n' > "$base/work/README.md"
   printf '# doc\n' > "$base/work/docs/guide.md"
   printf '// lib\n' > "$base/work/src/lib.rs"
+  printf '{}\n' > "$base/work/catalog/review.json"
+  printf '// eval\n' > "$base/work/crates/mise-pkg-nix-eval/src/lib.rs"
   git -C "$base/work" add .
   git -C "$base/work" commit --quiet --no-gpg-sign -m initial
   git -C "$base/work" push --quiet origin main
@@ -119,12 +121,17 @@ SH
   git -C "$work" commit --quiet --no-gpg-sign -am 'docs: update guide'
   cd "$work"
 
-  for task in test test:cargo catalog:check; do
+  for task in test test:cargo; do
     run -0 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
       bash .buildkite/run.sh "$task"
     [[ $output == *"Skipping $task on docs-only pull request"* ]]
     [[ $output != *REACHED_BOOTSTRAP* ]]
   done
+
+  run -0 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
+    bash .buildkite/run.sh catalog:check
+  [[ $output == *"Skipping catalog:check: no catalog or install-path changes"* ]]
+  [[ $output != *REACHED_BOOTSTRAP* ]]
 
   # Non-PR builds never skip, even for a docs-only commit.
   run -99 env BUILDKITE_PULL_REQUEST=false bash .buildkite/run.sh test
@@ -139,10 +146,36 @@ SH
 
   run -0 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
     bash .buildkite/run.sh catalog:check
-  [[ $output == *"Skipping catalog:check on docs-only pull request"* ]]
+  [[ $output == *"Skipping catalog:check: no catalog or install-path changes"* ]]
 
   run -99 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
     bash .buildkite/run.sh test
+  [[ $output == *REACHED_BOOTSTRAP* ]]
+}
+
+@test "unrelated crate PR skips catalog:check but runs test jobs" {
+  work=$(make_pr_repo)
+  printf '// change\n' >> "$work/crates/mise-pkg-nix-eval/src/lib.rs"
+  git -C "$work" commit --quiet --no-gpg-sign -am 'feat(nix-eval): change'
+  cd "$work"
+
+  run -0 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
+    bash .buildkite/run.sh catalog:check
+  [[ $output == *"Skipping catalog:check: no catalog or install-path changes"* ]]
+
+  run -99 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
+    bash .buildkite/run.sh test
+  [[ $output == *REACHED_BOOTSTRAP* ]]
+}
+
+@test "catalog review PR runs catalog:check" {
+  work=$(make_pr_repo)
+  printf '{"row_count":1}\n' > "$work/catalog/review.json"
+  git -C "$work" commit --quiet --no-gpg-sign -am 'chore: refresh catalog'
+  cd "$work"
+
+  run -99 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
+    bash .buildkite/run.sh catalog:check
   [[ $output == *REACHED_BOOTSTRAP* ]]
 }
 

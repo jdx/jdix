@@ -54,8 +54,25 @@ pr_only_docs() {
   ((count > 0))
 }
 
-# Skip heavy test and catalog jobs on docs-only pull requests before restoring
-# caches or bootstrapping tools. Main and branch builds always run in full.
+# Paths that fetch, verify, relocate or select catalog rows, plus this CI.
+# A pull request that touches none of these and leaves catalog/review.json
+# alone skips catalog:check; touching only catalog/review.json checks the
+# changed rows plus a sample; touching any of these checks every row.
+catalog_install_paths=(
+  .buildkite Cargo.lock Cargo.toml mise.toml mise.lock src
+  catalog/build.py catalog/rows.py catalog/r2.py catalog/select.py catalog/check-platform.sh
+  examples/check_platform.rs crates/mise-pkg-core crates/mise-pkg-index crates/mise-pkg-store
+  crates/mise-pkg-relocate crates/mise-pkg-nix-runtime crates/mise-pkg-catalog crates/mise-pkg-cli
+)
+
+pr_catalog_unchanged() {
+  ensure_pr_base || return 1
+  git diff --no-renames --quiet "$pr_merge_base" HEAD -- catalog/review.json "${catalog_install_paths[@]}"
+}
+
+# Skip heavy test jobs on docs-only pull requests, and skip catalog:check on
+# pull requests that touch neither catalog/review.json nor the install path,
+# before restoring caches or bootstrapping tools. Branch builds always run in full.
 case $task in
   test | test:cargo)
     if pr_only_docs 0; then
@@ -64,8 +81,8 @@ case $task in
     fi
     ;;
   catalog:check)
-    if pr_only_docs 1; then
-      echo "Skipping $task on docs-only pull request"
+    if pr_catalog_unchanged; then
+      echo "Skipping $task: no catalog or install-path changes"
       exit 0
     fi
     ;;
@@ -171,10 +188,7 @@ advisories_needed() {
 catalog_check_since() {
   ensure_pr_base || return 1
   # Code that fetches, verifies, relocates or selects rows, and this CI.
-  git diff --quiet "$pr_merge_base" HEAD -- .buildkite Cargo.lock Cargo.toml mise.toml mise.lock src \
-    catalog/build.py catalog/rows.py catalog/r2.py catalog/select.py catalog/check-platform.sh \
-    examples/check_platform.rs crates/mise-pkg-core crates/mise-pkg-index crates/mise-pkg-store \
-    crates/mise-pkg-relocate crates/mise-pkg-nix-runtime crates/mise-pkg-catalog crates/mise-pkg-cli ||
+  git diff --no-renames --quiet "$pr_merge_base" HEAD -- "${catalog_install_paths[@]}" ||
     return 1
   echo "$pr_merge_base"
 }
@@ -215,7 +229,6 @@ echo "--- Save caches"
 # protects objects reached by live checkouts' latest build receipts when
 # trimming, so per-step caps can stay close to each task's working set.
 case "$(uname -s):$task" in
-  Darwin:catalog:check) budget=3GiB ;;
   Darwin:*) budget=4GiB ;;
   *:catalog:check | *:lint) budget=2GiB ;;
   *) budget=3GiB ;;
