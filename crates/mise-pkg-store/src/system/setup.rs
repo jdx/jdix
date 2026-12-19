@@ -72,7 +72,6 @@ const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 const SECURITY: &str = "/usr/bin/security";
 const SH: &str = "/bin/sh";
 const PLUTIL: &str = "/usr/bin/plutil";
-const GREP: &str = "/usr/bin/grep";
 /// Replaced, when a step runs, by the plan's passphrase, which is never shown.
 const PASSPHRASE: &str = "{passphrase}";
 /// Replaced, when a step runs, by the UUID of the [VOLUME] volume.
@@ -207,7 +206,9 @@ impl Check {
                 if want {
                     fstab.is_some_and(has_fstab_line)
                 } else {
-                    !fstab.is_some_and(|text| has_fstab_line(text) || has_fstab_note(text))
+                    !fstab.is_some_and(|text| {
+                        has_fstab_line(text) || has_fstab_note(text) || has_volume_record(text)
+                    })
                 }
             }
             Check::VolumeExists(want) => mac.is_some_and(|m| m.volume.is_some()) == want,
@@ -834,9 +835,36 @@ pub fn plan_for(action: Action, host: &Host) -> Result<Plan, Refusal> {
 }
 
 #[doc(hidden)]
+/// Whether nothing of setup's is left on macOS but maybe an empty /nix.
+fn only_mount_point(host: &Host) -> bool {
+    let Some(mac) = &host.macos else {
+        return false;
+    };
+    let empty = |path: &str| match fs::read_dir(host.at(path)) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    };
+    mac.volume.is_none()
+        && mac.at_nix.is_none()
+        && !mac
+            .synthetic
+            .as_deref()
+            .is_some_and(|text| names_nix(text) || links_nix(text))
+        && !mac.fstab.as_deref().is_some_and(|text| {
+            has_fstab_line(text)
+                || has_fstab_note(text)
+                || has_volume_record(text)
+                || other_nix_mount(text)
+        })
+        && empty("/nix")
+}
+
 pub fn status_for(host: &Host) -> Status {
     let plan = match plan_for(Action::Setup, host) {
         Ok(plan) => plan,
+        // A setup refusal, such as for FileVault, says nothing about a host
+        // where teardown left only the empty /nix mount point.
+        Err(_) if only_mount_point(host) => return Status::Absent,
         Err(refusal) => return Status::Refused(refusal),
     };
     // A daemon that runs as root must run only what root controls.
@@ -996,15 +1024,15 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
 }
 
 fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal> {
-    // Setup writes its fstab entry before it creates the volume, and the
-    // marker once it is mounted. A volume with neither is not one setup
-    // made, and adopting it would let teardown delete it later.
-    if mac.volume.is_some() && !marked && !mac.fstab.as_deref().is_some_and(has_fstab_line) {
+    // The command that creates the volume records its UUID in fstab, and
+    // setup writes the marker once it is mounted. A volume with neither is
+    // not one setup made, and adopting it would let teardown delete it later.
+    if mac.volume.is_some() && !marked && !recorded_volume(mac) {
         return Err(Refusal::NotOurs {
             path: "/nix".into(),
             reason: format!(
-                "a volume named {VOLUME} exists, but neither the fstab entry nor the \
-                 marker that setup writes says setup created it. If setup created it \
+                "a volume named {VOLUME} exists, but neither the UUID setup records in \
+                 /etc/fstab nor its marker says setup created it. If setup created it \
                  for you, mount it with `sudo diskutil mount -mountPoint /nix {VOLUME}` \
                  so that its marker shows, and run setup again. If it is not in use, \
                  delete it with `diskutil apfs deleteVolume {VOLUME}`"
@@ -1064,50 +1092,24 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal
         Some(text) if !text.is_empty() && !text.ends_with('\n') => format!("\n{FSTAB_LINE}\n"),
         _ => format!("{FSTAB_LINE}\n"),
     };
-    let create = if encrypt {
-        Step::new(
+    let create = Step::new(
+        if encrypt {
             format!(
                 "add the encrypted APFS volume {VOLUME} to {} with the passphrase from the \
-                 System keychain, and mount it at /nix",
+                 System keychain, mount it at /nix and record its UUID in {FSTAB}",
                 mac.container
-            ),
-            RootCommand::new(
-                SH,
-                &[
-                    "-c",
-                    &with_passphrase(&format!(
-                        "{DISKUTIL} apfs addVolume {} 'Case-sensitive APFS' {VOLUME} \
-                         -stdinpassphrase -mountpoint /nix",
-                        mac.container
-                    )),
-                ],
-            ),
-            Check::VolumeExists(true),
-        )
-        .remounting()
-    } else {
-        Step::new(
+            )
+        } else {
             format!(
-                "add the APFS volume {VOLUME} to {} and mount it at /nix",
+                "add the APFS volume {VOLUME} to {}, mount it at /nix and record its UUID \
+                 in {FSTAB}",
                 mac.container
-            ),
-            RootCommand::new(
-                DISKUTIL,
-                &[
-                    "apfs",
-                    "addVolume",
-                    &mac.container,
-                    // Store names are case-sensitive.
-                    "Case-sensitive APFS",
-                    VOLUME,
-                    "-mountpoint",
-                    "/nix",
-                ],
-            ),
-            Check::VolumeExists(true),
-        )
-        .remounting()
-    };
+            )
+        },
+        RootCommand::new(SH, &["-c", &add_volume(&mac.container, encrypt)]),
+        Check::VolumeExists(true),
+    )
+    .remounting();
     let mut stitch = Step::new(
         "create the /nix mount point now instead of at the next boot",
         RootCommand::new(APFS_UTIL, &["-t"]),
@@ -1260,13 +1262,13 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                     reason: format!("the volume {name} is mounted there"),
                 });
             }
-            let attributable = marked || mac.fstab.as_deref().is_some_and(has_fstab_line);
+            let attributable = marked || recorded_volume(mac);
             if mac.volume.is_some() && !attributable {
                 return Err(Refusal::NotOurs {
                     path: "/nix".into(),
                     reason: format!(
-                        "the volume {VOLUME} has neither the fstab entry nor the marker \
-                         that setup writes. If setup created it for you, mount it with \
+                        "the volume {VOLUME} has neither the UUID setup records in \
+                         /etc/fstab nor its marker. If setup created it for you, mount it with \
                          `sudo diskutil mount -mountPoint /nix {VOLUME}` so that its marker \
                          shows, and run teardown again"
                     ),
@@ -1350,6 +1352,8 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                         r"/^LABEL=mise-pkg-nix \/nix apfs rw,nobrowse$/d",
                         "-e",
                         r"/^# mise-pkg added nix to \/etc\/synthetic\.conf$/d",
+                        "-e",
+                        r"/^# mise-pkg volume [0-9A-Fa-f-]*$/d",
                         FSTAB,
                     ],
                 ),
@@ -1407,22 +1411,6 @@ fn own_marker(host: &Host) -> Result<bool, Refusal> {
     }
 }
 
-/// Whether `text` is a volume UUID such as `0A1B2C3D-…`, safe to put in a
-/// shell command.
-fn is_uuid(text: &str) -> bool {
-    let groups: Vec<&str> = text.split('-').collect();
-    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
-        && groups
-            .iter()
-            .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-/// Whether `text` names an APFS container such as `disk3`.
-fn is_container(text: &str) -> bool {
-    text.strip_prefix("disk")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// Root reads the passphrase from the System keychain and pipes it to
 /// `tail`, so that it is never in a command line.
 fn with_passphrase(tail: &str) -> String {
@@ -1432,16 +1420,22 @@ fn with_passphrase(tail: &str) -> String {
     )
 }
 
-/// The fixed command that unlocks the volume `uuid` if it is locked, and
-/// does nothing otherwise. `unlockVolume` mounts it at its fstab mount
-/// point, `/nix`, by itself. The passphrase is read only when needed.
-fn unlock_command(uuid: &str) -> String {
+/// The fixed command that unlocks the volume `uuid` if it is locked.
+/// `unlockVolume` mounts it at its fstab mount point, `/nix`, by itself. The
+/// passphrase is read only when needed. It succeeds only when `diskutil`
+/// reports the volume unlocked or unlocks it, and retries for up to a minute while the
+/// volume cannot be inspected or unlocked yet, as early in a boot. The
+/// daemon runs it once per boot, so a failure leaves the volume locked,
+/// which status reports.
+pub(super) fn unlock_command(uuid: &str) -> String {
+    let unlock = with_passphrase(&format!(
+        "{DISKUTIL} apfs unlockVolume {uuid} -stdinpassphrase"
+    ));
     format!(
-        "{DISKUTIL} info -plist {uuid} | {PLUTIL} -extract Locked raw - | {GREP} -qx true \
-         || exit 0; {}",
-        with_passphrase(&format!(
-            "{DISKUTIL} apfs unlockVolume {uuid} -stdinpassphrase"
-        ))
+        "i=0; while [ $i -lt 30 ]; do \
+         l=$({DISKUTIL} info -plist {uuid} | {PLUTIL} -extract Locked raw -) && \
+         {{ [ \"$l\" = false ] && exit 0; [ \"$l\" = true ] && {unlock} && exit 0; }}; \
+         i=$((i + 1)); sleep 2; done; exit 1"
     )
 }
 
@@ -1473,13 +1467,12 @@ pub(super) fn daemon_plist(uuid: &str) -> String {
 
 /// What the unlock daemon runs or reads. Root alone must be able to change
 /// any of them, or the daemon would run what someone else wrote.
-const DAEMON_INPUTS: [&str; 7] = [
+const DAEMON_INPUTS: [&str; 6] = [
     DAEMON_PLIST,
     SH,
     SECURITY,
     DISKUTIL,
     PLUTIL,
-    GREP,
     SYSTEM_KEYCHAIN,
 ];
 
@@ -1515,11 +1508,9 @@ fn trusted_daemon(host: &Host) -> Result<(), Refusal> {
         } else {
             0
         };
-        let mode_ok = if path == DAEMON_PLIST {
-            meta.mode() & 0o7777 == 0o644
-        } else {
-            meta.mode() & 0o022 == 0
-        };
+        // Only what someone but root could write is unsafe. A plist setup
+        // has not made readable yet is an unfinished step, not a broken one.
+        let mode_ok = meta.mode() & 0o022 == 0;
         if meta.file_type().is_symlink() && path == DAEMON_PLIST || meta.uid() != owner || !mode_ok
         {
             return Err(Refusal::Unsafe {
@@ -1564,6 +1555,57 @@ fn has_fstab_line(text: &str) -> bool {
 
 fn has_fstab_note(text: &str) -> bool {
     text.lines().any(|line| line == FSTAB_NOTE)
+}
+
+/// Starts the fstab comment that records the UUID of the volume setup made.
+pub(super) const VOLUME_RECORD: &str = "# mise-pkg volume ";
+
+fn has_volume_record(text: &str) -> bool {
+    text.lines().any(|line| line.starts_with(VOLUME_RECORD))
+}
+
+/// Whether fstab records the UUID of the [VOLUME] volume as one setup made.
+fn recorded_volume(mac: &MacHost) -> bool {
+    let (Some(volume), Some(fstab)) = (&mac.volume, &mac.fstab) else {
+        return false;
+    };
+    is_uuid(&volume.uuid)
+        && fstab
+            .lines()
+            .any(|line| line.strip_prefix(VOLUME_RECORD) == Some(volume.uuid.as_str()))
+}
+
+/// Whether `text` is a volume UUID such as `0A1B2C3D-…`.
+fn is_uuid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Whether `text` names an APFS container such as `disk3`.
+fn is_container(text: &str) -> bool {
+    text.strip_prefix("disk")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Creates the volume and, in the same command, records its UUID in fstab.
+/// Only a volume this command made carries that record, so a same-named
+/// volume that appears otherwise is never adopted. Stopped between the two,
+/// the volume is unattributed, and setup asks for it to be deleted.
+/// An encrypted volume takes its passphrase from the System keychain.
+pub(super) fn add_volume(container: &str, encrypted: bool) -> String {
+    let add = format!("{DISKUTIL} apfs addVolume {container} 'Case-sensitive APFS' {VOLUME}");
+    let add = if encrypted {
+        with_passphrase(&format!("{add} -stdinpassphrase -mountpoint /nix"))
+    } else {
+        format!("{add} -mountpoint /nix")
+    };
+    format!(
+        "{add} && u=$({DISKUTIL} info -plist {VOLUME} | {PLUTIL} -extract VolumeUUID raw -) \
+         && echo \"{VOLUME_RECORD}$u\" >> {FSTAB}"
+    )
 }
 
 /// Whether an fstab entry other than setup's mounts something at `/nix`.

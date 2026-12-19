@@ -1127,13 +1127,28 @@ def store_is_empty():
 
 
 def realize_locked(data, binary, row, project, rev, last_modified, out, result, system, command):
-    pid = row["id"]
-    tag = command
     # In the opt-in system store mode, objects go to the shared /nix/store,
     # so the offline run finds what the online run installed.
     # Only develop-local supports it, and only with a nonempty value, as in
     # develop_local.rs. Other commands keep their store under `work`.
     system_store = command == "develop-local" and bool(os.environ.get("REAL_FLAKES_SYSTEM_STORE"))
+    # Projects share /nix/store, so another project's run could fill it
+    # between the emptiness check and this run. Hold one lock across both.
+    store_lock = None
+    if system_store:
+        store_lock = open(data / "system-store.lock", "w")
+        fcntl.flock(store_lock, fcntl.LOCK_EX)
+    try:
+        return _realize_locked(data, binary, row, project, rev, last_modified, out, result, system, command,
+                               system_store)
+    finally:
+        if store_lock is not None:
+            store_lock.close()
+
+
+def _realize_locked(data, binary, row, project, rev, last_modified, out, result, system, command, system_store):
+    pid = row["id"]
+    tag = command
     for mode in ("online", "offline"):
         cold = store_is_empty() if system_store else True
         # Relocation needs a private prefix shorter than every store path

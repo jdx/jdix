@@ -141,8 +141,10 @@ inside FileVault's protection:
   the daemon runs one fixed command: if `diskutil info` reports the volume
   locked, it pipes the passphrase from the keychain to
   `diskutil apfs unlockVolume <uuid> -stdinpassphrase`, which also mounts
-  it at `/nix`. Otherwise it does nothing. Only the volume's validated UUID
-  varies.
+  it at `/nix`. If it reports it unlocked, it does nothing. While the volume
+  cannot be inspected or unlocked yet, it retries for up to a minute, then
+  fails, and status reports the volume locked. Only the volume's validated
+  UUID varies.
 - Status reports a locked volume, and reports the store broken when the plist
   or anything the daemon runs or reads could be changed by someone but root.
   Teardown removes the daemon, then the volume, then the keychain item.
