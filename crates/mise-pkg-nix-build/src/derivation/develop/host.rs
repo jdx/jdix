@@ -43,10 +43,12 @@ fi
 IFS= builtin read -r -d '' shellHook < "$mise_dev_dir/hook" || builtin true
 builtin export shellHook
 builtin source "$mise_dev_dir/hook"
-if ! ( builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv ) 2>/dev/null; then
+# Unset directly, not checked in a subshell, which a redirection failure
+# would let pass. Neither changes `$-`.
+builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv || {
     builtin printf 'the shell hook made a mise_dev_ variable read-only\n' >&2
     builtin exit 125
-fi
+}
 mise_dev_opts=$-
 builtin set +eu
 if [[ -n $mise_dev_record ]]; then
@@ -946,6 +948,8 @@ set -- replaced
             "if ((BASH_VERSINFO[0] >= 4)); then declare -u X; else declare -i X; fi",
             "declare -i X",
             "readonly mise_dev_set=",
+            "readonly mise_dev_opts=",
+            "readonly mise_dev_set=; ulimit -n 3",
             "readonly mise_dev_argv",
         ] {
             fresh(&fixture);
