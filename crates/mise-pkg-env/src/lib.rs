@@ -11,7 +11,7 @@ mod outputs;
 #[cfg(unix)]
 mod pkgconfig;
 
-pub use devshell::{DevShellLayer, PREPENDED, dev_shell_layer};
+pub use devshell::{DevShellLayer, DevShellOverrides, PREPENDED, dev_shell_layer};
 pub use outputs::{from_closure_roots, from_output_roots};
 #[cfg(unix)]
 pub use pkgconfig::pkg_config_overlay;
