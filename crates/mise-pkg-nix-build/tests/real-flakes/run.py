@@ -792,7 +792,7 @@ def native_ifd(data, binary, pid, kind, name, out, system, ifd, stdout, stderr):
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
     (data / "mirror").mkdir(exist_ok=True)
     env = {"PATH": "/usr/bin:/bin", "HOME": str(ifd), "REAL_FLAKES_FETCH": "1",
-           "REAL_FLAKES_MIRROR": str(data / "mirror"), "REAL_FLAKES_IFD": str(ifd)}
+           "REAL_FLAKES_MIRROR": str(data / "mirror"), "REAL_FLAKES_IFD": str(ifd), **proxy_env()}
     with tempfile.TemporaryDirectory() as report:
         time_file = Path(report, "time")
         cmd = [*prlimit(), *time_command(time_file), str(binary), "eval", str(data / "nars"), system, kind,
@@ -1208,6 +1208,10 @@ def _realize_locked(data, binary, row, project, rev, last_modified, out, result,
                 # Rust's temporary directory falls back to /tmp, which is
                 # short enough for relocated prefixes on macOS too.
                 env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
+                if mode == "online":
+                    # A sandboxed test box's only way out. Never offline,
+                    # which must reach nothing.
+                    env.update(proxy_env())
                 # The opt-in system store mode, see develop_local.rs.
                 if system_store:
                     env["REAL_FLAKES_SYSTEM_STORE"] = os.environ["REAL_FLAKES_SYSTEM_STORE"]

@@ -919,6 +919,10 @@ def native_selection(ctx, selection, row, work_root):
                ctx.system, *selection_args, str(project), str(ctx.data / "git" / f"{pid}.tracked"), rev,
                last_modified]
         env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
+        if mode == "online":
+            # A sandboxed test box's only way out. Never offline, which must
+            # reach nothing.
+            env.update(h.proxy_env())
         if row.get("ifd") and not h.DARWIN:
             # Evaluate as compare did: with import from derivation, from the
             # same mirror, in this run's own directories.
