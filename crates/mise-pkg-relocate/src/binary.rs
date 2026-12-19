@@ -1136,6 +1136,8 @@ fn verifies_a_failed_batch_again() {
         .status()
         .unwrap();
     assert!(built.success());
+    // The linker signs arm64 images only.
+    run_codesign(SIGN, &[&image]).unwrap();
     let failed = |together: Vec<std::path::PathBuf>| Verifying {
         child: Some(Command::new("/usr/bin/false").spawn().unwrap()),
         together,

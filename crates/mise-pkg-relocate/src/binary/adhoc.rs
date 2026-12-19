@@ -262,6 +262,14 @@ fn code_directory(
             None => return None,
         }
     }
+    // A blob in a special slot the directory has no hash for is bound by
+    // nothing, so a rewrite of it would go unnoticed.
+    if blobs
+        .iter()
+        .any(|(slot, _)| (special + 1..=LAST_SPECIAL_SLOT).contains(&(*slot as usize)))
+    {
+        return None;
+    }
     Some(hash_offset)
 }
 
@@ -472,6 +480,12 @@ mod tests {
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
         assert!(!resign(&mut bytes));
+        // A blob in a special slot past those the directory hashes.
+        let mut bytes = image(code, &[requirements()]);
+        put(&mut bytes, code + 28 + 24, 1);
+        let before = bytes.clone();
+        assert!(!resign(&mut bytes));
+        assert_eq!(bytes, before);
         // A special slot binding a file outside the image, such as a
         // bundle's Info.plist.
         let mut bytes = image(code, &[requirements()]);
