@@ -35,8 +35,10 @@ pub struct Restored {
 /// show, such as a checksum or compressed text. The canonical spelling of
 /// `store`, when it differs (macOS `/private/tmp/...`), cannot be restored
 /// without changing lengths and fails with [io::ErrorKind::InvalidData].
-/// `target` must not exist. Its parent must. Symlinks are never followed:
-/// each entry is opened through its parent directory's descriptor.
+/// `target` must not exist. Its parent must, and be private (0700): it also
+/// holds the short-lived copies of bundle executables made for signing.
+/// Symlinks are never followed: each entry is opened through its parent
+/// directory's descriptor.
 pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<Restored> {
     let from = store.as_os_str().as_bytes();
     if from.len() != STORE_DIR.len() || !store.is_absolute() {
@@ -56,7 +58,11 @@ pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<R
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let mut state = State::default();
+    let stage = parent_of(target);
+    let mut state = State {
+        stage: stage.to_owned(),
+        ..State::default()
+    };
     let node = Node {
         dir: parent.as_fd(),
         name,
@@ -65,21 +71,37 @@ pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<R
     restore_node(node, target, &rewriter, &mut state, 0)?;
     #[cfg(target_os = "macos")]
     for batch in state.signed.chunks(32) {
-        binary::verify(batch)?;
+        binary::verify(batch, stage)?;
     }
     // Every file was handed to the device. Persist its cache once.
     #[cfg(target_os = "macos")]
-    crate::tree::flush_device(
-        target
-            .parent()
-            .ok_or_else(|| invalid("expected a parent"))?,
-    )?;
+    crate::tree::flush_device(stage)?;
     Ok(state.restored)
+}
+
+/// The directory holding `target`: `.` for a bare name, whose parent is
+/// empty.
+fn parent_of(target: &Path) -> &Path {
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+#[test]
+fn a_bare_target_name_is_in_the_current_directory() {
+    assert_eq!(parent_of(Path::new("restored")), Path::new("."));
+    assert_eq!(parent_of(Path::new("out/restored")), Path::new("out"));
+    assert_eq!(parent_of(Path::new("/restored")), Path::new("/"));
+    // Flushing the device opens the parent, which must name a directory.
+    #[cfg(target_os = "macos")]
+    crate::tree::flush_device(parent_of(Path::new("restored"))).unwrap();
 }
 
 #[derive(Default)]
 struct State {
     restored: Restored,
+    stage: std::path::PathBuf,
     #[cfg(target_os = "macos")]
     signed: Vec<std::path::PathBuf>,
 }
@@ -187,7 +209,7 @@ fn restore_node(
                             input.path.display()
                         )));
                     }
-                    binary::sign_from(&original, output).map_err(context)?;
+                    binary::sign_from(&original, output, &state.stage).map_err(context)?;
                     state.restored.macho_files_signed += 1;
                     #[cfg(target_os = "macos")]
                     state.signed.push(output.to_owned());

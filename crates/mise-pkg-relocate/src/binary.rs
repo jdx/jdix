@@ -487,8 +487,11 @@ fn check_slice(bytes: &[u8]) -> object::read::Result<Slice<'_>> {
     })
 }
 
+/// Run codesign on `paths`. Bundle executables are signed or verified
+/// alone on a copy in a new private directory inside `stage`, a private
+/// (0700) directory the caller owns, such as the relocation output.
 #[cfg(target_os = "macos")]
-fn codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
+fn codesign(args: &[&str], paths: &[impl AsRef<Path>], stage: &Path) -> io::Result<()> {
     let (alone, here): (Vec<&Path>, Vec<&Path>) = paths
         .iter()
         .map(AsRef::as_ref)
@@ -497,7 +500,7 @@ fn codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
         run_codesign(args, &here)?;
     }
     for path in alone {
-        codesign_alone(args, path)
+        codesign_alone(args, path, stage)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     }
     Ok(())
@@ -531,44 +534,107 @@ pub(crate) fn bundle_executable(path: &Path) -> bool {
 /// and seals every resource, and strict verification then demands that
 /// seal. Nix bundles carry neither, and a relocated tree must contain
 /// exactly the files of its source. Run codesign on a copy in a private
-/// directory outside any bundle, and copy a signed result back.
+/// directory outside any bundle, and copy a signed result back. The bytes
+/// read back through the held directory are exactly the bytes installed.
 #[cfg(target_os = "macos")]
-fn codesign_alone(args: &[&str], path: &Path) -> io::Result<()> {
+fn codesign_alone(args: &[&str], path: &Path, stage: &Path) -> io::Result<()> {
     use crate::tree::{FINAL_LIMIT, read_file};
+    use rustix::fs::{Mode, OFlags};
     use std::io::Write;
 
     let name = path
         .file_name()
         .ok_or_else(|| invalid("expected a named Mach-O image"))?;
     let before = read_file(path, FINAL_LIMIT)?;
-    let (_dir, copy) = private_copy(name, &before)?;
-    run_codesign(args, &[&copy])?;
-    let after = read_file(&copy, FINAL_LIMIT)?;
+    let scratch = SignScratch::new(stage)?;
+    scratch.write(name, &before)?;
+    run_codesign(args, &[scratch.path().join(name)])?;
+    let after = scratch.read(name)?;
     if after != before {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)?;
+        let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut file = std::fs::File::from(rustix::fs::open(path, flags, Mode::empty())?);
+        file.set_len(0)?;
         file.write_all(&after)?;
     }
     Ok(())
 }
 
-// A copy of an image under the same name, alone in a new private directory.
+/// A new directory for signing copies inside a private staging directory.
+/// It is created with mode 0700 and held open, and its files are created
+/// exclusively with mode 0700 and read back through that descriptor
+/// without following links. Dropping it removes the directory.
 #[cfg(target_os = "macos")]
-fn private_copy(
-    name: &std::ffi::OsStr,
-    bytes: &[u8],
-) -> io::Result<(tempfile::TempDir, std::path::PathBuf)> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+pub(crate) struct SignScratch {
+    dir: tempfile::TempDir,
+    fd: std::os::fd::OwnedFd,
+}
 
-    let dir = tempfile::Builder::new().prefix("mise-pkg-sign").tempdir()?;
-    let copy = dir.path().join(name);
-    let mut file = std::fs::File::create_new(&copy)?;
-    file.write_all(bytes)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
-    Ok((dir, copy))
+#[cfg(target_os = "macos")]
+impl SignScratch {
+    pub fn new(stage: &Path) -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .prefix(".mise-pkg-sign")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(stage)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = rustix::fs::open(dir.path(), flags, Mode::empty())?;
+        let stat = rustix::fs::fstat(&fd)?;
+        if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o7777 != 0o700 {
+            return Err(invalid("insecure signing directory"));
+        }
+        #[cfg(test)]
+        SIGN_DIRS.with(|dirs| dirs.borrow_mut().push(dir.path().to_owned()));
+        Ok(Self { dir, fd })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn write(&self, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+        use std::io::Write;
+
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(&self.fd, name, flags, Mode::from_raw_mode(0o700))?;
+        std::fs::File::from(fd).write_all(bytes)
+    }
+
+    /// The file codesign left at `name`: a regular file of ours, with one link.
+    pub fn read(&self, name: &std::ffi::OsStr) -> io::Result<Vec<u8>> {
+        use crate::tree::FINAL_LIMIT;
+        use rustix::fs::{FileType, Mode, OFlags};
+        use std::io::Read;
+
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty())?;
+        let stat = rustix::fs::fstat(&fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_uid != rustix::process::geteuid().as_raw()
+            || stat.st_nlink != 1
+        {
+            return Err(invalid("unexpected signing copy"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::from(fd)
+            .take(FINAL_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > FINAL_LIMIT {
+            return Err(unsupported("signed image is too large"));
+        }
+        Ok(bytes)
+    }
+}
+
+// Tests check where signing copies were made, per thread.
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    pub(crate) static SIGN_DIRS: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(target_os = "macos")]
@@ -589,8 +655,12 @@ fn run_codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn verify(paths: &[std::path::PathBuf]) -> io::Result<()> {
-    codesign(&["--verify", "--strict", "--all-architectures"], paths)
+pub fn verify(paths: &[std::path::PathBuf], stage: &Path) -> io::Result<()> {
+    codesign(
+        &["--verify", "--strict", "--all-architectures"],
+        paths,
+        stage,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -624,8 +694,8 @@ impl Unsigned {
         }))
     }
 
-    pub fn sign(paths: &[&Path]) -> io::Result<()> {
-        codesign(SIGN, paths)
+    pub fn sign(paths: &[&Path], stage: &Path) -> io::Result<()> {
+        codesign(SIGN, paths, stage)
     }
 
     pub fn read_signed(&self) -> io::Result<Vec<u8>> {
@@ -636,6 +706,11 @@ impl Unsigned {
 #[cfg(target_os = "macos")]
 fn checked_image(path: &Path, before: &[Slice<'_>]) -> io::Result<Vec<u8>> {
     let signed = crate::tree::read_file(path, crate::tree::FINAL_LIMIT)?;
+    checked_bytes(signed, path, before)
+}
+
+#[cfg(target_os = "macos")]
+fn checked_bytes(signed: Vec<u8>, path: &Path, before: &[Slice<'_>]) -> io::Result<Vec<u8>> {
     if before != check_macho(&signed)? {
         return Err(invalid(format!(
             "codesign changed Mach-O slices or entitlements for {}",
@@ -646,15 +721,15 @@ fn checked_image(path: &Path, before: &[Slice<'_>]) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn sign(input: &Path, path: &Path) -> io::Result<Vec<u8>> {
+pub fn sign(input: &Path, path: &Path, stage: &Path) -> io::Result<Vec<u8>> {
     use crate::tree::{INPUT_LIMIT, read_file};
 
-    sign_from(&read_file(input, INPUT_LIMIT)?, path)
+    sign_from(&read_file(input, INPUT_LIMIT)?, path, stage)
 }
 
 /// Like [sign], comparing against the original image's bytes.
 #[cfg(target_os = "macos")]
-pub fn sign_from(original: &[u8], path: &Path) -> io::Result<Vec<u8>> {
+pub fn sign_from(original: &[u8], path: &Path, stage: &Path) -> io::Result<Vec<u8>> {
     // Compare against the original file: the rewrite invalidates its signature
     // and could itself have changed a path embedded in the entitlements.
     let before = check_macho(original)?;
@@ -665,7 +740,7 @@ pub fn sign_from(original: &[u8], path: &Path) -> io::Result<Vec<u8>> {
     {
         sign.push("--preserve-metadata=entitlements");
     }
-    codesign(&sign, &[path])?;
+    codesign(&sign, &[path], stage)?;
     checked_image(path, &before)
 }
 
@@ -673,33 +748,66 @@ pub fn sign_from(original: &[u8], path: &Path) -> io::Result<Vec<u8>> {
 /// without touching the tree: sign a private copy of the rewritten `data`.
 /// An ad hoc signature depends only on the image and its file name, and
 /// [codesign] signs bundle executables alone in the same way.
+///
+/// Reuse writes nothing near the prefix, whose entries other runs may be
+/// reading. The copy is made in the temporary directory instead, in a
+/// directory that is private (0700) from creation and held open, and only
+/// ever compared against: nothing from it is installed.
 #[cfg(target_os = "macos")]
 pub fn signed_copy(input: &Path, name: &std::ffi::OsStr, data: &[u8]) -> io::Result<Vec<u8>> {
-    let (_dir, copy) = private_copy(name, data)?;
-    sign(input, &copy)
+    use crate::tree::{INPUT_LIMIT, read_file};
+
+    let before = check_macho(&read_file(input, INPUT_LIMIT)?)?;
+    let mut sign = SIGN.to_vec();
+    if before
+        .iter()
+        .any(|s| s.entitlements != Entitlements::default())
+    {
+        sign.push("--preserve-metadata=entitlements");
+    }
+    let scratch = SignScratch::new(&std::env::temp_dir())?;
+    scratch.write(name, data)?;
+    let copy = scratch.path().join(name);
+    run_codesign(&sign, &[&copy])?;
+    checked_bytes(scratch.read(name)?, &copy, &before)
 }
 
 /// Like [signed_copy], for an image without entitlements, signed later
-/// in a batch with [Unsigned::sign]. Returns None for other images.
+/// in a batch with [Staged::sign]. Returns None for other images.
 #[cfg(target_os = "macos")]
 pub(crate) struct Staged {
-    _dir: tempfile::TempDir,
-    image: Unsigned,
+    scratch: SignScratch,
+    name: std::ffi::OsString,
+    slices: Vec<Slice<'static>>,
 }
 
 #[cfg(target_os = "macos")]
 impl Staged {
     pub fn prepare(input: &Path, name: &std::ffi::OsStr, data: &[u8]) -> io::Result<Option<Self>> {
-        let (dir, copy) = private_copy(name, data)?;
-        Ok(Unsigned::prepare(input, &copy)?.map(|image| Self { _dir: dir, image }))
+        let Some(image) = Unsigned::prepare(input, Path::new(name))? else {
+            return Ok(None);
+        };
+        let scratch = SignScratch::new(&std::env::temp_dir())?;
+        scratch.write(name, data)?;
+        Ok(Some(Self {
+            scratch,
+            name: name.to_owned(),
+            slices: image.slices,
+        }))
     }
 
-    pub fn path(&self) -> &Path {
-        &self.image.path
+    pub fn path(&self) -> std::path::PathBuf {
+        self.scratch.path().join(&self.name)
+    }
+
+    /// Sign the copies together. None is a bundle executable: each is
+    /// alone in its own directory.
+    pub fn sign(paths: &[&Path]) -> io::Result<()> {
+        run_codesign(SIGN, paths)
     }
 
     pub fn read_signed(&self) -> io::Result<Vec<u8>> {
-        self.image.read_signed()
+        checked_bytes(self.scratch.read(&self.name)?, &self.path(), &self.slices)
     }
 }
 
@@ -709,13 +817,13 @@ pub fn signed_copy(_: &Path, _: &std::ffi::OsStr, _: &[u8]) -> io::Result<Vec<u8
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn sign(_: &Path, _: &Path) -> io::Result<Vec<u8>> {
+pub fn sign(_: &Path, _: &Path, _: &Path) -> io::Result<Vec<u8>> {
     Err(unsupported(
         "changed Mach-O files require macOS ad hoc signing",
     ))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn sign_from(_: &[u8], _: &Path) -> io::Result<Vec<u8>> {
-    sign(Path::new(""), Path::new(""))
+pub fn sign_from(_: &[u8], _: &Path, _: &Path) -> io::Result<Vec<u8>> {
+    sign(Path::new(""), Path::new(""), Path::new(""))
 }

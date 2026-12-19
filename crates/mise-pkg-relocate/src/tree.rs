@@ -63,6 +63,9 @@ pub struct CopyState {
     pending: Vec<std::path::PathBuf>,
     #[cfg(target_os = "macos")]
     pub(super) scratch: bool,
+    // A private directory for signing copies: the relocation output.
+    #[cfg(target_os = "macos")]
+    pub(crate) stage: std::path::PathBuf,
     // A durable file was synced and still needs a device cache flush.
     #[cfg(target_os = "macos")]
     flush: bool,
@@ -84,7 +87,7 @@ impl CopyState {
     fn queue_check(&mut self, path: &Path) -> io::Result<()> {
         self.pending.push(path.to_owned());
         if self.pending.len() == VERIFY_BATCH {
-            binary::verify(&self.pending)?;
+            binary::verify(&self.pending, &self.stage)?;
             self.pending.clear();
         }
         Ok(())
@@ -165,7 +168,11 @@ impl CopyState {
                 {
                     return Ok(Copied::Image(image, executable));
                 }
-                data = binary::sign(input, output)?;
+                #[cfg(target_os = "macos")]
+                let stage = &self.stage;
+                #[cfg(not(target_os = "macos"))]
+                let stage = Path::new("");
+                data = binary::sign(input, output, stage)?;
                 #[cfg(target_os = "macos")]
                 self.queue_check(output)?;
             }
@@ -389,7 +396,7 @@ impl CopyState {
     pub fn finish(self, output: &Path) -> io::Result<Report> {
         #[cfg(target_os = "macos")]
         if !self.pending.is_empty() {
-            binary::verify(&self.pending)?;
+            binary::verify(&self.pending, &self.stage)?;
         }
         #[cfg(target_os = "macos")]
         if self.flush {
@@ -462,18 +469,21 @@ impl Copied {
 // only paths and original slice identities, reading one signed file at a time.
 #[cfg(target_os = "macos")]
 fn sign_images(children: &mut [Copied], state: &mut CopyState) -> io::Result<()> {
-    let paths: Vec<_> = children
-        .iter()
-        .filter_map(|child| match child {
-            Copied::Image(image, _) => Some(image.path.as_path()),
-            Copied::Reused(reused) => Some(reused.staged.path()),
-            Copied::Ready(_) => None,
-        })
-        .collect();
-    if paths.is_empty() {
-        return Ok(());
+    let mut images = Vec::new();
+    let mut staged = Vec::new();
+    for child in children.iter() {
+        match child {
+            Copied::Image(image, _) => images.push(image.path.as_path()),
+            Copied::Reused(reused) => staged.push(reused.staged.path()),
+            Copied::Ready(_) => {}
+        }
     }
-    binary::Unsigned::sign(&paths)?;
+    if !images.is_empty() {
+        binary::Unsigned::sign(&images, &state.stage)?;
+    }
+    if !staged.is_empty() {
+        binary::Staged::sign(&staged.iter().map(|p| p.as_path()).collect::<Vec<_>>())?;
+    }
     for child in children {
         match child {
             Copied::Image(image, executable) => {
@@ -1234,9 +1244,12 @@ fn rejects_damage_in_full_and_partial_signature_batches() {
     );
     let signed = dir.path().join("signed");
     fs::copy(&image, &signed).unwrap();
-    binary::sign(&image, &signed).unwrap();
+    binary::sign(&image, &signed, dir.path()).unwrap();
 
-    let mut state = CopyState::default();
+    let mut state = CopyState {
+        stage: dir.path().to_owned(),
+        ..CopyState::default()
+    };
     for _ in 0..VERIFY_BATCH {
         state.queue_check(&signed).unwrap();
     }

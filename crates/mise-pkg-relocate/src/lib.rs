@@ -456,6 +456,11 @@ fn copy_all(
     mut state: tree::CopyState,
 ) -> io::Result<Report> {
     state.report.transform_version = TRANSFORM_VERSION;
+    // The caller checked that the output is private.
+    #[cfg(target_os = "macos")]
+    {
+        state.stage = output.to_owned();
+    }
     let sealing = state.existing.is_none();
     for (source, input) in sources {
         #[cfg(target_os = "linux")]
