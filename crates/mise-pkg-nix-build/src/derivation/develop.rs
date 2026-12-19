@@ -19,6 +19,7 @@ use std::{
 mod capture;
 #[cfg(target_os = "macos")]
 mod darwin;
+mod reuse;
 pub use capture::DevShellEnv;
 #[cfg(target_os = "linux")]
 mod libraries;
@@ -480,6 +481,64 @@ impl DevShellPlan {
             return Err(Invalid("expected a development command".into()));
         }
         self.launch(EXEC, argv, checkout, hook, run)
+    }
+
+    /// Like [Self::capture_env], over a durable relocated copy of the inputs
+    /// in `inputs` instead of the original store paths, so the captured
+    /// variables name paths that exist on the host. An empty `inputs`
+    /// receives a read-only relocation. A populated one is verified against
+    /// the inputs, reading every byte and trusting no earlier result, and is
+    /// never changed. A mismatch is an error and leaves it as found.
+    ///
+    /// Supply a canonical, private (0700), user-owned directory dedicated
+    /// to this exact input closure, outside the inputs, and short enough
+    /// for every store path to relocate into (see
+    /// [mise_pkg_relocate::relocate_trees]). Hold exclusive access while it
+    /// may be empty. Setup runs in Bubblewrap as for [Self::capture_env],
+    /// with only `inputs` mounted, read-only, at its own path.
+    pub fn capture_env_reused(&self, inputs: &Path) -> Result<DevShellEnv, BuildError> {
+        use super::rewrite;
+        use super::store::{private_dir, store_name};
+
+        private_dir(inputs)?;
+        let plan = &self.plan;
+        if plan
+            .closure
+            .values()
+            .any(|object| inputs.starts_with(&object.path) || object.path.starts_with(inputs))
+        {
+            return Err(Invalid("the reused inputs overlap a shell input".into()));
+        }
+        check_sandbox()?;
+        let objects = reuse::reused_inputs(plan, inputs)?;
+        let mut names = BTreeMap::new();
+        for object in &objects {
+            names.insert(
+                store_name(&object.source.store_path)?,
+                super::physical(&object.path)?,
+            );
+        }
+        let shell = rewrite(&plan.builder, &names)?;
+        let mut env = BTreeMap::new();
+        for (key, value) in &plan.env {
+            env.insert(key.clone(), reuse::environment_value(value, &names)?);
+        }
+        env.insert("NIX_STORE".into(), super::physical(inputs)?.to_owned());
+        let mut files = Vec::with_capacity(plan.build_files.len());
+        for (name, text) in &plan.build_files {
+            files.push((name.clone(), reuse::environment_value(text, &names)?));
+        }
+        let etc = tempfile::tempdir()?;
+        StorePlan::write_etc(etc.path())?;
+        let mut command = plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files)?;
+        let output = command
+            .arg(format!("{SETUP}{}", capture::CAPTURE))
+            .arg("mise-develop")
+            .arg("/build")
+            .arg("/workspace")
+            .output()
+            .map_err(SandboxError::Launch)?;
+        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
     }
 
     /// Run setup, then the fixed `tail` script: [EXEC] for a command or

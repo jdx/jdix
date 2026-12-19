@@ -470,6 +470,48 @@ impl StorePlan {
         Ok((self.command(sandbox, etc), lower))
     }
 
+    /// A development command over inputs relocated into `inputs`, mounted
+    /// read-only at its own path instead of the original store paths.
+    /// `builder`, `env` and `files` must already name the relocated paths.
+    /// The builder is also mounted as `/bin/sh`, as for [Self::dev_command].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn relocated_dev_command(
+        &self,
+        etc: &Path,
+        inputs: &Path,
+        builder: &str,
+        env: &std::collections::BTreeMap<String, String>,
+        files: &[(String, String)],
+    ) -> Result<Command, BuildError> {
+        use command_fds::CommandFdExt;
+        let mut sandbox = sandbox_command();
+        sandbox.args(["--tmpfs", "/build"]);
+        sandbox.arg("--ro-bind").arg(inputs).arg(inputs);
+        sandbox.arg("--ro-bind").arg(builder).arg("/bin/sh");
+        let mut mappings = Vec::new();
+        for (index, (name, text)) in files.iter().enumerate() {
+            let fd = i32::try_from(index + 5)
+                .map_err(|_| BuildError::Unsupported("too many development files".into()))?;
+            mappings.push(dev_file(fd, text.as_bytes(), false)?);
+            sandbox.args(["--file", &fd.to_string(), &format!("/build/{name}")]);
+        }
+        if !mappings.is_empty() {
+            sandbox.fd_mappings(mappings).map_err(io::Error::other)?;
+        }
+        for file in ["passwd", "group", "hosts"] {
+            sandbox
+                .arg("--ro-bind")
+                .arg(etc.join(file))
+                .arg(format!("/etc/{file}"));
+        }
+        sandbox.args(["--remount-ro", "/", "--chdir", "/build"]);
+        for (key, value) in env {
+            sandbox.arg("--setenv").arg(key).arg(value);
+        }
+        sandbox.arg("--").arg(builder).args(&self.args);
+        Ok(sandbox)
+    }
+
     fn mount_inputs(&self, sandbox: &mut Command) {
         for (name, object) in &self.closure {
             sandbox
