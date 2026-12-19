@@ -607,10 +607,14 @@ it fails with today's message when Bubblewrap is missing.
     treat the layer as already applied, and neither re-add nor revert it.
   - **No selector of its own.** A flake-only project, or develop's ad hoc
     `mise flake develop [FLAKE]`, sets no key, `MISE_FLAKE` or `--flake`.
-    Inside the marker's root, the develop selection then is the active one:
-    `hook-env` and `mise x` keep the layer as long as the cwd stays under
-    that root and the cached drv path still matches. An explicit different
-    selection or `--no-flake` still wins.
+    Inside the marker's project, the develop selection then is the active
+    one: `hook-env` and `mise x` keep the layer while the cwd's flake
+    project, found as develop finds it (the nearest `flake.nix`, bounded by
+    its Git worktree), is still the marker's, and the cached drv path still
+    matches. A directory under the root that has its own `flake.nix`, or is
+    its own Git worktree, is another project, so the marker is stale there.
+    A nested `mise.toml` without a flake key does not make another project.
+    An explicit different selection or `--no-flake` still wins.
   - Otherwise the marker is stale: after `cd` out of the marker's root or
     into another project, a nested `mise x` for another project,
     `--flake=REF` naming another shell, or `--no-flake`. mise reverts `__MISE_FLAKE_DIFF` from the base, removes
@@ -703,9 +707,11 @@ Where this goes in the code:
   instead of starting the command, `exec`s mise's internal
   `mise flake __compose --exports=<file> -- COMMAND`. That recomposes layers
   3–6 over layer 2 plus the recorded exports, as data, and starts the
-  command. The hook runs once. With `hook = "capture"`, a matching recorded
-  capture is already part of layer 2 at the first composition, so templates
-  see it without the second step.
+  command. The hook runs once. Whenever the hook runs live (develop,
+  `--hook`), this step applies, even with a recorded capture: the live
+  exports can differ from the record, and the record leaves out code-bearing
+  variables and `PATH` changes it cannot replay. Only runs that do not run
+  the hook use a matching `hook = "capture"` record as part of layer 2.
 - **Layer 4 is unchanged.** Every `[env]` stays above the flake, including the
   global config's, because an explicit `[env]` entry is always user intent.
   Keeping it unchanged also leaves `Config::load_env` and its cache untouched.
