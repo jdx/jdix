@@ -13,12 +13,24 @@ use std::process::Output;
 /// all without `eval`. Names starting with [RESERVED] are the scripts' own
 /// and are dropped when parsed.
 ///
-/// A `passAsFile` attribute `name` reaches setup as `namePath`, a file in
-/// the private build directory. The list also has the file's contents as
-/// `name`, unless setup exported that name itself, and `namePath` is
-/// dropped like every other private path.
+/// With `pass_as_file`, for setup in the sandbox only: a `passAsFile`
+/// attribute `name` reaches setup as `namePath`, a file in the private build
+/// directory. The list also has the file's contents as `name`, unless setup
+/// exported that name itself, and `namePath` is dropped like every other
+/// private path. A hook on the host never gets this: its record holds only
+/// what it exported.
 macro_rules! list_exports {
     () => {
+        concat!(list_exports!(@start), list_exports!(@end))
+    };
+    (pass_as_file) => {
+        concat!(
+            list_exports!(@start),
+            list_exports!(@pass_as_file),
+            list_exports!(@end)
+        )
+    };
+    (@start) => {
         r#"
 # Setup or a hook cannot make the list's own variables read-only: the loop
 # would then skip variables, or all of them, and report an empty list.
@@ -45,6 +57,10 @@ for mise_dev_name in \
     fi
     [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aA]* ]] || continue
     builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || builtin exit 125
+"#
+    };
+    (@pass_as_file) => {
+        r#"
     if [[ $mise_dev_name == ?*Path && -n ${NIX_BUILD_TOP-} &&
         ${!mise_dev_name} == "$NIX_BUILD_TOP"/.attr-* && -f ${!mise_dev_name} ]]; then
         # Setup's own export of the attribute wins; an unexported shell
@@ -65,6 +81,10 @@ for mise_dev_name in \
         { IFS= builtin read -r -d '' mise_dev_value; builtin true; } < "${!mise_dev_name}" || builtin exit 125
         builtin printf 'E%s\0%s\0' "$mise_dev_base" "$mise_dev_value" || builtin exit 125
     fi
+"#
+    };
+    (@end) => {
+        r#"
 done
 builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
 "#
@@ -76,7 +96,7 @@ pub(super) use list_exports;
 /// the shell functions after an `F`, NUL-terminated.
 pub(super) const CAPTURE: &str = concat!(
     "\ntrap - EXIT\nset +eu\n",
-    list_exports!(),
+    list_exports!(pass_as_file),
     r#"
 builtin printf 'F' || exit 125
 builtin declare -f || exit 125
@@ -264,6 +284,20 @@ pub(super) type Records = (Vec<(String, String)>, Option<String>);
 /// Parse `E` records up to the end, or up to an `F` and its
 /// NUL-terminated functions.
 pub(super) fn records(stdout: &[u8]) -> Result<Records, BuildError> {
+    let (raw, functions) = raw_records(stdout)?;
+    let records = raw
+        .into_iter()
+        .map(|(name, value)| Ok((text(name)?, text(value)?)))
+        .collect::<Result<_, BuildError>>()?;
+    Ok((records, functions.map(text).transpose()?))
+}
+
+/// [records] as bytes, for a listing whose values need not be UTF-8.
+pub(super) type RawRecords<'a> = (Vec<(&'a [u8], &'a [u8])>, Option<&'a [u8]>);
+
+/// Split a listing into its records and the functions, if any, without
+/// decoding them.
+pub(super) fn raw_records(stdout: &[u8]) -> Result<RawRecords<'_>, BuildError> {
     let mut records = Vec::new();
     let mut rest = stdout;
     loop {
@@ -273,14 +307,14 @@ pub(super) fn records(stdout: &[u8]) -> Result<Records, BuildError> {
                 let name = fields.next().ok_or_else(malformed)?;
                 let value = fields.next().ok_or_else(malformed)?;
                 rest = fields.next().ok_or_else(malformed)?;
-                records.push((text(name)?, text(value)?));
+                records.push((name, value));
             }
             Some((b'F', tail)) => {
                 let functions = tail.strip_suffix(b"\0").ok_or_else(malformed)?;
                 if functions.contains(&0) {
                     return Err(malformed());
                 }
-                return Ok((records, Some(text(functions)?)));
+                return Ok((records, Some(functions)));
             }
             None => return Ok((records, None)),
             _ => return Err(malformed()),
