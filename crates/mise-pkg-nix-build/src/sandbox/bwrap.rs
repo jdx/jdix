@@ -132,15 +132,7 @@ type Cached = Mutex<Option<(Identity, Option<String>)>>;
 /// needs no restart. The launch closes inherited descriptors, as every
 /// sandbox launch does.
 fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<(Identity, Option<String>)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(LAUNCHER).ok()?;
-    let identity = (
-        meta.dev(),
-        meta.ino(),
-        meta.size(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-    );
+    let identity = launcher_identity()?;
     let mut cached = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((seen, output)) = cached.as_ref()
         && *seen == identity
@@ -156,8 +148,28 @@ fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<(Identity
     #[cfg(target_os = "linux")]
     agent_bridle_fdguard::deny_inherited_fds(&mut command);
     let output = bounded_output(command, Duration::from_secs(5));
+    // If the file was replaced while it ran, the output may be either
+    // file's: keep none of it, and report the new identity, which matches
+    // no earlier probe, so the caller probes again.
+    let after = launcher_identity()?;
+    if after != identity {
+        return Some((after, None));
+    }
     *cached = Some((identity, output.clone()));
     Some((identity, output))
+}
+
+/// The identity of [LAUNCHER], or None if it is missing.
+fn launcher_identity() -> Option<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(LAUNCHER).ok()?;
+    Some((
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    ))
 }
 
 /// The standard output of `command` if it exits successfully before
@@ -173,13 +185,19 @@ fn bounded_output(mut command: Command, limit: Duration) -> Option<String> {
     // If a process the command started keeps the pipe open past the
     // deadline, this thread stays blocked until it closes; nothing waits
     // for it.
-    std::thread::spawn(move || {
+    let reader = std::thread::Builder::new().spawn(move || {
         let mut text = Vec::new();
         let read = (&mut stdout).take(1 << 20).read_to_end(&mut text);
         // Drain the rest so the writer never blocks on a full pipe.
         let _ = io::copy(&mut stdout, &mut io::sink());
         let _ = sender.send(read.map(|_| text));
     });
+    if reader.is_err() {
+        // No thread to read with: give up on the probe, as for a timeout.
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
     let text = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     let status = loop {
         match child.try_wait() {
