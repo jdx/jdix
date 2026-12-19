@@ -73,11 +73,7 @@ pub(crate) fn reuse(
         return full();
     };
     // Nothing vouches for a prefix that failed.
-    let discard = || {
-        if private_parent(manifest).is_ok() {
-            let _ = fs::remove_file(manifest);
-        }
-    };
+    let discard = || forget(manifest);
     // The owner and permission checks of the full check.
     crate::tree::check_prefix(prefix).inspect_err(|_| discard())?;
     let binding = binding(prefix, closure);
@@ -306,6 +302,9 @@ fn read(path: &Path, binding: &[u8], snapshot: &[u8]) -> Option<Report> {
 /// Replace the manifest at `path` atomically, readable by the owner alone.
 fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::Result<()> {
     let parent = private_parent(path)?;
+    if !replaceable(path) {
+        return Err(invalid("a file that is not a fingerprint is in the way"));
+    }
     let mut bytes = binding.to_vec();
     put_report(&mut bytes, report);
     put_bytes(&mut bytes, snapshot);
@@ -333,6 +332,37 @@ fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::R
         let _ = fs::remove_file(&temporary);
     }
     written
+}
+
+/// Remove the manifest at `path`, if it is one in a private directory.
+/// Anything else at that path is left alone.
+pub(crate) fn forget(path: &Path) {
+    if private_parent(path).is_ok() && path.symlink_metadata().is_ok() && replaceable(path) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Whether `path` is free for a manifest or holds one: nothing there, or a
+/// regular file of this user's that starts like a manifest. Anything else
+/// there is not ours to replace or remove. In a private directory only its
+/// owner can change this before the rename or unlink that follows.
+fn replaceable(path: &Path) -> bool {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    };
+    if !meta.is_file() || meta.uid() != rustix::process::geteuid().as_raw() {
+        return false;
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(file) = rustix::fs::open(path, flags, Mode::empty()) else {
+        return false;
+    };
+    let mut start = Vec::with_capacity(MAGIC.len());
+    File::from(file)
+        .take(MAGIC.len() as u64)
+        .read_to_end(&mut start)
+        .is_ok_and(|_| start == MAGIC)
 }
 
 /// The directory holding a manifest: the owner's, and writable by no one else.
