@@ -336,7 +336,7 @@ fn exclusive(
     };
     check()?;
     let now = store.symlink_metadata()?;
-    if identity(&lock.0)? != (now.dev(), now.ino()) {
+    if identity(lock.file())? != (now.dev(), now.ino()) {
         return Err(invalid("the store was replaced while it was locked"));
     }
     Ok(lock)
@@ -381,7 +381,7 @@ pub(crate) fn take(
     // so the marker is created in, and synced with, the same directory.
     let claims = open_claims(store)?;
     // A stale claim that could not be finished keeps only its own name.
-    for (stale, error) in sweep_locked(&store_lock.0, &claims)? {
+    for (stale, error) in sweep_locked(store_lock.file(), &claims)? {
         if stale.eq_ignore_ascii_case(name.as_bytes()) {
             return Err(io::Error::new(
                 error.kind(),
@@ -413,7 +413,7 @@ pub(crate) fn take(
         }
         Err(error) => return Err(error),
     };
-    let store_id = identity(&store_lock.0)?;
+    let store_id = identity(store_lock.file())?;
     // Nothing else opens a new marker while the store lock is held. A
     // process spawned meanwhile may inherit a duplicate of it, so a failure
     // below unlocks it explicitly rather than only closing it.
@@ -423,7 +423,7 @@ pub(crate) fn take(
     // without touching the name.
     let mut written = false;
     let mut confirm = || -> io::Result<()> {
-        match rustix::fs::statat(&store_lock.0, &c, AtFlags::SYMLINK_NOFOLLOW) {
+        match rustix::fs::statat(store_lock.file(), &c, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -480,15 +480,15 @@ fn sweep_locked(store_dir: &File, claims: &File) -> io::Result<Vec<(Vec<u8>, io:
                 Err(error) => return Err(error),
             };
             // Finish only the marker at this name, never one it replaced.
-            if !same_at(claims, &c, &lock.0)? {
+            if !same_at(claims, &c, lock.file())? {
                 return Ok(());
             }
-            let confirmed = is_confirmed(&lock.0)?;
+            let confirmed = is_confirmed(lock.file())?;
             if confirmed {
                 remove_tree_at(store_dir, &c)?;
                 store_dir.sync_all()?;
             }
-            retire(&lock.0, claims, &c, confirmed)
+            retire(lock.file(), claims, &c, confirmed)
         };
         if let Err(error) = finish() {
             stuck.push((name, error));
@@ -676,7 +676,7 @@ impl Claim {
             .ok_or_else(|| invalid("the claim was finished already"))?;
         let store_lock = exclusive(&self.store, || Ok(()), true)?;
         let c = c_name(self.name.as_bytes())?;
-        if !self.covers(&store_lock.0, &c, marker)? {
+        if !self.covers(store_lock.file(), &c, marker)? {
             return Err(invalid(
                 "the claim no longer covers its path, so nothing was moved",
             ));
@@ -696,7 +696,7 @@ impl Claim {
         let parent_dir = File::from(rustix::fs::open(parent, flags, Mode::empty()).map_err(errno)?);
         // Anywhere in the store, by any spelling, the output could take a
         // name another claim reserves, or be taken for a store object.
-        let store_id = identity(&store_lock.0)?;
+        let store_id = identity(store_lock.file())?;
         for ancestor in fs::canonicalize(parent)?.ancestors() {
             let meta = fs::metadata(ancestor)?;
             if (meta.dev(), meta.ino()) == store_id {
@@ -711,21 +711,21 @@ impl Claim {
         }
         let parent = parent_dir;
         let stat =
-            rustix::fs::statat(&store_lock.0, &c, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+            rustix::fs::statat(store_lock.file(), &c, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
         // Moving a directory to another parent rewrites its `..`, which
         // needs write access to it. A sealed one is opened up for the move
         // and sealed again where it lands.
         let sealed = FileType::from_raw_mode(stat.st_mode) == FileType::Directory
             && !mode_of(&stat).contains(Mode::WUSR);
         if sealed {
-            set_mode(&store_lock.0, &c, &stat, mode_of(&stat) | Mode::RWXU)?;
+            set_mode(store_lock.file(), &c, &stat, mode_of(&stat) | Mode::RWXU)?;
         }
         let moved =
-            rustix::fs::renameat_with(&store_lock.0, &c, &parent, name, RenameFlags::NOREPLACE);
+            rustix::fs::renameat_with(store_lock.file(), &c, &parent, name, RenameFlags::NOREPLACE);
         if sealed {
             let _ = match moved {
                 Ok(()) => set_mode(&parent, &c_name(name.as_bytes())?, &stat, mode_of(&stat)),
-                Err(_) => set_mode(&store_lock.0, &c, &stat, mode_of(&stat)),
+                Err(_) => set_mode(store_lock.file(), &c, &stat, mode_of(&stat)),
             };
         }
         moved.map_err(|error| {
@@ -739,11 +739,11 @@ impl Claim {
             )
         })?;
         parent.sync_all()?;
-        store_lock.0.sync_all()?;
+        store_lock.file().sync_all()?;
         // Unlocked once retired, or on an error, which leaves the confirmed
         // marker for a sweep, over a name that is empty now.
-        let marker = StoreLock(self.marker.take().expect("checked above"));
-        retire(&marker.0, &self.claims, &c, true)
+        let marker = StoreLock::held(self.marker.take().expect("checked above"));
+        retire(marker.file(), &self.claims, &c, true)
     }
 
     /// Whether the claim still covers its name, under the store lock
@@ -780,17 +780,17 @@ impl Claim {
         let Some(marker) = self.marker.take() else {
             return Ok(());
         };
-        let marker = StoreLock(marker);
+        let marker = StoreLock::held(marker);
         let store_lock = exclusive(&self.store, || Ok(()), wait)?;
         let c = c_name(self.name.as_bytes())?;
         // Touch nothing unless the claim still covers its name.
-        if !self.covers(&store_lock.0, &c, &marker.0)? {
+        if !self.covers(store_lock.file(), &c, marker.file())? {
             return Ok(());
         }
-        remove_tree_at(&store_lock.0, &c)?;
-        store_lock.0.sync_all()?;
+        remove_tree_at(store_lock.file(), &c)?;
+        store_lock.file().sync_all()?;
         // The store lock is held until the marker's removal is durable.
-        retire(&marker.0, &self.claims, &c, true)
+        retire(marker.file(), &self.claims, &c, true)
     }
 
     #[cfg(test)]

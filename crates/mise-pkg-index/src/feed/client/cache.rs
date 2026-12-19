@@ -2,6 +2,7 @@ mod history;
 
 use super::{Checkpoint, Error, Result, bounded};
 use history::History;
+use mise_pkg_core::FileLock;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -46,12 +47,11 @@ impl Cache {
             .into());
         }
         fs::create_dir(&self.0)?;
-        let lock = File::create_new(self.0.join("lock"))?;
-        lock.lock()?;
+        let _lock = FileLock::exclusive(File::create_new(self.0.join("lock"))?)?;
         self.save(&History::new(minimum.clone()))
     }
 
-    fn lock(&self) -> Result<File> {
+    fn lock(&self) -> Result<FileLock> {
         if !self.0.is_absolute() || !self.0.symlink_metadata()?.is_dir() {
             return Err(
                 io::Error::new(io::ErrorKind::InvalidData, "invalid feed directory").into(),
@@ -60,8 +60,7 @@ impl Cache {
         let path = self.0.join("lock");
         regular(&path)?;
         let lock = File::options().read(true).write(true).open(path)?;
-        lock.lock()?;
-        Ok(lock)
+        Ok(FileLock::exclusive(lock)?)
     }
 
     pub(super) fn checkpoint(&self) -> Result<Checkpoint> {

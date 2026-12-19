@@ -6,8 +6,8 @@
 
 use super::{Built, STORE, StorePlan, bound_name, references, relocation_trees, remove_tree};
 use crate::BuildError::{self, Invalid, Unsupported};
-use crate::flock::Held;
 use crate::{SandboxError, output, sandbox};
+use mise_pkg_core::FileLock;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal};
 use std::collections::BTreeSet;
@@ -186,7 +186,7 @@ impl StorePlan {
     /// a hash. A fallback name is only ever used
     /// fresh. Returns the store directory, its lock and the name of the
     /// build directory to create, which it records.
-    fn reserve(&self) -> Result<(PathBuf, Held<fs::File>, String), BuildError> {
+    fn reserve(&self) -> Result<(PathBuf, FileLock, String), BuildError> {
         let first = self.outputs.values().next();
         let name = first
             .and_then(|name| name.get(..5))
@@ -225,7 +225,7 @@ impl StorePlan {
             .map_err(io::Error::from)?;
             let lock = fs::File::open(fresh.path())?;
             lock.lock()?;
-            let lock = Held::new(lock);
+            let lock = FileLock::held(lock);
             let cwd = rustix::fs::CWD;
             match rustix::fs::renameat_with(
                 cwd,
@@ -272,7 +272,7 @@ impl StorePlan {
                 other => other?,
             };
             other.lock()?;
-            let _other = Held::new(other);
+            let _other = FileLock::held(other);
             match store.symlink_metadata() {
                 Ok(now) if (now.dev(), now.ino()) == (found.dev(), found.ino()) => {
                     let left = Left::read(&store)?;
@@ -862,7 +862,7 @@ fn stale(left: &Left, uid: u32) -> Result<bool, BuildError> {
             }
             // This process's own description, not the builder's: released
             // explicitly, so a concurrent fork can't keep it.
-            let _probe = Held::new(lock);
+            let _probe = FileLock::held(lock);
             let text = fs::read_to_string(physical.join(BUILDER))?;
             let Some(group) = text
                 .trim_end()

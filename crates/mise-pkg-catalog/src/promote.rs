@@ -50,7 +50,7 @@ pub(super) fn publish(
         .truncate(false)
         .write(true)
         .open(dest.join(".publish.lock"))?;
-    lock.try_lock()?;
+    let _lock = mise_pkg_core::FileLock::try_exclusive(lock)?;
     let version = dest.join("v1");
     directory(&version)?;
     let dest_feed = version.join(digest(key));
