@@ -53,6 +53,9 @@ impl Registry {
     /// Verify an inventory and checkpoint grace periods in this registry.
     /// Pass `None` for each entry's timestamp. Unlike [Self::plan], this
     /// method persists local history, but it never removes store objects.
+    /// As in [Self::plan], only candidates have their full contents hashed:
+    /// see [Self::objects]. A successful plan says nothing about the
+    /// contents of retained trees.
     ///
     /// Use a trustworthy clock and the same registry for all writers and
     /// consumers. Every use between observations must acquire a registry
