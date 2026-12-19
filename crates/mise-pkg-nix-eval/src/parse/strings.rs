@@ -135,8 +135,12 @@ impl Parser<'_> {
         // Only /${base} or a relative directory can supply the path.
         // Preserve all embedded expressions for lexical validation.
         let mut parts = Vec::new();
-        if prefix.starts_with('/') {
-            if prefix != "/" {
+        if let Some(head) = prefix.strip_prefix('/') {
+            // An absolute prefix makes the inert path it spells.
+            if !head.is_empty() {
+                #[cfg(feature = "verified-sources")]
+                parts.push(Expr::String(head.into()));
+                #[cfg(not(feature = "verified-sources"))]
                 parts.push(Expr::BlockedPath);
             }
         } else {

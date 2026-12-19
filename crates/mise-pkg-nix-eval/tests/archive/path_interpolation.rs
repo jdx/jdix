@@ -5,23 +5,46 @@ fn interpolated_absolute_paths_require_a_verified_base() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
     let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
-    // These fallback selections also return 42 with Nix 2.36.
-    for path in [
-        r#"/x${"y"}"#,
-        r#"/${"y"}"#,
-        r#"/${"x"}${"y"}a"#,
-        r#"/${let x = { y = "z"; }; in x.y}/tail"#,
-        r#"/${"one"}/sub/${"two"}"#,
+    // These fallback selections also return 42 with Nix 2.36. Without a
+    // source path base, each is the inert absolute path it spells.
+    for (path, literal) in [
+        (r#"/x${"y"}"#, "/xy"),
+        (r#"/${"y"}"#, "/y"),
+        (r#"/${"x"}${"y"}a"#, "/xya"),
+        (r#"/${let x = { y = "z"; }; in x.y}/tail"#, "/z/tail"),
+        (r#"/${"one"}/sub/${"two"}"#, "/one/sub/two"),
     ] {
         let fallback = format!("{{ x = 42; }}.x or {path}");
         assert_eq!(eval(&fallback), Ok(Value::Int(42)), "{path}");
         assert!(Nix2_36.evaluate(&fallback).is_err(), "{path}");
-        assert_eq!(eval(path), Err(Error::InvalidSourcePath), "{path}");
+        assert_eq!(
+            eval(&format!("toString {path}")),
+            Ok(Value::String(literal.into())),
+            "{path}"
+        );
+        assert_eq!(eval(path), eval(literal), "{path}");
     }
+    // Pure evaluation reads no absolute path outside the store.
+    for (expr, literal) in [
+        (r#"import /${"lib"}/n"#, "import /lib/n"),
+        (
+            r#"builtins.readFile /lib/${"version"}"#,
+            "builtins.readFile /lib/version",
+        ),
+    ] {
+        assert!(eval(expr).is_err(), "{expr}");
+        assert_eq!(eval(expr), eval(literal), "{expr}");
+    }
+    // The text matches Nix, but a string never names an archive to read.
+    assert_eq!(
+        eval(r#"builtins.toString /${toString ./lib}/n"#),
+        Ok(Value::String(format!(
+            "{}/lib/n",
+            source.source_path().unwrap()
+        )))
+    );
+    assert!(eval(r#"import /${toString ./lib}/n"#).is_err());
     for expr in [
-        r#"import /${"lib"}/n"#,
-        r#"builtins.readFile /lib/${"version"}"#,
-        r#"builtins.toString /${toString ./lib}/n"#,
         r#"import /${./lib}/../../lib/n"#,
         r#"import /${./lib}/${./lib}"#,
         r#"import /${./lib}/${"${./lib}"}"#,
@@ -56,8 +79,11 @@ fn interpolated_absolute_paths_require_a_verified_base() {
             source.source_path().unwrap()
         )))
     );
-    let forged = format!(r#"import /${{"{}"}}/lib/n"#, source.source_path().unwrap());
-    assert_eq!(eval(&forged), Err(Error::InvalidSourcePath));
+    // The forged spelling is the inert path of the literal store path.
+    let store = source.source_path().unwrap();
+    let forged = format!(r#"import /${{"{store}"}}/lib/n"#);
+    assert!(eval(&forged).is_err());
+    assert_eq!(eval(&forged), eval(&format!("import {store}/lib/n")));
 }
 
 #[test]

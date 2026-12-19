@@ -292,3 +292,37 @@ fn named_path_copies_read_like_crane_sources() {
         assert!(evaluate(&broken).is_err(), "{expr}");
     }
 }
+
+// Stock Nix 2.36.0. An absolute path spelled with an interpolated string
+// is inert, like the literal it spells, until a source path absorbs it.
+// nixos-unified lists its modules with `readDir (root + /${dir})`.
+#[test]
+fn interpolated_absolute_paths_extend_a_source_path() {
+    let values = r#"value = builtins.toJSON [
+          (toString /${"sub"})
+          (toString /${"/a/../b//c/"})
+          (toString /${""})
+          (toString /${"x"}/${"y"})
+          (builtins.typeOf /${"sub"})
+          (builtins.readDir (./. + /${"sub"}))
+          (map (fn: import "${./.}/ok/${fn}") (builtins.filter (n: n != "default.nix") (builtins.attrNames (builtins.readDir (./. + /${"ok"})))))
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(
+        env["value"],
+        r#"["/sub","/b/c","/","/x/y","path",{"n":"regular"},[42,42]]"#
+    );
+    for expr in [
+        r#"builtins.readDir /${"sub"}"#,
+        r#"builtins.readDir /${builtins.unsafeDiscardStringContext (toString ./.)}"#,
+        r#"builtins.readFile (./. + /${"outside"})"#,
+    ] {
+        let broken = flake.replace(r#"(toString /${"sub"})"#, &format!("({expr})"));
+        assert!(evaluate(&broken).is_err(), "{expr}");
+    }
+}

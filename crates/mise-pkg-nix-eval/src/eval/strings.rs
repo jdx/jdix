@@ -6,7 +6,9 @@ use std::rc::Rc;
 
 impl<'a> Eval<'a> {
     // A spelling like /${base}/patches/${name} can only extend a
-    // verified path value. A string cannot name or switch archives.
+    // verified path value. A string cannot name or switch archives: like
+    // the literal it spells, /${"sub"} is the inert absolute path /sub.
+    // nixos-unified adds one to its root with `root + /${dir}`.
     #[cfg(feature = "verified-sources")]
     pub(super) fn interpolated_path(
         &mut self,
@@ -15,7 +17,27 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         let (first, rest) = parts.split_first().ok_or(Error::InvalidSourcePath)?;
-        let Head::Path(base) = self.evaluate(first, env, depth)? else {
+        let base = match self.evaluate(first, env, depth)? {
+            Head::Path(base) => Some(base),
+            Head::String(piece) => {
+                self.charge(piece.len())?;
+                let mut text = format!("/{}", &*piece);
+                for part in rest {
+                    let Head::String(piece) = self.evaluate(part, env, depth)? else {
+                        return Err(Error::InvalidSourcePath);
+                    };
+                    if text.len() + piece.len() > crate::bundle::MAX_PATH {
+                        return Err(Error::InvalidSourcePath);
+                    }
+                    self.charge(piece.len())?;
+                    text.push_str(&piece);
+                }
+                let path = crate::parse::canonical_absolute(&text);
+                return Ok(Head::LexicalPath(path.into(), None));
+            }
+            _ => None,
+        };
+        let Some(base) = base else {
             return Err(Error::InvalidSourcePath);
         };
         let mut suffix = String::new();
