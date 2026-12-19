@@ -92,16 +92,6 @@ pub(super) fn authenticated(directory: &Path, client: &Client, path: &str) -> io
     parse(&read_record(&directory.join(key(path)?))?, client, path)
 }
 
-/// The recorded object for `path` in `registry`: its signed proof, or else
-/// its local output record. NotFound if it has neither.
-pub(super) fn load(registry: &Path, client: &Client, path: &str) -> io::Result<Object> {
-    match authenticated(&registry.join(DIRECTORY), client, path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => super::local::recorded(registry, path)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no inventory record")),
-        result => result,
-    }
-}
-
 impl Registry {
     /// Read signed metadata for every installed object, including unowned
     /// dependencies. Uses no network, prefix metadata or live-root assumptions.

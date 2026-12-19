@@ -195,6 +195,7 @@ pub(crate) fn import_verbatim<R: Read>(
         fingerprinted: false,
     };
     let open = || Ok(BufReader::new(nar));
+    crate::gc::clear_local(store, store_path)?;
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), open)?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;

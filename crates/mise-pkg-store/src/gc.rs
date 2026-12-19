@@ -18,7 +18,9 @@ mod registry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{Lease, LeasedInstall, Reclaimed, Registry};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use registry::{check_reuse, linked, lock_publication, preflight, record_local};
+pub(crate) use registry::{
+    check_reuse, clear_local, linked, lock_publication, preflight, record_local,
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{ApplicationLease, ClaimError};

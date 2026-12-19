@@ -20,6 +20,8 @@ const MAX_RECORD: u64 = 512 + crate::nar::MAX_NODES as u64 * 44;
 pub(super) struct Journal {
     nodes: HashSet<[u8; 32]>,
     size: u64,
+    /// The store path and identity of the object being removed.
+    object: Option<(String, [u8; 32])>,
 }
 
 impl Journal {
@@ -32,10 +34,13 @@ impl Journal {
         let name = &object.store_path[metadata::PREFIX.len()..];
         let nodes = tree::capture(store, name, object.nar_size)?;
         let bytes: Vec<_> = nodes.iter().copied().collect();
+        // The size is kept too: a local output's record can be replaced
+        // by a reimport before an interrupted removal is recovered.
         let body = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             object.store_path,
             BASE64_STANDARD.encode(identity(object)?),
+            object.nar_size,
             BASE64_STANDARD.encode(bytes.as_flattened())
         );
         let mut file = pending_record(dir)?;
@@ -53,6 +58,7 @@ impl Journal {
         Ok(Self {
             nodes,
             size: object.nar_size,
+            object: None,
         })
     }
 
@@ -83,8 +89,22 @@ impl Journal {
             read_private_record(&entry.path(), MAX_RECORD)?;
             stages.push(name);
         }
-        if let Some(tx) = Self::open(&directory, registry, client)? {
+        if let Some(mut tx) = Self::open(&directory, registry, client)? {
+            let object = tx.object.take();
             tx.recover(store, &journal)?;
+            // A local output's record goes with it, unless a reimport has
+            // replaced it since. A prepared-only journal rolls back, leaving
+            // the entry and its record in place.
+            if let Some((path, id)) = object {
+                let name = &path[metadata::PREFIX.len()..];
+                match rustix::fs::statat(store, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::NOENT) => {
+                        super::super::local::forget(registry, &path, &id)?;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
         } else if tree::present(store, DETACHED)? {
             return Err(invalid("missing reclamation journal"));
         }
@@ -113,9 +133,42 @@ impl Journal {
             return Err(bad());
         }
         let (logical, rest) = body.split_once('\n').ok_or_else(bad)?;
-        let (id, bytes) = rest.split_once('\n').ok_or_else(bad)?;
-        let object = inventory::load(registry, client, logical)?;
-        if BASE64_STANDARD.encode(identity(&object)?) != id {
+        let (id, rest) = rest.split_once('\n').ok_or_else(bad)?;
+        // Journals from before the size was kept hold no size line.
+        let (size, bytes) = match rest.split_once('\n') {
+            Some((size, bytes)) => (Some(size.parse::<u64>().map_err(|_| bad())?), bytes),
+            None => (None, rest),
+        };
+        let identity_bytes: [u8; 32] = BASE64_STANDARD
+            .decode(id)
+            .ok()
+            .and_then(|id| id.try_into().ok())
+            .ok_or_else(bad)?;
+        let size =
+            match inventory::authenticated(&registry.join(inventory::DIRECTORY), client, logical) {
+                // A signed proof never changes: check the journal against it.
+                Ok(object) => {
+                    if identity(&object)? != identity_bytes {
+                        return Err(bad());
+                    }
+                    object.nar_size
+                }
+                // A local output. Its record may have been replaced since, so
+                // the journal's own size counts.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match size {
+                    Some(size) => size,
+                    None => {
+                        let object =
+                            super::super::local::recorded(registry, logical)?.ok_or_else(bad)?;
+                        if identity(&object)? != identity_bytes {
+                            return Err(bad());
+                        }
+                        object.nar_size
+                    }
+                },
+                Err(e) => return Err(e),
+            };
+        if !(1..=metadata::MAX_NAR_SIZE).contains(&size) {
             return Err(bad());
         }
         let raw = BASE64_STANDARD.decode(bytes).map_err(invalid)?;
@@ -130,7 +183,8 @@ impl Journal {
         }
         Ok(Some(Self {
             nodes,
-            size: object.nar_size,
+            size,
+            object: Some((logical.to_owned(), identity_bytes)),
         }))
     }
 

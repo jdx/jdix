@@ -20,7 +20,7 @@ mod inventory;
 mod links;
 mod local;
 
-pub(crate) use local::record as record_local;
+pub(crate) use local::{clear as clear_local, record as record_local};
 mod reclaim;
 pub use install::LeasedInstall;
 pub(crate) use links::recorded as linked;

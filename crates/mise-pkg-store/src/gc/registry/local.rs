@@ -320,6 +320,42 @@ pub(crate) fn record(
     super::sync_directory(&dir)
 }
 
+/// Remove the record for `path` if it describes the object `id`, as when
+/// that object was removed. A record a reimport wrote since stays.
+pub(super) fn forget(registry: &Path, path: &str, id: &[u8; 32]) -> io::Result<()> {
+    let Some(record) = read(registry, path)? else {
+        return Ok(());
+    };
+    if identity(&record.object)? != *id {
+        return Ok(());
+    }
+    let directory = registry.join(DIRECTORY);
+    fs::remove_file(directory.join(key(path)?))?;
+    super::sync_directory(&store::open_private(&directory)?)
+}
+
+/// Before publishing a local output at `store_path` in `store`, drop a
+/// record left for an entry that is gone, so that a crash before the new
+/// record is written leaves the output unrecorded, so kept, rather than
+/// described by a record for another tree at a reused inode.
+pub(crate) fn clear(store: &Path, store_path: &str) -> io::Result<()> {
+    let registry = store.join(super::DIRECTORY);
+    let name = store_path
+        .strip_prefix(metadata::PREFIX)
+        .ok_or_else(|| invalid("invalid local output path"))?;
+    match store.join(name).symlink_metadata() {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let directory = registry.join(DIRECTORY);
+    match fs::remove_file(directory.join(key(store_path)?)) {
+        Ok(()) => super::sync_directory(&store::open_private(&directory)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 impl super::Registry {
     /// The recorded local output at `store_path`, as
     /// [Self::objects] lists it, to lease, pin or root while it is in use.

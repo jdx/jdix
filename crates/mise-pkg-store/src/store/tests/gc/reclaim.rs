@@ -453,6 +453,64 @@ fn a_local_output_without_a_sound_record_is_kept_and_never_stops_reclaim() -> io
 }
 
 #[test]
+fn an_interrupted_local_removal_recovers_after_a_reimport() -> io::Result<()> {
+    for phase in ["staged", "prepared", "renamed", "unlinked", "purged"] {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let registry = Registry::initialize(&store)?;
+        let library = fixture();
+        import_local(&store, LOCAL_UNUSED, "unused")?;
+        INTERRUPT.set(|_| Ok(()));
+        thread_local!(static PHASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
+        PHASE.set(phase);
+        INTERRUPT.set(|now| {
+            if PHASE.get() == now {
+                return Err(io::Error::other("interrupted"));
+            }
+            Ok(())
+        });
+        let interrupted = registry.reclaim(&library.client, 1, 0, 10, || Ok(vec![]));
+        INTERRUPT.set(|_| Ok(()));
+        assert!(interrupted.is_err(), "{phase}");
+        // Once the entry is gone, it is imported again, other bytes at the
+        // same path, and its record is replaced before recovery.
+        let path = store.join(name_of(LOCAL_UNUSED));
+        if !path.exists() {
+            import_local(&store, LOCAL_UNUSED, "other bytes")?;
+        }
+        let mut now = 1;
+        reclaim_all(&registry, &library.client, &mut now, &[])?;
+        assert!(!store.join(TRASH).try_exists()?, "{phase}");
+        assert!(!path.exists(), "{phase}");
+        assert!(registry.objects(&library.client)?.is_empty(), "{phase}");
+        let records = store.join(".mise-pkg-roots-v1/local-v1");
+        assert_eq!(fs::read_dir(&records)?.count(), 0, "{phase}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_import_drops_the_record_of_an_entry_that_is_gone() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    Registry::initialize(&store)?;
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    let records = store.join(".mise-pkg-roots-v1/local-v1");
+    assert_eq!(fs::read_dir(&records)?.count(), 1);
+    // The entry goes without its record, and an import of other bytes
+    // there fails before it records anything. The old record must not
+    // remain, where a reused inode could make it look current.
+    fs::remove_file(store.join(name_of(LOCAL_UNUSED)))?;
+    let archive = nar(&["(", "type", "regular", "contents", "other", ")"]);
+    let wrong = format!("sha256:{}", "0".repeat(52));
+    let expected = (archive.len() as u64, wrong.as_str());
+    crate::store::import_verbatim(&store, || Ok(()), LOCAL_UNUSED, expected, &archive[..])
+        .unwrap_err();
+    assert_eq!(fs::read_dir(&records)?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn a_local_output_keeps_what_it_names_only_in_an_entry_name() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");

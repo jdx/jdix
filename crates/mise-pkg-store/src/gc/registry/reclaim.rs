@@ -204,6 +204,8 @@ impl Registry {
                 #[cfg(test)]
                 INTERRUPT.get()("renamed")?;
                 tx.finish(store, &journal)?;
+                // A local output's record goes with it.
+                super::local::forget(&registry, &object.store_path, &super::identity(object)?)?;
                 result.objects += 1;
                 result.nar_bytes += object.nar_size;
             }
