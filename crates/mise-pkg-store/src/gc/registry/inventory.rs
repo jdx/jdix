@@ -82,8 +82,9 @@ impl Registry {
     /// metadata of every installed tree. It hashes the full contents only of
     /// objects nothing retains, the ones a caller may remove. A retained
     /// tree is hashed when a durable root is registered for it and on warm
-    /// reuse, so damage inside it never blocks unrelated reclamation. Use
-    /// [Self::pin] or a warm [Self::install] to check one retained tree.
+    /// reuse, so damage inside it never blocks unrelated reclamation. A warm
+    /// [Self::install] checks one retained tree. [Self::pin] checks it too,
+    /// but then retains it and its dependencies permanently.
     /// This list alone does not authorize use or deletion.
     ///
     /// Returns WouldBlock during publication. An interrupted install, a
@@ -105,6 +106,7 @@ impl Observation<'_> {
         now: u64,
         grace: u64,
         roots: &[Root<'_>],
+        verify: impl FnOnce(&Plan<'_>) -> io::Result<()>,
         inspect: impl FnOnce(Plan<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         let objects = self.objects(client)?;
@@ -120,7 +122,7 @@ impl Observation<'_> {
             entries: &entries,
             roots,
         };
-        let plan = self.observe(&inventory, now, grace)?;
+        let plan = self.observe(&inventory, now, grace, verify)?;
         inspect(plan)
     }
 

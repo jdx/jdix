@@ -379,10 +379,14 @@ impl Registry {
     ) -> io::Result<T> {
         let observation = self.observation()?;
         let roots = external_roots()?;
-        observation.with_plan(client, now, grace, &roots, |plan| {
-            observation.verify_candidates(candidates(&plan))?;
-            inspect(&plan, plan.candidate_order())
-        })
+        observation.with_plan(
+            client,
+            now,
+            grace,
+            &roots,
+            |plan| observation.verify_candidates(candidates(plan)),
+            |plan| inspect(&plan, plan.candidate_order()),
+        )
     }
 
     /// Dry run against caller-authenticated entries and all external roots.

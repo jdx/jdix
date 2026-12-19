@@ -294,5 +294,8 @@ fn a_damaged_selection_stops_reclamation_before_any_removal() -> io::Result<()> 
             .with_candidates(&first.client, 3, 0, || Ok(vec![]), |_, _| Ok(()))
             .is_err()
     );
+    // A refused observation never advances grace history.
+    let checkpoint = store.join(".mise-pkg-roots-v1/grace-v1/checkpoint");
+    assert!(!checkpoint.try_exists()?);
     Ok(())
 }
