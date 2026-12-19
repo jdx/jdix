@@ -116,18 +116,17 @@ def prepare(data, binary):
 
 def nix_setup(data, system):
     nix = run.Nix(data, system)
-    work = data / "work" / PID
-    for sub in ("home", "tmp", "seeded"):
-        (work / sub).mkdir(parents=True, exist_ok=True)
-    error = run.seed(nix, data, PID, work)
+    dirs = run.Dirs(data, PID, nix.ifd)
+    dirs.make()
+    error = run.seed(nix, data, PID, dirs)
     if error:
         sys.exit(error)
-    return nix, work
+    return nix, dirs
 
 
-def nix_json(nix, work, data, args, name):
-    out, err = work / f"{name}.json", work / f"{name}.err"
-    rc, *_ = nix.run(work, data / "git" / PID, args, out, err)
+def nix_json(nix, dirs, data, args, name):
+    out, err = dirs.work / f"{name}.json", dirs.work / f"{name}.err"
+    rc, *_ = nix.run(dirs, data / "git" / PID, args, out, err)
     if rc:
         sys.exit(f"nix {' '.join(args)} failed: {err.read_text()[-2000:]}")
     return json.loads(out.read_text())
@@ -147,12 +146,12 @@ def sample(data, top_file, wide):
     `wide`, sample-wide.tsv instead: every top-level name, a seeded random
     sample of WIDE_DARWIN for aarch64-darwin and of WIDE_NESTED names from
     each package set in NESTED."""
-    nix, work = nix_setup(data, "x86_64-linux")
+    nix, dirs = nix_setup(data, "x86_64-linux")
     if wide:
-        return sample_wide(data, nix, work)
-    names = nix_json(nix, work, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.x86_64-linux",
+        return sample_wide(data, nix, dirs)
+    names = nix_json(nix, dirs, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.x86_64-linux",
                                        "--apply", "builtins.attrNames"], "names")
-    python = nix_json(nix, work, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.x86_64-linux",
+    python = nix_json(nix, dirs, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.x86_64-linux",
                                         "--apply", "p: builtins.attrNames p.python3Packages"], "names-python")
     known = set(names)
     top = [n for n in top_file.read_text().split() if n in known]
@@ -184,17 +183,17 @@ WIDE_DARWIN = 3000
 WIDE_NESTED = 200
 
 
-def sample_wide(data, nix, work):
+def sample_wide(data, nix, dirs):
     sets = " ".join(f'"{s}"' for s in NESTED)
     expr = (f"p: builtins.listToAttrs (map (s: {{ name = s; value = let v = builtins.tryEval "
             f"(let x = p.lib.attrByPath (p.lib.splitString \".\" s) null p; in "
             f"if builtins.isAttrs x then builtins.attrNames x else []); in "
             f"if v.success then v.value else []; }}) [ {sets} ])")
-    nested = nix_json(nix, work, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.x86_64-linux",
+    nested = nix_json(nix, dirs, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.x86_64-linux",
                                         "--apply", expr], "names-nested")
-    names = nix_json(nix, work, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.x86_64-linux",
+    names = nix_json(nix, dirs, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.x86_64-linux",
                                        "--apply", "builtins.attrNames"], "names")
-    darwin = nix_json(nix, work, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.aarch64-darwin",
+    darwin = nix_json(nix, dirs, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.aarch64-darwin",
                                         "--apply", "builtins.attrNames"], "names-darwin")
     rng = random.Random(SEED + "-wide")
     rows = [("x86_64-linux", "all", quoted_component(n)) for n in sorted(names)]
@@ -238,9 +237,9 @@ def native(data, binary, system, attr, out):
     return row
 
 
-def official(nix, work, data, system, attr, out):
+def official(nix, dirs, data, system, attr, out):
     installable = f"{run.FLAKE}#legacyPackages.{system}.{quoted(attr)}"
-    sandbox, inner = nix.command(work, data / "git" / PID, ["eval", "--json", installable, "--apply", NIX_APPLY])
+    sandbox, inner = nix.command(dirs, data / "git" / PID, ["eval", "--json", installable, "--apply", NIX_APPLY])
     with open(out / "nix.json", "wb") as so, open(out / "nix.err", "wb") as se:
         rc, secs, rss = run.measured(sandbox, inner, so, se, timeout=TIMEOUT)
     row = {"exit": rc, "seconds": secs, "rss_mib": rss}
@@ -254,9 +253,9 @@ def official(nix, work, data, system, attr, out):
     return row
 
 
-def show_official(nix, work, data, drv, out):
+def show_official(nix, dirs, data, drv, out):
     """The official closure of a mismatching derivation, for run.compare."""
-    sandbox, inner = nix.command(work, data / "git" / PID, ["derivation", "show", "--recursive", drv])
+    sandbox, inner = nix.command(dirs, data / "git" / PID, ["derivation", "show", "--recursive", drv])
     with open(out / "nix.show.json", "wb") as so, open(out / "nix.show.err", "wb") as se:
         rc, *_ = run.measured(sandbox, inner, so, se, timeout=TIMEOUT)
     return None if rc else json.loads((out / "nix.show.json").read_text())
@@ -279,12 +278,12 @@ def verdict(n, x):
 def evaluate(data, binary, nixes, results, system, kind, attr):
     out = results / slug(system, attr)
     out.mkdir(parents=True, exist_ok=True)
-    nix, work = nixes[system]
+    nix, dirs = nixes[system]
     n = native(data, binary, system, attr, out)
-    x = official(nix, work, data, system, attr, out)
+    x = official(nix, dirs, data, system, attr, out)
     row = {"system": system, "set": kind, "attr": attr, "native": n, "nix": x, "verdict": verdict(n, x)}
     if row["verdict"] == "mismatch":
-        document = show_official(nix, work, data, x["drv_path"], out)
+        document = show_official(nix, dirs, data, x["drv_path"], out)
         if document is not None and (out / "native.json").exists():
             native_doc = json.loads((out / "native.json").read_text())
             row["diff"] = run.compare(native_doc, document, run.strip(x["drv_path"]))
@@ -477,8 +476,8 @@ def top(data, analytics, out):
     """nixpkgs-top.txt: Homebrew's install-on-request ranking (a proxy for
     which command-line packages people use), keeping the formulae whose name
     is also a top-level nixpkgs attribute, in rank order, up to 1000."""
-    nix, work = nix_setup(data, "x86_64-linux")
-    names = set(nix_json(nix, work, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.x86_64-linux",
+    nix, dirs = nix_setup(data, "x86_64-linux")
+    names = set(nix_json(nix, dirs, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.x86_64-linux",
                                            "--apply", "builtins.attrNames"], "names"))
     ranked = json.loads(Path(analytics).read_text())["items"]
     ranked.sort(key=lambda item: int(item["number"]))
