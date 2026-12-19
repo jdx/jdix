@@ -110,21 +110,15 @@ fn install_recursive_nar(
         dependencies: HashSet::new(),
         verbatim: false,
     };
-    match install_archive(
-        &path,
-        &links,
-        nar.len() as u64,
-        &nar_hash,
-        false,
-        || Ok(()),
-        || Ok(nar),
-    )? {
-        Publication::Reused => crate::gc::check_reuse(store, basename)?,
-        Publication::Published {
-            unsynced: Some(dir),
-            ..
-        } => sync_store(&dir)?,
-        Publication::Published { unsynced: None, .. } => {}
+    let expected = (nar.len() as u64, nar_hash.as_str());
+    let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
+    if let Publication::Reused = publication {
+        crate::gc::check_reuse(store, basename)?;
+        // A batched installation may have left this rename to a later sync.
+        let dir = File::open(store)?;
+        if batched_sync(&dir)? {
+            sync_store(&dir)?;
+        }
     }
     Ok(InstalledSource { path, nar_hash })
 }
@@ -301,6 +295,9 @@ impl Client {
             path: store.display().to_string(),
             source,
         };
+        // Opened before any rename below, so a sync through it reports the
+        // writeback errors of every one: each publication's staging syncfs
+        // and the closing fsync both use it.
         let store_dir = File::open(&store).map_err(store_error)?;
         // A batched publication leaves its rename to a later sync, here or
         // in the installer that published it, which may still be running
@@ -356,6 +353,7 @@ impl Client {
                 &links,
                 &mut caches[record.cache_index].fetch,
                 &mut transfer_budget,
+                Some(&store_dir),
                 || check(InstallEvent::Publishing(object)),
             )
             .map_err(local)?;
@@ -380,7 +378,7 @@ impl Client {
                 Publication::Published {
                     lock,
                     unsynced: own,
-                } => (lock, own.is_some(), std::mem::take(&mut unsynced)),
+                } => (lock, own, std::mem::take(&mut unsynced)),
             };
             // A deferred report never runs under a publication lock: the
             // registry takes that lock again to record a reused object. So
@@ -577,11 +575,11 @@ impl Stage {
 
 enum Publication {
     Reused,
-    /// With `unsynced`, the store directory, the rename is not durable yet:
-    /// sync before reporting the object as installed.
+    /// With `unsynced`, the rename is not durable yet: sync the store
+    /// directory before reporting the object as installed.
     Published {
         lock: Option<StoreLock>,
-        unsynced: Option<File>,
+        unsynced: bool,
     },
 }
 
@@ -591,6 +589,7 @@ fn install_one<R: Read>(
     links: &nar::Links,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
     budget: &mut u64,
+    store_dir: Option<&File>,
     admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Publication> {
     // FileHash and FileSize are outside the signature, and a cache may
@@ -629,23 +628,20 @@ fn install_one<R: Read>(
     };
     // Only a regular store records objects that managed prefixes link.
     let shared = !links.verbatim && crate::gc::linked(links.store, object)?;
-    install_archive(
-        path,
-        links,
-        object.nar_size,
-        &object.nar_hash,
-        shared,
-        admit,
-        open,
-    )
+    let expected = (object.nar_size, object.nar_hash.as_str());
+    install_archive(path, links, expected, shared, store_dir, admit, open)
 }
 
+/// Verify the object at `path`, or extract, verify and publish it.
+/// `expected` is the signed NAR size and hash. Pass `store_dir` to leave a
+/// batched rename to the caller's next sync through that descriptor, which
+/// must have been opened before any rename it is to cover.
 fn install_archive<R: Read>(
     path: &Path,
     links: &nar::Links,
-    nar_size: u64,
-    nar_hash: &str,
+    (nar_size, nar_hash): (u64, &str),
     shared: bool,
+    store_dir: Option<&File>,
     admit: impl FnOnce() -> io::Result<()>,
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<Publication> {
@@ -664,9 +660,17 @@ fn install_archive<R: Read>(
         Err(e) => return Err(e),
     }
     // Open before extraction: on Linux, syncing through this descriptor
-    // reports any writeback error on the filesystem since this point.
-    let store_dir = File::open(links.store)?;
-    let batched = batched_sync(&store_dir)?;
+    // reports any writeback error on the filesystem since this point. The
+    // caller's descriptor also predates every rename it leaves unsynced.
+    let opened;
+    let (store_dir, defer) = match store_dir {
+        Some(dir) => (dir, true),
+        None => {
+            opened = File::open(links.store)?;
+            (&opened, false)
+        }
+    };
+    let batched = batched_sync(store_dir)?;
     let mut directories = Vec::new();
     let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories, batched)?;
     let mut publication = None;
@@ -680,7 +684,7 @@ fn install_archive<R: Read>(
             sync_directory(dir, batched)
         })
         // Make the whole object durable before the rename can publish it.
-        .and_then(|()| flush_device(&store_dir, batched))
+        .and_then(|()| flush_device(store_dir, batched))
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
         .and_then(|()| verify(&tree))
@@ -709,19 +713,16 @@ fn install_archive<R: Read>(
     }
     #[cfg(test)]
     tests::SYNC_LOG.with(|log| log.borrow_mut().push(format!("rename {basename}")));
-    // A batched rename is left to the caller's next syncfs. A registry
+    // A batched rename can be left to the caller's next sync. A registry
     // lock is held through the caller's report, so it cannot wait for the
     // next object's publication: sync the rename now.
-    if batched && publication.is_none() {
-        return Ok(Publication::Published {
-            lock: None,
-            unsynced: Some(store_dir),
-        });
+    let unsynced = defer && batched && publication.is_none();
+    if !unsynced {
+        sync_store(store_dir)?;
     }
-    sync_store(&store_dir)?;
     Ok(Publication::Published {
         lock: publication,
-        unsynced: None,
+        unsynced,
     })
 }
 

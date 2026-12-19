@@ -446,13 +446,30 @@ fn transferred_bytes_count_against_the_closure_budget() {
     let size = cache.file.len() as u64;
     let mut fetch = |key: &str| Ok(cache.fetch(key));
     let mut budget = size - 1;
-    let error = install_one(&object, &path, &links, &mut fetch, &mut budget, || Ok(()))
-        .err()
-        .unwrap();
+    let error = install_one(
+        &object,
+        &path,
+        &links,
+        &mut fetch,
+        &mut budget,
+        None,
+        || Ok(()),
+    )
+    .err()
+    .unwrap();
     assert_eq!(error.to_string(), "closure transfer limit exceeded");
     assert!(!path.exists());
     let mut budget = size + 7;
-    install_one(&object, &path, &links, &mut fetch, &mut budget, || Ok(())).unwrap();
+    install_one(
+        &object,
+        &path,
+        &links,
+        &mut fetch,
+        &mut budget,
+        None,
+        || Ok(()),
+    )
+    .unwrap();
     assert_eq!(budget, 7);
 
     let uncompressed = Object {
@@ -468,6 +485,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
         &links,
         &mut never,
         &mut budget,
+        None,
         || Ok(()),
     )
     .err()
@@ -1017,6 +1035,32 @@ thread_local! {
 thread_local! {
     /// Each rename into the store and each sync that covers renames, in order.
     pub(super) static SYNC_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// A batched installation may leave a rename to a later sync, so reusing a
+// source object syncs it before returning, as publishing one does.
+#[test]
+fn reused_sources_are_durable() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let bytes = tree("bin", "bin");
+    let path = crate::identity::nar("demo-src", Sha256::digest(&bytes).into(), &[]).unwrap();
+    SYNC_LOG.with(|log| log.borrow_mut().clear());
+    let installed = install_source(&store, &path, &bytes).unwrap();
+    let published = SYNC_LOG.with(|log| log.take());
+    let renamed = published
+        .iter()
+        .position(|e| e.starts_with("rename "))
+        .unwrap();
+    assert_eq!(published.last().unwrap(), "sync", "{published:?}");
+    assert!(renamed < published.len() - 1);
+    assert_eq!(install_source(&store, &path, &bytes).unwrap(), installed);
+    let reused = SYNC_LOG.with(|log| log.take());
+    let batched = super::batched_sync(&fs::File::open(&store).unwrap()).unwrap();
+    let expected: &[&str] = if batched { &["sync"] } else { &[] };
+    assert_eq!(reused, expected);
+    fs::set_permissions(&installed.path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
