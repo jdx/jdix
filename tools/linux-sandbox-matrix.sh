@@ -60,6 +60,9 @@ work=$(realpath "$work")
 # One run per WORK: two would reset each other's fixtures and results.
 exec 9>"$work/.lock"
 flock -n 9 || die "another run is using $work"
+# A report from an earlier run must not sit beside this run's partial
+# results; this run's is written only once every environment has run.
+rm -f "$work/results.md"
 image=${MATRIX_IMAGE:-ubuntu:26.04}
 system=$(uname -m)-linux
 results=$work/results.tsv
@@ -159,15 +162,25 @@ created_containers=""
 # Remove this run's containers, volumes and images on any exit. The base
 # image stays.
 cleanup() {
-	local item
+	local item engine
+	# Anything still there that can't be removed is named, so it can be
+	# removed by hand.
 	for item in $created_containers; do
-		"${item%%/*}" rm -f "${item#*/}" >/dev/null 2>&1
+		engine=${item%%/*}
+		"$engine" container inspect "${item#*/}" >/dev/null 2>&1 || continue
+		"$engine" rm -f "${item#*/}" >/dev/null 2>&1 ||
+			echo "$0: could not remove $engine container ${item#*/}" >&2
 	done
 	for item in $created_volumes; do
-		"${item%%/*}" volume rm -f "${item#*/}" >/dev/null 2>&1
+		engine=${item%%/*}
+		"$engine" volume inspect "${item#*/}" >/dev/null 2>&1 || continue
+		"$engine" volume rm -f "${item#*/}" >/dev/null 2>&1 ||
+			echo "$0: could not remove $engine volume ${item#*/}" >&2
 	done
 	for item in $image_engines; do
-		"$item" rmi -f "$image_tag" >/dev/null 2>&1
+		"$item" image inspect "$image_tag" >/dev/null 2>&1 || continue
+		"$item" rmi -f "$image_tag" >/dev/null 2>&1 ||
+			echo "$0: could not remove $item image $image_tag" >&2
 	done
 	rm -rf "$work/image"
 }
@@ -322,7 +335,20 @@ run_env() {
 	rm -rf "$dir"
 	mkdir -p "$dir/logs" "$dir/home" "$dir/root"
 	chmod 700 "$dir/home" "$dir/root"
-	fixture "$dir"
+	# A fixture that failed to write would show up as the environment's
+	# failure. set -e is ignored anywhere in a condition or a || list, even
+	# in a subshell, so the subshell runs alone and its status is read after.
+	local status
+	(
+		set -e
+		fixture "$dir"
+	)
+	status=$?
+	if ((status)); then
+		printf '%s\t%s\t%s\t%s\n' "$env" setup fail "could not write the fixture" |
+			tee -a "$results"
+		return
+	fi
 	if [[ $env != host && $env != userns-off ]]; then
 		fill_volume "$env" "$dir" || {
 			printf '%s\t%s\t%s\t%s\n' "$env" setup fail "could not prepare the volume" |
@@ -381,5 +407,6 @@ done
 	echo '| env | operation | result | first error |'
 	echo '|---|---|---|---|'
 	tail -n +2 "$results" | awk -F'\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, ($4 == "" ? "" : "`" $4 "`") }'
-} >"$work/results.md"
+} >"$work/results.md.tmp"
+mv "$work/results.md.tmp" "$work/results.md"
 echo "wrote $work/results.md"
