@@ -153,3 +153,136 @@ fn inputs_with_extended_attributes_are_written_not_cloned() {
     assert_eq!(fs::read(&copy).unwrap(), b"unchanged");
     assert_eq!(rustix::fs::listxattr_query(&copy).unwrap(), 0);
 }
+
+/// Each entry below `root`, by relative path, with everything a relocated
+/// tree commits to and reuse checks: type, mode, bytes or link target, file
+/// flags, extended attributes and ACL entries.
+#[cfg(target_os = "macos")]
+fn snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, String)> {
+    use std::os::macos::fs::MetadataExt as _;
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        let meta = path.symlink_metadata().unwrap();
+        let acl = exacl::getfacl(&path, exacl::AclOption::SYMLINK_ACL).map_or(0, |acl| acl.len());
+        let xattrs = rustix::fs::llistxattr(&path, &mut [0u8; 0][..]).unwrap();
+        let content = if meta.is_dir() {
+            for entry in fs::read_dir(&path).unwrap() {
+                pending.push(entry.unwrap().path());
+            }
+            "directory".to_owned()
+        } else if meta.is_symlink() {
+            format!("link {}", fs::read_link(&path).unwrap().display())
+        } else {
+            format!("file {:?}", fs::read(&path).unwrap())
+        };
+        let state = format!(
+            "{content} mode {:o} flags {} xattrs {xattrs} acl {acl} links {}",
+            meta.mode() & 0o7777,
+            meta.st_flags(),
+            meta.nlink() * u64::from(!meta.is_dir()),
+        );
+        entries.push((path.strip_prefix(root).unwrap().to_owned(), state));
+    }
+    entries.sort();
+    entries
+}
+
+/// Seal a tree as the store does: read-only modes and the store's
+/// modification time, directories after their entries.
+#[cfg(target_os = "macos")]
+fn seal_as_store(path: &std::path::Path) {
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+    let meta = path.symlink_metadata().unwrap();
+    if meta.is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            seal_as_store(&entry.unwrap().path());
+        }
+    }
+    let mode = match (meta.is_dir(), meta.mode() & 0o111 != 0) {
+        (true, _) | (false, true) => 0o555,
+        (false, false) => 0o444,
+    };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let one = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    let times = Timestamps {
+        last_access: one,
+        last_modification: one,
+    };
+    utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+}
+
+// Cloning a whole unchanged directory of a sealed store object gives the
+// tree, report and reuse check that copying each entry gives.
+#[cfg(target_os = "macos")]
+#[test]
+fn unchanged_store_directories_clone_whole_with_the_same_result() {
+    let objects: [StoreObject; 2] = ['7', '8'].map(|id| StoreObject {
+        store_path: format!("/nix/store/{}-tree", id.to_string().repeat(32)),
+        nar_hash: format!("sha256:{}", "0".repeat(52)),
+    });
+    let sources = private();
+    let tree = input(sources.path(), &objects[0]);
+    let dependency = input(sources.path(), &objects[1]);
+    for dir in ["share/doc/deep", "share/mixed/sub", "bin", "lib"] {
+        fs::create_dir_all(tree.join(dir)).unwrap();
+    }
+    fs::create_dir_all(dependency.join("share")).unwrap();
+    fs::write(tree.join("share/doc/a.txt"), b"plain text").unwrap();
+    fs::write(tree.join("share/doc/deep/b.txt"), large()).unwrap();
+    std::os::unix::fs::symlink("a.txt", tree.join("share/doc/link")).unwrap();
+    fs::write(tree.join("share/mixed/plain.txt"), b"no references").unwrap();
+    let reference = format!("see {}/share\n", objects[1].store_path);
+    fs::write(tree.join("share/mixed/ref.txt"), &reference).unwrap();
+    fs::write(tree.join("share/mixed/sub/c.txt"), b"").unwrap();
+    fs::write(
+        tree.join("bin/tool"),
+        format!("#!{}/bin/sh\n", objects[1].store_path),
+    )
+    .unwrap();
+    fs::set_permissions(tree.join("bin/tool"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(tree.join("lib/libx"), b"library").unwrap();
+    fs::set_permissions(tree.join("lib/libx"), fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&objects[1].store_path, tree.join("dependency")).unwrap();
+    fs::write(dependency.join("share/data"), b"dependency data").unwrap();
+
+    let prefix = private();
+    let relocate_with = |clones: bool| {
+        crate::tree::NO_TREE_CLONES.set(!clones);
+        crate::tree::TREE_CLONES.set(0);
+        let report = relocate(sources.path(), prefix.path(), prefix.path(), &objects).unwrap();
+        crate::tree::NO_TREE_CLONES.set(false);
+        report.verify_at(prefix.path()).unwrap();
+        let verified = crate::verify_relocated(sources.path(), prefix.path(), &objects);
+        super::existing::check_reuse(prefix.path(), verified, &report);
+        let snapshot = snapshot(prefix.path());
+        for object in &report.objects {
+            crate::remove_tree(&object.path).unwrap();
+        }
+        (report, snapshot, crate::tree::TREE_CLONES.get())
+    };
+    // An input that is not a sealed store object is copied entry by entry.
+    let (unsealed, unsealed_tree, clones) = relocate_with(true);
+    assert_eq!(clones, 0);
+    seal_as_store(&tree);
+    seal_as_store(&dependency);
+    let (copied, copied_tree, clones) = relocate_with(false);
+    assert_eq!(clones, 0);
+    let (cloned, cloned_tree, clones) = relocate_with(true);
+    // The dependency's root, share/doc, share/mixed/sub and lib, never a
+    // directory holding a changed entry, and share/mixed/plain.txt beside
+    // one.
+    assert_eq!(clones, 5);
+    assert_eq!(copied, unsealed);
+    assert_eq!(cloned, copied);
+    assert_eq!(cloned_tree, copied_tree);
+    assert_eq!(cloned_tree, unsealed_tree);
+    assert_eq!(cloned.text_files_changed, 2);
+    assert_eq!(cloned.links_changed, 1);
+}
