@@ -30,6 +30,34 @@ impl ShallowGitSources<'_> {
         )
     }
 
+    /// Like [Self::plan_recorded], also supplying the trees `fetches`
+    /// fetched while evaluating `closure`, as
+    /// [LocalFlake::resolve_with_sources_trusted_with_fetches] fetches them.
+    /// Restore with [Self::restore_package_with_fetches] and the same trees.
+    pub fn plan_recorded_with_fetches<R: Read, F, T: Read>(
+        &self,
+        root: &LocalFlake,
+        (closure, output): (&FlakeClosure, &str),
+        client: &Client,
+        directories: (&Path, &Path),
+        fetches: &crate::LockedFetches<'_, F>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<RecordedPlan, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(closure)?;
+        RecordedPlan::prepare_with(
+            root,
+            closure,
+            Target::Package(output.to_owned()),
+            client,
+            directories,
+            (Some(Extra::Git(self)), &fetched),
+            fetch,
+        )
+    }
+
     /// As [LocalBuildReceipt::replay], after resolving again with current
     /// root and Git approvals. For offline use refuse all transport during
     /// resolution and use only cached packs. No receipt grants access.
@@ -61,6 +89,29 @@ impl ShallowGitSources<'_> {
             client,
             directories,
             Some(Extra::Git(self)),
+        )
+    }
+
+    /// As [Self::restore_package], for a package recorded by
+    /// [Self::plan_recorded_with_fetches]. Supply the same fetched trees.
+    pub fn restore_package_with_fetches<F, T: Read>(
+        &self,
+        receipt: &LocalBuildReceipt,
+        root: &LocalFlake,
+        package: (&FlakeClosure, &str),
+        client: &Client,
+        (directories, fetches): ((&Path, &Path), &crate::LockedFetches<'_, F>),
+    ) -> Result<LocalPackage, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(package.0)?;
+        receipt.restore_package_with(
+            root,
+            package,
+            client,
+            directories,
+            (Some(Extra::Git(self)), &fetched),
         )
     }
 
