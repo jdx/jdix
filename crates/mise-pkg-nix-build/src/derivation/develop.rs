@@ -230,13 +230,12 @@ impl DevShellPlan {
                 "structured development shell attributes".into(),
             ));
         }
+        // Never built, so lists that only check its outputs do not apply.
+        drv.validate_dev_root(name)?;
         #[cfg(target_os = "macos")]
-        let out = drv.validate_without_build_files(name)?;
+        let out = drv.without_build_files()?;
         #[cfg(target_os = "linux")]
-        let out = {
-            drv.validate(name)?;
-            drv.single_out()?
-        };
+        let out = drv.single_out()?;
         if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
             return Err(Invalid(format!("inconsistent shell output {out}")));
         }
