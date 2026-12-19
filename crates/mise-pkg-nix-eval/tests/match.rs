@@ -38,8 +38,6 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "(|b)",
         "(a||b)",
         "(a|b",
-        "a$b",
-        "a$$",
         "[a",
         "[]",
         "[^]",
@@ -60,8 +58,10 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "a{2}{2}",
         "a{2}+",
         "a**",
-        "a^b",
-        "^^a",
+        "a$*",
+        "a$+",
+        "a$?",
+        "a^*",
         "(a?)*",
         "(a*b?)+",
         "()*",
@@ -292,6 +292,47 @@ fn leading_anchors_preserve_whole_matches_and_capture_offsets() {
         evaluate(&format!(r#"builtins.match "{pattern}" """#)),
         Err(Error::Limit)
     );
+}
+
+#[test]
+fn anchors_are_assertions_anywhere_in_a_branch() {
+    // Each result was checked against Nix 2.36.0. The first cases are the
+    // swap file filter crate2nix generates (devenv's Cargo.nix), where a
+    // Nix string keeps `$$` as two anchors.
+    for source in [
+        r#"builtins.match "^\\.sw[a-z]$$" ".swp" == []"#,
+        r#"builtins.match "^\\.sw[a-z]$$" ".swpx" == null"#,
+        r#"builtins.match "^\\.sw[a-z]$$" "x.swp" == null"#,
+        r#"builtins.match "^\\..*\\.sw[a-z]$$" ".foo.swp" == []"#,
+        r#"builtins.match "^\\..*\\.sw[a-z]$$" "foo.swp" == null"#,
+        r#"builtins.match "a$$" "a" == []"#,
+        r#"builtins.match "a$$" "a$" == null"#,
+        r#"builtins.match "a$$$" "a" == []"#,
+        r#"builtins.match "$$" "" == []"#,
+        r#"builtins.match "$$" "x" == null"#,
+        r#"builtins.match "a$b" "ab" == null"#,
+        r#"builtins.match "a$b" "a$b" == null"#,
+        r#"builtins.match "$a" "a" == null"#,
+        r#"builtins.match "^^a" "a" == []"#,
+        r#"builtins.match "^a^" "a" == null"#,
+        r#"builtins.match "a^b" "ab" == null"#,
+        r#"builtins.match "^^" "" == []"#,
+        r#"builtins.match "$^" "" == []"#,
+        r#"builtins.match "(a$)$" "a" == ["a"]"#,
+        r#"builtins.match "(a$)b" "ab" == null"#,
+        r#"builtins.match "a($$)" "a" == [""]"#,
+        r#"builtins.match "a$$|b" "a" == []"#,
+        r#"builtins.match "(a|b$$)" "b" == ["b"]"#,
+        r#"builtins.match "x(^a)" "xa" == null"#,
+        r#"builtins.match "(^)a" "a" == [""]"#,
+        r#"builtins.match "a(^)" "a" == null"#,
+        r#"builtins.match "a$." "a" == null"#,
+        r#"builtins.match "a$.*" "a" == []"#,
+        r#"builtins.match "(.*)$$" "abc" == ["abc"]"#,
+        r#"builtins.match "a\\$$" "a$" == []"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
 }
 
 #[test]

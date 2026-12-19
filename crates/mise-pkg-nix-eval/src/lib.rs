@@ -70,7 +70,8 @@
 //! (ranges, negation and POSIX named classes), greedy `*`, `+`, `?`, positive
 //! exact counts `{n}` and bounded counts `{min,max}` on single bytes, with a
 //! positive maximum. Nonempty alternatives use declaration order. Anchors
-//! `^` and `$` may appear at branch boundaries. Captures nest up to 16 levels
+//! `^` and `$` are assertions anywhere in a branch, as in Nix: `a$$` matches
+//! `a`, and `a$b` matches nothing. They take no quantifier. Captures nest up to 16 levels
 //! and support `?`, `*` and `+`. A repeated body must consume at least one
 //! byte. Each capture returns its last participating match, including the
 //! empty string, or null when skipped throughout.
