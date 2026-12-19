@@ -144,11 +144,17 @@ impl Client {
     /// No relocation or execution takes place.
     ///
     /// Each object may contain up to 100,000 nodes, nested at most 64 levels.
-    /// Relative links must stay inside their object. Absolute Nix links into
-    /// verified direct dependencies are stored relatively. Targets can be real
+    /// Relative links must stay inside their object, or climb exactly to the
+    /// store directory and continue into a verified direct dependency, like
+    /// glibc-bin's `bin/ld.so -> ../../<glibc>/lib/ld-linux-x86-64.so.2`.
+    /// Absolute Nix links into verified direct dependencies are stored
+    /// relatively, and links into a dependency that are relative already are
+    /// stored with a leading `./` to tell the two apart. Targets can be real
     /// directories, regular files or a single alias to a regular sibling file.
     /// Root symlinks, links through symlinked dependency directories and
     /// targets containing `..` after a named component are unsupported.
+    /// Earlier releases refuse relative links into a dependency, so they
+    /// cannot verify, reuse or collect a store that holds such an object.
     pub fn install<R: Read>(
         &self,
         root: &str,
