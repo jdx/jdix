@@ -179,3 +179,58 @@ fn relocation_signs_in_place_and_reuse_needs_no_codesign() {
     check_reuse(prefix.path(), verified, &report);
     assert_eq!(binary::CODESIGN_RUNS.get(), 0);
 }
+
+#[test]
+fn keeps_the_original_entitlements() {
+    // An original whose entitlements name MARKER, but whose special slot
+    // already hashes the relocated entitlements. Nothing authenticates
+    // the hashes a source carries, so only a comparison with the original
+    // catches relocation changing its entitlements.
+    let dir = tempfile::tempdir().unwrap();
+    let entitlements = dir.path().join("entitlements.plist");
+    fs::write(
+        &entitlements,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.example.path</key><string>{}</string></dict></plist>
+"#,
+            relocated()
+        ),
+    )
+    .unwrap();
+    let image = build(&dir.path().join("built"), "fixture", &[]);
+    let args = [
+        "-f",
+        "-s",
+        "-",
+        "--entitlements",
+        entitlements.to_str().unwrap(),
+    ];
+    assert!(codesign(&image, &args).status.success());
+    let consistent = fs::read(&image).unwrap();
+    // Undo the relocation in the code and in both entitlement blobs.
+    let mut original = consistent.clone();
+    let found: Vec<usize> = memchr::memmem::find_iter(&original, relocated().as_bytes()).collect();
+    assert!(found.len() >= 2);
+    for at in found {
+        original[at..at + MARKER.len()].copy_from_slice(MARKER.as_bytes());
+    }
+    let input = write(&dir.path().join("input"), "fixture", &original);
+    let mut data = original.clone();
+    rewrite(&mut data);
+    // The image alone signs: its hashes match what it carries.
+    assert!(adhoc::resign(&mut data.clone()));
+    // Against the original it does not, and codesign's output is then
+    // checked against the original's entitlements as well.
+    let before = data.clone();
+    assert!(!binary::sign_in_place(&input, &mut data).unwrap());
+    assert_eq!(data, before);
+    let stage = tempfile::tempdir().unwrap();
+    let output = write(&dir.path().join("output"), "fixture", &data);
+    assert!(binary::sign(&input, &output, stage.path()).is_err());
+    // An image whose entitlements relocation left alone signs in place.
+    let mut same = consistent.clone();
+    let input = write(&dir.path().join("same"), "fixture", &consistent);
+    assert!(binary::sign_in_place(&input, &mut same).unwrap());
+}
