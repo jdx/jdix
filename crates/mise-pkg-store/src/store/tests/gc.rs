@@ -63,7 +63,11 @@ fn active_publishers_prevent_snapshots_in_both_layouts() {
         } else {
             cache.client.install(ROOT, &store, fetch).unwrap();
         }
-        assert!(registry.plan(&inventory(&[]), 1, 0).is_err());
+        // With no recorded proof, the object counts as a local output:
+        // kept, and never a candidate.
+        let plan = registry.plan(&inventory(&[]), 1, 0).unwrap();
+        assert!(plan.objects.is_empty());
+        assert!(store.join(NAME).exists());
     }
 }
 
