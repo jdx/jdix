@@ -249,12 +249,14 @@ fn bare_function_name(name: &str) -> bool {
 /// Replace `from` with `to` in Bash code, so that it reads as the literal
 /// text `to` wherever it lands: unquoted, in single quotes, in double
 /// quotes or in `$'…'`. A comment is copied unchanged, since a quote inside
-/// it opens nothing. Here-documents are not tracked.
+/// it opens nothing. Inside `case` … `esac`, a `)` with no open
+/// parenthesis ends a pattern, not the enclosing `$(…)`, as Bash prints
+/// patterns without a leading `(`. Here-documents are not tracked.
 fn place(code: &str, from: &str, to: &str) -> String {
     #[derive(Clone, Copy)]
     enum Context {
-        /// Unquoted, with the depth of open parentheses.
-        Code(u32),
+        /// Unquoted, with the depth of open parentheses and of open `case`s.
+        Code(u32, u32),
         Single,
         Double,
         Ansi,
@@ -269,14 +271,36 @@ fn place(code: &str, from: &str, to: &str) -> String {
         }
         text
     };
-    let mut stack = vec![Context::Code(0)];
+    // Whether text after `out` is in command position, where `case` and
+    // `esac` are reserved words.
+    let command_position = |out: &str| {
+        let text = out.trim_end_matches([' ', '\t']);
+        match text.chars().next_back() {
+            None => true,
+            Some(p) if "\n;&|({".contains(p) => true,
+            Some(_) => matches!(
+                text.rsplit(|c: char| c.is_whitespace() || ";&|(){}".contains(c))
+                    .next(),
+                Some("do" | "then" | "else" | "!")
+            ),
+        }
+    };
+    let keyword = |rest: &str, word: &str| {
+        rest.strip_prefix(word).is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || ";&|)".contains(c))
+        })
+    };
+    let mut stack = vec![Context::Code(0, 0)];
     let mut out = String::with_capacity(code.len());
     let mut rest = code;
     while let Some(c) = rest.chars().next() {
         let at = stack.len() - 1;
         let context = stack[at];
         // `#` starting a word, unquoted, comments out the rest of the line.
-        if matches!(context, Context::Code(_))
+        if matches!(context, Context::Code(..))
             && c == '#'
             && out
                 .chars()
@@ -290,7 +314,7 @@ fn place(code: &str, from: &str, to: &str) -> String {
         }
         if !from.is_empty() && rest.starts_with(from) {
             out += &match context {
-                Context::Code(_) => quote(to),
+                Context::Code(..) => quote(to),
                 // Close the quotes around a quoted word.
                 Context::Single => format!("'{}'", quote(to)),
                 Context::Double => escaped(&['\\', '"', '$', '`']),
@@ -299,27 +323,47 @@ fn place(code: &str, from: &str, to: &str) -> String {
             rest = &rest[from.len()..];
             continue;
         }
+        if let Context::Code(depth, cases) = context
+            && command_position(&out)
+        {
+            if keyword(rest, "case") {
+                stack[at] = Context::Code(depth, cases + 1);
+                out += "case";
+                rest = &rest[4..];
+                continue;
+            }
+            if keyword(rest, "esac") {
+                stack[at] = Context::Code(depth, cases.saturating_sub(1));
+                out += "esac";
+                rest = &rest[4..];
+                continue;
+            }
+        }
         let next = rest[c.len_utf8()..].chars().next();
         let mut take = c.len_utf8();
         match (context, c) {
-            (Context::Code(_) | Context::Double | Context::Ansi, '\\') => {
+            (Context::Code(..) | Context::Double | Context::Ansi, '\\') => {
                 take += next.map_or(0, char::len_utf8);
             }
-            (Context::Code(_) | Context::Double, '$') if next == Some('(') => {
+            (Context::Code(..) | Context::Double, '$') if next == Some('(') => {
                 take += 1;
-                stack.push(Context::Code(0));
+                stack.push(Context::Code(0, 0));
             }
-            (Context::Code(_), '$') if next == Some('\'') => {
+            (Context::Code(..), '$') if next == Some('\'') => {
                 take += 1;
                 stack.push(Context::Ansi);
             }
-            (Context::Code(_), '\'') => stack.push(Context::Single),
-            (Context::Code(_), '"') => stack.push(Context::Double),
-            (Context::Code(depth), '(') => stack[at] = Context::Code(depth + 1),
-            (Context::Code(0), ')') if at > 0 => {
+            (Context::Code(..), '\'') => stack.push(Context::Single),
+            (Context::Code(..), '"') => stack.push(Context::Double),
+            (Context::Code(depth, cases), '(') => stack[at] = Context::Code(depth + 1, cases),
+            // The end of a `case` pattern.
+            (Context::Code(0, 1..), ')') => {}
+            (Context::Code(0, 0), ')') if at > 0 => {
                 stack.pop();
             }
-            (Context::Code(depth), ')') => stack[at] = Context::Code(depth.saturating_sub(1)),
+            (Context::Code(depth, cases), ')') => {
+                stack[at] = Context::Code(depth.saturating_sub(1), cases);
+            }
             (Context::Single | Context::Ansi, '\'') | (Context::Double, '"') => {
                 stack.pop();
             }
@@ -842,6 +886,25 @@ eval \"${shellHook:-}\"
         for (code, expected) in cases {
             assert_eq!(place(code, "/s", to), expected, "{code}");
         }
+        // `case` arms as `declare -f` prints them inside `$(…)`: a pattern's
+        // `)` does not end the substitution.
+        let quoted = r"'/w d/it'\''s'";
+        let unquoted = "x=$(case $1 in a)\n        echo /s/a\n    ;;\n    b | c)\n        \
+                        echo /s/b\n    ;;\nesac; echo /s/c); echo /s";
+        assert_eq!(place(unquoted, "/s", to), unquoted.replace("/s", quoted));
+        assert_eq!(
+            place(
+                "echo \"$(case z in z)\n        echo \"/s\"\n    ;;\nesac) /s\" /s",
+                "/s",
+                to
+            ),
+            format!("echo \"$(case z in z)\n        echo \"{to}\"\n    ;;\nesac) {to}\" {quoted}")
+        );
+        // `case` as an argument opens nothing.
+        assert_eq!(
+            place("$(echo case in; echo /s) /s", "/s", to),
+            format!("$(echo case in; echo {quoted}) {quoted}")
+        );
         assert_eq!(place("echo \"$\"/s", "/s", "$"), "echo \"$\"'$'");
         assert_eq!(place("echo \"/s\"", "/s", "$x\"`"), r#"echo "\$x\"\`""#);
     }
