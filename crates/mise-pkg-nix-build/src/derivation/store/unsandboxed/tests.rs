@@ -144,15 +144,16 @@ fn builds_on_the_host_and_holds_the_output_out_of_the_store() {
         build.display().to_string()
     );
     assert_eq!(fs::read_to_string(path.join("attrs")).unwrap(), "text");
-    // The builder gets its standard streams and the claim's lock, at 3. `ls`
-    // also lists the descriptor it reads /proc/self/fd through.
+    // The builder gets its standard streams, the build directory's lock at 3
+    // and the claim's at 4. `ls` also lists the descriptor it reads
+    // /proc/self/fd through.
     let fds: BTreeSet<u32> = fs::read_to_string(path.join("fds"))
         .unwrap()
         .lines()
         .map(|fd| fd.parse().unwrap())
         .collect();
-    assert!(fds.is_superset(&BTreeSet::from([0, 1, 2, 3])), "{fds:?}");
-    assert!(fds.len() <= 5, "{fds:?}");
+    assert!(fds.is_superset(&BTreeSet::from([0, 1, 2, 3, 4])), "{fds:?}");
+    assert!(fds.len() <= 6, "{fds:?}");
     // The private build directory itself is gone.
     assert!(!build.exists());
 }
@@ -508,4 +509,88 @@ fn an_input_already_in_the_store_stays() {
         .unwrap();
     assert!(fixture.store.join(INPUT).join("bin/tool").exists());
     assert_eq!(fixture.claims(), 0);
+}
+
+#[test]
+fn a_process_that_only_opens_a_claim_is_left_alone() {
+    let setsid = Path::new("/usr/bin/setsid");
+    if !setsid.exists() {
+        eprintln!("skipping: no {}", setsid.display());
+        return;
+    }
+    let fixture = Fixture::new();
+    let pids = fixture.root.join("pids");
+    let marker = fixture
+        .root
+        .join("nix/.mise-pkg-state-store/claims-v1")
+        .join(OUT);
+    // Like a store operation checking claims, this process opens the
+    // claim's marker on its own, outside the builder's group, after closing
+    // every lock the builder passed down. It holds no lock through it.
+    let script = r#"/usr/bin/setsid sh -c 'exec 3>&- 4>&-; exec 9<"$MARKER"; exec sleep 60' &
+echo $! > "$PIDS"
+while ! ls -l /proc/$(cat "$PIDS")/fd 2>/dev/null | grep -q claims-v1; do sleep 0.01; done
+mkdir -p "$out""#;
+    let mut plan = fixture.plan(script);
+    plan.env.insert("PIDS".into(), pids.display().to_string());
+    plan.env
+        .insert("MARKER".into(), marker.display().to_string());
+    plan.execute_unsandboxed_in(&|| fixture.open()).unwrap();
+    let pid: u32 = fs::read_to_string(&pids).unwrap().trim().parse().unwrap();
+    let alive = !dead(pid);
+    let _ = rustix::process::kill_process(Pid::from_raw(pid as i32).unwrap(), Signal::KILL);
+    assert!(alive, "the build killed {pid}, which held no lock");
+}
+
+#[test]
+fn an_interrupted_build_is_cleared_by_the_next_one() {
+    let fixture = Fixture::new();
+    let directory = fixture.builds.join("fixture");
+    // What a killed build leaves: its directory, its lock file, no holder.
+    fs::create_dir_all(directory.join("build/tmp")).unwrap();
+    fs::write(directory.join(LOCK), "").unwrap();
+    fs::write(directory.join("build/partial"), "x").unwrap();
+    let built = fixture.build(r#"mkdir -p "$out""#).unwrap();
+    assert!(built.outputs["out"].object.path.exists());
+    assert!(!directory.join("build").exists());
+    // A finished build keeps no lock file, so it is never taken for one.
+    assert!(!directory.join(LOCK).exists());
+    let error = fixture.build(r#"mkdir -p "$out""#).unwrap_err();
+    assert!(matches!(error, BuildError::Occupied(_)), "{error}");
+}
+
+#[test]
+fn a_build_directory_in_use_is_left_alone() {
+    let fixture = Fixture::new();
+    let directory = fixture.builds.join("fixture");
+    fs::create_dir_all(&directory).unwrap();
+    let held = fs::File::create(directory.join(LOCK)).unwrap();
+    held.try_lock().unwrap();
+    fs::write(directory.join("mine"), "x").unwrap();
+    let error = fixture.build(r#"mkdir -p "$out""#).unwrap_err();
+    assert!(matches!(error, BuildError::Occupied(_)), "{error}");
+    assert!(directory.join("mine").exists());
+    assert_eq!(fixture.claims(), 0);
+    // So is one without a lock file, which no unsandboxed build left.
+    drop(held);
+    fs::remove_file(directory.join(LOCK)).unwrap();
+    let error = fixture.build(r#"mkdir -p "$out""#).unwrap_err();
+    assert!(matches!(error, BuildError::Occupied(_)), "{error}");
+    assert!(directory.join("mine").exists());
+}
+
+#[test]
+fn deep_outputs_copy_with_few_descriptors() {
+    if !crate::test_support::with_descriptor_limit(64) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dir = tmp.path().join("out");
+    for _ in 0..200 {
+        dir.push("d");
+    }
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("f"), "x").unwrap();
+    copy_tree(&tmp.path().join("out"), &tmp.path().join("copy"), 0).unwrap();
+    copy_input(&tmp.path().join("out"), &tmp.path().join("input"), 0).unwrap();
 }
