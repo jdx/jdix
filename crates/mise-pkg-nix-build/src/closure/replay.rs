@@ -1,8 +1,8 @@
 //! Offline reuse of an explicitly authorized local build.
 use super::{Body, Transport, execute::Realization};
 use crate::{
-    AppProgram, BuildCache, BuildError, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild,
-    LocalFlake, PublicGoProxy, ResolvedInstallable, SandboxedProgram,
+    AppProgram, BuildCache, BuildError, ClosurePlan, ClosureReport, DevShellPlan, FetchedOutput,
+    LocalBuild, LocalFlake, PublicGoProxy, ResolvedInstallable, SandboxedProgram,
 };
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -133,6 +133,8 @@ enum Target {
     },
     Package(String),
     Source(String),
+    /// The inputs of the selected development shell.
+    DevShell,
 }
 
 impl Target {
@@ -150,6 +152,7 @@ impl Target {
         match self {
             Self::GoVendor { package, .. } => package,
             Self::Package(name) | Self::Source(name) => name,
+            Self::DevShell => "",
         }
     }
 }
@@ -175,6 +178,55 @@ impl LocalFlake {
             client,
             (store, builds),
             None,
+            fetch,
+        )
+    }
+
+    /// Like [Self::plan_dev_shell], retaining signed metadata and definite
+    /// cache misses so [LocalBuildReceipt::restore_dev_shell] can check the
+    /// same inputs again offline. A fully cached shell is also recorded.
+    /// Inspect [ClosurePlan::builds] and [ClosurePlan::fetches] before
+    /// authorizing [RecordedPlan::realize_dev_shell_trusted_with_downloads].
+    pub fn plan_dev_shell_recorded<R: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<RecordedPlan, BuildError> {
+        RecordedPlan::prepare(
+            self,
+            closure,
+            Target::DevShell,
+            client,
+            directories,
+            None,
+            fetch,
+        )
+    }
+
+    /// Like [Self::plan_dev_shell_recorded], also supplying the trees
+    /// `fetches` fetched while evaluating `closure`. Restore the receipt with
+    /// [LocalBuildReceipt::restore_dev_shell_with_fetches] and the same trees.
+    pub fn plan_dev_shell_recorded_with_fetches<R: Read, F, T: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        fetches: &crate::LockedFetches<'_, F>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<RecordedPlan, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(closure)?;
+        RecordedPlan::prepare(
+            self,
+            closure,
+            Target::DevShell,
+            client,
+            directories,
+            (!fetched.is_empty()).then_some(Extra::Sources(&fetched)),
             fetch,
         )
     }
@@ -278,15 +330,19 @@ impl RecordedPlan {
                 for (path, nar) in fetched {
                     sources.entry(path.clone()).or_insert(nar);
                 }
-                ClosurePlan::with_sources(
-                    closure,
-                    Some(output),
-                    client,
-                    directories.0,
-                    directories.1,
-                    &sources,
-                    fetch,
-                )?
+                if target == Target::DevShell {
+                    ClosurePlan::for_dev_shell(closure, client, directories, &sources, fetch)?
+                } else {
+                    ClosurePlan::with_sources(
+                        closure,
+                        Some(output),
+                        client,
+                        directories.0,
+                        directories.1,
+                        &sources,
+                        fetch,
+                    )?
+                }
             }
             Some(Extra::Go(proxy)) => root.plan_with_public_go_proxy(
                 closure,
@@ -296,6 +352,9 @@ impl RecordedPlan {
                 proxy,
                 fetch,
             )?,
+            None if target == Target::DevShell => {
+                root.plan_dev_shell(closure, client, directories, fetch)?
+            }
             None if matches!(target, Target::GoVendor { .. }) => {
                 target.plan_with_vendor(root, closure, client, directories, fetch)?
             }
@@ -447,6 +506,27 @@ impl RecordedPlan {
         Ok((package, receipt))
     }
 
+    /// Fetch and build a plan from [LocalFlake::plan_dev_shell_recorded] as
+    /// [ClosurePlan::execute_dev_shell_trusted] does, with fresh private
+    /// build state, and plan the shell over the result. This authorizes every
+    /// builder and the planned fixed-output downloads, under
+    /// [Self::execute_trusted_with_downloads]'s transport policy. Neither
+    /// stdenv setup nor the command runs here. Publish the receipt only after
+    /// success and keep the private store and builds immutable while in use.
+    pub fn realize_dev_shell_trusted_with_downloads<R: Read>(
+        self,
+        closure: &FlakeClosure,
+        upstream: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<(DevShellPlan, LocalBuildReceipt), BuildError> {
+        if self.inputs.target != Target::DevShell || closure.drv_path != self.inputs.drv {
+            return Err(Invalid("expected the planned development shell".into()));
+        }
+        let mut cache = BuildCache::recording();
+        let result = self.plan.realize(&mut cache, upstream)?;
+        let shell = DevShellPlan::new(closure, &result.closure)?;
+        Ok((shell, Self::receipt(self.inputs, cache, result.fetched)))
+    }
+
     /// Capture a trusted producer's original file or directory as in
     /// [ClosurePlan::execute_source_trusted]. Authorize all builders in
     /// [Self::plan] first. Refuses downloads before any builder starts.
@@ -509,7 +589,8 @@ fn no_upstream(_: &str) -> io::Result<io::Empty> {
 }
 
 impl LocalBuildReceipt {
-    /// Original, logical store path of the exact selected output.
+    /// Original, logical store path of the exact selected output. Empty for
+    /// a development shell, which selects no output of its own.
     pub fn store_path(&self) -> &str {
         &self.0.inputs.store_path
     }
@@ -625,6 +706,44 @@ impl LocalBuildReceipt {
         Ok(LocalPackage::new(plan, result, &self.0.inputs))
     }
 
+    /// Recheck a development shell recorded by
+    /// [RecordedPlan::realize_dev_shell_trusted_with_downloads] against the
+    /// independently authenticated snapshot, closure and cache keys, then plan
+    /// the shell again. As in [Self::replay], keep the same private store and
+    /// builds exclusively held and immutable. No builder or download runs.
+    pub fn restore_dev_shell(
+        &self,
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+    ) -> Result<DevShellPlan, BuildError> {
+        let (_, result) =
+            self.restore(root, closure, Target::DevShell, client, directories, None)?;
+        DevShellPlan::new(closure, &result.closure)
+    }
+
+    /// Like [Self::restore_dev_shell], for a shell recorded by
+    /// [LocalFlake::plan_dev_shell_recorded_with_fetches]. Supply the same
+    /// fetched trees, for example from the offline source cache.
+    pub fn restore_dev_shell_with_fetches<F, T: Read>(
+        &self,
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        fetches: &crate::LockedFetches<'_, F>,
+    ) -> Result<DevShellPlan, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(closure)?;
+        let extra = (!fetched.is_empty()).then_some(Extra::Sources(&fetched));
+        let (_, result) =
+            self.restore(root, closure, Target::DevShell, client, directories, extra)?;
+        DevShellPlan::new(closure, &result.closure)
+    }
+
     /// Recheck the exact producer output against the independently trusted
     /// snapshot, graph and cache keys. As in [Self::replay], retain the raw
     /// private trees exclusively. No builder, download or relocation runs.
@@ -662,16 +781,20 @@ impl LocalBuildReceipt {
             Some(Extra::Git(trees)) => trees.binding,
             _ => None,
         };
+        // A development shell has no selected output, only its derivation.
+        let selected = match target {
+            Target::DevShell => Some(&inputs.store_path).filter(|path| path.is_empty()),
+            _ => closure
+                .derivations
+                .get(&closure.drv_path)
+                .and_then(|d| d.outputs.get(output)),
+        };
         if git != inputs.git
             || target != inputs.target
             || root.nar_hash() != inputs.snapshot
             || closure.attribute != inputs.attribute
             || closure.drv_path != inputs.drv
-            || closure
-                .derivations
-                .get(&closure.drv_path)
-                .and_then(|d| d.outputs.get(output))
-                != Some(&inputs.store_path)
+            || selected != Some(&inputs.store_path)
         {
             return Err(Invalid("local receipt selection mismatch".into()));
         }
@@ -687,7 +810,21 @@ impl LocalBuildReceipt {
             return Err(Invalid("changed local receipt inputs".into()));
         }
         let plan = recorded.plan;
-        let (objects, built) = if let Some(graph) = &plan.graph {
+        let (objects, built) = if let Some(roots) = &plan.shell_inputs {
+            match &plan.graph {
+                Some(graph) => {
+                    let (outputs, built) = graph.replay_each(&self.0.built, &self.0.fetched)?;
+                    (
+                        plan.shell_closure(roots, outputs.iter().flat_map(|o| o.values()))?,
+                        built,
+                    )
+                }
+                None if self.0.built.is_empty() && self.0.fetched.is_empty() => {
+                    (plan.shell_closure(roots, [])?, Vec::new())
+                }
+                None => return Err(Invalid("unexpected local outputs for cached shell".into())),
+            }
+        } else if let Some(graph) = &plan.graph {
             let (mut outputs, built) = graph.replay(&self.0.built, &self.0.fetched)?;
             let root = outputs
                 .remove(output)

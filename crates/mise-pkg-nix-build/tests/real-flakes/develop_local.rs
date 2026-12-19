@@ -1,0 +1,147 @@
+//! Realize one dev shell's inputs with local builds (Linux only): what the
+//! mirror of cache.nixos.org lacks is fetched or built in Bubblewrap, then a
+//! command runs in the shell, and the receipt restores it offline. Unlike
+//! `develop`, which only stages from the cache, this measures what local
+//! builds add.
+use super::realize::{CACHE, Mirror, plan_json, private_dir};
+use super::{DirCache, git_snapshot, installable, offline};
+use mise_pkg_nix_build::{BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches};
+use mise_pkg_store::Client;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::Instant;
+
+/// Run a fixed command in the development shell with the sandbox /bin/sh,
+/// which every shell has: stdenv setup, no hook,
+/// no project files, no network.
+fn smoke_shell(plan: &DevShellPlan) -> Value {
+    match plan.run_trusted(&["/bin/sh", "-c", "echo dev-shell-ok"]) {
+        Ok(output) if output.status.success() && output.stdout.starts_with(b"dev-shell-ok") => {
+            json!({"status": "ok"})
+        }
+        Ok(output) => {
+            let stderr = &output.stderr[output.stderr.len().saturating_sub(600)..];
+            let tail = String::from_utf8_lossy(stderr);
+            json!({"status": "error", "error": format!("{}: {tail}", output.status)})
+        }
+        Err(err) => json!({"status": "error", "error": err.to_string()}),
+    }
+}
+
+/// `develop-local` takes the arguments of `realize`, for a shell selection.
+/// `before` stages the inputs from the cache alone, as `mise flake develop`
+/// did. `cold` plans and realizes them with local builds into empty
+/// directories and runs a command in the shell. `warm` restores the same
+/// inputs from the receipt, offline, and runs the command again.
+pub fn develop(args: &[String]) -> Value {
+    let [nars, mirror, mode, work, system, kind, name, git @ ..] = args else {
+        panic!(
+            "develop-local <nars> <mirror> <online|offline> <work> <system> <kind> <name> <project> <tracked> <rev> <lastModified>"
+        )
+    };
+    let nars = DirCache(nars.into());
+    let root = match git_snapshot(git) {
+        Ok(root) => root,
+        Err(err) => return super::error_json("snapshot", &err),
+    };
+    let inputs = match root.fetch_with(&nars, offline) {
+        Ok(inputs) => inputs,
+        Err(err) => return super::error_json("inputs", &err),
+    };
+    let fetches = LockedFetches::new(&nars, LockedFetchPolicy::default(), offline);
+    let resolved = match root.resolve_installable_with_fetches(
+        &inputs,
+        system,
+        installable(kind, name),
+        &fetches,
+    ) {
+        Ok(resolved) => resolved,
+        Err(err) => return super::error_json("eval", &err),
+    };
+    let closure = resolved.closure;
+    let mut mirror = Mirror {
+        dir: mirror.into(),
+        online: mode == "online",
+        requests: 0,
+        downloads: 0,
+    };
+    let work = Path::new(work);
+    let client = Client::default();
+    let dir = |name: &str| private_dir(&work.join(name));
+
+    let start = Instant::now();
+    let before = match dir("s0").map_err(BuildError::from).and_then(|store| {
+        root.dev_shell_recorded(&closure, &client, &store, |key| {
+            mirror.get("cache", key, &format!("{CACHE}{key}"))
+        })
+    }) {
+        Ok(_) => json!({"status": "ok", "seconds": start.elapsed().as_secs_f64()}),
+        Err(err) => json!({
+            "status": "error",
+            "error": err.to_string(),
+            "seconds": start.elapsed().as_secs_f64(),
+        }),
+    };
+
+    let (store, builds) = match (dir("s"), dir("b")) {
+        (Ok(store), Ok(builds)) => (store, builds),
+        (Err(err), _) | (_, Err(err)) => return super::error_json("directories", &err),
+    };
+    let start = Instant::now();
+    let planned = match root.plan_dev_shell_recorded_with_fetches(&closure, &client, (&store, &builds), &fetches, |key| {
+        mirror.get("cache", key, &format!("{CACHE}{key}"))
+    }) {
+        Ok(planned) => planned,
+        Err(err) => {
+            let mut value = super::error_json("plan", &err);
+            value["before"] = before;
+            value["drv_path"] = json!(closure.drv_path);
+            return value;
+        }
+    };
+    let plan_seconds = start.elapsed().as_secs_f64();
+    let summary = plan_json(planned.plan());
+    let realized =
+        planned.realize_dev_shell_trusted_with_downloads(&closure, |url| {
+            mirror.get("upstream", url, url)
+        });
+    let realize_seconds = start.elapsed().as_secs_f64();
+    let (shell, receipt) = match realized {
+        Ok(result) => result,
+        Err(err) => {
+            return json!({
+                "status": "error",
+                "stage": "realize",
+                "error": err.to_string(),
+                "before": before,
+                "drv_path": closure.drv_path,
+                "plan": summary,
+                "plan_seconds": plan_seconds,
+                "seconds": realize_seconds,
+            });
+        }
+    };
+    let cold_smoke = smoke_shell(&shell);
+    let start = Instant::now();
+    let warm = receipt
+        .restore_dev_shell_with_fetches(&root, &closure, &client, (&store, &builds), &fetches)
+        .map(|shell| (start.elapsed().as_secs_f64(), smoke_shell(&shell)));
+    let warm = match warm {
+        Ok((seconds, smoke)) => json!({"status": "ok", "seconds": seconds, "smoke": smoke}),
+        Err(err) => json!({"status": "error", "error": err.to_string()}),
+    };
+    let ok = cold_smoke["status"] == "ok" && warm["status"] == "ok" && warm["smoke"]["status"] == "ok";
+    json!({
+        "status": if ok { "ok" } else { "error" },
+        "stage": "develop-local",
+        "before": before,
+        "drv_path": closure.drv_path,
+        "plan": summary,
+        "plan_seconds": plan_seconds,
+        "seconds": realize_seconds,
+        "smoke": cold_smoke,
+        "warm": warm,
+        "mirror_requests": mirror.requests,
+        "mirror_downloads": mirror.downloads,
+    })
+}

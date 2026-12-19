@@ -4,7 +4,7 @@ use mise_pkg_nix_eval::verified::FlakeClosure;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::{fs, io, process::Command};
 
-fn package(message: &str) -> (LocalFlake, FlakeClosure) {
+pub(super) fn package(message: &str) -> (LocalFlake, FlakeClosure) {
     let system = format!("{}-linux", std::env::consts::ARCH);
     let flake = r#"{
       outputs = { self }:

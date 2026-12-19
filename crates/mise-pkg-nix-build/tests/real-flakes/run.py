@@ -7,7 +7,8 @@ evaluators run in Bubblewrap with no network, an empty home and no
 credentials. On macOS only the native side runs, under Seatbelt, against the
 official rows a Linux run recorded (`--recorded-nix`). Comparing builds and
 runs nothing from a project, except the derivations that `--ifd` builds for
-import from derivation; `--realize` and `--develop` do, sandboxed.
+import from derivation; `--realize`, `--develop` and `--develop-local` do,
+sandboxed.
 """
 
 import argparse
@@ -1045,9 +1046,14 @@ REALIZE_TIMEOUT = 3600
 SHORT_ROOT = Path(os.environ.get("REAL_FLAKES_WORK", Path.home() / ".cache" / "rf"))
 
 
-def realize_project(data, results, binary, row, system, develop=False):
+# Work and lock directory suffix per tool subcommand.
+SUFFIX = {"realize": "", "develop": "d", "develop-local": "l"}
+
+
+def realize_project(data, results, binary, row, system, command="realize"):
     """Realize the package selection through ClosurePlan, or with `develop`
-    stage the dev shell and run a command in it. `online` fills the mirror
+    stage the dev shell and run a command in it, or with `develop-local`
+    build what the cache lacks first. `online` fills the mirror
     of cache.nixos.org and upstream fixed-output sources and may run local
     builds. The cold and warm runs then use only the mirror: any key it
     lacks fails closed without a network request."""
@@ -1062,7 +1068,7 @@ def realize_project(data, results, binary, row, system, develop=False):
     # another invocation for the same project would remove.
     SHORT_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(SHORT_ROOT, 0o700)
-    with open(SHORT_ROOT / f"{pid}{'d' if develop else ''}.lock", "w") as lock:
+    with open(SHORT_ROOT / f"{pid}{SUFFIX[command]}.lock", "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -1070,7 +1076,7 @@ def realize_project(data, results, binary, row, system, develop=False):
         # Publication happens after the lock is released, so a later owner
         # may publish first. Its newer result must win.
         result["started"] = time.time()
-        return realize_locked(data, binary, row, project, rev, last_modified, out, result, system, develop)
+        return realize_locked(data, binary, row, project, rev, last_modified, out, result, system, command)
 
 
 def disk_mib(work):
@@ -1084,18 +1090,18 @@ def disk_mib(work):
     return usage
 
 
-def realize_locked(data, binary, row, project, rev, last_modified, out, result, system, develop):
+def realize_locked(data, binary, row, project, rev, last_modified, out, result, system, command):
     pid = row["id"]
-    command, tag = ("develop", "develop") if develop else ("realize", "realize")
+    tag = command
     for mode in ("online", "offline"):
         # Relocation needs a private prefix shorter than every store path
         # in the closure, so realize under a short root.
-        work = SHORT_ROOT / f"{pid}{'d' if develop else ''}{mode[:2]}"
+        work = SHORT_ROOT / f"{pid}{SUFFIX[command]}{mode[:2]}"
         if work.exists():
             subprocess.run(["chmod", "-R", "u+w", work], check=False)
             shutil.rmtree(work)
         work.mkdir(mode=0o700)
-        selection = [row["name"]] if develop else [row["kind"], row["name"]]
+        selection = [row["name"]] if command == "develop" else [row["kind"], row["name"]]
         cmd = [str(binary), command, str(data / "nars"), str(data / "mirror"), mode, str(work), system,
                *selection, str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified]
         start = time.monotonic()
@@ -1126,7 +1132,7 @@ def realize_locked(data, binary, row, project, rev, last_modified, out, result, 
         if value.get("status") != "ok":
             break
     offline = result.get("offline", {})
-    if offline.get("status") == "ok" and not develop:
+    if offline.get("status") == "ok" and command == "realize":
         result["smoke"] = smoke(offline, row)
     return result
 
@@ -1243,6 +1249,8 @@ def main():
                         help="realize one matching package per project instead of comparing")
     parser.add_argument("--develop", action="store_true",
                         help="stage each matching dev shell from the cache and run a command in it")
+    parser.add_argument("--develop-local", action="store_true",
+                        help="as --develop, but fetch or build what the cache lacks first (Linux only)")
     parser.add_argument("--fetch", action="store_true",
                         help="compare with the network, so both sides can fetch and cache "
                              "sources that evaluation locks itself")
@@ -1250,11 +1258,13 @@ def main():
                         help="allow import from derivation on both sides: substitution from "
                              "cache.nixos.org, then local builds (see README)")
     args = parser.parse_args()
-    if args.ifd and (platform.system() != "Linux" or args.fetch or args.realize or args.develop or args.recorded_nix):
+    if args.ifd and (platform.system() != "Linux" or args.fetch or args.realize or args.develop
+                     or args.develop_local or args.recorded_nix):
         # `--fetch` shares the network, and Nix's IFD builds run unsandboxed.
-        # `--realize` and `--develop` evaluate without import from derivation.
-        parser.error("--ifd runs on Linux only, and not with --fetch, --realize, --develop "
-                     "or --recorded-nix")
+        # `--realize`, `--develop` and `--develop-local` evaluate without
+        # import from derivation.
+        parser.error("--ifd runs on Linux only, and not with --fetch, --realize, --develop, "
+                     "--develop-local or --recorded-nix")
     # Every command's cleanup looks up its process groups.
     if not shutil.which("ps"):
         sys.exit("ps is required to stop each command's process groups")
@@ -1263,6 +1273,8 @@ def main():
         signal.signal(sig, interrupt)
     if DARWIN and args.fetch:
         parser.error("--fetch compares with official Nix, which runs on Linux only")
+    if DARWIN and args.develop_local:
+        parser.error("--develop-local needs Linux local builds")
     data = args.data.resolve()
     # IFD rows go apart: `--realize` evaluates without import from derivation.
     results = data / (args.results or ("results-ifd" if args.ifd else "results"))
@@ -1277,19 +1289,25 @@ def main():
     if args.only:
         cohort = [row for row in cohort if row[0] in args.only]
     ids = {c[0] for c in cohort}
-    if args.realize or args.develop:
+    command = "develop-local" if args.develop_local else "develop" if args.develop else \
+        "realize" if args.realize else None
+    if command:
         compared = json.loads((results / "results.json").read_text())
         # A matching package, else a matching app, realized as compared:
         # an app keeps its own selection and program.
-        chosen = chosen_rows(compared, ids, ["shell"] if args.develop else ["package", "app"])
-        realized_file = results / ("develop.json" if args.develop else "realize.json")
+        shells = command != "realize"
+        chosen = chosen_rows(compared, ids, ["shell"] if shells else ["package", "app"])
+        realized_file = results / f"{command}.json"
         with interruptible(args.jobs) as pool:
-            for result in pool.map(lambda r: realize_project(data, results, binary, r, args.system, args.develop),
+            for result in pool.map(lambda r: realize_project(data, results, binary, r, args.system, command),
                                    chosen.values()):
-                runs = result.get("offline", {}).get("runs", [])
+                last = result.get("offline") or result.get("online", {})
+                runs = last.get("runs", [])
                 print(result["id"], result["project"], result.get("online", {}).get("status"),
                       result.get("offline", {}).get("status"), [r.get("seconds") for r in runs],
-                      result.get("smoke", {}).get("status"), file=sys.stderr, flush=True)
+                      result.get("smoke", {}).get("status"), last.get("plan", {}).get("builds"),
+                      last.get("seconds"), last.get("warm", {}).get("seconds"),
+                      file=sys.stderr, flush=True)
                 # Another invocation owns that project and publishes it.
                 if not result.get("busy"):
                     publish(realized_file, result)

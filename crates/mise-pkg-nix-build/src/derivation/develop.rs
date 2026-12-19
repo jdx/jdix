@@ -104,6 +104,17 @@ pub struct DevShellPlan {
     command_hook: Option<String>,
 }
 
+/// A shell configuration that passed [DevShellPlan::preflight].
+struct Checked {
+    shell: String,
+    drv: Derivation,
+    /// The shell's output path, which Linux rewrites to /build/out here.
+    /// macOS rewrites it at execution, once the work directory is known.
+    #[cfg(target_os = "linux")]
+    out: String,
+    bindings: BTreeMap<Input, String>,
+}
+
 impl DevShellPlan {
     /// Maximum number of non-root files, directories and links combined
     /// in a development snapshot. Hosts can check this before staging inputs.
@@ -116,55 +127,13 @@ impl DevShellPlan {
     /// shell hook and shell control variables cannot use file transport.
     /// Extra objects are not mounted. No shell output, package build or host Nix is needed.
     pub fn new(closure: &FlakeClosure, objects: &[LocalObject]) -> Result<Self, BuildError> {
-        let shell = crate::closure::dev_shell(closure)?;
-        let name = closure
-            .drv_path
-            .strip_prefix(STORE)
-            .ok_or_else(|| Invalid("expected a store derivation".into()))?;
-        let root = &closure.derivations[&closure.drv_path];
-        let drv: Derivation = serde_json::from_value(root.json.clone())?;
-        // A structured shell can supply hooks and startup settings through
-        // .attrs.sh, outside the environment checks below. Never source it.
-        if drv.structured_attrs.is_some() {
-            return Err(Unsupported(
-                "structured development shell attributes".into(),
-            ));
-        }
-        #[cfg(target_os = "macos")]
-        let out = drv.validate_without_build_files(name)?;
-        #[cfg(target_os = "linux")]
-        let out = {
-            drv.validate(name)?;
-            drv.single_out()?
-        };
-        if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
-            return Err(Invalid(format!("inconsistent shell output {out}")));
-        }
-        for key in drv.env.keys() {
-            if matches!(key.as_str(), "BASH_ENV" | "ENV" | "SHELLOPTS" | "BASHOPTS")
-                || key.starts_with("BASH_FUNC_")
-            {
-                return Err(Unsupported(format!("shell startup variable {key}")));
-            }
-        }
-        let mut bindings = BTreeMap::new();
-        for edge in drv.inputs.required()? {
-            let path = match &edge {
-                Input::Source(src) => {
-                    let path = format!("{STORE}{src}");
-                    if !closure.sources.contains(&path) {
-                        return Err(Invalid(format!("undeclared shell source {path}")));
-                    }
-                    path
-                }
-                Input::Output { drv, output } => closure.derivations[&format!("{STORE}{drv}")]
-                    .outputs
-                    .get(output)
-                    .ok_or_else(|| Invalid(format!("missing shell input {drv}:{output}")))?
-                    .clone(),
-            };
-            bindings.insert(edge, path);
-        }
+        let Checked {
+            shell,
+            drv,
+            #[cfg(target_os = "linux")]
+            out,
+            bindings,
+        } = Self::checked(closure)?;
         let pool = Pool::new(objects)?;
         let sandbox_paths = BTreeMap::from([("/bin/sh".into(), shell.clone())]);
         check_sandbox_paths(&sandbox_paths, &pool)?;
@@ -219,6 +188,108 @@ impl DevShellPlan {
             command_hook: plan.env.remove("shellHook"),
             plan,
             hook,
+        })
+    }
+
+    /// Check everything about the shell that needs no store objects, so a
+    /// planner can reject it before any of its inputs are fetched or built.
+    pub(crate) fn preflight(closure: &FlakeClosure) -> Result<(), BuildError> {
+        let Checked { drv, .. } = Self::checked(closure)?;
+        // Before anything is built, the builder must also be a store object
+        // the graph declares, and no value may hold NUL. Staging, here and
+        // in cache-only callers, checks the builder against the realized
+        // runtime closure instead, which a planner only knows afterwards.
+        let declared = |name: &str| {
+            closure
+                .derivations
+                .values()
+                .flat_map(|node| node.outputs.values())
+                .chain(&closure.sources)
+                .any(|path| path.strip_prefix(STORE) == Some(name))
+        };
+        super::store::check_references(&drv, declared)
+    }
+
+    /// [Self::preflight], returning the stdenv shell, the parsed shell
+    /// derivation with its output, and the store path of each input.
+    fn checked(closure: &FlakeClosure) -> Result<Checked, BuildError> {
+        let shell = crate::closure::dev_shell(closure)?;
+        // The shell is mounted as /bin/sh, so its path takes the sandbox
+        // path rules: no empty, `.` or `..` component below the store name.
+        super::store::check_sandbox_source(&shell)?;
+        let name = closure
+            .drv_path
+            .strip_prefix(STORE)
+            .ok_or_else(|| Invalid("expected a store derivation".into()))?;
+        let root = &closure.derivations[&closure.drv_path];
+        let drv: Derivation = serde_json::from_value(root.json.clone())?;
+        // A structured shell can supply hooks and startup settings through
+        // .attrs.sh, outside the environment checks below. Never source it.
+        if drv.structured_attrs.is_some() {
+            return Err(Unsupported(
+                "structured development shell attributes".into(),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        let out = drv.validate_without_build_files(name)?;
+        #[cfg(target_os = "linux")]
+        let out = {
+            drv.validate(name)?;
+            drv.single_out()?
+        };
+        if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
+            return Err(Invalid(format!("inconsistent shell output {out}")));
+        }
+        for key in drv.env.keys() {
+            if matches!(key.as_str(), "BASH_ENV" | "ENV" | "SHELLOPTS" | "BASHOPTS")
+                || key.starts_with("BASH_FUNC_")
+            {
+                return Err(Unsupported(format!("shell startup variable {key}")));
+            }
+        }
+        // Never let passAsFile turn the withheld hook into a readable
+        // shellHookPath, or replace a required setup binding by a file.
+        let pass_as_file: Vec<_> = drv
+            .env
+            .get("passAsFile")
+            .into_iter()
+            .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
+            .collect();
+        for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
+            if drv.env.contains_key(key) && pass_as_file.contains(&key) {
+                return Err(Unsupported(format!("passAsFile for {key}")));
+            }
+        }
+        let mut bindings = BTreeMap::new();
+        for edge in drv.inputs.required()? {
+            let path = match &edge {
+                Input::Source(src) => {
+                    let path = format!("{STORE}{src}");
+                    if !closure.sources.contains(&path) {
+                        return Err(Invalid(format!("undeclared shell source {path}")));
+                    }
+                    path
+                }
+                Input::Output { drv, output } => closure.derivations[&format!("{STORE}{drv}")]
+                    .outputs
+                    .get(output)
+                    .ok_or_else(|| Invalid(format!("missing shell input {drv}:{output}")))?
+                    .clone(),
+            };
+            bindings.insert(edge, path);
+        }
+        if !bindings
+            .values()
+            .any(|path| Some(path) == drv.env.get("stdenv"))
+        {
+            return Err(Invalid("stdenv is not a direct input".into()));
+        }
+        Ok(Checked {
+            #[cfg(target_os = "linux")]
+            out: out.to_string(),
+            shell,
+            drv,
+            bindings,
         })
     }
 

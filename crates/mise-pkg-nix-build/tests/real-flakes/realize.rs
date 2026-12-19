@@ -4,7 +4,8 @@
 //! key the mirror lacks.
 use super::{DirCache, git_snapshot, hex, installable, offline};
 use mise_pkg_nix_build::{
-    BuildCache, BuildError, ClosurePlan, LocalFlake, LockedFetchPolicy, LockedFetches, Request,
+    BuildCache, BuildError, ClosurePlan, LocalFlake, LockedFetchPolicy,
+    LockedFetches, Request,
 };
 use mise_pkg_store::Client;
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-const CACHE: &str = "https://cache.nixos.org/";
+pub(crate) const CACHE: &str = "https://cache.nixos.org/";
 
 pub(crate) struct Mirror {
     pub(crate) dir: PathBuf,
@@ -129,7 +130,7 @@ pub(crate) fn private_dir(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize()
 }
 
-fn plan_json(plan: &ClosurePlan) -> Value {
+pub(crate) fn plan_json(plan: &ClosurePlan) -> Value {
     json!({
         "output": plan.output(),
         "store_path": plan.store_path(),
