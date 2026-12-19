@@ -12,14 +12,14 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 libfuzzer-sys = "0.4"
 mise-pkg-conda = { path = "../crates/mise-pkg-conda", features = ["fuzzing"] }
 mise-pkg-index = { path = "../crates/mise-pkg-index" }
 mise-pkg-nix-eval = { path = "../crates/mise-pkg-nix-eval" }
 mise-pkg-relocate = { path = "../crates/mise-pkg-relocate", features = ["fuzzing"] }
 mise-pkg-store = { path = "../crates/mise-pkg-store" }
-sha2 = "0.10"
+sha2 = "0.11"
 
 [workspace]
 members = ["."]
