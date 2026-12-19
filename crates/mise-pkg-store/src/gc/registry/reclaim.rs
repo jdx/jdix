@@ -59,6 +59,9 @@ fn check_directory(directory: &File, path: &Path) -> io::Result<()> {
 
 impl Registry {
     /// Reclaim at most `limit` objects from one dedicated regular signed store.
+    /// A local output, an entry with no recorded proof, is never removed, and
+    /// keeps every object its files or links name: see
+    /// [crate::gc::RootKind::Local].
     /// Zero only finishes interrupted cleanup and observes grace. Under one
     /// lock it authenticates the journal of any interrupted cleanup, then
     /// rechecks the signed metadata, reference graph and root metadata of

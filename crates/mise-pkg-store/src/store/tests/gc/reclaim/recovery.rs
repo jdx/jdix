@@ -97,9 +97,10 @@ fn committed_cleanup_survives_an_incomplete_live_inventory() -> io::Result<()> {
     let store = interrupted(tmp.path(), "renamed")?;
     let registry = Registry::open(&store)?;
     let cache = package();
+    // An entry GC cannot account for: neither an object nor a local
+    // output.
     let live = store.join(DEP.strip_prefix(PREFIX).unwrap());
-    fs::write(&live, "unrecorded")?;
-    fs::set_permissions(&live, fs::Permissions::from_mode(0o444))?;
+    symlink("unrecorded", &live)?;
     // Observation still fails closed. Only the prior commit can complete.
     assert!(
         registry
@@ -108,7 +109,7 @@ fn committed_cleanup_survives_an_incomplete_live_inventory() -> io::Result<()> {
     );
     assert!(!store.join(RECORD).parent().unwrap().try_exists()?);
     assert!(!store.join(TRASH).try_exists()?);
-    assert_eq!(fs::read(live)?, b"unrecorded");
+    assert_eq!(fs::read_link(live)?, Path::new("unrecorded"));
     Ok(())
 }
 
