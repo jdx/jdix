@@ -347,6 +347,23 @@ impl CopyState {
                 INPUT_LIMIT >> 20
             )));
         }
+        // A dump's strings and instructions need the whole-file walk, which
+        // reads zsh's tokens back as text and keeps instructions. The
+        // stream sees only literal references, so look for tokenized ones.
+        let wordcode = binary::zsh::is_wordcode(&magic);
+        let too_large = || {
+            unsupported(format!(
+                "zsh wordcode with store references exceeds the {} MiB file limit",
+                INPUT_LIMIT >> 20
+            ))
+        };
+        if wordcode
+            && binary::zsh::tokenized_reference(size, |at, buffer| {
+                std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), buffer, at)
+            })?
+        {
+            return Err(too_large());
+        }
         // From the original bytes, which the rename could make look like one.
         let archive = binary::checksummed_archive(size, |at, buffer| {
             std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), buffer, at)
@@ -361,13 +378,8 @@ impl CopyState {
             if let Some(kind) = archive {
                 return Err(binary::stale_archive(kind));
             }
-            // A dump's strings and instructions need the whole-file walk,
-            // which reads zsh's tokens back as text and keeps instructions.
-            if binary::zsh::is_wordcode(&magic) {
-                return Err(unsupported(format!(
-                    "zsh wordcode with store references exceeds the {} MiB file limit",
-                    INPUT_LIMIT >> 20
-                )));
+            if wordcode {
+                return Err(too_large());
             }
             binary::count_renamed(&renamed.head, || renamed.text, &mut self.report)?;
         }
@@ -887,14 +899,10 @@ fn copy_node(
                 false
             })
         } else {
-            binary::rewrite(&mut data, paths, &mut state.report).and_then(|sign| {
-                if binary::checked_python_bytecode(&data)
-                    && let Some(py) = cache_source(input, depth, paths)?
-                    && binary::python_source_hash(&mut data, &read_file(&py, INPUT_LIMIT)?, paths)?
-                {
-                    state.report.python_source_hashes_changed += 1;
-                }
-                Ok(sign)
+            binary::rewrite_file(&mut data, paths, &mut state.report, || {
+                cache_source(input, depth, paths)?
+                    .map(|py| read_file(&py, INPUT_LIMIT))
+                    .transpose()
             })
         }
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;

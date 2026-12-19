@@ -13,22 +13,78 @@ use object::{LittleEndian, elf, macho};
 use std::io;
 use std::path::Path;
 
-/// Returns true when the changed file must be signed before publication.
+/// Rewrites one file read whole. Returns true when the changed file must
+/// be signed before publication.
 pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
-    if paths.renames_store() {
-        return rename_store(bytes, paths, report);
+    rewrite_file(bytes, paths, report, || Ok(None))
+}
+
+/// [rewrite], then record the relocated hash of a checked CPython cache's
+/// source, which `python_source` reads when needed.
+///
+/// A ZIP or tar archive's checksums cover the bytes a rewrite changes, so a
+/// file that is also one is refused if anything changed, whatever its
+/// leading bytes made of it. The kind comes from the original bytes, which
+/// a rewrite could make look like an archive.
+pub(crate) fn rewrite_file(
+    bytes: &mut [u8],
+    paths: &Paths,
+    report: &mut Report,
+    python_source: impl FnOnce() -> io::Result<Option<Vec<u8>>>,
+) -> io::Result<bool> {
+    let archive = archive_in(bytes)?;
+    let Rewritten { mut changed, sign } = if paths.renames_store() {
+        rename_store(bytes, paths, report)?
+    } else {
+        relocate(bytes, paths, report)?
+    };
+    if checked_python_bytecode(bytes)
+        && let Some(source) = python_source()?
+        && python_source_hash(bytes, &source, paths)?
+    {
+        report.python_source_hashes_changed += 1;
+        changed = true;
     }
-    if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
-        if archive::rewrite(bytes, paths)? {
-            report.archives_changed += 1;
+    if let (true, Some(kind)) = (changed, archive) {
+        return Err(stale_archive(kind));
+    }
+    Ok(sign)
+}
+
+/// What a rewrite did to a file.
+#[derive(Clone, Copy, Default)]
+struct Rewritten {
+    changed: bool,
+    /// The file is a changed Mach-O image, to be signed before publication.
+    sign: bool,
+}
+
+impl Rewritten {
+    const UNCHANGED: Self = Self {
+        changed: false,
+        sign: false,
+    };
+
+    fn changed(changed: bool) -> Self {
+        Self {
+            changed,
+            sign: false,
         }
-        return Ok(false);
+    }
+}
+
+/// Rewrite references to the closure into the prefix's aliases.
+fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Rewritten> {
+    if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
+        let changed = archive::rewrite(bytes, paths)?;
+        report.archives_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
     }
     if python_bytecode(bytes) {
         if paths::next_reference(bytes, 0).is_none()
             || !python::rewrite(bytes, |string| paths.rewrite(string))?
         {
-            return Ok(false);
+            return Ok(Rewritten::UNCHANGED);
         }
         // The header keeps its flags. The tree records a relocated source's
         // hash in checked files. A timestamp-based file would compare its
@@ -40,22 +96,25 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
             ));
         }
         report.python_bytecode_changed += 1;
-        return Ok(false);
+        return Ok(Rewritten::changed(true));
     }
     if zsh::is_wordcode(bytes)
-        && let Some(sign) = wordcode(bytes, paths, archive_in(bytes)?, report)?
+        && let Some(rewritten) = wordcode(bytes, paths, report)?
     {
-        return Ok(sign);
+        return Ok(rewritten);
     }
     if !paths.rewrite(bytes)? {
-        return Ok(false);
+        return Ok(Rewritten::UNCHANGED);
     }
     if bytes.starts_with(b"\x7fELF") {
         check_elf(bytes)?;
         report.elf_files_changed += 1;
     } else if is_macho(bytes) {
         check_macho(bytes)?;
-        return Ok(true);
+        return Ok(Rewritten {
+            changed: true,
+            sign: true,
+        });
     } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
         report.text_files_changed += 1;
     } else {
@@ -63,7 +122,7 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
             "store reference in an unsupported binary format",
         ));
     }
-    Ok(false)
+    Ok(Rewritten::changed(true))
 }
 
 /// The kind of archive whose checksums cover bytes a rename could change,
@@ -164,8 +223,7 @@ fn tar_header(header: &[u8; 512]) -> bool {
 /// every offset, length and string width stays valid in any format, as
 /// with Nix's own hash rewriting. Mach-O signatures and the checksums of
 /// ZIP and tar archives cover the bytes.
-fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
-    let archive = archive_in(bytes)?;
+fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Rewritten> {
     // Strings the marshal walk renamed before the stream failed to parse.
     let mut walked = false;
     if python_bytecode(bytes) {
@@ -183,56 +241,43 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         match python::rewrite(bytes, rename) {
             Ok(changed) => {
                 report.python_bytecode_changed += usize::from(changed);
-                return Ok(false);
+                return Ok(Rewritten::changed(changed));
             }
             Err(error) if refused => return Err(error),
             Err(_) => {}
         }
     }
     if zsh::is_wordcode(bytes)
-        && let Some(sign) = wordcode(bytes, paths, archive, report)?
+        && let Some(rewritten) = wordcode(bytes, paths, report)?
     {
-        return Ok(sign);
+        return Ok(rewritten);
     }
     if !paths.rewrite(bytes)? && !walked {
-        return Ok(false);
-    }
-    if let Some(kind) = archive {
-        return Err(stale_archive(kind));
+        return Ok(Rewritten::UNCHANGED);
     }
     if is_macho(bytes) {
         check_macho(bytes)?;
-        return Ok(true);
+        return Ok(Rewritten {
+            changed: true,
+            sign: true,
+        });
     }
     count_renamed(
         bytes,
         || !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
         report,
     )?;
-    Ok(false)
+    Ok(Rewritten::changed(true))
 }
 
 /// Rewrite a zsh wordcode dump, or `None` if the file is not one, to be
-/// read as any other file. A dump can also be a prefixed ZIP, `archive`,
-/// read from the original bytes, whose checksums a change would leave
-/// stale, so it is refused if anything changed.
-fn wordcode(
-    bytes: &mut [u8],
-    paths: &Paths,
-    archive: Option<&'static str>,
-    report: &mut Report,
-) -> io::Result<Option<bool>> {
-    match zsh::rewrite(bytes, |text| paths.rewrite(text))? {
-        None => Ok(None),
-        Some(false) => Ok(Some(false)),
-        Some(true) => {
-            if let Some(kind) = archive {
-                return Err(stale_archive(kind));
-            }
-            report.zsh_wordcode_changed += 1;
-            Ok(Some(false))
-        }
-    }
+/// read as any other file.
+fn wordcode(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Option<Rewritten>> {
+    let Some(changed) = zsh::rewrite(bytes, |text| paths.rewrite(text))? else {
+        return Ok(None);
+    };
+    report.zsh_wordcode_changed += usize::from(changed);
+    Ok(Some(Rewritten::changed(changed)))
 }
 
 /// [checksummed_archive] of a file read whole.
@@ -246,7 +291,7 @@ pub(crate) fn archive_in(bytes: &[u8]) -> io::Result<Option<&'static str>> {
 
 pub(crate) fn stale_archive(kind: &str) -> io::Error {
     unsupported(format!(
-        "store reference in a {kind} archive, whose checksums a rename leaves stale"
+        "store reference in a {kind} archive, whose checksums the change would leave stale"
     ))
 }
 
@@ -315,11 +360,7 @@ pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
 /// sources after compiling them, such as their shebangs, so cached objects
 /// hold such caches. CPython ignores them, and as in Nix's store it cannot
 /// write over them in the sealed objects.
-pub(crate) fn python_source_hash(
-    bytes: &mut [u8],
-    source: &[u8],
-    paths: &Paths,
-) -> io::Result<bool> {
+fn python_source_hash(bytes: &mut [u8], source: &[u8], paths: &Paths) -> io::Result<bool> {
     let magic = word(bytes, 0);
     if python::source_hash(magic, source) != bytes[8..16] {
         if paths.renames_store() {

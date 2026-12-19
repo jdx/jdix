@@ -242,27 +242,6 @@ fn zsh_wordcode_refuses_references_it_cannot_place() {
     check(&mut split, ErrorKind::Unsupported);
 }
 
-/// The dump followed by a ZIP entry, its central directory and an end
-/// record with a two-byte comment, which keeps the length a whole number
-/// of words: a prefixed ZIP whose leading bytes are wordcode.
-fn behind_zip(dump: Vec<u8>) -> Vec<u8> {
-    let mut zip = dump;
-    zip.extend(b"PK\x03\x04");
-    zip.extend([0; 26]);
-    let central = zip.len();
-    zip.extend(b"PK\x01\x02");
-    zip.extend([0; 42]);
-    let size = u32::try_from(zip.len() - central).unwrap();
-    zip.extend(b"PK\x05\x06");
-    zip.extend([0; 8]);
-    zip.extend(size.to_le_bytes());
-    zip.extend(u32::try_from(central).unwrap().to_le_bytes());
-    zip.extend(2u16.to_le_bytes());
-    zip.extend(b"ok");
-    assert_eq!(zip.len() % 4, 0);
-    zip
-}
-
 /// A rewrite never changes instructions or a checksummed archive, and a
 /// file that only names the store directory stays as it is, whether
 /// relocating or renaming the store.
@@ -296,12 +275,12 @@ fn zsh_wordcode_keeps_instructions_checksums_and_bare_mentions() {
         assert_eq!(&data[..], &original[..]);
 
         // A prefixed ZIP's checksums would go stale.
-        let mut zip = behind_zip(zwc(&functions(path)));
+        let mut zip = super::then_zip(zwc(&functions(path)));
         let error = rewrite(&mut zip).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
         assert!(error.to_string().contains("ZIP"), "{error}");
         // One with nothing to rewrite copies unchanged.
-        let plain = behind_zip(zwc(&[function("one", b"echo /nix/store\0")]));
+        let plain = super::then_zip(zwc(&[function("one", b"echo /nix/store\0")]));
         let mut data = plain.clone();
         assert!(!rewrite(&mut data).unwrap());
         assert_eq!(data, plain);
@@ -400,4 +379,34 @@ fn zsh_wordcode_refuses_overlapping_strings_and_reads_other_files_literally() {
     assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
     assert!(error.to_string().contains("strings overlap"), "{error}");
     assert_eq!(data, original);
+}
+
+/// The streamed scan finds a tokenized reference that overlaps an earlier
+/// mention of the store directory, wherever a read chunk ends.
+#[test]
+fn streamed_scan_finds_tokenized_references_after_overlapping_mentions() {
+    let hash = "1".repeat(32);
+    let reference = |dash: u8| {
+        let mut bytes = format!("/nix/store/nix/store/{hash}").into_bytes();
+        bytes.push(dash);
+        bytes.extend_from_slice(b"demo");
+        bytes
+    };
+    let boundary = 1 << 20;
+    let scan = |bytes: &[u8]| {
+        binary::zsh::tokenized_reference(bytes.len() as u64, |at, buffer| {
+            let at = at as usize;
+            buffer.copy_from_slice(&bytes[at..at + buffer.len()]);
+            Ok(())
+        })
+        .unwrap()
+    };
+    for at in (64..80).chain(boundary - 70..boundary + 5) {
+        for (dash, found) in [(0x9b, true), (b'-', false)] {
+            let mut bytes = vec![0; 2 * boundary];
+            let mention = reference(dash);
+            bytes[at..at + mention.len()].copy_from_slice(&mention);
+            assert_eq!(scan(&bytes), found, "{at} {dash:x}");
+        }
+    }
 }

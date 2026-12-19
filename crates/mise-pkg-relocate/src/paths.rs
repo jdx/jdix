@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 pub(crate) const STORE: &str = "/nix/store/";
-const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+pub(crate) const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// [next_reference] decides a reference within its first bytes: the store
 /// directory, a 32-character hash part, a dash and one name byte.

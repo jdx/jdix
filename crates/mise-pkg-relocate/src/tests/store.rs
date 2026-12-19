@@ -654,7 +654,7 @@ fn store_renaming_streams_case_aliases_whole() {
 
 /// A CPython 3.12 module whose constants are `strings`, each followed by the
 /// marshal tag `N` (None), which is also a store name byte.
-fn pyc(flags: u32, strings: &[&str]) -> Vec<u8> {
+pub(super) fn pyc(flags: u32, strings: &[&str]) -> Vec<u8> {
     let short = |text: &str| [&[b'z', text.len() as u8], text.as_bytes()].concat();
     let mut data = 3531u16.to_le_bytes().to_vec();
     data.extend_from_slice(b"\r\n");
@@ -956,10 +956,11 @@ fn store_relocation_refuses_unchecked_mach_o_images() {
     }
 }
 
-/// A streamed file with zsh wordcode magic is renamed only if nothing in it
-/// changes: its strings and instructions need the whole-file walk.
+/// A streamed file with zsh wordcode magic is renamed only if it holds no
+/// store reference, literal or tokenized: its strings and instructions need
+/// the whole-file walk.
 #[test]
-fn store_relocation_refuses_streamed_zsh_wordcode_it_would_change() {
+fn store_relocation_refuses_streamed_zsh_wordcode_with_references() {
     let mut dump = 0x0405_0607_u32.to_le_bytes().to_vec();
     dump.resize(crate::tree::INPUT_LIMIT as usize + 1, 0);
     let source = tempfile::tempdir().unwrap();
@@ -974,12 +975,28 @@ fn store_relocation_refuses_streamed_zsh_wordcode_it_would_change() {
         .join("big.zwc");
     assert!(fs::read(copy).unwrap() == dump);
 
-    let mention = format!("{TOOL}/bin/sh");
-    dump[64..64 + mention.len()].copy_from_slice(mention.as_bytes());
-    fs::write(&path, &dump).unwrap();
-    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-    assert!(error.to_string().contains("zsh wordcode"), "{error}");
+    // A literal reference, which the stream renames, and one written with
+    // zsh's Dash token, which it cannot see, across a read chunk's end.
+    let literal = format!("{TOOL}/bin/sh").into_bytes();
+    let tokenized: Vec<u8> = literal
+        .iter()
+        .map(|&b| if b == b'-' { 0x9b } else { b })
+        .collect();
+    // The same after a mention of the store directory it overlaps, with
+    // the mention in one read chunk and the reference in the next.
+    let overlapping = [b"/nix/store".as_slice(), &tokenized].concat();
+    for (mention, at) in [
+        (literal, 64),
+        (tokenized, (1 << 20) - 20),
+        (overlapping, (1 << 20) - 25),
+    ] {
+        let mut dump = dump.clone();
+        dump[at..at + mention.len()].copy_from_slice(&mention);
+        fs::write(&path, &dump).unwrap();
+        let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        assert!(error.to_string().contains("zsh wordcode"), "{error}");
+    }
 }
 
 /// The archive check reads the original bytes. A store directory can write

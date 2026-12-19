@@ -388,6 +388,43 @@ pub(crate) fn rewrite(
     Ok(Some(changed))
 }
 
+/// Whether the `len` bytes `read_at` reads hold a store reference whose
+/// hash is followed by the Dash token, as an unquoted word stores it: one
+/// the literal scan of a streamed file cannot see. Reads a chunk at a time.
+pub(crate) fn tokenized_reference(
+    len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<bool> {
+    const CHUNK: u64 = 1 << 20;
+    // The store directory, the hash and the token after it.
+    const SPAN: usize = STORE.len() + 33;
+    let dir = STORE.trim_end_matches('/').as_bytes();
+    let mut buffer = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let n = CHUNK.min(len - at);
+        let start = buffer.len();
+        buffer.resize(start + n as usize, 0);
+        read_at(at, &mut buffer[start..])?;
+        at += n;
+        // The directory without its final slash, which can begin another
+        // mention, as in `/nix/store/nix/store/<hash>`, cannot overlap
+        // itself, so the search misses none.
+        for found in memchr::memmem::find_iter(&buffer, dir) {
+            if let Some(tail) = buffer.get(found + dir.len()..found + SPAN)
+                && tail[0] == b'/'
+                && tail[1..33].iter().all(|b| crate::paths::NIX32.contains(b))
+                && tail[33] == DASH
+            {
+                return Ok(true);
+            }
+        }
+        // Keep what could begin a reference that the next chunk completes.
+        buffer.drain(..buffer.len().saturating_sub(SPAN - 1));
+    }
+    Ok(false)
+}
+
 /// Detokenize a dump's bytes, as its references are read.
 pub(crate) fn detokenized(bytes: &[u8]) -> Vec<u8> {
     bytes.iter().map(|&b| detokenize(b)).collect()
