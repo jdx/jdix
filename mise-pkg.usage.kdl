@@ -97,6 +97,27 @@ cmd catalog help="Stage, verify and publish signed package catalogs" subcommand_
         flag "-h --help" help="Print help" action=help builtin=#true
     }
 }
+cmd system-store help="Set up, check or remove an opt-in /nix/store owned by the current user" subcommand_required=#true {
+    long_help #"""
+Set up, check or remove an opt-in /nix/store owned by the current user
+
+mise-pkg relocates packages into a private store by default and needs no root. A /nix/store owned by you lets packages run at their original paths instead, with no relocation or re-signing. Setting it up runs commands as root through sudo, after you confirm them.
+"""#
+    flag "-h --help" help="Print help" action=help builtin=#true
+    cmd status help="Report whether /nix/store is a mise-pkg system store for this user" effect=read {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd setup help="Create /nix/store for this user, with root commands run through sudo" effect=write {
+        flag --dry-run help="Print the root commands without running them"
+        flag --yes help="Run the commands without asking" effect=destructive
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd teardown help="Delete the system store and undo its setup, with root commands run through sudo" effect=destructive {
+        flag --dry-run help="Print the root commands without running them"
+        flag --yes help="Run the commands without asking" effect=destructive
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+}
 cmd completion help="Generate a shell completion script" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
     arg <SHELL>
