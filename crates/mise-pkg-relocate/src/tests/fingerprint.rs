@@ -329,20 +329,27 @@ fn a_file_that_is_not_a_manifest_is_left_alone() {
     assert!(!other.exists());
 }
 
-// Recording never removes a file at its temporary name: it fails instead.
+// Recording never removes a file at a temporary name it would use: it takes
+// the next name instead.
 #[test]
-fn recording_leaves_a_file_at_its_temporary_name() {
+fn recording_leaves_files_at_its_temporary_names() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
     let other = fixture.manifest.with_file_name("other");
-    let temporary = other.with_file_name(format!(".other.{}.tmp", std::process::id()));
-    fs::write(&temporary, b"not ours").unwrap();
-    assert!(record_fingerprint(fixture.prefix.path(), &fixture.report, &other).is_err());
-    assert_eq!(fs::read(&temporary).unwrap(), b"not ours");
-    assert!(!other.exists());
-    fs::remove_file(&temporary).unwrap();
+    let planted: Vec<_> = (0..64)
+        .map(|n| {
+            let name = format!(".other.{}.{n}.tmp", std::process::id());
+            let path = other.with_file_name(name);
+            fs::write(&path, b"not ours").unwrap();
+            path
+        })
+        .collect();
     record_fingerprint(fixture.prefix.path(), &fixture.report, &other).unwrap();
+    assert!(other.exists());
+    for path in &planted {
+        assert_eq!(fs::read(path).unwrap(), b"not ours");
+    }
 }
 
 // A label the full check refuses as Unsupported is never recorded as
