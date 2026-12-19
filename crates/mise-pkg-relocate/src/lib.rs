@@ -322,10 +322,12 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 /// again as a private copy, which ad hoc signing reproduces byte for byte.
 /// Requires Linux statx mount IDs or macOS device numbers, and inspectable
 /// extended attributes. Nested mounts, additional links to files, extended
-/// attributes, macOS ACLs and macOS file flags are rejected. This includes automatically
-/// assigned SELinux labels and macOS provenance attributes, which a NAR
-/// cannot authenticate: those return [io::ErrorKind::Unsupported]. Use fresh
-/// [relocate] into a separate empty prefix on unsupported hosts.
+/// attributes, macOS ACLs and macOS file flags are rejected. An
+/// automatically assigned SELinux label or macOS provenance attribute,
+/// which a NAR cannot authenticate, returns [io::ErrorKind::Unsupported],
+/// but only after every byte matched: an edit under a label is still
+/// [io::ErrorKind::InvalidData]. Use fresh [relocate] into a separate empty
+/// prefix on unsupported hosts.
 pub fn verify_relocated(
     extracted: &Path,
     prefix: &Path,
@@ -333,7 +335,16 @@ pub fn verify_relocated(
 ) -> io::Result<Report> {
     let paths = paths::Paths::new(prefix, closure)?;
     let existing = tree::Existing::open(prefix, &paths)?;
-    walk_store(extracted, prefix, prefix, &paths, closure, Some(existing))
+    let report = walk_store(
+        extracted,
+        prefix,
+        prefix,
+        &paths,
+        closure,
+        Some(existing.clone()),
+    )?;
+    existing.finish()?;
+    Ok(report)
 }
 
 /// Like [verify_relocated], reading each object from its own tree as for
@@ -355,8 +366,10 @@ pub fn verify_relocated_trees(
         sources.push((source, tree));
     }
     let mut state = tree::CopyState::default();
-    state.existing = Some(existing);
-    copy_all(&sources, &paths, prefix, state)
+    state.existing = Some(existing.clone());
+    let report = copy_all(&sources, &paths, prefix, state)?;
+    existing.finish()?;
+    Ok(report)
 }
 
 fn walk_store(

@@ -13,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 
 mod existing;
 pub(crate) use existing::Existing;
+#[cfg(test)]
+pub(crate) use existing::LABELED;
 #[cfg(target_os = "linux")]
 pub(crate) mod sync;
 
@@ -108,7 +110,7 @@ impl CopyState {
         executable: bool,
         sign: bool,
     ) -> io::Result<Copied> {
-        if let Some(existing) = self.existing {
+        if let Some(existing) = &self.existing {
             if sign {
                 let name = output
                     .file_name()
@@ -549,6 +551,7 @@ fn sign_images(children: &mut [Copied], state: &mut CopyState) -> io::Result<()>
                 let bytes = reused.staged.read_signed()?;
                 let existing = state
                     .existing
+                    .as_ref()
                     .ok_or_else(|| invalid("expected an existing relocation"))?;
                 let mode = sealed_mode(reused.executable);
                 existing.file(&reused.input, &reused.output, mode, &bytes)?;
@@ -848,7 +851,7 @@ fn copy_node(
     }
     let meta = input.symlink_metadata()?;
     if meta.is_dir() {
-        if let Some(existing) = state.existing {
+        if let Some(existing) = &state.existing {
             existing.directory(output)?;
         } else {
             fs::create_dir(output)?;
@@ -872,7 +875,7 @@ fn copy_node(
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         let old = fs::read_link(input)?;
         let target = paths.link(&old, depth)?;
-        if let Some(existing) = state.existing {
+        if let Some(existing) = &state.existing {
             existing.link(output, &target)?;
         } else {
             symlink(&target, output)?;
@@ -1305,7 +1308,7 @@ fn copy_directory(
     state: &mut CopyState,
     mut child: impl FnMut(&std::ffi::OsStr, &mut CopyState) -> io::Result<Copied>,
 ) -> io::Result<[u8; 32]> {
-    let names = directory_names(input, state.existing.map(|_| output))?;
+    let names = directory_names(input, state.existing.as_ref().map(|_| output))?;
     let mut hash = DirectoryDigest::new();
     #[cfg(target_os = "macos")]
     // Reuse signs each copy alone in its own private directory.
