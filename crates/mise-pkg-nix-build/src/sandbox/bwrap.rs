@@ -12,6 +12,7 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub(super) const LAUNCHER: &str = "/usr/bin/bwrap";
 pub(super) const NAME: &str = "Bubblewrap";
@@ -125,9 +126,10 @@ type Identity = (u64, u64, u64, i64, i64);
 type Cached = Mutex<Option<(Identity, Option<String>)>>;
 
 /// Run the host's Bubblewrap with `arg` and keep its standard output, or
-/// None if it could not run. The output is reused until [LAUNCHER] is
-/// replaced, so upgrading Bubblewrap needs no restart. The launch closes
-/// inherited descriptors, as every sandbox launch does.
+/// None if it could not run or took longer than a few seconds. The output
+/// is reused until [LAUNCHER] is replaced, so upgrading Bubblewrap needs no
+/// restart. The launch closes inherited descriptors, as every sandbox
+/// launch does.
 fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::metadata(LAUNCHER).ok()?;
@@ -152,14 +154,32 @@ fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<String> {
         .stderr(Stdio::null());
     #[cfg(target_os = "linux")]
     agent_bridle_fdguard::deny_inherited_fds(&mut command);
-    let output = command.output().ok().and_then(|output| {
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    });
+    let output = bounded_output(command, Duration::from_secs(5));
     *cached = Some((identity, output.clone()));
     output
+}
+
+/// The standard output of `command` if it exits successfully before
+/// `limit`; otherwise it is killed and this is None. The output is small
+/// help or version text, well within a pipe's buffer.
+fn bounded_output(mut command: Command, limit: Duration) -> Option<String> {
+    use std::io::Read;
+    let mut child = command.stdout(Stdio::piped()).spawn().ok()?;
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut text = String::new();
+    child.stdout.take()?.read_to_string(&mut text).ok()?;
+    status.success().then(|| text.trim().to_owned())
 }
 
 /// Refuse a command that passes an option the host's Bubblewrap lacks,
@@ -171,6 +191,10 @@ fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<String> {
 fn require_options(command: &Command, hidden: &[&str]) -> Result<(), SandboxError> {
     static HELP: Cached = Mutex::new(None);
     static VERSION: Cached = Mutex::new(None);
+    // A command that uses none of the newer options needs no probe.
+    if missing_option(command, hidden, "").is_none() {
+        return Ok(());
+    }
     let Some(help) = launcher_output("--help", &HELP) else {
         return Ok(());
     };
@@ -876,6 +900,24 @@ mod tests {
             ]),
             SandboxHint::UserNamespacesDisabled
         );
+    }
+
+    #[test]
+    fn launcher_probes_stop_at_their_deadline() {
+        let mut echo = Command::new("/bin/sh");
+        echo.args(["-c", "echo ' 0.11.1 '"]);
+        assert_eq!(
+            bounded_output(echo, Duration::from_secs(5)).as_deref(),
+            Some("0.11.1")
+        );
+        let mut hang = Command::new("/bin/sh");
+        hang.args(["-c", "sleep 30"]);
+        let start = Instant::now();
+        assert_eq!(bounded_output(hang, Duration::from_millis(100)), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let mut fail = Command::new("/bin/sh");
+        fail.args(["-c", "echo text; exit 1"]);
+        assert_eq!(bounded_output(fail, Duration::from_secs(5)), None);
     }
 
     #[test]
