@@ -61,10 +61,10 @@ builtin source "$mise_dev_dir/hook"
 # names, and leaves an ordinary variable for `unset -v`. Neither changes
 # `$-`.
 if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
-    builtin unset -n mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv &&
-        builtin unset -v mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv
+    builtin unset -n mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count &&
+        builtin unset -v mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count
 else
-    builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv
+    builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count
 fi || {
     builtin printf 'the shell hook made a mise_dev_ variable read-only\n' >&2
     builtin exit 125
@@ -92,12 +92,18 @@ fi
 /// value is then compared with `test`, which `nocasematch` does not change.
 /// A file that cannot be read, or a value that cannot be set, such as a
 /// read-only one, stops the session rather than letting it run with the
-/// hook's value.
+/// hook's value. Each file ends with an empty record, so a read error or a
+/// cut-short file is not taken for the end of the file.
 macro_rules! set_again {
     ($file:literal) => {
         concat!(
             r#"
-while IFS= builtin read -r -d '' mise_dev_set || builtin test -n "$mise_dev_set"; do
+mise_dev_end=
+while IFS= builtin read -r -d '' mise_dev_set; do
+    if builtin test -z "$mise_dev_set"; then
+        mise_dev_end=end
+        break
+    fi
     mise_dev_name=${mise_dev_set%%=*}
     mise_dev_value=${mise_dev_set#*=}
     if builtin test "$mise_dev_name" = PATH; then
@@ -109,18 +115,18 @@ while IFS= builtin read -r -d '' mise_dev_set || builtin test -n "$mise_dev_set"
         builtin unset -v "$mise_dev_name"
     fi && builtin export "$mise_dev_name=$mise_dev_value" &&
         builtin test "${!mise_dev_name}" = "$mise_dev_value" || {
-        builtin printf 'the shell hook kept %s from being set again\n' "$mise_dev_name" >&2
+        builtin printf 'cannot set %s again\n' "$mise_dev_name" >&2
         builtin exit 125
     }
 done < "$mise_dev_dir/"#,
             $file,
-            r#"" || {
+            r#"" && builtin test -n "$mise_dev_end" || {
     builtin printf 'cannot read the launcher file %s\n' "#,
             $file,
             r#" >&2
     builtin exit 125
 }
-builtin unset mise_dev_set mise_dev_name mise_dev_value
+builtin unset mise_dev_set mise_dev_name mise_dev_value mise_dev_end
 "#
         )
     };
@@ -144,10 +150,10 @@ const NOT_RESTORED: [&str; 2] = ["SHELLOPTS", "BASHOPTS"];
 
 /// Load stdenv's functions, run the hook, optionally record what it
 /// exported, set the layers above the shell again, then replace Bash with
-/// the command. `$1` is the launcher's directory, `$2` is `record` or
-/// empty, and `$3` is `BASH_ENV=<value>` or empty: `BASH_ENV` is kept out of
-/// Bash's own environment, so its file is not sourced before the hook, and
-/// exported again here. Like `nix develop`, a hook may end the session, even
+/// the command. `$1` is the launcher's directory and `$2` is `record` or
+/// empty. `BASH_ENV` is kept out of Bash's own environment, so its file is
+/// not sourced before the hook, and exported again here from the private
+/// `bash_env` file, never from an argument another process could list. Like `nix develop`, a hook may end the session, even
 /// with status 0, and an ordinary false command does not abort unless the
 /// hook opts in. The functions are not exported, so the command never sees
 /// them. The command's arguments are read from `argv` only after the hook,
@@ -157,18 +163,28 @@ const NOT_RESTORED: [&str; 2] = ["SHELLOPTS", "BASHOPTS"];
 const HOOK_THEN_EXEC: &str = concat!(
     r#"
 readonly mise_dev_dir="$1" mise_dev_record="$2"
-[[ -z $3 ]] || builtin export -- "$3"
 set --
+"#,
+    set_again!("bash_env"),
+    r#"
 builtin source "$mise_dev_dir/functions" || builtin exit 125
 "#,
     hook_body!(),
     restore!(),
     r#"
+# `argv` starts with the number of arguments, so a read error or a file cut
+# short stops here rather than running a shorter command.
 mise_dev_argv=()
-while IFS= builtin read -r -d '' mise_dev_arg; do
-    mise_dev_argv+=("$mise_dev_arg")
-done < "$mise_dev_dir/argv" || builtin exit 125
-builtin unset mise_dev_arg mise_dev_opts
+{
+    IFS= builtin read -r -d '' mise_dev_count &&
+        builtin test -n "$mise_dev_count" && builtin test -z "${mise_dev_count//[0-9]/}" &&
+        builtin test "$mise_dev_count" -gt 0 || builtin exit 125
+    while builtin test "${#mise_dev_argv[@]}" -lt "$mise_dev_count"; do
+        IFS= builtin read -r -d '' mise_dev_arg || builtin exit 125
+        mise_dev_argv+=("$mise_dev_arg")
+    done
+} < "$mise_dev_dir/argv" || builtin exit 125
+builtin unset mise_dev_arg mise_dev_count mise_dev_opts
 builtin exec -- "${mise_dev_argv[@]}"
 "#
 );
@@ -341,6 +357,7 @@ impl DevShellLaunch<'_> {
                     restore.push(0);
                 }
             }
+            restore.push(0);
             files.push(("restore", restore));
             // A captured function replaces an inherited one of the same
             // name, but Bash would keep the inherited one's export, and so
@@ -363,7 +380,8 @@ impl DevShellLaunch<'_> {
                 if argv.first().is_none_or(|program| program.is_empty()) {
                     return Err(BuildError::Invalid("expected a development command".into()));
                 }
-                let mut args = Vec::new();
+                let mut args = argv.len().to_string().into_bytes();
+                args.push(0);
                 for arg in *argv {
                     if arg.as_bytes().contains(&0) {
                         return Err(BuildError::Invalid(format!("{arg:?} contains NUL")));
@@ -376,11 +394,14 @@ impl DevShellLaunch<'_> {
                 files.push(("functions", self.functions.as_bytes().to_vec()));
                 files.push(("argv", args));
                 let record = if self.record { "record" } else { "" };
-                let mut bash_env = OsString::new();
+                let mut bash_env = Vec::new();
                 if let Some(value) = env.remove(OsStr::new("BASH_ENV")) {
-                    bash_env.push("BASH_ENV=");
-                    bash_env.push(value);
+                    bash_env.extend_from_slice(b"BASH_ENV=");
+                    bash_env.extend_from_slice(value.as_bytes());
+                    bash_env.push(0);
                 }
+                bash_env.push(0);
+                files.push(("bash_env", bash_env));
                 let mut command = Command::new(self.bash);
                 command
                     .args([
@@ -391,8 +412,7 @@ impl DevShellLaunch<'_> {
                         "mise-develop",
                     ])
                     .arg(runtime)
-                    .arg(record)
-                    .arg(bash_env);
+                    .arg(record);
                 command
             }
             (DevShellProgram::Bash, hook) => {
@@ -443,8 +463,9 @@ impl DevShellLaunch<'_> {
                 return Err(BuildError::Invalid(format!("{name} contains NUL")));
             }
             // An empty prefix would make `PATH` start with `:`, the working
-            // directory.
-            if name == "PATH" && value.is_empty() {
+            // directory. Bash's own option variables are never passed on, so
+            // they are never set again either.
+            if (name == "PATH" && value.is_empty()) || NOT_RESTORED.contains(&name) {
                 continue;
             }
             above.extend_from_slice(name.as_bytes());
@@ -452,6 +473,7 @@ impl DevShellLaunch<'_> {
             above.extend_from_slice(value);
             above.push(0);
         }
+        above.push(0);
         Ok(above)
     }
 
@@ -1480,6 +1502,59 @@ set -- replaced
         let names: Vec<_> =
             function_names("if () \n{ \n    :\n}\nfunction do () \n{ \n    :\n}\n").collect();
         assert_eq!(names, ["if", "do"]);
+    }
+
+    #[test]
+    fn bash_options_in_above_and_bash_env_stay_out_of_the_way() {
+        let mut fixture = fixture();
+        fixture.env.insert("SHELLOPTS".into(), "errexit".into());
+        fixture
+            .env
+            .insert("BASH_ENV".into(), "/nonexistent-bash-env".into());
+        fixture.above = BTreeMap::from([
+            ("SHELLOPTS".into(), "errexit".into()),
+            ("X".into(), "above".into()),
+        ]);
+        let args = argv(&["/bin/sh", "-c", r#"printf '%s|%s' "$X" "$BASH_ENV""#]);
+        let command = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::Command(&args))
+            .unwrap();
+        // `BASH_ENV` goes through a private file, never an argument.
+        assert!(
+            !command
+                .get_args()
+                .any(|arg| arg.to_string_lossy().contains("bash-env")),
+            "{command:?}"
+        );
+        let mut command = command;
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"above|/nonexistent-bash-env");
+    }
+
+    #[test]
+    fn a_launcher_file_cut_short_stops_the_session() {
+        let fixture = fixture();
+        let args = argv(&["/bin/sh", "-c", "true"]);
+        for (file, keep) in [("above", 0), ("restore", 0), ("argv", 2)] {
+            fresh(&fixture);
+            let mut fixture_env = fixture.env.clone();
+            fixture_env.insert("POSIXLY_CORRECT".into(), "1".into());
+            let above = BTreeMap::from([("X".into(), "above".into())]);
+            let launcher = DevShellLaunch {
+                env: &fixture_env,
+                above: &above,
+                ..launch(&fixture, Some(":"), false)
+            };
+            let mut command = launcher.command(DevShellProgram::Command(&args)).unwrap();
+            // Drop the end marker, or the last argument.
+            let path = fixture.runtime.join(file);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes.truncate(bytes.len() - 1 - keep);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(command.status().unwrap().code(), Some(125), "{file}");
+        }
     }
 
     #[test]
