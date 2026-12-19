@@ -459,22 +459,6 @@ impl Claim {
         self.store.join(&self.name)
     }
 
-    /// A duplicate of the descriptor that holds the claim's lock, for a
-    /// process that writes at the claimed path. The lock belongs to the
-    /// open file, so while that process or anything it starts keeps the
-    /// duplicate open, the claim stays live even if this process dies:
-    /// a sweep leaves the path alone. Releasing the claim, or dropping it,
-    /// still unlocks it. Like every descriptor here it is close-on-exec,
-    /// so it reaches a child only if mapped there explicitly.
-    pub fn lock_descriptor(&self) -> io::Result<std::os::fd::OwnedFd> {
-        use std::os::fd::AsFd;
-        let lock = self
-            .lock
-            .as_ref()
-            .ok_or_else(|| invalid("the claim was released"))?;
-        lock.0.as_fd().try_clone_to_owned()
-    }
-
     /// Release the claim: remove anything left at its path, then the
     /// marker. This waits for installations into the store to finish, so
     /// never call it while this process holds a lock on the same store.

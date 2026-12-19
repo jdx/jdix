@@ -10,6 +10,7 @@ use mise_pkg_store::system::{Claim, SystemStore};
 use rustix::process::{Pid, Signal};
 use std::fs;
 use std::io;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -158,7 +159,7 @@ impl StorePlan {
             .zip(CLAIM_FDS..)
             .map(|((_, claim), child_fd)| {
                 Ok(FdMapping {
-                    parent_fd: claim.lock_descriptor()?,
+                    parent_fd: claim.as_fd().try_clone_to_owned()?,
                     child_fd,
                 })
             })
