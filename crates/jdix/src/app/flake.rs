@@ -10,9 +10,17 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// The directory `~/` in a flake reference names: `$HOME`, if set.
+pub(super) fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
 
 fn open_local(ctx: &Context, text: Option<&str>) -> Result<Flake> {
-    let flake = flakeref::parse_flake(text.unwrap_or("."))?;
+    let flake = flakeref::parse_flake(text.unwrap_or("."), home().as_deref())?;
     Ok(source::open(&ctx.report(), ctx.config.warn_dirty, &flake)?)
 }
 
@@ -72,9 +80,11 @@ fn encode(value: &str) -> String {
         .replace('&', "%26")
 }
 
-/// A locked input as upstream writes it in `flake metadata`.
+/// A locked input as upstream writes it in `flake metadata`, without URL
+/// credentials.
 fn locked_url(locked: &Value) -> String {
     let s = |key: &str| locked[key].as_str().unwrap_or_default().to_owned();
+    let url = || mise_pkg_flake::http::redact_url(&s("url"));
     let mut query = Vec::new();
     let base = match locked["type"].as_str().unwrap_or_default() {
         "github" | "gitlab" | "sourcehut" => {
@@ -99,7 +109,7 @@ fn locked_url(locked: &Value) -> String {
                     query.push(format!("{key}={}", encode(v)));
                 }
             }
-            format!("git+{}", s("url"))
+            format!("git+{}", url())
         }
         "path" => {
             if let Some(n) = locked["lastModified"].as_u64() {
@@ -114,9 +124,9 @@ fn locked_url(locked: &Value) -> String {
             if let Some(hash) = locked["narHash"].as_str() {
                 query.push(format!("narHash={}", encode(hash)));
             }
-            s("url")
+            url()
         }
-        other => format!("{other}:{}", s("url")),
+        other => format!("{other}:{}", url()),
     };
     if query.is_empty() {
         base
@@ -221,16 +231,24 @@ pub fn metadata(ctx: &Context, cmd: FlakeMetadata) -> Result<()> {
         None => {}
     }
     let _ = writeln!(text, "Last modified: {}", local_time(flake.last_modified));
-    if lock["nodes"]["root"]["inputs"]
+    text += &inputs_text(&lock);
+    write!(out, "{text}")?;
+    Ok(())
+}
+
+/// The `Inputs:` section, from the lock's declared root, or nothing when
+/// that root has no inputs.
+fn inputs_text(lock: &Value) -> String {
+    let root = lock["root"].as_str().unwrap_or("root");
+    let mut text = String::new();
+    if lock["nodes"][root]["inputs"]
         .as_object()
         .is_some_and(|i| !i.is_empty())
     {
         text += "Inputs:\n";
-        let root = lock["root"].as_str().unwrap_or("root").to_owned();
-        input_tree(&lock, &root, "", &mut text, &mut BTreeSet::new());
+        input_tree(lock, root, "", &mut text, &mut BTreeSet::new());
     }
-    write!(out, "{text}")?;
-    Ok(())
+    text
 }
 
 /// Classify the outputs set in Nix, forcing only what each category needs.
@@ -384,7 +402,7 @@ impl Show {
 
 pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
     let session = ctx.session()?;
-    let flake = flakeref::parse_flake(cmd.flake.as_deref().unwrap_or("."))?;
+    let flake = flakeref::parse_flake(cmd.flake.as_deref().unwrap_or("."), home().as_deref())?;
     let (flake, inputs) = session.open(&flake)?;
     let fetches = session.fetches();
     let classifier = CLASSIFIER
@@ -423,8 +441,8 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
 }
 
 /// The directory of a local flake, for its `flake.nix` and `flake.lock`.
-fn local_dir(text: Option<&str>) -> Result<std::path::PathBuf> {
-    match flakeref::parse_flake(text.unwrap_or("."))? {
+fn local_dir(text: Option<&str>) -> Result<PathBuf> {
+    match flakeref::parse_flake(text.unwrap_or("."), home().as_deref())? {
         flakeref::FlakeRef::Local { path, .. } => Ok(path
             .canonicalize()
             .map_err(|err| Error::msg(format!("cannot open flake '{}': {err}", path.display())))?),
@@ -442,6 +460,9 @@ fn relock(
 ) -> Result<()> {
     let session = ctx.session_for_lock()?;
     let dir = local_dir(text)?;
+    // Held until the new lock is in place, so a concurrent lock or update
+    // of this flake waits and then starts from this one's result.
+    let guard = lock_dir(&dir)?;
     // Opening the source warns about a dirty Git tree, as upstream does.
     source::open(
         &ctx.report(),
@@ -449,6 +470,7 @@ fn relock(
         &flakeref::FlakeRef::Local {
             path: dir.clone(),
             git: None,
+            params: Default::default(),
         },
     )?;
     let flake_nix = std::fs::read_to_string(dir.join("flake.nix"))
@@ -475,9 +497,64 @@ fn relock(
         eprint!("{message}");
     }
     if outcome.should_write() {
-        std::fs::write(&lock_path, outcome.lock())?;
+        publish(&guard, &lock_path, old.as_deref(), outcome.lock())?;
     }
     Ok(())
+}
+
+/// Open `dir` and hold an exclusive `flock` on it until the file is
+/// dropped. A filesystem without `flock` leaves only [publish]'s check
+/// for a changed lock.
+fn lock_dir(dir: &Path) -> Result<std::fs::File> {
+    use rustix::fs::{FlockOperation, flock};
+    use rustix::io::Errno;
+    let file =
+        std::fs::File::open(dir).map_err(|err| Error::msg(format!("{}: {err}", dir.display())))?;
+    loop {
+        match flock(&file, FlockOperation::LockExclusive) {
+            Ok(()) | Err(Errno::NOLCK | Errno::OPNOTSUPP) => return Ok(file),
+            Err(Errno::INTR) => continue,
+            Err(err) => {
+                return Err(Error::msg(format!("locking {}: {err}", dir.display())));
+            }
+        }
+    }
+}
+
+/// Replace the lock at `path` with `text`, unless it no longer holds `old`:
+/// write a temporary file in the same directory (`dir`, opened), flush it to
+/// disk and rename it over the lock, so a failed write leaves the old lock.
+fn publish(dir: &std::fs::File, path: &Path, old: Option<&str>, text: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let context = |err: std::io::Error| Error::msg(format!("{}: {err}", path.display()));
+    let current = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(context(err)),
+    };
+    if current.as_deref() != old {
+        return Err(Error::msg(format!(
+            "{} changed while it was being resolved; run the command again",
+            path.display()
+        )));
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut temp = tempfile::Builder::new()
+        .prefix(".flake.lock.")
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(parent)
+        .map_err(context)?;
+    // Keep the old lock's mode; a new one gets the default, as a plain write
+    // would.
+    if let Ok(meta) = std::fs::metadata(path) {
+        temp.as_file()
+            .set_permissions(meta.permissions())
+            .map_err(context)?;
+    }
+    temp.write_all(text.as_bytes()).map_err(context)?;
+    temp.as_file().sync_all().map_err(context)?;
+    temp.persist(path).map_err(|err| context(err.error))?;
+    dir.sync_all().map_err(context)
 }
 
 pub fn lock(ctx: &Context, cmd: FlakeLock) -> Result<()> {
@@ -498,16 +575,23 @@ pub fn update(ctx: &Context, cmd: FlakeUpdate) -> Result<()> {
 pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
     let session = ctx.session_for_lock()?;
     // A local directory is a Git checkout or a plain path, as upstream reads it.
-    let reference = match flakeref::parse_flake(&cmd.flake)? {
-        flakeref::FlakeRef::Local { path, git } => {
+    let reference = match flakeref::parse_flake(&cmd.flake, home().as_deref())? {
+        flakeref::FlakeRef::Local { path, git, params } => {
             let path = path.canonicalize().map_err(|err| {
                 Error::msg(format!("cannot open flake '{}': {err}", path.display()))
             })?;
             let git = git.unwrap_or_else(|| path.join(".git").exists());
-            if git {
-                format!("git+file://{}", path.display())
+            // Selectors such as `ref` and `rev` pass through as written.
+            let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            let query = if query.is_empty() {
+                String::new()
             } else {
-                format!("path:{}", path.display())
+                format!("?{}", query.join("&"))
+            };
+            if git {
+                format!("git+file://{}{query}", path.display())
+            } else {
+                format!("path:{}{query}", path.display())
             }
         }
         _ => cmd.flake.clone(),
@@ -540,6 +624,60 @@ mod tests {
             ),
             "git+file:///work/dep?ref=refs/heads/main&rev=26a6"
         );
+        assert_eq!(
+            locked_url(
+                &json!({"type":"git","url":"https://user:secret@example.com/r","rev":"26a6"})
+            ),
+            "git+https://***@example.com/r?rev=26a6"
+        );
+    }
+
+    #[test]
+    fn inputs_start_at_the_declared_root() {
+        let lock = json!({
+            "nodes": {
+                "a": {"locked": {"type":"github","owner":"o","repo":"a","rev":"1"}},
+                "root": {},
+                "top": {"inputs": {"a": "a"}}
+            },
+            "root": "top", "version": 7
+        });
+        assert_eq!(inputs_text(&lock), "Inputs:\n└───a: github:o/a/1\n");
+        let empty = json!({"nodes": {"root": {}}, "root": "root", "version": 7});
+        assert_eq!(inputs_text(&empty), "");
+    }
+
+    #[test]
+    fn publishes_the_lock_atomically_and_under_a_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flake.lock");
+        let guard = lock_dir(dir.path()).unwrap();
+        // Another writer waits for the guard.
+        let other = std::fs::File::open(dir.path()).unwrap();
+        assert_eq!(
+            rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+            Err(rustix::io::Errno::WOULDBLOCK)
+        );
+        publish(&guard, &path, None, "one\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        publish(&guard, &path, Some("one\n"), "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        // A lock that changed since it was read is not overwritten.
+        let err = publish(&guard, &path, Some("one\n"), "three\n").unwrap_err();
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        // Only the lock is left: no temporary files.
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["flake.lock"]);
+        drop(guard);
+        rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
     }
 
     #[test]

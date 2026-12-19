@@ -418,6 +418,7 @@ fn current_caches(ctx: &Context, root: &Path, path: Option<&Path>) -> Result<Vec
             &flakeref::FlakeRef::Local {
                 path: root.to_owned(),
                 git: None,
+                params: Default::default(),
             },
         )?;
         sets.extend(flake_caches(&nix_config::read(&flake))?);

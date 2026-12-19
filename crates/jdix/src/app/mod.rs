@@ -170,6 +170,7 @@ impl Context {
                 .or_else(|| self.config.system.clone()),
             warn_dirty: self.config.warn_dirty,
             proxy: proxy(|name| std::env::var(name).ok()),
+            home: flake::home(),
         };
         let report = self.report();
         let trust = nix_config::Trust {
