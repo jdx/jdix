@@ -13,6 +13,7 @@ from pathlib import Path
 VERDICT = {
     "match": "match",
     "mismatch": "**mismatch**",
+    "replay-error": "**replay error**",
     "native-error": "**native only fails**",
     "nix-error": "**Nix only fails**",
     "both-error": "both fail",
@@ -80,6 +81,8 @@ def table(rows, baseline):
         errors = []
         if native.get("status") != "ok" and row["verdict"] != "both-absent":
             errors.append("native: " + short(native.get("error")))
+        if native.get("setup_error"):
+            errors.append("setup: " + short(native["setup_error"]))
         if nix.get("status") == "error":
             errors.append("Nix: " + short(nix.get("error")))
         if row["verdict"] == "both-absent":
