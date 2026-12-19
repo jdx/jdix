@@ -1229,9 +1229,9 @@ def cold_cache(ctx, pid, prime_dirs, out):
               mounts=["--bind", str(cache), COLD_CACHE, "--ro-bind", str(keys), "/keys"])
     summary = {}
 
-    def run(label, args):
-        rc, seconds, _ = nix.timed(prime_dirs, project, args, out / f"cache.{label}.out", out / f"cache.{label}.err",
-                                   PHASE_TIMEOUT)
+    def run(label, args, stdout=None):
+        rc, seconds, _ = nix.timed(prime_dirs, project, args, stdout or out / f"cache.{label}.out",
+                                   out / f"cache.{label}.err", PHASE_TIMEOUT)
         summary[f"{label}_seconds"] = seconds
         if rc:
             raise RuntimeError(f"{label}: {tail(out / f'cache.{label}.err', 1500)}")
@@ -1242,11 +1242,10 @@ def cold_cache(ctx, pid, prime_dirs, out):
         unsigned = sorted(path for path, info in infos if not info.get("ca") and not any(
             str(sig).startswith(CACHE_KEY.split(":")[0] + ":") for sig in info.get("signatures") or ()))
         summary.update(paths=len(infos), signed_here=len(unsigned))
-        run("key", ["key", "generate-secret", "--key-name", f"real-flakes-prime-{pid}"])
-        secret = (out / "cache.key.out").read_text()
-        (keys / "secret").write_text(secret)
-        (out / "cache.key.out").unlink()
-        public = public_key(secret)
+        # Straight into the private key directory, which is cleared below
+        # whatever happens, never among the output files.
+        run("key", ["key", "generate-secret", "--key-name", f"real-flakes-prime-{pid}"], keys / "secret")
+        public = public_key((keys / "secret").read_text())
         if unsigned:
             run("sign", ["store", "sign", "--key-file", "/keys/secret", *unsigned])
         run("copy", ["copy", "--all", "--to", f"file://{COLD_CACHE}?compression=zstd"])
@@ -1275,6 +1274,26 @@ def nix_smoke(store_nix, program, args):
     return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[-300:]}
 
 
+def store_executable(store_nix, path):
+    """Whether `path`, inside Nix's store mounted at `store_nix`, is an
+    executable file once its links are followed there: a link to another
+    `/nix/store` object names that store, not the host's /nix."""
+    root = store_nix / "store"
+    for _ in range(40):
+        if not path.is_symlink():
+            return path.is_file() and os.access(path, os.X_OK)
+        target = os.readlink(path)
+        if target.startswith("/nix/store/"):
+            path = root / target[len("/nix/store/"):]
+        elif target.startswith("/"):
+            return False
+        else:
+            path = Path(os.path.normpath(path.parent / target))
+        if not path.is_relative_to(root):
+            return False
+    return False
+
+
 def main_program(store_nix, out_paths, row):
     """The program `nix run` would pick from the built outputs: the first
     output with `bin/<mainProgram>`, else a single executable in `bin`.
@@ -1284,7 +1303,7 @@ def main_program(store_nix, out_paths, row):
     for out_path in out_paths:
         bin_dir = store_nix / "store" / h.strip(out_path) / "bin"
         try:
-            programs = sorted(p.name for p in bin_dir.iterdir() if os.access(p, os.X_OK))
+            programs = sorted(p.name for p in bin_dir.iterdir() if store_executable(store_nix, p))
         except OSError:
             continue
         if name:
@@ -1404,6 +1423,7 @@ def nix_project(ctx, pid, compared):
         if prime.get("status") != "ok":
             results[selection.key] = {"id": pid, "tag": selection.tag, "kind": selection.kind,
                                       "cold": dict(prime, stage=prime.get("stage", "prime")),
+                                      "cold_from": ctx.nix_cold,
                                       "comparison": comparison_id(selection, row, "nix")}
             continue
         result = nix_selection(ctx, selection, row, prime_dirs, prime, out, cache)
@@ -1708,8 +1728,9 @@ def timeouts(row, native, nix):
     """(side, phase, limit in minutes) for each phase of a selection that
     ran out of time. Medians leave these out, so the report lists them."""
     found = []
-    if row and str(row["native"].get("exit")) == "124":
-        found.append(("native", "eval", h.TIMEOUT // 60))
+    for side in ("native", "nix"):
+        if row and str((row.get(side) or {}).get("exit")) == "124":
+            found.append((side, "eval", h.TIMEOUT // 60))
     for mode in ("online", "offline"):
         value = (native or {}).get(mode) or {}
         if value.get("stage") == "timeout" or value.get("exit") == 124:
