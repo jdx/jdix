@@ -143,7 +143,7 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | Verb | Does | Shim equivalent |
 |---|---|---|
 | `jdix dev [ref] [-- cmd...]`, alias `develop` | Interactive dev shell on the live checkout with `$SHELL`, or `--bash` for stdenv's phase functions. Runs the `shellHook` once a `hook` grant covers it. With `-- cmd`, runs the command in that environment. | `develop` |
-| `jdix x [ref...] -- cmd...`, alias `exec` | Runs a command with a flake's dev-shell environment, or with packages' `bin` on `PATH` when a ref names packages. Skips the `shellHook` unless `--hook`. | `shell -c`, `develop -c` |
+| `jdix x [ref...] -- cmd...`, alias `exec` | Without a ref, runs a command with the dev-shell environment of the flake here; with refs, with those packages' `bin` on `PATH`. Skips the `shellHook` unless `--hook`. | `shell -c`, `develop -c` |
 | `jdix run [ref] [-- args...]` | Runs a flake app, or a package's `mainProgram`. | `run` |
 | `jdix env [ref]` | Prints the dev-shell environment as exports: `--bash` (default), `--zsh`, `--fish` or `--json`. Skips the `shellHook` unless `--hook`. | `print-dev-env` |
 | `jdix build [ref...]` | Builds or substitutes outputs and prints their realised paths, one per line. No link unless `-o`/`--out-link`. `^out,dev`, `^*`, `--json`, `--dry-run`, `--offline`, `--no-build` (substitute only, fail on a miss). | `build --print-out-paths --no-link` |
@@ -154,8 +154,8 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | `jdix prefetch <ref>` | Fetch a source and print its locked reference and `narHash`. | `flake prefetch` |
 | `jdix store setup\|status\|teardown` | The opt-in single-user `/nix/store` (`mise_pkg_store::system`), with FileVault checks on macOS. The rootless store stays the default. | none |
 | `jdix store gc` | Collects objects no root reaches. | `store gc` |
-| `jdix store info <path-or-ref>` | Verified narinfo metadata of a realised object. | `path-info` |
-| `jdix trust [path]` | Grants for a project: `--show [kind]`, `--allow <grant>`, `--revoke <grant>`, `--untrust`. | `--accept-flake-config` (one run only) |
+| `jdix store info <path-or-ref>` | Verified narinfo metadata of a realised object, under its logical `/nix/store` path. | `path-info` |
+| `jdix trust [path]` | Grants for a project: with no flag, allows `project`; `--show`, `--allow <grant>`, `--revoke <grant>`, `--untrust`. | `--accept-flake-config` (one run only) |
 | `jdix doctor` | Sandbox (Bubblewrap or Seatbelt), store health, prefix length, caches and the `nix` symlink. | none |
 | `jdix nix <args...>` | The shim, without a symlink. | all |
 
