@@ -400,6 +400,12 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             if cmd.command.is_empty() {
                 return Err(Error::Usage("jdix x needs a command after '--'".into()));
             }
+            if cmd.hook && !cmd.refs.is_empty() {
+                return Err(Error::Usage(
+                    "--hook runs the dev shell's shellHook, so it takes no package references"
+                        .into(),
+                ));
+            }
             if cmd.refs.is_empty() {
                 let enter = Enter {
                     installable: None,

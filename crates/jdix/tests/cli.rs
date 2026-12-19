@@ -932,6 +932,17 @@ fn native_run_and_x() {
         1,
         "error: jdix x needs a command after '--'\nTry 'jdix --help' for more information.\n",
     );
+
+    let out = fx
+        .jdix()
+        .args(["x", "--hook", ".#hello", "--", "hello"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: --hook runs the dev shell's shellHook, so it takes no package references\nTry 'jdix --help' for more information.\n",
+    );
 }
 
 #[test]
