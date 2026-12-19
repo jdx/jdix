@@ -18,6 +18,7 @@ mod nix_config;
 mod path_info;
 mod profile;
 mod shell;
+mod system;
 
 // The orchestration lives in mise-pkg-flake; jdix formats its results.
 use mise_pkg_flake::{devenv, flakeref, realise, source, store};
@@ -143,8 +144,16 @@ impl Context {
     /// A session over jdix's store, caches and settings.
     pub fn session(&self) -> Result<realise::Session> {
         if !self.globals.overrides.is_empty() {
-            return Err(Error::Unsupported("--override-input yet".into()));
+            return Err(Error::Unsupported(
+                "--override-input yet, except with 'flake lock' and 'flake update'".into(),
+            ));
         }
+        self.session_for_lock()
+    }
+
+    /// A session for lock commands, which apply `--override-input`
+    /// themselves.
+    pub fn session_for_lock(&self) -> Result<realise::Session> {
         let settings = mise_pkg_flake::Settings {
             root: dirs::root()?,
             cache_dir: dirs::cache()?,

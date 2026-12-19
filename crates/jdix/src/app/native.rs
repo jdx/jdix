@@ -267,17 +267,25 @@ pub enum StoreVerb {
     Info(StoreInfo),
 }
 
-/// Set up the opt-in single-user /nix/store
+/// Set up the opt-in single-user /nix/store (runs root commands with sudo)
 #[derive(Args)]
-pub struct StoreSetup {}
+pub struct StoreSetup {
+    /// Run the root commands without asking
+    #[usage(long)]
+    pub yes: bool,
+}
 
 /// Show which store jdix uses and its health
 #[derive(Args)]
 pub struct StoreStatus {}
 
-/// Remove the opt-in /nix/store
+/// Remove the opt-in /nix/store (runs root commands with sudo)
 #[derive(Args)]
-pub struct StoreTeardown {}
+pub struct StoreTeardown {
+    /// Run the root commands without asking
+    #[usage(long)]
+    pub yes: bool,
+}
 
 /// Remove objects no root reaches
 #[derive(Args)]
@@ -497,9 +505,9 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                     installables: cmd.refs,
                 },
             ),
-            StoreVerb::Setup(_) | StoreVerb::Status(_) | StoreVerb::Teardown(_) => Err(
-                Error::Unsupported("the opt-in /nix/store from jdix yet".into()),
-            ),
+            StoreVerb::Setup(cmd) => super::system::setup(&ctx, cmd.yes),
+            StoreVerb::Status(_) => super::system::status(&ctx),
+            StoreVerb::Teardown(cmd) => super::system::teardown(&ctx, cmd.yes),
         },
         Verb::Trust(_) => Err(Error::Unsupported("'jdix trust' yet".into())),
         Verb::Doctor(_) => super::doctor::doctor(&ctx),

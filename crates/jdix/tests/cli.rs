@@ -741,3 +741,65 @@ fn native_config_files() {
     let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
     assert_success(&out);
 }
+
+#[test]
+fn lock_update_and_prefetch_local_inputs() {
+    let fx = Fixture::new();
+    let dep = fx.base.join("dep");
+    let top = fx.base.join("top");
+    fs::create_dir(&dep).unwrap();
+    fs::create_dir(&top).unwrap();
+    fs::write(
+        dep.join("flake.nix"),
+        "{ outputs = { self }: { v = 1; }; }\n",
+    )
+    .unwrap();
+    fs::write(
+        top.join("flake.nix"),
+        format!(
+            "{{ inputs.dep.url = \"path:{}\"; outputs = {{ self, dep }}: {{ v = dep.v; }}; }}\n",
+            dep.display()
+        ),
+    )
+    .unwrap();
+
+    let out = fx.jdix().current_dir(&top).arg("lock").output().unwrap();
+    assert_success(&out);
+    assert!(
+        stderr(&out).starts_with(&format!(
+            "warning: creating lock file \"{}\": \n• Added input 'dep':\n    'path:{}?lastModified=",
+            top.join("flake.lock").display(),
+            dep.display()
+        )),
+        "{}",
+        stderr(&out)
+    );
+    let lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(top.join("flake.lock")).unwrap()).unwrap();
+    assert_eq!(lock["nodes"]["dep"]["locked"]["type"], "path");
+
+    // Nothing changed: no message, and the shim's update agrees.
+    let out = fx.jdix().current_dir(&top).arg("lock").output().unwrap();
+    assert_success(&out);
+    assert_eq!(stderr(&out), "");
+    let out = fx
+        .shim()
+        .current_dir(&top)
+        .args(["flake", "update"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+
+    let out = fx
+        .jdix()
+        .args(["prefetch", "--json"])
+        .arg(&dep)
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let prefetched: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        prefetched["hash"], lock["nodes"]["dep"]["locked"]["narHash"],
+        "{prefetched}"
+    );
+}

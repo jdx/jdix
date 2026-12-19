@@ -422,16 +422,95 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
     Ok(())
 }
 
-pub fn lock(_ctx: &Context, _cmd: FlakeLock) -> Result<()> {
-    Err(Error::Unsupported("'flake lock' yet".into()))
+/// The directory of a local flake, for its `flake.nix` and `flake.lock`.
+fn local_dir(text: Option<&str>) -> Result<std::path::PathBuf> {
+    match flakeref::parse_flake(text.unwrap_or("."))? {
+        flakeref::FlakeRef::Local { path, .. } => Ok(path
+            .canonicalize()
+            .map_err(|err| Error::msg(format!("cannot open flake '{}': {err}", path.display())))?),
+        _ => Err(Error::Unsupported(
+            "locking a remote flake yet; lock a local checkout".into(),
+        )),
+    }
 }
 
-pub fn update(_ctx: &Context, _cmd: FlakeUpdate) -> Result<()> {
-    Err(Error::Unsupported("'flake update' yet".into()))
+/// Resolve and, when anything changed, write `flake.lock`.
+fn relock(
+    ctx: &Context,
+    text: Option<&str>,
+    update: impl FnOnce(mise_pkg_nix_build::FlakeLocker) -> mise_pkg_nix_build::FlakeLocker,
+) -> Result<()> {
+    let session = ctx.session_for_lock()?;
+    let dir = local_dir(text)?;
+    let flake_nix = std::fs::read_to_string(dir.join("flake.nix"))
+        .map_err(|err| Error::msg(format!("{}: {err}", dir.join("flake.nix").display())))?;
+    let lock_path = dir.join("flake.lock");
+    let old = match std::fs::read_to_string(&lock_path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(Error::msg(format!("{}: {err}", lock_path.display()))),
+    };
+    let mut locker = update(mise_pkg_nix_build::FlakeLocker::new(
+        &flake_nix,
+        old.as_deref(),
+    ));
+    for (input, reference) in &ctx.globals.overrides {
+        locker = locker.override_input(input, reference);
+    }
+    let mut send = session.sender();
+    let outcome = locker.resolve(|request| send(request))?;
+    for warning in outcome.warnings() {
+        ctx.warn(warning);
+    }
+    if let Some(message) = outcome.message(&lock_path) {
+        eprint!("{message}");
+    }
+    if outcome.should_write() {
+        std::fs::write(&lock_path, outcome.lock())?;
+    }
+    Ok(())
 }
 
-pub fn prefetch(_ctx: &Context, _cmd: FlakePrefetch) -> Result<()> {
-    Err(Error::Unsupported("'flake prefetch' yet".into()))
+pub fn lock(ctx: &Context, cmd: FlakeLock) -> Result<()> {
+    relock(ctx, cmd.flake.as_deref(), |locker| locker)
+}
+
+pub fn update(ctx: &Context, cmd: FlakeUpdate) -> Result<()> {
+    let inputs = cmd.inputs;
+    relock(ctx, cmd.flake.as_deref(), |locker| {
+        if inputs.is_empty() {
+            locker.update_all()
+        } else {
+            locker.update_inputs(&inputs)
+        }
+    })
+}
+
+pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
+    let session = ctx.session_for_lock()?;
+    // A local directory is a Git checkout or a plain path, as upstream reads it.
+    let reference = match flakeref::parse_flake(&cmd.flake)? {
+        flakeref::FlakeRef::Local { path, git } => {
+            let path = path.canonicalize().map_err(|err| {
+                Error::msg(format!("cannot open flake '{}': {err}", path.display()))
+            })?;
+            let git = git.unwrap_or_else(|| path.join(".git").exists());
+            if git {
+                format!("git+file://{}", path.display())
+            } else {
+                format!("path:{}", path.display())
+            }
+        }
+        _ => cmd.flake.clone(),
+    };
+    let mut send = session.sender();
+    let prefetched = mise_pkg_nix_build::prefetch_flake(&reference, |request| send(request))?;
+    if cmd.json {
+        println!("{}", prefetched.json());
+    } else {
+        eprintln!("{}", prefetched.message());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
