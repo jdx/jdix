@@ -60,6 +60,8 @@
 //! scans cannot discover computed runtime references.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod activation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closure;
 mod derivation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -78,7 +80,7 @@ pub use closure::SubstitutionReceipt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use local::LocalFlake;
+pub use local::{LocalFlake, TracedResolution};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::ShallowGitSources;
 
@@ -112,7 +114,7 @@ pub use mise_pkg_nix_eval::locked_inputs::{
 };
 pub use mise_pkg_nix_eval::verified::{
     ClosureProfile, EvaluationStep, FetchTree, FetchedArchive, FlakeClosure, ImportedOutput,
-    Installable, LockedFetch, LockedFetcher, ResolvedInstallable,
+    Installable, LocalGitRevision, LockedFetch, LockedFetcher, ResolvedInstallable,
 };
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{

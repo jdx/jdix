@@ -1,6 +1,8 @@
 mod directory;
 mod inspection;
+mod trace;
 pub use inspection::SourceIndex;
+pub use trace::{SourceReads, SourceTrace};
 
 use super::{
     Entry, HEADER, Limited, MAX_PATH, Raw, RawKind, VerifiedSource, Window, invalid, io,
@@ -20,7 +22,7 @@ pub(super) const MAX_LINK_BYTES: usize = 8 << 20;
 ///
 /// This is a separate type so a large source cannot bypass the ordinary
 /// [`VerifiedSource`] size and exact-path restrictions.
-pub struct LargeSource<'a>(VerifiedSource<'a>);
+pub struct LargeSource<'a>(VerifiedSource<'a>, Option<&'a SourceTrace>);
 
 mod pinned;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -40,13 +42,55 @@ impl<'a> LargeSource<'a> {
     /// The node, depth, name and indexed path limits of [`VerifiedSource::verify`]
     /// still apply. Copied link targets have a separate 8 MiB aggregate limit.
     pub fn verify(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
-        VerifiedSource::verify_bounded(nar, nar_hash, Self::MAX_NAR, MAX_LINK_BYTES).map(Self)
+        VerifiedSource::verify_bounded(nar, nar_hash, Self::MAX_NAR, MAX_LINK_BYTES)
+            .map(Self::untraced)
     }
 
     /// Verify a NAR whose root is one non-executable regular file, as
     /// [`VerifiedSource::verify_file`] does. Read it with `file("")`.
     pub fn verify_file(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
-        VerifiedSource::verify_file(nar, nar_hash).map(Self)
+        VerifiedSource::verify_file(nar, nar_hash).map(Self::untraced)
+    }
+
+    pub(super) fn untraced(source: VerifiedSource<'a>) -> Self {
+        Self(source, None)
+    }
+
+    /// Record every read through this index in `trace`, as described by
+    /// [SourceTrace]. Reads through earlier or derived indices are not
+    /// recorded.
+    #[must_use]
+    pub fn traced(self, trace: &'a SourceTrace) -> Self {
+        Self(self.0, Some(trace))
+    }
+
+    /// Note that a reader exposed the identity of the whole archive, such as
+    /// its store path or hash, to code that can depend on it. This does
+    /// nothing for an untraced index.
+    pub fn record_identity(&self) {
+        if let Some(trace) = self.1 {
+            trace.identity();
+        }
+    }
+
+    /// Note that a reader exposed metadata supplied alongside this archive,
+    /// such as a Git revision, that its bytes do not determine. This does
+    /// nothing for an untraced index.
+    pub fn record_metadata(&self) {
+        if let Some(trace) = self.1 {
+            trace.metadata();
+        }
+    }
+
+    /// Whether reads through this index are recorded.
+    pub fn is_traced(&self) -> bool {
+        self.1.is_some()
+    }
+
+    fn trace(&self, record: impl FnOnce(&SourceTrace)) {
+        if let Some(trace) = self.1 {
+            record(trace);
+        }
     }
 
     /// Canonical SHA-256 SRI of the complete NAR, before any link resolution.
@@ -220,6 +264,7 @@ impl<'a> LargeSource<'a> {
             if is_dir {
                 self.write_filtered_dir(&child_path, out, include, window)?;
             } else {
+                self.trace(|trace| trace.entry(&child_path));
                 window.each(child.start, child.len, |bytes| out.write_all(bytes))?;
             }
             nar::write_string(out, b")")?;
@@ -247,6 +292,7 @@ impl<'a> LargeSource<'a> {
         // Reuse the verified digest for the root, even when a confined
         // symlink resolved to it.
         if resolved.is_empty() {
+            self.trace(|trace| trace.subtree(b""));
             return Ok((self.0.digest, self.0.nar_size));
         }
         let node = self.node(resolved)?;
@@ -273,6 +319,7 @@ impl<'a> LargeSource<'a> {
     /// A directory precedes its children. Names can be non-UTF-8 and must
     /// not be joined to a host path without care.
     pub fn entries(&self) -> impl Iterator<Item = (&[u8], Entry<'a>)> {
+        self.trace(|trace| trace.subtree(b""));
         self.0.entries()
     }
 
@@ -312,6 +359,7 @@ impl<'a> LargeSource<'a> {
 
     // A filtered view keeps no bytes for its directories.
     fn node(&self, path: &str) -> io::Result<Raw> {
+        self.trace(|trace| trace.subtree(path.as_bytes()));
         match *self.indexed(path)? {
             Raw { len: 0, .. } => Err(invalid("cannot copy a directory of a filtered source")),
             node => Ok(node),
@@ -319,6 +367,7 @@ impl<'a> LargeSource<'a> {
     }
 
     fn indexed(&self, path: &str) -> io::Result<&Raw> {
+        self.trace(|trace| trace.entry(path.as_bytes()));
         self.0
             .get(path.as_bytes())
             .ok_or_else(|| io::ErrorKind::NotFound.into())
@@ -347,6 +396,7 @@ impl<'a> LargeSource<'a> {
     }
 
     fn children(&self, dir: &[u8]) -> impl Iterator<Item = (&[u8], &Raw)> + use<'_, 'a> {
+        self.trace(|trace| trace.listing(dir));
         let mut prefix = dir.to_vec();
         if !dir.is_empty() {
             prefix.push(b'/');
