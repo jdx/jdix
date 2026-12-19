@@ -554,6 +554,14 @@ fn processes_left_running_are_stopped_or_left_behind() {
 "$probe/bin/probe" -sleep 5"#,
     ));
     assert_eq!(build_multi(&second).unwrap(), "two");
+    // Stop the process that left the group, which would otherwise keep a
+    // later test from recovering a left store directory for 30 seconds.
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let pattern = format!("^{MULTI_STORE}/.*probe -linger");
+    Command::new("/usr/bin/pkill")
+        .args(["-KILL", "-U", &uid, "-f", &pattern])
+        .status()
+        .unwrap();
 }
 
 /// The build directory is created, never adopted, and only where nobody
@@ -561,7 +569,7 @@ fn processes_left_running_are_stopped_or_left_behind() {
 #[test]
 fn build_directories_are_created_privately_or_refused() {
     let uid = rustix::process::getuid().as_raw();
-    let invalid = |result: Result<(), BuildError>, text: &str| {
+    let invalid = |result: Result<super::Identity, BuildError>, text: &str| {
         assert!(
             matches!(&result, Err(BuildError::Invalid(message)) if message.contains(text)),
             "{result:?}"
@@ -578,9 +586,20 @@ fn build_directories_are_created_privately_or_refused() {
     let tmp = Path::new("/tmp").canonicalize().unwrap();
     let name = format!("mise-pkg-build-test-{}", std::process::id());
     let path = tmp.join(&name);
-    super::create_private(&tmp, &name, uid).unwrap();
+    let id = super::create_private(&tmp, &name, uid).unwrap();
     let meta = fs::symlink_metadata(&path).unwrap();
     assert!(meta.is_dir());
+    // Written as the error tells to check it.
+    let shown = Command::new("/usr/bin/stat")
+        .args(["-f", "%i %.9FB"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(shown.stdout).unwrap().trim_end(),
+        id.to_string()
+    );
+    assert_eq!(super::Identity::parse(&id.to_string()), Some(id));
     assert_eq!(meta.permissions().mode() & 0o777, 0o700);
     // Even this user's directory is never adopted.
     fs::write(path.join("keep"), "x").unwrap();
@@ -596,9 +615,413 @@ fn build_directories_are_created_privately_or_refused() {
     );
     fs::remove_file(&path).unwrap();
     assert_eq!(target.path().read_dir().unwrap().count(), 0);
+    // A directory this call made but whose checks fail is removed again,
+    // so the next build can create it: here it is not the given user's.
+    invalid(
+        super::create_private(&tmp, &name, uid + 1),
+        "not a private directory of this user",
+    );
+    assert!(fs::symlink_metadata(&path).is_err());
+    super::create_private(&tmp, &name, uid).unwrap();
+    fs::remove_dir(&path).unwrap();
     // So is another user's directory: root's /usr.
     invalid(
         super::create_private(Path::new("/"), "usr", uid),
         "not a build directory of this user",
     );
+}
+
+/// A build whose executor was killed leaves its private store directory.
+/// The next build removes it only once no process of the old build can
+/// still run: the lock on the builder's standard input is free and its
+/// process group is empty.
+#[test]
+fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let json = multi(None);
+    let store = Path::new(MULTI_STORE);
+    let top = build_top();
+    let ours = Path::new(&top).file_name().unwrap().to_str().unwrap();
+    let leave = || leave_store(Some(ours));
+    // The builder was spawned: the state says so before its group is
+    // recorded.
+    let started = || {
+        let flags = rustix::fs::XattrFlags::REPLACE;
+        rustix::fs::setxattr(store, super::STATE, super::STARTED, flags).unwrap()
+    };
+    let group = |pid: u32| {
+        started();
+        fs::write(store.join(super::BUILDER), format!("{pid}\n")).unwrap()
+    };
+    let lock_line = || {
+        let alive = store.canonicalize().unwrap().join(super::ALIVE);
+        format!(
+            "{alive} is still locked, so a process of that build still runs: `lsof {alive}` \
+             lists it. While that lock is held, `pgrep` finding nothing does not make the \
+             directory safe to remove.",
+            alive = alive.display()
+        )
+    };
+    let refused = |result: Result<String, BuildError>| {
+        assert!(
+            matches!(&result, Err(BuildError::Invalid(message)) if message.contains("did not finish")),
+            "{result:?}"
+        );
+        removes_only_the_store(&result);
+        assert_eq!(fs::read_to_string(store.join("left")).unwrap(), "x");
+    };
+    let sleeper = |stdin: Stdio| {
+        Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(stdin)
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+
+    // Killed while staging its inputs: no builder started.
+    leave();
+    assert_eq!(build_multi(&json).unwrap().lines().count(), 5);
+    assert!(!store.exists());
+
+    // Killed while its builder runs and keeps the lock.
+    leave();
+    let mut builder = sleeper(super::alive(store).unwrap().into());
+    group(builder.id());
+    // The error says the lock is held, and how to find who holds it.
+    let result = build_multi(&json);
+    assert!(format!("{result:?}").contains(&lock_line()), "{result:?}");
+    refused(result);
+    // A process of its group still runs without the lock.
+    builder.kill().unwrap();
+    builder.wait().unwrap();
+    let mut other = sleeper(Stdio::null());
+    group(other.id());
+    let result = build_multi(&json);
+    assert!(
+        !format!("{result:?}").contains("is still locked"),
+        "{result:?}"
+    );
+    refused(result);
+    // Once every process exited, the next build recovers the directory.
+    other.kill().unwrap();
+    other.wait().unwrap();
+    build_multi(&json).unwrap();
+    assert!(!store.exists());
+
+    // Power loss: nothing runs, and the build directory is left too.
+    leave();
+    drop(super::alive(store).unwrap());
+    let mut gone = Command::new("/usr/bin/true")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    gone.wait().unwrap();
+    group(gone.id());
+    fs::DirBuilder::new().mode(0o700).create(&top).unwrap();
+    fs::write(Path::new(&top).join("work"), "x").unwrap();
+    record_created(Path::new(&top));
+    build_multi(&json).unwrap();
+    assert!(!store.exists() && !Path::new(&top).exists());
+
+    // A detached daemon left the group and closed its standard input, but
+    // its arguments still mention the store or build directory, through
+    // /tmp or canonically.
+    let canonical = Path::new("/tmp").canonicalize().unwrap();
+    for named in [
+        format!("{MULTI_STORE}/daemon"),
+        format!("{}/88888/daemon", canonical.display()),
+        format!("{top}/daemon"),
+        format!("/tmp/{ours}/daemon"),
+    ] {
+        leave();
+        drop(super::alive(store).unwrap());
+        group(gone.id());
+        let mut daemon = detached(&named);
+        refused(build_multi(&json));
+        stop(&mut daemon);
+        build_multi(&json).unwrap();
+        assert!(!store.exists());
+    }
+
+    // Unreadable process group: left as it is.
+    leave();
+    drop(super::alive(store).unwrap());
+    started();
+    fs::write(store.join(super::BUILDER), "?\n").unwrap();
+    refused(build_multi(&json));
+
+    // Its removal was interrupted after unlinking the records: the state
+    // still says the builder started, so the missing records prove nothing.
+    fs::remove_dir_all(store).unwrap();
+    leave();
+    started();
+    refused(build_multi(&json));
+    // No state at all, as an earlier version leaves.
+    fs::remove_dir_all(store).unwrap();
+    leave();
+    rustix::fs::removexattr(store, super::STATE).unwrap();
+    refused(build_multi(&json));
+}
+
+/// Only an empty process group counts as gone.
+#[test]
+fn only_esrch_shows_a_process_group_gone() {
+    use rustix::io::Errno;
+    assert!(super::group_gone(Err(Errno::SRCH)));
+    assert!(!super::group_gone(Ok(())));
+    assert!(!super::group_gone(Err(Errno::PERM)));
+    assert!(!super::group_gone(Err(Errno::INVAL)));
+    // A process group of root's: EPERM, so it counts as running. Not group
+    // 1, as signalling -1 means every process.
+    let listed = Command::new("/bin/ps")
+        .args(["-axo", "pgid=,uid="])
+        .output()
+        .unwrap();
+    let root = String::from_utf8(listed.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((fields.next()?.parse::<i32>().ok()?, fields.next()?))
+        })
+        .find(|&(group, uid)| group > 1 && uid == "0")
+        .and_then(|(group, _)| rustix::process::Pid::from_raw(group))
+        .expect("a process group of root");
+    let signalled = rustix::process::test_kill_process_group(root);
+    assert_eq!(signalled, Err(Errno::PERM));
+    assert!(!super::group_gone(signalled));
+}
+
+/// Place a private store directory at [MULTI_STORE] as a build of the
+/// current version left it before starting its builder, recording `build`
+/// as its build directory.
+fn leave_store(build: Option<&str>) {
+    let store = Path::new(MULTI_STORE);
+    fs::DirBuilder::new().mode(0o700).create(store).unwrap();
+    let set = |name: &str, value: &[u8]| {
+        rustix::fs::setxattr(store, name, value, rustix::fs::XattrFlags::empty()).unwrap()
+    };
+    set(super::MARKER, super::VERSION);
+    set(super::STATE, super::PENDING);
+    if let Some(build) = build {
+        set(super::BUILD_MARKER, build.as_bytes());
+    }
+    fs::write(store.join("left"), "x").unwrap();
+}
+
+/// A process in its own group, without the lock as its standard input,
+/// whose arguments name `path`.
+fn detached(path: &str) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    Command::new("/bin/sh")
+        .args(["-c", "sleep 60; :", path])
+        .stdin(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
+fn stop(child: &mut std::process::Child) {
+    let _ = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(child),
+        rustix::process::Signal::KILL,
+    );
+    child.wait().unwrap();
+}
+
+/// Derivations whose first outputs share five hash characters share the
+/// private store directory, but not the build directory. Recovery removes
+/// and checks the build directory the left one records, never the next
+/// build's, and refuses one that records none.
+#[test]
+fn stale_store_directories_of_another_derivation_use_its_build_directory() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let json = multi(None);
+    let store = Path::new(MULTI_STORE);
+    // Another derivation's first output, 88888…-other, names its own build
+    // directory.
+    let digest = Sha256::digest("mise-pkg build directory\088888888888888888888888888888888-other");
+    let other = format!("mise-pkg-build-{}", hex::encode(&digest[..16]));
+    let tmp = Path::new("/tmp").canonicalize().unwrap();
+    let other_top = tmp.join(&other);
+    let _ = fs::remove_dir_all(&other_top);
+    let refused = |result: Result<String, BuildError>, text: &str| {
+        assert!(
+            matches!(&result, Err(BuildError::Invalid(message)) if message.contains(text)),
+            "{result:?}"
+        );
+        removes_only_the_store(&result);
+        assert_eq!(fs::read_to_string(store.join("left")).unwrap(), "x");
+    };
+    let place_other = || {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&other_top)
+            .unwrap();
+        fs::write(other_top.join("work"), "x").unwrap();
+        record_created(&other_top);
+    };
+
+    // Its daemon names its own build directory, not this build's. The
+    // error lists every spelling recovery checked, and removes both.
+    leave_store(Some(&other));
+    place_other();
+    let mut daemon = detached(&format!("/tmp/{other}/daemon"));
+    let physical = Path::new(MULTI_STORE).canonicalize().unwrap();
+    let pattern = format!(
+        "pgrep -lf '{MULTI_STORE}|{}|{}|/tmp/{other}'",
+        physical.display(),
+        other_top.display()
+    );
+    refused(build_multi(&json), &pattern);
+    // Only the store directory is in the command. The build directory is
+    // named with the identity to check first.
+    let removal = format!("rm -rf {}`.", physical.display());
+    refused(build_multi(&json), &removal);
+    let id = super::Identity::of(&rustix::fs::lstat(&other_top).unwrap());
+    let check = format!(
+        "Its build directory {top} is the one it created only if `stat -f '%i %.9FB' {top}` \
+         prints `{id}`",
+        top = other_top.display()
+    );
+    refused(build_multi(&json), &check);
+    assert_eq!(fs::read_to_string(other_top.join("work")).unwrap(), "x");
+    stop(&mut daemon);
+    // Once it exited, both of its directories go, and this build runs.
+    assert_eq!(build_multi(&json).unwrap().lines().count(), 5);
+    assert!(!store.exists() && !other_top.exists());
+
+    // A directory that does not record its build directory stays, and the
+    // error names none.
+    let no_build = |result: Result<String, BuildError>| {
+        let text = format!("{result:?}");
+        assert!(!text.contains("mise-pkg-build"), "{text}");
+        refused(
+            result,
+            &format!("pgrep -lf '{MULTI_STORE}|{}'", physical.display()),
+        );
+    };
+    leave_store(None);
+    no_build(build_multi(&json));
+    // Nor does one recording something else.
+    fs::remove_dir_all(store).unwrap();
+    leave_store(Some("../../etc"));
+    no_build(build_multi(&json));
+}
+
+/// A build interrupted after recording its build directory's name but
+/// before creating it leaves the name with no identity. A directory of this
+/// user already at that name is not the build's: recovery removes the store
+/// directory only, and the directory and its contents stay, as with a
+/// directory there with another identity.
+#[test]
+fn stale_recovery_keeps_build_directories_it_did_not_create() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let json = multi(None);
+    let store = Path::new(MULTI_STORE);
+    let top = build_top();
+    let top = Path::new(&top);
+    let ours = top.file_name().unwrap().to_str().unwrap();
+    let kept = |result: Result<String, BuildError>| {
+        assert!(
+            matches!(&result, Err(BuildError::Invalid(message)) if message.contains("already exists")),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(top.join("precious")).unwrap(), "x");
+        assert!(!store.exists());
+    };
+    fs::DirBuilder::new().mode(0o700).create(top).unwrap();
+    fs::write(top.join("precious"), "x").unwrap();
+
+    // Interrupted before mkdirat: the name, no identity.
+    leave_store(Some(ours));
+    kept(build_multi(&json));
+    // An identity that is not this directory's.
+    leave_store(Some(ours));
+    rustix::fs::setxattr(
+        store,
+        super::BUILD_ID,
+        b"1 2.000000000",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+    kept(build_multi(&json));
+    // Its inode with another birth time: a directory that reused it.
+    leave_store(Some(ours));
+    let mut reused = super::Identity::of(&rustix::fs::lstat(top).unwrap());
+    reused.nanos = (reused.nanos + 1) % 1_000_000_000;
+    rustix::fs::setxattr(
+        store,
+        super::BUILD_ID,
+        reused.to_string().as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+    kept(build_multi(&json));
+    fs::remove_dir_all(top).unwrap();
+}
+
+/// When the build fails after starting its builder, here as recording its
+/// process group runs out of space once the builder runs, the builder is
+/// stopped before the directories are removed.
+#[test]
+fn builders_are_stopped_when_the_build_fails_after_starting_them() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let json = multi(Some(
+        r#"printf x > "$NIX_BUILD_TOP/started"; exec "$probe/bin/probe" -sleep 60"#,
+    ));
+    let started = std::time::Instant::now();
+    let fail = || super::FAIL_RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    *fail() = Some(Path::new(&build_top()).join("started"));
+    let result = build_multi(&json);
+    // Not taken if the build failed before.
+    assert!(fail().take().is_none());
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("No space left"), "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    // No process of this user still names the store directory.
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let status = Command::new("/usr/bin/pgrep")
+        .args(["-lU", &uid, "-f", MULTI_STORE])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert!(!Path::new(MULTI_STORE).exists() && !Path::new(&build_top()).exists());
+}
+
+/// Record `build` in [MULTI_STORE] as the build directory its build
+/// created.
+fn record_created(build: &Path) {
+    let id = super::Identity::of(&rustix::fs::lstat(build).unwrap()).to_string();
+    rustix::fs::setxattr(
+        MULTI_STORE,
+        super::BUILD_ID,
+        id.as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+}
+
+/// The commands a refusal prints never remove a build directory: the
+/// directory at its name may not be the one the left build created.
+fn removes_only_the_store(result: &Result<String, BuildError>) {
+    let Err(BuildError::Invalid(message)) = result else {
+        return;
+    };
+    let commands = message
+        .split("rm -rf ")
+        .chain(message.split("u+w "))
+        .skip(1);
+    for command in commands {
+        let command = command.split('`').next().unwrap();
+        assert!(!command.contains("mise-pkg-build"), "{message}");
+    }
+    assert!(message.contains("rm -rf "), "{message}");
 }
