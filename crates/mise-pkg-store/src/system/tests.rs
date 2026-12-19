@@ -1405,3 +1405,14 @@ fn a_step_shown_as_done_that_is_undone_stops_the_run() {
     assert!(error.reason.contains("shown as done"), "{error}");
     assert!(runner.0.is_empty());
 }
+
+#[test]
+fn an_empty_mount_point_left_by_teardown_is_nothing_set_up() {
+    let root = tempfile::tempdir().unwrap();
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(root.path().join("nix"))
+        .unwrap();
+    let host = mac(root.path(), clean_mac());
+    assert!(matches!(status_for(&host), Status::Absent));
+}
