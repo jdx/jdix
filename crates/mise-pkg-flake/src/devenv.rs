@@ -572,15 +572,16 @@ fn capture_plan(
 }
 
 /// Point `profile` at a new generation holding this environment, unless the
-/// current generation already holds the same one.
+/// current generation already holds the same one. Either way, the profile
+/// ends up with its lock file and recorded as a root.
 pub fn write_profile(root: &Path, profile: &Path, captured: &Captured) -> Result<()> {
     let json = captured.json();
     let digest = hex::encode(&Sha256::digest(json.as_bytes())[..16]);
     let target = captured.dir(root).join(format!("env-{digest}.json"));
     if !target.exists() {
-        let temp = captured.dir(root).join(format!(".env-{digest}.tmp"));
-        fs::write(&temp, &json)?;
-        fs::rename(&temp, &target)?;
+        let temp = tempfile::NamedTempFile::new_in(captured.dir(root))?;
+        fs::write(temp.path(), &json)?;
+        temp.persist(&target).map_err(|e| e.error)?;
     }
     let profile = std::path::absolute(profile)?;
     let parent = profile
@@ -591,27 +592,50 @@ pub fn write_profile(root: &Path, profile: &Path, captured: &Captured) -> Result
         .and_then(|n| n.to_str())
         .ok_or_else(|| Error::msg("invalid profile path"))?;
     fs::create_dir_all(parent)?;
+    let _lock = lock_profile(&profile, true)?;
+    let current = match fs::symlink_metadata(&profile) {
+        Ok(meta) if !meta.file_type().is_symlink() => {
+            return Err(Error::msg(format!(
+                "'{}' is not a profile: a file is in the way",
+                profile.display()
+            )));
+        }
+        Ok(_) => Some(fs::read_link(&profile)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
     let generations = generations(parent, name)?;
-    let current = fs::read_link(&profile).ok();
-    if let Some((_, link)) = generations
+    let unchanged = generations
         .iter()
         .find(|(_, link)| current.as_deref() == Some(Path::new(link)))
-        && fs::read_link(parent.join(link)).is_ok_and(|t| t == target)
-    {
-        return Ok(());
-    }
-    let next = generations.iter().map(|(n, _)| *n).max().unwrap_or(0) + 1;
-    let link = format!("{name}-{next}-link");
-    symlink(&target, parent.join(&link))?;
-    let temp = parent.join(format!(".{name}.jdix-tmp-{}", std::process::id()));
-    let _ = fs::remove_file(&temp);
-    symlink(&link, &temp)?;
-    fs::rename(&temp, &profile)?;
-    let lock = parent.join(format!("{name}.lock"));
-    if !lock.exists() {
-        fs::File::create(&lock)?;
+        .is_some_and(|(_, link)| fs::read_link(parent.join(link)).is_ok_and(|t| t == target));
+    if !unchanged {
+        let next = generations.iter().map(|(n, _)| *n).max().unwrap_or(0) + 1;
+        let link = format!("{name}-{next}-link");
+        symlink(&target, parent.join(&link))?;
+        let temp = parent.join(format!(".{name}.jdix-tmp-{}", std::process::id()));
+        let _ = fs::remove_file(&temp);
+        symlink(&link, &temp)?;
+        fs::rename(&temp, &profile)?;
     }
     store::register(root, &profile)
+}
+
+/// Lock `<profile>.lock` exclusively, creating it if `create` is set. Hold
+/// it from reading a profile's current generation until its generation
+/// links are changed, as `print-dev-env --profile` and `profile
+/// wipe-history` do.
+pub fn lock_profile(profile: &Path, create: bool) -> std::io::Result<fs::File> {
+    let mut path = profile.as_os_str().to_owned();
+    path.push(".lock");
+    let file = fs::File::options()
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// `<name>-<n>-link` entries beside a profile.
@@ -861,13 +885,18 @@ eval \"${shellHook:-}\"
         assert!(keepable(&shell).is_err());
     }
 
+    fn profile_root() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        fs::create_dir(path.join("ab")).unwrap();
+        (root, path)
+    }
+
     #[test]
     fn profiles_bump_only_on_change() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().canonicalize().unwrap();
-        std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
-        fs::create_dir(root.join("ab")).unwrap();
+        let (_root, root) = profile_root();
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("flake-profile");
         let mut c = captured();
@@ -885,5 +914,56 @@ eval \"${shellHook:-}\"
         );
         assert!(dir.path().join("flake-profile.lock").exists());
         assert_eq!(generations(dir.path(), "flake-profile").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_identical_retry_finishes_registration() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("flake-profile");
+        let c = captured();
+        write_profile(&root, &profile, &c).unwrap();
+        // As if the first run stopped right after switching the link.
+        fs::remove_file(dir.path().join("flake-profile.lock")).unwrap();
+        fs::remove_dir_all(root.join("roots")).unwrap();
+        write_profile(&root, &profile, &c).unwrap();
+        assert_eq!(
+            fs::read_link(&profile).unwrap(),
+            Path::new("flake-profile-1-link")
+        );
+        assert!(dir.path().join("flake-profile.lock").exists());
+        let records: Vec<PathBuf> = fs::read_dir(root.join("roots"))
+            .unwrap()
+            .map(|entry| fs::read_link(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(records, [profile]);
+    }
+
+    #[test]
+    fn a_file_at_the_profile_path_is_left_alone() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("flake-profile");
+        fs::write(&profile, "mine").unwrap();
+        assert!(write_profile(&root, &profile, &captured()).is_err());
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "mine");
+        assert!(generations(dir.path(), "flake-profile").unwrap().is_empty());
+    }
+
+    #[test]
+    fn writers_wait_for_the_profile_lock() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("flake-profile");
+        let held = lock_profile(&profile, true).unwrap();
+        let writer = {
+            let (root, profile) = (root.clone(), profile.clone());
+            std::thread::spawn(move || write_profile(&root, &profile, &captured()).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(fs::symlink_metadata(&profile).is_err());
+        drop(held);
+        writer.join().unwrap();
+        assert!(fs::read_link(&profile).is_ok());
     }
 }

@@ -367,6 +367,52 @@ fn wipe_history_needs_the_profile_lock() {
 }
 
 #[test]
+fn wipe_history_keeps_every_link_without_a_current_generation() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("profiles");
+    fs::create_dir(&dir).unwrap();
+    let profile = dir.join("flake-profile");
+    fs::write(dir.join("flake-profile.lock"), "").unwrap();
+    for n in 1..=2 {
+        std::os::unix::fs::symlink("/nowhere", dir.join(format!("flake-profile-{n}-link")))
+            .unwrap();
+    }
+    let wipe = || {
+        fx.shim()
+            .args(["profile", "wipe-history", "--profile"])
+            .arg(&profile)
+            .output()
+            .unwrap()
+    };
+    let links = || {
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with("-link"))
+            .collect();
+        names.sort();
+        names
+    };
+    // No profile link, then one that names no generation.
+    let out = wipe();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("reading profile link"),
+        "{}",
+        stderr(&out)
+    );
+    std::os::unix::fs::symlink("elsewhere", &profile).unwrap();
+    let out = wipe();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(links(), ["flake-profile-1-link", "flake-profile-2-link"]);
+
+    fs::remove_file(&profile).unwrap();
+    std::os::unix::fs::symlink("flake-profile-2-link", &profile).unwrap();
+    assert_success(&wipe());
+    assert_eq!(links(), ["flake-profile-2-link"]);
+}
+
+#[test]
 fn offline_cache_miss_fails_closed() {
     let fx = Fixture::new();
     let drv = fx.eval_raw(".#hello.drvPath");
