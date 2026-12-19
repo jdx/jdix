@@ -18,8 +18,10 @@ use std::{
     process::{Command, ExitStatus, Output},
 };
 
+mod capture;
 #[cfg(target_os = "macos")]
 mod darwin;
+pub use capture::{DataVariables, DevShellEnv};
 mod environment;
 #[cfg(target_os = "linux")]
 mod libraries;
@@ -166,9 +168,6 @@ impl DevShellPlan {
         let hook = drv.env.get("shellHook").cloned();
         plan.builder = shell;
         plan.args = vec!["--noprofile".into(), "--norc".into(), "-c".into()];
-        #[cfg(target_os = "macos")]
-        plan.args
-            .extend([format!("{SETUP}{EXEC}"), "mise-develop".into()]);
         // On macOS the work directory is only known at execution. Rewrite
         // the resolved output placeholders there along with the inputs.
         #[cfg(target_os = "linux")]
@@ -352,6 +351,22 @@ impl DevShellPlan {
     /// attest that the requested command ran.
     pub fn run_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
         self.invoke(argv, None, None, Command::output)
+    }
+
+    /// Run stdenv setup once with no checkout, network or hook, and capture
+    /// the environment it leaves as data instead of running a command. The
+    /// variables name inputs at their original store paths, as this
+    /// sandbox mounts them. See [DevShellEnv] for what is kept. The caller
+    /// must trust setup and its inputs, as for [Self::run_trusted].
+    pub fn capture_env(&self) -> Result<DevShellEnv, BuildError> {
+        let output = self.launch(
+            None,
+            None,
+            ("", capture::CAPTURE),
+            &[] as &[&OsStr],
+            Command::output,
+        )?;
+        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
     }
 
     /// Run with inherited stdin, stdout and stderr, in a fresh private /build.
@@ -544,6 +559,20 @@ impl DevShellPlan {
         }) {
             return Err(Invalid("expected a development command".into()));
         }
+        self.launch(checkout, hook, ("", EXEC), argv, run)
+    }
+
+    /// Run the fixed `head` fragment, setup and then the fixed `tail`
+    /// fragment, which receives `argv`: [EXEC] for a command, or a capture
+    /// script for the environment.
+    fn launch<T: CommandOutcome>(
+        &self,
+        checkout: Option<Checkout<'_>>,
+        hook: Option<&str>,
+        (head, tail): (&str, &str),
+        argv: &[impl AsRef<OsStr>],
+        run: impl FnOnce(&mut Command) -> std::io::Result<T>,
+    ) -> Result<T, BuildError> {
         // Linux limits each exec string to 32 pages. Enforce the 4 KiB
         // page bound even on larger-page hosts, before any setup or hook
         // side effects. Use the prepared text after placeholder expansion.
@@ -553,19 +582,6 @@ impl DevShellPlan {
                 "shellHook environment entry exceeds 128 KiB".into(),
             ));
         }
-        self.launch(checkout, hook, ("", EXEC), argv, run)
-    }
-
-    /// Run the fixed `head` fragment, setup and then the fixed `tail`
-    /// fragment, which receives `argv`.
-    fn launch<T: CommandOutcome>(
-        &self,
-        checkout: Option<Checkout<'_>>,
-        hook: Option<&str>,
-        (head, tail): (&str, &str),
-        argv: &[impl AsRef<OsStr>],
-        run: impl FnOnce(&mut Command) -> std::io::Result<T>,
-    ) -> Result<T, BuildError> {
         check_sandbox()?;
         let etc = tempfile::tempdir()?;
         StorePlan::write_etc(etc.path())?;

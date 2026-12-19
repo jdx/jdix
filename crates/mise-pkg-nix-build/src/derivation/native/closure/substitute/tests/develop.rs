@@ -327,3 +327,42 @@ fn environment_capture_refuses_an_old_bash_and_inputs_relocate_for_the_host() {
     expected.sort();
     assert_eq!(relocated, expected);
 }
+
+#[test]
+fn reused_inputs_capture_the_setup_environment_as_data() {
+    let (fixture, _) = stage(
+        "set -eu\nexport answer=40 PATH=\"$nativeBuildInputs\"\n\
+         export LEAKED=\"$PWD/lib\"\nlocal_only=1\nphaseFunction() { :; }\n",
+    );
+    let objects = dev_shell_inputs(
+        &fixture.closure,
+        &fixture.client,
+        &fixture.store,
+        &BTreeMap::new(),
+        |key| fixture.fetch(key),
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
+    let inputs = fixture.prefix.parent().unwrap().join("i");
+    fs::DirBuilder::new().mode(0o700).create(&inputs).unwrap();
+    let env = plan.capture_env_reused(&inputs, &fixture.prefix).unwrap();
+    let inputs = inputs.to_str().unwrap();
+    // Store paths name the reused inputs, which stay on the host.
+    assert!(env.variables["PATH"].starts_with(inputs), "{env:?}");
+    assert!(env.variables["stdenv"].starts_with(inputs), "{env:?}");
+    assert_eq!(env.variables["answer"], "40");
+    assert_eq!(env.variables["storeHint"], "/nix/store/");
+    for name in ["LEAKED", "BIN_DIR", "out", "HOME", "TMPDIR"] {
+        assert!(!env.variables.contains_key(name), "{name}: {env:?}");
+    }
+    assert!(env.dropped.iter().any(|name| name == "LEAKED"));
+    assert!(!env.variables.contains_key("local_only"));
+    assert!(env.functions.contains("phaseFunction"), "{env:?}");
+    assert_eq!(env.hook.as_deref(), Some("exit 77"));
+    assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
+    assert_eq!(
+        plan.capture_env_reused(Path::new(inputs), &fixture.prefix)
+            .unwrap(),
+        env
+    );
+}

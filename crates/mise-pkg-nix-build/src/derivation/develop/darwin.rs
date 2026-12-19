@@ -41,6 +41,29 @@ impl DevShellPlan {
         Ok(self.invoke_relocated(scratch, Some(argv), None, None)?.0)
     }
 
+    /// Run stdenv setup once over the reused inputs in `inputs`, as
+    /// [Self::run_reused_trusted] would before a command, and capture the
+    /// environment it leaves as data instead. The variables name the inputs
+    /// in `inputs`, which stay in place for later use on the host. See
+    /// [Self::run_reused_trusted] for the requirements on both directories
+    /// and [super::DevShellEnv] for what is kept.
+    pub fn capture_env_reused(
+        &self,
+        inputs: &Path,
+        scratch: &Path,
+    ) -> Result<super::DevShellEnv, BuildError> {
+        let (output, _) = self.launch_relocated(
+            ("", super::capture::CAPTURE),
+            false,
+            scratch,
+            &[] as &[&OsStr],
+            None,
+            Inputs::Reused(inputs),
+        )?;
+        let private = physical(scratch)?;
+        super::DevShellEnv::parse(output, self.hook.as_deref(), private)
+    }
+
     /// Like [Self::run_relocated_trusted], with a disposable writable copy
     /// of the selected project. Supply the exact [LargeSource] safe to
     /// expose to setup and the command, for example [crate::LocalFlake::source].
@@ -225,10 +248,6 @@ impl DevShellPlan {
         snapshot: Option<Snapshot<'_>>,
         source: Inputs<'_>,
     ) -> Result<(Output, Relocated), BuildError> {
-        let reuse = match source {
-            Inputs::Reused(inputs) => Some(inputs),
-            Inputs::Scratch | Inputs::System => None,
-        };
         if argv.is_some_and(|argv| {
             argv.first().is_none_or(|arg| {
                 let program = arg.as_ref().as_encoded_bytes();
@@ -237,6 +256,37 @@ impl DevShellPlan {
         }) {
             return Err(Invalid("expected a development command name".into()));
         }
+        match argv {
+            Some(argv) => {
+                self.launch_relocated(("", super::EXEC), false, scratch, argv, snapshot, source)
+            }
+            None => self.launch_relocated(
+                (environment::KEEP_STDOUT, environment::CAPTURE),
+                true,
+                scratch,
+                &[] as &[&OsStr],
+                snapshot,
+                source,
+            ),
+        }
+    }
+
+    /// Run the fixed `head` fragment, setup and then the fixed `tail`
+    /// fragment, which receives `argv`, over relocated inputs. Inherit
+    /// stderr if asked, as an environment capture does.
+    fn launch_relocated(
+        &self,
+        (head, tail): (&str, &str),
+        inherit_stderr: bool,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: Option<Snapshot<'_>>,
+        source: Inputs<'_>,
+    ) -> Result<(Output, Relocated), BuildError> {
+        let reuse = match source {
+            Inputs::Reused(inputs) => Some(inputs),
+            Inputs::Scratch | Inputs::System => None,
+        };
         private_dir(scratch)?;
         if let Some(inputs) = reuse {
             private_dir(inputs)?;
@@ -323,21 +373,14 @@ impl DevShellPlan {
             },
         };
         let mut command = Command::new(shell);
-        command.env_clear();
-        match argv {
-            Some(argv) => command.args(&plan.args).arg(cwd).arg(workspace).args(argv),
-            // The planned script runs a command. Keep its options and $0.
-            None => command
-                .args(&plan.args[..plan.args.len() - 2])
-                .arg(format!(
-                    "{}{SETUP}{}",
-                    environment::KEEP_STDOUT,
-                    environment::CAPTURE
-                ))
-                .args(&plan.args[plan.args.len() - 1..])
-                .arg(cwd)
-                .arg(workspace),
-        };
+        command
+            .env_clear()
+            .args(&plan.args)
+            .arg(format!("{head}{SETUP}{tail}"))
+            .arg("mise-develop")
+            .arg(cwd)
+            .arg(workspace)
+            .args(argv);
         for (key, value) in &plan.env {
             command.env(key, environment_value(value, &names)?);
         }
@@ -347,7 +390,7 @@ impl DevShellPlan {
         }
         let mut sandboxed = sandbox::isolate_command(&inputs, &build, &command)?;
         sandboxed.stdin(Stdio::null());
-        if argv.is_none() {
+        if inherit_stderr {
             sandboxed.stderr(Stdio::inherit());
         }
         let output = sandboxed.output();

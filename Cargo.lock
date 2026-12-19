@@ -2394,6 +2394,7 @@ dependencies = [
  "gix",
  "hex",
  "memchr",
+ "mise-pkg-core",
  "mise-pkg-nix-eval",
  "mise-pkg-nix-runtime",
  "mise-pkg-relocate",
