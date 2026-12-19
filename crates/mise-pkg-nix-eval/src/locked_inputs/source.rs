@@ -57,7 +57,8 @@ pub struct Source {
     /// For a cached store path, the indirect registry ID.
     pub owner: String,
     /// For NixOS releases, the release path relative to the host. For
-    /// FlakeHub, the versioned key below nixpkgs-weekly. For a cached
+    /// FlakeHub, `PROJECT/VERSION/UUID/source.tar.gz` below the
+    /// organization, without the query Nix may add. For a cached
     /// store path, the logical store identity. Never open this path.
     /// For raw GitHub files, the exact URL path after the owner.
     pub repo: String,

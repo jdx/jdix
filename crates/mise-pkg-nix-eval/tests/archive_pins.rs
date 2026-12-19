@@ -104,9 +104,27 @@ fn flakehub_releases_match_their_declared_version_range() {
         ),
         ("https://flakehub.com/f/nix-community/fenix/0.1", &fenix),
         ("https://flakehub.com/f/nix-community/fenix/*", &fenix),
+        ("https://flakehub.com/f/ipetkov/crane/=0.24.0", crane),
+        ("https://flakehub.com/f/ipetkov/crane/~0.24", crane),
+        ("https://flakehub.com/f/ipetkov/crane/^0.24", crane),
     ] {
         assert!(accepts(original(declared), locked(url)), "{url}");
     }
+    // The versioned key omits the query, which rev and revCount record.
+    let lock = json!({"version":7,"root":"root","nodes":{"root":{"inputs":{"nixpkgs":"src"}},"src":{
+        "original":original("https://flakehub.com/f/edolstra/flake-compat/1.tar.gz"),
+        "locked":locked(&compat)}}});
+    let flake = r#"{ inputs.nixpkgs.url = "https://flakehub.com/f/edolstra/flake-compat/1.tar.gz"; outputs = { self, nixpkgs }: {}; }"#;
+    let graph = reconcile(flake, &lock.to_string()).unwrap();
+    let pin = graph.nodes["src"].source.as_ref().unwrap();
+    assert_eq!(
+        (pin.owner.as_str(), pin.repo.as_str(), pin.rev_count),
+        (
+            "edolstra",
+            "flake-compat/1.1.0/01948eb7-9cba-704f-bbf3-3fa956735b52/source.tar.gz",
+            Some(69)
+        )
+    );
     for declared in [
         "https://flakehub.com/f/other/crane/0",
         "https://flakehub.com/f/ipetkov/other/0",

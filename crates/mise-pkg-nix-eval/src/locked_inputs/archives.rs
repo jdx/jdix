@@ -89,7 +89,8 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
             return Err(unsupported());
         }
         let (org, project) = hub(path, count, rev).ok_or_else(unsupported)?;
-        let release = &path[org.len() + 1..];
+        // The key omits Nix's query. rev and rev_count record it.
+        let release = &path[org.len() + 1..path.find('?').unwrap_or(path.len())];
         // The weekly nixpkgs builds name their revision and count.
         if (org, project) == WEEKLY
             && !release.starts_with(&format!("{project}/0.1.{count}%2Brev-{rev}/"))
@@ -170,12 +171,13 @@ pub(super) fn flakehub_range(locator: &str) -> bool {
     github_owner(org) && component(project) && project.len() <= 100 && version_range(range)
 }
 
-// A FlakeHub version requirement such as `0`, `0.1`, `*` or `1.tar.gz`.
+// A FlakeHub version requirement such as `0`, `0.1`, `*`, `=2.36.0`,
+// `~0.2305`, `^1` or `1.tar.gz`.
 fn version_range(range: &str) -> bool {
     let range = range.strip_suffix(".tar.gz").unwrap_or(range);
     !range.is_empty()
         && range.len() <= 64
         && range
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'*' | b'-' | b'+'))
+            .all(|b| b.is_ascii_alphanumeric() || b".*-+=~^".contains(&b))
 }
