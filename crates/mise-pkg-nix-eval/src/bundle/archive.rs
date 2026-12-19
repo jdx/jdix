@@ -316,14 +316,18 @@ impl<'a> Bundle<'a> {
 }
 
 impl<'a> Bundle<'a> {
-    /// Mount a tree fetched during evaluation under its `source` store
-    /// path. Like an extra fetchTree input, only its context can reach it.
-    pub(crate) fn mount_fetched(&self, source: LargeSource<'a>) -> Result<TreeId> {
+    /// Mount a tree fetched during evaluation under the store path `name`
+    /// gives it, normally `source`. Like an extra fetchTree input, only its
+    /// context can reach it. The caller checks the name. Mounts of one
+    /// fetch under several names share its verified index.
+    pub(crate) fn mount_fetched(&self, source: Rc<LargeSource<'a>>, name: &str) -> Result<TreeId> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
-        let root = source.source_path().map_err(|_| Error::InvalidSourcePath)?;
+        let root = source
+            .named_source_path(name)
+            .map_err(|_| Error::InvalidSourcePath)?;
         let id = archives.next_fetched.get();
         let index = archives.trees.partition_point(|slot| slot.get().is_some());
-        archives.mount(id, Storage::Directory(Rc::new(source)), &root, None)?;
+        archives.mount(id, Storage::Directory(source), &root, None)?;
         archives.next_fetched.set(id + 1);
         Ok(TreeId::archive(index))
     }

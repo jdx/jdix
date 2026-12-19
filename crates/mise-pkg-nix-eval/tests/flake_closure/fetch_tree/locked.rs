@@ -9,15 +9,23 @@ use mise_pkg_nix_eval::verified::{
     FetchedArchive, Installable, LockedFetch, LockedFetcher, SourceOptions,
     resolve_installable_at_with_sources,
 };
+use mise_pkg_store::source::TarballLimits;
 use std::sync::Mutex;
 
 const URL: &str = "https://example.com/grammars.tar.gz";
+const FILE_URL: &str = "https://example.com/tree-sitter.json";
 const MODIFIED: u64 = 1_700_000_000;
+// Nix 2.36.0 fetching `tree-sitter.json` with `type = "file"`.
+const FILE_HASH: &str = "sha256-QMeo4s//veIq3I4siKqBWPU617n+nsMXGUwDX6LNG28=";
+const FILE_SOURCE: &str = "/nix/store/zy58wyq3dg4hl4i8dpd4hbfgvmzgah8i-source";
+const ZERO: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 struct Fetcher {
     nar: Vec<u8>,
     // The hash the fetcher claims, normally that of `nar`.
     hash: String,
+    // The single-file NAR served for a file request.
+    file: Vec<u8>,
     calls: Mutex<Vec<LockedFetch>>,
     fail: bool,
 }
@@ -25,12 +33,22 @@ struct Fetcher {
 impl Fetcher {
     fn new() -> Self {
         let files = grammar();
+        let file = TarballLimits::default()
+            .pin_file(br#"{"metadata":{"version":"4.2.0"}}"#, FILE_HASH)
+            .unwrap();
         Self {
             nar: files.nar,
             hash: files.hash,
+            file: file.resident_nar().unwrap().to_vec(),
             calls: Mutex::default(),
             fail: false,
         }
+    }
+
+    fn sorted_calls(&self) -> Vec<LockedFetch> {
+        let mut calls = self.calls();
+        calls.sort();
+        calls
     }
 
     fn calls(&self) -> Vec<LockedFetch> {
@@ -43,6 +61,13 @@ impl LockedFetcher for Fetcher {
         self.calls.lock().unwrap().push(request.clone());
         if self.fail {
             return Err("offline".into());
+        }
+        if let LockedFetch::File { .. } = request {
+            return Ok(FetchedArchive {
+                nar: &self.file,
+                nar_hash: FILE_HASH,
+                last_modified: 0,
+            });
         }
         Ok(FetchedArchive {
             nar: &self.nar,
@@ -202,12 +227,55 @@ fn unlocked_requests_fail_with_nix_pure_mode_errors_before_fetching() {
             "in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument".to_owned(),
         ),
         (
-            format!(r#"builtins.fetchTarball {{ url = "{URL}"; sha256 = ""; }}"#),
+            format!(r#"builtins.fetchTarball {{ url = "{URL}"; name = "x"; }}"#),
             "in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument".into(),
         ),
         (
             format!(r#"builtins.fetchTree {{ type = "tarball"; url = "{URL}"; }}"#),
             format!("in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '{URL}'"),
+        ),
+        (
+            format!(
+                r#"builtins.fetchTree {{ type = "tarball"; url = "{URL}"; lastModified = 5; rev = "{REV}"; }}"#
+            ),
+            format!("in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '{URL}'"),
+        ),
+        (
+            format!(r#"builtins.fetchTree {{ type = "file"; url = "{FILE_URL}"; }}"#),
+            format!(
+                "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '{FILE_URL}'"
+            ),
+        ),
+        (
+            r#"builtins.fetchTree { type = "git"; url = "https://example.com/x"; }"#.into(),
+            "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input \
+             'git+https://example.com/x?shallow=1'"
+                .into(),
+        ),
+        (
+            r#"builtins.fetchTree { type = "git"; url = "https://example.com/x"; shallow = false; }"#
+                .into(),
+            "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input \
+             'git+https://example.com/x'"
+                .into(),
+        ),
+        (
+            r#"builtins.fetchTree { type = "git"; url = "https://example.com/x"; submodules = true; }"#
+                .into(),
+            "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input \
+             'git+https://example.com/x?shallow=1&submodules=1'"
+                .into(),
+        ),
+        (
+            r#"builtins.fetchTree { type = "git"; url = "https://example.com/x.git?foo=bar"; ref = "refs/heads/main"; }"#
+                .into(),
+            "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input \
+             'git+https://example.com/x.git?foo=bar&ref=refs/heads/main&shallow=1'"
+                .into(),
+        ),
+        (
+            r#"builtins.fetchTree { type = "gitlab"; owner = "a"; repo = "b"; }"#.into(),
+            "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input 'gitlab:a/b'".into(),
         ),
         (
             r#"builtins.fetchTree { type = "github"; owner = "a"; repo = "b"; }"#.into(),
@@ -227,6 +295,137 @@ fn unlocked_requests_fail_with_nix_pure_mode_errors_before_fetching() {
         );
     }
     assert!(fetcher.calls().is_empty());
+    // Nix resolves a reference over the network and then checks the hash.
+    for value in [
+        format!(
+            r#"builtins.fetchTree {{ type = "github"; owner = "a"; repo = "b"; narHash = "{HASH}"; }}"#
+        ),
+        format!(
+            r#"builtins.fetchTree {{ type = "git"; url = "https://example.com/x"; narHash = "{HASH}"; }}"#
+        ),
+    ] {
+        let err = evaluate(Some(&fetcher), &value).unwrap_err();
+        assert!(
+            matches!(err.root(), Error::Unsupported(m) if m.contains("only by narHash")),
+            "{value}: {err}"
+        );
+    }
+    assert!(fetcher.calls().is_empty());
+}
+
+#[test]
+fn named_tarballs_files_and_lockable_tarballs_match_nix() {
+    // Nix 2.36.0 evaluates this to the same derivation. A store name gives
+    // the tarball another path. A file is not unpacked and has no time of
+    // its own. A lockable tarball echoes rev and revCount, as flake-compat
+    // passes them, and keeps the archive's time.
+    let fetcher = Fetcher::new();
+    let flake = r#"{
+        outputs = {self}: {
+            packages.x86_64-linux.default = let
+                named = builtins.fetchTarball { url = "URL"; sha256 = "HASH"; name = "grammars"; };
+                file = builtins.fetchTree { type = "file"; url = "FILE_URL"; narHash = "FILE_HASH"; lastModified = 7; };
+                flakehub = builtins.fetchTree { type = "tarball"; url = "URL"; narHash = "HASH"; rev = "REV"; revCount = 42; };
+                version = (builtins.fromJSON (builtins.readFile file)).metadata.version;
+            in
+            assert builtins.removeAttrs file [ "outPath" ] == {
+                lastModified = 7; lastModifiedDate = "19700101000007"; narHash = "FILE_HASH"; };
+            assert builtins.removeAttrs flakehub [ "outPath" ] == {
+                lastModified = 1700000000; lastModifiedDate = "20231114221320"; narHash = "HASH";
+                rev = "REV"; revCount = 42; shortRev = "86d69d5"; };
+            assert builtins.getContext file.outPath == { "FILE_SOURCE".path = true; };
+            assert builtins.readFile (named + "/tree-sitter.json") == builtins.readFile file;
+            derivation {
+                name = "grammar-${version}+${flakehub.shortRev}";
+                builder = "/ignore"; system = "x86_64-linux";
+                inherit named;
+                file = file.outPath;
+                src = flakehub;
+                count = flakehub.revCount;
+                modified = file.lastModifiedDate;
+            };
+        };
+    }"#
+    .replace("FILE_URL", FILE_URL)
+    .replace("FILE_HASH", FILE_HASH)
+    .replace("FILE_SOURCE", FILE_SOURCE)
+    .replace("URL", URL)
+    .replace("HASH", HASH)
+    .replace("REV", REV);
+    let found = resolve(Some(&fetcher), &flake, &lock(json!({}), json!({})), &[]).unwrap();
+    assert_eq!(
+        found.drv_path,
+        "/nix/store/bri9ngh4ygfryi8m9pim1qsz7y7fnqk2-grammar-4.2.0+86d69d5.drv"
+    );
+    assert_eq!(
+        found.outputs()["out"],
+        "/nix/store/7ycp2b42kf2j9lf0q6p0mi021sn7bpdj-grammar-4.2.0+86d69d5"
+    );
+    assert_eq!(
+        found.sources,
+        [
+            "/nix/store/kyn25xcpwmk64clj5s8as6p7bd6jicwb-grammars".to_owned(),
+            FILE_SOURCE.to_owned(),
+            SOURCE.to_owned(),
+        ]
+        .into()
+    );
+    // The named and lockable tarballs share one fetch.
+    assert_eq!(
+        fetcher.sorted_calls(),
+        [
+            LockedFetch::Tarball {
+                url: URL.into(),
+                nar_hash: HASH.into()
+            },
+            LockedFetch::File {
+                url: FILE_URL.into(),
+                nar_hash: FILE_HASH.into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn tarball_names_follow_nix_store_path_rules() {
+    // Paths from Nix 2.36.0. An empty name is the URL's base name.
+    let fetcher = Fetcher::new();
+    let tarball = |name: &str| {
+        format!(r#"builtins.fetchTarball {{ url = "{URL}"; sha256 = "{HASH}"; name = "{name}"; }}"#)
+    };
+    let expr = format!(
+        r#"assert {} == "{SOURCE}";
+        assert {} == "/nix/store/yxhi5h10bzzrvbi40h5ix4yncmb3ypik-foo";
+        assert {} == "/nix/store/fwnb7xm0m0s3nxxw98mlhnwklnsldbip-grammars.tar.gz";
+        assert {} == "/nix/store/37snwgvc8sw89gn4gdyjx3l5lk3apac0-..x";
+        # Nix ignores `unpack` given as a string, Boolean or integer.
+        assert builtins.all (unpack: (builtins.fetchTree {{
+            type = "tarball"; url = "{URL}"; narHash = "{HASH}"; inherit unpack; }}).outPath == "{SOURCE}")
+            [ "yes" 0 1 false (builtins.fetchTree {{ {REQUEST} }}).outPath ];
+        builtins.fetchTree {{ {REQUEST} }}"#,
+        tarball("source"),
+        tarball("foo"),
+        tarball(""),
+        tarball("..x"),
+    );
+    evaluate(Some(&fetcher), &expr).unwrap();
+    assert_eq!(
+        fetcher.sorted_calls(),
+        [
+            github(None),
+            LockedFetch::Tarball {
+                url: URL.into(),
+                nar_hash: HASH.into()
+            },
+        ]
+    );
+    for name in [".", "..", ".-x", "..-x", "a b", "a/b", &"x".repeat(212)] {
+        let err = evaluate(Some(&fetcher), &tarball(name)).unwrap_err();
+        assert!(
+            matches!(err.root(), Error::Fetch(m) if m.contains("invalid store path name")),
+            "{name}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -248,6 +447,38 @@ fn hashes_are_checked_and_failures_are_final() {
     };
     let err = evaluate(Some(&lying), &tarball).unwrap_err();
     assert!(matches!(err.root(), Error::Fetch(m) if m.contains("verifying")));
+    // As in Nix, an empty hash is SHA-256 zero: fetched, then a mismatch.
+    for value in [
+        format!(r#"builtins.fetchTarball {{ url = "{URL}"; sha256 = ""; }}"#),
+        format!(r#"builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = ""; }}"#),
+    ] {
+        let fetcher = Fetcher::new();
+        let err = evaluate(Some(&fetcher), &value).unwrap_err();
+        assert!(
+            matches!(err.root(), Error::Fetch(m) if m.contains(&format!("expected {ZERO}, got {HASH}"))),
+            "{value}: {err}"
+        );
+        assert_eq!(
+            fetcher.calls(),
+            [LockedFetch::Tarball {
+                url: URL.into(),
+                nar_hash: ZERO.into()
+            }]
+        );
+    }
+    // A file request never accepts a directory, whatever its hash.
+    let directory = Fetcher {
+        file: grammar().nar,
+        ..Fetcher::new()
+    };
+    let file = format!(
+        r#"builtins.fetchTree {{ type = "file"; url = "{FILE_URL}"; narHash = "{FILE_HASH}"; }}"#
+    );
+    let err = evaluate(Some(&directory), &file).unwrap_err();
+    assert!(
+        matches!(err.root(), Error::Fetch(m) if m.contains("verifying")),
+        "{err}"
+    );
     // A transport failure stops evaluation, even under tryEval.
     let failing = Fetcher {
         fail: true,
@@ -291,7 +522,21 @@ fn fetches_are_lazy_and_need_a_fetcher_and_an_https_url() {
         tarball.replace("https://", "http://"),
         tarball.replace("https://", "https://user@"),
         tarball.replace(".gz", ".gz#x"),
-        format!(r#"builtins.fetchTarball {{ url = "{URL}"; sha256 = "{HASH}"; name = "x"; }}"#),
+        format!(
+            r#"builtins.fetchTree {{ type = "file"; url = "{FILE_URL}"; narHash = "{FILE_HASH}"; name = "x"; }}"#
+        ),
+        format!(
+            r#"builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = "{HASH}"; rev = "main"; }}"#
+        ),
+        format!(
+            r#"builtins.fetchTree {{ type = "gitlab"; owner = "a"; repo = "b"; rev = "{REV}"; }}"#
+        ),
+        format!(
+            r#"builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = "{HASH}"; unpack = null; }}"#
+        ),
+        format!(
+            r#"builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = "{HASH}"; unpack = -1; }}"#
+        ),
         format!(r#"builtins.fetchTree {{ {REQUEST} ref = "main"; }}"#),
         format!(
             r#"builtins.fetchTree {{ {} }}"#,
