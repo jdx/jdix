@@ -680,8 +680,8 @@ fn mixed_cache_builds_without_a_sandbox_in_the_system_store() {
         &closure(),
         Some("out"),
         &cache.client(),
-        Path::new("/nix/store"),
-        &dirs.builds,
+        BuildDirs::new(Path::new("/nix/store"), &dirs.builds),
+        ClosureOptions::new(),
         |key| cache.fetch(key),
     )
     .unwrap();

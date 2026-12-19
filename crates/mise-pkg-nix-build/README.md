@@ -265,8 +265,15 @@ The shell must provide Bash and a self-contained `stdenv/setup`. The shell deriv
 Where no sandbox can start, as in Docker with its default seccomp profile, which refuses user namespaces, a plan in the system store at `/nix/store` can build without one. The container or machine is then the only isolation. Call `ClosurePlan::without_sandbox` explicitly; nothing turns it on by itself:
 
 ```rust,ignore
-let plan = ClosurePlan::new(&closure, Some("out"), &client, Path::new("/nix/store"), &builds, fetch)?
-    .without_sandbox()?;
+let plan = ClosurePlan::new(
+    &closure,
+    Some("out"),
+    &client,
+    BuildDirs::new(Path::new("/nix/store"), &builds),
+    ClosureOptions::new(),
+    fetch,
+)?
+.without_sandbox()?;
 let report = plan.execute_in_system_store_trusted(&mut BuildCache::default(), upstream)?;
 ```
 

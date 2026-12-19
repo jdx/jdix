@@ -327,27 +327,48 @@ impl StorePlan {
 /// ever taken. Across file systems the output is copied out under the
 /// claim, whose release then removes it from the store.
 fn take_output(store: &HeldStore, name: &str, claim: &mut Claim, target: &Path) -> io::Result<()> {
-    let moved = match claim.move_out(target) {
-        // Moving a directory to another parent rewrites its `..`, which
-        // needs write access to it; the builder may have sealed it. The
-        // claim covered the name, or this would have failed with
-        // InvalidData, so open it up and move it again. Its mode stays
-        // open: canonicalization must list it, and resets every mode.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            let Some(mode) = store.sealed(name) else {
-                return Err(error);
+    match claim.move_out(target) {
+        // The move seals a sealed directory again where it lands. Open it
+        // up: canonicalization must list it, and resets every mode anyway.
+        Ok(()) => {
+            let (Some(parent), Some(base)) = (target.parent(), target.file_name()) else {
+                return Ok(());
             };
-            store.open_up(name, mode)?;
-            return claim.move_out(target);
+            let parent = fs::File::open(parent)?;
+            match sealed(&parent, base) {
+                Some(mode) => open_up(&parent, base, mode),
+                None => Ok(()),
+            }
         }
-        moved => moved,
-    };
-    match moved {
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
             copy_tree(&store.path(name), target, 0)
         }
-        moved => moved,
+        Err(error) => Err(error),
     }
+}
+
+/// Give the directory at `name` in `dir` owner access, without following a
+/// link put there since: opened with O_PATH and O_NOFOLLOW, which needs no
+/// access to it, and changed through that descriptor.
+fn open_up(dir: impl AsFd, name: impl rustix::path::Arg, mode: u32) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let dir = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
+    fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o700) & 0o7777))
+}
+
+/// The mode of `name` in `dir` if it is a directory its owner can't fully
+/// use.
+fn sealed(dir: impl AsFd, name: impl rustix::path::Arg) -> Option<u32> {
+    let stat = rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    let directory =
+        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory;
+    (directory && stat.st_mode & 0o700 != 0o700).then_some(stat.st_mode)
 }
 
 fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
@@ -1120,29 +1141,6 @@ impl HeldStore {
     /// Whether anything is at `name` in the held directory.
     fn entry(&self, name: &str) -> Option<rustix::fs::Stat> {
         rustix::fs::statat(&self.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()
-    }
-
-    /// Give the directory at `name` owner access, without following a link
-    /// put there since: opened with O_PATH and O_NOFOLLOW, which needs no
-    /// access to it, and changed through that descriptor.
-    fn open_up(&self, name: &str, mode: u32) -> io::Result<()> {
-        use rustix::fs::{Mode, OFlags};
-        let dir = rustix::fs::openat(
-            &self.dir,
-            name,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
-        fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o700) & 0o7777))
-    }
-
-    /// The mode of `name` if it is a directory its owner can't write to.
-    fn sealed(&self, name: &str) -> Option<u32> {
-        let stat = self.entry(name)?;
-        let directory =
-            rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory;
-        (directory && stat.st_mode & 0o700 != 0o700).then_some(stat.st_mode)
     }
 }
 
