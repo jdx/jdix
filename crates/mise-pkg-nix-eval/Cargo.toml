@@ -12,7 +12,7 @@ verified-sources = ["dep:mise-pkg-store", "serde_json/raw_value"]
 [dependencies]
 hex = "0.4"
 md-5 = "0.11"
-mise-pkg-store = { version = "=0.0.3", path = "../mise-pkg-store", optional = true }
+mise-pkg-store = { version = "=0.0.4", path = "../mise-pkg-store", optional = true }
 serde.workspace = true
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha1 = "0.10"

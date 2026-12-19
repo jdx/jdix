@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/jdx/mise-pkg/compare/v0.0.3...v0.0.4) - 2026-12-19
+
+### Added
+
+- *(store)* opt-in system store at /nix/store with no relocation ([#463](https://github.com/jdx/mise-pkg/pull/463))
+- *(nix-build)* reuse relocated dev shell inputs on macOS ([#432](https://github.com/jdx/mise-pkg/pull/432))
+- *(store)* hard-link unchanged files from opted-in stores into prefixes ([#421](https://github.com/jdx/mise-pkg/pull/421))
+- *(env)* give package pkg-config files runtime paths and hide host .pc files ([#406](https://github.com/jdx/mise-pkg/pull/406))
+- *(catalog)* make scheduled discovery and native verification sturdier ([#396](https://github.com/jdx/mise-pkg/pull/396))
+
+### Fixed
+
+- *(store)* keep and report objects another user owns ([#425](https://github.com/jdx/mise-pkg/pull/425))
+
+### Other
+
+- run the catalog check in parallel steps and cap the saved build cache ([#410](https://github.com/jdx/mise-pkg/pull/410))
+
 ## [0.0.3](https://github.com/jdx/mise-pkg/compare/v0.0.2...v0.0.3) - 2026-12-19
 
 ### Added
