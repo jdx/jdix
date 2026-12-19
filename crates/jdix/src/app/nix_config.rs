@@ -43,8 +43,8 @@ const CACHES: [&str; 4] = [
 /// jdix's decision for a flake's `nixConfig`. Caches and keys: an explicit
 /// refusal, then --accept-flake-config, then a `nix-config` grant in the
 /// shared trust store that covers them, then a prompt on a terminal, whose
-/// `always` records that grant. A prompt setting that could run code needs
-/// --accept-flake-config or a terminal answer, for this run only.
+/// `y` records that grant. A prompt setting that could run code needs
+/// --accept-flake-config, for this run only.
 pub struct Trust {
     pub accept: bool,
     pub refuse: bool,
@@ -94,13 +94,7 @@ fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) ->
         let allowed = if is_cache {
             caches
         } else {
-            inert_prompt(name, value)
-                || (!policy.refuse
-                    && (policy.accept
-                        || trust::ask(
-                            &format!("allow flake setting '{name}' = '{value}'?"),
-                            false,
-                        )? == trust::Answer::Once))
+            inert_prompt(name, value) || (!policy.refuse && policy.accept)
         };
         if !allowed {
             untrusted(name);

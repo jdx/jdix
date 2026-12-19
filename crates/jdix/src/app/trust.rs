@@ -56,30 +56,32 @@ pub fn allow_command(root: &Path, grant: &Grant, project: bool) -> String {
     }
 }
 
-/// The answer to a trust prompt.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Answer {
-    No,
-    Once,
-    Always,
+fn terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-/// Ask on the terminal, offering `always` only when it can be recorded.
-/// Without a terminal, the answer is no.
-pub fn ask(question: &str, always: bool) -> Result<Answer> {
-    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-        return Ok(Answer::No);
+/// Ask on the terminal. Without one, the answer is no.
+fn ask(question: &str) -> Result<bool> {
+    if !terminal() {
+        return Ok(false);
     }
-    let choices = if always { "[y/N/always]" } else { "[y/N]" };
-    eprint!("{question} {choices} ");
+    eprint!("{question} [y/N] ");
     std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().lock().read_line(&mut answer)?;
-    Ok(match answer.trim() {
-        "y" | "Y" | "yes" => Answer::Once,
-        "always" if always => Answer::Always,
-        _ => Answer::No,
-    })
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+/// Record a grant the user just agreed to, saying when it cannot apply yet.
+fn record(store: &TrustStore, root: &Path, grant: Grant, project: bool) -> Result<()> {
+    store.allow(root, grant, VIA).map_err(fail)?;
+    if !project {
+        eprintln!(
+            "recorded; it applies on later runs once the project is trusted: jdix trust {}",
+            shell_word(&root.display().to_string())
+        );
+    }
+    Ok(())
 }
 
 /// The caches and keys a set of settings asks for, or None when it names
@@ -111,10 +113,12 @@ pub fn flake_caches(settings: &BTreeMap<String, String>) -> Result<Option<NixCon
     )
 }
 
-/// Whether the project's grants cover `requested`; on a terminal, ask.
-/// `what` names who asks, as in "flake 'path:/src'".
+/// Whether the project's grants cover `requested`. On a terminal, ask,
+/// and `y` records a grant pinned to exactly this set. `what` names who
+/// asks, as in "flake 'path:/src'".
 pub fn caches_allowed(root: &Path, what: &str, requested: &NixConfig) -> Result<bool> {
-    let grants = grants(root)?;
+    let store = store()?;
+    let grants = store.load(root).map_err(fail)?;
     if grants.nix_config(requested).is_some() {
         return Ok(true);
     }
@@ -125,17 +129,13 @@ pub fn caches_allowed(root: &Path, what: &str, requested: &NixConfig) -> Result<
     for key in requested.trusted_public_keys() {
         question += &format!("  trusted-public-key {key}\n");
     }
-    question += "Use them?";
-    match ask(&question, grants.project().is_some())? {
-        Answer::No => Ok(false),
-        Answer::Once => Ok(true),
-        Answer::Always => {
-            store()?
-                .allow(root, Grant::NixConfig(requested.clone()), VIA)
-                .map_err(fail)?;
-            Ok(true)
-        }
+    question += "Allow them for this project?";
+    if !ask(&question)? {
+        return Ok(false);
     }
+    let grant = Grant::NixConfig(requested.clone());
+    record(&store, root, grant, grants.project().is_some())?;
+    Ok(true)
 }
 
 /// The hook command a refusal names, for a capture that has a hook.
@@ -157,8 +157,8 @@ fn hook_grant(captured: &Captured) -> Result<Option<(PathBuf, Grant)>> {
 }
 
 /// Whether to run the dev shell's `shellHook`: a hook grant pinned to this
-/// exact hook, else a terminal answer. Without either, fail with the
-/// command that records the grant.
+/// exact hook, else a terminal answer, whose `y` records that grant.
+/// Without either, fail with the command that records the grant.
 pub fn hook_allowed(captured: &Captured) -> Result<bool> {
     if captured.shell_hook().is_none() {
         return Ok(false);
@@ -183,20 +183,15 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
         return Ok(true);
     }
     let hook = captured.shell_hook().unwrap_or_default();
-    let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    if tty {
+    if terminal() {
         eprintln!(
             "{}#{attribute} has a shellHook that jdix has not been allowed to run:\n{}\n",
             root.display(),
             hook.trim_end()
         );
-        match ask("Run it?", grants.project().is_some())? {
-            Answer::Once => return Ok(true),
-            Answer::Always => {
-                store.allow(&root, grant, VIA).map_err(fail)?;
-                return Ok(true);
-            }
-            Answer::No => {}
+        if ask("Allow it for this project?")? {
+            record(store, &root, grant, grants.project().is_some())?;
+            return Ok(true);
         }
     }
     Err(Error::msg(format!(
@@ -339,7 +334,7 @@ fn check_pin(ctx: &Context, root: &Path, grant: Grant) -> Result<Grant> {
 
 /// Show the current artifact of a bare kind and pin it after `y`.
 fn bare(ctx: &Context, root: &Path, kind: BareKind) -> Result<Option<Grant>> {
-    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+    if !terminal() {
         return Err(Error::msg(
             "a bare grant needs a terminal to confirm it; pass the pinned form instead",
         ));
@@ -378,7 +373,7 @@ fn bare(ctx: &Context, root: &Path, kind: BareKind) -> Result<Option<Grant>> {
             Grant::go_proxy_sum(&sha).map_err(fail)?
         }
     };
-    Ok((ask(&format!("Allow {grant}?"), false)? == Answer::Once).then_some(grant))
+    Ok(ask(&format!("Allow {grant}?"))?.then_some(grant))
 }
 
 /// The dev shell of `<root>/<flake>#<attribute>`, captured as `jdix dev`
