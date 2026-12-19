@@ -63,6 +63,9 @@ pub struct CopyState {
     pending: Vec<std::path::PathBuf>,
     #[cfg(target_os = "macos")]
     pub(super) scratch: bool,
+    // A durable file was synced and still needs a device cache flush.
+    #[cfg(target_os = "macos")]
+    flush: bool,
     // Set once the filesystem refuses to clone, so unchanged files are not
     // compared against their input again.
     #[cfg(target_os = "linux")]
@@ -352,27 +355,57 @@ impl CopyState {
         Ok(Copied::Ready(hash.finalize().into()))
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn sync_file(&self, file: File) -> io::Result<()> {
-        // On macOS both File::sync_all and File::sync_data request
-        // F_FULLFSYNC. Scratch never survives a restart as usable state.
-        // Still surface writeback errors and close the file before signing.
-        #[cfg(target_os = "macos")]
-        if self.scratch {
-            return Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(&file))?);
-        }
+    // On macOS both File::sync_all and File::sync_data request F_FULLFSYNC,
+    // which flushes the whole device cache. Doing that per file dominated
+    // warm reinstalls. Hand each file to the device here and flush its cache
+    // once in [Self::finish]. Scratch never survives a restart as usable
+    // state and needs no flush at all. Still surface writeback errors and
+    // close the file before signing.
+    #[cfg(target_os = "macos")]
+    fn sync_file(&mut self, file: File) -> io::Result<()> {
+        self.flush |= !self.scratch;
+        Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(&file))?)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn sync_file(&mut self, file: File) -> io::Result<()> {
         file.sync_all()
     }
 
-    pub fn finish(self) -> io::Result<Report> {
+    /// Complete the copy into `output`, the directory holding every tree.
+    pub fn finish(self, output: &Path) -> io::Result<Report> {
         #[cfg(target_os = "macos")]
         if !self.pending.is_empty() {
             binary::verify(&self.pending)?;
         }
+        #[cfg(target_os = "macos")]
+        if self.flush {
+            flush_device(output)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = output;
         #[cfg(target_os = "linux")]
         self.writes.finish()?;
         Ok(self.report)
     }
+}
+
+/// Persist the device's volatile write cache. F_FULLFSYNC on any descriptor
+/// asks the device to flush all of it, so one request after the per-file
+/// syncs covers every file already handed to the device.
+#[cfg(target_os = "macos")]
+pub(crate) fn flush_device(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
+    let dir = File::open(dir)?;
+    Ok(rustix::io::retry_on_intr(|| {
+        rustix::fs::fcntl_fullfsync(&dir)
+    })?)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    pub(crate) static DEVICE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 enum Copied {
@@ -1174,7 +1207,7 @@ fn rejects_damage_in_full_and_partial_signature_batches() {
         state.queue_check(path).unwrap();
     }
     fs::write(&damaged, b"truncated").unwrap();
-    assert!(state.finish().is_err());
+    assert!(state.finish(dir.path()).is_err());
 
     let mut full = CopyState::default();
     full.queue_check(&damaged).unwrap();
