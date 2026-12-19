@@ -41,8 +41,8 @@
 //!   was published at since. If emptying the marker cannot be made durable,
 //!   the confirmation is written back, so the name stays refused. Releasing
 //!   a claim and failing to confirm one retire their marker the same way.
-//! - A stale marker that cannot be finished, such as one over a tree too
-//!   deep to walk or one this user cannot write, stays: the name stays
+//! - A stale marker that cannot be finished, such as one this user cannot
+//!   write, stays: the name stays
 //!   refused, and the error is reported to the claim that asks for that
 //!   name. Claims on other names go ahead.
 //! - An unconfirmed stale marker: remove the marker only. Its holder stopped
@@ -93,8 +93,8 @@ use std::path::{Path, PathBuf};
 const CLAIMS: &str = "claims-v1";
 /// The content of a confirmed marker.
 const CONFIRMED: &[u8] = b"mise-pkg claim v1\n";
-/// A deeper tree than any build should write fails its removal instead.
-/// Each level holds a descriptor while its subtree is removed.
+/// How deep a removal descends before it moves a subtree up. Each level
+/// holds a descriptor while its subtree is removed.
 const MAX_DEPTH: usize = 128;
 
 fn errno(error: rustix::io::Errno) -> io::Error {
@@ -461,12 +461,18 @@ fn sweep_locked(store_dir: &File, claims: &File) -> io::Result<Vec<(Vec<u8>, io:
 
 /// Remove whatever is at `name` in `dir`, making directories writable
 /// first, as a build may have sealed them. Links are removed, never
-/// followed, and every step is relative to a held directory.
+/// followed, and every step is relative to a held directory. A subtree at
+/// [MAX_DEPTH] is moved up to the top of the tree and removed in a later
+/// pass, so a tree of any depth goes, while at most [MAX_DEPTH] descriptors
+/// are open at once.
 fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
-    fn remove(dir: &File, name: &CStr, depth: usize) -> io::Result<()> {
-        if depth > MAX_DEPTH {
-            return Err(invalid("claimed tree exceeds depth limit"));
-        }
+    fn remove(
+        top: &File,
+        dir: &File,
+        name: &CStr,
+        depth: usize,
+        moved: &mut u64,
+    ) -> io::Result<()> {
         let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
             Err(rustix::io::Errno::NOENT) => return Ok(()),
@@ -475,14 +481,51 @@ fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno);
         }
+        if depth >= MAX_DEPTH {
+            // Nothing else writes in the tree: its claim is being finished
+            // under the exclusive store lock.
+            loop {
+                let to = c_name(format!(".mise-pkg-deep-{moved}").as_bytes())?;
+                *moved += 1;
+                match rustix::fs::statat(top, &to, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(rustix::io::Errno::NOENT) => {
+                        return rustix::fs::renameat(dir, name, top, &to).map_err(errno);
+                    }
+                    Ok(_) => continue,
+                    Err(error) => return Err(errno(error)),
+                }
+            }
+        }
         let sub = open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
         rustix::fs::fchmod(&sub, Mode::RWXU).map_err(errno)?;
         for entry in names(&sub)? {
-            remove(&sub, &c_name(&entry)?, depth + 1)?;
+            remove(top, &sub, &c_name(&entry)?, depth + 1, moved)?;
         }
         rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(errno)
     }
-    remove(dir, name, 0)
+    let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(errno(error)),
+    };
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno);
+    }
+    let top = open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+    rustix::fs::fchmod(&top, Mode::RWXU).map_err(errno)?;
+    // Each pass empties the top but for the subtrees it moved there, each
+    // MAX_DEPTH levels shallower than it was.
+    let mut moved = 0;
+    loop {
+        let entries = names(&top)?;
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            remove(&top, &top, &c_name(&entry)?, 1, &mut moved)?;
+        }
+    }
+    rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(errno)
 }
 
 impl Claim {

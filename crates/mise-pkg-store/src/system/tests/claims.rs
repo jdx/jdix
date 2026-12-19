@@ -318,7 +318,7 @@ fn a_claim_covers_every_ascii_case_of_its_name() {
 }
 
 #[test]
-fn a_stale_claim_that_cannot_be_finished_blocks_only_its_name() {
+fn a_stale_claim_over_a_very_deep_tree_is_finished() {
     let root = store_root();
     let store = SystemStore::open_in(root.path()).unwrap();
     sweep(&store);
@@ -334,13 +334,10 @@ fn a_stale_claim_that_cannot_be_finished_blocks_only_its_name() {
             openat(&dir, "a", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap(),
         );
     }
-    // Claims on other names go ahead.
     sweep(&store);
-    let error = store.claim(BUILT).unwrap_err();
-    assert!(error.to_string().contains("cannot be finished"), "{error}");
-    let error = import(&store).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
-    assert_eq!(fs::read_to_string(marker(root.path())).unwrap(), CONFIRMED);
+    assert!(store.path().join(name()).symlink_metadata().is_err());
+    assert!(!marker(root.path()).exists());
+    store.claim(BUILT).unwrap().release().unwrap();
 }
 
 #[test]
