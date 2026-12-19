@@ -294,6 +294,15 @@ fn accepts_empty_reference_denylists() {
 }
 
 #[test]
+fn accepts_a_disabled_no_chroot() {
+    // Nix 2.36 lowers __noChroot = false to "", as nixpkgs github-runner
+    // does on Linux. "1" stays unsupported.
+    let mut f = Fixture::new(":");
+    f.json["derivations"][DRV]["env"]["__noChroot"] = json!("");
+    f.plan().unwrap();
+}
+
+#[test]
 fn rejects_references_crossing_a_read_boundary() {
     let f = Fixture::new(":");
     let work = f.plan().unwrap().output_path().with_file_name("work");
