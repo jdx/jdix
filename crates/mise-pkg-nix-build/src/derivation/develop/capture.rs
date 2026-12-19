@@ -47,10 +47,11 @@ done
 # would then skip variables, or all of them, and report an empty list.
 # They are unset here directly: a check in a subshell with its own
 # redirection passes when no descriptor is left for it. `unset -n` clears a
-# nameref itself rather than the variable it names; Bash before 4.3 has
-# neither.
+# nameref itself rather than the variable it names, and leaves an ordinary
+# variable for `unset -v`; Bash before 4.3 has no namerefs.
 if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
-    builtin unset -n mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
+    builtin unset -n mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value &&
+        builtin unset -v mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
 else
     builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
 fi || {
@@ -522,6 +523,12 @@ mod tests {
         let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
         assert_eq!(env.variables["PLAIN"], "original");
         assert_eq!(env.variables["text"], "text");
+        // Setup's own declarations of the script's names are cleared, not
+        // only namerefs: an integer `mise_dev_attrs` would hide every
+        // variable's attributes.
+        let setup = format!("export X=one\ndeclare -ix mise_dev_attrs=1\n{CAPTURE}");
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        assert_eq!(env.variables["X"], "one");
         // A nameref is not an exported variable of its own.
         let setup = format!("export X=one\ndeclare -n R=X 2>/dev/null\n{CAPTURE}");
         let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();

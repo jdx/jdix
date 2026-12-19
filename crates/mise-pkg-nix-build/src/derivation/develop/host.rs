@@ -18,8 +18,10 @@ use std::process::Command;
 /// layers above the shell set, so that they still win over the hook. The
 /// files sit in `$mise_dev_dir`, so no path is written into shell source.
 /// `read -d ''` fails at the end of a file without NUL, so its status is
-/// ignored. The `PATH` the hook starts with is recorded, since Bash supplies
-/// one when the environment has none.
+/// ignored. The exports the hook starts with are recorded as the baseline
+/// it is compared with, since Bash resets some of them, such as `IFS`, and
+/// [STARTUP] keeps others out until after the hook. So is the `PATH` it
+/// starts with, since Bash supplies one when the environment has none.
 ///
 /// The hook starts with Bash's default options, as in the sandbox:
 /// [STARTUP] keeps inherited options out of Bash's environment. It is
@@ -28,10 +30,8 @@ use std::process::Command;
 /// records and restores, then set again for an interactive session.
 ///
 /// The record is complete only once `complete` exists, so a failed write
-/// never leaves a snapshot to read. Each value set again is checked
-/// afterwards: a hook that made it read-only or changes it on assignment,
-/// as `declare -u` does, stops the session rather than letting it run with
-/// the hook's value.
+/// never leaves a snapshot to read. `set_again!` describes how values are
+/// set again after the hook.
 macro_rules! hook_body {
     () => {
         concat!(
@@ -39,15 +39,22 @@ macro_rules! hook_body {
 builtin set +eu
 if [[ -n $mise_dev_record ]]; then
     builtin printf '%s' "${PATH-}" > "$mise_dev_dir/path0" || builtin exit 125
+    {
+"#,
+            list_exports!(),
+            r#"
+    } > "$mise_dev_dir/exports0" || builtin exit 125
 fi
 IFS= builtin read -r -d '' shellHook < "$mise_dev_dir/hook" || builtin true
 builtin export shellHook
 builtin source "$mise_dev_dir/hook"
 # Unset directly, not checked in a subshell, which a redirection failure
-# would let pass, and with `-n` so that a nameref is cleared rather than
-# the variable it names. Neither changes `$-`.
+# would let pass. `unset -n` clears a nameref rather than the variable it
+# names, and leaves an ordinary variable for `unset -v`. Neither changes
+# `$-`.
 if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
-    builtin unset -n mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv
+    builtin unset -n mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv &&
+        builtin unset -v mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv
 else
     builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv
 fi || {
@@ -64,19 +71,9 @@ if [[ -n $mise_dev_record ]]; then
     } > "$mise_dev_dir/exports" || builtin exit 125
     builtin true > "$mise_dev_dir/complete" || builtin exit 125
 fi
-while IFS= builtin read -r -d '' mise_dev_set || [[ -n $mise_dev_set ]]; do
-    mise_dev_name=${mise_dev_set%%=*}
-    mise_dev_value=${mise_dev_set#*=}
-    if [[ $mise_dev_name == PATH ]]; then
-        PATH=$mise_dev_value${PATH:+:$PATH} && builtin export PATH &&
-            [[ $PATH == "$mise_dev_value"* ]]
-    else
-        builtin export -- "$mise_dev_set" && [[ ${!mise_dev_name} == "$mise_dev_value" ]]
-    fi || {
-        builtin printf 'the shell hook kept %s from being set again\n' "$mise_dev_name" >&2
-        builtin exit 125
-    }
-done < "$mise_dev_dir/above"
+"#,
+            set_again!("above"),
+            r#"
 [[ $mise_dev_opts != *e* ]] || builtin set -e
 [[ $mise_dev_opts != *u* ]] || builtin set -u
 builtin unset mise_dev_set mise_dev_opts mise_dev_name mise_dev_value
@@ -85,15 +82,51 @@ builtin unset mise_dev_set mise_dev_opts mise_dev_name mise_dev_value
     };
 }
 
+/// Export each `name=value` in a launcher file again, after the hook. In
+/// `above`, `PATH` holds entries to prepend to the hook's. Whatever the hook
+/// declared the name as (an array, `declare -u`, `declare -i`, a nameref)
+/// is cleared first, so that the value is an exported scalar, and the whole
+/// value is then compared with `test`, which `nocasematch` does not change.
+/// A file that cannot be read, or a value that cannot be set, such as a
+/// read-only one, stops the session rather than letting it run with the
+/// hook's value.
+macro_rules! set_again {
+    ($file:literal) => {
+        concat!(
+            r#"
+while IFS= builtin read -r -d '' mise_dev_set || builtin test -n "$mise_dev_set"; do
+    mise_dev_name=${mise_dev_set%%=*}
+    mise_dev_value=${mise_dev_set#*=}
+    if builtin test "$mise_dev_name" = PATH; then
+        mise_dev_value=$mise_dev_value${PATH:+:$PATH}
+    fi
+    if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
+        builtin unset -n "$mise_dev_name" && builtin unset -v "$mise_dev_name"
+    else
+        builtin unset -v "$mise_dev_name"
+    fi && builtin export "$mise_dev_name=$mise_dev_value" &&
+        builtin test "${!mise_dev_name}" = "$mise_dev_value" || {
+        builtin printf 'the shell hook kept %s from being set again\n' "$mise_dev_name" >&2
+        builtin exit 125
+    }
+done < "$mise_dev_dir/"#,
+            $file,
+            r#"" || {
+    builtin printf 'cannot read the launcher file %s\n' "#,
+            $file,
+            r#" >&2
+    builtin exit 125
+}
+builtin unset mise_dev_set mise_dev_name mise_dev_value
+"#
+        )
+    };
+}
+
 /// Export what [STARTUP] kept out of Bash's environment, last.
 macro_rules! restore {
     () => {
-        r#"
-while IFS= builtin read -r -d '' mise_dev_set || [[ -n $mise_dev_set ]]; do
-    builtin export -- "$mise_dev_set" || builtin exit 125
-done < "$mise_dev_dir/restore"
-builtin unset mise_dev_set
-"#
+        set_again!("restore")
     };
 }
 
@@ -189,10 +222,12 @@ pub struct DevShellLaunch<'a> {
     pub above: &'a BTreeMap<OsString, OsString>,
     /// Record what the hook exported, for [Self::recorded_exports].
     pub record: bool,
-    /// An absolute path to an empty, private (0700), user-owned directory
-    /// for the launcher's files. Keep it until the session exits, then
-    /// remove it. It is absolute so that [Self::recorded_exports] reads
-    /// the same directory whatever the caller's working directory is then.
+    /// A canonical path to an empty, private (0700), user-owned directory
+    /// for the launcher's files, whose ancestors belong to root or the user
+    /// and are not writable by others unless sticky. Keep it until the
+    /// session exits, then remove it. It is absolute so that
+    /// [Self::recorded_exports] reads the same directory whatever the
+    /// caller's working directory is then.
     pub runtime: &'a Path,
 }
 
@@ -246,6 +281,12 @@ impl DevShellLaunch<'_> {
         // the launcher's files against it.
         let runtime = self.runtime;
         check_runtime(runtime)?;
+        if fs::read_dir(runtime)?.next().is_some() {
+            return Err(BuildError::Invalid(format!(
+                "expected an empty launcher directory: {}",
+                runtime.display()
+            )));
+        }
         if let Some(name) = self
             .env
             .keys()
@@ -262,6 +303,9 @@ impl DevShellLaunch<'_> {
                 if let Some(value) = env.remove(OsStr::new(name))
                     && !NOT_RESTORED.contains(&name)
                 {
+                    if value.as_bytes().contains(&0) {
+                        return Err(BuildError::Invalid(format!("{name} contains NUL")));
+                    }
                     restore.extend_from_slice(name.as_bytes());
                     restore.push(b'=');
                     restore.extend_from_slice(value.as_bytes());
@@ -368,37 +412,39 @@ impl DevShellLaunch<'_> {
     }
 
     /// After a session with [Self::record] has run its hook, read what the
-    /// hook exported compared to [Self::env], before [Self::above] was set
-    /// again. Returns `None` if the hook never finished, for example
+    /// hook exported compared with the exports it started with, before
+    /// [Self::above] was set again. Returns `None` if the hook never finished, for example
     /// because it ended the session, or the record was not completely
     /// written. Values are compared as bytes, so an unchanged value need
     /// not be UTF-8; a changed one that is not is reported in
     /// [HookExports::dropped].
     pub fn recorded_exports(&self) -> Result<Option<HookExports>, BuildError> {
-        if !self.runtime.is_absolute() {
-            return Err(BuildError::Invalid(
-                "expected an absolute launcher directory".into(),
-            ));
-        }
+        check_runtime(self.runtime)?;
         match fs::symlink_metadata(self.runtime.join("complete")) {
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         }
-        let bytes = fs::read(self.runtime.join("exports"))?;
-        let (records, functions) = raw_records(&bytes)?;
-        if functions.is_some() {
-            return Err(BuildError::Invalid("malformed shell hook record".into()));
-        }
-        let malformed = || BuildError::Invalid("malformed shell hook record".into());
-        let after = records
+        let read = |file: &str| -> Result<Vec<(String, OsString)>, BuildError> {
+            let malformed = || BuildError::Invalid("malformed shell hook record".into());
+            let bytes = fs::read(self.runtime.join(file))?;
+            let (records, functions) = raw_records(&bytes)?;
+            if functions.is_some() {
+                return Err(malformed());
+            }
+            records
+                .into_iter()
+                .map(|(name, value)| {
+                    let name = std::str::from_utf8(name).map_err(|_| malformed())?;
+                    Ok((name.to_owned(), OsString::from_vec(value.to_vec())))
+                })
+                .collect()
+        };
+        let after = read("exports")?;
+        let mut before: BTreeMap<OsString, OsString> = read("exports0")?
             .into_iter()
-            .map(|(name, value)| {
-                let name = std::str::from_utf8(name).map_err(|_| malformed())?;
-                Ok((name.to_owned(), OsString::from_vec(value.to_vec())))
-            })
-            .collect::<Result<Vec<_>, BuildError>>()?;
-        let mut before = self.env.clone();
+            .map(|(name, value)| (name.into(), value))
+            .collect();
         if !before.contains_key(OsStr::new("PATH")) && after.iter().any(|(name, _)| name == "PATH")
         {
             let path0 = fs::read(self.runtime.join("path0"))?;
@@ -513,19 +559,38 @@ fn is_identifier(name: &str) -> bool {
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
+/// The launcher writes and reads its files by path, and Bash opens them by
+/// path too, so every directory on the way must be one no other user can
+/// change: the path is canonical, with no symlink to replace, and each
+/// ancestor belongs to root or the user and is not writable by others
+/// unless it is sticky, like `/tmp`, where others cannot replace an entry
+/// they do not own.
 fn check_runtime(dir: &Path) -> Result<(), BuildError> {
     use std::os::unix::fs::MetadataExt;
-    let meta = dir.symlink_metadata()?;
-    if !dir.is_absolute()
-        || !meta.is_dir()
-        || meta.permissions().mode() & 0o777 != 0o700
-        || meta.uid() != rustix::process::geteuid().as_raw()
-        || fs::read_dir(dir)?.next().is_some()
-    {
-        return Err(BuildError::Invalid(format!(
-            "expected an absolute, empty, private launcher directory: {}",
+    let invalid = || {
+        BuildError::Invalid(format!(
+            "expected a canonical, private launcher directory whose \
+             ancestors no other user can change: {}",
             dir.display()
-        )));
+        ))
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    if !dir.is_absolute() || dir.canonicalize()? != dir {
+        return Err(invalid());
+    }
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 || meta.uid() != euid {
+        return Err(invalid());
+    }
+    for ancestor in dir.ancestors().skip(1) {
+        let meta = ancestor.symlink_metadata()?;
+        let mode = meta.permissions().mode();
+        if !meta.is_dir()
+            || (meta.uid() != 0 && meta.uid() != euid)
+            || (mode & 0o022 != 0 && mode & 0o1000 == 0)
+        {
+            return Err(invalid());
+        }
     }
     Ok(())
 }
@@ -555,7 +620,11 @@ mod tests {
 
     fn fixture() -> Fixture {
         let temp = tempfile::tempdir().unwrap();
-        let runtime = temp.path().join("run");
+        // A umask such as 002 leaves it group-writable, which the
+        // launcher refuses for an ancestor.
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        // macOS's temporary directory is under the `/var` symlink.
+        let runtime = temp.path().canonicalize().unwrap().join("run");
         fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
         let env = BTreeMap::from([
             ("PATH".into(), "/usr/bin:/bin".into()),
@@ -918,6 +987,29 @@ set -- replaced
         fs::write(fixture.runtime.join("exports"), "").unwrap();
         let session = launch(&fixture, Some(":"), true);
         assert!(session.command(DevShellProgram::Command(&args)).is_err());
+        // Nor may another user be able to change the way to it: a symlink,
+        // or an ancestor others can write that is not sticky.
+        let parent = fixture.runtime.parent().unwrap();
+        let link = parent.join("link");
+        std::os::unix::fs::symlink(&fixture.runtime, &link).unwrap();
+        let shared = parent.join("shared");
+        fs::DirBuilder::new().mode(0o700).create(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let inner = shared.join("run");
+        fs::DirBuilder::new().mode(0o700).create(&inner).unwrap();
+        for runtime in [&link, &inner] {
+            let mut session = launch(&fixture, Some(":"), true);
+            session.runtime = runtime;
+            assert!(
+                session.command(DevShellProgram::Command(&args)).is_err(),
+                "{runtime:?}"
+            );
+            assert!(session.recorded_exports().is_err(), "{runtime:?}");
+        }
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        let mut session = launch(&fixture, None, false);
+        session.runtime = &inner;
+        assert!(session.command(DevShellProgram::Command(&args)).is_ok());
     }
 
     fn fresh(fixture: &Fixture) {
@@ -947,11 +1039,37 @@ set -- replaced
         let mut fixture = fixture();
         fixture.above = BTreeMap::from([("X".into(), "caller".into())]);
         let args = argv(&["/bin/sh", "-c", "echo ran"]);
+        // What the hook declared the name as never changes the value.
+        let print = argv(&["/bin/sh", "-c", r#"printf %s "$X""#]);
         for hook in [
-            "readonly X=hook",
             // macOS's Bash 3.2 has no `declare -u`.
             "if ((BASH_VERSINFO[0] >= 4)); then declare -u X; else declare -i X; fi",
             "declare -i X",
+            "declare -a X=(hook)",
+            "shopt -s nocasematch; export X=CALLER",
+        ] {
+            fresh(&fixture);
+            let output = launch(&fixture, Some(hook), false)
+                .command(DevShellProgram::Command(&print))
+                .unwrap()
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout, b"caller", "{hook}: {output:?}");
+        }
+        fixture.above.insert("PATH".into(), "/123".into());
+        fresh(&fixture);
+        let print = argv(&["/bin/sh", "-c", r#"printf %s "$PATH""#]);
+        let hook = "PATH=/hook; if ((BASH_VERSINFO[0] >= 4)); then declare -u PATH; fi";
+        let output = launch(&fixture, Some(hook), false)
+            .command(DevShellProgram::Command(&print))
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, b"/123:/hook", "{output:?}");
+        fixture.above.remove(OsStr::new("PATH"));
+        // A value that cannot be set again ends the session.
+        for hook in [
+            "readonly X=hook",
             "readonly mise_dev_set=",
             "readonly mise_dev_opts=",
             "readonly mise_dev_set=; ulimit -n 3",
@@ -976,6 +1094,27 @@ set -- replaced
             .output()
             .unwrap();
         assert_eq!(output.stdout, b"/bin", "{output:?}");
+        // So does a file to set again from that cannot be opened, in an
+        // interactive session too.
+        fixture.above = BTreeMap::from([("X".into(), "caller".into())]);
+        fresh(&fixture);
+        let mut child = launch(&fixture, Some("export X=hook; ulimit -n 3"), false)
+            .command(DevShellProgram::Bash)
+            .unwrap()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"echo \"X=$X\"\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
     }
 
     #[test]
@@ -995,6 +1134,29 @@ set -- replaced
             .output()
             .unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), "0:|a b");
+    }
+
+    #[test]
+    fn a_hook_that_does_nothing_records_nothing() {
+        // Values kept out until after the hook, or reset by Bash at startup,
+        // are not the hook's changes.
+        let mut fixture = fixture();
+        fixture.env.insert("POSIXLY_CORRECT".into(), "1".into());
+        fixture.env.insert("IFS".into(), ",".into());
+        let exports = run_recorded(&fixture, ":");
+        assert_eq!(exports, HookExports::default());
+        // A startup value with NUL is refused rather than cut short.
+        let mut fixture = self::fixture();
+        fixture.env.insert(
+            "POSIXLY_CORRECT".into(),
+            OsString::from_vec(b"a\0b".to_vec()),
+        );
+        let args = argv(&["true"]);
+        assert!(
+            launch(&fixture, Some(":"), false)
+                .command(DevShellProgram::Command(&args))
+                .is_err()
+        );
     }
 
     #[test]
