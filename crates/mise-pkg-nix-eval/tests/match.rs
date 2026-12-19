@@ -72,7 +72,6 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "?",
         "(ab",
         "ab)",
-        "λ",
         r"\\d",
     ] {
         assert!(
@@ -93,6 +92,14 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         evaluate(r#"builtins.match "(.)." "λ""#),
         Err(Error::Unsupported("non-UTF-8 match capture"))
     );
+    // Nix 2.36 matches a multibyte literal byte by byte, so a quantifier
+    // repeats only its last byte.
+    for source in [
+        r#"builtins.match "λ" "λ" == []"#,
+        r#"builtins.match "(λ+)" "λλ" == null"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
 }
 
 #[test]

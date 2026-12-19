@@ -25,40 +25,6 @@ enum Term {
     End,
 }
 
-impl Expression {
-    // With greedy wildcards at both ends, a leftmost longest split
-    // consumes the whole string whenever it matches. A mandatory atom
-    // prevents a second, empty match at the end.
-    fn spanning_split(&self) -> bool {
-        let [terms] = self.0.as_slice() else {
-            return false;
-        };
-        let mut required = false;
-        for (i, term) in terms.iter().enumerate() {
-            let Term::Capture(_, inner, None) = term else {
-                return false;
-            };
-            let [atoms] = inner.0.as_slice() else {
-                return false;
-            };
-            let wildcard =
-                |atom: Option<&Term>| matches!(atom, Some(Term::Byte(Class::ANY, Some(b'*'))));
-            if (i == 0 && !wildcard(atoms.first()))
-                || (i + 1 == terms.len() && !wildcard(atoms.last()))
-            {
-                return false;
-            }
-            for atom in atoms {
-                let Term::Byte(_, repeat) = atom else {
-                    return false;
-                };
-                required |= matches!(repeat, None | Some(b'+'));
-            }
-        }
-        required
-    }
-}
-
 impl<F: FnMut(usize) -> Result<()>> Parser<'_, F> {
     fn count(&mut self) -> Result<usize> {
         let mut n = 0;
@@ -150,17 +116,32 @@ impl<F: FnMut(usize) -> Result<()>> Parser<'_, F> {
     }
 }
 
-// Compile backwards so every branch ends at the same suffix. Split tries
-// its first edge first, including the greedy edge of a quantifier.
+// Compile backwards so every branch ends at the same suffix. Split is a
+// quantifier and tries its greedy edge first. Alt tries the left branch
+// of an alternation first.
 enum Step {
     Accept,
     Byte(Class, usize),
     Split(usize, usize),
+    Alt(usize, usize),
     Save(usize, usize),
     Anchor(bool, usize),
 }
 
-struct Pattern {
+// A search table entry for a state that reaches no accepting state.
+const NO_MATCH: u32 = u32::MAX;
+// At most 64 MiB of search table, whatever the work budget.
+const MAX_SEARCH_CELLS: usize = 1 << 24;
+
+/// The leftmost match at or after a position: its byte range, each
+/// capture's range, and the number of steps its path took.
+pub(super) struct Found {
+    pub(super) range: Range<usize>,
+    pub(super) captures: Vec<Option<Range<usize>>>,
+    pub(super) steps: usize,
+}
+
+pub(super) struct Pattern {
     steps: Vec<Step>,
     start: usize,
     captures: usize,
@@ -169,8 +150,8 @@ struct Pattern {
 }
 
 impl Pattern {
-    fn parse(pattern: &str, split: bool, charge: impl FnMut(usize) -> Result<()>) -> Result<Self> {
-        if !pattern.is_ascii() || pattern.contains('\0') {
+    fn parse(pattern: &str, search: bool, charge: impl FnMut(usize) -> Result<()>) -> Result<Self> {
+        if pattern.contains('\0') {
             return Err(INVALID);
         }
         let mut parser = Parser {
@@ -180,13 +161,14 @@ impl Pattern {
             charge,
         };
         let mut expr = parser.expression(0)?;
-        if parser.bytes.next().is_some() || (split && !expr.spanning_split()) {
+        if parser.bytes.next().is_some() {
             return Err(INVALID);
         }
         // A capture enclosing the entire expression always participates
-        // and spans the subject. Its endpoints need no table rows.
+        // and spans the subject. Its endpoints need no table rows. A search
+        // matches only part of the subject.
         let mut whole_captures = 0;
-        while let [terms] = expr.0.as_mut_slice() {
+        while !search && let [terms] = expr.0.as_mut_slice() {
             // Match always consumes the whole subject. Anchors around
             // this sole branch are redundant, even inside a full capture.
             if matches!(terms.first(), Some(Term::Begin)) {
@@ -254,7 +236,7 @@ impl Pattern {
                 };
             }
             fallback = Some(if let Some(other) = fallback {
-                self.push(Step::Split(next, other))
+                self.push(Step::Alt(next, other))
             } else {
                 next
             });
@@ -274,7 +256,7 @@ impl Pattern {
                 needed[i] += 1;
             };
             match *step {
-                Step::Split(x, y) => {
+                Step::Split(x, y) | Step::Alt(x, y) => {
                     depends(x);
                     depends(y);
                 }
@@ -310,7 +292,7 @@ impl Pattern {
                     Step::Byte(c, next) => {
                         pos < text.len() && c.contains(text[pos]) && ok[base + stride + next]
                     }
-                    Step::Split(x, y) => ok[base + x] || ok[base + y],
+                    Step::Split(x, y) | Step::Alt(x, y) => ok[base + x] || ok[base + y],
                     Step::Save(_, next) => ok[base + next],
                     Step::Anchor(begin, next) => {
                         pos == if *begin { 0 } else { text.len() } && ok[base + next]
@@ -334,7 +316,7 @@ impl Pattern {
                     pos += 1;
                     next
                 }
-                Step::Split(x, y) => {
+                Step::Split(x, y) | Step::Alt(x, y) => {
                     if ok[pos * stride + x] {
                         x
                     } else {
@@ -357,56 +339,152 @@ impl Pattern {
     }
 }
 
+impl Pattern {
+    // The end of the match each state and offset finds, searching like
+    // libstdc++'s std::regex_search with POSIX extended syntax: a
+    // depth-first search that keeps the longest match, the first one
+    // found on ties. An alternation tries both branches. A quantifier
+    // only stops repeating when the repeated branch finds no match at
+    // all, so `a?(abc)?` finds only `a` in `abc`.
+    fn ends(&self, text: &[u8]) -> Vec<u32> {
+        let stride = self.steps.len();
+        let mut ends = vec![NO_MATCH; (text.len() + 1) * stride];
+        for pos in (0..=text.len()).rev() {
+            let base = pos * stride;
+            for &i in &self.order {
+                ends[base + i] = match &self.steps[i] {
+                    // Bounded by the caller's text length check.
+                    Step::Accept => pos as u32,
+                    Step::Byte(c, next) if pos < text.len() && c.contains(text[pos]) => {
+                        ends[base + stride + next]
+                    }
+                    Step::Byte(..) => NO_MATCH,
+                    Step::Split(x, y) if ends[base + x] == NO_MATCH => ends[base + y],
+                    Step::Split(x, _) => ends[base + x],
+                    Step::Alt(x, y) => match (ends[base + x], ends[base + y]) {
+                        (NO_MATCH, other) | (other, NO_MATCH) => other,
+                        (x, y) => x.max(y),
+                    },
+                    Step::Save(_, next) => ends[base + next],
+                    Step::Anchor(begin, next) => {
+                        if pos == if *begin { 0 } else { text.len() } {
+                            ends[base + next]
+                        } else {
+                            NO_MATCH
+                        }
+                    }
+                };
+            }
+        }
+        ends
+    }
+
+    /// The leftmost match starting at or after `from`. Its captures follow
+    /// the first path the search finds to the match's end.
+    pub(super) fn search(&self, ends: &[u32], text: &[u8], from: usize) -> Option<Found> {
+        let stride = self.steps.len();
+        let first = (from..=text.len()).find(|&pos| ends[pos * stride + self.start] != NO_MATCH)?;
+        let mut slots = vec![[None; 2]; self.captures];
+        let (mut i, mut pos, mut steps) = (self.start, first, 0);
+        loop {
+            steps += 1;
+            let end = ends[pos * stride + i];
+            i = match self.steps[i] {
+                Step::Accept => break,
+                Step::Byte(_, next) => {
+                    pos += 1;
+                    next
+                }
+                Step::Split(x, y) | Step::Alt(x, y) => {
+                    if ends[pos * stride + x] == end {
+                        x
+                    } else {
+                        y
+                    }
+                }
+                Step::Save(slot, next) => {
+                    slots[slot / 2][slot % 2] = Some(pos);
+                    next
+                }
+                Step::Anchor(_, next) => next,
+            };
+        }
+        Some(Found {
+            range: first..pos,
+            captures: slots
+                .into_iter()
+                .map(|[start, end]| Some(start?..end?))
+                .collect(),
+            steps,
+        })
+    }
+}
+
 impl<'a> Eval<'a> {
     pub(super) fn match_string(&mut self, pattern: Id, arg: Id, depth: usize) -> Result<Head<'a>> {
         let Head::String(pattern) = self.force(pattern, depth)? else {
             return Err(Error::Type("string pattern for match"));
         };
-        self.match_fields(&pattern, arg, depth, false)
+        let pattern = self.regex(&pattern, false)?;
+        // Nix allows context on the subject only. Captures are plain strings.
+        let Head::String(text) = self.force(arg, depth)?.without_context() else {
+            return Err(Error::Type("string argument to match"));
+        };
+        let cells = self.regex_cells(&pattern, text.len())?;
+        let Some(captures) = pattern.boundaries(text.as_bytes(), cells) else {
+            return Ok(Head::Null);
+        };
+        self.captures(&text, captures, "non-UTF-8 match capture")
     }
 
-    pub(super) fn match_fields(
-        &mut self,
-        pattern: &str,
-        arg: Id,
-        depth: usize,
-        split: bool,
-    ) -> Result<Head<'a>> {
+    /// Parse a pattern for `match`, or for `split` to search with.
+    pub(super) fn regex(&mut self, pattern: &str, search: bool) -> Result<Pattern> {
         if pattern.len() > MAX_PATTERN {
             return Err(Error::Limit);
         }
         self.charge(64 * pattern.len())?;
-        let pattern =
-            Pattern::parse(pattern, split, |amount| self.charge(amount)).map_err(|e| match e {
-                Error::Unsupported(_) if split => Error::Unsupported("split regular expression"),
-                other => other,
-            })?;
-        // Nix allows context on the subject only. Captures are plain strings.
-        let Head::String(text) = self.force(arg, depth)?.without_context() else {
-            return Err(Error::Type(if split {
-                "string argument to split"
-            } else {
-                "string argument to match"
-            }));
-        };
-        let width = text.len() + 1;
+        Pattern::parse(pattern, search, |amount| self.charge(amount)).map_err(|e| match e {
+            Error::Unsupported(_) if search => Error::Unsupported("split regular expression"),
+            other => other,
+        })
+    }
+
+    /// Precharge every cell of a table for a subject of `len` bytes.
+    fn regex_cells(&mut self, pattern: &Pattern, len: usize) -> Result<usize> {
+        let width = len + 1;
         let cells = width.checked_mul(pattern.steps.len()).ok_or(Error::Limit)?;
-        // Precharge every cell. A split tests reachability in the same
-        // column. Byte tests and capture writes do more work. In particular,
-        // a byte, its greedy split and the accepting state still cost the
-        // same 32 units per offset as a single repeated atom did previously.
+        // A split tests reachability in the same column. Byte tests and
+        // capture writes do more work. In particular, a byte, its greedy
+        // split and the accepting state still cost the same 32 units per
+        // offset as a single repeated atom did previously.
         let work: usize = pattern
             .steps
             .iter()
             .map(|step| match step {
-                Step::Accept | Step::Split(..) => 8,
+                Step::Accept | Step::Split(..) | Step::Alt(..) => 8,
                 Step::Save(..) | Step::Anchor(..) | Step::Byte(..) => 16,
             })
             .sum();
         self.charge(width.checked_mul(work).ok_or(Error::Limit)?)?;
-        let Some(captures) = pattern.boundaries(text.as_bytes(), cells) else {
-            return Ok(Head::Null);
-        };
+        Ok(cells)
+    }
+
+    /// The search table for `split`, bounded in memory as well as work.
+    pub(super) fn search_table(&mut self, pattern: &Pattern, text: &[u8]) -> Result<Vec<u32>> {
+        let cells = self.regex_cells(pattern, text.len())?;
+        if cells > MAX_SEARCH_CELLS || text.len() >= NO_MATCH as usize {
+            return Err(Error::Limit);
+        }
+        Ok(pattern.ends(text))
+    }
+
+    /// Captures as strings, or null where a group didn't participate.
+    pub(super) fn captures(
+        &mut self,
+        text: &str,
+        captures: Vec<Option<Range<usize>>>,
+        invalid: &'static str,
+    ) -> Result<Head<'a>> {
         let mut ids = Vec::new();
         for range in captures {
             let Some(range) = range else {
@@ -414,12 +492,19 @@ impl<'a> Eval<'a> {
                 ids.push(self.push(Thunk::Done(Head::Null)));
                 continue;
             };
-            let capture = text
-                .get(range)
-                .ok_or(Error::Unsupported("non-UTF-8 match capture"))?;
+            let capture = bytes(text, range).ok_or(Error::Unsupported(invalid))?;
             self.charge(128 + capture.len())?;
             ids.push(self.push(Thunk::Done(Head::String(capture.into()))));
         }
         Ok(self.list(ids))
     }
+}
+
+/// A range of a subject. Nix compares bytes, so a nonempty range must
+/// still hold whole characters. An empty one can fall inside a character.
+pub(super) fn bytes(text: &str, range: Range<usize>) -> Option<&str> {
+    if range.is_empty() {
+        return Some("");
+    }
+    text.get(range)
 }
