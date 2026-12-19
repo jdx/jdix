@@ -290,6 +290,21 @@ fn an_unwalkable_prefix_that_fails_discards_the_manifest() {
     assert!(!fixture.manifest.exists());
 }
 
+// A prefix that fails the checks made before anything else loses its
+// manifest too.
+#[test]
+fn a_prefix_that_fails_its_precheck_discards_the_manifest() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let prefix = fixture.prefix.path();
+    fs::set_permissions(prefix, fs::Permissions::from_mode(0o755)).unwrap();
+    let (reused, _) = fixture.reuse();
+    fs::set_permissions(prefix, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(reused.is_err());
+    assert!(!fixture.manifest.exists());
+}
+
 // A label the full check refuses as Unsupported is never recorded as
 // reusable when a relocation is sealed.
 #[test]
