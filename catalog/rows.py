@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -114,7 +115,7 @@ def diff(base: Path, bundle: Path, store: Path) -> list[tuple[str, list[tuple[st
     new = _children("roots", _required(bundle, "roots", root))
     try:
         old = _children("roots", _object(store, "roots", r2.review_digest(base)))
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+    except (HTTPException, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
         print(f"Treating every tool as new: cannot read the base rows ({error})", file=sys.stderr)
         old = [None] * len(new)
     changed = []

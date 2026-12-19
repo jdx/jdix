@@ -513,16 +513,18 @@ class RowsTest(unittest.TestCase):
 
     def test_stage_uploads_everything_without_a_readable_base(self):
         bundle = self.bundle(self.changed())
-        self.served = {}
-        uploads = []
-        with patch.object(r2, "_public", side_effect=self.public), patch.object(rows, "verify"), \
-                patch.object(r2, "upload_review_object", side_effect=lambda *a: uploads.append(a)), \
-                contextlib.redirect_stderr(io.StringIO()) as messages:
-            rows.stage(self.cli, bundle, self.base)
-        self.assertIn("cannot read the base rows", messages.getvalue())
-        self.assertEqual(len([k for k, _ in uploads if k == "tools"]), len(self.changed()))
-        self.assertEqual(len([k for k, _ in uploads if k == "buckets"]), len(self.changed()) + 1)
-        self.assertEqual(uploads[-1][0], "roots")
+        missing = RuntimeError("public read returned HTTP 404")
+        for failure in (missing, TimeoutError("timed out"), http.client.IncompleteRead(b"")):
+            uploads = []
+            with self.subTest(failure=failure), patch.object(r2, "_public", side_effect=failure), \
+                    patch.object(rows, "verify"), \
+                    patch.object(r2, "upload_review_object", side_effect=lambda *a: uploads.append(a)), \
+                    contextlib.redirect_stderr(io.StringIO()) as messages:
+                rows.stage(self.cli, bundle, self.base)
+            self.assertIn("cannot read the base rows", messages.getvalue())
+            self.assertEqual(len([k for k, _ in uploads if k == "tools"]), len(self.changed()))
+            self.assertEqual(len([k for k, _ in uploads if k == "buckets"]), len(self.changed()) + 1)
+            self.assertEqual(uploads[-1][0], "roots")
 
     def test_stage_refuses_bundle_objects_altered_after_verification(self):
         bundle = self.bundle(self.changed())
