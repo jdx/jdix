@@ -519,11 +519,16 @@ contract in phase 1.
 - In the rootless store, every logical store path in values and function bodies is then
   rewritten to its realised host path. The shell is sourced on the host, where only those
   paths exist. With the real `/nix/store` the rewrite is the identity.
-- `IN_NIX_SHELL='impure'` is exported.
+- `IN_NIX_SHELL='impure'` and `dontAddDisableDepTrack='1'` are exported, as upstream's
+  environment always has them.
+- Variables with the integer attribute (`declare -i`, such as stdenv's hook guard
+  `noBrokenSymlinksHookInstalled`) are left out, as upstream leaves them out.
 - `--profile <path>`: makes `<path>` a link to `<path>-<n>-link`, which links to the
   environment's store object, as upstream. The same environment keeps generation `<n>`,
   and a changed one adds `<n+1>`, both under an exclusive lock on `<path>.lock` held from
-  reading the current generation until the links change. A regular file at `<path>` is
+  reading the current generation until the links change. The lock file is removed
+  before the lock is released, so none is left beside the profile, as upstream; a
+  waiter that then holds a removed file opens it again. A regular file at `<path>` is
   refused. The parent directory must exist (direnv creates it): upstream fails with
   `error: cannot read directory "<dir>": No such file or directory`, and so does jdix.
   In the rootless store, the target is a jdix-owned object holding the captured
@@ -602,9 +607,10 @@ on the host.
 
 Only `jdix profile wipe-history --profile <path>`, which direnv runs after
 `print-dev-env`. It removes every `<path>-<n>-link` except the one `<path>` points to,
-prints nothing and exits 0. It holds the same `<path>.lock` while it works, and fails,
-keeping every link, when `<path>` cannot be read or names none of its generations. A
-missing profile fails as upstream:
+prints nothing and exits 0. It holds the same `<path>.lock` while it works. With no
+generation links it succeeds whatever `<path>` is, missing or dangling, as upstream.
+Otherwise it fails, keeping every link, when `<path>` cannot be read or names none of
+its generations. A profile whose directory is missing fails as upstream:
 `error: opening lock file "<path>.lock": No such file or directory`, exit 1. Every other
 `profile` subcommand, and `wipe-history` without `--profile`, is refused.
 
