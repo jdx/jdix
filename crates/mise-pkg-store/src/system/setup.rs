@@ -137,6 +137,7 @@ enum Check {
     VolumeExists(bool),
     VolumeAtNix,
     VolumeOwnership,
+    IndexingOff,
 }
 
 impl Check {
@@ -172,6 +173,9 @@ impl Check {
             Check::VolumeOwnership => mac
                 .and_then(|m| m.volume.as_ref())
                 .is_some_and(|v| v.ownership),
+            Check::IndexingOff => mac
+                .and_then(|m| m.volume.as_ref())
+                .is_some_and(|v| v.indexing_off),
         }
     }
 }
@@ -397,6 +401,8 @@ pub struct Volume {
     pub device: String,
     pub mount_point: Option<String>,
     pub ownership: bool,
+    /// `mdutil -s` reports indexing disabled at the mount point.
+    pub indexing_off: bool,
 }
 
 impl Host {
@@ -466,6 +472,9 @@ impl MacHost {
                         .ok_or_else(|| io::Error::other("volume without a device"))?,
                     mount_point: plist_string(&plist, "MountPoint").filter(|m| !m.is_empty()),
                     ownership: plist_bool(&plist, "GlobalPermissionsEnabled") == Some(true),
+                    indexing_off: plist_string(&plist, "MountPoint")
+                        .filter(|m| !m.is_empty())
+                        .is_some_and(|m| indexing_off(&m)),
                 })
             }
             _ => None,
@@ -493,6 +502,20 @@ impl MacHost {
             at_nix,
         })
     }
+}
+
+/// Whether `mdutil -s` reports Spotlight indexing off for a mount point.
+#[cfg(target_os = "macos")]
+fn indexing_off(mount_point: &str) -> bool {
+    Command::new("/usr/bin/mdutil")
+        .args(["-s", mount_point])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("Indexing disabled")
+        })
 }
 
 /// The string value right after `<key>key</key>` in a plist.
@@ -763,11 +786,10 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
             RootCommand::new(DISKUTIL, &["enableOwnership", "/nix"]),
             Check::VolumeOwnership,
         ),
-        // The marker file shows that both Spotlight steps ran.
         Step::new(
             "turn off Spotlight indexing of the volume",
             RootCommand::new("/usr/bin/mdutil", &["-i", "off", "-d", "/nix"]),
-            Check::Exists(NEVER_INDEX),
+            Check::IndexingOff,
         ),
         Step::new(
             "keep Spotlight from indexing the volume again",

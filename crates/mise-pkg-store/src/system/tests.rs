@@ -454,6 +454,7 @@ fn macos_status_after_an_update_reset_the_mount_point() {
         device: "disk3s7".into(),
         mount_point: Some("/nix".into()),
         ownership: true,
+        indexing_off: true,
     };
     fs::write(root.path().join("nix/.metadata_never_index"), "").unwrap();
     let mut host = Host::at_root(
@@ -585,6 +586,7 @@ fn plans_a_macos_teardown_that_keeps_other_entries() {
         device: "disk3s7".into(),
         mount_point: Some("/nix".into()),
         ownership: true,
+        indexing_off: true,
     };
     let host = mac_as(
         root.path(),
@@ -776,4 +778,152 @@ fn installers_refuse_a_nix_store_before_fetching() {
     assert!(!Path::new("/nix/var/.mise-pkg-roots-v1").exists());
     let source = crate::install_source(Path::new("/nix/var"), root, b"");
     assert!(source.is_err());
+}
+
+/// Runs the macOS commands of a plan against a simulated host.
+struct FakeMac<'a> {
+    host: &'a std::cell::RefCell<Host>,
+    /// Whether `apfs.util -t` can create /nix without a reboot.
+    stitches: bool,
+}
+
+impl Runner for FakeMac<'_> {
+    fn run(&mut self, command: &RootCommand) -> io::Result<()> {
+        let mut host = self.host.borrow_mut();
+        let root = host.root.clone();
+        let at = |path: &str| root.join(path.trim_start_matches('/'));
+        let mac = host.macos.as_mut().unwrap();
+        let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
+        let stdin = command.stdin.as_deref().unwrap_or_default();
+        match (command.program.as_str(), args.as_slice()) {
+            ("/usr/bin/tee", ["-a", "/etc/synthetic.conf"]) => {
+                mac.synthetic.get_or_insert_default().push_str(stdin);
+            }
+            ("/usr/bin/tee", ["-a", "/etc/fstab"]) => {
+                mac.fstab.get_or_insert_default().push_str(stdin);
+            }
+            (program, ["-t"]) if program.ends_with("/apfs.util") => {
+                if self.stitches && mac.synthetic.as_deref().is_some_and(|s| s.contains("nix")) {
+                    fs::DirBuilder::new().mode(0o755).create(at("/nix"))?;
+                }
+            }
+            (
+                "/usr/sbin/diskutil",
+                [
+                    "apfs",
+                    "addVolume",
+                    "disk3",
+                    "APFS",
+                    name,
+                    "-mountpoint",
+                    "/nix",
+                ],
+            ) => {
+                assert_eq!(*name, VOLUME);
+                mac.volume = Some(Volume {
+                    device: "disk3s7".into(),
+                    mount_point: Some("/nix".into()),
+                    ..Volume::default()
+                });
+                mac.at_nix = Some(VOLUME.into());
+            }
+            ("/usr/sbin/diskutil", ["mount", "-mountPoint", "/nix", VOLUME]) => {
+                mac.volume.as_mut().unwrap().mount_point = Some("/nix".into());
+                mac.at_nix = Some(VOLUME.into());
+            }
+            ("/usr/sbin/diskutil", ["enableOwnership", "/nix"]) => {
+                mac.volume.as_mut().unwrap().ownership = true;
+            }
+            ("/usr/bin/mdutil", ["-i", "off", "-d", "/nix"]) => {
+                mac.volume.as_mut().unwrap().indexing_off = true;
+            }
+            ("/usr/sbin/diskutil", ["apfs", "deleteVolume", VOLUME]) => {
+                mac.volume = None;
+                mac.at_nix = None;
+                for entry in fs::read_dir(at("/nix"))? {
+                    let path = entry?.path();
+                    if path.is_dir() {
+                        fs::remove_dir_all(path)?;
+                    } else {
+                        fs::remove_file(path)?;
+                    }
+                }
+            }
+            ("/usr/bin/sed", ["-i", "", "-e", _, "/etc/synthetic.conf"]) => {
+                let text = mac.synthetic.take().unwrap_or_default();
+                mac.synthetic = Some(
+                    text.lines()
+                        .filter(|line| line.trim() != "nix")
+                        .map(|line| format!("{line}\n"))
+                        .collect(),
+                );
+            }
+            ("/usr/bin/sed", ["-i", "", "-e", _, "/etc/fstab"]) => {
+                let text = mac.fstab.take().unwrap_or_default();
+                mac.fstab = Some(
+                    text.lines()
+                        .filter(|line| !line.starts_with("LABEL=mise-pkg-nix "))
+                        .map(|line| format!("{line}\n"))
+                        .collect(),
+                );
+            }
+            ("/usr/bin/touch", [path]) => fs::write(at(path), "")?,
+            // Every file already belongs to the test user.
+            ("/usr/sbin/chown", [_, _]) => {}
+            ("/bin/chmod", [mode, path]) => fs::set_permissions(
+                at(path),
+                fs::Permissions::from_mode(u32::from_str_radix(mode, 8).unwrap()),
+            )?,
+            ("/usr/bin/tee", [path]) => fs::write(at(path), stdin)?,
+            ("/bin/mkdir", ["-p", path]) => fs::create_dir_all(at(path))?,
+            _ => panic!("unexpected command {command}"),
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn macos_setup_and_teardown_run_to_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let host = std::cell::RefCell::new(mac_as(
+        root.path(),
+        uid(),
+        MacHost {
+            synthetic: Some("opt\tUsers/me/opt\n".into()),
+            ..clean_mac()
+        },
+    ));
+    let probe = || Ok(host.borrow().clone());
+    let mut runner = FakeMac {
+        host: &host,
+        stitches: false,
+    };
+    // Without a reboot, setup stops once synthetic.conf names /nix.
+    let setup = plan_for(Action::Setup, &host.borrow()).unwrap();
+    let error = setup.run_with(&mut runner, probe).unwrap_err();
+    assert_eq!(error.number, 2);
+    let Status::Partial { reboot, .. } = status_for(&host.borrow()) else {
+        panic!();
+    };
+    assert!(reboot);
+    // After the reboot, running it again finishes.
+    runner.stitches = true;
+    let setup = plan_for(Action::Setup, &host.borrow()).unwrap();
+    assert!(setup.steps[0].done);
+    setup.run_with(&mut runner, probe).unwrap();
+    assert!(status_for(&host.borrow()).is_healthy());
+    assert!(plan_for(Action::Setup, &host.borrow()).unwrap().is_done());
+
+    let teardown = plan_for(Action::Teardown, &host.borrow()).unwrap();
+    assert_eq!(teardown.pending().count(), 3);
+    teardown.run_with(&mut runner, probe).unwrap();
+    assert!(
+        plan_for(Action::Teardown, &host.borrow())
+            .unwrap()
+            .is_done()
+    );
+    let mac = host.borrow().macos.clone().unwrap();
+    assert_eq!(mac.synthetic.as_deref(), Some("opt\tUsers/me/opt\n"));
+    assert_eq!(mac.fstab.as_deref(), Some(""));
+    assert!(mac.volume.is_none());
 }
