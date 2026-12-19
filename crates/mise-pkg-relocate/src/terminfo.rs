@@ -7,6 +7,7 @@ use std::{fs, io, path::Path};
 const STORE: &[u8] = b"/nix/store/";
 const INIT_FILE: usize = 51;
 const RESET_FILE: usize = 125;
+const ALIAS_PAD: &[u8] = b"////////";
 
 pub fn candidate(input: &Path, bytes: &[u8]) -> bool {
     bytes.starts_with(&0x011au16.to_le_bytes())
@@ -105,13 +106,22 @@ fn parse(bytes: &[u8], source: &[u8]) -> Option<Vec<(usize, String)>> {
             if !matches!(slot, INIT_FILE | RESET_FILE) {
                 return None;
             }
-            let file = value
+            // A macOS build restores the object's canonical spelling as
+            // eight extra slashes before it (see `restore_store`).
+            let pad = match value.strip_prefix(ALIAS_PAD) {
+                Some(rest) if rest.starts_with(source) => ALIAS_PAD.len(),
+                _ => 0,
+            };
+            let file = value[pad..]
                 .strip_prefix(source)?
                 .strip_prefix(b"/share/tabset/")?;
             if !matches!(file, b"std" | b"stdcrt" | b"vt100" | b"vt300") {
                 return None;
             }
-            fields.push((base + offset, std::str::from_utf8(file).ok()?.to_owned()));
+            fields.push((
+                base + offset + pad,
+                std::str::from_utf8(file).ok()?.to_owned(),
+            ));
         }
     }
     if !table.is_empty()
