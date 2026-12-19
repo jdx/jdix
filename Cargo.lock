@@ -2260,6 +2260,7 @@ dependencies = [
  "ed25519-dalek",
  "gix",
  "hex",
+ "jiff 0.2.46",
  "mise-pkg-nix-build",
  "mise-pkg-nix-eval",
  "mise-pkg-relocate",
