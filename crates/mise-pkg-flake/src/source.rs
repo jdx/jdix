@@ -221,6 +221,28 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
     }
 }
 
+/// The project a local path belongs to, as trust grants name it: the Git
+/// worktree around it, else the nearest directory at or above it with a
+/// `flake.nix`, else the directory itself. This is the [Flake::root] that
+/// [open] reports for a flake there.
+pub fn project_root(path: &Path) -> Result<PathBuf> {
+    let start = std::path::absolute(path)?.canonicalize().map_err(|err| {
+        Error::msg(format!(
+            "getting status of \"{}\": {}",
+            path.display(),
+            io_reason(&err)
+        ))
+    })?;
+    if let Some(root) = git_root(&start) {
+        return Ok(root);
+    }
+    Ok(start
+        .ancestors()
+        .find(|dir| dir.join("flake.nix").is_file())
+        .unwrap_or(&start)
+        .to_owned())
+}
+
 fn io_reason(err: &std::io::Error) -> String {
     match err.kind() {
         std::io::ErrorKind::NotFound => "No such file or directory".into(),

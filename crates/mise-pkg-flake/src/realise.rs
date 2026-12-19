@@ -94,7 +94,7 @@ impl Session {
     /// Snapshot a local flake and fetch its locked inputs.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
         let flake = source::open(&*self.report, self.settings.warn_dirty, flake)?;
-        self.apply(self.trust.decide(&nix_config::read(&flake))?)?;
+        self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
         let mut send = self.sender();
         let inputs = flake
             .snapshot

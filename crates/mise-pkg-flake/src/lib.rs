@@ -116,12 +116,13 @@ pub struct Quiet;
 
 impl Reporter for Quiet {}
 
-/// Decides which of a flake's `nixConfig` settings apply. It gets every
-/// literal setting as text and returns what to apply. The crate applies
-/// nothing on its own.
+/// Decides which of a flake's `nixConfig` settings apply. It gets the
+/// opened flake, for its project root, and every literal setting as text,
+/// and returns what to apply. The crate applies nothing on its own.
 pub trait TrustPolicy {
     fn decide(
         &self,
+        flake: &source::Flake,
         settings: &std::collections::BTreeMap<String, String>,
     ) -> Result<nix_config::Applied>;
 }
@@ -132,6 +133,7 @@ pub struct TrustNothing;
 impl TrustPolicy for TrustNothing {
     fn decide(
         &self,
+        _flake: &source::Flake,
         _settings: &std::collections::BTreeMap<String, String>,
     ) -> Result<nix_config::Applied> {
         Ok(nix_config::Applied::default())

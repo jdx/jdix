@@ -318,7 +318,7 @@ pub struct Trust {
     /// List the project's grants, or the current artifact of one kind
     #[usage(long)]
     pub show: bool,
-    /// Grant: project, hook:<attr>=sha256:<hex>, nix-config=sha256:<hex>, env:<VAR>, ...
+    /// Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...
     #[usage(long, var)]
     pub allow: Vec<String>,
     /// Remove matching grants
@@ -375,20 +375,15 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         ..Globals::default()
     };
     let (config, project) = config::Config::load_native(&globals)?;
-    let (substituters, keys) = project.caches();
-    if !substituters.is_empty() || !keys.is_empty() {
-        super::warn(
-            "ignoring the caches and keys in jdix.toml: a project's caches need a nix-config grant, which jdix cannot record yet",
-        );
-    }
     let mut ctx = Context { globals, config };
+    project_caches(&mut ctx, &project)?;
     ctx.globals.offline |= ctx.config.offline;
     match cli.command {
         Verb::Dev(cmd) => {
             cmd.deny.check()?;
             let enter = Enter {
                 installable: cmd.flake,
-                hook: Hook::Run,
+                hook: Hook::Check,
                 shell: if cmd.bash {
                     DevShell::Bash
                 } else {
@@ -408,7 +403,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             if cmd.refs.is_empty() {
                 let enter = Enter {
                     installable: None,
-                    hook: if cmd.hook { Hook::Run } else { Hook::Skip },
+                    hook: if cmd.hook { Hook::Check } else { Hook::Skip },
                     shell: DevShell::Bash,
                     ignore_environment: false,
                     keep: Vec::new(),
@@ -509,11 +504,50 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             StoreVerb::Status(_) => super::system::status(&ctx),
             StoreVerb::Teardown(cmd) => super::system::teardown(&ctx, cmd.yes),
         },
-        Verb::Trust(_) => Err(Error::Unsupported("'jdix trust' yet".into())),
+        Verb::Trust(cmd) => super::trust::trust(&ctx, cmd),
         Verb::Doctor(_) => super::doctor::doctor(&ctx),
         // Dispatch hands `jdix nix ...` to the shim before parsing.
         Verb::Nix(_) => unreachable!("jdix nix is dispatched before parsing"),
     }
+}
+
+/// Apply the caches and keys of the project's `jdix.toml` when a
+/// `nix-config` grant covers them, or a terminal answer allows them.
+fn project_caches(ctx: &mut Context, project: &config::Native) -> Result<()> {
+    let (substituters, keys) = project.caches();
+    let Some(requested) = super::trust::requested_caches(substituters, keys)? else {
+        return Ok(());
+    };
+    let Some(file) = config::project_file()? else {
+        return Ok(());
+    };
+    let dir = file.parent().unwrap_or(std::path::Path::new("."));
+    let root = mise_pkg_flake::source::project_root(dir)?;
+    if super::trust::caches_allowed(&root, &format!("{}", file.display()), &requested)? {
+        let (substituters, keys) = project.caches();
+        for (list, add) in [
+            (&mut ctx.config.substituters, substituters),
+            (&mut ctx.config.trusted_public_keys, keys),
+        ] {
+            for item in add {
+                if !list.contains(&item) {
+                    list.push(item);
+                }
+            }
+        }
+    } else {
+        let grants = super::trust::grants(&root)?;
+        super::warn(&format!(
+            "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",
+            file.display(),
+            super::trust::allow_command(
+                &root,
+                &mise_pkg_flake::trust::Grant::NixConfig(requested),
+                grants.project().is_some()
+            )
+        ));
+    }
+    Ok(())
 }
 
 fn command(words: Vec<String>) -> Option<Vec<OsString>> {

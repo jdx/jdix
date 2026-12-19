@@ -1,10 +1,9 @@
 //! A flake's `nixConfig`, applied only after an explicit trust decision.
 //! The evaluator has already checked that every value is a literal.
-use super::{Result, warn};
+use super::{Result, trust, warn};
 use mise_pkg_flake::nix_config::Applied;
+use mise_pkg_flake::source::Flake;
 use std::collections::BTreeMap;
-use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
 
 /// Only change an interactive prompt, so upstream applies them unasked.
 const PROMPTS: [&str; 3] = ["bash-prompt", "bash-prompt-prefix", "bash-prompt-suffix"];
@@ -41,102 +40,70 @@ const CACHES: [&str; 4] = [
     "extra-trusted-public-keys",
 ];
 
-fn trust_file() -> Result<PathBuf> {
-    Ok(super::dirs::data()?.join("trusted-settings.json"))
-}
-
-type Trusted = BTreeMap<String, BTreeMap<String, bool>>;
-
-fn load_trusted() -> Trusted {
-    trust_file()
-        .ok()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn store_trusted(name: &str, value: &str) -> Result<()> {
-    let mut trusted = load_trusted();
-    trusted
-        .entry(name.to_owned())
-        .or_default()
-        .insert(value.to_owned(), true);
-    let path = trust_file()?;
-    let dir = path.parent().expect("file in a directory");
-    std::fs::create_dir_all(dir)?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut temp, &trusted)?;
-    temp.write_all(b"\n")?;
-    temp.persist(&path)
-        .map_err(|e| super::Error::from(e.error))?;
-    Ok(())
-}
-
-/// Ask on a terminal. `always` is remembered for this setting and value.
-fn ask(name: &str, value: &str) -> Result<bool> {
-    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-        return Ok(false);
-    }
-    eprint!("allow flake setting '{name}' = '{value}'? [y/N/always] ");
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    match answer.trim() {
-        "y" | "Y" | "yes" => Ok(true),
-        "always" => {
-            store_trusted(name, value)?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
-}
-
-fn trusted(policy: &Trust, name: &str, value: &str) -> Result<bool> {
-    if policy.refuse {
-        return Ok(false);
-    }
-    if policy.accept {
-        return Ok(true);
-    }
-    if load_trusted()
-        .get(name)
-        .and_then(|values| values.get(value))
-        .copied()
-        .unwrap_or(false)
-    {
-        return Ok(true);
-    }
-    ask(name, value)
-}
-
-/// Decide each setting, warning about the ones not applied.
-/// jdix's decision: an explicit refusal, then --accept-flake-config, then a
-/// remembered answer, then a prompt on a terminal.
+/// jdix's decision for a flake's `nixConfig`. Caches and keys: an explicit
+/// refusal, then --accept-flake-config, then a `nix-config` grant in the
+/// shared trust store that covers them, then a prompt on a terminal, whose
+/// `always` records that grant. A prompt setting that could run code needs
+/// --accept-flake-config or a terminal answer, for this run only.
 pub struct Trust {
     pub accept: bool,
     pub refuse: bool,
 }
 
 impl mise_pkg_flake::TrustPolicy for Trust {
-    fn decide(&self, settings: &BTreeMap<String, String>) -> mise_pkg_flake::Result<Applied> {
-        decide(self, settings).map_err(|err| mise_pkg_flake::Error::msg(err.to_string()))
+    fn decide(
+        &self,
+        flake: &Flake,
+        settings: &BTreeMap<String, String>,
+    ) -> mise_pkg_flake::Result<Applied> {
+        decide(self, flake, settings).map_err(|err| mise_pkg_flake::Error::msg(err.to_string()))
     }
 }
 
-fn decide(policy: &Trust, settings: &BTreeMap<String, String>) -> Result<Applied> {
+fn untrusted(name: &str) {
+    warn(&format!(
+        "ignoring untrusted flake configuration setting '{name}'.\nPass '--accept-flake-config' to trust it"
+    ));
+}
+
+fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) -> Result<Applied> {
     let mut applied = Applied::default();
     let list =
         |value: &str| -> Vec<String> { value.split_whitespace().map(str::to_owned).collect() };
+    let caches = if policy.refuse {
+        false
+    } else if policy.accept {
+        true
+    } else {
+        match trust::flake_caches(settings) {
+            Ok(Some(requested)) => {
+                trust::caches_allowed(&flake.root, &format!("flake '{}'", flake.url()), &requested)?
+            }
+            // Nothing to grant, or a value a grant cannot hold.
+            Ok(None) | Err(_) => false,
+        }
+    };
     for (name, value) in settings {
-        if !PROMPTS.contains(&name.as_str()) && !CACHES.contains(&name.as_str()) {
+        let is_cache = CACHES.contains(&name.as_str());
+        if !PROMPTS.contains(&name.as_str()) && !is_cache {
             warn(&format!(
                 "jdix ignores the flake configuration setting '{name}'"
             ));
             continue;
         }
-        if !inert_prompt(name, value) && !trusted(policy, name, value)? {
-            warn(&format!(
-                "ignoring untrusted flake configuration setting '{name}'.\nPass '--accept-flake-config' to trust it"
-            ));
+        let allowed = if is_cache {
+            caches
+        } else {
+            inert_prompt(name, value)
+                || (!policy.refuse
+                    && (policy.accept
+                        || trust::ask(
+                            &format!("allow flake setting '{name}' = '{value}'?"),
+                            false,
+                        )? == trust::Answer::Once))
+        };
+        if !allowed {
+            untrusted(name);
             continue;
         }
         match name.as_str() {

@@ -19,6 +19,7 @@ mod path_info;
 mod profile;
 mod shell;
 mod system;
+mod trust;
 
 // The orchestration lives in mise-pkg-flake; jdix formats its results.
 use mise_pkg_flake::{devenv, flakeref, realise, source, store};

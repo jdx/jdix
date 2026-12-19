@@ -118,6 +118,8 @@ pub fn develop(ctx: &Context, cmd: Develop, trailing: Option<Vec<OsString>>) -> 
 pub enum Hook {
     Run,
     Skip,
+    /// Run it only with a hook grant pinned to it, or a terminal answer.
+    Check,
 }
 
 /// The interactive shell `enter` starts when no command is given.
@@ -151,6 +153,7 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     let hook = match enter.hook {
         Hook::Run => true,
         Hook::Skip => false,
+        Hook::Check => super::trust::hook_allowed(&captured)?,
     };
     let cwd = std::env::current_dir()?;
     let mut script = captured.script_with(&cwd, hook);
@@ -275,7 +278,8 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
             writeln!(out, "{line}")?;
         }
     } else {
-        write!(out, "{}", captured.script_with(&cwd, cmd.hook))?;
+        let hook = cmd.hook && super::trust::hook_allowed(&captured)?;
+        write!(out, "{}", captured.script_with(&cwd, hook))?;
     }
     Ok(())
 }

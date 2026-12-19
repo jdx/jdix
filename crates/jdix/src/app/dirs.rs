@@ -24,11 +24,6 @@ pub fn cache() -> Result<PathBuf> {
     Ok(xdg("XDG_CACHE_HOME", ".cache")?.join("jdix"))
 }
 
-/// jdix's own data, such as trusted flake settings.
-pub fn data() -> Result<PathBuf> {
-    Ok(xdg("XDG_DATA_HOME", ".local/share")?.join("jdix"))
-}
-
 /// The store root. Relocated store paths must fit within the byte budget of
 /// `/nix/store/<hash>-<name>`, so the default is short: `~/.jdix`.
 /// `JDIX_ROOT` selects another absolute directory.

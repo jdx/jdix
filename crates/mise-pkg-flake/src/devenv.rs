@@ -56,6 +56,23 @@ pub struct Captured {
     pub outputs: BTreeMap<String, String>,
     /// The kept prefix id.
     pub prefix: String,
+    /// Where this capture came from. Not kept with the record: the same
+    /// shell can come from more than one checkout.
+    #[serde(skip)]
+    pub origin: Option<Origin>,
+}
+
+/// The flake and attribute a capture was requested for, which a hook grant
+/// names.
+#[derive(Clone, Debug)]
+pub struct Origin {
+    /// The project root: the Git worktree or the flake directory.
+    pub root: PathBuf,
+    /// The flake's directory below `root`, slash-separated, or `.`.
+    pub flake: String,
+    /// The dev-shell attribute, such as `devShells.x86_64-linux.default`.
+    /// A bare name stands for `devShells.<system>.<name>`.
+    pub attribute: String,
 }
 
 impl Captured {
@@ -203,17 +220,36 @@ pub fn capture(session: &Session, text: Option<&str>) -> Result<Captured> {
     let selected = (!attr.is_empty()).then_some(attr.as_str());
     let resolved = session.resolve(&flake, &inputs, Select::DevShell(selected), &fetches)?;
     let closure = &resolved.closure;
+    let origin = Origin {
+        root: flake.root.clone(),
+        flake: if flake.flake_dir.is_empty() {
+            ".".into()
+        } else {
+            flake.flake_dir.clone()
+        },
+        attribute: match selected {
+            None => format!("devShells.{}.default", session.system()),
+            Some(name) if !name.contains('.') => {
+                format!("devShells.{}.{name}", session.system())
+            }
+            Some(path) => path.to_owned(),
+        },
+    };
+    let with_origin = |mut captured: Captured| {
+        captured.origin = Some(origin.clone());
+        captured
+    };
 
     let identity = format!("devenv-v2:{}", closure.drv_path);
     let runtime = Runtime::open(&session.root, &identity)?;
     if let Some(saved) = runtime.read::<Captured>()?
         && Prefix::existing(&session.root, &saved.prefix).is_some()
     {
-        return Ok(saved);
+        return Ok(with_origin(saved));
     }
 
     let plan = dev_shell_plan(session, &flake.snapshot, closure, &runtime, &fetches)?;
-    capture_plan(session, &plan, closure.drv_path.as_str(), &runtime)
+    capture_plan(session, &plan, closure.drv_path.as_str(), &runtime).map(with_origin)
 }
 
 fn dev_shell_plan(
@@ -370,6 +406,7 @@ fn capture_plan(
             .map(|(name, o)| (name.clone(), o.store_path.clone()))
             .collect(),
         prefix: prefix.id(),
+        origin: None,
     };
     prefix.retain(drv_path, &prefix.path())?;
     runtime.publish(&captured)?;
@@ -476,6 +513,7 @@ mod tests {
             }),
             outputs: BTreeMap::from([("out".into(), "/nix/store/aaaa-shell".into())]),
             prefix: "ab".into(),
+            origin: None,
         }
     }
 

@@ -423,9 +423,9 @@ fn dry_run_reports_what_would_be_built() {
 }
 
 /// A flake's cache settings apply only after an explicit trust decision.
-#[test]
-fn flake_cache_settings_need_trust() {
-    let fx = Fixture::new();
+/// Publish hello to a second cache and name it, with its key, in the
+/// flake's `nixConfig`.
+fn other_cache_in_nix_config(fx: &Fixture) {
     let other = fx.base.join("other-cache");
     fs::create_dir(&other).unwrap();
     let key = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
@@ -443,6 +443,179 @@ fn flake_cache_settings_need_trust() {
         1,
     );
     fs::write(&flake, text).unwrap();
+}
+
+/// Run each `jdix ...` command of a `a && b` line that jdix printed.
+fn run_printed(fx: &Fixture, line: &str) {
+    for command in line.trim().split(" && ") {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        assert_eq!(words[0], "jdix", "{line}");
+        let out = fx.jdix().args(&words[1..]).output().unwrap();
+        assert_success(&out);
+    }
+}
+
+#[test]
+fn flake_cache_grants_apply_without_the_flag() {
+    let fx = Fixture::new();
+    other_cache_in_nix_config(&fx);
+    let root = fx.flake.display().to_string();
+
+    // A wrong pin names the current one.
+    let out = fx
+        .jdix()
+        .args([
+            "trust",
+            "--allow",
+            &format!("nix-config=sha256:{}", "0".repeat(64)),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    let current = err
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("current: "))
+        .unwrap_or_else(|| panic!("{err}"))
+        .to_owned();
+
+    // A grant without the project grant does not apply.
+    run_printed(&fx, &format!("jdix trust --allow {current}"));
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--no-link", "--offline"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    run_printed(&fx, &format!("jdix trust {root}"));
+    let out = fx.jdix().args(["trust", "--show"]).output().unwrap();
+    assert_success(&out);
+    let shown = stdout(&out);
+    assert!(shown.starts_with(&format!("{root}\n")), "{shown}");
+    assert!(shown.contains("\n  project  granted "), "{shown}");
+    assert!(
+        shown.contains(&format!("\n  {current}  granted ")),
+        "{shown}"
+    );
+
+    let out = fx
+        .shim()
+        .args([
+            "build",
+            ".#hello",
+            "--no-link",
+            "--print-out-paths",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        "warning: jdix ignores the flake configuration setting 'commit-lock-file-summary'\n"
+    );
+
+    let out = fx.jdix().args(["trust", "--untrust"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("removed every grant for {root}\n"));
+}
+
+#[test]
+fn project_caches_need_a_grant() {
+    let fx = Fixture::new();
+    let other = fx.base.join("other-cache");
+    fs::create_dir(&other).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+    fx.publish_to(&other, "hello", &hello_tree(), &key, "other-1");
+    let public = support::base64(key.verifying_key().as_bytes());
+    fs::write(
+        fx.flake.join("jdix.toml"),
+        format!(
+            "extra-substituters = [\"file://{}\"]\nextra-trusted-public-keys = [\"other-1:{public}\"]\n",
+            other.display()
+        ),
+    )
+    .unwrap();
+
+    let out = fx
+        .jdix()
+        .args(["--offline", "build", ".#hello"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    let prefix = format!(
+        "warning: ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  ",
+        fx.flake.join("jdix.toml").display()
+    );
+    let line = err
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.lines().next())
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!(line.starts_with("jdix trust "), "{line}");
+    run_printed(&fx, line);
+
+    let out = fx
+        .jdix()
+        .args(["--offline", "build", ".#hello"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn trust_records_and_revokes_grants() {
+    let fx = Fixture::new();
+    let root = fx.flake.display().to_string();
+    let trust = |args: &[&str]| {
+        let out = fx.jdix().arg("trust").args(args).output().unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    assert_eq!(trust(&["--show"]), format!("{root} has no grants\n"));
+    assert_eq!(trust(&[]), format!("allowed project for {root}\n"));
+    assert_eq!(
+        trust(&[]),
+        format!("project was already allowed for {root}\n")
+    );
+    assert_eq!(
+        trust(&["--allow", "env:API_URL"]),
+        format!("allowed env:API_URL for {root}\n")
+    );
+    assert_eq!(
+        trust(&["--revoke", "env:api_url"]),
+        "revoked 1 grant(s) matching env:api_url\n"
+    );
+    assert_eq!(
+        trust(&["--untrust"]),
+        format!("removed every grant for {root}\n")
+    );
+
+    let out = fx
+        .jdix()
+        .args(["trust", "--allow", "hook"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("needs a terminal"),
+        "{}",
+        stderr(&out)
+    );
+    let out = fx
+        .jdix()
+        .args(["trust", "--untrust", "--show"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn flake_cache_settings_need_trust() {
+    let fx = Fixture::new();
+    other_cache_in_nix_config(&fx);
 
     let out = fx
         .shim()

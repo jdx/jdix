@@ -156,6 +156,7 @@ impl Fixture {
             .env("HOME", &self.home)
             .env("XDG_CACHE_HOME", self.base.join("xdg-cache"))
             .env("XDG_DATA_HOME", self.base.join("xdg-data"))
+            .env("XDG_STATE_HOME", self.base.join("xdg-state"))
             .env("XDG_CONFIG_HOME", &self.config)
             .env("XDG_CONFIG_DIRS", &self.config)
             .env("NIX_CONF_DIR", &self.config)
