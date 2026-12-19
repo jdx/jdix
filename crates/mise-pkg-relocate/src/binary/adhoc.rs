@@ -244,7 +244,7 @@ fn code_directory(
         || code != limit.div_ceil(1 << page_shift)
         || special > LAST_SPECIAL_SLOT
         || ident_offset < header
-        || ident_offset >= directory.len()
+        || !directory[ident_offset.min(directory.len())..].contains(&0)
         || hash_offset < header + special * HASH_SIZE
         || hash_offset.checked_add(code.checked_mul(HASH_SIZE)?)? > directory.len()
     {
@@ -454,7 +454,7 @@ mod tests {
     fn refuses_signatures_it_cannot_make_again() {
         let code = PAGE;
         type Damage = fn(&mut Vec<u8>);
-        let cases: [(&str, Damage); 9] = [
+        let cases: [(&str, Damage); 10] = [
             ("not ad hoc", |b| b[D + 15] = 0),
             ("SHA-1", |b| b[D + 37] = 1),
             ("team identifier", |b| put(b, D + 48, 88)),
@@ -463,6 +463,11 @@ mod tests {
             ("unknown blob", |b| put(b, PAGE + 12, 3)),
             ("special slots past the header", |b| put(b, D + 24, 1)),
             ("hashes past the directory", |b| put(b, D + 16, 10_000)),
+            ("unterminated identifier", |b| {
+                let directory = be32(b, D + 4).unwrap() as usize;
+                put(b, D + 20, directory as u32 - 1);
+                b[D + directory - 1] = 1;
+            }),
             ("truncated", |b| b.truncate(D + 40)),
         ];
         for (name, damage) in cases {
