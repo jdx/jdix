@@ -704,8 +704,7 @@ fn store_renaming_reads_python_strings_whole() {
 /// A macOS build restores a reference spelled through `/private` as slashes
 /// and the store directory (`restore_store`). Relocating and renaming read
 /// the reference after the slashes like any other, in text, in a Mach-O
-/// string table (Zig's STABS) and in a Python string (`pyvenv.cfg` aside,
-/// CPython caches `sys.prefix` this way).
+/// string table (Zig's STABS) and in a Python marshal string.
 #[test]
 fn references_restored_from_the_canonical_spelling_relocate_and_rename() {
     let objects = [object(LIB)];

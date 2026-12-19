@@ -370,9 +370,9 @@ fn outputs_naming_the_canonical_store_directory_fail() {
 }
 
 /// A program that finds its inputs through `realpath`, as Zig finds its
-/// library directory and Python its prefix, records the canonical spelling
-/// of an object's path. It is restored as slashes and `/nix/store`, at the
-/// same length, and stays a reference.
+/// library directory and `python -m venv` its interpreter, records the
+/// canonical spelling of an object's path. It is restored as slashes and
+/// `/nix/store`, at the same length, and stays a reference.
 #[test]
 fn canonical_spellings_of_objects_are_restored_as_aliases() {
     let _serial = serial();
