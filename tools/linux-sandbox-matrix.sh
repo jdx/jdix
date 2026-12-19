@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# Local-only: record which mise Nix operations work in Linux environments
+# that restrict unprivileged user namespaces, and the error a user sees.
+#
+#   bash tools/linux-sandbox-matrix.sh MISE_BIN [WORK]
+#
+# MISE_BIN is a mise built with mise-pkg (the Nix stack). WORK holds the
+# homes, stores and logs (default /tmp/lsm, kept short so relocated store
+# paths fit the private prefix). Results go to WORK/results.tsv and
+# WORK/results.md.
+#
+# ENVS picks the environments (default: every one this host can run):
+#   host        this host as it is (on Ubuntu 23.10+ that includes the
+#               AppArmor userns restriction and whatever bwrap profile the
+#               apparmor package ships)
+#   userns-off  inside a Bubblewrap with --disable-userns, which makes any
+#               further user namespace fail with ENOSPC, as on a host with
+#               user.max_user_namespaces=0 (a simulation; needs a host whose
+#               /usr/bin/bwrap works, and assumes a merged /usr)
+#   docker-user Docker, default seccomp and AppArmor, --user $(id -u)
+#   docker-root Docker, default seccomp and AppArmor, as root
+#   podman      rootless Podman, default profile, --userns=keep-id
+# Container images come from MATRIX_IMAGE (default ubuntu:26.04, whose glibc
+# runs a mise built on Ubuntu 26.04) with bubblewrap, git and CA
+# certificates added.
+#
+# The probe section runs the exact namespace request a build makes with
+# /usr/bin/bwrap and with a copy of it at another path. On Ubuntu that copy
+# shows what an unprofiled bwrap gets under
+# kernel.apparmor_restrict_unprivileged_userns=1, as on Ubuntu 24.04, which
+# ships no bwrap profile.
+#
+# The fixture flake pins the nixpkgs revision of mise's e2e tests. Every
+# output except packages.local is in cache.nixos.org. The operations
+# download and run jq and hello from that cache, and build one shell script
+# locally. Run it on a test machine, never in CI.
+set -uo pipefail
+umask 022
+
+mise_bin=$(realpath "${1:?usage: $0 MISE_BIN [WORK]}")
+work=${2:-/tmp/lsm}
+mkdir -p "$work"
+chmod 755 "$work"
+work=$(realpath "$work")
+image=${MATRIX_IMAGE:-ubuntu:26.04}
+results=$work/results.tsv
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+default_envs() {
+	local envs=host
+	[[ -x /usr/bin/bwrap ]] && /usr/bin/bwrap --unshare-user --disable-userns \
+		--dev-bind / / -- true 2>/dev/null && envs+=" userns-off"
+	have docker && docker info >/dev/null 2>&1 && envs+=" docker-user docker-root"
+	have podman && podman info >/dev/null 2>&1 && envs+=" podman"
+	echo "$envs"
+}
+envs=${ENVS:-$(default_envs)}
+
+fixture() {
+	local dir=$1
+	mkdir -p "$dir/flake" "$dir/pkgs" "$dir/empty"
+	cat >"$dir/flake/flake.nix" <<'NIX'
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade";
+  outputs = { self, nixpkgs }:
+    let pkgs = nixpkgs.legacyPackages.x86_64-linux;
+    in {
+      packages.x86_64-linux = {
+        tool = pkgs.jq;
+        # Not in any cache: needs a local, sandboxed build.
+        local = pkgs.writeShellScriptBin "matrix-local" "echo matrix-local-ok";
+      };
+      apps.x86_64-linux.jq = { type = "app"; program = "${pkgs.jq}/bin/jq"; };
+      devShells.x86_64-linux.ci = pkgs.mkShell { packages = [ pkgs.hello ]; };
+    };
+}
+NIX
+	cat >"$dir/flake/flake.lock" <<'JSON'
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796288735,
+        "narHash": "sha256-T8KUB70oTLD9fjeCP0yS2gNVD4FiVTParnFUtZy42oI=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "dd3cfcafd3168dacca0c76edcb40f60247041ade",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "dd3cfcafd3168dacca0c76edcb40f60247041ade",
+        "type": "github"
+      }
+    },
+    "root": { "inputs": { "nixpkgs": "nixpkgs" } }
+  },
+  "root": "root",
+  "version": 7
+}
+JSON
+	git -C "$dir/flake" init -q
+	git -C "$dir/flake" add flake.nix flake.lock
+	git -C "$dir/flake" -c user.name=matrix -c user.email=matrix@example.invalid \
+		commit -q -m flake
+	cat >"$dir/pkgs/mise.toml" <<'TOML'
+[settings]
+lockfile = true
+
+[packages]
+"nix:zlib" = "*"
+TOML
+}
+
+container_image() {
+	local tag
+	tag=mise-pkg-matrix:$(echo "$image" | tr ':/' '--')
+	if ! "$1" image inspect "$tag" >/dev/null 2>&1; then
+		printf 'FROM %s\nRUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap ca-certificates git && rm -rf /var/lib/apt/lists/*\n' "$image" |
+			"$1" build -q -t "$tag" - >/dev/null || return 1
+	fi
+	echo "$tag"
+}
+
+# in_env ENV DIR HOME CWD LOG COMMAND...: run COMMAND in ENV with a clean
+# environment. stdout and stderr go to LOG.out and LOG.err.
+in_env() {
+	local env=$1 dir=$2 home=$3 cwd=$4 log=$5
+	shift 5
+	# Containers see the binary's directory at /opt/mise-bin.
+	local bin_dir=/opt/mise-bin
+	[[ $env == host || $env == userns-off ]] && bin_dir=$(dirname "$mise_bin")
+	local -a vars=(
+		"HOME=$home" "PATH=$bin_dir:/usr/bin:/bin" "LANG=C.UTF-8" "TERM=dumb"
+		"MISE_EXPERIMENTAL=1" "MISE_YES=1" "MISE_TRUSTED_CONFIG_PATHS=$dir"
+		"MISE_CEILING_PATHS=$dir" "MISE_NIX_ROOT=$dir/root"
+		"XDG_CONFIG_HOME=$home/.config" "XDG_CACHE_HOME=$home/.cache"
+		"XDG_DATA_HOME=$home/.local/share" "XDG_STATE_HOME=$home/.local/state"
+	)
+	case $env in
+	host)
+		(cd "$cwd" && env -i "${vars[@]}" "$@") ;;
+	userns-off)
+		# A fresh root owned by this user: host directories owned by root
+		# show up as nobody in the namespace, which mise refuses as a parent
+		# of its store. The network is the host's.
+		env -i "${vars[@]}" /usr/bin/bwrap --unshare-user --disable-userns \
+			--die-with-parent --ro-bind /usr /usr --ro-bind /etc /etc \
+			--ro-bind-try /run/systemd/resolve /run/systemd/resolve \
+			--symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib \
+			--symlink usr/lib64 /lib64 --dev /dev --proc /proc --dir /tmp \
+			--bind "$work" "$work" --ro-bind "$bin_dir" "$bin_dir" \
+			--chdir "$cwd" -- "$@" ;;
+	docker-user | docker-root | podman)
+		local engine=docker
+		local -a extra=()
+		case $env in
+		docker-user) extra=(--user "$(id -u):$(id -g)") ;;
+		podman) engine=podman extra=(--userns=keep-id) ;;
+		esac
+		local tag e args=()
+		tag=$(container_image "$engine") || return 125
+		for e in "${vars[@]}"; do args+=(-e "$e"); done
+		"$engine" run --rm "${extra[@]}" -v "$dir:$dir" \
+			-v "$(dirname "$mise_bin"):/opt/mise-bin:ro" -w "$cwd" "${args[@]}" \
+			"$tag" "$@" ;;
+	esac >"$log.out" 2>"$log.err"
+}
+
+# The line a user would read first: mise's error report, else a sandbox
+# message, else the last line.
+first_error() {
+	local plain line
+	plain=$(sed -e 's/\x1b\[[0-9;]*m//g' "$1")
+	line=$(grep -m1 -E '^ *0: ' <<<"$plain" ||
+		grep -m1 -E 'bwrap:|Bubblewrap|sandbox|[Ee]rror' <<<"$plain" ||
+		tail -n1 <<<"$plain")
+	# Mask the per-run directory and collapse whitespace for the table.
+	echo "$line" | sed -e "s#$work#WORK#g" -e 's/^ *0: //' -e 's/|/\\|/g' |
+		tr -s ' \t' ' ' | cut -c1-600
+}
+
+# op ENV DIR NAME CWD EXPECT COMMAND...: run, then require EXPECT in stdout.
+op() {
+	local env=$1 dir=$2 name=$3 cwd=$4 expect=$5
+	shift 5
+	local log=$dir/logs/$name result detail
+	local -a cmd=("$@") approvals=()
+	local tries=0
+	while true; do
+		in_env "$env" "$dir" "$dir/home" "$cwd" "$log" "${cmd[@]}" "${approvals[@]}"
+		local status=$?
+		if [[ $status -eq 0 ]] && grep -q -- "$expect" "$log.out"; then
+			result=pass detail=""
+			break
+		fi
+		# A local build names each dependency builder it wants approved.
+		local drv
+		drv=$(grep -o -m1 -- '--build-dependency [^ `'"'"']*' "$log.err" | awk '{print $2}')
+		if [[ -n $drv && $tries -lt 8 ]]; then
+			approvals+=(--build-dependency "$drv")
+			tries=$((tries + 1))
+			continue
+		fi
+		result=fail detail=$(first_error "$log.err")
+		[[ $status -eq 0 ]] && detail="exit 0 but no '$expect' in output"
+		break
+	done
+	[[ ${#approvals[@]} -gt 0 ]] && detail="${detail:+$detail; }approved $tries builders"
+	printf '%s\t%s\t%s\t%s\n' "$env" "$name" "$result" "$detail" | tee -a "$results"
+}
+
+run_env() {
+	local env=$1 dir=$work/$1
+	[[ ! -d $dir ]] || chmod -R u+w "$dir"
+	rm -rf "$dir"
+	mkdir -p "$dir/logs" "$dir/home" "$dir/root"
+	chmod 700 "$dir/home" "$dir/root"
+	fixture "$dir"
+	local flake=$dir/flake pkgs=$dir/pkgs
+	op "$env" "$dir" a1-install-tool "$dir/empty" "jq-1.8" \
+		sh -c 'mise install nix:jq@1.8.2 && mise x nix:jq@1.8.2 -- jq --version'
+	op "$env" "$dir" a2-packages "$pkgs" packages-ok \
+		sh -c 'mise install && mise x -- sh -c '\''test -e "${PKG_CONFIG_PATH%%:*}/zlib.pc"'\'' && echo packages-ok'
+	op "$env" "$dir" b1-cached-app "$flake" "jq-1.8" mise flake run '.#jq' -- --version
+	op "$env" "$dir" b2-cached-build "$flake" /root/ mise flake build '.#tool'
+	op "$env" "$dir" c-local-build "$flake" /root/ mise flake build --build-local '.#local'
+	printf '%s\t%s\t%s\t%s\n' "$env" d-capture-env skip \
+		"DevShellPlan::capture_env (mise-pkg#480) not merged" | tee -a "$results"
+	op "$env" "$dir" e1-develop "$flake" "Hello, world" mise flake develop '.#ci' -- hello
+	op "$env" "$dir" e2-run-sandbox "$flake" "jq-1.8" mise flake run --sandbox '.#jq' -- --version
+}
+
+probe() {
+	local -a iso=(--die-with-parent --new-session --unshare-all --unshare-user
+		--uid 1000 --gid 100 --hostname localhost --cap-drop ALL --dev /dev
+		--proc /proc --ro-bind-try /usr /usr --ro-bind-try /bin /bin
+		--ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 --remount-ro /)
+	local copy=$work/probe/bwrap out
+	mkdir -p "$work/probe"
+	cp /usr/bin/bwrap "$copy"
+	for bin in /usr/bin/bwrap "$copy"; do
+		out=$(env -i "$bin" "${iso[@]}" -- /usr/bin/true 2>&1) &&
+			result=pass || result=fail
+		printf 'probe\t%s\t%s\t%s\n' "${bin/$work/WORK}" "$result" "$out" | tee -a "$results"
+	done
+}
+
+{
+	echo "host: $(uname -srm); $(grep -m1 PRETTY_NAME /etc/os-release | cut -d= -f2-)"
+	for s in kernel/apparmor_restrict_unprivileged_userns kernel/unprivileged_userns_clone \
+		user/max_user_namespaces; do
+		echo "$s=$(cat /proc/sys/$s 2>/dev/null || echo absent)"
+	done
+	echo "bwrap: $(/usr/bin/bwrap --version 2>&1)"
+	echo "apparmor bwrap profile: $(ls /etc/apparmor.d/bwrap-userns-restrict 2>/dev/null || echo none)"
+	echo "mise: $("$mise_bin" --version 2>&1)"
+	echo "envs: $envs"
+} | tee "$work/host.txt"
+
+printf 'env\toperation\tresult\tfirst error\n' >"$results"
+[[ -x /usr/bin/bwrap ]] && probe
+for env in $envs; do
+	run_env "$env"
+done
+
+{
+	echo '| env | operation | result | first error |'
+	echo '|---|---|---|---|'
+	tail -n +2 "$results" | awk -F'\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, ($4 == "" ? "" : "`" $4 "`") }'
+} >"$work/results.md"
+echo "wrote $work/results.md"

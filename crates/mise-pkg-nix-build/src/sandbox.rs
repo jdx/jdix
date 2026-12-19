@@ -39,13 +39,18 @@ pub enum SandboxError {
     },
 }
 
-/// A likely cause of a failed sandbox setup, detected from the host.
+/// Where the Linux sandbox requirements and their fixes are documented.
+const LINUX_DOCS: &str = "https://github.com/jdx/mise-pkg/tree/main/crates/mise-pkg-nix-build#linux-sandbox-requirements";
+
+/// A likely cause of a failed sandbox setup.
 ///
-/// Detection reads marker files and sysctls; it does not establish which
-/// control denied the setup. Each hint therefore leads with the binary cache,
-/// and presents any change to host or container policy as a trade-off.
-/// Every hint describes a Linux host. On macOS the hint is always
-/// [SandboxHint::Unknown].
+/// Detection reads Bubblewrap's own message, this process's AppArmor label,
+/// sysctls and container markers. Only a namespace limit shows up in
+/// Bubblewrap's message; the other hints say where the process runs, not
+/// which control denied the setup. Each hint therefore says that binary cache
+/// installs need no sandbox, names the change that lets the sandbox start, and
+/// presents any change to host or container policy as a trade-off. Every hint describes a
+/// Linux host. On macOS the hint is always [SandboxHint::Unknown].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SandboxHint {
@@ -54,9 +59,16 @@ pub enum SandboxHint {
     Docker,
     /// Another container runtime, such as Podman.
     Container,
-    /// `kernel.apparmor_restrict_unprivileged_userns` is enabled.
+    /// `kernel.apparmor_restrict_unprivileged_userns` is enabled and
+    /// `/usr/bin/bwrap` has no AppArmor profile that allows user namespaces,
+    /// as on Ubuntu 24.04.
     AppArmor,
-    /// Unprivileged user namespaces are disabled by a sysctl.
+    /// This process already runs in a user namespace that AppArmor restricts,
+    /// such as inside another Bubblewrap sandbox on Ubuntu, which cannot
+    /// create another.
+    Nested,
+    /// Unprivileged user namespaces are disabled by a sysctl, or a parent
+    /// sandbox allows no more of them.
     UserNamespacesDisabled,
     Unknown,
 }
@@ -65,32 +77,40 @@ impl fmt::Display for SandboxHint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             Self::Docker => {
-                "Install from a binary cache instead of building. This is a Docker \
-                 container, and Docker's default seccomp and AppArmor profiles and \
-                 masked /proc paths block Bubblewrap. Relaxing them with \
-                 --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
-                 --security-opt systempaths=unconfined weakens the isolation between \
-                 the container and its host"
+                "This is a Docker container, and Docker's default seccomp and \
+                 AppArmor profiles and masked /proc paths block Bubblewrap. \
+                 Relaxing them with --security-opt seccomp=unconfined --security-opt \
+                 apparmor=unconfined --security-opt systempaths=unconfined weakens the \
+                 isolation between the container and its host"
             }
             Self::Container => {
-                "Install from a binary cache instead of building. This is a container, \
-                 and its runtime may block the user namespaces, mounts or new /proc \
-                 that Bubblewrap needs"
+                "This is a container, and its runtime may block the user namespaces, \
+                 mounts or new /proc that Bubblewrap needs"
             }
             Self::AppArmor => {
-                "Install from a binary cache instead of building. This kernel restricts \
-                 unprivileged user namespaces through AppArmor \
-                 (kernel.apparmor_restrict_unprivileged_userns = 1). An AppArmor profile \
-                 for /usr/bin/bwrap can allow them"
+                "This kernel restricts unprivileged user namespaces through AppArmor \
+                 (kernel.apparmor_restrict_unprivileged_userns = 1), and \
+                 /usr/bin/bwrap has no AppArmor profile that allows them. Ubuntu 25.04 \
+                 and later ship one (bwrap-userns-restrict); on Ubuntu 24.04 an \
+                 administrator can install an equivalent profile"
+            }
+            Self::Nested => {
+                "This process already runs in a user namespace that AppArmor \
+                 restricts, such as inside another Bubblewrap sandbox, and cannot \
+                 create another. Run outside that sandbox"
             }
             Self::UserNamespacesDisabled => {
-                "Install from a binary cache instead of building. Unprivileged user \
-                 namespaces are disabled (kernel.unprivileged_userns_clone or \
-                 user.max_user_namespaces), and no container setting changes that"
+                "Unprivileged user namespaces are disabled here \
+                 (kernel.unprivileged_userns_clone or user.max_user_namespaces, or the \
+                 limit of a parent sandbox), and no container setting changes that"
             }
             Self::Unknown => return Ok(()),
         };
-        write!(f, ". {text}")
+        write!(
+            f,
+            ". Installs from a binary cache need no sandbox, but local builds, \
+             development shells and sandboxed apps do. {text}. See {LINUX_DOCS}"
+        )
     }
 }
 

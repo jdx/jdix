@@ -38,18 +38,35 @@ const ISOLATION: [&str; 16] = [
 ];
 
 impl SandboxHint {
-    fn detect() -> Self {
+    fn detect(stderr: &str) -> Self {
         Self::classify(
+            stderr,
             |path| Path::new(path).exists(),
             |path| fs::read_to_string(path).ok(),
         )
     }
 
-    fn classify(exists: impl Fn(&str) -> bool, read: impl Fn(&str) -> Option<String>) -> Self {
+    /// Classify a setup failure from Bubblewrap's message, this process's
+    /// AppArmor label, sysctls and container markers.
+    fn classify(
+        stderr: &str,
+        exists: impl Fn(&str) -> bool,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let sysctl = |path| read(path).map(|value| value.trim().to_owned());
+        // AppArmor labels a process that runs in a user namespace it
+        // restricted, including every process inside a Bubblewrap sandbox on
+        // Ubuntu: "unprivileged_userns" or "bwrap//&unpriv_bwrap".
+        let nested = sysctl("/proc/self/attr/apparmor/current")
+            .is_some_and(|label| label.contains("unpriv"));
+        // Bubblewrap reports ENOSPC from clone(2) this way: the namespace limit
+        // is zero here, or a parent sandbox (bwrap --disable-userns, a nested
+        // container) set it so.
+        let exhausted = stderr.contains("max_*_namespaces exceeded");
         // A disabled namespace sysctl blocks Bubblewrap whatever the container
         // allows, so it takes precedence over container markers.
-        if sysctl("/proc/sys/kernel/unprivileged_userns_clone").as_deref() == Some("0")
+        if exhausted
+            || sysctl("/proc/sys/kernel/unprivileged_userns_clone").as_deref() == Some("0")
             || sysctl("/proc/sys/user/max_user_namespaces").as_deref() == Some("0")
         {
             Self::UserNamespacesDisabled
@@ -57,6 +74,8 @@ impl SandboxHint {
             Self::Docker
         } else if exists("/run/.containerenv") {
             Self::Container
+        } else if nested {
+            Self::Nested
         } else if sysctl("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").as_deref()
             == Some("1")
         {
@@ -96,8 +115,8 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     match setup_failure(output.status.code(), &stderr) {
         Some(message) => Err(SandboxError::Setup {
+            hint: SandboxHint::detect(&message),
             message,
-            hint: SandboxHint::detect(),
         }),
         None => Ok(SandboxCheck::Unverified),
     }
@@ -656,7 +675,12 @@ mod tests {
     }
 
     fn classify(files: &[(&str, &str)]) -> SandboxHint {
+        classify_failure("", files)
+    }
+
+    fn classify_failure(stderr: &str, files: &[(&str, &str)]) -> SandboxHint {
         SandboxHint::classify(
+            stderr,
             |path| files.iter().any(|(p, _)| *p == path),
             |path| {
                 files
@@ -712,6 +736,63 @@ mod tests {
         );
     }
 
+    /// Messages and labels recorded with Bubblewrap 0.11.1 on Ubuntu 26.04
+    /// (Linux 7.0) by tools/linux-sandbox-matrix.sh.
+    #[test]
+    fn hints_use_bubblewrap_messages_and_apparmor_labels() {
+        let apparmor = (
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "1\n",
+        );
+        let label = "/proc/self/attr/apparmor/current";
+        // Inside `bwrap --disable-userns`, the sysctl this process reads is
+        // not zero, but clone(2) fails with ENOSPC.
+        let enospc = "bwrap: Creating new namespace failed: nesting depth or \
+                      /proc/sys/user/max_*_namespaces exceeded (ENOSPC)";
+        assert_eq!(
+            classify_failure(
+                enospc,
+                &[("/proc/sys/user/max_user_namespaces", "2147483647\n")]
+            ),
+            SandboxHint::UserNamespacesDisabled
+        );
+        assert_eq!(
+            classify_failure(enospc, &[("/.dockerenv", "")]),
+            SandboxHint::UserNamespacesDisabled
+        );
+        // A bwrap without an AppArmor profile, started by an unconfined
+        // process: the namespace is created without capabilities.
+        let unprofiled = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
+        assert_eq!(
+            classify_failure(unprofiled, &[apparmor, (label, "unconfined\n")]),
+            SandboxHint::AppArmor
+        );
+        // A bwrap inside a Bubblewrap sandbox on Ubuntu.
+        let nested = "bwrap: No permissions to create a new namespace, likely because \
+                      the kernel does not allow non-privileged user namespaces.";
+        for current in [
+            "bwrap//&unpriv_bwrap (enforce)\n",
+            "unprivileged_userns (enforce)\n",
+        ] {
+            assert_eq!(
+                classify_failure(nested, &[apparmor, (label, current)]),
+                SandboxHint::Nested,
+                "{current}"
+            );
+        }
+        // Container markers still win: the runtime's policy comes first.
+        assert_eq!(
+            classify_failure(
+                nested,
+                &[
+                    ("/.dockerenv", ""),
+                    (label, "unprivileged_userns (enforce)\n")
+                ]
+            ),
+            SandboxHint::Docker
+        );
+    }
+
     #[test]
     fn setup_errors_include_bwrap_output_and_hint() {
         let error = SandboxError::Setup {
@@ -731,14 +812,20 @@ mod tests {
             SandboxHint::Docker,
             SandboxHint::Container,
             SandboxHint::AppArmor,
+            SandboxHint::Nested,
             SandboxHint::UserNamespacesDisabled,
         ] {
             let text = hint.to_string();
             assert!(
-                text.starts_with(". Install from a binary cache instead of building."),
+                text.starts_with(". Installs from a binary cache need no sandbox, "),
+                "{text}"
+            );
+            assert!(
+                text.ends_with("/crates/mise-pkg-nix-build#linux-sandbox-requirements"),
                 "{text}"
             );
         }
+        assert!(SandboxHint::AppArmor.to_string().contains("Ubuntu 24.04"));
         let plain = SandboxError::Setup {
             message: "bwrap exited with exit status: 1".into(),
             hint: SandboxHint::Unknown,

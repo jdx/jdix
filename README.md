@@ -39,6 +39,18 @@ let jq = report.objects[0].path.join("bin/jq");
 # fn main() {}
 ```
 
+On Linux, everything that installs from a binary cache works as an
+unprivileged user without user namespaces: `nix:` tools, `[packages]`,
+cached flake packages and cached flake apps run without `--sandbox`. These
+never start a sandbox. Local builds, development shells and sandboxed apps
+run in Bubblewrap (`/usr/bin/bwrap`) and need an unprivileged user namespace.
+They work without root on hosts that allow one, including Ubuntu 25.04 and
+later, whose AppArmor policy ships a profile for `/usr/bin/bwrap`. They are
+refused with the cause and a fix where user namespaces are restricted: stock
+Ubuntu 24.04, Docker with its default profiles, a host with
+`user.max_user_namespaces=0`, or inside another sandbox. See
+[Linux sandbox requirements](crates/mise-pkg-nix-build/README.md#linux-sandbox-requirements).
+
 The caller authenticates the mapping from a package to its store path. Cache
 signatures authenticate the objects. Keep the installation report local
 because its paths and digests describe the transformed files.
