@@ -1,4 +1,4 @@
-use mise_pkg_index::Manifest;
+use mise_pkg_index::{Shard, feed::Snapshot};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -90,6 +90,34 @@ fn write_row(path: &Path, row: &Value) {
     fs::write(path, serde_json::to_vec(row).unwrap()).unwrap();
 }
 
+// Verify a staged catalog down to one shard: snapshot, root, bucket, shard.
+fn open_shard(catalog: &Path, key: &[u8; 32], tool: &str, system: &str) -> Shard {
+    let snapshot = Snapshot::verify(
+        &fs::read(catalog.join("snapshot.json")).unwrap(),
+        &fs::read(catalog.join("snapshot.sig"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        key,
+        150,
+        None,
+    )
+    .unwrap();
+    let index = snapshot
+        .open_root(&fs::read(catalog.join("root.json")).unwrap())
+        .unwrap();
+    let bucket = catalog.join("buckets").join(index.bucket_sha256(tool));
+    let bucket = index.open_bucket(tool, &fs::read(bucket).unwrap()).unwrap();
+    let digest = bucket.digest(tool, system).unwrap().unwrap();
+    bucket
+        .open(
+            tool,
+            system,
+            &fs::read(catalog.join("shards").join(digest)).unwrap(),
+        )
+        .unwrap()
+}
+
 #[test]
 fn signed_preference_must_match_when_verifying_and_promoting() {
     let tmp = serving();
@@ -113,38 +141,12 @@ fn signed_preference_must_match_when_verifying_and_promoting() {
     let catalog = staged.join("catalog");
     let key_path = staged.join("public.key");
     let key = fs::read(&key_path).unwrap().try_into().unwrap();
-    let manifest = Manifest::verify(
-        &fs::read(catalog.join("manifest.json")).unwrap(),
-        &fs::read(catalog.join("manifest.sig"))
-            .unwrap()
-            .try_into()
-            .unwrap(),
-        &key,
-    )
-    .unwrap();
-    let digest = manifest.digest("jq", "x86_64-linux").unwrap();
-    let shard = manifest
-        .open(
-            "jq",
-            "x86_64-linux",
-            &fs::read(catalog.join("shards").join(digest)).unwrap(),
-        )
-        .unwrap();
+    let shard = open_shard(&catalog, &key, "jq", "x86_64-linux");
     assert_eq!(
-        shard
-            .preferred_install()
-            .unwrap()
-            .unwrap()
-            .resolution
-            .version,
+        shard.preferred_install().unwrap().resolution.version,
         "lts/edge"
     );
-    assert!(
-        shard
-            .select_install("jq", ["1.8.2"], "bin")
-            .unwrap()
-            .is_some()
-    );
+    assert!(shard.select_install("jq", ["1.8.2"], "bin").is_some());
 
     let verify = || {
         cli()
@@ -219,7 +221,9 @@ fn publish_last_retry_and_renew_without_changing_immutable_history() {
     fs::remove_file(next.join("snapshot.sig")).unwrap();
     let two = success(promote(root, &second, "150", &one));
     assert_eq!(success(promote(root, &second, "150", &one)), two);
-    assert_eq!(fs::read_dir(feed.join("manifests")).unwrap().count(), 1);
+    // Renewal reuses the unchanged root, buckets and shard.
+    assert_eq!(fs::read_dir(feed.join("roots")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(feed.join("buckets")).unwrap().count(), 2);
     assert_eq!(fs::read_dir(feed.join("shards")).unwrap().count(), 1);
     assert_eq!(fs::read_dir(feed.join("snapshots")).unwrap().count(), 2);
     let latest = fs::read(&channel).unwrap();
@@ -246,7 +250,7 @@ fn reject_unverified_inputs_before_creating_the_feed() {
     fs::write(&dep, bytes.replace("FileSize: 207492", "FileSize: 207493")).unwrap();
     rejected(promote(root, &staged, "150", "new"));
     fs::write(dep, bytes).unwrap();
-    for name in ["manifest.sig", "snapshot.sig"] {
+    for name in ["snapshot.sig", "root.json"] {
         let path = staged.join("catalog").join(name);
         let bytes = fs::read(&path).unwrap();
         fs::write(&path, [0; 64]).unwrap();

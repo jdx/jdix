@@ -255,6 +255,8 @@ fn rejects_unsupported_derivations_during_planning() {
         ("/env/disallowedReferences", json!("out")),
         ("/env/disallowedRequisites", json!("out")),
         ("/env/__noChroot", json!("1")),
+        // Seatbelt cannot confine it to loopback, see the README.
+        ("/env/__darwinAllowLocalNetworking", json!("1")),
         ("/env/__structuredAttrs", json!("1")),
         ("/env/requiredSystemFeatures", json!("recursive-nix")),
         ("/env/DEP", json!(format!("/nix/store/{TOOL}-unknown"))),

@@ -1,7 +1,7 @@
 //! Select an authenticated Nix output for a lock on any platform.
 //! Installation through the private store is available on Linux and macOS.
 //!
-//! The caller supplies an independently trusted manifest key, checks snapshot
+//! The caller supplies an independently trusted snapshot key, checks snapshot
 //! freshness and rollback, and chooses the target system and version order.
 //!
 //! ```no_run
@@ -22,7 +22,7 @@
 //! # }
 //! ```
 
-pub use mise_pkg_index::{InstallRecord, Manifest, Shard, feed};
+pub use mise_pkg_index::{Bucket, Index, InstallRecord, Shard, feed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     super::{Client, InstallError, Object, Report, invalid},
@@ -59,7 +59,7 @@ pub fn select<'a, 'v>(
     output: &str,
 ) -> Result<Output<'a>, SelectError> {
     let record = shard
-        .select_install(attr, versions, output)?
+        .select_install(attr, versions, output)
         .ok_or(SelectError::NoMatch)?;
     if record.resolution.tool != tool || record.resolution.system != system {
         return Err(SelectError::WrongTarget);

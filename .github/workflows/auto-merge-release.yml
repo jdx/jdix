@@ -20,7 +20,7 @@ concurrency:
 jobs:
   merge:
     if: >-
-      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       vars.RELEASE_PLZ_RELEASE == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10

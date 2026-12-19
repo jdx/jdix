@@ -101,7 +101,7 @@ class CheckRowsTest(unittest.TestCase):
         self.addCleanup(host.stop)
 
     def approved(self, base):
-        def fetch(cli, review=None):
+        def fetch(cli, review=None, store=None):
             if review is None:
                 return json.dumps(self.head).encode()
             if base is None:

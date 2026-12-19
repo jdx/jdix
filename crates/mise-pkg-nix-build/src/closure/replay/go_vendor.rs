@@ -105,7 +105,7 @@ impl<'a> GoVendorPackage<'a> {
         modules: impl FnMut(&str) -> io::Result<M>,
     ) -> Result<RecordedPlan, BuildError> {
         let (store, builds) = directories;
-        private_dir(store)?;
+        crate::derivation::store::store_dir(store)?;
         private_dir(builds)?;
         let mut cache = Transport::new(fetch);
         let output = &self.closure.derivations[self.drv].outputs["out"];
@@ -199,7 +199,7 @@ impl Target {
         let Self::GoVendor { drv, package, .. } = self else {
             return Err(BuildError::Invalid("expected Go vendor target".into()));
         };
-        private_dir(directories.0)?;
+        crate::derivation::store::store_dir(directories.0)?;
         let path = &closure.derivations[drv].outputs["out"];
         // Re-encode the bounded tree, including on replay. Supplying the
         // bytes to the planner rechecks the recursive pin and store identity.
