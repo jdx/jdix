@@ -45,11 +45,16 @@ pub enum RootKind {
     /// A store object whose files a managed prefix still hard-links.
     /// Removing it would free nothing, and the link shows it is in use.
     Linked,
-    /// An installed object whose root another user owns, as after a restore
-    /// by another account. It is neither checked nor removed, and keeps its
-    /// dependencies. Installs refuse it until the store is given back to
-    /// the current user or the object is removed.
+    /// An installed object with any node another user owns, as after a
+    /// restore by another account. It is neither checked nor removed, and
+    /// keeps its dependencies. Installs, pins and repair refuse it until the
+    /// store is given back to the current user or the object is removed.
     Foreign,
+    /// An installed object with a directory this user cannot search, so
+    /// the files below it cannot be checked for another owner. Kept and
+    /// refused like [Self::Foreign]. [crate::gc::Registry::repair] restores
+    /// the directory modes and then decides.
+    Unverifiable,
 }
 
 /// A live install receipt, explicit offline pin, currently held lease or

@@ -26,16 +26,21 @@ thread_local! {
 pub struct Reclaimed {
     pub objects: usize,
     pub nar_bytes: u64,
-    /// Installed objects another user owns, kept unchecked with their
-    /// dependencies. See [crate::gc::RootKind::Foreign].
+    /// Installed objects with a node another user owns, kept unchecked with
+    /// their dependencies. See [crate::gc::RootKind::Foreign].
     pub foreign: Vec<String>,
+    /// Installed objects with a directory this user cannot search, kept
+    /// unchecked with their dependencies. See
+    /// [crate::gc::RootKind::Unverifiable].
+    pub unverifiable: Vec<String>,
 }
 
-fn foreign(plan: &Plan<'_>) -> Vec<String> {
+// The objects kept by a root of this kind on themselves.
+fn kept(plan: &Plan<'_>, kind: RootKind) -> Vec<String> {
     let found = plan.objects.iter().filter(|decision| {
         decision.reasons.iter().any(|reason| {
             matches!(reason, Reason::Root(root)
-                if root.kind == RootKind::Foreign && root.store_path == decision.object.store_path)
+                if root.kind == kind && root.store_path == decision.object.store_path)
         })
     });
     found.map(|d| d.object.store_path.clone()).collect()
@@ -58,9 +63,10 @@ impl Registry {
     /// every installed tree, as [Self::observe] does. It hashes the full
     /// contents of only the batch it selects, before saving grace history
     /// or removing anything. Success is no integrity check of retained
-    /// trees: see [Self::objects]. An object whose root another user owns
-    /// is kept unchecked with its dependencies and listed in
-    /// [Reclaimed::foreign].
+    /// trees: see [Self::objects]. An object with any node another user
+    /// owns, or a directory this user cannot search, is kept unchecked with
+    /// its dependencies and listed in [Reclaimed::foreign] or
+    /// [Reclaimed::unverifiable].
     /// No saved plan or caller-selected paths are accepted. Multi-object cycles
     /// and their dependencies are deferred. Signed proofs survive reclamation.
     ///
@@ -146,7 +152,8 @@ impl Registry {
         };
         observation.with_plan(client, now, grace, &roots, verify, |mut plan| {
             let mut result = Reclaimed {
-                foreign: foreign(&plan),
+                foreign: kept(&plan, RootKind::Foreign),
+                unverifiable: kept(&plan, RootKind::Unverifiable),
                 ..Reclaimed::default()
             };
             let mut batch = plan.candidate_order().ordered;

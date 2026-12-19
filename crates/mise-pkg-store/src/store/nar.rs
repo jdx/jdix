@@ -233,19 +233,7 @@ fn check_owner(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
     if meta.uid() == rustix::process::geteuid().as_raw() {
         return Ok(());
     }
-    Err(foreign(path))
-}
-
-pub(super) fn foreign(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            "{} is owned by another user, who could change it after it is verified. \
-             Give the store to the current user with chown -R, or remove the \
-             object and install it again",
-            path.display()
-        ),
-    )
+    Err(super::owner::foreign(path))
 }
 
 // On macOS sync_all requests F_FULLFSYNC, a flush of the whole device

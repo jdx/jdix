@@ -17,8 +17,7 @@ use super::{
 use crate::Object;
 use crate::metadata::PREFIX;
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, chmodat, fstat, openat, renameat_with,
-    statat,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, fstat, openat, renameat_with, statat,
 };
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
@@ -86,27 +85,16 @@ fn mount(fd: impl AsFd) -> io::Result<(bool, u64)> {
 /// Whether any regular file in this installed tree has another link. Walks
 /// without following links, crossing mounts or reading contents.
 pub(crate) fn has_extra_links(store: &Path, object: &Object) -> io::Result<bool> {
-    walk(store, object, true, |stat| {
+    walk(store, object, |stat| {
         FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_nlink != 1
     })
 }
 
-/// Whether another user owns any node of this installed tree, by metadata
-/// alone. Such a tree is never trusted, hashed or removed, whatever else is
-/// wrong with it. A directory that cannot be opened is not descended: the
-/// checks that read it refuse its mode as damage.
-pub(crate) fn has_foreign_node(store: &Path, object: &Object) -> io::Result<bool> {
-    let euid = rustix::process::geteuid().as_raw();
-    walk(store, object, false, |stat| stat.st_uid != euid)
-}
-
 // Walk an installed tree by metadata until `found` matches a node. Never
-// follows links or reads contents. `strict` refuses mounts and unreadable
-// directories instead of skipping them.
+// follows links, crosses mounts or reads contents.
 fn walk(
     store: &Path,
     object: &Object,
-    strict: bool,
     found: impl Fn(&rustix::fs::Stat) -> bool,
 ) -> io::Result<bool> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -124,13 +112,9 @@ fn walk(
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             continue;
         }
-        let child = match openat(&*parent, &entry, flags, Mode::empty()) {
-            Ok(child) => Arc::new(File::from(child)),
-            Err(Errno::ACCESS) if !strict => continue,
-            Err(e) => return Err(e.into()),
-        };
+        let child = Arc::new(File::from(openat(&*parent, &entry, flags, Mode::empty())?));
         let mount = mount(&*child)?;
-        if strict && mount != on {
+        if mount != on {
             return Err(invalid("mount inside a linked tree"));
         }
         for name in Dir::read_from(&*child)? {
@@ -143,34 +127,6 @@ fn walk(
         }
     }
     Ok(false)
-}
-
-/// Give the owner of a store directory write access so it can move to
-/// another parent. Needs no read access, so a root left at mode 000 can
-/// still be reached. Never follows a link. Other types are left alone.
-#[cfg(target_os = "linux")]
-fn unseal_directory(store: &File, name: &str) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // An O_PATH descriptor pins the inode without read access. Its /proc
-    // link resolves to exactly that inode.
-    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = openat(store, name, flags, Mode::empty())?;
-    if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::Directory {
-        return Ok(());
-    }
-    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    Ok(chmodat(CWD, path, Mode::RWXU, AtFlags::empty())?)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn unseal_directory(store: &File, name: &str) -> io::Result<()> {
-    if FileType::from_raw_mode(statat(store, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode)
-        != FileType::Directory
-    {
-        return Ok(());
-    }
-    // Without following, a directory replaced by a link changes only the link.
-    Ok(chmodat(store, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?)
 }
 
 impl Registry {
@@ -302,10 +258,10 @@ impl Observation<'_> {
         // A bad record is not damage to the tree, so it is reported first.
         let shared = recorded(store, object)?;
         // Another user's tree is refused, never moved, wherever in it the
-        // foreign node is and whatever damage comes before it.
-        if has_foreign_node(store, object)? {
-            return Err(store::foreign_tree(store, object));
-        }
+        // foreign node is and whatever damage comes before it. Directories
+        // this user owns regain owner read and search on the way, so a
+        // damaged mode hides nothing and the tree can still be repaired.
+        store::ownership(store, object, true)?.require_own()?;
         match store::verify_inventory_tree(store, object, shared) {
             Ok(()) => return Ok(false),
             // Only a tree that no longer matches is moved. A name missing
@@ -338,7 +294,9 @@ impl Observation<'_> {
         // needs write access. The damaged tree is never read as an object
         // again. A crash before the move leaves a root whose mode every
         // check refuses as damage, so the next repair moves it.
-        unseal_directory(&self.activity.0, name)?;
+        // Give the owner write access so the tree can move to another
+        // parent. Needs no read access, so a root at mode 000 is reached.
+        store::set_directory_mode(&self.activity.0, name.as_ref(), Mode::RWXU)?;
         // A reinstall is a new tree. Restart its grace, as a new root would,
         // rather than let it inherit the age of the one moved aside.
         super::history::invalidate(&registry, object)?;

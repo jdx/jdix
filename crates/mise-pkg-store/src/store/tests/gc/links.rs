@@ -249,7 +249,18 @@ fn repair_moves_a_root_left_unreadable_or_unsealed() -> io::Result<()> {
                 .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
                 .is_err()
         );
-        assert!(reclaim(&registry, &cache, 1).is_err());
+        // A root this user cannot search may hide another owner's files,
+        // so GC keeps and reports it. Root can search it and sees damage.
+        let result = registry.reclaim(&cache.client, 1, 0, 10, || Ok(vec![]));
+        if mode == 0 && !rustix::process::geteuid().is_root() {
+            let result = result?;
+            assert_eq!(
+                (result.objects, result.unverifiable),
+                (0, vec![ROOT.to_owned()])
+            );
+        } else {
+            assert!(result.is_err());
+        }
         assert!(registry.repair(&object)?);
         assert!(!root.try_exists()?);
         install(&registry, &cache);

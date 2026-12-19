@@ -48,6 +48,7 @@ fn committed_prefix_preserves_unrelated_ages_and_rechecks_consumers() -> io::Res
             objects: 1,
             nar_bytes: output.nar_size,
             foreign: vec![],
+            unverifiable: vec![],
         }
     );
     assert_eq!(
