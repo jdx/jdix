@@ -127,15 +127,20 @@ container_image() {
 # in_env ENV DIR HOME CWD LOG COMMAND...: run COMMAND in ENV with a clean
 # environment. stdout and stderr go to LOG.out and LOG.err.
 in_env() {
-	local env=$1 dir=$2 home=$3 cwd=$4 log=$5
+	local env=$1 dir=$2 home=$3 cwd=$4 log=$5 nix_root=$2/root
 	shift 5
+	# mise refuses a store whose parents another user owns, so root keeps
+	# its home and store in a root-owned volume.
+	if [[ $env == docker-root ]]; then
+		home=/lsm/home nix_root=/lsm/root
+	fi
 	# Containers see the binary's directory at /opt/mise-bin.
 	local bin_dir=/opt/mise-bin
 	[[ $env == host || $env == userns-off ]] && bin_dir=$(dirname "$mise_bin")
 	local -a vars=(
 		"HOME=$home" "PATH=$bin_dir:/usr/bin:/bin" "LANG=C.UTF-8" "TERM=dumb"
 		"MISE_EXPERIMENTAL=1" "MISE_YES=1" "MISE_TRUSTED_CONFIG_PATHS=$dir"
-		"MISE_CEILING_PATHS=$dir" "MISE_NIX_ROOT=$dir/root"
+		"MISE_CEILING_PATHS=$dir" "MISE_NIX_ROOT=$nix_root"
 		"XDG_CONFIG_HOME=$home/.config" "XDG_CACHE_HOME=$home/.cache"
 		"XDG_DATA_HOME=$home/.local/share" "XDG_STATE_HOME=$home/.local/state"
 	)
@@ -158,6 +163,7 @@ in_env() {
 		local -a extra=()
 		case $env in
 		docker-user) extra=(--user "$(id -u):$(id -g)") ;;
+		docker-root) extra=(-v "$root_volume:/lsm") ;;
 		podman) engine=podman extra=(--userns=keep-id) ;;
 		esac
 		local tag e args=()
@@ -214,26 +220,30 @@ op() {
 	printf '%s\t%s\t%s\t%s\n' "$env" "$name" "$result" "$detail" | tee -a "$results"
 }
 
-# as_root ARGS...: run a command as root in the matrix image, with WORK
-# mounted. The docker-root row's files belong to root.
+root_volume=mise-pkg-matrix-root
+
+# as_root ARGS...: run a command as root in the matrix image, with WORK and
+# root's volume mounted. The docker-root row's files belong to root.
 as_root() {
-	docker run --rm -v "$work:$work" "$(container_image docker)" "$@"
+	docker run --rm -v "$work:$work" -v "$root_volume:/lsm" "$(container_image docker)" "$@"
 }
 
 run_env() {
 	local env=$1 dir=$work/$1
-	if [[ $env == docker-root && -d $dir ]]; then
-		as_root rm -rf "$dir"
+	if [[ $env == docker-root ]]; then
+		[[ ! -d $dir ]] || as_root rm -rf "$dir"
+		docker volume rm -f "$root_volume" >/dev/null
 	fi
 	[[ ! -d $dir ]] || chmod -R u+w "$dir"
 	rm -rf "$dir"
 	mkdir -p "$dir/logs" "$dir/home" "$dir/root"
 	chmod 700 "$dir/home" "$dir/root"
 	fixture "$dir"
-	# mise refuses a store whose parents another user owns, so root's store
-	# must belong to root. The logs stay with the user running the matrix.
+	# The fixture belongs to root too, as Git refuses a repository another
+	# user owns. The logs stay with the user running the matrix.
 	if [[ $env == docker-root ]]; then
-		as_root chown -R 0:0 "$dir/home" "$dir/root" "$dir/flake" "$dir/pkgs" "$dir/empty"
+		as_root sh -c 'mkdir -m 700 /lsm/home /lsm/root && chown -R 0:0 "$@"' sh \
+			"$dir/flake" "$dir/pkgs" "$dir/empty"
 	fi
 	local flake=$dir/flake pkgs=$dir/pkgs
 	op "$env" "$dir" a1-install-tool "$dir/empty" "jq-1.8" \
@@ -288,3 +298,7 @@ done
 	tail -n +2 "$results" | awk -F'\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, ($4 == "" ? "" : "`" $4 "`") }'
 } >"$work/results.md"
 echo "wrote $work/results.md"
+if [[ " $envs " == *" docker-root "* ]]; then
+	as_root rm -rf "$work/docker-root/flake" "$work/docker-root/pkgs" "$work/docker-root/empty"
+	docker volume rm -f "$root_volume" >/dev/null
+fi
