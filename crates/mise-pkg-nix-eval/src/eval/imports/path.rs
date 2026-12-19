@@ -160,7 +160,7 @@ impl<'a> Eval<'a> {
             let (copied, digest, nar_size) = source
                 .filtered_digest(&resolved, name, |child, entry, leaf_bytes| {
                     let keep = self
-                        .keep_path(&filter, root, child, entry, leaf_bytes, depth)
+                        .keep_path(&filter, (tree, root), child, entry, leaf_bytes, depth)
                         .map_err(io::Error::other)?;
                     if keep && directory {
                         self.charge(64 + child.len())
@@ -265,7 +265,7 @@ impl<'a> Eval<'a> {
     fn keep_path(
         &mut self,
         filter: &Head<'a>,
-        root: &str,
+        (tree, root): (crate::bundle::TreeId, &str),
         child: &[u8],
         entry: &Entry<'_>,
         leaf_bytes: usize,
@@ -276,6 +276,18 @@ impl<'a> Eval<'a> {
             .map_err(|_| Error::Unsupported("non-UTF-8 path filter entry"))?;
         let kind = super::directory::entry_kind(entry);
         let path = self.push(Thunk::Done(Head::String(format!("{root}/{child}").into())));
+        // The filter sees the tree's store path, hash included, even when
+        // the copy itself is named or below the root. Record that only if
+        // the filter forces the path; baseNameOf of a child does not.
+        let path = if self.archive_source(tree)?.is_traced() {
+            self.push(Thunk::Observed {
+                tree,
+                value: path,
+                metadata: false,
+            })
+        } else {
+            path
+        };
         let kind = self.push(Thunk::Done(Head::String(kind.into())));
         let step = self.apply(filter.clone(), path, depth + 1)?;
         let Head::Bool(keep) = self.apply(step, kind, depth + 1)? else {

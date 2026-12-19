@@ -461,6 +461,12 @@ impl<'a> Eval<'a> {
             }
             Primitive::ReplaceWith { from, to } => self.replace_strings(from, to, arg, depth),
             Primitive::StringLength | Primitive::BaseNameOf | Primitive::DirOf => {
+                #[cfg(feature = "verified-sources")]
+                if matches!(op, Primitive::BaseNameOf)
+                    && let Some(name) = self.unobserved_base_name(arg)?
+                {
+                    return Ok(Head::String(name.into()));
+                }
                 let value = self.force(arg, depth)?;
                 #[cfg(feature = "verified-sources")]
                 if matches!(op, Primitive::DirOf) && self.archive_mode() {
@@ -595,5 +601,41 @@ impl<'a> Eval<'a> {
                 _ => Err(Error::Type("string argument to throw")),
             },
         }
+    }
+
+    /// The base name of an observed path below a traced root, without
+    /// recording the root's identity: the last component of a path inside
+    /// the tree never contains its store hash. Anything else is forced.
+    #[cfg(feature = "verified-sources")]
+    fn unobserved_base_name(&mut self, mut id: Id) -> Result<Option<std::rc::Rc<str>>> {
+        use super::Thunk;
+        while let Thunk::Alias(target) = self.heap[id] {
+            id = target;
+        }
+        let Thunk::Observed {
+            tree,
+            value,
+            metadata: false,
+        } = self.heap[id]
+        else {
+            return Ok(None);
+        };
+        let Thunk::Done(Head::String(plain)) = &self.heap[value] else {
+            return Ok(None);
+        };
+        let text = plain.text.clone();
+        let (_, root) = self.archive_unobserved(tree)?;
+        let Some(rest) = text
+            .strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix('/'))
+        else {
+            return Ok(None);
+        };
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        self.charge(text.len() + 1)?;
+        Ok(Some(rest.rsplit('/').next().unwrap_or(rest).into()))
     }
 }

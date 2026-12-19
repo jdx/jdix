@@ -553,6 +553,23 @@ fn every_way_to_expose_the_snapshot_identity_is_recorded() {
             "\"${builtins.path { path = ./.; name = \"x\"; filter = p: t: baseNameOf p != \"README.md\"; }}\"",
             false,
         ),
+        // A filter is given the tree's store path, hash included.
+        (
+            "\"${builtins.path { path = ./src; name = \"x\"; filter = p: t: builtins.stringLength p > 0; }}\"",
+            true,
+        ),
+        (
+            "\"${builtins.filterSource (p: t: baseNameOf (toString p) != \"x\") ./src}\"",
+            true,
+        ),
+        (
+            "\"${builtins.filterSource (p: t: baseNameOf p != \"x\") ./src}\"",
+            false,
+        ),
+        (
+            "\"${builtins.filterSource (p: t: t != \"symlink\") ./src}\"",
+            false,
+        ),
         ("builtins.readFile (./. + \"/data.txt\")", false),
         ("builtins.hashFile \"sha256\" ./data.txt", false),
         (
