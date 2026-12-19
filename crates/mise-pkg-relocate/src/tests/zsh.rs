@@ -242,27 +242,6 @@ fn zsh_wordcode_refuses_references_it_cannot_place() {
     check(&mut split, ErrorKind::Unsupported);
 }
 
-/// The dump followed by a ZIP entry, its central directory and an end
-/// record with a two-byte comment, which keeps the length a whole number
-/// of words: a prefixed ZIP whose leading bytes are wordcode.
-fn behind_zip(dump: Vec<u8>) -> Vec<u8> {
-    let mut zip = dump;
-    zip.extend(b"PK\x03\x04");
-    zip.extend([0; 26]);
-    let central = zip.len();
-    zip.extend(b"PK\x01\x02");
-    zip.extend([0; 42]);
-    let size = u32::try_from(zip.len() - central).unwrap();
-    zip.extend(b"PK\x05\x06");
-    zip.extend([0; 8]);
-    zip.extend(size.to_le_bytes());
-    zip.extend(u32::try_from(central).unwrap().to_le_bytes());
-    zip.extend(2u16.to_le_bytes());
-    zip.extend(b"ok");
-    assert_eq!(zip.len() % 4, 0);
-    zip
-}
-
 /// A rewrite never changes instructions or a checksummed archive, and a
 /// file that only names the store directory stays as it is, whether
 /// relocating or renaming the store.
@@ -296,12 +275,12 @@ fn zsh_wordcode_keeps_instructions_checksums_and_bare_mentions() {
         assert_eq!(&data[..], &original[..]);
 
         // A prefixed ZIP's checksums would go stale.
-        let mut zip = behind_zip(zwc(&functions(path)));
+        let mut zip = super::then_zip(zwc(&functions(path)));
         let error = rewrite(&mut zip).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
         assert!(error.to_string().contains("ZIP"), "{error}");
         // One with nothing to rewrite copies unchanged.
-        let plain = behind_zip(zwc(&[function("one", b"echo /nix/store\0")]));
+        let plain = super::then_zip(zwc(&[function("one", b"echo /nix/store\0")]));
         let mut data = plain.clone();
         assert!(!rewrite(&mut data).unwrap());
         assert_eq!(data, plain);

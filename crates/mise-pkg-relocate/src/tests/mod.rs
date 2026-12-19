@@ -11,6 +11,7 @@ mod gnu_archive;
 mod link;
 mod nixpkgs;
 mod sealed;
+mod stale;
 mod store;
 mod support;
 mod sync;
@@ -58,6 +59,28 @@ impl Drop for Temp {
             }
         }
     }
+}
+
+/// `prefix` followed by a ZIP entry, its central directory and an end
+/// record, with a comment that keeps the length a whole number of words: a
+/// prefixed ZIP, as self-extracting archives are, whose leading bytes are
+/// another format.
+fn then_zip(prefix: Vec<u8>) -> Vec<u8> {
+    let mut zip = prefix;
+    zip.extend(b"PK\x03\x04");
+    zip.extend([0; 26]);
+    let central = zip.len();
+    zip.extend(b"PK\x01\x02");
+    zip.extend([0; 42]);
+    let size = u32::try_from(zip.len() - central).unwrap();
+    zip.extend(b"PK\x05\x06");
+    zip.extend([0; 8]);
+    zip.extend(size.to_le_bytes());
+    zip.extend(u32::try_from(central).unwrap().to_le_bytes());
+    let comment = (4 - (zip.len() + 2) % 4) % 4;
+    zip.extend(u16::try_from(comment).unwrap().to_le_bytes());
+    zip.extend(std::iter::repeat_n(b'x', comment));
+    zip
 }
 
 fn private() -> Temp {
@@ -593,6 +616,21 @@ fn checked_cpython_bytecode_records_the_relocated_source_hash() {
     }
 }
 
+/// A checked CPython 3.12 cache of `source`, whose only constant is `'n'`,
+/// folded from an indexed path literal.
+fn checked_pyc(source: &[u8]) -> Vec<u8> {
+    let magic = 3531 | 0x0a0d << 16;
+    let mut data = u32::to_le_bytes(magic).to_vec();
+    data.extend([3, 0, 0, 0]);
+    data.extend(binary::python::source_hash(magic, source));
+    data.extend(b"\xe3");
+    data.extend([0; 20]);
+    data.extend(b"s\0\0\0\0)\x01z\x01n)\0)\0s\0\0\0\0z\x04x.pyz\x01xz\x01x");
+    data.extend([1, 0, 0, 0]);
+    data.extend(b"s\0\0\0\0s\0\0\0\0");
+    data
+}
+
 // Only verbatim references are relocated. CPython folds an indexed path
 // literal into a constant without the path, so the cache keeps `'n'` while
 // recording the relocated source's hash, as for any compiled artifact.
@@ -601,18 +639,7 @@ fn checked_cpython_bytecode_keeps_constants_folded_from_a_path() {
     let objects = jq();
     let jq = &objects[5];
     let text = format!("CHAR = \"{}\"[1]\n", objects[0].store_path);
-    let pyc = |source: &[u8]| {
-        let magic = 3531 | 0x0a0d << 16;
-        let mut data = u32::to_le_bytes(magic).to_vec();
-        data.extend([3, 0, 0, 0]);
-        data.extend(binary::python::source_hash(magic, source));
-        data.extend(b"\xe3");
-        data.extend([0; 20]);
-        data.extend(b"s\0\0\0\0)\x01z\x01n)\0)\0s\0\0\0\0z\x04x.pyz\x01xz\x01x");
-        data.extend([1, 0, 0, 0]);
-        data.extend(b"s\0\0\0\0s\0\0\0\0");
-        data
-    };
+    let pyc = checked_pyc;
     let source = private();
     for object in &objects {
         fs::create_dir(input(source.path(), object)).unwrap();

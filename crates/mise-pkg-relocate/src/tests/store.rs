@@ -654,7 +654,7 @@ fn store_renaming_streams_case_aliases_whole() {
 
 /// A CPython 3.12 module whose constants are `strings`, each followed by the
 /// marshal tag `N` (None), which is also a store name byte.
-fn pyc(flags: u32, strings: &[&str]) -> Vec<u8> {
+pub(super) fn pyc(flags: u32, strings: &[&str]) -> Vec<u8> {
     let short = |text: &str| [&[b'z', text.len() as u8], text.as_bytes()].concat();
     let mut data = 3531u16.to_le_bytes().to_vec();
     data.extend_from_slice(b"\r\n");

@@ -887,14 +887,10 @@ fn copy_node(
                 false
             })
         } else {
-            binary::rewrite(&mut data, paths, &mut state.report).and_then(|sign| {
-                if binary::checked_python_bytecode(&data)
-                    && let Some(py) = cache_source(input, depth, paths)?
-                    && binary::python_source_hash(&mut data, &read_file(&py, INPUT_LIMIT)?, paths)?
-                {
-                    state.report.python_source_hashes_changed += 1;
-                }
-                Ok(sign)
+            binary::rewrite_file(&mut data, paths, &mut state.report, || {
+                cache_source(input, depth, paths)?
+                    .map(|py| read_file(&py, INPUT_LIMIT))
+                    .transpose()
             })
         }
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
