@@ -233,6 +233,9 @@ pub(crate) enum Expr {
     Var(String, Cell<Option<LexicalSlot>>),
     Path(Rc<SourcePath>),
     FilesystemRoot,
+    // An absolute path literal other than /., canonical as Nix stores it.
+    // Inert: it names no source tree and grants no filesystem access.
+    AbsolutePath(Rc<str>),
     BlockedPath,
     InterpolatedPath(Vec<Expr>),
     FetchUrlPath,

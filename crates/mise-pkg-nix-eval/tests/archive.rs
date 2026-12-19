@@ -245,16 +245,31 @@ fn absolute_literals_are_inert_until_demanded() {
         assert_eq!(eval(expr), Ok(Value::Int(42)), "{expr}");
         assert!(Nix2_36.evaluate(expr).is_err(), "{expr}");
     }
+    // Reading one is demanding it: pure Nix forbids that outside the store,
+    // and here no absolute literal names the archive.
+    let store_path = format!("import {}/lib/n", source.source_path().unwrap());
     for expr in [
         "import /lib/n",
         "builtins.readFile /lib/version",
-        "toString /nix",
-        "builtins.isPath /lib/n",
+        r#""${/lib/n}""#,
+        "builtins.path { path = /lib/n; }",
+        &store_path,
     ] {
-        assert_eq!(eval(expr), Err(Error::InvalidSourcePath), "{expr}");
+        assert!(eval(expr).is_err(), "{expr}");
     }
-    let store_path = format!("import {}/lib/n", source.source_path().unwrap());
-    assert_eq!(eval(&store_path), Err(Error::InvalidSourcePath));
+    // Text, type checks and path arithmetic are not, as in Nix 2.36.
+    // nixpkgs builds patch paths as ./patches + /dir/fix.patch (godot3).
+    assert_eq!(eval("toString /nix"), Ok(Value::String("/nix".into())));
+    assert_eq!(
+        eval("toString /a/./b/c/../d"),
+        Ok(Value::String("/a/b/d".into()))
+    );
+    assert_eq!(eval("builtins.isPath /lib/n"), Ok(Value::Bool(true)));
+    assert_eq!(eval("/lib/n == /lib/./n"), Ok(Value::Bool(true)));
+    assert_eq!(eval("import (./lib + /n)"), Ok(Value::Int(42)));
+    assert_eq!(eval("import (./. + /lib/n)"), Ok(Value::Int(42)));
+    assert_eq!(eval("import (./lib/n + /.)"), Ok(Value::Int(42)));
+    assert_eq!(eval("./lib + /n == ./lib/n"), Ok(Value::Bool(true)));
     assert_eq!(eval("import ./lib/n"), Ok(Value::Int(42)));
 }
 

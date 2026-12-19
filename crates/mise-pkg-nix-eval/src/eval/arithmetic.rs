@@ -154,6 +154,19 @@ impl<'a> Eval<'a> {
                     Head::Path(Rc::new(base.append_archive_path(&suffix)?))
                 }
             }
+            // Nix appends the right path's text without copying it, so
+            // ./patches + /a/b.patch names ./patches/a/b.patch.
+            #[cfg(feature = "verified-sources")]
+            (Arithmetic::Add, Head::Path(base), Head::LexicalPath(suffix, _))
+                if self.archive_mode() =>
+            {
+                if suffix.as_ref() == "/" {
+                    Head::Path(base)
+                } else {
+                    self.charge(128 + base.target_len() + suffix.len())?;
+                    Head::Path(Rc::new(base.append_archive_path(&suffix)?))
+                }
+            }
             (Arithmetic::Add, Head::Path(_), _) | (Arithmetic::Add, _, Head::Path(_)) => {
                 return Err(Error::Unsupported("path addition"));
             }

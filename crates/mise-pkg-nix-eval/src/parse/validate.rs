@@ -139,6 +139,7 @@ fn visit<'a>(
         | Expr::String(_)
         | Expr::Path(_)
         | Expr::FilesystemRoot
+        | Expr::AbsolutePath(_)
         | Expr::BlockedPath
         | Expr::FetchUrlPath
         | Expr::LookupPath(_) => {}
