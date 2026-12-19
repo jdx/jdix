@@ -19,6 +19,9 @@ const REQUEST: Error =
 const MISSING: Error =
     Error::Unsupported("builtins.fetchTree without a matching verified GitHub input");
 const TARBALL: Error = Error::Unsupported("builtins.fetchTarball expects an HTTPS URL");
+// Nix reads an empty hash as SHA-256 zero, fetches and then reports the
+// actual hash in the mismatch.
+const ZERO_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 // One fetched tree per graph node, as for explicit grants.
 const MAX_FETCHED: usize = crate::locked_inputs::MAX_NODES;
 
@@ -33,16 +36,26 @@ pub(super) struct GitTree {
 #[derive(Default)]
 pub(super) struct Fetched<'a> {
     pub(super) fetcher: Option<&'a dyn LockedFetcher>,
-    trees: Vec<(LockedFetch, TreeId, u64)>,
+    // Each request's tree, fetched and verified once, and its time.
+    archives: Vec<(LockedFetch, Rc<LargeSource<'a>>, u64)>,
+    // A tree per archive and store name.
+    trees: Vec<(usize, String, TreeId)>,
 }
 
 impl<'a> Fetched<'a> {
     pub(super) fn new(fetcher: Option<&'a dyn LockedFetcher>) -> Self {
         Self {
             fetcher,
+            archives: Vec::new(),
             trees: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrlKind {
+    Tarball,
+    File,
 }
 
 impl<'a> Eval<'a> {
@@ -79,17 +92,20 @@ impl<'a> Eval<'a> {
         let kind = self.text_field(&args, "type", depth, REQUEST)?;
         match kind.as_deref() {
             Some("github") => self.fetch_github(&args, depth),
-            Some("tarball") => self.fetch_tarball_tree(&args, depth),
+            Some("tarball") => self.fetch_url_tree(&args, depth, UrlKind::Tarball),
+            Some("file") => self.fetch_url_tree(&args, depth, UrlKind::File),
             Some("git") => self.fetch_git(&args, depth),
+            Some(forge @ ("gitlab" | "sourcehut")) => self.fetch_forge(forge, &args, depth),
             _ => Err(REQUEST),
         }
     }
 
     /// `builtins.fetchTarball`: a URL and a SHA-256 in any of Nix's
-    /// encodings. The result is the store path with its source context.
+    /// encodings, with an optional store name. The result is the store
+    /// path with its source context.
     pub(super) fn fetch_tarball(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let (url, sha256) = match self.force(arg, depth)?.without_context() {
-            Head::String(url) => (url.to_string(), None),
+        let (url, sha256, name) = match self.force(arg, depth)?.without_context() {
+            Head::String(url) => (url.to_string(), None, None),
             Head::Set(args) => {
                 for (key, _) in args.iter() {
                     self.charge(64 + key.len())?;
@@ -100,14 +116,9 @@ impl<'a> Eval<'a> {
                 let url = self
                     .text_field(&args, "url", depth, TARBALL)?
                     .ok_or_else(|| Error::Missing("url".into()))?;
-                if self
-                    .text_field(&args, "name", depth, TARBALL)?
-                    .is_some_and(|name| name != "source")
-                {
-                    return Err(Error::Unsupported("builtins.fetchTarball name"));
-                }
+                let name = self.text_field(&args, "name", depth, TARBALL)?;
                 let sha256 = self.text_field(&args, "sha256", depth, TARBALL)?;
-                (url, sha256.filter(|hash| !hash.is_empty()))
+                (url, sha256, name)
             }
             _ => return Err(Error::Type("URL or attribute set for fetchTarball")),
         };
@@ -116,9 +127,20 @@ impl<'a> Eval<'a> {
                 "in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument".into(),
             ));
         };
-        let nar_hash = sri(&sha256, "fetchTarball sha256")?;
+        let nar_hash = pinned_hash(&sha256, "fetchTarball sha256")?;
         let url = https(url)?;
-        let (tree, _) = self.locked_fetch(LockedFetch::Tarball { url, nar_hash })?;
+        // An empty name falls back to the URL's base name, as in Nix.
+        let name = match name {
+            None => "source".to_owned(),
+            Some(name) if name.is_empty() => base_name(&url).to_owned(),
+            Some(name) => name,
+        };
+        if !valid_store_name(&name) {
+            return Err(Error::Fetch(format!(
+                "{url}: invalid store path name '{name}' for 'fetchTarball'"
+            )));
+        }
+        let (tree, _) = self.locked_fetch(LockedFetch::Tarball { url, nar_hash }, &name)?;
         let overlay = self.source_overlay(tree, "", None, &[])?;
         let out = overlay[&FieldName::from("outPath")];
         self.force(out, depth)
@@ -147,11 +169,15 @@ impl<'a> Eval<'a> {
         // Nix reports the archive's own time and ignores this attribute.
         self.int_field(args, "lastModified", depth)?;
         let Some(rev) = self.text_field(args, "rev", depth, REQUEST)? else {
+            // Nix resolves the branch through the GitHub API, then checks
+            // the hash. Only a commit is supported here.
+            if hash.is_some() {
+                return Err(Error::Unsupported(
+                    "builtins.fetchTree of a GitHub branch pinned only by narHash",
+                ));
+            }
             let reference = reference.map(|r| format!("/{r}")).unwrap_or_default();
-            return Err(Error::PureEval(format!(
-                "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input \
-                 'github:{owner}/{repo}{reference}'"
-            )));
+            return Err(unlocked(&format!("github:{owner}/{repo}{reference}")));
         };
         // A ref next to a full commit is unsupported, as are other options.
         if reference.is_some() || !valid_name(&owner) || !valid_name(&repo) || !full_rev(&rev) {
@@ -182,7 +208,7 @@ impl<'a> Eval<'a> {
                     rev: rev.clone(),
                     nar_hash: hash.or(pinned),
                 };
-                let (tree, modified) = self.locked_fetch(request)?;
+                let (tree, modified) = self.locked_fetch(request, "source")?;
                 let (source, _) = self.archive(tree)?;
                 let mut info = crate::verified::revision_fields(&rev, source.nar_hash());
                 info.extend(crate::verified::modified_fields(modified));
@@ -192,9 +218,21 @@ impl<'a> Eval<'a> {
         self.force(id, depth)
     }
 
-    fn fetch_tarball_tree(&mut self, args: &Rc<Fields<'a>>, depth: usize) -> Result<Head<'a>> {
+    /// `type = "tarball"` or `type = "file"` with a `narHash`. A tarball
+    /// reports its newest entry's time unless the request names one. A file
+    /// reports a time only when given one. Both echo `rev` and `revCount`,
+    /// as flake-compat passes them for a lockable tarball.
+    fn fetch_url_tree(
+        &mut self,
+        args: &Rc<Fields<'a>>,
+        depth: usize,
+        kind: UrlKind,
+    ) -> Result<Head<'a>> {
         for (key, _) in args.iter() {
-            if !matches!(key.as_ref(), "type" | "url" | "narHash" | "lastModified") {
+            if !matches!(
+                key.as_ref(),
+                "type" | "url" | "narHash" | "lastModified" | "rev" | "revCount" | "unpack"
+            ) {
                 return Err(REQUEST);
             }
         }
@@ -202,28 +240,87 @@ impl<'a> Eval<'a> {
             .text_field(args, "url", depth, REQUEST)?
             .ok_or(REQUEST)?;
         let given = self.int_field(args, "lastModified", depth)?;
+        let rev = self.text_field(args, "rev", depth, REQUEST)?;
+        let rev_count = self.int_field(args, "revCount", depth)?;
+        // Nix accepts and ignores `unpack` for both types, as it does any
+        // string, Boolean or non-negative integer input attribute.
+        if let Some(id) = self.lookup(args, "unpack")?
+            && !matches!(
+                self.force(id, depth)?.without_context(),
+                Head::Bool(_) | Head::Int(0..) | Head::String(_)
+            )
+        {
+            return Err(REQUEST);
+        }
         let Some(hash) = self.text_field(args, "narHash", depth, REQUEST)? else {
-            return Err(Error::PureEval(format!(
-                "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '{url}'"
-            )));
+            return Err(unlocked(&url));
         };
-        let nar_hash = sri(&hash, "fetchTree narHash")?;
+        if rev.as_deref().is_some_and(|rev| !full_rev(rev)) || rev_count.is_some_and(|n| n < 0) {
+            return Err(REQUEST);
+        }
+        let nar_hash = pinned_hash(&hash, "fetchTree narHash")?;
         let url = https(url)?;
-        let (tree, modified) = self.locked_fetch(LockedFetch::Tarball {
-            url,
-            nar_hash: nar_hash.clone(),
-        })?;
-        let modified = match given {
-            Some(time) => u64::try_from(time).map_err(|_| REQUEST)?,
-            None => modified,
+        let request = match kind {
+            UrlKind::Tarball => LockedFetch::Tarball {
+                url,
+                nar_hash: nar_hash.clone(),
+            },
+            UrlKind::File => LockedFetch::File {
+                url,
+                nar_hash: nar_hash.clone(),
+            },
         };
-        let mut info = vec![("narHash", Meta::Text(nar_hash))];
-        info.extend(crate::verified::modified_fields(modified));
+        let (tree, modified) = self.locked_fetch(request, "source")?;
+        let modified = match (given, kind) {
+            (Some(time), _) => Some(u64::try_from(time).map_err(|_| REQUEST)?),
+            (None, UrlKind::Tarball) => Some(modified),
+            (None, UrlKind::File) => None,
+        };
+        let mut info = match &rev {
+            Some(rev) => crate::verified::revision_fields(rev, &nar_hash),
+            None => vec![("narHash", Meta::Text(nar_hash))],
+        };
+        if let Some(count) = rev_count {
+            info.push(("revCount", Meta::Int(count)));
+        }
+        info.extend(
+            modified
+                .into_iter()
+                .flat_map(crate::verified::modified_fields),
+        );
         let id = self.source_info(tree, &info)?;
         self.force(id, depth)
     }
 
+    /// GitLab and SourceHut inputs are unsupported. Report an unlocked one
+    /// as Nix's pure mode does.
+    fn fetch_forge(
+        &mut self,
+        forge: &str,
+        args: &Rc<Fields<'a>>,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        const FORGE: Error =
+            Error::Unsupported("builtins.fetchTree of a GitLab or SourceHut input");
+        for (key, _) in args.iter() {
+            if !matches!(key.as_ref(), "type" | "owner" | "repo" | "ref") {
+                return Err(FORGE);
+            }
+        }
+        let owner = self.text_field(args, "owner", depth, REQUEST)?;
+        let repo = self.text_field(args, "repo", depth, REQUEST)?;
+        let reference = self.text_field(args, "ref", depth, REQUEST)?;
+        let (Some(owner), Some(repo)) = (owner, repo) else {
+            return Err(FORGE);
+        };
+        let reference = reference.map(|r| format!("/{r}")).unwrap_or_default();
+        Err(unlocked(&format!("{forge}:{owner}/{repo}{reference}")))
+    }
+
     fn fetch_git(&mut self, args: &Rc<Fields<'a>>, depth: usize) -> Result<Head<'a>> {
+        if self.lookup(args, "rev")?.is_none() {
+            return self.unlocked_git(args, depth);
+        }
         if !(4..=6).contains(&args.len()) {
             return Err(REQUEST);
         }
@@ -260,7 +357,7 @@ impl<'a> Eval<'a> {
                     rev: rev.clone(),
                     nar_hash: hash,
                 };
-                let (tree, modified) = self.locked_fetch(request)?;
+                let (tree, modified) = self.locked_fetch(request, "source")?;
                 let (source, _) = self.archive(tree)?;
                 let mut info = crate::verified::revision_fields(&rev, source.nar_hash());
                 info.push(("submodules", Meta::Bool(false)));
@@ -283,46 +380,131 @@ impl<'a> Eval<'a> {
         self.force(id, depth)
     }
 
-    /// Fetch through the caller, check the NAR against the pinned hash and
-    /// mount it as a new tree. Repeated requests share one tree.
-    fn locked_fetch(&mut self, request: LockedFetch) -> Result<(TreeId, u64)> {
-        let cost = 1024 + request.url().len();
-        self.charge(cost.saturating_mul(1 + self.fetched.trees.len()))?;
-        if let Some((_, tree, modified)) = self.fetched.trees.iter().find(|(r, ..)| *r == request) {
-            return Ok((*tree, *modified));
+    /// Without a `rev`, Nix's pure mode refuses a Git input unless it has
+    /// a `narHash`, and then resolves the reference over the network.
+    fn unlocked_git(&mut self, args: &Rc<Fields<'a>>, depth: usize) -> Result<Head<'a>> {
+        let mut query = Vec::new();
+        let mut shallow = true;
+        for (key, _) in args.iter() {
+            match key.as_ref() {
+                "type" | "url" => {}
+                "narHash" => {
+                    return Err(Error::Unsupported(
+                        "builtins.fetchTree of a Git reference pinned only by narHash",
+                    ));
+                }
+                "ref" => {
+                    let value = self
+                        .text_field(args, "ref", depth, REQUEST)?
+                        .ok_or(REQUEST)?;
+                    query.push(("ref".to_owned(), value));
+                }
+                flag @ ("shallow" | "submodules" | "lfs") => {
+                    let id = self.lookup(args, flag)?.ok_or(REQUEST)?;
+                    let Head::Bool(set) = self.force(id, depth)? else {
+                        return Err(REQUEST);
+                    };
+                    if flag == "shallow" {
+                        shallow = set;
+                    } else if set {
+                        query.push((flag.to_owned(), "1".to_owned()));
+                    }
+                }
+                _ => return Err(REQUEST),
+            }
         }
-        let Some(fetcher) = self.fetched.fetcher else {
-            return Err(Error::Unsupported(
-                "a locked fetch during evaluation without a fetcher",
-            ));
-        };
+        // fetchTree's Git inputs are shallow unless told otherwise.
+        if shallow {
+            query.push(("shallow".to_owned(), "1".to_owned()));
+        }
+        let url = self
+            .text_field(args, "url", depth, REQUEST)?
+            .ok_or(REQUEST)?;
+        // Nix renders the URL's own query and these attributes sorted.
+        let (base, own) = url.split_once('?').unwrap_or((&url, ""));
+        query.extend(own.split('&').filter(|p| !p.is_empty()).map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (key.to_owned(), value.to_owned())
+        }));
+        query.sort();
+        let query = query
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let separator = if query.is_empty() { "" } else { "?" };
+        Err(unlocked(&format!("git+{base}{separator}{query}")))
+    }
+
+    /// Fetch through the caller, check the NAR against the pinned hash and
+    /// mount it as a new tree named `name`. A request is fetched once and
+    /// mounted once per name.
+    fn locked_fetch(&mut self, request: LockedFetch, name: &str) -> Result<(TreeId, u64)> {
+        let cost = 1024 + request.url().len() + name.len();
+        self.charge(cost.saturating_mul(1 + self.fetched.trees.len()))?;
+        let found = self
+            .fetched
+            .archives
+            .iter()
+            .position(|(r, ..)| *r == request);
+        if let Some(index) = found
+            && let Some((.., tree)) = self
+                .fetched
+                .trees
+                .iter()
+                .find(|(i, n, _)| *i == index && n == name)
+        {
+            return Ok((*tree, self.fetched.archives[index].2));
+        }
         if self.fetched.trees.len() >= MAX_FETCHED {
             return Err(Error::Limit);
         }
         let fail = |message: String| Error::Fetch(format!("{request}: {message}"));
-        let fetched = fetcher.fetch(&request).map_err(fail)?;
-        if request
-            .nar_hash()
-            .is_some_and(|expected| expected != fetched.nar_hash)
-        {
-            return Err(fail(format!(
-                "NAR hash mismatch: expected {}, got {}",
-                request.nar_hash().unwrap_or_default(),
-                fetched.nar_hash
-            )));
-        }
-        let source = LargeSource::verify(fetched.nar, fetched.nar_hash)
-            .map_err(|err| fail(format!("verifying the unpacked tree: {err}")))?;
+        let index = match found {
+            Some(index) => index,
+            None => {
+                let Some(fetcher) = self.fetched.fetcher else {
+                    return Err(Error::Unsupported(
+                        "a locked fetch during evaluation without a fetcher",
+                    ));
+                };
+                let fetched = fetcher.fetch(&request).map_err(fail)?;
+                if request
+                    .nar_hash()
+                    .is_some_and(|expected| expected != fetched.nar_hash)
+                {
+                    return Err(fail(format!(
+                        "NAR hash mismatch: expected {}, got {}",
+                        request.nar_hash().unwrap_or_default(),
+                        fetched.nar_hash
+                    )));
+                }
+                // Verify and index once. Every name mounts this index.
+                let source = match request {
+                    LockedFetch::File { .. } => {
+                        LargeSource::verify_file(fetched.nar, fetched.nar_hash)
+                    }
+                    _ => LargeSource::verify(fetched.nar, fetched.nar_hash),
+                }
+                .map_err(|err| fail(format!("verifying the unpacked tree: {err}")))?;
+                self.fetched.archives.push((
+                    request.clone(),
+                    Rc::new(source),
+                    fetched.last_modified,
+                ));
+                self.fetched.archives.len() - 1
+            }
+        };
+        let (_, source, modified) = &self.fetched.archives[index];
+        let (source, modified) = (Rc::clone(source), *modified);
         let bundle = self
             .imports
             .as_ref()
             .ok_or(Error::InvalidSourcePath)?
             .bundle;
-        let tree = bundle.mount_fetched(source)?;
-        self.fetched
-            .trees
-            .push((request, tree, fetched.last_modified));
-        Ok((tree, fetched.last_modified))
+        let tree = bundle.mount_fetched(source, name)?;
+        self.fetched.trees.push((index, name.to_owned(), tree));
+        Ok((tree, modified))
     }
 
     fn source_info(&mut self, tree: TreeId, info: &[(&'static str, Meta)]) -> Result<Id> {
@@ -392,6 +574,20 @@ impl<'a> Eval<'a> {
     }
 }
 
+fn unlocked(input: &str) -> Error {
+    Error::PureEval(format!(
+        "in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '{input}'"
+    ))
+}
+
+/// A requested hash as SRI. Like Nix, an empty one means SHA-256 zero.
+fn pinned_hash(hash: &str, what: &'static str) -> Result<String> {
+    if hash.is_empty() {
+        return Ok(ZERO_HASH.to_owned());
+    }
+    sri(hash, what)
+}
+
 /// A SHA-256 in base16, nix32, base64 or SRI form, as SRI.
 fn sri(hash: &str, what: &'static str) -> Result<String> {
     use mise_pkg_store::derivation::FixedHash;
@@ -417,6 +613,23 @@ fn https(url: String) -> Result<String> {
         return Err(TARBALL);
     }
     Ok(url)
+}
+
+// `baseNameOf` of a URL: its last nonempty path segment.
+fn base_name(url: &str) -> &str {
+    let url = url.trim_end_matches('/');
+    url.rsplit('/').next().unwrap_or(url)
+}
+
+// Nix's store path names: at most 211 bytes of `[A-Za-z0-9+._?=-]`, never
+// `.` or `..`, alone or before a dash.
+fn valid_store_name(name: &str) -> bool {
+    let dots = name.strip_prefix("..").or_else(|| name.strip_prefix('.'));
+    (1..=211).contains(&name.len())
+        && dots.is_none_or(|rest| !rest.is_empty() && !rest.starts_with('-'))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
 }
 
 // GitHub owner and repository names. Never `.` or `..`.

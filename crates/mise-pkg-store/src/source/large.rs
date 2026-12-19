@@ -43,6 +43,12 @@ impl<'a> LargeSource<'a> {
         VerifiedSource::verify_bounded(nar, nar_hash, Self::MAX_NAR, MAX_LINK_BYTES).map(Self)
     }
 
+    /// Verify a NAR whose root is one non-executable regular file, as
+    /// [`VerifiedSource::verify_file`] does. Read it with `file("")`.
+    pub fn verify_file(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
+        VerifiedSource::verify_file(nar, nar_hash).map(Self)
+    }
+
     /// Canonical SHA-256 SRI of the complete NAR, before any link resolution.
     pub fn nar_hash(&self) -> &str {
         self.0.nar_hash()
@@ -51,7 +57,13 @@ impl<'a> LargeSource<'a> {
     /// Logical path of the complete archive with Nix's default fetchTree name.
     /// This computes an identity without writing to the host store.
     pub fn source_path(&self) -> Result<String, crate::Error> {
-        crate::identity::nar("source", self.0.digest, &[])
+        self.named_source_path("source")
+    }
+
+    /// Logical path of the complete archive under another store name, as
+    /// `builtins.fetchTarball { name; }` adds it. The name must be valid.
+    pub fn named_source_path(&self, name: &str) -> Result<String, crate::Error> {
+        crate::identity::nar(name, self.0.digest, &[])
     }
 
     /// Logical store path from copying a node by its basename. Resolve

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Render results.json (and realize.json, when present) as Markdown tables.
+"""Render results.json (and realize.json and develop.json, when present) as
+Markdown tables.
 
 Usage: report.py RESULTS_DIR [BASELINE_RESULTS_DIR]
 """
@@ -35,13 +36,17 @@ def short(error, limit=110):
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+# The system right after the category: packages.<system>.<name>.
+SYSTEM = re.compile(r"^([^.]+)\.(?:x86_64|aarch64)-(?:linux|darwin)(?=\.|$)")
+
+
 def selection(row):
     attribute = row.get("nix_attribute")
     if attribute and attribute != "unknown":
-        return attribute.replace(".x86_64-linux", "")
+        return SYSTEM.sub(r"\1", attribute)
     native = row["native"].get("attribute")
     if native:
-        return native.replace(".x86_64-linux", "")
+        return SYSTEM.sub(r"\1", native)
     return {"package": "packages.default", "app": "apps.default", "shell": "devShells.default"}[row["kind"]]
 
 
@@ -89,6 +94,32 @@ def table(rows, baseline):
     return "\n".join(out)
 
 
+def first_error(result):
+    online, offline = result.get("online", {}), result.get("offline", {})
+    error = online.get("error") or next(
+        (run["error"] for run in online.get("runs", []) if run.get("error")), ""
+    ) or offline.get("error") or next(
+        (run["error"] for run in offline.get("runs", []) if run.get("error")), ""
+    )
+    # Private work paths are machine-local: keep the store base name.
+    error = re.sub(r"/\S*?/[sb]/(?:[0-9a-f]{64}/)?(?=[0-9a-z]{32}-)", "<store>/", error)
+    # Nested I/O errors end with the cause: keep the outer and inner parts.
+    parts = error.split(": ")
+    if len(parts) > 2:
+        error = f"{parts[0]}: … {parts[-1]}"
+    return error
+
+
+def resources(offline):
+    """Peak RSS and the disk use of the offline run's store and prefixes."""
+    if offline.get("peak_rss_mib") is None:
+        return "–"
+    disk = offline.get("disk_mib", {})
+    store = disk.get("s", 0)
+    prefixes = sum(v for k, v in disk.items() if k != "s")
+    return f"{offline['peak_rss_mib']} MiB / {store} + {prefixes} MiB"
+
+
 def realize_table(realized, rows):
     # The attribute is the compared row whose derivation was realized.
     # A package and a dev shell may share a derivation; name the package.
@@ -97,8 +128,9 @@ def realize_table(realized, rows):
         if row.get("native", {}).get("drv_path"):
             attributes.setdefault((row["id"], row["native"]["drv_path"]), selection(row))
     out = [
-        "| Project | Package | Planned (cached / fetch / build) | Prime | Cold offline | Warm offline | Smoke test | Error |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Project | Package | Planned (cached / fetch / build) | Prime | Cold offline | Warm offline "
+        "| Peak RSS / disk (store + prefixes) | Smoke test | Error |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for pid in sorted(realized):
         r = realized[pid]
@@ -116,24 +148,50 @@ def realize_table(realized, rows):
             return f"{run['seconds']:.1f} s"
 
         prime = f"{online.get('wall_seconds', 0):.0f} s, {online.get('status')}" if online else "–"
-        error = online.get("error") or next(
-            (run["error"] for run in online.get("runs", []) if run.get("error")), ""
-        ) or offline.get("error") or next(
-            (run["error"] for run in offline.get("runs", []) if run.get("error")), ""
-        )
-        # Private work paths are machine-local: keep the store base name.
-        error = re.sub(r"/\S*?/[sb]/(?:[0-9a-f]{64}/)?(?=[0-9a-z]{32}-)", "<store>/", error)
-        # Nested I/O errors end with the cause: keep the outer and inner parts.
-        parts = error.split(": ")
-        if len(parts) > 2:
-            error = f"{parts[0]}: … {parts[-1]}"
+        error = first_error(r)
         smoke = r.get("smoke", {})
         smoke_text = smoke.get("status", "–")
         if smoke.get("output"):
             smoke_text += ": " + short(smoke["output"].splitlines()[0], 60)
         out.append(
             f"| {r['project']} | `{attribute}` | {planned} | {prime} | {seconds(runs.get('cold'))} | "
-            f"{seconds(runs.get('warm'))} | {smoke_text} | {short(error)} |"
+            f"{seconds(runs.get('warm'))} | {resources(offline)} | {smoke_text} | {short(error)} |"
+        )
+    return "\n".join(out)
+
+
+def develop_table(developed, rows):
+    # As for realization, name the compared shell whose derivation ran, so a
+    # result from an earlier selection shows as unmatched.
+    attributes = {(row["id"], row["native"]["drv_path"]): selection(row)
+                  for row in rows if row["kind"] == "shell" and row.get("native", {}).get("drv_path")}
+    out = [
+        "| Project | Dev shell | Prime | Offline staging | Command (cold / warm) | Peak RSS / disk (store) "
+        "| Output | Error |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for pid in sorted(developed):
+        r = developed[pid]
+        online, offline = r.get("online", {}), r.get("offline", {})
+        prime = f"{online.get('wall_seconds', 0):.0f} s, {online.get('status')}" if online else "–"
+        runs = {run.get("run"): run for run in offline.get("runs", [])}
+        staging = f"{offline['stage_seconds']:.1f} s" if offline.get("stage_seconds") is not None else "–"
+        command = " / ".join(
+            f"{runs[k]['seconds']:.1f} s" if k in runs and runs[k].get("exit") == 0 else "–" for k in ("cold", "warm")
+        )
+        disk = offline.get("disk_mib", {}).get("s")
+        cost = f"{offline['peak_rss_mib']} MiB / {disk} MiB" if offline.get("peak_rss_mib") is not None else "–"
+        output = runs.get("cold", {}).get("stdout", "")
+        # A failed command records its exit and stderr but no error, and a
+        # failure online skips the offline pass.
+        failed = (run for mode in (online, offline) for run in mode.get("runs", [])
+                  if run.get("exit") not in (0, None))
+        error = first_error(r) or next((run.get("stderr", "") for run in failed), "")
+        drv = online.get("drv_path") or offline.get("drv_path")
+        attribute = attributes.get((pid, drv), f"{r['kind']} (unmatched)")
+        out.append(
+            f"| {r['project']} | `{attribute}` | {prime} | {staging} | {command} | "
+            f"{cost} | {short(output, 30)} | {short(error)} |"
         )
     return "\n".join(out)
 
@@ -150,6 +208,10 @@ def main():
     if realized.exists():
         print()
         print(realize_table(json.loads(realized.read_text()), rows))
+    developed = results / "develop.json"
+    if developed.exists():
+        print()
+        print(develop_table(json.loads(developed.read_text()), rows))
 
 
 if __name__ == "__main__":

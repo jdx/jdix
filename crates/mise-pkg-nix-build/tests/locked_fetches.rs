@@ -332,3 +332,79 @@ fn a_concurrent_fetch_adopts_the_record_published_first() {
     assert_eq!(env["modified"], "7");
     assert_eq!(cache.records.lock().unwrap()[&key], first);
 }
+
+#[test]
+fn files_and_named_tarballs_download_once_then_resolve_offline() {
+    // Nix 2.36.0 gives this file `narHash` and path, unpacked or not.
+    const FILE: &str = "https://example.com/tree-sitter.json";
+    const FILE_BODY: &str = r#"{"metadata":{"version":"4.2.0"}}"#;
+    const FILE_HASH: &str = "sha256-QMeo4s//veIq3I4siKqBWPU617n+nsMXGUwDX6LNG28=";
+    const FILE_SOURCE: &str = "/nix/store/zy58wyq3dg4hl4i8dpd4hbfgvmzgah8i-source";
+    let served = served();
+    let (_dir, root) = snapshot(&format!(
+        r#"{{
+        outputs = {{ self }}: {{
+            packages.x86_64-linux.default = let
+                file = builtins.fetchTree {{ type = "file"; url = "{FILE}"; narHash = "{FILE_HASH}"; }};
+                data = builtins.fetchTarball {{ url = "{TARBALL}"; sha256 = "{}"; name = "data"; }};
+            in derivation {{
+                name = "v${{(builtins.fromJSON (builtins.readFile file)).metadata.version}}";
+                builder = "/bin/sh"; system = "x86_64-linux";
+                inherit data;
+                file = file.outPath;
+                value = builtins.readFile "${{data}}/value.txt";
+            }};
+        }};
+    }}"#,
+        served.data_hash
+    ));
+    let cache = Cache::default();
+    let body = Mutex::new(FILE_BODY.to_owned());
+    let transport = |request: &Request<'_>| {
+        Ok(Cursor::new(match request.url {
+            TARBALL => served.data.clone(),
+            FILE => body.lock().unwrap().clone().into_bytes(),
+            url => panic!("unexpected request {url}"),
+        }))
+    };
+    // Other bytes at the file URL fail closed and are not cached.
+    *body.lock().unwrap() = "{}".into();
+    let tampered = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
+    let err = resolve(&root, &tampered).unwrap_err();
+    assert!(err.contains(&format!("file+{FILE}")), "{err}");
+    assert!(cache.nars.lock().unwrap().get(FILE_HASH).is_none());
+    *body.lock().unwrap() = FILE_BODY.into();
+    let online = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
+    let closure = resolve(&root, &online).unwrap();
+    // The tarball, forced first, was already cached by the failed run.
+    assert_eq!(online.downloads(), 1);
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    assert_eq!(env["name"], "v4.2.0");
+    assert_eq!(env["value"], "42");
+    assert_eq!(env["file"], FILE_SOURCE);
+    let data = env["data"].as_str().unwrap().to_owned();
+    assert!(data.ends_with("-data"), "{data}");
+    let nars: BTreeMap<_, _> = online.fetched().collect();
+    let file_request = LockedFetch::File {
+        url: FILE.into(),
+        nar_hash: FILE_HASH.into(),
+    };
+    let data_request = LockedFetch::Tarball {
+        url: TARBALL.into(),
+        nar_hash: served.data_hash.clone(),
+    };
+    let planned = online.plan_sources(&closure).unwrap();
+    assert_eq!(
+        planned,
+        BTreeMap::from([
+            (FILE_SOURCE.to_owned(), nars[&file_request]),
+            (data.clone(), nars[&data_request]),
+        ])
+    );
+    // A warm evaluation reads both from the cache, without the network.
+    let cached = LockedFetches::new(&cache, LockedFetchPolicy::default(), offline);
+    let again = resolve(&root, &cached).unwrap();
+    assert_eq!(again.drv_path, closure.drv_path);
+    assert_eq!(cached.downloads(), 0);
+    assert_eq!(cached.plan_sources(&again).unwrap().len(), 2);
+}
