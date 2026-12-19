@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
@@ -223,14 +224,29 @@ fn snapshot(
     rev: &str,
     last_modified: &str,
 ) -> Result<LocalFlake, BuildError> {
+    let (include, gitlinks) = selection(tracked)?;
+    let root =
+        LocalFlake::snapshot_at_with_gitlinks(project, "", |p| include.contains(p), &gitlinks)?;
+    let last_modified = last_modified.parse().expect("lastModified");
+    Ok(root
+        .with_git_revision(rev, last_modified, None)?
+        .with_closure_profile(ClosureProfile::Nixpkgs))
+}
+
+/// The tracked paths with their parents, and the gitlinks, from
+/// `git ls-files -s -z` output.
+fn selection(tracked: &Path) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     let listing = fs::read(tracked)?;
     let mut include = BTreeSet::new();
     let mut gitlinks = BTreeSet::new();
     for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let entry = std::str::from_utf8(entry).expect("UTF-8 path");
-        let (meta, path) = entry.split_once('\t').expect("ls-files -s");
-        let path = PathBuf::from(path);
-        if meta.starts_with("160000 ") {
+        // Paths are raw bytes; split the record at its first tab.
+        let tab = entry.iter().position(|b| *b == b'\t').ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "malformed ls-files -s record")
+        })?;
+        let (meta, path) = (&entry[..tab], &entry[tab + 1..]);
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
+        if meta.starts_with(b"160000 ") {
             gitlinks.insert(path.clone());
         }
         let mut parent = path.as_path();
@@ -243,12 +259,128 @@ fn snapshot(
         }
         include.insert(path);
     }
-    let root =
-        LocalFlake::snapshot_at_with_gitlinks(project, "", |p| include.contains(p), &gitlinks)?;
-    let last_modified = last_modified.parse().expect("lastModified");
-    Ok(root
-        .with_git_revision(rev, last_modified, None)?
-        .with_closure_profile(ClosureProfile::Nixpkgs))
+    Ok((include, gitlinks))
+}
+
+/// Look up an activation entry and, on a miss, evaluate with a read trace
+/// as `eval` does without import from derivation, then store the result.
+/// Reports whether it hit and how long each step took.
+fn activate(args: &[String]) -> Value {
+    use mise_pkg_nix_build::LocalGitRevision;
+    use mise_pkg_nix_build::activation::{ActivationCache, ActivationKey, ActivationSource, Lookup};
+    let [cache, activation, system, kind, name, git @ ..] = args else {
+        panic!(
+            "activate <cache> <activation-dir> <system> <package|app|shell> <name> <project> <tracked> <rev> <lastModified>"
+        )
+    };
+    let [project, tracked, rev, last_modified, ..] = git else {
+        panic!("expected <project> <tracked> <rev> <lastModified>")
+    };
+    let start = Instant::now();
+    let project = Path::new(project);
+    let selected = installable(kind, name);
+    let key = ActivationKey {
+        root: project,
+        flake_dir: "",
+        system,
+        installable: selected,
+        profile: ClosureProfile::Nixpkgs,
+        salt: b"real-flakes",
+    };
+    let activations = match ActivationCache::open(Path::new(activation)) {
+        Ok(cache) => cache,
+        Err(err) => return error_json("activation", &err),
+    };
+    let (include, gitlinks) = match selection(Path::new(tracked)) {
+        Ok(selection) => selection,
+        Err(err) => return error_json("snapshot", &err),
+    };
+    let revision = match last_modified
+        .parse()
+        .map_err(|err: std::num::ParseIntError| err.to_string())
+        .and_then(|time| LocalGitRevision::clean(rev, time, None).map_err(|err| err.to_string()))
+    {
+        Ok(revision) => revision,
+        Err(err) => return error_json("snapshot", &err),
+    };
+    let mut includes = |p: &Path| include.contains(p);
+    let lookup = activations.lookup(
+        &key,
+        ActivationSource {
+            include: &mut includes,
+            gitlinks: &gitlinks,
+            git: Some(&revision),
+        },
+    );
+    let check_us = start.elapsed().as_micros();
+    let miss = match lookup {
+        Lookup::Hit(hit) => {
+            // A shell activation needs only the payload. Building or
+            // entering the shell also decodes the derivation graph. A
+            // damaged result is a miss: evaluate and replace the entry.
+            let decode = Instant::now();
+            match hit.resolved() {
+                Ok(resolved) => {
+                    return json!({
+                        "status": "ok",
+                        "hit": true,
+                        "drv_path": hit.drv_path(),
+                        "derivations": resolved.closure.derivations.len(),
+                        "timing": {
+                            "check_us": check_us,
+                            "decode_us": decode.elapsed().as_micros(),
+                            "total_us": start.elapsed().as_micros(),
+                        },
+                    });
+                }
+                Err(err) => format!("Damaged({err})"),
+            }
+        }
+        Lookup::Miss(miss) => format!("{miss:?}"),
+    };
+    let cache = DirCache(cache.into());
+    let root = match git_snapshot(git) {
+        Ok(root) => root,
+        Err(err) => return error_json("snapshot", &err),
+    };
+    let snapshot_us = start.elapsed().as_micros() - check_us;
+    let inputs = match root.fetch_with(&cache, offline) {
+        Ok(inputs) => inputs,
+        Err(err) => return error_json("inputs", &err),
+    };
+    let inputs_us = start.elapsed().as_micros() - check_us - snapshot_us;
+    let eval_start = Instant::now();
+    let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), offline);
+    let resolved = match root.resolve_installable_traced(&inputs, system, selected, Some(&fetches)) {
+        Ok(resolved) => resolved,
+        Err(err) => return error_json("eval", &err),
+    };
+    let eval_us = eval_start.elapsed().as_micros();
+    let store_start = Instant::now();
+    let stored = activations.store(&key, &root, &resolved, b"");
+    let reads = resolved.reads();
+    json!({
+        "status": "ok",
+        "hit": false,
+        "miss": miss,
+        "stored": format!("{stored:?}"),
+        "drv_path": resolved.resolved().closure.drv_path,
+        "reads": {
+            "entries": reads.entries.len(),
+            "listings": reads.listings.len(),
+            "subtrees": reads.subtrees.len(),
+            "identity": reads.identity,
+            "metadata": reads.metadata,
+        },
+        "timing": {
+            "check_us": check_us,
+            "snapshot_us": snapshot_us,
+            "inputs_us": inputs_us,
+            "eval_us": eval_us,
+            "store_us": store_start.elapsed().as_micros(),
+            "total_us": start.elapsed().as_micros(),
+        },
+    })
 }
 
 pub(crate) fn git_snapshot(args: &[String]) -> Result<LocalFlake, BuildError> {
@@ -465,6 +597,7 @@ fn main() {
     let value = match command.as_str() {
         "fetch" => fetch(rest),
         "eval" => eval(rest),
+        "activate" => activate(rest),
         "root-nar" => root_nar(rest),
         "realize" => realize::realize(rest),
         "develop" => develop::develop(rest),

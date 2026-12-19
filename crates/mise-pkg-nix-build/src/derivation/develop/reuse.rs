@@ -10,21 +10,74 @@ use std::collections::BTreeMap;
 use std::fs;
 #[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Relocate the inputs durably into an empty directory, or verify an
-/// earlier relocation there, reading every byte.
+/// earlier relocation there: by its fingerprint when one is usable, else by
+/// reading every byte.
 pub(super) fn reused_inputs(
     plan: &StorePlan,
     inputs: &Path,
 ) -> Result<Vec<RelocatedObject>, BuildError> {
     let trees = relocation_trees(plan.closure.values());
     if inputs.read_dir()?.next().is_some() {
-        return Ok(mise_pkg_relocate::verify_relocated_trees(&trees, inputs)?.objects);
+        let manifest = fingerprint(inputs);
+        let check = manifest.as_deref().map_or(
+            mise_pkg_relocate::Check::Full,
+            mise_pkg_relocate::Check::Fingerprint,
+        );
+        let report = mise_pkg_relocate::verify_relocated_trees_with(&trees, inputs, check)?;
+        return Ok(report.objects);
     }
+    // Tidiness only: a fingerprint of an earlier relocation can never
+    // vouch for this one, whose entries all have new inodes or change
+    // times. So a manifest that cannot be removed, as in a parent
+    // another user can write to, does not stop the relocation.
+    forget_fingerprint(inputs);
+    // A prefix no later run could verify, such as one the host labels, is
+    // refused before anything is written, rather than after a first use.
+    mise_pkg_relocate::check_reusable_prefix(inputs)?;
     match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
-        Ok(report) => Ok(report.objects),
+        Ok(report) => {
+            record_fingerprint(inputs, &report);
+            Ok(report.objects)
+        }
         Err(err) => Err(rolled_back(inputs, err)),
+    }
+}
+
+/// The reserved name of the fingerprint kept beside a prefix, which
+/// [mise_pkg_relocate::Check::Fingerprint] compares before reading every
+/// byte. Never a staging name (`@`, `.mise-pkg-install-`), and reserved
+/// against prefix names in the same way.
+const FINGERPRINT: &str = ".mise-pkg-fingerprint-";
+
+/// Where reuse keeps the fingerprint of `prefix`: beside it, as
+/// `.mise-pkg-fingerprint-<name>`, in the caller's directory. A parent that
+/// is not private to its owner leaves it unused, and every reuse reads every
+/// byte. A prefix removed and made again at the same path has new inodes
+/// and ctimes, so a manifest left behind never matches it, and could only
+/// ever vouch for the same relocation of the same closure at that path.
+fn fingerprint(prefix: &Path) -> Option<PathBuf> {
+    let mut name = std::ffi::OsString::from(FINGERPRINT);
+    name.push(prefix.file_name()?);
+    Some(prefix.with_file_name(name))
+}
+
+/// Record the fingerprint of a relocation that has just finished directly
+/// into `prefix` and sealed it. Failing to costs only the next reuse a full
+/// check.
+fn record_fingerprint(prefix: &Path, report: &mise_pkg_relocate::Report) {
+    if let Some(manifest) = fingerprint(prefix) {
+        let _ = mise_pkg_relocate::record_fingerprint(prefix, report, &manifest);
+    }
+}
+
+/// Remove the fingerprint of `prefix`, which is being emptied or replaced,
+/// if it can. A file at that name that is not a fingerprint is left alone.
+fn forget_fingerprint(prefix: &Path) {
+    if let Some(manifest) = fingerprint(prefix) {
+        mise_pkg_relocate::forget_fingerprint(&manifest);
     }
 }
 

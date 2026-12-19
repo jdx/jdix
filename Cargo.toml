@@ -6,7 +6,7 @@ resolver = "3"
 version = "0.0.3"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/jdx/mise-pkg"
+repository = "https://github.com/jdx/jdix"
 
 [workspace.dependencies]
 mise-pkg-core = { version = "=0.0.3", path = "crates/mise-pkg-core" }
@@ -24,7 +24,7 @@ edition.workspace = true
 description = "Native package management for mise"
 license.workspace = true
 repository.workspace = true
-include = ["src/**", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
+include = ["/src/**", "/README.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
 
 [features]
 nix-eval = ["dep:mise-pkg-nix-eval"]

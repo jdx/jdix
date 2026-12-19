@@ -2,7 +2,7 @@
 //! captured environment: a command, the user's shell, or an interactive
 //! Bash with stdenv's functions. The shell hook runs only when asked.
 
-use super::capture::{RESERVED, SANDBOX_ONLY, list_exports, raw_records};
+use super::capture::{RESERVED, SANDBOX_ONLY, list_exports, raw_records, too_long};
 use crate::BuildError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -313,6 +313,15 @@ impl DevShellLaunch<'_> {
                 "{name:?} uses the launcher's reserved prefix {RESERVED}"
             )));
         }
+        // No program can start with a NUL in its environment.
+        if let Some(name) = self
+            .env
+            .iter()
+            .find(|(name, value)| name.as_bytes().contains(&0) || value.as_bytes().contains(&0))
+            .map(|(name, _)| name)
+        {
+            return Err(BuildError::Invalid(format!("{name:?} contains NUL")));
+        }
         // Everything is checked and serialized before any file is written,
         // so a refused launch leaves the directory empty for a retry.
         let mut env = self.env.clone();
@@ -407,8 +416,15 @@ impl DevShellLaunch<'_> {
                 command
             }
         };
-        for (name, bytes) in files {
-            write_private(&runtime.join(name), &bytes)?;
+        // A write that fails removes what this launch wrote, the failed file
+        // included, so the directory is empty again for a retry.
+        for (at, (name, bytes)) in files.iter().enumerate() {
+            if let Err(err) = write_private(&runtime.join(name), bytes) {
+                for (name, _) in &files[..=at] {
+                    let _ = fs::remove_file(runtime.join(name));
+                }
+                return Err(err.into());
+            }
         }
         command.env_clear().envs(env);
         Ok(command)
@@ -455,7 +471,13 @@ impl DevShellLaunch<'_> {
         }
         let read = |file: &str| -> Result<Vec<(String, OsString)>, BuildError> {
             let malformed = || BuildError::Invalid("malformed shell hook record".into());
-            let bytes = fs::read(self.runtime.join(file))?;
+            let path = self.runtime.join(file);
+            // The hook's umask applies to a record written after it, so
+            // make the file readable again first.
+            if file == "exports" {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            }
+            let bytes = fs::read(&path)?;
             let (records, functions) = raw_records(&bytes)?;
             if functions.is_some() {
                 return Err(malformed());
@@ -510,9 +532,15 @@ fn diff(before: &BTreeMap<OsString, OsString>, after: Vec<(String, OsString)>) -
         }
         // Host identity and private directories are never replayed, but a
         // change to them is reported. So is a changed value that is not
-        // UTF-8, which cannot be kept as data.
+        // UTF-8, which cannot be kept as data, and one too long for a later
+        // command to start with.
         let value = match value.to_str() {
-            Some(value) if !SANDBOX_ONLY.contains(&name.as_str()) => value,
+            Some(value)
+                if !SANDBOX_ONLY.contains(&name.as_str())
+                    && !too_long(name.as_bytes(), value.as_bytes()) =>
+            {
+                value
+            }
             _ => {
                 exports.dropped.push(name.clone());
                 continue;
@@ -583,12 +611,15 @@ fn path_change<'a>(
 }
 
 /// The functions `declare -f` defines in `functions`: each starts with a
-/// line `name () ` at the start of a line. A here-document line of that
-/// form also counts, which only drops an inherited export of that name.
+/// line `name () ` at the start of a line, or `function name () `, a form
+/// some Bash versions may use for a reserved word. A here-document line of
+/// either form also counts, which only drops an inherited export of that
+/// name.
 fn function_names(functions: &str) -> impl Iterator<Item = &str> {
     functions
         .lines()
         .filter_map(|line| line.strip_suffix(" () "))
+        .map(|name| name.strip_prefix("function ").unwrap_or(name))
         .filter(|name| !name.is_empty() && !name.starts_with(char::is_whitespace))
 }
 
@@ -1379,6 +1410,76 @@ set -- replaced
                 .is_err()
         );
         assert_eq!(fixture.runtime.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_hooks_umask_and_match_survive_recording() {
+        // A umask without owner read would leave the record unreadable.
+        let fixture = fixture();
+        let exports = run_recorded(&fixture, "umask 0477; export FROM_HOOK=1");
+        assert_eq!(exports.variables["FROM_HOOK"], "1");
+        // Listing the exports never replaces the hook's `BASH_REMATCH`, and
+        // the session keeps the hook's umask.
+        fresh(&fixture);
+        let launcher = launch(&fixture, Some("umask 0477; [[ abc =~ (abc) ]]"), true);
+        let mut child = launcher
+            .command(DevShellProgram::Bash)
+            .unwrap()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"echo \"${BASH_REMATCH[1]} $(umask)\"\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.stdout, b"abc 0477\n", "{output:?}");
+        assert!(launcher.recorded_exports().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_nul_anywhere_in_the_environment_is_refused_before_writing() {
+        let args = argv(&["/bin/sh", "-c", "true"]);
+        for name in ["OTHER", "BASH_ENV"] {
+            let mut fixture = fixture();
+            fixture
+                .env
+                .insert(name.into(), OsString::from_vec(b"a\0b".to_vec()));
+            for (hook, program) in [
+                (Some(":"), DevShellProgram::Command(&args)),
+                (Some(":"), DevShellProgram::Bash),
+                (None, DevShellProgram::Command(&args)),
+            ] {
+                assert!(launch(&fixture, hook, true).command(program).is_err());
+                assert_eq!(fixture.runtime.read_dir().unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_export_too_long_to_launch_with_is_dropped_on_linux() {
+        let before = BTreeMap::new();
+        let big = "x".repeat(128 * 1024 - 5);
+        let exports = diff(&before, vec![("BIG".into(), big.clone().into())]);
+        assert_eq!(exports.variables["BIG"], big);
+        let exports = diff(&before, vec![("BIG".into(), format!("{big}x").into())]);
+        if cfg!(target_os = "linux") {
+            assert!(exports.variables.is_empty());
+            assert_eq!(exports.dropped, ["BIG"]);
+        } else {
+            assert!(exports.dropped.is_empty());
+        }
+    }
+
+    #[test]
+    fn function_names_accept_the_function_keyword() {
+        let names: Vec<_> =
+            function_names("if () \n{ \n    :\n}\nfunction do () \n{ \n    :\n}\n").collect();
+        assert_eq!(names, ["if", "do"]);
     }
 
     #[test]

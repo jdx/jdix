@@ -173,7 +173,7 @@ class Replay(unittest.TestCase):
         collect.assert_called_once()
         collect.side_effect = AssertionError("must not collect while draining")
 
-        with patch.object(native_plan, "review_digest", return_value=self.approved_hash):
+        with patch.object(native_plan, "approval_digest", return_value=self.approved_hash):
             queue.write_bytes(encode(dict(source=result["source"], jobs=[demo])))
             with self.assertRaisesRegex(ValueError, "native queue differs"):
                 native_plan.prepare(self.root, self.root / "tampered", None)
@@ -218,8 +218,8 @@ class Replay(unittest.TestCase):
         path = workspace / "baselines" / f"{current}.json"
         shutil.copy(self.approved, path)
         with (
-            patch.object(native_plan, "review_digest", return_value=current),
-            patch.object(scheduled, "review_digest", return_value=current),
+            patch.object(native_plan, "approval_digest", return_value=current),
+            patch.object(scheduled, "approval_digest", return_value=current),
             patch.object(scheduled, "collect_pages", side_effect=AssertionError("must replay")),
             patch.object(daily_scan, "reviewed_baseline", return_value=(path, current)),
         ):
@@ -236,7 +236,7 @@ class Replay(unittest.TestCase):
     def test_paired_retry_keeps_one_origin_even_when_pages_differ(self):
         checkpoint, result = self.native_checkpoint()
         checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["new." + self.system])))
-        self.stack.enter_context(patch.object(native_plan, "review_digest", return_value=self.approved_hash))
+        self.stack.enter_context(patch.object(native_plan, "approval_digest", return_value=self.approved_hash))
         with self.assertRaisesRegex(ValueError, "both platforms"):
             native_plan.prepare(self.root, self.root / "single", 0, retry_job="new.both")
         with self.assertRaisesRegex(ValueError, "page zero"):
@@ -266,7 +266,7 @@ class Replay(unittest.TestCase):
         checkpoint, result = self.native_checkpoint()
         retry = "new." + self.system
         checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["demo." + self.system, retry])))
-        with patch.object(native_plan, "review_digest", return_value=self.approved_hash):
+        with patch.object(native_plan, "approval_digest", return_value=self.approved_hash):
             def prepare(name, page, job):
                 output = self.root / name
                 matrix = native_plan.prepare(self.root, output, page, retry_job=job)
@@ -292,7 +292,7 @@ class Replay(unittest.TestCase):
     def test_native_plan_replays_against_current_review_and_selects_new_pins(self):
         checkpoint, result = self.native_checkpoint()
         checkpoint.write_bytes(encode(dict(result=result)))
-        with patch.object(native_plan, "review_digest", return_value=self.approved_hash):
+        with patch.object(native_plan, "approval_digest", return_value=self.approved_hash):
             with self.assertRaisesRegex(ValueError, "all_rows"):
                 native_plan.prepare(self.root, self.root / "legacy", None)
             checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["demo." + self.system])))
@@ -308,7 +308,7 @@ class Replay(unittest.TestCase):
             checkpoint.write_bytes(encode(dict(result=result)))
             with self.assertRaisesRegex(ValueError, "independent discovery replay"):
                 native_plan.prepare(self.root, self.root / "stale", 0, all_rows=True)
-        with patch.object(native_plan, "review_digest", return_value="0" * 64):
+        with patch.object(native_plan, "approval_digest", return_value="0" * 64):
             with self.assertRaisesRegex(ValueError, "baseline"):
                 native_plan.prepare(self.root, self.root / "changed", 0, all_rows=True)
 

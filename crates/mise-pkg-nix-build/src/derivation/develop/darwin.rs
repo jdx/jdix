@@ -88,8 +88,15 @@ impl DevShellPlan {
     /// `inputs` for later runs instead of copying them for each command.
     /// An empty `inputs` receives a durable, read-only relocation. A
     /// populated one is verified against the inputs as
-    /// [mise_pkg_relocate::verify_relocated_trees] does, reading every byte
-    /// and trusting no earlier result, and is never changed. Only the
+    /// [mise_pkg_relocate::verify_relocated_trees] does, and is never
+    /// changed. It skips reading every byte only when a usable fingerprint
+    /// kept beside it, as `.mise-pkg-fingerprint-<name>` in the same private
+    /// parent (see [mise_pkg_relocate::Check]), shows the directory unchanged
+    /// since its relocation or last full check. Without one, as when that
+    /// file is missing or the parent is not private, every byte is read.
+    /// Remove that file with the directory. An empty `inputs` that no later
+    /// run could verify, such as one carrying a provenance label, is refused
+    /// as `Unsupported` before anything is written. Only the
     /// command's build directory is created under `scratch` and removed.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated

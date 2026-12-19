@@ -26,7 +26,7 @@ concurrency:
 jobs:
   propose:
     if: >-
-      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || vars.NIX_PROPOSE_ENABLED == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -84,7 +84,10 @@ jobs:
           R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python3 -B -m catalog.rows stage "$CATALOG_CLI" "$RUNNER_TEMP/candidate"
+        # The body links the current root too, so stage it first if R2 lacks it.
+        run: |
+          python3 -B -m catalog.rows ensure "$CATALOG_CLI"
+          python3 -B -m catalog.rows stage "$CATALOG_CLI" "$RUNNER_TEMP/candidate"
       - name: Open one proposal for review
         if: fromJSON(steps.select.outputs.added || '0') > 0
         env:

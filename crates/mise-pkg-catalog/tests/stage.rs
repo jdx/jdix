@@ -1,4 +1,4 @@
-use mise_pkg_index::Manifest;
+use mise_pkg_index::feed::Snapshot;
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
@@ -8,6 +8,10 @@ use tempfile::{TempDir, tempdir};
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/jq-1.8.2/resolution.json")
+}
+
+fn cache() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/jq-1.8.2/cache")
 }
 
 fn staged_rows() -> (TempDir, PathBuf, PathBuf) {
@@ -28,9 +32,10 @@ fn stage(dest: &Path, sequence: &str, rows: &[PathBuf]) -> Output {
     writer.write_all(&[7; 32]).unwrap();
     drop(writer);
     Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"))
-        .arg("stage")
+        .arg("stage-install")
         .arg(dest)
         .args([sequence, "100", "200"])
+        .arg(cache())
         .args(rows)
         .stdin(input)
         .output()
@@ -74,14 +79,25 @@ fn stage_is_reproducible_and_resolves_jq() {
         .try_into()
         .unwrap();
     let catalog = first.join("catalog");
-    let manifest_bytes = fs::read(catalog.join("manifest.json")).unwrap();
-    let signature: [u8; 64] = fs::read(catalog.join("manifest.sig"))
+    let signature: [u8; 64] = fs::read(catalog.join("snapshot.sig"))
         .unwrap()
         .try_into()
         .unwrap();
-    let manifest = Manifest::verify(&manifest_bytes, &signature, &key).unwrap();
-    let digest = manifest.digest("jq", "x86_64-linux").unwrap();
-    let shard = manifest
+    let snapshot = Snapshot::verify(
+        &fs::read(catalog.join("snapshot.json")).unwrap(),
+        &signature,
+        &key,
+        150,
+        None,
+    )
+    .unwrap();
+    let index = snapshot
+        .open_root(&fs::read(catalog.join("root.json")).unwrap())
+        .unwrap();
+    let bucket = catalog.join("buckets").join(index.bucket_sha256("jq"));
+    let bucket = index.open_bucket("jq", &fs::read(bucket).unwrap()).unwrap();
+    let digest = bucket.digest("jq", "x86_64-linux").unwrap().unwrap();
+    let shard = bucket
         .open(
             "jq",
             "x86_64-linux",
@@ -137,7 +153,9 @@ fn standalone_catalog_accepts_dash_prefixed_paths() {
     drop(writer);
     let checkpoint = success(
         cli()
-            .args(["stage", "-release", "1", "100", "200", "--help"])
+            .args(["stage-install", "-release", "1", "100", "200"])
+            .arg(cache())
+            .arg("--help")
             .stdin(input)
             .output()
             .unwrap(),
@@ -197,7 +215,15 @@ fn check_every_artifact_before_emitting_checkpoint() {
         fs::write(path, bytes).unwrap();
     }
     success(verify(&dest, "150", "new"));
-    fs::write(dest.join("catalog/shards/extra"), b"extra").unwrap();
+    for dir in ["shards", "buckets"] {
+        let extra = dest.join("catalog").join(dir).join("extra");
+        fs::write(&extra, b"extra").unwrap();
+        rejected(verify(&dest, "150", "new"));
+        fs::remove_file(extra).unwrap();
+    }
+    success(verify(&dest, "150", "new"));
+    // No standalone manifest signature remains to accept or ignore.
+    fs::write(dest.join("catalog/manifest.sig"), [0; 64]).unwrap();
     rejected(verify(&dest, "150", "new"));
 }
 

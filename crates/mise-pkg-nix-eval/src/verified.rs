@@ -32,7 +32,7 @@ type Files = BTreeMap<String, String>;
 
 /// Caller-authenticated metadata for a local Git snapshot.
 /// The caller must check HEAD and the contents of the exact snapshot.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalGitRevision {
     revision: String,
     last_modified: u64,
@@ -95,6 +95,26 @@ impl LocalGitRevision {
         let mut git = Self::clean(revision, last_modified, rev_count)?;
         git.expanded_hash = Some(expected_hash.to_owned());
         Ok(git)
+    }
+
+    /// The HEAD revision, as a full lowercase hexadecimal SHA-1.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// The HEAD commit's Unix timestamp.
+    pub fn last_modified(&self) -> u64 {
+        self.last_modified
+    }
+
+    /// The number of commits reachable from HEAD, when known and clean.
+    pub fn rev_count(&self) -> Option<u64> {
+        self.rev_count
+    }
+
+    /// Whether the snapshot has tracked changes from HEAD.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     /// Whether this metadata requires a separately authenticated, expanded
@@ -472,14 +492,17 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
     if resolved != root_dir {
         return Err(Error::InvalidSourcePath);
     }
-    let has_lock = root
-        .read_dir(root_dir)
-        .map_err(|_| Error::InvalidSourcePath)?
-        .any(|(name, _)| name == b"flake.lock");
     let prefix = if root_dir.is_empty() {
         String::new()
     } else {
         format!("{root_dir}/")
+    };
+    // Look up the one name rather than listing the directory, so a read
+    // trace does not depend on the flake directory's other entries.
+    let has_lock = match root.resolve_metered(&format!("{prefix}flake.lock"), false, |_| Ok(())) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(Error::InvalidSourcePath),
     };
     let invalid = |err| Error::Inputs(Box::new(err));
     let expanded = options.git.and_then(|git| git.expanded_hash.as_deref());

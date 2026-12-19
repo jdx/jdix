@@ -11,7 +11,7 @@ setup() {
   cd "$BATS_TEST_TMPDIR/lookup fixtures" || return 1
   index="$PWD/local index"
   key="$PWD/trusted key"
-  lookup=("$cli" lookup jq 1.8.2 --system x86_64-linux --output bin --index "$index" --key "$key")
+  lookup=("$cli" lookup jq 1.8.2 --system x86_64-linux --output bin --index "$index" --key "$key" --now 150)
 }
 
 # A successful downstream consumer must not hide a lookup error or receive
@@ -48,8 +48,8 @@ reject_lookup() {
   rm "$key"
   reject_lookup "$key"
   mv "other key" "$key"
-  rm "$index/manifest.sig"
-  reject_lookup "$index/manifest.sig"
+  rm "$index/snapshot.sig"
+  reject_lookup "$index/snapshot.sig"
 }
 
 @test "short raw public keys and signatures are rejected before verification" {
@@ -57,7 +57,7 @@ reject_lookup() {
   printf short > "$key"
   reject_lookup "32-byte public key"
   mv valid "$key"
-  printf short > "$index/manifest.sig"
+  printf short > "$index/snapshot.sig"
   reject_lookup "64-byte signature"
 }
 
@@ -66,22 +66,43 @@ reject_lookup() {
   printf '\n' >> "$key"
   reject_lookup "$key exceeds 32 bytes"
   mv valid "$key"
-  printf '\n' >> "$index/manifest.sig"
-  reject_lookup "$index/manifest.sig exceeds 64 bytes"
+  printf '\n' >> "$index/snapshot.sig"
+  reject_lookup "$index/snapshot.sig exceeds 64 bytes"
 }
 
-@test "oversized manifest and shard report the offending file" {
-  for file in "$index"/shards/* "$index/manifest.json"; do
-    dd if=/dev/zero of="$file" bs=1 count=1 seek=16777216 2>/dev/null
-    reject_lookup "$file exceeds 16777216 bytes"
+@test "oversized root, bucket and shard report the offending file" {
+  local bucket shard
+  bucket=$(grep -l '"jq"' "$index"/buckets/*)
+  shard=$(echo "$index"/shards/*)
+  # Deepest first: each oversized file stays in place for the next lookup.
+  for entry in "$shard:4194304" "$bucket:1048576" "$index/root.json:32768"; do
+    local file=${entry%:*} limit=${entry##*:}
+    dd if=/dev/zero of="$file" bs=1 count=1 seek="$limit" 2>/dev/null
+    reject_lookup "$file exceeds $limit bytes"
   done
 }
 
 @test "malformed JSON is diagnosed only after authentication" {
-  mv malformed.json "$index/manifest.json"
+  mv malformed.json "$index/snapshot.json"
   reject_lookup "signature"
-  mv malformed.sig "$index/manifest.sig"
-  reject_lookup "invalid index JSON"
+  mv malformed.sig "$index/snapshot.sig"
+  reject_lookup "invalid snapshot"
+}
+
+@test "the signed snapshot binds the root, bucket and shard by digest" {
+  for file in "$index/root.json" "$index"/buckets/* "$index"/shards/*; do
+    cp "$file" saved
+    printf ' ' >> "$file"
+    if [[ $file != */buckets/* ]] || grep -q '"jq"' saved; then
+      reject_lookup "SHA-256 mismatch"
+    fi
+    mv saved "$file"
+  done
+}
+
+@test "an expired snapshot cannot authorize the index" {
+  lookup=("${lookup[@]:0:${#lookup[@]}-1}" 200)
+  reject_lookup "validity window"
 }
 
 @test "an unrelated public key cannot authorize the index" {
@@ -90,11 +111,11 @@ reject_lookup() {
 }
 
 @test "catalog stage and verify agree on the signed checkpoint" {
-  local fixture="$BATS_TEST_DIRNAME/../tests/fixtures/jq-1.8.2/resolution.json"
+  local fixture="$BATS_TEST_DIRNAME/../tests/fixtures/jq-1.8.2"
   head -c 32 /dev/zero > seed.raw
-  cp "$fixture" "resolution row.json"
+  cp "$fixture/resolution.json" "resolution row.json"
 
-  run -0 --separate-stderr "$cli" catalog stage "staged catalog" 1 100 200 "resolution row.json" < seed.raw
+  run -0 --separate-stderr "$cli" catalog stage-install "staged catalog" 1 100 200 "$fixture/cache" "resolution row.json" < seed.raw
   [ -z "$stderr" ]
   [[ "$output" =~ ^1:[0-9a-f]{64}$ ]]
   local checkpoint="$output"
@@ -105,10 +126,10 @@ reject_lookup() {
 }
 
 @test "catalog validates typed and required arguments before dispatch" {
-  run -2 --separate-stderr "$cli" catalog stage dest 1 100 200
+  run -2 --separate-stderr "$cli" catalog stage-install dest 1 100 200 cache
   [ -z "$output" ]
   [[ "$stderr" == *"<ROWS>"* ]]
-  [[ "$stderr" == *"Usage: mise-pkg catalog stage"* ]]
+  [[ "$stderr" == *"Usage: mise-pkg catalog stage-install"* ]]
 
   run -2 --separate-stderr "$cli" catalog verify catalog key invalid new
   [ -z "$output" ]

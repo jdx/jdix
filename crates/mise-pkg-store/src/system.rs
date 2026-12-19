@@ -33,6 +33,12 @@ pub const STORE: &str = "/nix/store";
 /// mise-pkg can tell its own store from one another tool created.
 pub const MARKER: &str = "/nix/.mise-pkg-store";
 
+/// The store's private state beside it, such as the fingerprints that let a
+/// reuse skip hashing an unchanged object again. `/nix` is root's, so
+/// [setup] creates it for the user, with mode 0700. Nothing in it is needed:
+/// without it every reuse hashes in full.
+pub const STATE: &str = "/nix/.mise-pkg-state-store";
+
 const MARKER_VERSION: &str = "mise-pkg-store v1";
 
 /// Paths that only a Nix installation creates, relative to `/`. Any of them

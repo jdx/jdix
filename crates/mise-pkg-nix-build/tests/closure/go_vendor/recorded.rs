@@ -92,11 +92,12 @@ fn only_a_definite_miss_requests_go_and_signed_vendor_hits_skip_the_proxy() {
     assert!(!cache.requested(&go));
     // Approvals for ZIP-only module fetchers cannot authorize vendoring.
     assert!(
-        root.plan_recorded_with_public_go_proxy(
-            (&closure, "out"),
+        root.plan_recorded(
+            &closure,
+            "out",
             &cache.client(),
-            (&dirs.store, &dirs.builds),
-            &policy,
+            dirs.build_dirs(),
+            PlanOptions::new().with_public_go_proxy(&policy),
             |key| cache.fetch(key)
         )
         .is_err()
@@ -225,7 +226,14 @@ printf 'example.org/module\n' > "$4/modules.txt"
     let dest = (destination.prefix.as_path(), destination.prefix.as_path());
     assert!(
         receipt
-            .replay(&root, (&closure, "out"), &client, paths.0, paths.1, dest)
+            .replay(
+                &root,
+                (&closure, "out"),
+                &client,
+                dirs.build_dirs(),
+                PlanOptions::new(),
+                dest,
+            )
             .is_err()
     );
     let report = request.replay(&receipt, &client, paths, dest).unwrap();

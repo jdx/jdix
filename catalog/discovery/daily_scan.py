@@ -26,7 +26,7 @@ from catalog.discovery.collect import (
 from catalog.discovery.discover import SYSTEMS, require
 from catalog.discovery.outcomes import RETRY_ONCE, RETRYABLE
 from catalog.discovery.release import BASE, RELEASE, release_inputs
-from catalog.r2 import review_digest
+from catalog.r2 import approval_digest
 from tools import native_batches
 
 
@@ -41,7 +41,7 @@ def document(path, value):
 
 
 def reviewed_baseline(cli, workspace):
-    expected = review_digest(rows.REVIEW)
+    expected = approval_digest(rows.REVIEW)
     parent = workspace / "baselines"
     with private_capture(parent):
         path = parent / f"{expected}.json"
@@ -50,9 +50,9 @@ def reviewed_baseline(cli, workspace):
             require(sha256(approved).hexdigest() == expected, "approval changed during discovery")
             replace_bytes(path, approved)
             sync_directory(parent)
+        # Rust verified these bytes against the reviewed tree before they were
+        # cached, and the reviewed descriptor pins their digest.
         require(digest(read(path, STATE_LIMIT)) == expected, "cached approval digest mismatch")
-        verified = rows.verify(cli, rows.REVIEW, path)
-        require(digest(verified) == expected, "approval digest changed during discovery")
     return path, expected
 
 

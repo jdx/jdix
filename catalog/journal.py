@@ -7,7 +7,7 @@ import subprocess
 
 from catalog.r2 import parse_pointer
 
-REPO = "repos/jdx/mise-pkg"
+REPO = "repos/jdx/jdix"
 BRANCH = "codex/index-journal"
 
 

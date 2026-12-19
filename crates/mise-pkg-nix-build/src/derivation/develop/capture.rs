@@ -21,27 +21,36 @@ use std::process::Output;
 /// what it exported.
 macro_rules! list_exports {
     () => {
-        concat!(list_exports!(@start), list_exports!(@end))
+        concat!(
+            list_exports!(@unset),
+            list_exports!(@loop),
+            list_exports!(@end)
+        )
     };
     (pass_as_file) => {
         concat!(
-            list_exports!(@start),
+            list_exports!(@unset),
+            list_exports!(@read_errors),
+            list_exports!(@loop),
             list_exports!(@pass_as_file),
             list_exports!(@end)
         )
     };
-    (@start) => {
+    (@unset) => {
         r#"
 # Exports of the list's own names are listed first, so that they are
 # reported as dropped, using positional parameters rather than a variable
 # setup or a hook could have set. `declare -p` describes a nameref itself,
-# not the variable it names.
+# not the variable it names. A pattern match, not `=~`, which would replace
+# a hook's `BASH_REMATCH`: the attributes are the declaration's second word.
 builtin set -- mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
 while (( $# )); do
-    if [[ $(builtin declare -p "$1" 2>/dev/null) =~ ^declare\ -[a-zA-Z]*x ]]; then
-        builtin printf 'E%s\0\0' "$1" || builtin exit 125
+    builtin set -- "$(builtin declare -p "$1" 2>/dev/null)" "$@"
+    builtin set -- "${1#declare -}" "${@:2}"
+    if [[ ${1%% *} == *x* ]]; then
+        builtin printf 'E%s\0\0' "$2" || builtin exit 125
     fi
-    builtin shift
+    builtin shift 2
 done
 # Setup or a hook cannot make the list's own variables read-only: the loop
 # would then skip variables, or all of them, and report an empty list.
@@ -58,6 +67,24 @@ fi || {
     builtin printf 'setup made a mise_dev_ variable read-only\n' >&2
     builtin exit 125
 }
+"#
+    };
+    (@read_errors) => {
+        r#"
+# A `passAsFile` read reports a read error only on stderr. From here on the
+# script prints no messages of its own, so stderr becomes the file each read
+# checks: opened once, whatever `noclobber`, the umask or the descriptors
+# setup left, and any message from Bash there fails the capture.
+# `builtin exec` would undo its redirection afterwards; `command exec` keeps
+# it, once no function of that name stands in the way.
+if [[ -n ${NIX_BUILD_TOP-} ]]; then
+    builtin unset -f command || builtin exit 125
+    command exec 2>| "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
+fi
+"#
+    };
+    (@loop) => {
+        r#"
 for mise_dev_name in \
     "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}" "${!H@}" \
     "${!I@}" "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}" "${!O@}" "${!P@}" \
@@ -90,17 +117,25 @@ for mise_dev_name in \
         r#"
     if [[ $mise_dev_name == ?*Path && -n ${NIX_BUILD_TOP-} &&
         ${!mise_dev_name} == "$NIX_BUILD_TOP"/.attr-* && -f ${!mise_dev_name} ]]; then
-        # Setup's own export of the attribute wins; an unexported shell
-        # variable of that name does not reach the environment.
+        # Setup's own export of the attribute wins, as in the environment,
+        # where an unset name, a nameref or an array never appears.
         mise_dev_base=${mise_dev_name%Path}
-        if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then
+        if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )) &&
+            builtin test -R "$mise_dev_base"; then
+            mise_dev_attrs=n
+        elif [[ -z ${!mise_dev_base+set} ]]; then
+            mise_dev_attrs=
+        elif (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then
             mise_dev_attrs=${!mise_dev_base@a}
         else
             mise_dev_attrs=$(builtin declare -p "$mise_dev_base" 2>/dev/null)
+            # The name is set, so no attributes means the command
+            # substitution failed.
+            [[ -n $mise_dev_attrs ]] || builtin exit 125
             mise_dev_attrs=${mise_dev_attrs#declare -}
             mise_dev_attrs=${mise_dev_attrs%% *}
         fi
-        [[ $mise_dev_attrs != *x* ]] || continue
+        [[ $mise_dev_attrs != *x* || $mise_dev_attrs == *[aAn]* ]] || continue
         # A file that cannot be opened or read fails the capture. `read`
         # returns 1 both at the end of a file without a NUL and on a read
         # error, which it reports only on stderr: anything written there
@@ -110,7 +145,7 @@ for mise_dev_name in \
         mise_dev_value=
         mise_dev_attrs=whole
         { IFS= builtin read -r -d '' mise_dev_value && mise_dev_attrs=nul; builtin true; } \
-            < "${!mise_dev_name}" 2> "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
+            < "${!mise_dev_name}" || builtin exit 125
         [[ ! -s $NIX_BUILD_TOP/.mise-dev-read ]] || builtin exit 125
         if [[ $mise_dev_attrs == nul ]]; then
             builtin printf 'D%s\0' "$mise_dev_base" || builtin exit 125
@@ -177,8 +212,17 @@ pub(super) const RESERVED: &str = "mise_dev_";
 /// `name=value` and its terminating NUL, is longer than this
 /// (`MAX_ARG_STRLEN`). Setup's shell can hold such a variable, typically a
 /// large `passAsFile` attribute, but no command launched with it could
-/// start, so it is dropped.
-const ENTRY_LIMIT: usize = 128 * 1024;
+/// start, so it is dropped. macOS limits only the total.
+const ENTRY_LIMIT: Option<usize> = if cfg!(target_os = "linux") {
+    Some(128 * 1024)
+} else {
+    None
+};
+
+/// Whether no program could start with `name=value` in its environment.
+pub(super) fn too_long(name: &[u8], value: &[u8]) -> bool {
+    ENTRY_LIMIT.is_some_and(|limit| name.len() + value.len() + 2 > limit)
+}
 
 /// stdenv points TLS at a file that does not exist, so a pure build cannot
 /// reach the network by accident. That must not leak into a host shell.
@@ -295,8 +339,7 @@ impl DevShellEnv {
                 || name.starts_with(RESERVED)
                 || (matches!(name.as_str(), "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE")
                     && value == NO_CERT_FILE)
-                || mentions(&value, private)
-                || name.len() + value.len() + 2 > ENTRY_LIMIT;
+                || mentions(&value, private);
             if sandbox_only {
                 if !dropped.contains(&name) {
                     dropped.push(name);
@@ -314,8 +357,9 @@ impl DevShellEnv {
     }
 }
 
-/// A variable and its value, or no value for `passAsFile` contents that
-/// hold a NUL.
+/// A variable and its value, or no value when no variable could carry it:
+/// `passAsFile` contents that hold a NUL, or an entry too long to launch a
+/// program with, whatever its encoding.
 type Record = (String, Option<String>);
 
 fn split(stdout: &[u8]) -> Result<(Vec<Record>, String), BuildError> {
@@ -335,7 +379,7 @@ fn text(bytes: &[u8]) -> Result<String, BuildError> {
 }
 
 /// Exported variables in order, and the functions if the stream has them.
-/// A variable has no value when its `passAsFile` contents hold a NUL.
+/// A variable has no value when no variable could carry it (see [Record]).
 pub(super) type Records = (Vec<Record>, Option<String>);
 
 /// Parse `E` and `D` records up to the end, or up to an `F` and its
@@ -344,7 +388,12 @@ pub(super) fn records(stdout: &[u8]) -> Result<Records, BuildError> {
     let (raw, functions) = raw_records(stdout)?;
     let records = raw
         .into_iter()
-        .map(|(name, value)| Ok((text(name)?, value.map(text).transpose()?)))
+        .map(|(name, value)| {
+            // Checked before decoding, so an entry too long to launch with
+            // is dropped whatever its encoding.
+            let value = value.filter(|value| !too_long(name, value));
+            Ok((text(name)?, value.map(text).transpose()?))
+        })
         .collect::<Result<_, BuildError>>()?;
     Ok((records, functions.map(text).transpose()?))
 }
@@ -388,22 +437,31 @@ pub(super) fn raw_records(stdout: &[u8]) -> Result<RawRecords<'_>, BuildError> {
 /// Whether a value names `private` as a path, alone or in a list. Tokens
 /// are split on list and flag separators, quotes around them are ignored,
 /// and so is a leading compiler flag such as `-I` before an absolute path.
-/// Absolute paths compare after repeated slashes and `.` components are
-/// removed, so `//build/lib` and `/./build` still name `/build`.
+/// Absolute paths compare both as written and after repeated slashes, `.`
+/// and `..` components are resolved, so `//build/lib`, `/./build` and
+/// `/x/../build` still name `/build`, and so does `/build/../etc`.
 fn mentions(value: &str, private: &str) -> bool {
-    let lexical = |path: String| -> String {
-        if !path.starts_with('/') {
-            return path;
+    let lexical = |path: &str| -> String {
+        let mut parts = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                part => parts.push(part),
+            }
         }
         let mut out = String::new();
-        for part in path
-            .split('/')
-            .filter(|part| !part.is_empty() && *part != ".")
-        {
+        for part in parts {
             out.push('/');
             out.push_str(part);
         }
         if out.is_empty() { "/".to_owned() } else { out }
+    };
+    let under = |path: &str| {
+        path.strip_prefix(private)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
     let unquote = |token: &str| token.trim_matches(['"', '\'']).to_owned();
     value
@@ -413,16 +471,12 @@ fn mentions(value: &str, private: &str) -> bool {
             let flag = token
                 .strip_prefix('-')
                 .map(|rest| unquote(rest.trim_start_matches(|c: char| c.is_ascii_alphabetic())));
-            lexical(match flag {
+            match flag {
                 Some(path) if path.starts_with('/') => path,
                 _ => token,
-            })
+            }
         })
-        .any(|token| {
-            token
-                .strip_prefix(private)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
+        .any(|path| under(&path) || (path.starts_with('/') && under(&lexical(&path))))
 }
 
 #[cfg(test)]
@@ -440,19 +494,30 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_too_long_to_launch_with_is_dropped() {
-        let entry = |value_len: usize| {
+    fn an_entry_too_long_to_launch_with_is_dropped_on_linux() {
+        const LINUX: usize = 128 * 1024;
+        let entry = |value_len: usize, byte: u8| {
             let mut out = b"EBIG\0".to_vec();
-            out.resize(out.len() + value_len, b'x');
+            out.resize(out.len() + value_len, byte);
             out.extend_from_slice(b"\0F\0");
-            DevShellEnv::parse(output(&out), None, "/build").unwrap()
+            DevShellEnv::parse(output(&out), None, "/build")
         };
         // `BIG=` plus the value plus the NUL, at the limit and one past it.
-        let env = entry(ENTRY_LIMIT - 5);
-        assert_eq!(env.variables["BIG"].len(), ENTRY_LIMIT - 5);
-        let env = entry(ENTRY_LIMIT - 4);
-        assert!(env.variables.is_empty());
-        assert_eq!(env.dropped, ["BIG"]);
+        let env = entry(LINUX - 5, b'x').unwrap();
+        assert_eq!(env.variables["BIG"].len(), LINUX - 5);
+        let env = entry(LINUX - 4, b'x').unwrap();
+        // Too long to launch with is dropped before its bytes are decoded,
+        // so it cannot fail the whole capture as non-UTF-8.
+        let other = entry(LINUX - 4, 0xff);
+        if cfg!(target_os = "linux") {
+            assert!(env.variables.is_empty());
+            assert_eq!(env.dropped, ["BIG"]);
+            assert_eq!(other.unwrap().dropped, ["BIG"]);
+        } else {
+            // macOS limits only the total size of the environment.
+            assert_eq!(env.variables["BIG"].len(), LINUX - 4);
+            assert!(matches!(other, Err(BuildError::Unsupported(_))));
+        }
     }
 
     #[test]
@@ -503,6 +568,9 @@ mod tests {
             "//build/lib",
             "/./build/out",
             "-I//build//include",
+            "/x/../build/out",
+            // Dropped as written even though it resolves elsewhere.
+            "/build/../etc",
         ] {
             assert!(mentions(value, "/build"), "{value}");
         }
@@ -514,13 +582,17 @@ mod tests {
             "-I/nix/store/x/build",
             "--prefix=\"/builder\"",
             "'/build-x'",
+            "/nix/../builder",
+            "/build-x/../x",
         ] {
             assert!(!mentions(value, "/build"), "{value}");
         }
-        assert!(mentions(
+        for value in [
             "/private/tmp/m/.dabcd/b/work/out",
-            "/private/tmp/m/.dabcd"
-        ));
+            "/private/../private/tmp/m/.dabcd/b/work/out",
+        ] {
+            assert!(mentions(value, "/private/tmp/m/.dabcd"), "{value}");
+        }
     }
 
     #[test]
@@ -561,6 +633,34 @@ mod tests {
             assert!(env.dropped.contains(&name.to_owned()), "{name}: {env:?}");
             assert!(!env.variables.contains_key(name), "{name}");
         }
+    }
+
+    #[test]
+    fn pass_as_file_reads_survive_setup_state_and_names_that_are_not_exports() {
+        let top = tempfile::tempdir().unwrap();
+        let top = top.path();
+        let top_str = top.to_str().unwrap();
+        for (n, text) in ["one", "two", "three", "four", "five"].iter().enumerate() {
+            std::fs::write(top.join(format!(".attr-{n}")), text).unwrap();
+        }
+        // `noclobber` and a umask without owner write would stop a second
+        // reopening of the read-error file. An exported array, a name
+        // exported without a value and a nameref never reach the
+        // environment, so the file wins over each.
+        let setup = format!(
+            "export NIX_BUILD_TOP=\"$1\" aPath=\"$1/.attr-0\" bPath=\"$1/.attr-1\" \
+             arrPath=\"$1/.attr-2\" barePath=\"$1/.attr-3\" refPath=\"$1/.attr-4\"\n\
+             set -C\numask 0277\narr=(x y)\nexport arr\ndeclare -x bare\n\
+             if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then\n\
+                 export target=t\n    declare -n ref=target\nfi\n{CAPTURE}"
+        );
+        let output = run_capture(&setup, top_str);
+        let env = DevShellEnv::parse(output, None, top_str).unwrap();
+        assert_eq!(env.variables["a"], "one");
+        assert_eq!(env.variables["b"], "two");
+        assert_eq!(env.variables["arr"], "three");
+        assert_eq!(env.variables["bare"], "four");
+        assert_eq!(env.variables["ref"], "five");
     }
 
     fn run_capture(setup: &str, top: &str) -> std::process::Output {

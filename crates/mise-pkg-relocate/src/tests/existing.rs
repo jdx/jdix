@@ -1,10 +1,10 @@
 use super::{Path, Report, StoreObject, fs, input, private, relocate, support, symlink};
-use crate::{tree, verify_relocated};
+use crate::{check_reusable_prefix, tree, verify_relocated};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 // Probe the clean fixture independently so an unexpected verification
 // failure on a supported host cannot turn a positive test into a skip.
-fn supports_reuse(prefix: &Path) -> bool {
+pub(super) fn supports_reuse(prefix: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
@@ -555,4 +555,19 @@ fn reports_the_first_mismatch_in_walk_order() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn a_labeled_or_shared_prefix_is_refused_before_relocating() {
+    let prefix = private();
+    if !supports_reuse(prefix.path()) {
+        return;
+    }
+    check_reusable_prefix(prefix.path()).unwrap();
+    tree::LABELED.set(true);
+    let labeled = check_reusable_prefix(prefix.path());
+    tree::LABELED.set(false);
+    assert_eq!(labeled.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(check_reusable_prefix(prefix.path()).is_err());
 }
