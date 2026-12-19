@@ -264,6 +264,18 @@ impl DevShellPlan {
         {
             return Err(Invalid("stdenv is not a direct input".into()));
         }
+        // The builder must be a store object the graph declares, and no value
+        // may hold NUL. Whether the builder is in the realized inputs'
+        // runtime closure is only known once they are staged.
+        let declared = |name: &str| {
+            closure
+                .derivations
+                .values()
+                .flat_map(|node| node.outputs.values())
+                .chain(&closure.sources)
+                .any(|path| path.strip_prefix(STORE) == Some(name))
+        };
+        super::store::check_references(&drv, declared)?;
         let out = out.to_string();
         Ok(Checked {
             shell,

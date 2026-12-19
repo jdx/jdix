@@ -71,9 +71,12 @@ runs and no project files are exposed. It writes `develop.json`.
 the same online and offline mirror runs with local builds. `before` stages its inputs from the cache alone with
 `LocalFlake::dev_shell_recorded`, as `mise flake develop` did. `cold` plans
 them with `LocalFlake::plan_dev_shell_recorded`, which builds what the cache
-lacks in the sandbox, into empty directories. It then runs
-`bash -c 'echo dev-shell-ok'` in the shell (stdenv setup, no hook or
-project files). `warm` restores the inputs offline from the receipt with
+lacks in the sandbox, into empty directories. Trees that evaluation fetched
+itself are supplied as sources, for planning and for the restore. It then
+runs `/bin/sh -c 'echo dev-shell-ok'` in the shell (stdenv setup, no hook or
+project files). Setup runs in the same process as the command, so a passing
+check shows that the sandboxed invocation succeeded and printed the marker,
+not on its own that setup handed over to the command. `warm` restores the inputs offline from the receipt with
 `LocalBuildReceipt::restore_dev_shell` and runs the command again. Results go
 to `results/develop-local.json`.
 

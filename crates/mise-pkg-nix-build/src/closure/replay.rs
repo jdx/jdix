@@ -205,6 +205,32 @@ impl LocalFlake {
         )
     }
 
+    /// Like [Self::plan_dev_shell_recorded], also supplying the trees
+    /// `fetches` fetched while evaluating `closure`. Restore the receipt with
+    /// [LocalBuildReceipt::restore_dev_shell_with_fetches] and the same trees.
+    pub fn plan_dev_shell_recorded_with_fetches<R: Read, F, T: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        fetches: &crate::LockedFetches<'_, F>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<RecordedPlan, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(closure)?;
+        RecordedPlan::prepare(
+            self,
+            closure,
+            Target::DevShell,
+            client,
+            directories,
+            (!fetched.is_empty()).then_some(Extra::Sources(&fetched)),
+            fetch,
+        )
+    }
+
     /// Like [Self::plan_recorded], with the host's explicit public Go module
     /// approvals. The callback only accesses the signed cache. Inspect
     /// [ClosurePlan::fetches] before supplying a separately constrained
@@ -304,15 +330,19 @@ impl RecordedPlan {
                 for (path, nar) in fetched {
                     sources.entry(path.clone()).or_insert(nar);
                 }
-                ClosurePlan::with_sources(
-                    closure,
-                    Some(output),
-                    client,
-                    directories.0,
-                    directories.1,
-                    &sources,
-                    fetch,
-                )?
+                if target == Target::DevShell {
+                    ClosurePlan::for_dev_shell(closure, client, directories, &sources, fetch)?
+                } else {
+                    ClosurePlan::with_sources(
+                        closure,
+                        Some(output),
+                        client,
+                        directories.0,
+                        directories.1,
+                        &sources,
+                        fetch,
+                    )?
+                }
             }
             Some(Extra::Go(proxy)) => root.plan_with_public_go_proxy(
                 closure,
@@ -690,6 +720,27 @@ impl LocalBuildReceipt {
     ) -> Result<DevShellPlan, BuildError> {
         let (_, result) =
             self.restore(root, closure, Target::DevShell, client, directories, None)?;
+        DevShellPlan::new(closure, &result.closure)
+    }
+
+    /// Like [Self::restore_dev_shell], for a shell recorded by
+    /// [LocalFlake::plan_dev_shell_recorded_with_fetches]. Supply the same
+    /// fetched trees, for example from the offline source cache.
+    pub fn restore_dev_shell_with_fetches<F, T: Read>(
+        &self,
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        fetches: &crate::LockedFetches<'_, F>,
+    ) -> Result<DevShellPlan, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(closure)?;
+        let extra = (!fetched.is_empty()).then_some(Extra::Sources(&fetched));
+        let (_, result) =
+            self.restore(root, closure, Target::DevShell, client, directories, extra)?;
         DevShellPlan::new(closure, &result.closure)
     }
 

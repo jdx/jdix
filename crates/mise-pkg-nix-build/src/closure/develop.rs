@@ -36,7 +36,9 @@ impl ClosurePlan {
     /// the stdenv shell, which runs both the builds and the development
     /// command, from the cache. A shell that needs dynamic outputs, or that
     /// [DevShellPlan::new] would reject for its own configuration, fails
-    /// here, before anything is fetched or built.
+    /// here, before anything is fetched or built. One check needs the staged
+    /// objects and can still fail after the inputs are realized: the shell's
+    /// builder must be in the runtime closure of its inputs.
     ///
     /// [Self::output] and [Self::store_path] are empty for such a plan, and
     /// it cannot be relocated. Review [Self::builds] and [Self::fetches], then
@@ -97,6 +99,27 @@ impl LocalFlake {
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<ClosurePlan, BuildError> {
         let sources = self.plan_sources(closure)?;
+        ClosurePlan::for_dev_shell(closure, client, directories, &sources, fetch)
+    }
+
+    /// Like [Self::plan_dev_shell], also supplying the trees `fetches`
+    /// fetched while evaluating `closure`, as [Self::plan_with_fetches] does
+    /// for a package.
+    pub fn plan_dev_shell_with_fetches<R: Read, F, T: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        fetches: &crate::LockedFetches<'_, F>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<ClosurePlan, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let mut sources = self.plan_sources(closure)?;
+        for (path, nar) in fetches.plan_sources(closure)? {
+            sources.entry(path).or_insert(nar);
+        }
         ClosurePlan::for_dev_shell(closure, client, directories, &sources, fetch)
     }
 }

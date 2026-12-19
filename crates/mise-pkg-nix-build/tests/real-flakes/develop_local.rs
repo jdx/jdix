@@ -11,10 +11,11 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 
-/// Run a fixed command in the development shell: stdenv setup, no hook,
+/// Run a fixed command in the development shell with the sandbox /bin/sh,
+/// which every shell has: stdenv setup, no hook,
 /// no project files, no network.
 fn smoke_shell(plan: &DevShellPlan) -> Value {
-    match plan.run_trusted(&["bash", "-c", "echo dev-shell-ok"]) {
+    match plan.run_trusted(&["/bin/sh", "-c", "echo dev-shell-ok"]) {
         Ok(output) if output.status.success() && output.stdout.starts_with(b"dev-shell-ok") => {
             json!({"status": "ok"})
         }
@@ -87,7 +88,7 @@ pub fn develop(args: &[String]) -> Value {
         (Err(err), _) | (_, Err(err)) => return super::error_json("directories", &err),
     };
     let start = Instant::now();
-    let planned = match root.plan_dev_shell_recorded(&closure, &client, (&store, &builds), |key| {
+    let planned = match root.plan_dev_shell_recorded_with_fetches(&closure, &client, (&store, &builds), &fetches, |key| {
         mirror.get("cache", key, &format!("{CACHE}{key}"))
     }) {
         Ok(planned) => planned,
@@ -123,7 +124,7 @@ pub fn develop(args: &[String]) -> Value {
     let cold_smoke = smoke_shell(&shell);
     let start = Instant::now();
     let warm = receipt
-        .restore_dev_shell(&root, &closure, &client, (&store, &builds))
+        .restore_dev_shell_with_fetches(&root, &closure, &client, (&store, &builds), &fetches)
         .map(|shell| (start.elapsed().as_secs_f64(), smoke_shell(&shell)));
     let warm = match warm {
         Ok((seconds, smoke)) => json!({"status": "ok", "seconds": seconds, "smoke": smoke}),
