@@ -68,7 +68,8 @@ jdx decided the crate layout on 2026-12-19. The crate names are reserved on crat
   proxies. Credentials in the proxy URL go only to the proxy: as Basic authentication to
   an `http://` or `https://` proxy, and as RFC 1929 username and password to SOCKS5.
   SOCKS4 has no password, so a `socks4://` or `socks4a://` URL with credentials is an
-  error. Credentials are redacted from every message. Every download goes through this client, Git
+  error. Credentials are redacted from every message, including URL userinfo in flake, Git
+  and download errors. Every download goes through this client, Git
   included: `mise-pkg-nix-build` speaks Git's smart HTTP protocol over the caller's
   transport, and jdix builds gix without network features, using it only for local
   repositories. It is a library crate so mise can share it later.
@@ -166,7 +167,7 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | `jdix store setup\|status\|teardown` | The opt-in single-user `/nix/store` (`mise_pkg_store::system`), with FileVault checks on macOS. The rootless store stays the default. | none |
 | `jdix store gc` | Collects objects no root reaches. | `store gc` |
 | `jdix store info <path-or-ref>` | Verified narinfo metadata of a realised object, under its logical `/nix/store` path. | `path-info` |
-| `jdix trust [path]` | Grants for a project: with no flag, allows `project`; `--show`, `--allow <grant>`, `--revoke <grant>`, `--untrust`. | `--accept-flake-config` (one run only) |
+| `jdix trust [path]` | Grants for a project: with no flag, allows `project`; `--show [kind]` (with a kind, also the artifact as it is now and its pin), `--allow <grant>`, `--revoke <grant>`, `--untrust`. | `--accept-flake-config` (one run only) |
 | `jdix doctor` | Sandbox (Bubblewrap or Seatbelt), store health, prefix length, caches and the `nix` symlink. | none |
 | `jdix nix <args...>` | The shim, without a symlink. | all |
 
@@ -346,10 +347,10 @@ that the link still exists and still points into the store.
 |---|---|
 | `.`, `./sub`, `/abs/path` | Local. A Git worktree is treated as `git+file`, otherwise `path`. As upstream, only files Git tracks are in the snapshot. A dirty tree warns `warning: Git tree '<dir>' is dirty` unless `--no-warn-dirty`. |
 | `path:<dir>` | Local, every file. |
-| `git+file://<dir>[?ref=&rev=&dir=]` | Local Git. |
-| `github:<owner>/<repo>[/<ref-or-rev>][?dir=]` | Remote, through the GitHub archive endpoint. |
+| `git+file://<dir>[?ref=&rev=&dir=]` | Local Git. `ref` and `rev` are honored by `flake prefetch` and by lock inputs; an installable or `flake metadata`, which read the worktree, refuses them rather than ignoring them. |
+| `github:<owner>/<repo>[/<ref-or-rev>][?dir=]` | Remote, through the GitHub archive endpoint. The ref may contain slashes, as in the manual's `github:NixOS/nixpkgs/pull/357207/head`. |
 | `git+https://<host>/<path>[?ref=&rev=]` | Remote Git over smart HTTP. |
-| `https://.../*.tar.gz`, `tarball+https://...` | Remote tarball, `narHash` required once locked. |
+| `https://.../*.tar.gz`, `tarball+https://...` | Remote tarball, `narHash` required once locked. A `narHash` query parameter is the pin. |
 | `nixpkgs` and other registry names | Only `nixpkgs`, built in as `github:NixOS/nixpkgs/nixpkgs-unstable`. jdix does not download the global registry. Any other name fails with `error: jdix does not support flake registry lookups yet: '<name>'`. |
 | `gitlab:`, `sourcehut:`, `hg+`, `file+`, `flake:` with a custom registry | Refused with the `does not support` error. |
 | `<ref>#<attr>`, `<ref>#<attr>^<outputs>` | Attribute paths with `^out,dev` and `^*` selectors. |
@@ -789,6 +790,14 @@ jdix flake update [input...] [--flake <flake-ref>]
   only overrode an input with its own URL, which changed nothing, so the suite pins the
   real case.
 - A dirty Git tree prints the dirty warning first.
+- The flake directory is locked (`flock`) from reading `flake.lock` to replacing it. The
+  new file is written to a temporary file, synced and renamed over the old one, keeping its
+  mode. A lock file that changed during resolution is not overwritten.
+- Every `follows` must lead to an input, without a cycle, and a lock larger than the
+  4 MiB jdix reads back is refused before anything is written.
+- Removing a nested override (`inputs.dep.inputs.child.url`) keeps its pin until
+  `flake update dep`, as Nix 2.36.1 does: the v7 lock cannot tell an overridden pin from
+  the input's own.
 - jdix never fetches the global registry (see [Flake references](#flake-references)).
   Upstream's `flake prefetch` did, and failed offline even for a `git+file` reference.
 
