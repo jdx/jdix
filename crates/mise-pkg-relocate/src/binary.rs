@@ -556,7 +556,7 @@ fn codesign_alone(args: &[&str], path: &Path, stage: &Path) -> io::Result<()> {
         file.set_len(0)?;
         file.write_all(&after)?;
     }
-    Ok(())
+    scratch.close()
 }
 
 /// A new directory for signing copies inside a private staging directory.
@@ -592,6 +592,12 @@ impl SignScratch {
 
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// Remove the directory, reporting what dropping it would ignore.
+    pub fn close(self) -> io::Result<()> {
+        drop(self.fd);
+        self.dir.close()
     }
 
     pub fn write(&self, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<()> {
@@ -630,10 +636,13 @@ impl SignScratch {
     }
 }
 
-// Tests check where signing copies were made, per thread.
+// Tests check where signing copies were made, and which signed images were
+// synced again, per thread.
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
     pub(crate) static SIGN_DIRS: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static SIGNED_SYNCS: std::cell::RefCell<Vec<std::path::PathBuf>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -741,7 +750,36 @@ pub fn sign_from(original: &[u8], path: &Path, stage: &Path) -> io::Result<Vec<u
         sign.push("--preserve-metadata=entitlements");
     }
     codesign(&sign, &[path], stage)?;
-    checked_image(path, &before)
+    let signed = checked_image(path, &before)?;
+    sync_signed(path)?;
+    Ok(signed)
+}
+
+/// Hand a signed image to the device again: the caller synced it before
+/// signing, and codesign then rewrote it in place or replaced it. Sync the
+/// file and the directory entry that names it. The caller's single device
+/// cache flush, before publication, then covers the signed bytes.
+#[cfg(target_os = "macos")]
+fn sync_signed(path: &Path) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+
+    let sync = |path: &Path, flags: OFlags| -> io::Result<()> {
+        let fd = rustix::fs::open(
+            path,
+            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(&fd))?)
+    };
+    sync(path, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    sync(parent, OFlags::RDONLY | OFlags::DIRECTORY)?;
+    #[cfg(test)]
+    SIGNED_SYNCS.with(|synced| synced.borrow_mut().push(path.to_owned()));
+    Ok(())
 }
 
 /// The bytes relocation wrote for a signed image named `name`, reproduced
