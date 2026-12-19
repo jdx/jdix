@@ -136,7 +136,8 @@ def nix_setup(data, system):
 
 
 def nix_json(nix, dirs, data, args, name):
-    out, err = dirs.work / f"{name}.json", dirs.work / f"{name}.err"
+    # Per process: concurrent samplers share this work directory.
+    out, err = dirs.work / f"{name}.{os.getpid()}.json", dirs.work / f"{name}.{os.getpid()}.err"
     rc, *_ = nix.run(dirs, data / "git" / PID, args, out, err)
     if rc:
         sys.exit(f"nix {' '.join(args)} failed: {err.read_text()[-2000:]}")
@@ -287,7 +288,11 @@ def verdict(n, x):
 
 
 def evaluate(data, binary, nixes, results, system, kind, attr):
-    out = results / slug(system, attr)
+    """Evaluates in a staging directory. run_sweep moves its logs into
+    place only if it keeps the row, so a failed retry leaves the evidence
+    of the row it keeps."""
+    out = results / ".staging" / slug(system, attr)
+    shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
     nix, dirs = nixes[system]
     n = native(data, binary, system, attr, out)
@@ -384,10 +389,17 @@ def run_sweep(data, binary, args):
             prior = latest.get((row["system"], row["attr"]), {})
             # A retried mismatch whose diff failed keeps its row if Nix now
             # fails: the binary is the same, so that error is transient.
+            staged = results / ".staging" / slug(row["system"], row["attr"])
             if not (prior.get("rule") == RULE and prior.get("verdict") == "mismatch"
                     and row["verdict"] in ("nix-error", "both-error")):
+                final = results / slug(row["system"], row["attr"])
+                shutil.rmtree(final, ignore_errors=True)
+                if staged.exists():
+                    final.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(staged, final)
                 sink.write(json.dumps(row) + "\n")
                 sink.flush()
+            shutil.rmtree(staged, ignore_errors=True)
             n, x = row["native"], row["nix"]
             print(f"[{i}/{len(todo)}] {row['system']} {row['attr']:40} {row['verdict']:12}"
                   f" native={n.get('seconds')}s/{n.get('rss_mib')}MiB nix={x.get('seconds')}s/{x.get('rss_mib')}MiB",
