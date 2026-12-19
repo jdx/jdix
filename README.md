@@ -124,10 +124,10 @@ owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
 
 Teardown deletes only what that entry or the marker attributes to mise-pkg:
 the `mise-pkg-nix` volume, the `nix` line in `/etc/synthetic.conf` and then
-the fstab entry, leaving other entries alone. Setup writes a comment beside
-its fstab entry when it adds the `nix` line, and teardown removes that line
-only if the comment is there, so a `nix` line that was there before setup
-stays. The empty `/nix` mount point disappears at the next reboot.
+the fstab entry, leaving other entries alone. Setup adds the `nix` line
+only if it is missing when that step runs, and then writes a comment in
+fstab saying it did. Teardown removes the line only if that comment is
+there, so a `nix` line that someone else added stays. The empty `/nix` mount point disappears at the next reboot.
 
 With FileVault on, setup creates the volume encrypted, so the store stays
 inside FileVault's protection:

@@ -1,5 +1,6 @@
 use super::setup::{
-    DAEMON_PLIST, FSTAB_LINE, FSTAB_NOTE, Host, MacHost, Volume, plan_for, status_for,
+    ADD_NIX, DAEMON_PLIST, FSTAB_LINE, FSTAB_NOTE, Host, MacHost, RootCommand, Volume, plan_for,
+    status_for,
 };
 use super::*;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -428,8 +429,8 @@ fn plans_a_macos_setup_on_its_own_volume() {
     assert_eq!(
         commands(&plan),
         [
-            "/usr/bin/tee -a /etc/fstab <<< $'# mise-pkg added nix to /etc/synthetic.conf\\nLABEL=mise-pkg-nix /nix apfs rw,nobrowse'",
-            "/usr/bin/tee -a /etc/synthetic.conf <<< $'\\nnix'",
+            "/usr/bin/tee -a /etc/fstab <<< 'LABEL=mise-pkg-nix /nix apfs rw,nobrowse'",
+            &add_nix(),
             "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util -t",
             "/usr/sbin/diskutil apfs addVolume disk3 'Case-sensitive APFS' mise-pkg-nix -mountpoint /nix",
             "/usr/sbin/diskutil mount -mountPoint /nix mise-pkg-nix",
@@ -505,10 +506,7 @@ fn macos_status_after_an_update_reset_the_mount_point() {
     // An update dropped the synthetic entry.
     host.macos.as_mut().unwrap().synthetic = Some(String::new());
     let plan = plan_for(Action::Setup, &host).unwrap();
-    assert_eq!(
-        pending(&plan),
-        ["/usr/bin/tee -a /etc/synthetic.conf <<< nix"]
-    );
+    assert_eq!(pending(&plan), [add_nix()]);
     assert!(matches!(status_for(&host), Status::Partial { .. }));
 }
 
@@ -855,8 +853,19 @@ impl Runner for FakeMac<'_> {
         let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
         let stdin = command.stdin.as_deref().unwrap_or_default();
         match (command.program.as_str(), args.as_slice()) {
-            ("/usr/bin/tee", ["-a", "/etc/synthetic.conf"]) => {
-                mac.synthetic.get_or_insert_default().push_str(stdin);
+            ("/bin/sh", ["-c", ADD_NIX]) => {
+                let synthetic = mac.synthetic.get_or_insert_default();
+                if !synthetic.lines().any(|line| line.trim_end() == "nix") {
+                    if !synthetic.is_empty() && !synthetic.ends_with('\n') {
+                        synthetic.push('\n');
+                    }
+                    synthetic.push_str("nix\n");
+                    let fstab = mac.fstab.get_or_insert_default();
+                    if !fstab.is_empty() && !fstab.ends_with('\n') {
+                        fstab.push('\n');
+                    }
+                    fstab.push_str(&format!("{FSTAB_NOTE}\n"));
+                }
             }
             ("/usr/bin/tee", ["-a", "/etc/fstab"]) => {
                 mac.fstab.get_or_insert_default().push_str(stdin);
@@ -1489,4 +1498,68 @@ fn the_unlock_daemon_takes_only_a_volume_uuid() {
     assert!(error.to_string().contains("no valid UUID"), "{error}");
     volume.uuid = UUID.into();
     assert!(plan_for(Action::Setup, &host(&volume)).is_ok());
+}
+
+fn add_nix() -> String {
+    RootCommand::new("/bin/sh", &["-c", ADD_NIX]).to_string()
+}
+
+/// The synthetic.conf step, run by a real shell against copies of the files.
+#[test]
+fn adding_nix_records_only_an_edit_it_made() {
+    let run = |synthetic: Option<&str>, fstab: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let (syn, tab) = (dir.path().join("synthetic.conf"), dir.path().join("fstab"));
+        if let Some(text) = synthetic {
+            fs::write(&syn, text).unwrap();
+        }
+        fs::write(&tab, fstab).unwrap();
+        let (syn, tab) = (syn.display(), tab.display());
+        let mut script = ADD_NIX.to_owned();
+        for (from, to) in [
+            ("' /etc/synthetic.conf", format!("' {syn}")),
+            ("nl /etc/synthetic.conf", format!("nl {syn}")),
+            (">> /etc/synthetic.conf", format!(">> {syn}")),
+            ("nl /etc/fstab", format!("nl {tab}")),
+            (">> /etc/fstab", format!(">> {tab}")),
+        ] {
+            assert!(script.contains(from), "{from}");
+            script = script.replace(from, &to);
+        }
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let files = dir.path();
+        (
+            fs::read_to_string(files.join("synthetic.conf")).unwrap_or_default(),
+            fs::read_to_string(files.join("fstab")).unwrap(),
+        )
+    };
+    let line = format!("{FSTAB_LINE}\n");
+    let noted = format!("{FSTAB_LINE}\n{FSTAB_NOTE}\n");
+    assert_eq!(run(None, &line), ("nix\n".into(), noted.clone()));
+    assert_eq!(
+        run(Some("opt\tUsers/me/opt"), FSTAB_LINE),
+        ("opt\tUsers/me/opt\nnix\n".into(), noted.clone())
+    );
+    // Someone else's nix line gets no note.
+    assert_eq!(run(Some("nix \n"), &line), ("nix \n".into(), line.clone()));
+}
+
+#[test]
+fn a_step_shown_as_done_that_is_undone_stops_the_run() {
+    let root = store_root();
+    let store = root.path().join("nix/store");
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+    let host = linux(root.path());
+    let plan = plan_for(Action::Setup, &host).unwrap();
+    assert_eq!(pending(&plan), ["/bin/chmod 0700 /nix/store"]);
+    // The marker, shown as done, disappears before the run.
+    fs::remove_file(root.path().join("nix/.mise-pkg-store")).unwrap();
+    let mut runner = NoEffect(Vec::new());
+    let error = plan.run_with(&mut runner, || Ok(host.clone())).unwrap_err();
+    assert!(error.reason.contains("shown as done"), "{error}");
+    assert!(runner.0.is_empty());
 }

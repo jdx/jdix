@@ -104,7 +104,7 @@ fn install_recursive_nar(
     if store.canonicalize()?.as_os_str() != store.as_os_str() {
         return Err(invalid("expected a canonical store directory"));
     }
-    let _activity = private_dir(store)?;
+    let _activity = install_lock(store, verbatim)?;
     let path = store.join(basename);
     let nar_hash = nix_hash(&digest);
     let links = nar::Links {
@@ -117,8 +117,10 @@ fn install_recursive_nar(
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
         // A batched installation may have left this rename to a later sync.
+        // In the system store, whose writers may have been interrupted
+        // before their sync, always sync before reporting success.
         let dir = File::open(store)?;
-        if batched_sync(&dir)? {
+        if verbatim || batched_sync(&dir)? {
             sync_store(&dir)?;
         }
     }
@@ -141,12 +143,7 @@ pub(crate) fn import_verbatim<R: Read>(
 ) -> io::Result<PathBuf> {
     crate::metadata::path_hash(store_path).ok_or_else(|| invalid("invalid store path"))?;
     let basename = &store_path[PREFIX.len()..];
-    let _activity = locked_private(store, open_private(store)?)?;
-    check()?;
-    let (held, now) = (_activity.0.metadata()?, store.symlink_metadata()?);
-    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
-        return Err(invalid("the store was replaced while importing"));
-    }
+    let _activity = locked_existing(store, check)?;
     let path = store.join(basename);
     let links = nar::Links {
         store,
@@ -329,7 +326,7 @@ impl Client {
         validate(&objects)?;
         // Cover stage cleanup, publication and warm verification. Concurrent
         // installers share this lock. Only a GC snapshot needs exclusivity.
-        let _activity = private_dir(&store).map_err(|source| Error::Store {
+        let _activity = install_lock(&store, system).map_err(|source| Error::Store {
             path: store.display().to_string(),
             source,
         })?;
@@ -426,7 +423,9 @@ impl Client {
                         // alone cannot distinguish a case-folded path alias.
                         crate::gc::check_reuse(&store, name).map_err(local)?;
                     }
-                    (None, batched || !unsynced.is_empty(), Vec::new())
+                    // The system store syncs every reuse: its earlier writer
+                    // may have stopped before syncing its rename.
+                    (None, batched || system || !unsynced.is_empty(), Vec::new())
                 }
                 // Publishing synced the filesystem before its rename, or the
                 // store directory after it. Either covers every earlier rename
@@ -546,12 +545,41 @@ pub(crate) fn is_stage_name(name: &std::ffi::OsStr) -> bool {
 }
 
 fn private_dir(path: &Path) -> io::Result<StoreLock> {
-    locked_private(path, create_private(path)?)
+    let activity = StoreLock::shared(create_private(path)?)?;
+    clear_stages(path)?;
+    Ok(activity)
 }
 
-/// Lock an opened private store and clear abandoned stages in it.
-fn locked_private(path: &Path, dir: File) -> io::Result<StoreLock> {
-    let activity = StoreLock::shared(dir)?;
+/// Lock an existing store, which this never creates, and approve it with
+/// `check` while the lock is held. The path must still name the locked
+/// directory afterwards. Only then are abandoned stages cleared, so that a
+/// store `check` refuses is never changed.
+pub(crate) fn locked_existing(
+    path: &Path,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<StoreLock> {
+    let activity = StoreLock::shared(open_private(path)?)?;
+    check()?;
+    let (held, now) = (activity.0.metadata()?, path.symlink_metadata()?);
+    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
+        return Err(invalid("the store was replaced while importing"));
+    }
+    clear_stages(path)?;
+    Ok(activity)
+}
+
+/// The lock for an installation into `store`. The system store must exist
+/// and pass its checks under the lock; a private store is created if needed.
+fn install_lock(store: &Path, system: bool) -> io::Result<StoreLock> {
+    if system {
+        locked_existing(store, || crate::system::guard(store).map(drop))
+    } else {
+        private_dir(store)
+    }
+}
+
+/// Remove abandoned stages from a locked store.
+fn clear_stages(path: &Path) -> io::Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         if is_stage_name(&entry.file_name())
@@ -562,7 +590,7 @@ fn locked_private(path: &Path, dir: File) -> io::Result<StoreLock> {
             fs::remove_dir_all(stage)?;
         }
     }
-    Ok(activity)
+    Ok(())
 }
 
 fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
