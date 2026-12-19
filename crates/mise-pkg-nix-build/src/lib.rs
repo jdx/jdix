@@ -96,14 +96,14 @@ pub use closure::{DevShellInputs, DevShellReceipt, dev_shell_inputs};
 pub use derivation::AppProgram;
 #[cfg(target_os = "linux")]
 pub use derivation::DevShellLibraries;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use derivation::DevShellPlan;
 pub use derivation::PublicGoProxy;
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput,
     StoreOutputs, StorePlan,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use derivation::{DevShellEnv, DevShellPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits};
 pub use mise_pkg_nix_eval::locked_inputs::{
