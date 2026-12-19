@@ -195,9 +195,13 @@ impl Observation<'_> {
             Err(Errno::NOTDIR | Errno::LOOP) => {}
             Err(e) => return Err(e.into()),
         }
+        // Name the entry by hash part only, so it fits any name limit. Keep
+        // it after the returned handle drops, which would otherwise unlink it.
+        let hash = name.get(..32).unwrap_or(name);
         tempfile::Builder::new()
-            .prefix(&format!("{name}."))
+            .prefix(&format!("{hash}."))
             .rand_bytes(16)
+            .disable_cleanup(true)
             .make_in(&quarantine, |target| {
                 renameat_with(CWD, store.join(name), CWD, target, RenameFlags::NOREPLACE)
                     .map_err(io::Error::from)

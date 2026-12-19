@@ -160,7 +160,7 @@ fn remove_prefix(path: &Path) -> io::Result<()> {
     }
 }
 
-// Filesystems without reflinks, where unchanged files are linked.
+// Filesystems known to lack reflinks, where unchanged files must be linked.
 fn links_expected(path: &Path) -> bool {
     const EXT4: u64 = 0xEF53;
     const TMPFS: u64 = 0x0102_1994;
@@ -195,16 +195,15 @@ fn linked_prefixes_keep_their_object_and_damage_is_repaired()
         published.join("plain").metadata()?,
     );
     assert_eq!(fs::read(published.join("plain"))?, PLAIN);
-    if links_expected(parent) {
-        assert_eq!((source.dev(), source.ino()), (linked.dev(), linked.ino()));
-        assert_eq!(linked.nlink(), 2);
-    }
+    // Any filesystem without reflinks may link. These two always do.
+    let links = (source.dev(), source.ino()) == (linked.dev(), linked.ino());
+    assert!(links || !links_expected(parent));
+    assert_eq!(linked.nlink(), if links { 2 } else { 1 });
     // The rewritten file is the prefix's own.
     assert_eq!(published.join("self").metadata()?.nlink(), 1);
     assert_ne!(fs::read(published.join("self"))?, ROOT.as_bytes());
 
     // Nothing but the prefix's links retains the object.
-    let links = links_expected(parent);
     assert_eq!(gc(1)?, if links { 0 } else { 1 });
     if !links {
         return Ok(());

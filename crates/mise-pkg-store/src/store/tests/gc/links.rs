@@ -3,7 +3,7 @@
 //! through a prefix is detected and can be repaired.
 use super::*;
 use crate::gc::INTERRUPT;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // A directory object with an executable file and a symlink.
 fn package() -> Cache {
@@ -184,6 +184,29 @@ fn an_edit_through_a_linked_prefix_is_detected_and_repaired() -> io::Result<()> 
 }
 
 #[test]
+fn repair_keeps_a_damaged_file_object_in_quarantine() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = fixture();
+    let object = install(&registry, &cache);
+    let root = store.join(NAME);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o644))?;
+    fs::write(&root, b"edit")?;
+    assert!(registry.repair(&object)?);
+    let quarantine = store.join(".mise-pkg-roots-v1/quarantine-v1");
+    let kept: Vec<_> = fs::read_dir(&quarantine)?.collect::<io::Result<_>>()?;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read(kept[0].path())?, b"edit");
+    // The entry is named by hash part, within any name limit.
+    assert!(kept[0].file_name().len() <= 32 + 1 + 16);
+    install(&registry, &cache);
+    assert_eq!(fs::read(&root)?, b"data");
+    Ok(())
+}
+
+#[test]
 fn repair_waits_for_active_installs_and_requires_the_object() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");
@@ -292,6 +315,8 @@ fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> 
     registry.enable_links()?;
     let cache = package();
     let done = AtomicBool::new(false);
+    let failed = AtomicBool::new(false);
+    let passes = AtomicUsize::new(0);
     let prefixes = tmp.path().join("prefixes");
     fs::create_dir(&prefixes)?;
     std::thread::scope(|scope| -> io::Result<()> {
@@ -307,7 +332,18 @@ fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> 
                 registry.record_links(&[guard.root()])?;
                 let prefix = prefixes.join(round.to_string());
                 link(&store, &prefix)?;
+                let seen = passes.load(Ordering::SeqCst);
                 drop(guard);
+                // Wait for a full collection pass while only the prefix's
+                // links retain the object.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while passes.load(Ordering::SeqCst) == seen {
+                    if failed.load(Ordering::SeqCst) || std::time::Instant::now() > deadline {
+                        return Err(io::Error::other("no collection pass"));
+                    }
+                    std::thread::yield_now();
+                }
+                assert!(store.join(NAME).try_exists()?);
                 // Every other prefix is removed again, freeing its links.
                 if round % 2 == 0 {
                     fs::remove_dir_all(&prefix)?;
@@ -316,23 +352,30 @@ fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> 
             done.store(true, Ordering::SeqCst);
             Ok(())
         });
-        let collector = scope.spawn(|| -> io::Result<usize> {
+        let collector = scope.spawn(|| -> io::Result<()> {
             let registry = Registry::open(&store)?;
             let mut now = 1;
-            let mut passes = 0;
             while !done.load(Ordering::SeqCst) {
                 now += 1;
                 match reclaim(&registry, &cache, now) {
-                    Ok(_) => passes += 1,
+                    Ok(_) => {
+                        passes.fetch_add(1, Ordering::SeqCst);
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        failed.store(true, Ordering::SeqCst);
+                        return Err(e);
+                    }
                 }
             }
-            Ok(passes)
+            Ok(())
         });
-        installer.join().unwrap()?;
-        // Collection ran between installs, not only before or after them.
-        assert!(collector.join().unwrap()? > 0);
+        let installed = installer.join().unwrap();
+        done.store(true, Ordering::SeqCst);
+        collector.join().unwrap()?;
+        installed?;
+        // Collection ran after every round, not only before or after them.
+        assert!(passes.load(Ordering::SeqCst) >= 40);
         Ok(())
     })?;
     // The linked prefixes still read the store's bytes through its inode.
