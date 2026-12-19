@@ -21,7 +21,6 @@ use rustix::fs::{
     statat,
 };
 use rustix::io::Errno;
-use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -237,8 +236,10 @@ impl Registry {
     /// before the next GC pass, which otherwise reports it missing, and
     /// republish the prefixes that linked it: they still share the damaged
     /// inodes. Holds the exclusive store lock and returns WouldBlock while
-    /// installs or other GC work run. The quarantined tree is kept for
-    /// inspection and never read again.
+    /// installs or other GC work run, or while any lease is live, since its
+    /// holder may be using this object. The quarantined tree is kept for
+    /// inspection and never read again. Returns Unsupported, changing
+    /// nothing, on a store without [Self::enable_links].
     pub fn repair(&self, object: &Object) -> io::Result<bool> {
         let observation = self.observation()?;
         observation.repair(object)
@@ -246,36 +247,27 @@ impl Registry {
 }
 
 impl Observation<'_> {
-    // Whether a live lease, as the collector sees them, keeps this object.
-    // The closure comes from the recorded proofs' references, unsigned,
-    // since extra references only make this more cautious. A lease whose
-    // closure cannot be read counts as keeping everything.
-    fn leased(&self, object: &Object) -> io::Result<bool> {
-        let mut pending = Vec::new();
-        self.registry.check_roots(|path, kind| {
-            if kind == RootKind::Lease {
-                pending.push(path.to_owned());
-            }
+    // Whether any lease is live, as the collector sees them. Any consumer
+    // may be using any object: the closure an install relocates can
+    // differ from the one its proofs describe, so none is ruled out.
+    fn any_lease(&self) -> io::Result<bool> {
+        let mut leased = false;
+        self.registry.check_roots(|_, kind| {
+            leased |= kind == RootKind::Lease;
             Ok(None)
         })?;
-        let registry = self.registry.store.join(super::DIRECTORY);
-        let mut seen = HashSet::new();
-        while let Some(path) = pending.pop() {
-            if path == object.store_path {
-                return Ok(true);
-            }
-            if seen.insert(path.clone()) {
-                match inventory::references(&registry, &path)? {
-                    Some(references) => pending.extend(references),
-                    None => return Ok(true),
-                }
-            }
-        }
-        Ok(false)
+        Ok(leased)
     }
 
     fn repair(&self, object: &Object) -> io::Result<bool> {
         let store = &self.registry.store;
+        // Only a store that opted in may hold link records and quarantine.
+        if !self.registry.links_enabled()? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "repair needs a store with Registry::enable_links",
+            ));
+        }
         // Check the metadata before forming any path from it.
         identity(object)?;
         let name = name(object)?;
@@ -294,10 +286,10 @@ impl Observation<'_> {
             Err(e) => return Err(e),
         }
         // A consumer that holds a lease may be using the tree right now.
-        if self.leased(object)? {
+        if self.any_lease()? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "a live lease retains this object; retry after it is released",
+                "a lease is live in this store; retry repair after it is released",
             ));
         }
         let registry = store.join(super::DIRECTORY);

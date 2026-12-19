@@ -542,24 +542,44 @@ fn closure(registry: &Registry) -> (Cache, Vec<Object>) {
 }
 
 #[test]
-fn repair_waits_for_a_lease_on_the_object_or_a_dependent() -> io::Result<()> {
+fn repair_waits_for_any_live_lease() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
     let (_, objects) = closure(&registry);
     let (root, dep) = (&objects[0], &objects[1]);
-    let dep_root = store.join(&DEP[PREFIX.len()..]);
-    fs::set_permissions(&dep_root, fs::Permissions::from_mode(0o755))?;
-    for leased in [dep, root] {
+    let damaged = store.join(NAME);
+    fs::set_permissions(&damaged, fs::Permissions::from_mode(0o755))?;
+    // The object's own lease, and one on its dependency, whose closure
+    // never reaches it.
+    for leased in [root, dep] {
         let lease = registry.lease(leased)?;
-        let error = registry.repair(dep).unwrap_err();
+        let error = registry.repair(root).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert!(dep_root.try_exists()?);
+        assert!(damaged.try_exists()?);
         drop(lease);
     }
-    assert!(registry.repair(dep)?);
-    assert!(!dep_root.try_exists()?);
+    assert!(registry.repair(root)?);
+    assert!(!damaged.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn repair_changes_nothing_without_links() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    let root = store.join(NAME);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+    let error = registry.repair(&object).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert!(root.join("bin").try_exists()?);
+    let registry_dir = store.join(".mise-pkg-roots-v1");
+    assert!(!registry_dir.join("quarantine-v1").try_exists()?);
+    assert!(!registry_dir.join("links-v1").try_exists()?);
     Ok(())
 }
 

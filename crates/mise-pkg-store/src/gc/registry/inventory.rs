@@ -67,27 +67,6 @@ fn parse(record: &str, client: &Client, logical: &str) -> io::Result<Object> {
     Ok(object)
 }
 
-/// The references a recorded proof declares, without checking its
-/// signature. Only for decisions where extra references are harmless.
-/// None if the store has no proof for this path.
-pub(super) fn references(registry: &Path, path: &str) -> io::Result<Option<Vec<String>>> {
-    let text = match read_record(&registry.join(DIRECTORY).join(key(path)?)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let names = text
-        .lines()
-        .find_map(|line| line.strip_prefix("References:"))
-        .unwrap_or_default();
-    let references = names.split_ascii_whitespace();
-    Ok(Some(
-        references
-            .map(|name| format!("{}{name}", metadata::PREFIX))
-            .collect(),
-    ))
-}
-
 pub(super) fn authenticated(directory: &Path, client: &Client, path: &str) -> io::Result<Object> {
     parse(&read_record(&directory.join(key(path)?))?, client, path)
 }

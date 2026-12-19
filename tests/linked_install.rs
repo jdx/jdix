@@ -239,7 +239,7 @@ fn linked_prefixes_keep_their_object_and_damage_is_repaired()
 // Linking only saves space. When the registry cannot take the lease or
 // the records, the prefix is copied and the install still succeeds.
 #[test]
-fn an_unwritable_registry_falls_back_to_copies() -> Result<(), Box<dyn std::error::Error>> {
+fn an_unusable_registry_falls_back_to_copies() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::Builder::new()
         .prefix("p")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -253,18 +253,50 @@ fn an_unwritable_registry_falls_back_to_copies() -> Result<(), Box<dyn std::erro
     remove_prefix(&parent.join("warm"))?;
     let object = store.join(&ROOT["/nix/store/".len()..]).join("plain");
     let roots = store.join(".mise-pkg-roots-v1");
-    // Read-only link records, then a read-only registry for the lease.
-    for (name, directory) in [("a", roots.join("links-v1")), ("b", roots.clone())] {
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500))?;
+    let links = roots.join("links-v1");
+    let copied = |name: &str| -> Result<(), Box<dyn std::error::Error>> {
         let prefix = parent.join(name);
         fs::DirBuilder::new().mode(0o700).create(&prefix)?;
-        let result = install(&cache.client, ROOT, &store, &prefix, |key| cache.fetch(key));
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-        let report = result?;
+        let report = install(&cache.client, ROOT, &store, &prefix, |key| cache.fetch(key))?;
         let copy = report.objects[0].path.join("plain");
         assert_eq!(fs::read(&copy)?, PLAIN);
         assert_ne!(copy.metadata()?.ino(), object.metadata()?.ino());
         assert_eq!(object.metadata()?.nlink(), 1);
+        Ok(())
+    };
+
+    // This holds for root too, which ignores modes. The warm install left
+    // an idle lease record for the root. A directory in its place makes
+    // the next lease fail, while the store itself reads no lease records.
+    let mut squatted = Vec::new();
+    for entry in fs::read_dir(&roots)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .unwrap()
+            .as_encoded_bytes()
+            .starts_with(b"lease-")
+        {
+            fs::remove_file(&path)?;
+            fs::create_dir(&path)?;
+            squatted.push(path);
+        }
+    }
+    assert_eq!(squatted.len(), 1);
+    let result = copied("a");
+    fs::remove_dir(&squatted[0])?;
+    result?;
+
+    // Without root: read-only records, then a read-only registry that
+    // cannot take the lease.
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    for (name, directory) in [("b", links), ("c", roots)] {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500))?;
+        let result = copied(name);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+        result?;
     }
     Ok(())
 }
