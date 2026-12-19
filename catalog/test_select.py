@@ -2,8 +2,6 @@ import contextlib
 import io
 import json
 from pathlib import Path
-import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -76,13 +74,15 @@ class ShardTest(unittest.TestCase):
 
     def test_host_rows_counts_this_hosts_rows(self):
         rows = [row("a"), row("b", system="aarch64-darwin"), row("c", system="x86_64-darwin")]
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
-            json.dump(rows, file)
-            file.flush()
-            count = subprocess.check_output([sys.executable, "-B", "-m", "catalog.select", "host-rows",
-                                             file.name], text=True)
-        expected = sum(r["system"] == select.host_system() for r in rows)
-        self.assertEqual(int(count), expected)
+        for host, expected in (("x86_64-linux", 1), ("aarch64-darwin", 1), ("aarch64-linux", 0)):
+            stdout = io.StringIO()
+            with tempfile.NamedTemporaryFile("w", suffix=".json") as file, \
+                    patch("catalog.select.host_system", return_value=host), \
+                    contextlib.redirect_stdout(stdout):
+                json.dump(rows, file)
+                file.flush()
+                select.main(["host-rows", file.name])
+            self.assertEqual(int(stdout.getvalue()), expected)
 
     def test_host_rows_fails_on_an_unsupported_host(self):
         stderr = io.StringIO()
