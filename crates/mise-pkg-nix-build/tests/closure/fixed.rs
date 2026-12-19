@@ -532,13 +532,13 @@ fn a_local_mirrors_list_is_staged_with_the_sources() {
     let mut cache = FakeCache::new();
     populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
     let plan_with = |nar: &[u8], dirs: &Dirs| {
-        ClosurePlan::with_sources(
+        let sources = BTreeMap::from([(list.clone(), nar)]);
+        ClosurePlan::new(
             &closure,
             Some("out"),
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
-            &BTreeMap::from([(list.clone(), nar)]),
+            dirs.build_dirs(),
+            ClosureOptions::new().with_sources(&sources),
             |key| cache.fetch(key),
         )
     };
@@ -594,13 +594,13 @@ fn a_local_mirrors_list_is_staged_with_the_sources() {
     first["structuredAttrs"]["mirrorsListFile"] = json!(list_x);
     closure_x.sources.insert(list_x.clone());
     let dirs = Dirs::new();
-    let plan = ClosurePlan::with_sources(
+    let sources = BTreeMap::from([(list_x.clone(), executable.as_slice())]);
+    let plan = ClosurePlan::new(
         &closure_x,
         Some("out"),
         &cache.client(),
-        &dirs.store,
-        &dirs.builds,
-        &BTreeMap::from([(list_x.clone(), executable.as_slice())]),
+        dirs.build_dirs(),
+        ClosureOptions::new().with_sources(&sources),
         |key| cache.fetch(key),
     )
     .unwrap();

@@ -352,7 +352,7 @@ class NativeWorker(unittest.TestCase):
 
     def test_reject_other_sources_before_artifact_lookup(self):
         run = dict(id=42, path=native_plan.scheduled.WORKFLOW, head_branch="main", event="schedule",
-                   repository=dict(full_name="jdx/mise-pkg"), head_repository=dict(full_name="jdx/mise-pkg"),
+                   repository=dict(full_name="jdx/jdix"), head_repository=dict(full_name="jdx/jdix"),
                    conclusion="success", run_attempt=1)
         for change in [dict(head_branch="feature"), dict(run_attempt=2), dict(path="another.yml"),
                        dict(head_repository=dict(full_name="fork/mise-pkg")), dict(event="pull_request"),

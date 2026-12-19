@@ -236,3 +236,50 @@ fn keeps_the_original_entitlements() {
     let input = write(&dir.path().join("same"), "fixture", &consistent);
     assert!(binary::sign_in_place(&input, &mut same).unwrap());
 }
+
+// An image codesign must sign is compared only once its group is signed.
+// When a later sibling fails while the group is still being built, the
+// staged image's own mismatch, earlier in walk order, is still the one
+// reported.
+#[test]
+fn a_staged_mismatch_is_reported_before_a_later_one_in_its_group() {
+    let objects: [StoreObject; 2] = ['7', '8'].map(|id| StoreObject {
+        store_path: format!("/nix/store/{}-staged", id.to_string().repeat(32)),
+        nar_hash: format!("sha256:{}", "0".repeat(52)),
+    });
+    let [program, library] = &objects;
+    let source = private();
+    let rpath = format!("-Wl,-rpath,{}/lib", library.store_path);
+    let image = build(&source.path().join("build"), "image", &[&rpath]);
+    let tree = input(source.path(), program);
+    fs::create_dir_all(tree.join("bin")).unwrap();
+    fs::copy(&image, tree.join("bin/a")).unwrap();
+    std::os::unix::fs::symlink("a", tree.join("bin/c")).unwrap();
+    fs::remove_dir_all(source.path().join("build")).unwrap();
+    fs::write(input(source.path(), library), b"inert").unwrap();
+    let prefix = private();
+    let report = relocate(source.path(), prefix.path(), prefix.path(), &objects).unwrap();
+    if !super::existing::supports_reuse(prefix.path()) {
+        return;
+    }
+    let bin = report.objects[0].path.join("bin");
+    let mode =
+        |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    mode(&bin, 0o755);
+    // The image keeps its size, with its last byte changed.
+    let a = bin.join("a");
+    mode(&a, 0o755);
+    let mut bytes = fs::read(&a).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&a, &bytes).unwrap();
+    mode(&a, 0o555);
+    // The link, later in walk order, points elsewhere.
+    fs::remove_file(bin.join("c")).unwrap();
+    std::os::unix::fs::symlink("b", bin.join("c")).unwrap();
+    mode(&bin, 0o555);
+    binary::CODESIGN_RUNS.set(0);
+    let _codesign = binary::force_codesign();
+    let error = crate::verify_relocated(source.path(), prefix.path(), &objects).unwrap_err();
+    assert!(error.to_string().ends_with("bin/a"), "{error}");
+    assert!(binary::CODESIGN_RUNS.get() > 0, "the image was not staged");
+}

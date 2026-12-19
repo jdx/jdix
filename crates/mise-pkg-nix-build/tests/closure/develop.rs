@@ -271,8 +271,8 @@ fn plan_shell(
     ClosurePlan::for_dev_shell(
         shell,
         &cache.client(),
-        (&dirs.store, &dirs.builds),
-        &BTreeMap::new(),
+        dirs.build_dirs(),
+        ClosureOptions::new(),
         |key| cache.fetch(key),
     )
 }
@@ -482,9 +482,13 @@ fn a_recorded_shell_fetches_an_uncached_input_then_restores_offline() {
     let client = cache.client();
     let dirs = Dirs::new();
     let planned = root
-        .plan_dev_shell_recorded(&shell, &client, (&dirs.store, &dirs.builds), |key| {
-            cache.fetch(key)
-        })
+        .plan_dev_shell_recorded(
+            &shell,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
         .unwrap();
     assert_eq!(planned.plan().fetches(), [SRC_DRV]);
     assert!(planned.plan().builds().is_empty());
@@ -499,7 +503,7 @@ fn a_recorded_shell_fetches_an_uncached_input_then_restores_offline() {
     let pin = receipt.publish(&path).unwrap();
     let receipt = mise_pkg_nix_build::LocalBuildReceipt::open(&path, pin).unwrap();
     let restore = |shell: &FlakeClosure| {
-        receipt.restore_dev_shell(&root, shell, &client, (&dirs.store, &dirs.builds))
+        receipt.restore_dev_shell(&root, shell, &client, dirs.build_dirs(), PlanOptions::new())
     };
     restore(&shell).unwrap();
     // A shell receipt is bound to its derivation and is not a package.
@@ -508,7 +512,14 @@ fn a_recorded_shell_fetches_an_uncached_input_then_restores_offline() {
     assert!(restore(&changed).is_err());
     assert!(
         receipt
-            .restore_package(&root, (&shell, "out"), &client, (&dirs.store, &dirs.builds))
+            .restore_package(
+                &root,
+                &shell,
+                "out",
+                &client,
+                dirs.build_dirs(),
+                PlanOptions::new(),
+            )
             .is_err()
     );
     // A damaged download fails closed instead of fetching again.
@@ -565,15 +576,27 @@ fn a_shell_builds_an_uncached_input_in_the_sandbox_and_replays_it() {
     let dirs = Dirs::new();
     let client = cache.client();
     let planned = root
-        .plan_dev_shell_recorded(&shell, &client, (&dirs.store, &dirs.builds), |key| {
-            cache.fetch(key)
-        })
+        .plan_dev_shell_recorded(
+            &shell,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
         .unwrap();
     assert_eq!(planned.plan().builds(), [TOOL_DRV]);
     let (_, receipt) = planned
         .realize_dev_shell_trusted_with_downloads(&shell, no_upstream)
         .unwrap();
-    let restore = || receipt.restore_dev_shell(&root, &shell, &client, (&dirs.store, &dirs.builds));
+    let restore = || {
+        receipt.restore_dev_shell(
+            &root,
+            &shell,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+        )
+    };
     restore().unwrap();
     let local = dirs
         .builds

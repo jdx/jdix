@@ -1,7 +1,11 @@
 //! Shared contracts for native packages. Providers own version matching and solving.
 
+mod env_code;
 mod policy;
 
+pub use env_code::{
+    CODE_BEARING, CODE_BEARING_PREFIXES, DATA_EXCEPTIONS, EnvPolicy, is_code_bearing,
+};
 pub use policy::{GroupPolicy, SelectionReason};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

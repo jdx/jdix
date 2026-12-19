@@ -1,26 +1,64 @@
-# mise-pkg
+# jdix
 
-A native package manager for [mise](https://mise.jdx.dev), in early development.
+A ground-up, clean-room MIT reimplementation of [Nix](https://nixos.org/) in Rust — evaluator, store, binary relocator, and sandboxed builder. No daemon, no root, no `/nix`, and no Nix installation required.
 
-Use `mise-pkg catalog --help` in a development build to inspect the signed
-[index publication commands](catalog/README.md). The release workflow and
-the index update schedule are independent.
+`jdix` is in early, pre-1.0 development. It powers [mise](https://mise.jdx.dev)'s native Nix (as well as Conda and Homebrew) package engine through the `mise-pkg` workspace crates, alongside a standalone `jdix` CLI in active development.
 
-On Linux and macOS, `mise_pkg::nix::install` installs an independently pinned
-Nix output from a binary cache without a system Nix installation. It verifies
-the closure, keeps the original objects in a private store and publishes a
-relocated copy in a single rename. The installer does not run package code.
+## Goals & Design
 
-For example, use a trusted local cache and the pinned jq output for x86-64 Linux.
-Reserve an empty, short, stable directory with mode `0700` for the prefix.
-The store and prefix must have separate canonical paths under trusted parents.
-Keep exclusive access to both paths during installation. Use a user-owned
-prefix parent without group or world write access. The prefix filesystem
-must support directory locks, user extended attributes and exclusive rename
-(no replacement of an existing destination). Reserve names starting with
-`@` or `.mise-pkg-install-` for staging. A one-byte prefix uses the single
-`@` slot, so install one such prefix at a time per parent. After interruption,
-retry with the same empty prefix.
+- **Clean-room MIT Rust:** Reimplemented from published formats and black-box differential tests against upstream Nix 2.36. No Nix, Lix, GPL, or LGPL code or dependencies, and `unsafe_code = "forbid"` across the workspace.
+- **Rootless by default:** Installs verified closures into a private store under `$HOME` with fixed-width binary relocation (ELF, Mach-O with in-place ad-hoc signing on macOS, `ar` archives, CPython bytecode, zsh wordcode, terminfo) and hard-link / reflink deduplication.
+- **Opt-in `/nix/store` for zero-relocation speed:** Users who want binaries to run verbatim at their original `/nix/store` paths can opt into a single-user store (including FileVault-encrypted APFS volumes on macOS) via interactive `setup`, `status`, and `teardown` commands — no daemon, and never touching an existing Nix installation.
+- **Authenticated substitution & sandboxed local builds:** Verifies Ed25519 `cache.nixos.org` signatures and NAR hashes before extraction, and builds cache misses locally in isolated sandboxes (Bubblewrap on Linux, Seatbelt on macOS) with fixed-output derivations, multiple outputs, `__structuredAttrs`, and import-from-derivation.
+- **Fail closed:** Signature or hash verification failures, network errors, and lock mismatches stop immediately. Never modifies user profiles or project checkouts, and never executes package code or shell hooks during discovery or activation.
+- **Optional signed catalog:** A bucketed, content-addressed package index under a single Ed25519-signed snapshot with rollback floors and provable absence ([catalog/README.md](https://github.com/jdx/jdix/blob/main/catalog/README.md)). Native Nix evaluation works without it when an entry is missing or the catalog is unreachable.
+
+## Standalone `jdix` CLI (in progress)
+
+A standalone `jdix` binary is being built on top of the workspace libraries with two faces in one binary:
+
+- **Native `jdix` CLI** (aligned with `mise`, mirrored 1:1 under `mise nix <cmd>`): `jdix dev`, `x`, `run`, `env`, `build`, `eval`, `info`, `ls`, `lock`, `update`, `prefetch`, `store setup|status|teardown|gc|info`, `trust`, and `doctor`, backed by `jdix.toml` / `config.toml` + `nix.conf` and one shared persistent trust store.
+- **Strict Nix 2.36.x compatibility shim** (`argv[0] == "nix"` via an opt-in symlink, or `jdix nix <args...>`): drop-in compatibility for `direnv`, `devenv`, Makefiles, and CI scripts (`build`, `run`, `shell`, `develop`, `print-dev-env`, `flake metadata|show|lock|update|prefetch`, `eval`, `path-info`, `store gc`, `profile wipe-history`).
+
+The crate names `jdix`, `mise-pkg-flake`, and `mise-pkg-http` are reserved on crates.io; the existing library crates currently keep their `mise-pkg-*` names while the `mise` integration and CLI stabilize.
+
+## Compatibility & Parity
+
+Real-project compatibility is tracked continuously against official Nix 2.36 over 106 frozen, unchanged developer flakes (Rust, Go, Python, Haskell, C/C++, Zig, Node, Nix tooling, and more — covering `crane`, `naersk`, `rust-overlay`, `gomod2nix`, `uv2nix`, `poetry2nix`, `flake-parts`, `devenv`, and `mkShell`):
+
+- Harness & methodology: [crates/mise-pkg-nix-build/tests/real-flakes/README.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/README.md)
+- Linux (`x86_64-linux`) scoreboard: [SCOREBOARD.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/SCOREBOARD.md)
+- macOS (`aarch64-darwin`) scoreboard: [SCOREBOARD-darwin.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/SCOREBOARD-darwin.md)
+- Differential evaluator & runtime probes: [crates/mise-pkg-nix-runtime/tests/differential/README.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-runtime/tests/differential/README.md)
+
+Every selection evaluated natively is checked for exact `.drv` closure and output-path equality against upstream Nix, with zero derivation mismatches recorded in [regressions.tsv](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/regressions.tsv).
+
+## Workspace Architecture
+
+| Crate | Role |
+|---|---|
+| `mise-pkg` (root) | Public Rust library API (`nix` installation, `group` locking/installation, `narinfo_path`) |
+| `mise-pkg-core` | Shared package request, selection, lock, and group types |
+| `mise-pkg-nix-eval` | Native lazy Nix language evaluator: builtins, overlays, flakes, lock graphs, fetchers, IFD, nixpkgs |
+| `mise-pkg-nix-build` | Derivation planning, sandboxed local builds (Bubblewrap / Seatbelt), fixed outputs, multiple outputs, `__structuredAttrs`, dev shells ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/README.md)) |
+| `mise-pkg-nix-runtime` | Flake evaluation with an explicitly trusted Nix executable, plus differential & parity tests ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-runtime/tests/differential/README.md)) |
+| `mise-pkg-store` | Binary-cache substitution & NAR verification, private rootless store, opt-in single-user `/nix/store`, deduplication, live roots, safe GC |
+| `mise-pkg-relocate` | Fixed-width store-path rewriting for binaries/scripts/bytecode, with in-place ad-hoc Mach-O signing on macOS |
+| `mise-pkg-env` | Dev-shell and library environment assembly (`pkg-config`, CMake, runtime paths) |
+| `mise-pkg-index` | Signed bucketed client feed, rollback floors, and offline verification ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-index/README.md)) |
+| `mise-pkg-catalog` | Catalog staging, verification, and promotion protocol ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-catalog/README.md)) |
+| `mise-pkg-conda` | Conda native package provider for `mise` |
+| `mise-pkg-brew` | Homebrew native package provider for `mise` |
+| `mise-pkg-compat` | Local compatibility probes for staged package trees ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-compat/README.md)) |
+| `mise-pkg-cli` | Internal maintainer CLI (`mise-pkg`, built with `usage-rs`) for catalog and system-store management |
+
+## Using the Rust Library (`mise-pkg`)
+
+### Rootless Nix installation
+
+On Linux and macOS, `mise_pkg::nix::install` installs an independently pinned Nix output from a binary cache without a system Nix installation. It verifies the closure, keeps the original objects in a private store, and publishes a relocated copy in a single rename without running package code.
+
+Reserve an empty, short, stable directory with mode `0700` for the prefix, disjoint from the store under trusted user-owned parents (without group or world write access). The prefix filesystem must support directory locks, user extended attributes, and exclusive rename. Names starting with `@` or `.mise-pkg-install-` are reserved for staging.
 
 ```rust,no_run
 # #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -39,133 +77,7 @@ let jq = report.objects[0].path.join("bin/jq");
 # fn main() {}
 ```
 
-The caller authenticates the mapping from a package to its store path. Cache
-signatures authenticate the objects. Keep the installation report local
-because its paths and digests describe the transformed files.
-
-### Opt-in system store
-
-Rootless relocation stays the default: it needs no root, daemon or `/nix`.
-A user who prefers speed can instead give mise-pkg a `/nix/store` of their
-own. Objects then install and run at their original store paths, with no
-relocation, no rewritten bytes and no re-signed Mach-O binaries. It is a
-single-user store with no daemon, and nothing selects it on its own. A
-caller opts in explicitly: package installs call
-`mise_pkg::nix::install_in_system_store` instead of `install`, which still
-refuses `/nix`, and `ClosurePlan` and the other build APIs take `/nix/store`
-as their store directory.
-
-- `mise_pkg::nix::install_in_system_store` installs a catalog output and its
-  closure verbatim, verified against the signed NAR hashes.
-- A `ClosurePlan` whose store is `/nix/store` publishes the outputs it builds
-  or fetches there too, checked against the NAR hash of the audited output.
-  `ClosurePlan::execute_in_system_store_trusted` and
-  `LocalPackage::in_system_store` report the closure in place instead of
-  relocating it. On macOS, `DevShellPlan::run_in_system_store_trusted` runs a
-  dev shell over its inputs in place. Linux dev shells already see their
-  inputs at their original paths. macOS builds still run in a relocated
-  copy of their inputs under Seatbelt, and their outputs are restored to
-  their original paths before publication.
-- Links, leases and GC planning use the same registry as in a private store.
-  Offline reclaim authenticates every store entry from its recorded signed
-  narinfo, so it stops, deleting nothing, once the store holds an entry
-  without one, such as a local build output. `Registry::install` does not
-  install into the system store yet.
-
-`mise_pkg_store::system::SystemStore::open` accepts `/nix/store` only if
-mise-pkg set it up for the current user: a real directory owned by the user
-with mode 0700, under a `/nix` that only root or the user can change, next
-to the `/nix/.mise-pkg-store` marker that names the user. It refuses any sign
-of a Nix installation, such as `/nix/var/nix/db`, a daemon socket or a
-`nix-daemon` launchd or systemd service. Every installer in mise-pkg-store
-and mise-pkg-nix-build runs this check before writing to a store under
-`/nix`, so mise-pkg never writes into or takes over a store that Nix manages.
-
-Setup needs root once. `mise_pkg_store::system::plan(Action::Setup)` and
-`plan(Action::Teardown)` only inspect the host and return an ordered list of
-steps. Each step is one root command, a program with literal arguments and
-optional standard input and no shell, plus a check of whether it is already
-done. Show the plan, ask the user, and only after they agree run it with
-`Plan::run(&mut Sudo)`. That runs each pending step as one `sudo`
-invocation, checks its result, and stops at the first failure. Running a
-plan again skips what is done, so an interrupted setup or teardown just
-needs another run. `system::status()` reports whether the store is healthy,
-absent, partly set up (after an interruption, before a needed reboot, or
-after a macOS update reset part of it), broken, or refused because `/nix`
-belongs to Nix or to someone else. The internal CLI does exactly that:
-
-```sh
-mise-pkg store system setup --dry-run   # prints the plan and changes nothing
-mise-pkg store system setup             # prints the plan, asks, then runs it with sudo
-mise-pkg store system status
-mise-pkg store system teardown          # deletes the store and reverses each step
-```
-
-Without a terminal to ask on, setup and teardown refuse unless given
-`--yes`.
-
-On Linux, setup creates `/nix` owned by root, the marker, and `/nix/store`
-owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
-
-1. adds `LABEL=mise-pkg-nix /nix apfs rw,nobrowse` to `/etc/fstab`, so the
-   volume mounts at `/nix` at boot and stays hidden from the Finder. This
-   entry comes first and goes last, so it attributes every other change to
-   mise-pkg;
-2. adds `nix` to `/etc/synthetic.conf` (see `man synthetic.conf`) and runs
-   `apfs.util -t` to create the `/nix` mount point. If macOS cannot create it
-   without a reboot, setup stops there and asks for one, and running it
-   again afterwards finishes;
-3. adds the case-sensitive APFS volume `mise-pkg-nix` to the boot volume's
-   container, mounts it at `/nix`, and enables ownership on it;
-4. turns off Spotlight indexing with `mdutil -i off` and
-   `/nix/.metadata_never_index`;
-5. makes `/nix` root's, writes the marker and creates `/nix/store` for the
-   user.
-
-Teardown deletes only what that entry or the marker attributes to mise-pkg:
-the `mise-pkg-nix` volume, the `nix` line in `/etc/synthetic.conf` and then
-the fstab entry, leaving other entries alone. Setup adds the `nix` line
-only if it is missing when that step runs, and then writes a comment in
-fstab saying it did. Teardown removes the line only if that comment is
-there, so a `nix` line that someone else added stays. The empty `/nix` mount point disappears at the next reboot.
-
-With FileVault on, setup creates the volume encrypted, so the store stays
-inside FileVault's protection:
-
-- It stores a random 256-bit passphrase in the System keychain as
-  `dev.jdx.mise-pkg.nix-volume`, readable without a prompt only by
-  `/usr/sbin/diskutil` and `/usr/bin/security`. The passphrase reaches those
-  commands through standard input. No plan, command line or message shows it.
-- It creates the volume with that passphrase, then installs the LaunchDaemon
-  `dev.jdx.mise-pkg.nix-volume` (root:wheel, 0644). At boot, before login,
-  the daemon runs one fixed command: if `diskutil info` reports the volume
-  locked, it pipes the passphrase from the keychain to
-  `diskutil apfs unlockVolume <uuid> -stdinpassphrase`, which also mounts
-  it at `/nix`. If it reports it unlocked, it does nothing. While the volume
-  cannot be inspected or unlocked yet, it retries for up to a minute, then
-  fails, and status reports the volume locked. Only the volume's validated
-  UUID varies.
-- Status reports a locked volume, and reports the store broken when the plist
-  or anything the daemon runs or reads could be changed by someone but root.
-  Teardown removes the daemon, then the volume, then the keychain item.
-
-The tradeoff: root, and so any administrator of the Mac through `sudo`, can
-read the passphrase and unlock the store. At rest the store is as protected
-as the System keychain, which FileVault encrypts. It is not protected from
-the Mac's administrators. There is no unencrypted option while FileVault is
-on. When `fdesetup isactive` gives no answer, setup creates no volume.
-
-A volume that setup created is still checked and repaired. Setup refuses a
-`mise-pkg-nix` volume that neither its fstab entry nor its marker attributes
-to it, rather than adopting it, and an encrypted one whose passphrase is not
-in the keychain.
-
-Before each step, running a plan inspects the host and plans again. It stops
-without running anything more if an earlier step was undone or the step's
-command is no longer the one shown, as when someone edited `/etc/fstab`
-since. Run the command again to review the new plan.
-
-To derive just the cache metadata key for an output, use `narinfo_path`.
+The caller authenticates the mapping from a package to its `root` store path (supplying `root` from a trusted source such as the signed catalog or a verified lock); cache signatures authenticate only the store objects and their closure. Keep the installation report local because its paths and digests describe the transformed files. To derive just the cache metadata key for an output, use `narinfo_path`:
 
 ```rust
 let path = "/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin";
@@ -173,11 +85,40 @@ let key = mise_pkg::narinfo_path(path).unwrap();
 assert_eq!(key, "m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo");
 ```
 
-To install a whole package group with one provider, configure the trusted
-sources you support in `mise_pkg::group::Sources`, call `group::lock` with a
-`GroupPolicy` and any saved `GroupLock`, then pass the selected lock to
-`group::install`. Locking replays a compatible lock after verifying its pins.
-Otherwise it tries each preferred provider in order, skipping providers that
-are unconfigured or cannot solve the group. Verification and installation
-failures stop immediately. Installation returns a `PackageEnvironment` for the
-activation and build-flag helpers in `mise-pkg-env`.
+### Opt-in `/nix/store`
+
+Rootless relocation is the default. A user who wants zero-relocation performance can opt into a single-user `/nix/store` managed without a daemon:
+
+- `mise_pkg::nix::install_in_system_store` installs verified outputs verbatim at their `/nix/store` paths, with no rewritten bytes and no Mach-O re-signing.
+- `ClosurePlan::execute_in_system_store_trusted`, `LocalPackage::in_system_store`, and (on macOS) `DevShellPlan::run_in_system_store_trusted` operate directly against `/nix/store`.
+- `mise_pkg_store::system::SystemStore::open` verifies ownership, mode `0700`, and the `/nix/.mise-pkg-store` user marker, and refuses any sign of an existing Nix installation (`/nix/var/nix/db`, daemon socket, or `nix-daemon` service).
+
+One-time setup inspects the host and builds an explicit plan of `sudo` commands (no shell) that the caller displays and confirms before running:
+
+```sh
+mise-pkg store system setup --dry-run   # print the plan without making changes
+mise-pkg store system setup             # review, confirm, and run via sudo
+mise-pkg store system status
+mise-pkg store system teardown          # remove the store and undo setup
+```
+
+On Linux, setup creates `/nix`, the user marker, `/nix/store`, and its fingerprint state directory `/nix/.mise-pkg-state-store` (`0700`). On macOS, setup adds a case-sensitive APFS volume (`mise-pkg-nix`) mounted at `/nix` via `/etc/synthetic.conf` and `/etc/fstab` with Spotlight disabled (also creating `/nix/store` and `/nix/.mise-pkg-state-store`); when FileVault is enabled, setup creates the volume encrypted with a random 256-bit passphrase stored in `/Library/Keychains/System.keychain` (scoped to `diskutil` and `security`) and installs the `dev.jdx.mise-pkg.nix-volume` LaunchDaemon to unlock it at boot. Teardown reverses only what setup attributed to itself.
+
+### Multi-provider package groups & signed catalog
+
+- **Package groups (`mise_pkg::group`):** Configure trusted sources in `group::Sources`, resolve and lock a group with `group::lock` (`GroupPolicy` + optional `GroupLock`), and install with `group::install`. Supported providers include Nix, Conda, and Homebrew; `group::install` returns `Result<Installed, Error>`, with `Installed.environment` providing the `PackageEnvironment` for `mise-pkg-env`.
+- **Signed catalog (`mise-pkg catalog --help`):** See [catalog/README.md](https://github.com/jdx/jdix/blob/main/catalog/README.md) for automated discovery, rehearsal, verification, and R2 publication.
+
+## Development
+
+CI runs on Buildkite through `mise` tasks. Run the full suite locally:
+
+```sh
+mise run ci          # fmt, clippy (-D warnings), cargo-deny, workspace & bats tests, packaging check
+mise run advisories  # RustSec audit across workspace and fuzz/
+mise run render      # regenerate mise-pkg.usage.kdl after CLI changes
+```
+
+## License
+
+MIT — see [LICENSE](https://github.com/jdx/jdix/blob/main/LICENSE). All implementations are written clean-room from published formats and black-box behavioral tests; GPL and LGPL code and dependencies are prohibited and enforced with `cargo-deny`.

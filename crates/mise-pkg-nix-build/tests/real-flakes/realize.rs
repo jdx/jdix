@@ -6,8 +6,8 @@
 //! fails closed on any key the mirror lacks.
 use super::{DirCache, git_snapshot, hex, installable, offline};
 use mise_pkg_nix_build::{
-    BuildError, ClosurePlan, LocalBuildReceipt, LocalFlake, LockedFetchPolicy, LockedFetches,
-    Request,
+    BuildDirs, BuildError, ClosurePlan, LocalBuildReceipt, LocalFlake, LockedFetchPolicy,
+    LockedFetches, PlanOptions, Request,
 };
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::Client;
@@ -162,9 +162,14 @@ fn cold(
     let prefix = private_dir(&work.join("c")).map_err(|e| (json!({}), e.into()))?;
     let start = Instant::now();
     let plan = root
-        .plan_recorded_with_fetches(package, &client, (&store, &builds), fetches, |key| {
-            mirror.cache(key)
-        })
+        .plan_recorded(
+            package.0,
+            package.1,
+            &client,
+            BuildDirs::new(&store, &builds),
+            PlanOptions::new().with_fetches(fetches),
+            |key| mirror.cache(key),
+        )
         .map_err(|e| (json!({"plan_seconds": start.elapsed().as_secs_f64()}), e))?;
     let plan_seconds = start.elapsed().as_secs_f64();
     let summary = plan_json(plan.plan());
@@ -219,7 +224,14 @@ fn warm(
         .map_err(|e| (json!({}), e.into()))?;
     let start = Instant::now();
     receipt
-        .restore_package_with_fetches(root, package, &client, (&store, &builds), fetches)
+        .restore_package(
+            root,
+            package.0,
+            package.1,
+            &client,
+            BuildDirs::new(&store, &builds),
+            PlanOptions::new().with_fetches(fetches),
+        )
         .map_err(|e| (json!({"seconds": start.elapsed().as_secs_f64()}), e))?;
     let installed = cold["package_path"].as_str().map(Path::new);
     if !installed.is_some_and(Path::exists) {
