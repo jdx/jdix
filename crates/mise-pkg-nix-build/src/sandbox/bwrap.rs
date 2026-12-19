@@ -596,10 +596,11 @@ impl StorePlan {
             Some(Workspace::Snapshot(source)) if source.entries().nth(512 + 1).is_some() => {
                 lower = Some(snapshot::overlay(source, &mut sandbox)?);
             }
+            // A small snapshot passes --perms inside its --args blob.
             Some(Workspace::Snapshot(source)) => {
-                if snapshot::mount(source, self.build_files.len(), &mut sandbox, &mut mappings)? {
-                    hidden = &["--perms"];
-                }
+                let perms =
+                    snapshot::mount(source, self.build_files.len(), &mut sandbox, &mut mappings)?;
+                hidden = if perms { &["--perms"] } else { &[] };
             }
             None => {}
         }
