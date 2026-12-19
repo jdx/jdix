@@ -113,8 +113,8 @@ pub const CODE_BEARING: &[&str] = &[
     "JDK_JAVA_OPTIONS",
     "DOTNET_STARTUP_HOOKS",
     "DOTNET_ROOT",
-    // The 32-bit runtime root on 64-bit Windows.
-    "DOTNET_ROOT(x86)",
+    // `DOTNET_ROOT(x86)`, the 32-bit runtime root on 64-bit Windows.
+    "DOTNET_ROOT(X86)",
     "LUA_INIT",
     "R_ENVIRON",
     "R_ENVIRON_USER",
@@ -240,6 +240,17 @@ impl EnvPolicy<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lists_are_uppercase() {
+        for name in CODE_BEARING
+            .iter()
+            .chain(CODE_BEARING_PREFIXES)
+            .chain(DATA_EXCEPTIONS)
+        {
+            assert_eq!(*name, name.to_ascii_uppercase());
+        }
+    }
 
     #[test]
     fn startup_code_loaders_and_commands_are_code() {
