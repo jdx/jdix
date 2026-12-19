@@ -58,7 +58,19 @@ fn expression(cmd: &Eval, environment: Option<&BTreeMap<String, String>>) -> Res
     expression.attribute = cmd.installable.as_deref().unwrap_or("");
     expression.apply = cmd.apply.as_deref();
     expression.environment = environment;
-    Ok(CompatibilityTarget::Nix2_36.evaluate_printed(&expression)?)
+    match CompatibilityTarget::Nix2_36.evaluate_printed(&expression) {
+        // The evaluator gets the file's text, not its directory.
+        Err(err)
+            if cmd.file.is_some()
+                && matches!(err.root(), mise_pkg_nix_eval::Error::InvalidSourcePath) =>
+        {
+            Err(Error::Unsupported(
+                "paths relative to an 'eval --file' file yet: jdix reads only the file itself"
+                    .into(),
+            ))
+        }
+        printed => Ok(printed?),
+    }
 }
 
 fn attribute(

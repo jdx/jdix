@@ -330,6 +330,13 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         return Err(Error::Usage("no subcommand specified".into()));
     }
     let cli = parse(&split.words)?;
+    // Only `eval` passes the environment to the evaluator. Elsewhere
+    // `builtins.getEnv` would read "" without saying so.
+    if split.globals.impure && !matches!(cli.command, Command::Eval(_)) {
+        return Err(Error::Unsupported(
+            "'--impure' outside 'eval' yet: other commands always evaluate purely".into(),
+        ));
+    }
     let config = config::Config::load(&split.globals)?;
     let ctx = Context {
         globals: split.globals,

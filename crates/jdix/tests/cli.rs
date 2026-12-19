@@ -69,6 +69,12 @@ fn usage_errors() {
         1,
         "error: unrecognised flag '--frobnicate'\nTry 'nix --help' for more information.\n",
     );
+    let out = fx.shim().args(["build", "--impure", "."]).output().unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: jdix does not support '--impure' outside 'eval' yet: other commands always evaluate purely\n",
+    );
     let out = fx.shim().arg("frobnicate").output().unwrap();
     assert_failure(
         &out,
@@ -94,6 +100,22 @@ fn eval_values() {
         "{\"a\":1,\"b\":[true,null,\"x\"]}\n"
     );
     assert_eq!(eval(&["--expr", "1 + 1"]), "2\n");
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("plain.nix"), "{ a = 1; }").unwrap();
+    fs::write(dir.path().join("main.nix"), "import ./plain.nix").unwrap();
+    let file = |name: &str| dir.path().join(name).display().to_string();
+    assert_eq!(eval(&["-f", &file("plain.nix"), "a"]), "1\n");
+    let out = fx
+        .shim()
+        .args(["eval", "-f", &file("main.nix")])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: jdix does not support paths relative to an 'eval --file' file yet: \
+         jdix reads only the file itself\n",
+    );
     let drv = eval(&["--raw", ".#hello.drvPath"]);
     assert!(
         drv.starts_with("/nix/store/") && drv.ends_with(".drv"),
