@@ -124,6 +124,7 @@ def nix_setup(data, system):
     nix = run.Nix(data, system)
     dirs = run.Dirs(data, PID, nix.ifd)
     # Sweeps with different results names share this store. Seed one at a time.
+    (data / "work").mkdir(parents=True, exist_ok=True)
     with open(data / "work" / f"{PID}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         dirs.make()
