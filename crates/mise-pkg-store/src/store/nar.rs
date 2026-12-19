@@ -40,6 +40,11 @@ fn verbatim(target: &Path) -> io::Result<PathBuf> {
     Ok(target.to_owned())
 }
 
+/// Starts a relative link that the NAR spells with exactly enough parents to
+/// reach the store directory. It resolves the same, and an absolute link's
+/// private form starts with `../` instead.
+const SIBLING: &str = "./";
+
 pub(super) struct Links<'a> {
     pub store: &'a Path,
     pub dependencies: HashSet<&'a str>,
@@ -94,12 +99,29 @@ impl Links<'_> {
             self.check_dependency(path)?;
             return Ok(format!("{}{path}", "../".repeat(depth)).into());
         }
-        nar::check_link(target.as_os_str().as_bytes(), depth)?;
+        let raw = target.as_os_str().as_bytes();
+        if let Some(offset) = nar::sibling(raw, depth) {
+            self.check_sibling(&raw[offset..])?;
+            let mut local = std::ffi::OsString::from(SIBLING);
+            local.push(target);
+            return Ok(local.into());
+        }
+        nar::check_link(raw, depth)?;
         Ok(target.to_owned())
     }
 
+    /// A relative link into another object is as safe as the absolute link
+    /// to the same file, so it gets the same check. On disk it is spelled
+    /// [SIBLING] followed by its target, which keeps it apart from an
+    /// absolute link's exact `../` form when encoding the object again.
+    fn check_sibling(&self, path: &[u8]) -> io::Result<()> {
+        let path = std::str::from_utf8(path).map_err(|_| invalid("invalid sibling symlink"))?;
+        self.check_dependency(path)
+    }
+
     // Exactly depth parents reaches the private store. Ordinary relative
-    // links permit at most depth - 1, so these representations are disjoint.
+    // links permit at most depth - 1, and links into another object start
+    // with [SIBLING], so these representations are disjoint.
     fn upstream(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
         if self.verbatim {
             return verbatim(target);
@@ -112,7 +134,14 @@ impl Links<'_> {
             self.check_dependency(path)?;
             return Ok(format!("{PREFIX}{path}").into());
         }
-        nar::check_link(target.as_os_str().as_bytes(), depth)?;
+        let raw = target.as_os_str().as_bytes();
+        if let Some(signed) = raw.strip_prefix(SIBLING.as_bytes())
+            && let Some(offset) = nar::sibling(signed, depth)
+        {
+            self.check_sibling(&signed[offset..])?;
+            return Ok(Path::new(OsStr::from_bytes(signed)).to_owned());
+        }
+        nar::check_link(raw, depth)?;
         Ok(target.to_owned())
     }
 }

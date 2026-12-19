@@ -87,8 +87,9 @@ fn only_references_to_no_object_of_the_closure_dangle() {
     assert!(paths.rewrite(&mut text).unwrap());
     assert!(text.starts_with(b"/home/user/.p/_"));
     assert_eq!(paths.dangling(), BTreeSet::from([HELLO.to_owned()]));
-    // A path that shares an object's hash names that object to Nix.
-    let mut renamed = format!("{}-extra", objects[0].store_path).into_bytes();
+    // A path that shares an object's hash names that object to Nix. Unless
+    // it continues that object's path, it names nothing relocation maps.
+    let mut renamed = format!("{}-extra", &objects[0].store_path[..43]).into_bytes();
     assert_eq!(
         paths.rewrite(&mut renamed).unwrap_err().kind(),
         ErrorKind::InvalidData

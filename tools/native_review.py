@@ -33,7 +33,7 @@ def observed(work, documents, now):
     system = work["system"]
     require(system in discover.SYSTEMS and work["approved"] is False, "unexpected worker")
     require(policy["system"] == system and policy["budget"] == work["budget"] == native_worker.BUDGET
-            and policy["workers"] == native_worker.WORKERS and policy["timeout"] == native_worker.TIMEOUT
+            and policy["workers"] == native_worker.WORKERS and policy["timeout"] == native_worker.POLICY_TIMEOUT
             and policy["fetcher"] == native.sha(native_worker.FETCHER.read_bytes())
             and policy["runner"] == native.sha(Path(native_worker.__file__).read_bytes())
             and (system != "aarch64-darwin" or policy["sandbox"] == native.sha(native_worker.PROFILE.read_bytes())),
@@ -48,7 +48,11 @@ def observed(work, documents, now):
     passed = native.passes(receipts, now)
     require(jobs.keys() == {r["test_sha256"] for r in receipts}, "incomplete worker evidence")
     blocked = sum(r["status"] in ("worker_deadline", "archive_unavailable") for r in receipts)
-    counts = dict(checked=len(receipts) - blocked, blocked=blocked, native_passes=sum(r["passed"] for r in receipts))
+    # Each failure carries the label the worker derives from it; the summary counts them.
+    for r in receipts:
+        require(r["passed"] or r.get("reason") == native_worker.reason(r), "inconsistent failure reason")
+    counts = dict(checked=len(receipts) - blocked, blocked=blocked, native_passes=sum(r["passed"] for r in receipts),
+                  reasons=native_worker.reason_counts(receipts))
     require(summary == dict({k: v for k, v in work.items() if k not in ("records", "metadata")}, **counts),
             "worker summary mismatch")
     for r in receipts:

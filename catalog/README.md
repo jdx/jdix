@@ -54,10 +54,12 @@ check. Enroll it in daily release proposals by adding a release mapping to
 The [Nix index workflow](../.github/workflows/nix-index.yml) runs daily at
 06:23 UTC. It stages new candidate rows in R2 and opens one PR for the new
 digest. Uploading rows does not authorize installation. Each PR links the
-old and proposed objects and the workflow diff. Buildkite tests pin changes
-and every main commit. It installs the approved packages in temporary
-prefixes on Linux x64 and Apple Silicon,
-checks the relocated binaries and removes the prefixes. It never runs them.
+old and proposed objects and the workflow diff. Buildkite installs every
+approved package on each main commit, in temporary prefixes on Linux x64 and
+Apple Silicon, checks the relocated binaries and removes the prefixes. It
+never runs them. A pull request installs only the rows it adds or changes,
+plus a fixed sample of each system's rows, unless it touches the code that
+fetches, verifies, relocates or selects packages; then it installs every row.
 Review the source revision, version, output and store path before merging.
 The signing job verifies the rows against the digest on green `main`. Failed
 discovery leaves those approvals in place and does not prevent renewal.
