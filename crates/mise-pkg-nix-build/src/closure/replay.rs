@@ -1,27 +1,24 @@
 //! Offline reuse of an explicitly authorized local build.
-use super::{Body, Transport, execute::Realization};
+use super::{
+    Body, BuildDirs, FixedOutputNars, Goal, LocalInputs, PlanOptions, Transport,
+    execute::Realization,
+};
 use crate::{
     BuildCache, BuildError, ClosurePlan, ClosureReport, DevShellPlan, FetchedOutput, LocalBuild,
-    LocalFlake, PublicGoProxy,
+    LocalFlake,
 };
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::{Client, source::SourceSnapshot};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
 
 mod imports;
 mod persistence;
-mod shallow;
 pub use imports::DerivationImports;
-
-#[derive(Clone, Copy)]
-enum Extra<'a> {
-    Go(&'a PublicGoProxy),
-    Git(&'a crate::ShallowGitSources<'a>),
-}
 
 // Trees fetched during evaluation, as [crate::LockedFetches::plan_sources]
 // selects them for one closure. The planner verifies each store identity.
@@ -200,17 +197,20 @@ impl Target {
 }
 
 impl LocalFlake {
-    /// Like [Self::plan] for a selected `(closure, output_name)`. Retain signed
-    /// metadata and definite cache misses for offline replay. Supports multi-output
-    /// builds and native fixed-output downloads. Inspect [ClosurePlan::fetches]
+    /// Like [Self::plan] for a selected `closure` and `output` name. Retain
+    /// signed metadata and definite cache misses for offline replay. Supports
+    /// multi-output builds, native fixed-output downloads, and any combination
+    /// of [PlanOptions] (evaluation-fetched trees, approved public Go modules,
+    /// and demand-verified shallow Git trees). Inspect [ClosurePlan::fetches]
     /// before authorizing downloads via [RecordedPlan::execute_trusted_with_downloads].
     /// For fully cached packages use [ClosurePlan::substitute_recorded].
     pub fn plan_recorded<R: Read>(
         &self,
-        (closure, output): (&FlakeClosure, &str),
+        closure: &FlakeClosure,
+        output: &str,
         client: &Client,
-        store: &Path,
-        builds: &Path,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<RecordedPlan, BuildError> {
         RecordedPlan::prepare(
@@ -218,8 +218,8 @@ impl LocalFlake {
             closure,
             Target::Package(output.to_owned()),
             client,
-            (store, builds),
-            None,
+            dirs,
+            options,
             fetch,
         )
     }
@@ -227,13 +227,16 @@ impl LocalFlake {
     /// Like [Self::plan_dev_shell], retaining signed metadata and definite
     /// cache misses so [LocalBuildReceipt::restore_dev_shell] can check the
     /// same inputs again offline. A fully cached shell is also recorded.
-    /// Inspect [ClosurePlan::builds] and [ClosurePlan::fetches] before
-    /// authorizing [RecordedPlan::realize_dev_shell_trusted_with_downloads].
+    /// Pass [PlanOptions] for evaluation-fetched trees, approved public Go
+    /// modules, or demand-verified shallow Git trees. Inspect
+    /// [ClosurePlan::builds] and [ClosurePlan::fetches] before authorizing
+    /// [RecordedPlan::realize_dev_shell_trusted_with_downloads].
     pub fn plan_dev_shell_recorded<R: Read>(
         &self,
         closure: &FlakeClosure,
         client: &Client,
-        directories: (&Path, &Path),
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<RecordedPlan, BuildError> {
         RecordedPlan::prepare(
@@ -241,179 +244,32 @@ impl LocalFlake {
             closure,
             Target::DevShell,
             client,
-            directories,
-            None,
-            fetch,
-        )
-    }
-
-    /// Like [Self::plan_dev_shell_recorded], also supplying the trees
-    /// `fetches` fetched while evaluating `closure`. Restore the receipt with
-    /// [LocalBuildReceipt::restore_dev_shell_with_fetches] and the same trees.
-    pub fn plan_dev_shell_recorded_with_fetches<R: Read, F, T: Read>(
-        &self,
-        closure: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        fetches: &crate::LockedFetches<'_, F>,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<RecordedPlan, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
-        let fetched = fetches.plan_sources(closure)?;
-        RecordedPlan::prepare_with(
-            self,
-            closure,
-            Target::DevShell,
-            client,
-            directories,
-            (None, &fetched),
-            fetch,
-        )
-    }
-
-    /// Like [Self::plan_dev_shell_recorded], with the host's explicit public
-    /// Go module approvals, as [Self::plan_recorded_with_public_go_proxy]
-    /// takes them for a package. The callback only accesses the signed
-    /// cache. Inspect [ClosurePlan::fetches] before supplying a separately
-    /// constrained upstream to
-    /// [RecordedPlan::realize_dev_shell_trusted_with_downloads]. Restore the
-    /// receipt with [LocalBuildReceipt::restore_dev_shell_with_public_go_proxy].
-    pub fn plan_dev_shell_recorded_with_public_go_proxy<R: Read>(
-        &self,
-        closure: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        proxy: &PublicGoProxy,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<RecordedPlan, BuildError> {
-        RecordedPlan::prepare(
-            self,
-            closure,
-            Target::DevShell,
-            client,
-            directories,
-            Some(Extra::Go(proxy)),
-            fetch,
-        )
-    }
-
-    /// Like [Self::plan_dev_shell_recorded_with_public_go_proxy], also
-    /// supplying the trees `fetches` fetched while evaluating `closure`.
-    /// Restore with
-    /// [LocalBuildReceipt::restore_dev_shell_with_public_go_proxy_and_fetches].
-    pub fn plan_dev_shell_recorded_with_public_go_proxy_and_fetches<R: Read, F, T: Read>(
-        &self,
-        closure: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        (proxy, fetches): (&PublicGoProxy, &crate::LockedFetches<'_, F>),
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<RecordedPlan, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
-        let fetched = fetches.plan_sources(closure)?;
-        RecordedPlan::prepare_with(
-            self,
-            closure,
-            Target::DevShell,
-            client,
-            directories,
-            (Some(Extra::Go(proxy)), &fetched),
-            fetch,
-        )
-    }
-
-    /// Like [Self::plan_recorded], with the host's explicit public Go module
-    /// approvals. The callback only accesses the signed cache. Inspect
-    /// [ClosurePlan::fetches] before supplying a separately constrained
-    /// upstream to [RecordedPlan::execute_trusted_with_downloads].
-    pub fn plan_recorded_with_public_go_proxy<R: Read>(
-        &self,
-        (closure, output): (&FlakeClosure, &str),
-        client: &Client,
-        directories: (&Path, &Path),
-        proxy: &PublicGoProxy,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<RecordedPlan, BuildError> {
-        RecordedPlan::prepare(
-            self,
-            closure,
-            Target::Package(output.to_owned()),
-            client,
-            directories,
-            Some(Extra::Go(proxy)),
-            fetch,
-        )
-    }
-
-    /// Like [Self::plan_recorded], also supplying the trees `fetches`
-    /// fetched while evaluating `closure`, for example through
-    /// [Self::resolve_installable_with_fetches]. Restore the receipt with
-    /// [LocalBuildReceipt::restore_package_with_fetches] and the same trees.
-    pub fn plan_recorded_with_fetches<R: Read, F, T: Read>(
-        &self,
-        (closure, output): (&FlakeClosure, &str),
-        client: &Client,
-        directories: (&Path, &Path),
-        fetches: &crate::LockedFetches<'_, F>,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<RecordedPlan, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
-        let fetched = fetches.plan_sources(closure)?;
-        RecordedPlan::prepare_with(
-            self,
-            closure,
-            Target::Package(output.to_owned()),
-            client,
-            directories,
-            (None, &fetched),
-            fetch,
-        )
-    }
-
-    /// Like [Self::plan_recorded_with_public_go_proxy], also supplying the
-    /// trees `fetches` fetched while evaluating `closure`. Restore with
-    /// [LocalBuildReceipt::restore_package_with_public_go_proxy_and_fetches].
-    pub fn plan_recorded_with_public_go_proxy_and_fetches<R: Read, F, T: Read>(
-        &self,
-        (closure, output): (&FlakeClosure, &str),
-        client: &Client,
-        directories: (&Path, &Path),
-        (proxy, fetches): (&PublicGoProxy, &crate::LockedFetches<'_, F>),
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<RecordedPlan, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
-        let fetched = fetches.plan_sources(closure)?;
-        RecordedPlan::prepare_with(
-            self,
-            closure,
-            Target::Package(output.to_owned()),
-            client,
-            directories,
-            (Some(Extra::Go(proxy)), &fetched),
+            dirs,
+            options,
             fetch,
         )
     }
 }
 
+// Options together with pre-resolved evaluation-fetched trees.
+struct Resolved<'a> {
+    options: PlanOptions<'a>,
+    fetched: &'a Fetched<'a>,
+}
+
 impl RecordedPlan {
     /// Record the exact named output requested by a generated import.
     /// Authenticate the snapshot and producer as for [LocalFlake::plan].
-    /// Planning installs signed cache hits but never starts a builder.
-    /// A fully cached source can also be recorded without relocation.
+    /// Pass [PlanOptions] for evaluation-fetched trees, approved public Go
+    /// modules, or demand-verified shallow Git trees. Planning installs signed
+    /// cache hits but never starts a builder. A fully cached source can also
+    /// be recorded without relocation.
     pub fn for_source<R: Read>(
         root: &LocalFlake,
         producer: &FlakeClosure,
         client: &Client,
-        store: &Path,
-        builds: &Path,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
         Self::prepare(
@@ -421,35 +277,8 @@ impl RecordedPlan {
             producer,
             Target::source(producer)?,
             client,
-            (store, builds),
-            None,
-            fetch,
-        )
-    }
-
-    /// Like [Self::for_source], also supplying the trees `fetches` fetched
-    /// while evaluating, for a producer approved inside
-    /// [LocalFlake::resolve_with_imports_trusted_with_fetches]. Replay with
-    /// [LocalBuildReceipt::replay_source_with_fetches] and the same trees.
-    pub fn for_source_with_fetches<R: Read, F, T: Read>(
-        root: &LocalFlake,
-        producer: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        fetches: &crate::LockedFetches<'_, F>,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<Self, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
-        let fetched = fetches.plan_sources(producer)?;
-        Self::prepare_with(
-            root,
-            producer,
-            Target::source(producer)?,
-            client,
-            directories,
-            (None, &fetched),
+            dirs,
+            options,
             fetch,
         )
     }
@@ -459,29 +288,33 @@ impl RecordedPlan {
         closure: &FlakeClosure,
         target: Target,
         client: &Client,
-        directories: (&Path, &Path),
-        extra: Option<Extra<'_>>,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
+        let fetched = options.plan_sources(closure)?;
         Self::prepare_with(
             root,
             closure,
             target,
             client,
-            directories,
-            (extra, &BTreeMap::new()),
+            dirs,
+            Resolved {
+                options,
+                fetched: &fetched,
+            },
             fetch,
         )
     }
 
-    // As [Self::prepare], also planning trees fetched during evaluation.
+    // As [Self::prepare], using pre-resolved evaluation-fetched trees.
     fn prepare_with<R: Read>(
         root: &LocalFlake,
         closure: &FlakeClosure,
         target: Target,
         client: &Client,
-        directories: (&Path, &Path),
-        (extra, fetched): (Option<Extra<'_>>, &Fetched<'_>),
+        dirs: BuildDirs<'_>,
+        Resolved { options, fetched }: Resolved<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
         let output = target.output();
@@ -500,93 +333,50 @@ impl RecordedPlan {
             body
         };
         let mut git = None;
-        let plan = match extra {
-            Some(Extra::Git(trees)) => {
+        let plan = if matches!(target, Target::GoVendor { .. }) {
+            if !fetched.is_empty()
+                || options.public_go_proxy.is_some()
+                || options.shallow_git.is_some()
+            {
+                return Err(Unsupported(
+                    "vendored Go modules with extra plan options".into(),
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                target.plan_with_vendor(root, closure, client, dirs, fetch)?
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(Unsupported("vendored Go modules require Linux".into()));
+            }
+        } else {
+            if let Some(trees) = options.shallow_git {
                 git = Some(trees.verify_selection(
                     root,
                     closure,
                     matches!(target, Target::Source(_)),
                 )?);
-                ClosurePlan::with_local_inputs(
-                    closure,
-                    Some(output),
-                    client,
-                    directories,
-                    super::LocalInputs {
-                        sources: std::borrow::Cow::Owned(with_fetched(
-                            root.plan_sources(closure)?,
-                            fetched,
-                        )),
-                        git: Some(trees),
-                        fixed_nars: &super::FixedOutputNars::default(),
-                        public_go_proxy: None,
-                    },
-                    fetch,
-                )?
             }
-            Some(Extra::Go(proxy)) => {
-                let sources = with_fetched(root.plan_sources(closure)?, fetched);
-                if target == Target::DevShell {
-                    ClosurePlan::for_dev_shell_with_public_go_proxy(
-                        closure,
-                        client,
-                        directories,
-                        &sources,
-                        proxy,
-                        fetch,
-                    )?
-                } else {
-                    ClosurePlan::with_public_go_proxy(
-                        closure,
-                        Some(output),
-                        client,
-                        directories,
-                        &sources,
-                        proxy,
-                        fetch,
-                    )?
-                }
-            }
-            None if !fetched.is_empty() => {
-                if matches!(target, Target::GoVendor { .. }) {
-                    return Err(Unsupported(
-                        "vendored Go modules with evaluation-fetched sources".into(),
-                    ));
-                }
-                let sources = with_fetched(root.plan_sources(closure)?, fetched);
-                if target == Target::DevShell {
-                    ClosurePlan::for_dev_shell(closure, client, directories, &sources, fetch)?
-                } else {
-                    ClosurePlan::with_sources(
-                        closure,
-                        Some(output),
-                        client,
-                        directories.0,
-                        directories.1,
-                        &sources,
-                        fetch,
-                    )?
-                }
-            }
-            None if target == Target::DevShell => {
-                root.plan_dev_shell(closure, client, directories, fetch)?
-            }
-            #[cfg(target_os = "linux")]
-            None if matches!(target, Target::GoVendor { .. }) => {
-                target.plan_with_vendor(root, closure, client, directories, fetch)?
-            }
-            #[cfg(not(target_os = "linux"))]
-            None if matches!(target, Target::GoVendor { .. }) => {
-                return Err(Unsupported("vendored Go modules require Linux".into()));
-            }
-            None => root.plan(
+            let sources = with_fetched(root.plan_sources(closure)?, fetched);
+            let goal = if target == Target::DevShell {
+                Goal::DevShell
+            } else {
+                Goal::Package(Some(output))
+            };
+            ClosurePlan::for_goal(
                 closure,
-                Some(output),
+                goal,
                 client,
-                directories.0,
-                directories.1,
+                dirs.as_tuple(),
+                LocalInputs {
+                    sources: Cow::Owned(sources),
+                    git: options.shallow_git,
+                    fixed_nars: &FixedOutputNars::default(),
+                    public_go_proxy: options.public_go_proxy,
+                },
                 fetch,
-            )?,
+            )?
         };
         if matches!(target, Target::Package(_) | Target::GoVendor { .. })
             && plan.builds().is_empty()
@@ -840,19 +630,22 @@ impl LocalBuildReceipt {
     /// Re-plan offline with the independently authenticated snapshot,
     /// selected `(closure, output_name)` and trusted signing keys. Recheck every
     /// recipe and original output before relocating into a fresh `(output, prefix)` as in
-    /// [ClosurePlan::execute_trusted]. Keep the same private store and builds
-    /// exclusively held, immutable and protected from GC. No builder or
-    /// download is available, including on any verification failure.
+    /// [ClosurePlan::execute_trusted]. Pass [PlanOptions] to supply the same
+    /// fetched trees, current Go module approvals, or demand-verified shallow
+    /// Git trees; receipts grant no approvals on their own. Keep the same
+    /// private store and builds exclusively held, immutable and protected from
+    /// GC. No builder or download is available, including on any verification
+    /// failure.
     pub fn replay(
         &self,
         root: &LocalFlake,
         package: (&FlakeClosure, &str),
         client: &Client,
-        store: &Path,
-        builds: &Path,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
-        self.restore_package(root, package, client, (store, builds))?
+        self.restore_package(root, package.0, package.1, client, dirs, options)?
             .relocate(destination.0, destination.1)
     }
 
@@ -861,128 +654,19 @@ impl LocalBuildReceipt {
     pub fn restore_package(
         &self,
         root: &LocalFlake,
-        package: (&FlakeClosure, &str),
+        closure: &FlakeClosure,
+        output: &str,
         client: &Client,
-        directories: (&Path, &Path),
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
     ) -> Result<LocalPackage, BuildError> {
-        self.restore_package_with_policy(root, package, client, directories, None)
-    }
-
-    /// Like [Self::restore_package], for a package recorded by
-    /// [LocalFlake::plan_recorded_with_fetches]. Supply the same fetched
-    /// trees, for example from the offline source cache.
-    pub fn restore_package_with_fetches<F, T: Read>(
-        &self,
-        root: &LocalFlake,
-        package: (&FlakeClosure, &str),
-        client: &Client,
-        directories: (&Path, &Path),
-        fetches: &crate::LockedFetches<'_, F>,
-    ) -> Result<LocalPackage, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
-        let fetched = fetches.plan_sources(package.0)?;
-        self.restore_package_with(root, package, client, directories, (None, &fetched))
-    }
-
-    /// Like [Self::replay], with current host approvals for the Go recipes
-    /// selected by [LocalFlake::plan_recorded_with_public_go_proxy]. The
-    /// receipt grants no approvals. Missing or revoked permissions fail
-    /// offline without calling a builder or an upstream transport.
-    pub fn replay_with_public_go_proxy(
-        &self,
-        root: &LocalFlake,
-        package: (&FlakeClosure, &str),
-        client: &Client,
-        directories: (&Path, &Path),
-        proxy: &PublicGoProxy,
-        destination: (&Path, &Path),
-    ) -> Result<ClosureReport, BuildError> {
-        self.restore_package_with_public_go_proxy(root, package, client, directories, proxy)?
-            .relocate(destination.0, destination.1)
-    }
-
-    /// Like [Self::restore_package], rechecking the current public module
-    /// approvals as in [Self::replay_with_public_go_proxy].
-    pub fn restore_package_with_public_go_proxy(
-        &self,
-        root: &LocalFlake,
-        package: (&FlakeClosure, &str),
-        client: &Client,
-        directories: (&Path, &Path),
-        proxy: &PublicGoProxy,
-    ) -> Result<LocalPackage, BuildError> {
-        // A newly approved sibling may sort before the recorded fetcher for
-        // the same fixed output. Only narrow the current policy here. The
-        // planner still checks the entire recipe and the graph checks its drv.
-        let selected = proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()));
-        self.restore_package_with_policy(
+        let (plan, result) = self.restore(
             root,
-            package,
+            closure,
+            Target::Package(output.to_owned()),
             client,
-            directories,
-            Some(Extra::Go(&selected)),
-        )
-    }
-
-    /// Like [Self::restore_package_with_public_go_proxy], for a package
-    /// recorded by [LocalFlake::plan_recorded_with_public_go_proxy_and_fetches].
-    /// Supply the same fetched trees.
-    pub fn restore_package_with_public_go_proxy_and_fetches<F, T: Read>(
-        &self,
-        root: &LocalFlake,
-        package: (&FlakeClosure, &str),
-        client: &Client,
-        directories: (&Path, &Path),
-        (proxy, fetches): (&PublicGoProxy, &crate::LockedFetches<'_, F>),
-    ) -> Result<LocalPackage, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
-        let selected = proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()));
-        let fetched = fetches.plan_sources(package.0)?;
-        self.restore_package_with(
-            root,
-            package,
-            client,
-            directories,
-            (Some(Extra::Go(&selected)), &fetched),
-        )
-    }
-
-    fn restore_package_with_policy(
-        &self,
-        root: &LocalFlake,
-        package: (&FlakeClosure, &str),
-        client: &Client,
-        directories: (&Path, &Path),
-        extra: Option<Extra<'_>>,
-    ) -> Result<LocalPackage, BuildError> {
-        self.restore_package_with(
-            root,
-            package,
-            client,
-            directories,
-            (extra, &BTreeMap::new()),
-        )
-    }
-
-    fn restore_package_with(
-        &self,
-        root: &LocalFlake,
-        package: (&FlakeClosure, &str),
-        client: &Client,
-        directories: (&Path, &Path),
-        extra: (Option<Extra<'_>>, &Fetched<'_>),
-    ) -> Result<LocalPackage, BuildError> {
-        let (plan, result) = self.restore_with(
-            root,
-            package.0,
-            Target::Package(package.1.to_owned()),
-            client,
-            directories,
-            extra,
+            dirs,
+            options,
         )?;
         Ok(LocalPackage::new(plan, result, &self.0.inputs))
     }
@@ -990,143 +674,42 @@ impl LocalBuildReceipt {
     /// Recheck a development shell recorded by
     /// [RecordedPlan::realize_dev_shell_trusted_with_downloads] against the
     /// independently authenticated snapshot, closure and cache keys, then plan
-    /// the shell again. As in [Self::replay], keep the same private store and
-    /// builds exclusively held and immutable. No builder or download runs.
+    /// the shell again. Pass [PlanOptions] to supply the same fetched trees,
+    /// current Go module approvals, or demand-verified shallow Git trees. As in
+    /// [Self::replay], keep the same private store and builds exclusively held
+    /// and immutable. No builder or download runs.
     pub fn restore_dev_shell(
         &self,
         root: &LocalFlake,
         closure: &FlakeClosure,
         client: &Client,
-        directories: (&Path, &Path),
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
     ) -> Result<DevShellPlan, BuildError> {
-        let (_, result) =
-            self.restore(root, closure, Target::DevShell, client, directories, None)?;
-        DevShellPlan::new(closure, &result.closure)
-    }
-
-    /// Like [Self::restore_dev_shell], for a shell recorded by
-    /// [LocalFlake::plan_dev_shell_recorded_with_fetches]. Supply the same
-    /// fetched trees, for example from the offline source cache.
-    pub fn restore_dev_shell_with_fetches<F, T: Read>(
-        &self,
-        root: &LocalFlake,
-        closure: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        fetches: &crate::LockedFetches<'_, F>,
-    ) -> Result<DevShellPlan, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
-        let fetched = fetches.plan_sources(closure)?;
-        let (_, result) = self.restore_with(
-            root,
-            closure,
-            Target::DevShell,
-            client,
-            directories,
-            (None, &fetched),
-        )?;
-        DevShellPlan::new(closure, &result.closure)
-    }
-
-    /// Like [Self::restore_dev_shell], for a shell recorded by
-    /// [LocalFlake::plan_dev_shell_recorded_with_public_go_proxy], rechecking
-    /// the current public module approvals as
-    /// [Self::replay_with_public_go_proxy] does. The receipt grants no
-    /// approvals. Missing or revoked permissions fail offline without
-    /// calling a builder or an upstream transport.
-    pub fn restore_dev_shell_with_public_go_proxy(
-        &self,
-        root: &LocalFlake,
-        closure: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        proxy: &PublicGoProxy,
-    ) -> Result<DevShellPlan, BuildError> {
-        let selected = proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()));
-        let (_, result) = self.restore(
-            root,
-            closure,
-            Target::DevShell,
-            client,
-            directories,
-            Some(Extra::Go(&selected)),
-        )?;
-        DevShellPlan::new(closure, &result.closure)
-    }
-
-    /// Like [Self::restore_dev_shell_with_public_go_proxy], for a shell
-    /// recorded by
-    /// [LocalFlake::plan_dev_shell_recorded_with_public_go_proxy_and_fetches].
-    /// Supply the same fetched trees.
-    pub fn restore_dev_shell_with_public_go_proxy_and_fetches<F, T: Read>(
-        &self,
-        root: &LocalFlake,
-        closure: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        (proxy, fetches): (&PublicGoProxy, &crate::LockedFetches<'_, F>),
-    ) -> Result<DevShellPlan, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
-        let selected = proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()));
-        let fetched = fetches.plan_sources(closure)?;
-        let (_, result) = self.restore_with(
-            root,
-            closure,
-            Target::DevShell,
-            client,
-            directories,
-            (Some(Extra::Go(&selected)), &fetched),
-        )?;
+        let (_, result) = self.restore(root, closure, Target::DevShell, client, dirs, options)?;
         DevShellPlan::new(closure, &result.closure)
     }
 
     /// Recheck the exact producer output against the independently trusted
-    /// snapshot, graph and cache keys. As in [Self::replay], retain the raw
-    /// private trees exclusively. No builder, download or relocation runs.
+    /// snapshot, graph and cache keys. Pass [PlanOptions] to supply the same
+    /// fetched trees, current Go module approvals, or demand-verified shallow
+    /// Git trees. As in [Self::replay], retain the raw private trees
+    /// exclusively. No builder, download or relocation runs.
     pub fn replay_source(
         &self,
         root: &LocalFlake,
         producer: &FlakeClosure,
         client: &Client,
-        store: &Path,
-        builds: &Path,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
     ) -> Result<SourceSnapshot, BuildError> {
         let (plan, result) = self.restore(
             root,
             producer,
             Target::source(producer)?,
             client,
-            (store, builds),
-            None,
-        )?;
-        plan.capture_source(&result.closure)
-    }
-
-    /// Like [Self::replay_source], for a producer recorded by
-    /// [RecordedPlan::for_source_with_fetches]. Supply the same fetched trees.
-    pub fn replay_source_with_fetches<F, T: Read>(
-        &self,
-        root: &LocalFlake,
-        producer: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        fetches: &crate::LockedFetches<'_, F>,
-    ) -> Result<SourceSnapshot, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
-        let fetched = fetches.plan_sources(producer)?;
-        let (plan, result) = self.restore_with(
-            root,
-            producer,
-            Target::source(producer)?,
-            client,
-            directories,
-            (None, &fetched),
+            dirs,
+            options,
         )?;
         plan.capture_source(&result.closure)
     }
@@ -1137,28 +720,32 @@ impl LocalBuildReceipt {
         closure: &FlakeClosure,
         target: Target,
         client: &Client,
-        directories: (&Path, &Path),
-        extra: Option<Extra<'_>>,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
     ) -> Result<(ClosurePlan, Realization), BuildError> {
+        let fetched = options.plan_sources(closure)?;
         self.restore_with(
             root,
             closure,
             target,
             client,
-            directories,
-            (extra, &BTreeMap::new()),
+            dirs,
+            Resolved {
+                options,
+                fetched: &fetched,
+            },
         )
     }
 
-    // As [Self::restore], with the same evaluation-fetched trees as the plan.
+    // As [Self::restore], using pre-resolved evaluation-fetched trees.
     fn restore_with(
         &self,
         root: &LocalFlake,
         closure: &FlakeClosure,
         target: Target,
         client: &Client,
-        directories: (&Path, &Path),
-        (extra, fetched): (Option<Extra<'_>>, &Fetched<'_>),
+        dirs: BuildDirs<'_>,
+        Resolved { options, fetched }: Resolved<'_>,
     ) -> Result<(ClosurePlan, Realization), BuildError> {
         let inputs = &self.0.inputs;
         // A tree fetched after this plan was recorded, for example by a
@@ -1167,10 +754,7 @@ impl LocalBuildReceipt {
         let fetched = unprobed(fetched, &inputs.narinfos);
         let fetched = &fetched;
         let output = inputs.target.output();
-        let git = match extra {
-            Some(Extra::Git(trees)) => trees.binding,
-            _ => None,
-        };
+        let git = options.shallow_git.and_then(|trees| trees.binding);
         // A development shell has no selected output, only its derivation.
         let selected = match target {
             Target::DevShell => Some(&inputs.store_path).filter(|path| path.is_empty()),
@@ -1188,13 +772,27 @@ impl LocalBuildReceipt {
         {
             return Err(Invalid("local receipt selection mismatch".into()));
         }
+        // A newly approved sibling may sort before the recorded fetcher for
+        // the same fixed output. Only narrow the current policy here. The
+        // planner still checks the entire recipe and the graph checks its drv.
+        let restricted = options.public_go_proxy.map(|proxy| {
+            proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()))
+        });
+        let narrowed = PlanOptions {
+            fetches: None,
+            public_go_proxy: restricted.as_ref(),
+            shallow_git: options.shallow_git,
+        };
         let recorded = RecordedPlan::prepare_with(
             root,
             closure,
             target,
             client,
-            directories,
-            (extra, fetched),
+            dirs,
+            Resolved {
+                options: narrowed,
+                fetched,
+            },
             |key| match inputs.narinfos.get(key) {
                 Some(Some(body)) if key.ends_with(".narinfo") => Ok(body.as_bytes()),
                 Some(None) if key.ends_with(".narinfo") => Err(io::ErrorKind::NotFound.into()),

@@ -17,12 +17,13 @@ use std::path::Path;
 
 /// Rewrites one file read whole. Returns true when the changed file must
 /// be signed before publication.
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
     rewrite_file(bytes, paths, report, || Ok(None))
 }
 
-/// [rewrite], then record the relocated hash of a checked CPython cache's
-/// source, which `python_source` reads when needed.
+/// Rewrite one file read whole, then record the relocated hash of a checked
+/// CPython cache's source, which `python_source` reads when needed.
 ///
 /// A ZIP or tar archive's checksums cover the bytes a rewrite changes, so a
 /// file that is also one is refused if anything changed, whatever its

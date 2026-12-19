@@ -15,7 +15,7 @@ Without root there is no `/nix/store` on macOS, Seatbelt cannot mount anything, 
 
 Seatbelt denies the network, IPC and every host file except what a dynamically linked program needs to start (dyld and its shared cache) and the host `/bin/sh`, which Darwin's stdenv lists in `__impureHostDeps`. A derivation's `__sandboxProfile` never reaches the profile. The one non-empty value accepted is the rule nixpkgs' Python packages add on Darwin, `(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))`, as Python looks up proxy settings through that service: such a store-path build may also look up that one service. Any other profile is unsupported. `__darwinAllowLocalNetworking = "1"`, which nixpkgs sets for packages whose tests use local sockets, is unsupported too. Seatbelt's network filters name a host only as `*` or `localhost`, and `localhost` covers every address of the machine. On macOS 27 a profile that allows only `localhost` still lets the builder bind to `0.0.0.0` or the machine's LAN address and accept connections from other machines on the network. It also lets the builder connect to services the host itself listens on. Without a network namespace there is no loopback that belongs to the build alone. The builder can read and execute its closure, write only the build directory and its own output paths, and see the metadata of their ancestors. Its output goes through a pipe to stderr, as under Nix: LLVM tools fail when they cannot inspect their output stream, as with a log file outside the sandbox. If the build fails after starting the builder, as when recording its process group fails, the executor kills that group and waits for the builder before removing anything. When the builder exits, its process group is killed and its outputs move out of the profile's reach, so nothing left running can change them. A builder process that leaves its group with `setsid` survives, as no other process of the user can be told apart from it without a separate build user. Through descriptors it opened during the build, it could still change those outputs' files while they are restored, and it could write to the same outputs of a later build of the same derivation, or, should another derivation's store directory have the same five-character name, to that build's copy of one of its outputs. It can only change bytes its own build produced, but the later build would then consume bytes that differ from the verified object. A builder still running when its executor is killed keeps its directory, as macOS has no signal for a parent's death, and the next build at that path fails until it is stopped; then the next build recovers the directory. Recovery also refuses while any process of the user mentions either directory in its arguments, which catches the usual daemon a builder starts. Without root, a process that both leaves the group (`setsid`, `setpgid`) and replaces its standard input, as `nohup … </dev/null &` or a test suite starting a daemon does, and whose arguments do not name the directories, is not detected: it keeps Seatbelt's write access to those paths, as it does after a build that finished, and could write to the recovered build's outputs. A later build of another derivation whose store directory has the same name uses other output and build directory names, which the old profile does not cover. The NAR hash and audit always describe the restored copy, which it cannot reach. This is why plans must be trusted and builders must wait for their children. Afterwards `mise_pkg_relocate::restore_store` copies each output to its original path in the build directory, replacing the private directory with `/nix/store` in every file and link, as Nix rewrites hash parts, and signs changed Mach-O images again. It opens every entry through its parent directory without following links. The audit then runs as on Linux, and the private directory is removed. The derivations and their `.drv` paths stay exactly Nix's, and outputs carry the canonical store paths, so dependents, NAR hashes, receipts and relocation treat them like Linux builds. Anything a build records about its build directory stays as it is, as with Nix's own build directory, and is the same in every build of the derivation. A tool that resolves an input's path through `realpath`, as Zig finds its library directory and `python -m venv` its interpreter, sees the canonical spelling of the store directory too. Where an output records it followed by `/`, the hash part of an object of the closure or an output, and `-`, it is restored at the same length as eight slashes and `/nix/store`, such as `/////////nix/store/<hash>-zig/lib`, which resolves to the same place, and the audit and later relocation read the reference after the slashes. A program that compares such a path with another spelling as text sees them differ.
 
-Limits: an output that names the private directory by its canonical path (`/private/tmp/...`, from `realpath` or `pwd -P`) other than as the path of an object of the build fails, as such a reference cannot be restored without changing lengths. A build that hashes or compresses a store path it can see records the private directory. Such outputs are reproducible while the derivation's own private directory is free, but differ from Nix's own build, as do linked Mach-O images, whose UUIDs the linker derives from their contents. Inputs are byte-identical to the cache's objects except for the store directory, so a build that checks an input's digest fails. `sandbox_paths` other than `/bin/sh` are unsupported. Local sources (`ClosurePlan::with_sources`, `LocalFlake::plan`) and recorded receipts (`RecordedPlan`, `LocalBuildReceipt`) work as on Linux, for packages, generated sources, development shell inputs and approved shallow Git trees. Go vendoring and running a locally built app (`LocalPackage::sandboxed_app`) remain Linux only, as both run programs in the Linux program sandbox.
+Limits: an output that names the private directory by its canonical path (`/private/tmp/...`, from `realpath` or `pwd -P`) other than as the path of an object of the build fails, as such a reference cannot be restored without changing lengths. A build that hashes or compresses a store path it can see records the private directory. Such outputs are reproducible while the derivation's own private directory is free, but differ from Nix's own build, as do linked Mach-O images, whose UUIDs the linker derives from their contents. Inputs are byte-identical to the cache's objects except for the store directory, so a build that checks an input's digest fails. `sandbox_paths` other than `/bin/sh` are unsupported. Local sources (`ClosureOptions::with_sources`, `LocalFlake::plan`) and recorded receipts (`RecordedPlan`, `LocalBuildReceipt`) work as on Linux, for packages, generated sources, development shell inputs and approved shallow Git trees. Go vendoring and running a locally built app (`LocalPackage::sandboxed_app`) remain Linux only, as both run programs in the Linux program sandbox.
 
 ## Stream an explicit development command on Linux
 
@@ -147,15 +147,22 @@ Keep `TMPDIR` short. Relocation uses fixed-width paths, so the prefix must be sh
 `ClosurePlan` connects an evaluated closure to the binary cache, the [fixed-output fetcher](#fixed-output-derivations) and the store-path builder. For each derivation output the package needs, it installs the output from the cache when the cache has it, downloads an uncached fixed output, and builds the derivation otherwise, like Nix's substitution. It then relocates the package output and its runtime closure into a private prefix.
 
 ```rust
-use mise_pkg_nix_build::{BuildCache, ClosurePlan};
+use mise_pkg_nix_build::{BuildCache, BuildDirs, ClosureOptions, ClosurePlan};
 use mise_pkg_store::Client;
 
 // The host's system, such as "x86_64-linux" or "aarch64-darwin".
 let closure = fetched.closure(&root_nar, root_nar_hash, "aarch64-darwin", "default")?;
 // `None` relocates the package's `outputName`, usually `out`.
-let plan = ClosurePlan::new(&closure, None, &Client::default(), &store, &builds, |key| {
-    cache_get(key) // NotFound only for a definite miss, such as HTTP 404
-})?;
+let plan = ClosurePlan::new(
+    &closure,
+    None,
+    &Client::default(),
+    BuildDirs::new(&store, &builds),
+    ClosureOptions::new(),
+    |key| {
+        cache_get(key) // NotFound only for a definite miss, such as HTTP 404
+    },
+)?;
 plan.cached(); // derivation outputs installed from the cache
 plan.fetches(); // uncached fixed-output .drv paths to download
 plan.builds(); // .drv paths to build, dependencies first, the package last
@@ -178,8 +185,13 @@ use std::collections::BTreeMap;
 
 let root = LargeSource::verify(&root_nar, root_nar_hash)?;
 let sources = BTreeMap::from([(root.source_path()?, root_nar.as_slice())]);
-let plan = ClosurePlan::with_sources(
-    &closure, None, &Client::default(), &store, &builds, &sources, cache_get,
+let plan = ClosurePlan::new(
+    &closure,
+    None,
+    &Client::default(),
+    BuildDirs::new(&store, &builds),
+    ClosureOptions::new().with_sources(&sources),
+    cache_get,
 )?;
 ```
 
@@ -465,7 +477,8 @@ if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
 Use this for a selected package output with a local build or native fixed-output download. A derivation can produce several outputs. Replay verifies all of them, including unused siblings and local copies that a signed cache entry superseded. The signed entry keeps its cache origin. Authenticate the snapshot and evaluated closure independently. Use the substitution receipt above for a fully cached package.
 
 ```rust,ignore
-let recorded = root.plan_recorded((&closure, "dev"), &client, &store, &builds, cache_get)?;
+let dirs = BuildDirs::new(&store, &builds);
+let recorded = root.plan_recorded(&closure, "dev", &client, dirs, PlanOptions::new(), cache_get)?;
 // Inspect recorded.plan().builds(), the recipes and all their inputs.
 // Continue only after the caller explicitly authorizes this build.
 let (report, receipt) = recorded.execute_trusted(&stage, &prefix)?;
@@ -475,7 +488,7 @@ let pin = receipt.publish(&receipt_path)?;
 // In another process, recover pin from that trusted state.
 let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
 let replayed = saved.replay(
-    &root, (&closure, "dev"), &client, &store, &builds, (&next_stage, &next_prefix),
+    &root, (&closure, "dev"), &client, dirs, PlanOptions::new(), (&next_stage, &next_prefix),
 )?;
 ```
 
@@ -493,8 +506,10 @@ Resolve and independently authorize the current app and its arguments. Use the o
 
 ```rust,ignore
 let app = AppProgram::new(&resolved)?;
-let selected = (&resolved.closure, app.output());
-let recorded = root.plan_recorded(selected, &client, &store, &builds, cache_get)?;
+let dirs = BuildDirs::new(&store, &builds);
+let recorded = root.plan_recorded(
+    &resolved.closure, app.output(), &client, dirs, PlanOptions::new(), cache_get,
+)?;
 // Inspect recorded.plan() and authorize its builders before execution.
 let (package, receipt) = recorded.realize_trusted()?;
 let program = package.sandboxed_app(&resolved)?;
@@ -503,7 +518,7 @@ let pin = receipt.publish(&receipt_path)?;
 let status = program.status_trusted(&args)?;
 ```
 
-For offline reuse, open the receipt with the trusted pin and call `receipt.restore_package(&root, selected, &client, (&store, &builds))?` before `sandboxed_app`. Reapply any required Go or shallow Git approvals through the matching restoration method. An invalid receipt, missing runtime object or sandbox failure must stop the run. Never retry on the host.
+For offline reuse, open the receipt with the trusted pin and call `receipt.restore_package(&root, &resolved.closure, app.output(), &client, dirs, options)?` before `sandboxed_app`. Reapply any required Go or shallow Git approvals through `PlanOptions`. An invalid receipt, missing runtime object or sandbox failure must stop the run. Never retry on the host.
 
 The runtime mounts only the verified reference closure read-only at its original logical paths, including any required interpreter, shared libraries and sibling outputs. No relocation occurs. A supervisor can use `spawn_trusted` for both local programs and signed programs converted with `CachedProgram::into_program`. Keep the launching thread alive until the Bubblewrap monitor is reaped. Retain collection blockers if shutdown cannot be confirmed.
 
@@ -513,17 +528,17 @@ When a flake needs Git trees, retain the result of `resolve_with_sources_trusted
 
 ```rust,ignore
 let trees = resolution.sources()?;
-let package = (&resolution.resolved.closure, "out");
-let dirs = (&store, &builds);
-let recorded = trees.plan_recorded(&root, package, &client, dirs, cache_get)?;
+let dirs = BuildDirs::new(&store, &builds);
+let options = PlanOptions::new().with_shallow_git(&trees);
+let recorded = root.plan_recorded(&resolution.resolved.closure, "out", &client, dirs, options, cache_get)?;
 // Review recorded.plan() and authorize any required builders.
 let (report, receipt) = recorded.execute_trusted(&stage, &prefix)?;
 let pin = receipt.publish(&receipt_path)?;
 ```
 
-Include `trees.selection_key()?` in the host lookup key so distinct Git approvals can coexist even when they produce the same output path. Keep the independent pin in private host state. To replay offline, resolve the selection again with the current approvals, cached packs and all network transport disabled. Pass the authenticated receipt to `trees.replay` on the new resolution. A changed root, graph or demanded pin fails verification. Never fall back to an ordinary plan after a Git policy error.
+Include `trees.selection_key()?` in the host lookup key so distinct Git approvals can coexist even when they produce the same output path. Keep the independent pin in private host state. To replay offline, resolve the selection again with the current approvals, cached packs and all network transport disabled. Pass the authenticated receipt to `receipt.replay` with `PlanOptions::new().with_shallow_git(&trees)` on the new resolution. A changed root, graph or demanded pin fails verification. Never fall back to an ordinary plan after a Git policy error.
 
-A generated input can be needed before evaluation has requested all the Git trees. In the approved producer callback, use `trees.plan_source` and `trees.replay_source` for the trees demanded so far. If `trees.is_empty()`, use the ordinary generated input methods below. The final package still requires the full set of demanded pins.
+A generated input can be needed before evaluation has requested all the Git trees. In the approved producer callback, pass `PlanOptions::new().with_shallow_git(&trees)` to `RecordedPlan::for_source` and `LocalBuildReceipt::replay_source` for the trees demanded so far. If `trees.is_empty()`, use `PlanOptions::new()`. The final package still requires the full set of demanded pins.
 
 ### Record a package with a pinned Go vendor input on Linux
 
@@ -557,7 +572,8 @@ Only definite package and vendor cache misses enable vendoring. Restrict the sep
 For an import such as a generated `doc` output containing `default.nix`, retain the producer's exact output name. The same trust and retention rules apply to these receipts. A producer served entirely by the signed cache can also use this path.
 
 ```rust,ignore
-let recorded = RecordedPlan::for_source(&root, &producer, &client, &store, &builds, cache_get)?;
+let dirs = BuildDirs::new(&store, &builds);
+let recorded = RecordedPlan::for_source(&root, &producer, &client, dirs, PlanOptions::new(), cache_get)?;
 // Review the selected path, recipes, builds and downloads before authorizing execution.
 let (snapshot, receipt) = recorded.execute_source_trusted()?;
 let pin = receipt.publish(&receipt_path)?;
@@ -565,7 +581,7 @@ let pin = receipt.publish(&receipt_path)?;
 
 // In a fresh offline process, authenticate the root and producer again.
 let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
-let original = saved.replay_source(&root, &producer, &client, &store, &builds)?;
+let original = saved.replay_source(&root, &producer, &client, dirs, PlanOptions::new())?;
 let source = original.index()?;
 ```
 
@@ -588,17 +604,18 @@ Replay checks the selected `.drv`, verifies cache signatures and rehashes instal
 When the signed cache lacks some of the shell's inputs, build them once and keep a local build receipt, as for packages above. The shell derivation itself is never built.
 
 ```rust,ignore
-let recorded = root.plan_dev_shell_recorded(&closure, &client, (&store, &builds), cache_get)?;
+let dirs = BuildDirs::new(&store, &builds);
+let recorded = root.plan_dev_shell_recorded(&closure, &client, dirs, PlanOptions::new(), cache_get)?;
 // Inspect recorded.plan().builds() and fetches(), then authorize them.
 let (plan, receipt) = recorded.realize_dev_shell_trusted_with_downloads(&closure, upstream)?;
 let pin = receipt.publish(&receipt_path)?;
 
 // Later, offline: no builder or download runs.
 let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
-let plan = saved.restore_dev_shell(&root, &closure, &client, (&store, &builds))?;
+let plan = saved.restore_dev_shell(&root, &closure, &client, dirs, PlanOptions::new())?;
 ```
 
-Use the `_with_fetches` variants with the same `LockedFetches` trees when evaluation fetched sources itself. This works on Linux and macOS.
+Pass `PlanOptions::new().with_fetches(&fetches)` with the same `LockedFetches` trees when evaluation fetched sources itself. This works on Linux and macOS.
 
 On Linux, an explicitly selected group of installed libraries can share the
 shell's original store namespace. Pass independently pinned output paths and

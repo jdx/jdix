@@ -120,8 +120,8 @@ fn plan_multi(
         closure,
         output,
         &cache.client(),
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        ClosureOptions::new(),
         |key| cache.fetch(key),
     )
 }
@@ -321,10 +321,11 @@ fn replay_rechecks_rebuilt_siblings_but_retains_signed_cache_origins() {
     let root = LocalFlake::snapshot(src.path(), |_| true).unwrap();
     let plan = root
         .plan_recorded(
-            (&closure, "doc"),
+            &closure,
+            "doc",
             &client,
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| cache.fetch(key),
         )
         .unwrap();
@@ -335,7 +336,14 @@ fn replay_rechecks_rebuilt_siblings_but_retains_signed_cache_origins() {
     assert_eq!(saved.store_path(), APP_DOC);
     let wrong = Dirs::new();
     assert!(matches!(
-        saved.replay(&root, (&closure, "out"), &client, &dirs.store, &dirs.builds, (&wrong.prefix, &wrong.prefix)),
+        saved.replay(
+            &root,
+            (&closure, "out"),
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            (&wrong.prefix, &wrong.prefix),
+        ),
         Err(BuildError::Invalid(reason)) if reason.contains("selection mismatch")
     ));
     assert_eq!(wrong.prefix.read_dir().unwrap().count(), 0);
@@ -344,8 +352,8 @@ fn replay_rechecks_rebuilt_siblings_but_retains_signed_cache_origins() {
             &root,
             (&closure, "doc"),
             &client,
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             (&dst.prefix, &dst.prefix),
         )
     };
@@ -384,21 +392,23 @@ fn recording_checks_unrequested_outputs_before_authorizing_a_build() {
     let root = mise_pkg_nix_build::LocalFlake::snapshot(src.path(), |_| true).unwrap();
     let plan = |closure: &FlakeClosure| {
         root.plan_recorded(
-            (closure, "out"),
+            closure,
+            "out",
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| cache.fetch(key),
         )
     };
     assert_eq!(plan(&closure).unwrap().plan().builds(), [LIB_DRV, APP_DRV]);
     let policy = mise_pkg_nix_build::PublicGoProxy::default();
     let record = |name| {
-        root.plan_recorded_with_public_go_proxy(
-            (&closure, name),
+        root.plan_recorded(
+            &closure,
+            name,
             &cache.client(),
-            (&dirs.store, &dirs.builds),
-            &policy,
+            dirs.build_dirs(),
+            PlanOptions::new().with_public_go_proxy(&policy),
             |key| cache.fetch(key),
         )
     };
@@ -453,13 +463,15 @@ fn directory_replay_reopens_named_sibling_in_a_fresh_process() {
         let saved = LocalBuildReceipt::open(&dir.join("receipt"), pin).unwrap();
         assert_eq!(saved.store_path(), APP_DOC);
         let client = FakeCache::new().client();
+        let store = dir.join("store");
+        let builds = dir.join("builds");
         let replay = |closure| {
             saved.replay_source(
                 &root,
                 closure,
                 &client,
-                &dir.join("store"),
-                &dir.join("builds"),
+                BuildDirs::new(&store, &builds),
+                PlanOptions::new(),
             )
         };
         let mut sibling = producer.clone();
@@ -484,8 +496,8 @@ fn directory_replay_reopens_named_sibling_in_a_fresh_process() {
         &root,
         &producer,
         &client,
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        PlanOptions::new(),
         |key| cache.fetch(key),
     )
     .unwrap();
@@ -518,7 +530,13 @@ fn directory_replay_reopens_named_sibling_in_a_fresh_process() {
     fs::rename(&path, dir.join("moved")).unwrap();
     assert!(
         receipt
-            .replay_source(&root, &producer, &client, &dirs.store, &dirs.builds)
+            .replay_source(
+                &root,
+                &producer,
+                &client,
+                dirs.build_dirs(),
+                PlanOptions::new(),
+            )
             .is_err()
     );
     assert!(!path.exists());
