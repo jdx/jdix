@@ -114,9 +114,7 @@ impl Journal {
         }
         let (logical, rest) = body.split_once('\n').ok_or_else(bad)?;
         let (id, bytes) = rest.split_once('\n').ok_or_else(bad)?;
-        let proofs = registry.join(inventory::DIRECTORY);
-        store::open_private(&proofs)?;
-        let object = inventory::authenticated(&proofs, client, logical)?;
+        let object = inventory::load(registry, client, logical)?;
         if BASE64_STANDARD.encode(identity(&object)?) != id {
             return Err(bad());
         }

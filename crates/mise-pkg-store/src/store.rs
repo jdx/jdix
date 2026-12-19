@@ -179,6 +179,10 @@ pub(crate) fn import_verbatim<R: Read>(
         // rename yet, or that sync failed: sync before reporting success.
         sync_store(&File::open(store)?)?;
     }
+    // The object verified against `expected`, so record it for GC. Still
+    // under the store's shared lock, so no GC pass sees it unrecorded but
+    // after a crash.
+    crate::gc::record_local(store, store_path, expected)?;
     Ok(path)
 }
 

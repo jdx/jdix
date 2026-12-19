@@ -181,6 +181,12 @@ impl SystemStore {
     /// must have the same hash, or this fails and leaves it alone. Links are
     /// kept verbatim. The caller authenticates the object and its references.
     /// Returns the object's path.
+    ///
+    /// If the store has a GC registry, the object is recorded there with
+    /// its NAR hash and the store entries it names, and GC removes it once
+    /// nothing keeps it, after the grace period, as it does signed objects.
+    /// Root what must stay, with a lease, pin or caller root on the
+    /// object [crate::gc::Registry::objects] lists for it.
     pub fn import_nar(
         &self,
         store_path: &str,

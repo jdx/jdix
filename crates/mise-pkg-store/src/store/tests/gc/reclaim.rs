@@ -331,3 +331,123 @@ fn a_local_output_keeps_what_it_names_and_never_stops_reclaim() -> io::Result<()
     assert!(local.join("run").is_file());
     Ok(())
 }
+
+const LOCAL_DEP: &str = "/nix/store/22222222222222222222222222222222-local-dep";
+const LOCAL_TOP: &str = "/nix/store/33333333333333333333333333333333-local-top";
+const LOCAL_UNUSED: &str = "/nix/store/44444444444444444444444444444444-local-unused";
+const LOCAL_CHAIN: &str = "/nix/store/55555555555555555555555555555555-local-chain";
+
+/// Import a local output, a file holding `contents`, as
+/// [crate::system::SystemStore::import_nar] does. Returns its NAR hash.
+fn import_local(store: &Path, path: &str, contents: &str) -> io::Result<String> {
+    let archive = nar(&["(", "type", "regular", "contents", contents, ")"]);
+    let mut hash = String::from("sha256:");
+    let digest: [u8; 32] = sha2::Sha256::digest(&archive).into();
+    crate::identity::append_nix32(&mut hash, &digest);
+    let expected = (archive.len() as u64, hash.as_str());
+    crate::store::import_verbatim(store, || Ok(()), path, expected, &archive[..])?;
+    Ok(hash)
+}
+
+fn name_of(path: &str) -> &str {
+    path.strip_prefix(PREFIX).unwrap()
+}
+
+/// Reclaim until nothing more goes. Returns how many objects went.
+fn reclaim_all<'a>(
+    registry: &Registry,
+    client: &crate::Client,
+    now: &mut u64,
+    roots: &[Root<'a>],
+) -> io::Result<usize> {
+    let mut total = 0;
+    let mut idle = 0;
+    while idle < 3 {
+        *now += 1;
+        let reclaimed = registry.reclaim(client, *now, 0, 10, || Ok(roots.to_vec()))?;
+        total += reclaimed.objects;
+        idle = if reclaimed.objects == 0 { idle + 1 } else { 0 };
+    }
+    Ok(total)
+}
+
+#[test]
+fn an_unused_local_output_is_removed_and_a_rooted_one_kept_with_what_it_names() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    let object = install(&registry, &library);
+    // Two local outputs, the top one naming the other, which names the
+    // signed library, and one more that nothing uses.
+    import_local(&store, LOCAL_DEP, &format!("exec {ROOT}/bin"))?;
+    let top = import_local(&store, LOCAL_TOP, &format!("exec {LOCAL_DEP}"))?;
+    import_local(&store, LOCAL_UNUSED, &format!("exec {ROOT}/bin"))?;
+    let objects = registry.objects(&library.client)?;
+    let paths: Vec<_> = objects.iter().map(|o| o.store_path.as_str()).collect();
+    assert_eq!(paths, [ROOT, LOCAL_DEP, LOCAL_TOP, LOCAL_UNUSED]);
+    assert_eq!(objects[1].references, [ROOT]);
+    assert_eq!(objects[2].references, [LOCAL_DEP]);
+    let root = Root {
+        kind: RootKind::Receipt,
+        store_path: LOCAL_TOP,
+        nar_hash: &top,
+    };
+    let mut now = 0;
+    assert_eq!(
+        reclaim_all(&registry, &library.client, &mut now, &[root])?,
+        1
+    );
+    assert!(!store.join(name_of(LOCAL_UNUSED)).exists());
+    for path in [ROOT, LOCAL_DEP, LOCAL_TOP] {
+        assert!(store.join(name_of(path)).exists(), "{path}");
+    }
+    // Once nothing roots the top one, all of it goes.
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 3);
+    assert!(registry.objects(&library.client)?.is_empty());
+    // Reimported, it is recorded again.
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    assert_eq!(registry.objects(&library.client)?.len(), 1);
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 1);
+    assert_eq!(object.store_path, ROOT);
+    Ok(())
+}
+
+#[test]
+fn a_local_output_without_a_sound_record_is_kept_and_never_stops_reclaim() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    install(&registry, &library);
+    // An unrecorded entry, as from before records, and a recorded output
+    // naming it, which names the library too.
+    fs::write(store.join(name_of(LOCAL_DEP)), "unrecorded")?;
+    import_local(&store, LOCAL_TOP, &format!("{LOCAL_DEP} {ROOT}"))?;
+    // Recorded, naming only a recorded output, but that one is not sound.
+    import_local(&store, LOCAL_CHAIN, LOCAL_TOP)?;
+    // A recorded output whose entry was replaced since.
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    let replaced = store.join(name_of(LOCAL_UNUSED));
+    fs::copy(&replaced, tmp.path().join("copy"))?;
+    // The same bytes and times, at a new inode.
+    File::open(tmp.path().join("copy"))?
+        .set_modified(fs::symlink_metadata(&replaced)?.modified()?)?;
+    fs::remove_file(&replaced)?;
+    fs::rename(tmp.path().join("copy"), &replaced)?;
+    assert_eq!(
+        registry.objects(&library.client)?,
+        [identity(&library)],
+        "only the signed library is sound"
+    );
+    let mut now = 0;
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 0);
+    for path in [ROOT, LOCAL_DEP, LOCAL_TOP, LOCAL_UNUSED, LOCAL_CHAIN] {
+        assert!(store.join(name_of(path)).exists(), "{path}");
+    }
+    // Reimporting records the replaced entry, which then goes.
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 1);
+    assert!(!replaced.exists());
+    Ok(())
+}
