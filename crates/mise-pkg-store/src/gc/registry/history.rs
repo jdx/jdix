@@ -96,7 +96,10 @@ impl Registry {
                 "registry observation requires entries without history",
             ));
         }
-        self.observation()?.observe(inventory, now, grace)
+        let observation = self.observation()?;
+        let plan = observation.observe(inventory, now, grace)?;
+        observation.verify_candidates(super::candidates(&plan))?;
+        Ok(plan)
     }
 }
 
