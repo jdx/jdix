@@ -28,7 +28,7 @@ mod native {
     fn approvals(input: impl Read, system: &str) -> Result<Vec<Resolution>> {
         let mut rows: Vec<Resolution> = serde_json::from_reader(input)?;
         // Apply the publisher's validation, including duplicate rejection.
-        mise_pkg_index::generate(rows.clone())?;
+        mise_pkg_index::check_resolutions(&rows)?;
         rows.retain(|row| row.system == system);
         if rows.is_empty() {
             return Err(format!("no approved outputs for {system}").into());

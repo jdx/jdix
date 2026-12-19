@@ -1,13 +1,13 @@
 use ed25519_dalek::{Signer, SigningKey};
 use mise_pkg_index::feed::{Checkpoint, Error, Snapshot, encode_snapshot};
 
-const MANIFEST: &[u8] = br#"{"format":"mise-pkg-index-v2","shards":[]}"#;
+const ROOT: &[u8] = br#"{"format":"mise-pkg-index-v3","buckets":[]}"#;
 
 #[test]
-fn channel_binds_both_locator_fields_and_the_manifest_key() {
+fn channel_binds_both_locator_fields_and_the_root_digest() {
     let key = SigningKey::from_bytes(&[1; 32]);
     let public = key.verifying_key().to_bytes();
-    let bytes = encode_snapshot(2, 100, 200, MANIFEST).unwrap();
+    let bytes = encode_snapshot(2, 100, 200, ROOT).unwrap();
     let signature = key.sign(&bytes).to_bytes();
     let staged = Snapshot::verify(&bytes, &signature, &public, 100, None).unwrap();
     assert_eq!(staged.expires(), 200);
@@ -19,20 +19,17 @@ fn channel_binds_both_locator_fields_and_the_manifest_key() {
     let saved: Checkpoint = verified.checkpoint().to_string().parse().unwrap();
     assert_eq!(saved, locator);
     assert_eq!(saved.sequence(), 2);
-    let sig = key.sign(MANIFEST).to_bytes();
-    verified.open_manifest(MANIFEST, &sig).unwrap();
+    // The snapshot signature covers the root through its digest only.
+    assert!(matches!(
+        verified.open_root(ROOT),
+        Err(Error::Index(mise_pkg_index::Error::Root))
+    ));
+    let changed = [ROOT, b" "].concat();
+    assert!(matches!(
+        verified.open_root(&changed),
+        Err(Error::Index(mise_pkg_index::Error::Digest))
+    ));
     let other = SigningKey::from_bytes(&[2; 32]);
-    assert!(
-        verified
-            .open_manifest(MANIFEST, &other.sign(MANIFEST).to_bytes())
-            .is_err()
-    );
-    let changed = [MANIFEST, b" "].concat();
-    assert!(
-        verified
-            .open_manifest(&changed, &key.sign(&changed).to_bytes())
-            .is_err()
-    );
 
     for (sequence, hash) in [(3, saved.snapshot_sha256().to_owned()), (2, "0".repeat(64))] {
         let pointer = serde_json::json!({"sequence": sequence, "snapshot_sha256": hash});
@@ -59,7 +56,7 @@ fn channel_binds_both_locator_fields_and_the_manifest_key() {
 fn reject_rewinds_and_equivocation_even_with_valid_signatures() {
     let key = SigningKey::from_bytes(&[1; 32]);
     let verify = |sequence, issued, now, previous: Option<&Checkpoint>| {
-        let bytes = encode_snapshot(sequence, issued, 200, MANIFEST).unwrap();
+        let bytes = encode_snapshot(sequence, issued, 200, ROOT).unwrap();
         Snapshot::verify(
             &bytes,
             &key.sign(&bytes).to_bytes(),

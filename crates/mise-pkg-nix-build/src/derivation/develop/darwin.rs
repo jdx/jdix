@@ -12,6 +12,7 @@ use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
 use mise_pkg_relocate::RelocatedObject;
 use mise_pkg_store::source::LargeSource;
+use mise_pkg_store::system;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -106,6 +107,47 @@ impl DevShellPlan {
         self.invoke_relocated(scratch, argv, snapshot, Some(inputs))
     }
 
+    /// Like [Self::run_relocated_trusted] for inputs in the user's system
+    /// store ([mise_pkg_store::system]), which the command uses in place, at
+    /// their original paths: nothing is copied, rewritten or signed again.
+    /// Every input must be at its store path. Only the command's build
+    /// directory is created under `scratch` and removed.
+    pub fn run_in_system_store_trusted(
+        &self,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+    ) -> Result<Output, BuildError> {
+        self.invoke(scratch, argv, None, Inputs::System)
+    }
+
+    /// Like [Self::run_in_system_store_trusted], with a disposable writable
+    /// copy of the selected project as in
+    /// [Self::run_relocated_trusted_in_snapshot].
+    pub fn run_in_system_store_trusted_in_snapshot(
+        &self,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: &LargeSource<'_>,
+        cwd: &Path,
+    ) -> Result<Output, BuildError> {
+        let snapshot = Some(Snapshot::new(snapshot, cwd)?);
+        self.invoke(scratch, argv, snapshot, Inputs::System)
+    }
+
+    fn invoke_relocated(
+        &self,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: Option<Snapshot<'_>>,
+        reuse: Option<&Path>,
+    ) -> Result<Output, BuildError> {
+        let inputs = match reuse {
+            Some(inputs) => Inputs::Reused(inputs),
+            None => Inputs::Scratch,
+        };
+        self.invoke(scratch, argv, snapshot, inputs)
+    }
+
     // Relocate the inputs durably into an empty directory, or verify an
     // earlier relocation there.
     fn reused_inputs(&self, inputs: &Path) -> Result<Vec<RelocatedObject>, BuildError> {
@@ -119,13 +161,17 @@ impl DevShellPlan {
         }
     }
 
-    fn invoke_relocated(
+    fn invoke(
         &self,
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
         snapshot: Option<Snapshot<'_>>,
-        reuse: Option<&Path>,
+        source: Inputs<'_>,
     ) -> Result<Output, BuildError> {
+        let reuse = match source {
+            Inputs::Reused(inputs) => Some(inputs),
+            Inputs::Scratch | Inputs::System => None,
+        };
         if argv.first().is_none_or(|arg| {
             let program = arg.as_ref().as_encoded_bytes();
             program.is_empty() || program.starts_with(b"-") || program.contains(&b'/')
@@ -152,13 +198,14 @@ impl DevShellPlan {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(scratch)?;
         let temp = Scratch(Some(temp.keep()));
-        let prefix = match reuse {
-            Some(inputs) => inputs.to_owned(),
-            None => temp.path().join("s"),
+        let prefix = match source {
+            Inputs::Reused(inputs) => inputs.to_owned(),
+            Inputs::Scratch => temp.path().join("s"),
+            Inputs::System => PathBuf::from(system::STORE),
         };
         let build = temp.path().join("b");
         let work = build.join("work");
-        if reuse.is_none() {
+        if let Inputs::Scratch = source {
             fs::DirBuilder::new().mode(0o700).create(&prefix)?;
         }
         fs::create_dir(&build)?;
@@ -170,15 +217,31 @@ impl DevShellPlan {
             None => work.clone(),
         };
 
-        let objects = match reuse {
-            Some(inputs) => self.reused_inputs(inputs)?,
-            None => {
+        let mut names = BTreeMap::new();
+        let mut inputs = Vec::new();
+        if let Inputs::System = source {
+            // Each input is already where the shell names it.
+            system::SystemStore::open().map_err(std::io::Error::from)?;
+            for object in plan.closure.values() {
+                if object.path.as_os_str() != object.store_path.as_str() {
+                    return Err(Invalid(format!(
+                        "{} is not in the system store",
+                        object.store_path
+                    )));
+                }
+                let name = store_name(&object.store_path)?;
+                names.insert(name, &object.store_path[..]);
+                inputs.push(object.path.clone());
+            }
+        }
+        let objects = match source {
+            Inputs::Reused(inputs) => self.reused_inputs(inputs)?,
+            Inputs::Scratch => {
                 let trees = relocation_trees(plan.closure.values());
                 mise_pkg_relocate::relocate_scratch(&trees, &prefix)?
             }
+            Inputs::System => Vec::new(),
         };
-        let mut names = BTreeMap::new();
-        let mut inputs = Vec::new();
         for object in &objects {
             names.insert(
                 store_name(&object.source.store_path)?,
@@ -214,6 +277,17 @@ impl DevShellPlan {
         // Use the build cleaner even when collecting the output failed.
         temp.finish(output)
     }
+}
+
+/// Where a command's inputs come from.
+#[derive(Clone, Copy)]
+enum Inputs<'a> {
+    /// A fresh relocation under the scratch directory.
+    Scratch,
+    /// A durable relocation in this directory.
+    Reused(&'a Path),
+    /// The system store, in place.
+    System,
 }
 
 /// A scratch directory that the build cleaner removes on every path.

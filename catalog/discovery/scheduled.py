@@ -12,13 +12,13 @@ import time
 from zipfile import ZipFile
 
 from catalog import rows
-from catalog.r2 import review_digest
+from catalog.r2 import approval_digest
 from catalog.discovery import daily_scan, native_pages, summary
 from catalog.discovery.capture import decode, read
 from catalog.discovery.discover import require
 from catalog.discovery.release import BASE, RELEASE
 
-REPO = "jdx/mise-pkg"
+REPO = "jdx/jdix"
 WORKFLOW = ".github/workflows/nix-discovery.yml"
 MAX_ARCHIVE = 2 << 30
 MAX_STATE = 1 << 30
@@ -228,7 +228,7 @@ def recover_offers(root, queue):
     checkpoint = decode(read(root / "checkpoint.json", daily_scan.STATE_LIMIT))
     result = checkpoint["result"]
     jobs = checkpoint.get("signed_jobs")
-    if jobs and result["approval_sha256"] != review_digest(rows.REVIEW):
+    if jobs and result["approval_sha256"] != approval_digest(rows.REVIEW):
         require(result["approved"] is False, "expected an unapproved discovery checkpoint")
         daily_scan.document(queue, dict(source=result["source"], jobs=jobs))
 

@@ -69,7 +69,12 @@ impl Cache {
         Ok(self.history()?.floor)
     }
 
-    pub(super) fn confirm_unfetched(&self, target: &Checkpoint, hash: &[u8; 32]) -> Result<()> {
+    pub(super) fn confirm_unfetched(
+        &self,
+        target: &Checkpoint,
+        kind: &str,
+        hash: &[u8; 32],
+    ) -> Result<()> {
         let _lock = self.lock()?;
         let saved = self.history()?;
         if target != &saved.floor {
@@ -78,13 +83,13 @@ impl Cache {
         saved.check_unfetched(hash)?;
         // The second clock callback could have yielded to another fill at
         // this same checkpoint. Reject new files and dangling links alike.
-        let path = self.0.join(format!("shards-{}", hex::encode(hash)));
+        let path = self.0.join(format!("{kind}-{}", hex::encode(hash)));
         match path.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
             Ok(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "feed shard changed during lookup",
+                "feed object changed during lookup",
             )
             .into()),
         }
@@ -120,17 +125,21 @@ impl Cache {
     pub(super) fn commit(
         &self,
         target: &Checkpoint,
-        proof: [Object; 4],
-        shard: Option<([u8; 32], Object)>,
+        proof: [Object; 3],
+        fills: Vec<([u8; 32], Object)>,
     ) -> Result<()> {
         let _lock = self.lock()?;
         // Merge concurrent fills even when the snapshot itself didn't change.
         let mut history = self.history()?;
         target.check_floor(&history.floor)?;
-        let added = shard
-            .as_ref()
-            .is_some_and(|(hash, _)| history.record(*hash));
-        for object in proof.into_iter().chain(shard.map(|(_, data)| data)) {
+        let mut added = false;
+        for (hash, _) in &fills {
+            added |= history.record(*hash);
+        }
+        for object in proof
+            .into_iter()
+            .chain(fills.into_iter().map(|(_, data)| data))
+        {
             if let Some(path) = object.pending {
                 self.replace(&path, &object.bytes)?;
             }
