@@ -18,14 +18,19 @@ use std::time::Instant;
 
 const CACHE: &str = "https://cache.nixos.org/";
 
-struct Mirror {
-    dir: PathBuf,
-    online: bool,
-    requests: usize,
-    downloads: usize,
+pub(crate) struct Mirror {
+    pub(crate) dir: PathBuf,
+    pub(crate) online: bool,
+    pub(crate) requests: usize,
+    pub(crate) downloads: usize,
 }
 
 impl Mirror {
+    /// A narinfo or NAR from the mirror of cache.nixos.org.
+    pub(crate) fn cache(&mut self, key: &str) -> io::Result<Cursor<Vec<u8>>> {
+        self.get("cache", key, &format!("{CACHE}{key}"))
+    }
+
     fn file(&self, namespace: &str, key: &str) -> PathBuf {
         self.dir
             .join(namespace)
@@ -113,7 +118,7 @@ impl Mirror {
     }
 }
 
-fn private_dir(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn private_dir(path: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     path.canonicalize()
@@ -149,7 +154,7 @@ fn attempt(
     let start = Instant::now();
     let plan = root
         .plan_with_fetches(closure, None, (&client, &store, &builds), fetches, |key| {
-            mirror.get("cache", key, &format!("{CACHE}{key}"))
+            mirror.cache(key)
         })
         .map_err(|e| (json!({"plan_seconds": start.elapsed().as_secs_f64()}), e))?;
     let plan_seconds = start.elapsed().as_secs_f64();
@@ -181,11 +186,11 @@ fn attempt(
     }))
 }
 
-/// `realize <nars> <mirror> <online|offline> <work> <kind> <name> <project> <tracked> <rev> <lastModified>`
+/// `realize <nars> <mirror> <online|offline> <work> <system> <kind> <name> <project> <tracked> <rev> <lastModified>`
 pub fn realize(args: &[String]) -> Value {
-    let [nars, mirror, mode, work, kind, name, git @ ..] = args else {
+    let [nars, mirror, mode, work, system, kind, name, git @ ..] = args else {
         panic!(
-            "realize <nars> <mirror> <online|offline> <work> <kind> <name> <project> <tracked> <rev> <lastModified>"
+            "realize <nars> <mirror> <online|offline> <work> <system> <kind> <name> <project> <tracked> <rev> <lastModified>"
         )
     };
     let nars = DirCache(nars.into());
@@ -201,7 +206,7 @@ pub fn realize(args: &[String]) -> Value {
     let fetches = LockedFetches::new(&nars, LockedFetchPolicy::default(), offline);
     let resolved = match root.resolve_installable_with_fetches(
         &inputs,
-        "x86_64-linux",
+        system,
         installable(kind, name),
         &fetches,
     ) {

@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
 """Compare native evaluation of real locked flakes with official Nix 2.36.
 
-Local only. See README.md. Reads `cohort.tsv`, `projects/<id>/` and `nars/`
-from the data directory and writes `results/` there. Both evaluators run in
-Bubblewrap with no network, an empty home and no credentials. Nothing from
-a project is built or run here.
+Local only. See README.md. Reads `cohort.tsv`, `git/<id>/` and `nars/`
+from the data directory and writes `results/` there (or `--results`). Both
+evaluators run in Bubblewrap with no network, an empty home and no
+credentials. On macOS only the native side runs, under Seatbelt, against the
+official rows a Linux run recorded (`--recorded-nix`). Comparing builds and
+runs nothing from a project; `--realize` and `--develop` do, sandboxed.
 """
 
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
+import platform
+import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
-SYSTEM = "x86_64-linux"
+DARWIN = platform.system() == "Darwin"
 NIX_ARCHIVE_SHA256 = "c4d1aed088f62aa729823cffa3269e880de6ce6102fecb8909f2821eedb2f2eb"
 NIX = "/nix/store/wmva6d5hsanyh2lbl08fcc5a3xhn1szq-nix-2.36.0/bin/nix"
 TIMEOUT = 900
@@ -49,27 +57,35 @@ NIX_OPTIONS = [
     "--option", "allow-import-from-derivation", "false",
     "--option", "use-registries", "false",
 ]
+# Selections use explicit attribute paths, so this only matters where an
+# expression consults the evaluating host's system.
+SYSTEM_OPTION = "system"
 CATEGORY = {"package": "packages", "shell": "devShells", "app": "apps"}
 FLAKE = "git+file:///project?shallow=1"
-# One evaluation per category, so a category that fails to evaluate (for
-# example a flake-parts partition that fetches a second lock) is unknown,
-# not absent, and does not hide the others.
-ENUMERATE = {
-    category: f"""
+
+
+def enumerate_expressions(system):
+    """One evaluation per category, so a category that fails to evaluate (for
+    example a flake-parts partition that fetches a second lock) is unknown,
+    not absent, and does not hide the others."""
+    expressions = {
+        category: f"""
 let
   o = (builtins.getFlake "{FLAKE}").outputs;
-  s = "{SYSTEM}";
+  s = "{system}";
 in
   if o ? {category} && o.{category} ? ${{s}} then builtins.attrNames o.{category}.${{s}} else [ ]
 """
-    for category in ("packages", "apps", "devShells")
-}
-ENUMERATE["legacy"] = f"""
+        for category in ("packages", "apps", "devShells")
+    }
+    expressions["legacy"] = f"""
 let
   o = (builtins.getFlake "{FLAKE}").outputs;
 in
-  builtins.filter (a: o ? ${{a}} && o.${{a}} ? "{SYSTEM}") [ "defaultPackage" "defaultApp" "devShell" ]
+  builtins.filter (a: o ? ${{a}} && o.${{a}} ? "{system}") [ "defaultPackage" "defaultApp" "devShell" ]
 """
+    return expressions
+
 MAIN_PROGRAM = "p: p.meta.mainProgram or null"
 APP_PROGRAM = (
     "a: { program = builtins.unsafeDiscardStringContext a.program; "
@@ -91,10 +107,9 @@ def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.D
     """Run inner inside sandbox and return (exit code, wall seconds, peak RSS in MiB).
     `sandbox` is a Bubblewrap command line ending before `--`."""
     with tempfile.TemporaryDirectory() as report:
-        cmd = ["timeout", "-k", "5", str(timeout), *prlimit(), *sandbox, *mounts,
-               "--bind", report, "/report", "--",
+        cmd = [*prlimit(), *sandbox, *mounts, "--bind", report, "/report", "--",
                "/usr/bin/time", "-f", "%e %M", "-o", "/report/time", *inner]
-        rc = subprocess.run(cmd, stdout=stdout, stderr=stderr, stdin=stdin).returncode
+        rc = run_limited(cmd, timeout, 5, stdout=stdout, stderr=stderr, stdin=stdin)
         try:
             fields = Path(report, "time").read_text().split()
             return rc, float(fields[-2]), round(int(fields[-1]) / 1024)
@@ -104,6 +119,238 @@ def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.D
 
 def prlimit():
     return ["prlimit", f"--as={MEMORY}", "--core=0", "--"]
+
+
+def time_command(report):
+    """The host's time(1) writing wall seconds and peak RSS to `report`."""
+    if DARWIN:
+        return ["/usr/bin/time", "-l", "-o", str(report)]
+    return ["/usr/bin/time", "-f", "%e %M", "-o", str(report)]
+
+
+def read_time(report):
+    """(wall seconds, peak RSS in MiB) from a time_command report, or Nones.
+    GNU time reports KiB; macOS reports bytes."""
+    try:
+        text = Path(report).read_text()
+        if DARWIN:
+            seconds = float(re.search(r"([0-9.]+) real", text).group(1))
+            rss = int(re.search(r"(\d+)\s+maximum resident set size", text).group(1))
+            return seconds, round(rss / (1 << 20))
+        fields = text.split()
+        return float(fields[-2]), round(int(fields[-1]) / 1024)
+    except (OSError, AttributeError, IndexError, ValueError):
+        return None, None
+
+
+def sbpl_string(path):
+    """A Seatbelt (SBPL) string literal: only `\\` and `"` are escaped, and
+    other characters, including non-ASCII ones, stand for themselves."""
+    text = str(path)
+    if any(ord(c) < 0x20 or c == "\x7f" for c in text):
+        raise ValueError(f"control character in sandbox path {text!r}")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# Commands started by run_limited and not yet waited for. Each runs in its
+# own session, out of reach of the terminal's signals, so an interrupted
+# driver stops them itself.
+RUNNING = set()
+RUNNING_LOCK = threading.Lock()
+STOPPING = threading.Event()
+
+
+def run_limited(cmd, limit, grace, **kwargs):
+    """Run `cmd` in a new process group and return its exit status, or 124 as
+    timeout(1) does after `limit` seconds. When it exits or times out, the
+    rest of its group gets SIGTERM, and SIGKILL once it has had `grace`
+    seconds to exit, so the programs it started stop too. A descendant that
+    leaves the group gets neither; pass files, not pipes, for output, which
+    such a process could hold open."""
+    with RUNNING_LOCK:
+        if STOPPING.is_set():
+            raise KeyboardInterrupt
+        proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+        RUNNING.add(proc)
+    try:
+        exited = wait_unreaped(proc, limit)
+    finally:
+        # Also after a normal exit: a program it forked may still run.
+        stop_groups([proc], grace)
+        # Reap the leader only now and under the lock: until then its pid,
+        # which names the group, cannot be reused by another process.
+        with RUNNING_LOCK:
+            status = proc.wait()
+            RUNNING.discard(proc)
+    return status if exited else 124
+
+
+def wait_unreaped(proc, limit):
+    """Whether `proc` exits within `limit` seconds. It is left unreaped."""
+    deadline = time.monotonic() + limit
+    delay = 0.005
+    while not leader_exited(proc):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(delay)
+        delay = min(delay * 2, 0.1)
+    return True
+
+
+def leader_exited(proc):
+    """Whether `proc` has exited, without reaping it."""
+    if hasattr(os, "waitid"):
+        # macOS reports a stopped child too, even without WSTOPPED.
+        result = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        return result is not None and result.si_code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED)
+    # macOS before Python 3.13 has no waitid. A kqueue exit filter fires at
+    # once for an exited process or refuses one that is a zombie already.
+    kqueue = select.kqueue()
+    try:
+        event = select.kevent(proc.pid, filter=select.KQ_FILTER_PROC,
+                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
+        return bool(kqueue.control([event], 1, 0))
+    except ProcessLookupError:
+        return True
+    finally:
+        kqueue.close()
+
+
+def descendant_groups(pgids):
+    """The groups of descendants of the members of `pgids` that left their
+    group, as the library's local builders do on macOS. Seatbelt does not
+    stop a builder whose parent died, so the driver stops these groups too.
+    Found while a tracked group still links them: an orphan's parent is no
+    longer its ancestor."""
+    table = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True).stdout
+    children, group = {}, {}
+    for line in table.splitlines():
+        pid, ppid, pgid = map(int, line.split())
+        children.setdefault(ppid, []).append(pid)
+        group[pid] = pgid
+    # From every member, as a leader may be gone.
+    found, stack = set(), [pid for pid, pgid in group.items() if pgid in pgids]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            stack.append(child)
+            found.add(group[child])
+    return found - set(pgids) - {os.getpgrp()}
+
+
+def stopped(pgids, limit=2):
+    """Wait up to `limit` seconds until every process in `pgids` is stopped
+    or a zombie. `killpg` returns before a signal lands, and a process
+    still running could start another group after a scan."""
+    deadline = time.monotonic() + limit
+    while True:
+        table = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True).stdout
+        states = [line.split() for line in table.splitlines()]
+        if all(state[0] in "TZ" for pgid, state in states if int(pgid) in pgids):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+
+
+def stop_groups(procs, grace):
+    """SIGTERM each process's group and the groups its descendants started,
+    then SIGKILL the groups still running once `grace` seconds have passed.
+    A leader may exit before the rest of its group, so wait for the groups,
+    not the leaders. The leaders must not have been reaped, or their pids
+    could name an unrelated group.
+
+    Every group found is stopped, and once its members are, the groups they
+    started are found and stopped in turn, until none appears, so no
+    process can start another group unseen. This happens before SIGTERM
+    and before SIGKILL. In between, the groups that any tracked group
+    starts are found on every poll, the first right after the groups are
+    continued. A process that starts a group and is reaped between two
+    polls leaves no link to find it by. A descendant group is signalled
+    only while it has members."""
+    def kill(pgid, sig):
+        try:
+            os.killpg(pgid, sig)
+        # macOS refuses to signal a group holding only a zombie leader.
+        except (ProcessLookupError, PermissionError):
+            pass
+    leaders = {proc.pid for proc in procs}
+    # Every descendant group found, kept so a group of zombies is not found
+    # again and again.
+    others = set()
+
+    def live():
+        # One snapshot for every group, as there can be many.
+        table = subprocess.run(["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True).stdout
+        members = {}
+        for line in table.splitlines():
+            pid, pgid = map(int, line.split())
+            members.setdefault(pgid, set()).add(pid)
+        running = [pgid for pgid in sorted(others) if members.get(pgid)]
+        # A leader stays a zombie in its group until reaped.
+        return running + [proc.pid for proc in procs
+                          if not leader_exited(proc) or members.get(proc.pid, set()) - {proc.pid}]
+
+    def freeze():
+        nonlocal others
+        while True:
+            groups = live()
+            for pgid in groups:
+                kill(pgid, signal.SIGSTOP)
+            stopped(set(groups))
+            found = descendant_groups(leaders | others) - others
+            if not found:
+                return live()
+            others |= found
+
+    frozen = freeze()
+    for pgid in frozen:
+        kill(pgid, signal.SIGTERM)
+    # A stopped process acts on SIGTERM once continued.
+    for pgid in frozen:
+        kill(pgid, signal.SIGCONT)
+    deadline = time.monotonic() + grace
+    while True:
+        found = descendant_groups(leaders | others) - others
+        for pgid in sorted(found):
+            kill(pgid, signal.SIGTERM)
+        others |= found
+        if not live() or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    for pgid in freeze():
+        kill(pgid, signal.SIGKILL)
+
+
+@contextlib.contextmanager
+def interruptible(jobs):
+    """A thread pool whose commands stop when the driver is interrupted or
+    told to stop: queued work is cancelled, no command starts, and every
+    running group gets SIGTERM and then SIGKILL. Results are published
+    only by the main thread, so an interrupted run publishes nothing more."""
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        try:
+            yield pool
+        except BaseException:
+            STOPPING.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            # Holding the lock keeps workers from reaping these leaders.
+            with RUNNING_LOCK:
+                stop_groups(list(RUNNING), 10)
+            raise
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def darwin_eval_profile(out):
+    """Seatbelt for the native evaluator on macOS: our own code, reading
+    verified inputs. No network, and writes only to its output directory."""
+    return (
+        "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n"
+        f"(allow file-write* (subpath {sbpl_string(out)}))\n"
+        '(allow file-write-data (literal "/dev/null"))\n'
+    )
 
 
 # DNS and CA certificates for `--fetch`, which shares the host network.
@@ -132,7 +379,8 @@ class Nix:
                 check=True,
             )
 
-    def __init__(self, data, online=False):
+    def __init__(self, data, system, online=False):
+        self.system = system
         self.online = online
         self._unpack(data)
 
@@ -140,7 +388,7 @@ class Nix:
         mounts = []
         for source, target in extra_mounts:
             mounts += ["--ro-bind", str(source), target]
-        options = NIX_OPTIONS if program == NIX else []
+        options = NIX_OPTIONS + ["--option", SYSTEM_OPTION, self.system] if program == NIX else []
         network = []
         if self.online and program == NIX:
             # Only to fill Nix's own fetcher cache in the work directory.
@@ -212,7 +460,7 @@ def seed(nix, data, pid, work):
     return None
 
 
-def nix_attribute(names, kind):
+def nix_attribute(names, kind, system):
     """The attribute the Nix CLI would select, or ("unknown", "") when a
     category it would consult first could not be enumerated."""
     for category, name in CHAINS[kind]:
@@ -221,12 +469,12 @@ def nix_attribute(names, kind):
         if known is None:
             return "unknown", ""
         if legacy and category in known:
-            return f"{category}.{SYSTEM}", ""
+            return f"{category}.{system}", ""
         if not legacy and name in known:
-            return f"{category}.{SYSTEM}.{name}", ""
+            return f"{category}.{system}.{name}", ""
     explicit = names[CATEGORY[kind]]
     if explicit:
-        return f"{CATEGORY[kind]}.{SYSTEM}.{explicit[0]}", explicit[0]
+        return f"{CATEGORY[kind]}.{system}.{explicit[0]}", explicit[0]
     return None, ""
 
 
@@ -269,12 +517,17 @@ def compare(native_doc, nix_doc, nix_root):
     }
 
 
-def native_command(data, binary, pid, kind, name, out, online=False):
+def native_command(data, binary, pid, kind, name, out, system, online=False):
     """With `online`, the tool may download sources that evaluation locks
     itself into the NAR cache. Otherwise it has no network and reads the
     cache only."""
     project = data / "git" / pid
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
+    if DARWIN:
+        return ["/usr/bin/sandbox-exec", "-p", darwin_eval_profile(out.parent)], [
+            str(binary), "eval", str(data / "nars"), system, kind, name, str(out),
+            str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified,
+        ]
     network = ["--share-net", *ONLINE_MOUNTS, "--setenv", "REAL_FLAKES_FETCH", "1"] if online else []
     return [
         "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", *network,
@@ -285,14 +538,65 @@ def native_command(data, binary, pid, kind, name, out, online=False):
         "--bind" if online else "--ro-bind", str(data / "nars"), "/nars",
         "--ro-bind", str(data / "git" / f"{pid}.tracked"), "/tracked",
         "--bind", str(out.parent), "/out", "--setenv", "HOME", "/tmp",
-    ], ["/real-flakes", "eval", "/nars", kind, name, f"/out/{out.name}",
+    ], ["/real-flakes", "eval", "/nars", system, kind, name, f"/out/{out.name}",
         "/project", "/tracked", rev, last_modified,
     ]
 
 
-def run_project(data, binary, nix, pid, slug, kinds):
+def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, online=False):
+    """Evaluate natively, with the same selection rule as the CLI."""
+    native_out = out / f"{kind}.native.json"
+    sandbox, inner = native_command(data, binary, pid, kind, name, native_out, system, online)
+    with open(out / f"{kind}.native.out", "wb") as so, open(out / f"{kind}.native.err", "wb") as se:
+        if DARWIN:
+            with tempfile.TemporaryDirectory() as report:
+                time_file = Path(report, "time")
+                rc = run_limited([*time_command(time_file), *sandbox, *inner], TIMEOUT, 5, stdout=so,
+                                 stderr=se, stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"})
+                secs, rss = read_time(time_file)
+        else:
+            rc, secs, rss = measured(sandbox, inner, so, se, mounts=[])
+    try:
+        native = json.loads((out / f"{kind}.native.out").read_text().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        native = {"status": "error", "stage": "crash",
+                  "error": f"exit {rc}: {(out / f'{kind}.native.err').read_text()[-1500:]}"}
+    native.update({"exit": rc, "seconds": secs, "rss_mib": rss})
+    if nix_root_hash and native.get("root_nar_hash") and native["root_nar_hash"] != nix_root_hash:
+        native["root_hash_mismatch"] = nix_root_hash
+    return native
+
+
+def recorded_root_hash(out):
+    try:
+        return json.loads((out / "metadata.json").read_text())["locked"]["narHash"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def recorded_project(data, results, binary, rows, system):
+    """Evaluate natively again and compare with official rows recorded by an
+    earlier run, on Linux, for the same system. Nix is not run."""
+    out = results / rows[0]["id"]
+    nix_root_hash = recorded_root_hash(out)
+    updated = []
+    for recorded in rows:
+        row = dict(recorded)
+        row.pop("diff", None)
+        row.pop("program_mismatch", None)
+        row["native"] = native_eval(data, binary, row["id"], row["kind"], row["name"], out, system, nix_root_hash)
+        row["native_host"] = platform.system().lower() + "-" + platform.machine()
+        if row["nix"].get("status") == "skipped":
+            row["verdict"] = "setup-error"
+        else:
+            row["verdict"] = verdict(row, out, row["kind"])
+        updated.append(row)
+    return updated
+
+
+def run_project(data, results, binary, nix, pid, slug, kinds, system):
     work = data / "work" / pid
-    out = data / "results" / pid
+    out = results / pid
     out.mkdir(parents=True, exist_ok=True)
     for sub in ("home", "tmp", "seeded"):
         (work / sub).mkdir(parents=True, exist_ok=True)
@@ -309,7 +613,7 @@ def run_project(data, binary, nix, pid, slug, kinds):
     except (ValueError, KeyError):
         nix_root_hash = None
     names, enumerate_errors = {}, {}
-    for category, expr in ENUMERATE.items():
+    for category, expr in enumerate_expressions(system).items():
         rc, *_ = nix.run(work, project, ["eval", "--impure", "--json", "--expr", expr],
                          out / f"names.{category}.json", out / f"names.{category}.err")
         if rc:
@@ -321,23 +625,10 @@ def run_project(data, binary, nix, pid, slug, kinds):
     for kind in kinds:
         row = {"project": slug, "id": pid, "kind": kind, "names": names.get(CATEGORY[kind]),
                "enumerate_error": enumerate_error}
-        attribute, name = nix_attribute(names, kind)
+        attribute, name = nix_attribute(names, kind, system)
         row["nix_attribute"] = attribute
         row["name"] = name
-        # Native, with the same selection rule as the CLI.
-        native_out = out / f"{kind}.native.json"
-        with open(out / f"{kind}.native.out", "wb") as so, open(out / f"{kind}.native.err", "wb") as se:
-            rc, secs, rss = measured(*native_command(data, binary, pid, kind, name, native_out, nix.online),
-                                     so, se, mounts=[])
-        try:
-            native = json.loads((out / f"{kind}.native.out").read_text().splitlines()[-1])
-        except (IndexError, json.JSONDecodeError):
-            native = {"status": "error", "stage": "crash",
-                      "error": f"exit {rc}: {(out / f'{kind}.native.err').read_text()[-1500:]}"}
-        native.update({"exit": rc, "seconds": secs, "rss_mib": rss})
-        if nix_root_hash and native.get("root_nar_hash") and native["root_nar_hash"] != nix_root_hash:
-            native["root_hash_mismatch"] = nix_root_hash
-        row["native"] = native
+        row["native"] = native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, nix.online)
         # Official.
         nix_row = {}
         if attribute is None:
@@ -421,53 +712,79 @@ REALIZE_TIMEOUT = 3600
 SHORT_ROOT = Path(os.environ.get("REAL_FLAKES_WORK", Path.home() / ".cache" / "rf"))
 
 
-def realize_project(data, binary, row):
-    """Realize the package selection through ClosurePlan. `online` fills the
-    mirror of cache.nixos.org and upstream fixed-output sources and may run
-    local builds. The cold and warm runs then use only the mirror: any key
-    it lacks fails closed without a network request."""
+def realize_project(data, results, binary, row, system, develop=False):
+    """Realize the package selection through ClosurePlan, or with `develop`
+    stage the dev shell and run a command in it. `online` fills the mirror
+    of cache.nixos.org and upstream fixed-output sources and may run local
+    builds. The cold and warm runs then use only the mirror: any key it
+    lacks fails closed without a network request."""
     pid = row["id"]
     project = data / "git" / pid
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
-    out = data / "results" / pid
+    out = results / pid
+    # A realize-only run can start from a fresh results directory.
+    out.mkdir(parents=True, exist_ok=True)
     result = {"id": pid, "project": row["project"], "kind": row["kind"], "name": row["name"]}
     # The build library needs exclusive use of its directories, which
     # another invocation for the same project would remove.
     SHORT_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(SHORT_ROOT, 0o700)
-    with open(SHORT_ROOT / f"{pid}.lock", "w") as lock:
+    with open(SHORT_ROOT / f"{pid}{'d' if develop else ''}.lock", "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return dict(result, online={"status": "error", "error": "another invocation is realizing it"})
-        return realize_locked(data, binary, row, project, rev, last_modified, out, result)
+            return dict(result, busy=True, online={"status": "error", "error": "another invocation is realizing it"})
+        # Publication happens after the lock is released, so a later owner
+        # may publish first. Its newer result must win.
+        result["started"] = time.time()
+        return realize_locked(data, binary, row, project, rev, last_modified, out, result, system, develop)
 
 
-def realize_locked(data, binary, row, project, rev, last_modified, out, result):
+def disk_mib(work):
+    """Disk use of each top-level directory the tool left in `work`."""
+    usage = {}
+    for child in sorted(work.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            du = subprocess.run(["du", "-sk", str(child)], capture_output=True, text=True)
+            if du.returncode == 0:
+                usage[child.name] = round(int(du.stdout.split()[0]) / 1024)
+    return usage
+
+
+def realize_locked(data, binary, row, project, rev, last_modified, out, result, system, develop):
     pid = row["id"]
+    command, tag = ("develop", "develop") if develop else ("realize", "realize")
     for mode in ("online", "offline"):
         # Relocation needs a private prefix shorter than every store path
         # in the closure, so realize under a short root.
-        work = SHORT_ROOT / f"{pid}{mode[:2]}"
+        work = SHORT_ROOT / f"{pid}{'d' if develop else ''}{mode[:2]}"
         if work.exists():
             subprocess.run(["chmod", "-R", "u+w", work], check=False)
             shutil.rmtree(work)
         work.mkdir(mode=0o700)
-        cmd = [str(binary), "realize", str(data / "nars"), str(data / "mirror"), mode, str(work),
-               row["kind"], row["name"], str(project), str(data / "git" / f"{pid}.tracked"), rev,
-               last_modified]
+        selection = [row["name"]] if develop else [row["kind"], row["name"]]
+        cmd = [str(binary), command, str(data / "nars"), str(data / "mirror"), mode, str(work), system,
+               *selection, str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified]
         start = time.monotonic()
-        with open(out / f"realize.{mode}.out", "wb") as so, open(out / f"realize.{mode}.err", "wb") as se:
+        with tempfile.TemporaryDirectory() as report, \
+                open(out / f"{tag}.{mode}.out", "wb") as so, open(out / f"{tag}.{mode}.err", "wb") as se:
+            time_file = Path(report, "time")
             try:
-                rc = subprocess.run(["timeout", "-k", "10", str(REALIZE_TIMEOUT), *cmd], stdout=so,
-                                    stderr=se, env={"PATH": "/usr/bin:/bin", "HOME": str(work)}).returncode
+                # Rust's temporary directory falls back to /tmp, which is
+                # short enough for relocated prefixes on macOS too.
+                rc = run_limited([*time_command(time_file), *cmd], REALIZE_TIMEOUT, 10, stdout=so, stderr=se,
+                                 env={"PATH": "/usr/bin:/bin", "HOME": str(work)})
             except OSError as error:
                 rc = str(error)
+            _, peak = read_time(time_file)
         try:
-            value = json.loads((out / f"realize.{mode}.out").read_text().splitlines()[-1])
+            value = json.loads((out / f"{tag}.{mode}.out").read_text().splitlines()[-1])
         except (IndexError, ValueError):
-            value = {"status": "error", "error": f"exit {rc}: {(out / f'realize.{mode}.err').read_text()[-1500:]}"}
+            value = {"status": "error", "error": f"exit {rc}: {(out / f'{tag}.{mode}.err').read_text()[-1500:]}"}
         value["wall_seconds"] = round(time.monotonic() - start, 2)
+        # Peak RSS of the tool or of any builder it waited for.
+        value["peak_rss_mib"] = peak
+        value["disk_mib"] = disk_mib(work)
         # Build only what the comparison qualified.
         matched = row["native"].get("drv_path")
         if value.get("status") == "ok" and value.get("drv_path") != matched:
@@ -476,9 +793,32 @@ def realize_locked(data, binary, row, project, rev, last_modified, out, result):
         if value.get("status") != "ok":
             break
     offline = result.get("offline", {})
-    if offline.get("status") == "ok":
+    if offline.get("status") == "ok" and not develop:
         result["smoke"] = smoke(offline, row)
     return result
+
+
+def darwin_smoke_profile(prefix, home, program):
+    """Seatbelt for the smoke test: the base rules of the library's build
+    profile (dyld, its shared cache, a few devices), the relocated prefix
+    read-only and an empty home. No network, Mach services, IPC or other
+    host files."""
+    rules = [
+        "(version 1)", "(deny default)", "(allow process-fork)",
+        "(allow signal (target same-sandbox))", "(allow process-info* (target self))",
+        "(allow sysctl-read)", '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
+        '(allow file-read* (literal "/") (literal "/usr/lib/dyld") (subpath "/System/Library/dyld")'
+        ' (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")'
+        ' (literal "/dev/random") (literal "/dev/urandom"))',
+        '(allow file-read* file-write-data (literal "/dev/null") (literal "/dev/zero") (subpath "/dev/fd"))',
+        f"(allow process-exec file-read* (subpath {sbpl_string(prefix)}))",
+        f"(allow file-read* file-write* (subpath {sbpl_string(home)}))",
+    ]
+    # getcwd and path resolution stat every ancestor. Metadata never
+    # includes a directory's entries.
+    ancestors = {a for path in (prefix, home, Path(program)) for a in Path(path).parents if a != Path("/")}
+    rules += [f"(allow file-read-metadata (literal {sbpl_string(a)}))" for a in sorted(ancestors)]
+    return "\n".join(rules) + "\n"
 
 
 def smoke(offline, row):
@@ -499,14 +839,55 @@ def smoke(offline, row):
     if not program:
         return {"status": "no-program"}
     prefix = package.parent
-    cmd = ["timeout", "-k", "5", "30", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent",
-           "--new-session", "--clearenv", "--ro-bind", str(prefix), str(prefix), "--proc", "/proc",
-           "--dev", "/dev", "--tmpfs", "/tmp", "--setenv", "HOME", "/tmp", "--setenv", "PATH",
-           str(package / "bin"), "--", program, "--version"]
-    proc = subprocess.run(cmd, capture_output=True)
-    text = (proc.stdout + proc.stderr).decode(errors="replace").strip()
-    return {"status": "ok" if proc.returncode == 0 else "error", "exit": proc.returncode,
-            "program": program, "output": text[:300]}
+    if DARWIN:
+        with tempfile.TemporaryDirectory(dir="/tmp") as home, tempfile.TemporaryFile() as output:
+            home = Path(home).resolve()
+            profile = darwin_smoke_profile(prefix.resolve(), home, program)
+            # An absolute launcher: the environment's PATH is the package's.
+            cmd = ["/usr/bin/sandbox-exec", "-p", profile, "--", program, "--version"]
+            try:
+                rc = run_limited(cmd, 30, 5, stdout=output, stderr=output, cwd=home, stdin=subprocess.DEVNULL,
+                                 env={"HOME": str(home), "PATH": str(package / "bin"), "TMPDIR": str(home)})
+            except OSError as error:
+                return {"status": "error", "program": program, "output": f"launch: {error}"}
+            output.seek(0)
+            text = output.read().decode(errors="replace").strip()
+        return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[:300]}
+    cmd = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+           "--ro-bind", str(prefix), str(prefix), "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+           "--setenv", "HOME", "/tmp", "--setenv", "PATH", str(package / "bin"), "--", program, "--version"]
+    with tempfile.TemporaryFile() as output:
+        rc = run_limited(cmd, 30, 5, stdout=output, stderr=output, stdin=subprocess.DEVNULL)
+        output.seek(0)
+        text = output.read().decode(errors="replace").strip()
+    return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[:300]}
+
+
+def publish(path, result):
+    """Add one project's result to `path`, which other invocations update too:
+    merge under a lock and replace the file whole."""
+    with open(path.with_name(path.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        published = json.loads(path.read_text()) if path.exists() else {}
+        # A later invocation that owned the project after this one has
+        # already published its newer result.
+        if published.get(result["id"], {}).get("started", 0) > result.get("started", 0):
+            return
+        published[result["id"]] = result
+        staged = path.with_name(f".{path.name}.{os.getpid()}")
+        staged.write_text(json.dumps(published, indent=1))
+        os.replace(staged, path)
+
+
+def chosen_rows(compared, ids, kinds):
+    """The first matching row per project, trying `kinds` in order."""
+    chosen = {}
+    for kind in kinds:
+        for row in compared:
+            if row["id"] in ids and row["id"] not in chosen and row["kind"] == kind \
+                    and row.get("verdict") == "match":
+                chosen[row["id"]] = row
+    return chosen
 
 
 def main():
@@ -516,51 +897,77 @@ def main():
     parser.add_argument("--only", nargs="*")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--kinds", nargs="*", default=["package", "app", "shell"])
+    parser.add_argument("--system", default="x86_64-linux",
+                        help="the flake output system to select and evaluate")
+    parser.add_argument("--results", default="results",
+                        help="results directory name inside the data directory")
+    parser.add_argument("--recorded-nix", action="store_true",
+                        help="evaluate natively only, against the official rows already in the results")
     parser.add_argument("--realize", action="store_true",
                         help="realize one matching package per project instead of comparing")
+    parser.add_argument("--develop", action="store_true",
+                        help="stage each matching dev shell from the cache and run a command in it")
     parser.add_argument("--fetch", action="store_true",
                         help="compare with the network, so both sides can fetch and cache "
                              "sources that evaluation locks itself")
     args = parser.parse_args()
+    # Every command's cleanup looks up its process groups.
+    if not shutil.which("ps"):
+        sys.exit("ps is required to stop each command's process groups")
+    # A closed terminal or a plain kill stops the commands as Ctrl-C does.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+    if DARWIN and args.fetch:
+        parser.error("--fetch compares with official Nix, which runs on Linux only")
     data = args.data.resolve()
+    results = data / args.results
     binary = data / "bin" / "real-flakes"
     binary.parent.mkdir(exist_ok=True)
-    shutil.copy2(args.binary, binary)
-    nix = Nix(data, online=args.fetch)
+    # Replace by rename: another run may be executing the old copy, and
+    # macOS kills a process whose signed executable changes under it.
+    staged = binary.with_name(f".real-flakes.{os.getpid()}")
+    shutil.copy2(args.binary, staged)
+    os.replace(staged, binary)
     cohort = [line.split("\t") for line in (data / "cohort.tsv").read_text().splitlines() if line]
     if args.only:
         cohort = [row for row in cohort if row[0] in args.only]
-    if args.realize:
-        compared = json.loads((data / "results" / "results.json").read_text())
+    ids = {c[0] for c in cohort}
+    if args.realize or args.develop:
+        compared = json.loads((results / "results.json").read_text())
         # A matching package, else a matching app, realized as compared:
         # an app keeps its own selection and program.
-        ids = {c[0] for c in cohort}
-        chosen = {}
-        for kind in ("package", "app"):
-            for row in compared:
-                if row["id"] in ids and row["id"] not in chosen and row["kind"] == kind \
-                        and row.get("verdict") == "match":
-                    chosen[row["id"]] = row
-        realized_file = data / "results" / "realize.json"
-        realized = json.loads(realized_file.read_text()) if realized_file.exists() else {}
-        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-            for result in pool.map(lambda r: realize_project(data, binary, r), chosen.values()):
-                realized[result["id"]] = result
+        chosen = chosen_rows(compared, ids, ["shell"] if args.develop else ["package", "app"])
+        realized_file = results / ("develop.json" if args.develop else "realize.json")
+        with interruptible(args.jobs) as pool:
+            for result in pool.map(lambda r: realize_project(data, results, binary, r, args.system, args.develop),
+                                   chosen.values()):
                 runs = result.get("offline", {}).get("runs", [])
                 print(result["id"], result["project"], result.get("online", {}).get("status"),
                       result.get("offline", {}).get("status"), [r.get("seconds") for r in runs],
                       result.get("smoke", {}).get("status"), file=sys.stderr, flush=True)
-                realized_file.write_text(json.dumps(realized, indent=1))
+                # Another invocation owns that project and publishes it.
+                if not result.get("busy"):
+                    publish(realized_file, result)
         return
-    results_file = data / "results" / "results.json"
+    results_file = results / "results.json"
     previous = {}
     if results_file.exists():
         for row in json.loads(results_file.read_text()):
             previous[(row["id"], row["kind"])] = row
-    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        futures = {
-            pool.submit(run_project, data, binary, nix, row[0], row[1], args.kinds): row for row in cohort
-        }
+    with interruptible(args.jobs) as pool:
+        if args.recorded_nix:
+            if not previous:
+                sys.exit(f"{results_file} has no recorded official rows")
+            by_project = {}
+            for (pid, kind), row in sorted(previous.items()):
+                if pid in ids and kind in args.kinds:
+                    by_project.setdefault(pid, []).append(row)
+            futures = [pool.submit(recorded_project, data, results, binary, rows, args.system)
+                       for rows in by_project.values()]
+        else:
+            nix = Nix(data, args.system, online=args.fetch)
+            futures = [pool.submit(run_project, data, results, binary, nix, row[0], row[1], args.kinds,
+                                   args.system) for row in cohort]
         for future in concurrent.futures.as_completed(futures):
             for row in future.result():
                 previous[(row["id"], row["kind"])] = row

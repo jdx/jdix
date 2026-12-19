@@ -386,6 +386,163 @@ fn store_relocation_keeps_linked_python_caches() {
     );
 }
 
+/// Hand out a few bytes at a time, as a pipe or a network file might.
+struct Trickle<'a>(&'a [u8]);
+
+impl std::io::Read for Trickle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = buf.len().min(self.0.len()).min(4099);
+        buf[..len].copy_from_slice(&self.0[..len]);
+        self.0 = &self.0[len..];
+        Ok(len)
+    }
+}
+
+fn rename_stream(data: &[u8], paths: &crate::paths::Paths) -> (Vec<u8>, crate::tree::Renamed) {
+    use sha2::Digest;
+    let mut out = Vec::new();
+    let mut hash = sha2::Sha256::new();
+    let renamed =
+        crate::tree::rename_stream(&mut Trickle(data), &mut out, &mut hash, paths).unwrap();
+    assert_eq!(
+        <[u8; 32]>::from(hash.finalize()),
+        <[u8; 32]>::from(sha2::Sha256::digest(&out))
+    );
+    assert_eq!(renamed.len, data.len() as u64);
+    (out, renamed)
+}
+
+#[test]
+fn store_renaming_streams_references_across_chunk_boundaries() {
+    use crate::tree::CHUNK;
+    let paths = crate::paths::Paths::store(Path::new("/tmp/abcde"), &[object(LIB)]).unwrap();
+    // The shortest reference the renaming recognizes: a hash part, a dash
+    // and one name byte. Name bytes follow it here, so it runs on.
+    let reference = &LIB[..LIB.len() - "lib-1.0".len() + 1];
+    assert_eq!(reference.len(), crate::paths::SHORTEST_REFERENCE);
+    let len = 3 * CHUNK;
+    let keep = reference.len() - 1;
+    for offset in [
+        0,
+        CHUNK - keep - 1,
+        CHUNK - keep,
+        CHUNK - 30,
+        CHUNK - 11,
+        CHUNK - 1,
+        CHUNK,
+        2 * CHUNK - keep - 4,
+        len - reference.len(),
+    ] {
+        let mut data = vec![b'x'; len];
+        data[offset..offset + reference.len()].copy_from_slice(reference.as_bytes());
+        let mut expected = data.clone();
+        expected[offset..offset + 10].copy_from_slice(b"/tmp/abcde");
+        let (out, renamed) = rename_stream(&data, &paths);
+        assert!(renamed.changed && renamed.text, "{offset}");
+        assert!(out == expected, "{offset}");
+    }
+    // Shorter mentions never match, even where a chunk ends.
+    let mut data = vec![b'x'; 2 * CHUNK];
+    for offset in [CHUNK - keep - 1, CHUNK + 100] {
+        data[offset..offset + keep].copy_from_slice(&reference.as_bytes()[..keep]);
+        data[offset + keep] = b'/';
+    }
+    let (out, renamed) = rename_stream(&data, &paths);
+    assert!(!renamed.changed && out == data);
+}
+
+#[test]
+fn store_renaming_streams_utf8_split_by_a_chunk() {
+    use crate::tree::CHUNK;
+    let paths = crate::paths::Paths::store(Path::new("/tmp/abcde"), &[object(LIB)]).unwrap();
+    let keep = crate::paths::SHORTEST_REFERENCE - 1;
+    // A four-byte character across the first chunk's emitted bytes.
+    for split in 1..4 {
+        let mut data = vec![b'a'; 2 * CHUNK];
+        let at = CHUNK - keep - split;
+        data[at..at + 4].copy_from_slice("𝄞".as_bytes());
+        let (out, renamed) = rename_stream(&data, &paths);
+        assert!(renamed.text && out == data, "{split}");
+    }
+    for bad in [&b"\0"[..], b"\xff", b"\xf0\x9d"] {
+        let mut data = vec![b'a'; 2 * CHUNK];
+        let at = 2 * CHUNK - bad.len();
+        data[at..].copy_from_slice(bad);
+        assert!(!rename_stream(&data, &paths).1.text, "{bad:?}");
+    }
+}
+
+/// GHC's static libraries exceed the limit for reading a file whole.
+/// Renaming the store directory streams them, but not a Mach-O image,
+/// which needs the whole file if it has to be signed again.
+#[test]
+fn store_relocation_streams_files_above_the_input_limit() {
+    let size = crate::tree::INPUT_LIMIT + 1;
+    let tail = format!("{LIB}/lib");
+    let write = |path: &Path, head: &[u8]| {
+        let mut file = fs::File::create(path).unwrap();
+        std::io::Write::write_all(&mut file, head).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, tail.as_bytes(), size - tail.len() as u64)
+            .unwrap();
+        file.set_len(size).unwrap();
+    };
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let archive = trees[1].1.join("lib/libbig.a");
+    write(&archive, format!("!<arch>\n{TOOL}/bin\0").as_bytes());
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    assert_eq!(report.archives_changed, 1);
+    let copy = dir.join(&LIB["/nix/store/".len()..]).join("lib/libbig.a");
+    let mut file = fs::File::open(&copy).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), size);
+    let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
+    let mut head = vec![0; 8 + TOOL.len()];
+    std::io::Read::read_exact(&mut file, &mut head).unwrap();
+    assert_eq!(head, format!("!<arch>\n{}", local(TOOL)).as_bytes());
+    let mut end = vec![0; tail.len()];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut end, size - tail.len() as u64).unwrap();
+    assert_eq!(end, local(&tail).as_bytes());
+    drop((file, store));
+
+    fs::remove_file(&archive).unwrap();
+    write(&archive, &[0xcf, 0xfa, 0xed, 0xfe]);
+    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(
+        error.to_string().contains("libbig.a: Mach-O image exceeds"),
+        "{error}"
+    );
+
+    // Only a marshal walk delimits CPython strings, so large bytecode fails.
+    fs::remove_file(&archive).unwrap();
+    write(&archive, &pyc(1, &[])[..17]);
+    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("libbig.a: CPython bytecode exceeds"),
+        "{error}"
+    );
+
+    // A streamed tar archive is refused like a small one.
+    fs::remove_file(&archive).unwrap();
+    write(&archive, &tar_header(false));
+    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+    assert!(error.to_string().contains("tar archive"), "{error}");
+
+    // A checked cache of a source too large to hash keeps its hash.
+    fs::remove_file(&archive).unwrap();
+    let py = trees[1].1.join("lib/py");
+    fs::create_dir_all(py.join("__pycache__")).unwrap();
+    write(&py.join("x.py"), b"X = 1\n");
+    fs::write(py.join("__pycache__/x.cpython-312.pyc"), pyc(3, &[])).unwrap();
+    let report = relocate_store(&trees, store_dir().path()).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 0);
+}
+
 /// A Java class starts with the magic number of a universal Mach-O file,
 /// then its version where a universal file has its slice count. Renaming
 /// the store directory moves its constant strings like any other bytes, and
@@ -462,6 +619,34 @@ fn store_relocation_refuses_case_aliases_of_closure_objects() {
     );
 }
 
+/// A name cut by a chunk boundary must not decide whether a reference is a
+/// case alias of a closure object.
+#[test]
+fn store_renaming_streams_case_aliases_whole() {
+    use crate::tree::CHUNK;
+    let paths = crate::paths::Paths::store(Path::new("/tmp/abcde"), &[object(LIB)]).unwrap();
+    let stream = |mention: &str, at: usize| {
+        let mut data = vec![b' '; 2 * CHUNK];
+        data[at..at + mention.len()].copy_from_slice(mention.as_bytes());
+        let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+        crate::tree::rename_stream(&mut Trickle(&data), &mut Vec::new(), &mut hash, &paths)
+    };
+    let alias = LIB.replace("lib-1.0", "LIB-1.0");
+    // The first chunk ends inside the alias's name.
+    for cut in [1, 3, 7] {
+        let error = stream(&alias, CHUNK - alias.len() + cut).err().unwrap();
+        assert!(error.to_string().contains("LIB-1.0"), "{error}");
+    }
+    // A longer name, cut right after the part that matches the alias, is
+    // refused as well: the bytes after it may not belong to the path. With
+    // the object's exact case it is no alias.
+    let error = stream(&format!("{alias}-docs"), CHUNK - alias.len())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("LIB-1.0-docs"), "{error}");
+    stream(&format!("{LIB}-docs"), CHUNK - LIB.len()).unwrap();
+}
+
 /// A CPython 3.12 module whose constants are `strings`, each followed by the
 /// marshal tag `N` (None), which is also a store name byte.
 fn pyc(flags: u32, strings: &[&str]) -> Vec<u8> {
@@ -504,6 +689,40 @@ fn store_renaming_reads_python_strings_whole() {
     let mut data = pyc(1, &[LIB, &format!("{LIB}N")]);
     let error = crate::binary::rewrite(&mut data, &paths, &mut report).unwrap_err();
     assert!(error.to_string().contains("lib-1.0N"), "{error}");
+}
+
+/// The archive check finds a ZIP64 whose locator is just outside the
+/// longest comment, and a tar header whose checksum sums signed bytes.
+#[test]
+fn store_renaming_finds_archives_at_their_limits() {
+    let zip = prefixed_zip64(&[b' '; 0xffff]);
+    assert_eq!(crate::binary::archive_in(&zip).unwrap(), Some("ZIP"));
+    let mut tar = tar_header(true);
+    tar[..5].copy_from_slice(b"caf\xe9\0");
+    tar_checksum(&mut tar, true);
+    assert_eq!(crate::binary::archive_in(&tar).unwrap(), Some("tar"));
+    // A header summed the other way doesn't match.
+    let mut damaged = tar.clone();
+    damaged[148..155].copy_from_slice(b"0000001");
+    assert_eq!(crate::binary::archive_in(&damaged).unwrap(), None);
+}
+
+/// A tar whose first name bytes look like a terminfo record's magic is
+/// still refused, in the terminfo directory too.
+#[test]
+fn store_relocation_refuses_tars_that_look_like_terminfo_records() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let entries = trees[0].1.join("share/terminfo/x");
+    fs::create_dir_all(&entries).unwrap();
+    let mut tar = tar_header(true);
+    tar[..2].copy_from_slice(&0x011au16.to_le_bytes());
+    let link = format!("{LIB}/lib");
+    tar[157..157 + link.len()].copy_from_slice(link.as_bytes());
+    tar_checksum(&mut tar, false);
+    fs::write(entries.join("x"), &tar).unwrap();
+    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+    assert!(error.to_string().contains("tar archive"), "{error}");
 }
 
 /// A terminfo record may name another object's tabset files, which prefix
@@ -595,10 +814,19 @@ fn tar_header(ustar: bool) -> Vec<u8> {
     if ustar {
         header[257..263].copy_from_slice(b"ustar\0");
     }
-    header[148..156].fill(b' ');
-    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
-    header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    tar_checksum(&mut header, false);
     header
+}
+
+/// Write a tar header's checksum, summing its bytes as unsigned or signed.
+fn tar_checksum(header: &mut [u8], signed: bool) {
+    header[148..156].fill(b' ');
+    let sum: i64 = if signed {
+        header[..512].iter().map(|&b| i64::from(b as i8)).sum()
+    } else {
+        header[..512].iter().map(|&b| i64::from(b)).sum()
+    };
+    header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
 }
 
 /// A ZIP behind a script stub, as self-extracting archives are: an entry,
@@ -631,7 +859,7 @@ fn prefixed_zip(signature: Option<bool>) -> Vec<u8> {
 /// A ZIP64 behind a script stub: the ZIP64 end record and its locator sit
 /// between the central directory and the end record, whose sizes are all
 /// ones.
-fn prefixed_zip64() -> Vec<u8> {
+fn prefixed_zip64(comment: &[u8]) -> Vec<u8> {
     let mut zip = b"#!/bin/sh\nexit 0\n".to_vec();
     zip.extend(b"PK\x03\x04");
     zip.extend([0; 26]);
@@ -647,7 +875,8 @@ fn prefixed_zip64() -> Vec<u8> {
     zip.extend(1u32.to_le_bytes());
     zip.extend(b"PK\x05\x06");
     zip.extend([0xff; 16]);
-    zip.extend([0; 2]);
+    zip.extend((comment.len() as u16).to_le_bytes());
+    zip.extend(comment);
     zip
 }
 
@@ -663,7 +892,7 @@ fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
         ("ZIP", prefixed_zip(None)),
         ("ZIP", prefixed_zip(Some(false))),
         ("ZIP", prefixed_zip(Some(true))),
-        ("ZIP", prefixed_zip64()),
+        ("ZIP", prefixed_zip64(b"")),
         ("tar", tar_header(true)),
         ("tar", tar_header(false)),
     ];
@@ -686,6 +915,39 @@ fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
             .join(&LIB["/nix/store/".len()..])
             .join("archive");
         assert_eq!(fs::read(copy).unwrap(), header);
+    }
+}
+
+/// Only 64-bit little-endian and universal Mach-O images are checked and
+/// signed again. Another Mach-O image that mentions the store is refused,
+/// whether read whole or streamed; one that doesn't copies unchanged.
+#[test]
+fn store_relocation_refuses_unchecked_mach_o_images() {
+    let streamed = crate::tree::INPUT_LIMIT as usize + 1;
+    for magic in [
+        [0xce, 0xfa, 0xed, 0xfe],
+        [0xfe, 0xed, 0xfa, 0xce],
+        [0xfe, 0xed, 0xfa, 0xcf],
+    ] {
+        for size in [256, streamed] {
+            let mut image = magic.to_vec();
+            image.resize(size, 0);
+            let source = tempfile::tempdir().unwrap();
+            let trees = sources(source.path());
+            let path = trees[1].1.join("image");
+            fs::write(&path, &image).unwrap();
+            let store = store_dir();
+            relocate_store(&trees, store.path()).unwrap();
+            let copy = store.path().join(&LIB["/nix/store/".len()..]).join("image");
+            assert!(fs::read(copy).unwrap() == image, "{magic:x?} {size}");
+
+            let mention = format!("{TOOL}/bin/sh");
+            image[32..32 + mention.len()].copy_from_slice(mention.as_bytes());
+            fs::write(&path, &image).unwrap();
+            let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+            assert!(error.to_string().contains("big-endian Mach-O"), "{error}");
+        }
     }
 }
 

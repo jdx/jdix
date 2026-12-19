@@ -1,0 +1,96 @@
+name: Nix catalog proposal
+on:
+  # A schedule, not workflow_run: this job holds the bucket credential, so
+  # it only runs trusted main code and finds the verification run itself.
+  # Hours apart from the daily nix-index run at 06:23.
+  schedule:
+    - cron: "37 3,9,15,21 * * *"
+  workflow_dispatch:
+    inputs:
+      native_run:
+        type: string
+        default: ""
+        description: One successful main verification run ID (default every run from the last day)
+
+permissions: {}
+
+# Shared only with the nix-index discover job, which opens release-update
+# proposals, so the two never open a proposal at the same time. Publishing
+# stays outside it: a pending proposal never displaces a pending publish.
+concurrency:
+  group: nix-catalog-proposal
+  cancel-in-progress: false
+  # Keep every pending run; never let one replace another's dispatch.
+  queue: max
+
+jobs:
+  propose:
+    if: >-
+      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.NIX_PROPOSE_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: nix-index
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
+      - name: Select new tools that passed on both platforms
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE_RUN: ${{ inputs.native_run }}
+        run: |
+          /usr/bin/python3 -B -m unittest discover -s catalog/discovery
+          # One review at a time: skip this run while any catalog proposal is open.
+          open=$(bash catalog/propose.sh --open)
+          if [[ -n $open ]]; then
+            echo "A catalog proposal is already open: #$open"
+            exit 0
+          fi
+          cli=$(python3 -B -m catalog.build)
+          echo "CATALOG_CLI=$cli" >>"$GITHUB_ENV"
+          /usr/bin/python3 -B -m catalog.discovery.propose_new fetch "$NATIVE_RUN" "$RUNNER_TEMP/evidence"
+          test -d "$RUNNER_TEMP/evidence" || { echo "No verification run with worker evidence in the last day."; exit 0; }
+          python3 -B -m catalog.rows fetch "$cli" >"$RUNNER_TEMP/approved.json"
+          /usr/bin/python3 -B -m catalog.discovery.propose_new propose \
+            "$RUNNER_TEMP/evidence" "$RUNNER_TEMP/discovery" "$RUNNER_TEMP/approved.json" "$RUNNER_TEMP/proposal"
+      - name: Check the whole proposed catalog fits the publisher's budget
+        if: fromJSON(steps.select.outputs.added || '0') > 0
+        run: /usr/bin/python3 -B -m catalog.discovery.propose_new budget "$RUNNER_TEMP/proposal/proposed.json"
+      - name: Bundle the proposed rows and describe them
+        if: fromJSON(steps.select.outputs.added || '0') > 0
+        run: |
+          "$CATALOG_CLI" catalog bundle-rows "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/proposal/proposed.json"
+          before=$(jq -er .sha256 catalog/review.json)
+          after=$(jq -er .sha256 "$RUNNER_TEMP/candidate/review.json")
+          python3 -B -m catalog.discovery.propose_new body "$RUNNER_TEMP/proposal/report.json" "$before" "$after" \
+            >"$RUNNER_TEMP/body.md"
+          cat "$RUNNER_TEMP/body.md" >>"$GITHUB_STEP_SUMMARY"
+      - name: Require green main before exposing the bucket credential
+        if: fromJSON(steps.select.outputs.added || '0') > 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B -c 'from catalog.refresh import check_build; check_build()'
+      - name: Stage immutable candidate rows for review
+        if: fromJSON(steps.select.outputs.added || '0') > 0
+        env:
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python3 -B -m catalog.rows stage "$CATALOG_CLI" "$RUNNER_TEMP/candidate"
+      - name: Open one proposal for review
+        if: fromJSON(steps.select.outputs.added || '0') > 0
+        env:
+          # A PR opened with GITHUB_TOKEN would not trigger the normal checks.
+          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          PROPOSAL_PREFIX: codex/nix-catalog-new
+          PROPOSAL_TITLE: "feat(catalog): propose new Nix tools for Linux and Apple Silicon"
+          PROPOSAL_BODY: ${{ runner.temp }}/body.md
+        run: bash catalog/propose.sh
