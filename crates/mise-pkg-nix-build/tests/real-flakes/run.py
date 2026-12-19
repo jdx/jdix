@@ -1258,11 +1258,13 @@ def main():
                         help="allow import from derivation on both sides: substitution from "
                              "cache.nixos.org, then local builds (see README)")
     args = parser.parse_args()
-    if args.ifd and (platform.system() != "Linux" or args.fetch or args.realize or args.develop or args.recorded_nix):
+    if args.ifd and (platform.system() != "Linux" or args.fetch or args.realize or args.develop
+                     or args.develop_local or args.recorded_nix):
         # `--fetch` shares the network, and Nix's IFD builds run unsandboxed.
-        # `--realize` and `--develop` evaluate without import from derivation.
-        parser.error("--ifd runs on Linux only, and not with --fetch, --realize, --develop "
-                     "or --recorded-nix")
+        # `--realize`, `--develop` and `--develop-local` evaluate without
+        # import from derivation.
+        parser.error("--ifd runs on Linux only, and not with --fetch, --realize, --develop, "
+                     "--develop-local or --recorded-nix")
     # Every command's cleanup looks up its process groups.
     if not shutil.which("ps"):
         sys.exit("ps is required to stop each command's process groups")

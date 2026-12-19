@@ -42,7 +42,10 @@ pub(super) fn split_source(source: &str) -> Result<(&str, &str), BuildError> {
     let rest = source.strip_prefix(STORE).unwrap_or_default();
     let (name, suffix) = rest.split_once('/').unwrap_or((rest, ""));
     check_name(name)?;
-    if !suffix.is_empty() && suffix.split('/').any(|c| matches!(c, "" | "." | "..")) {
+    // A NUL would end the path early at the system call.
+    if suffix.contains('\0')
+        || !suffix.is_empty() && suffix.split('/').any(|c| matches!(c, "" | "." | ".."))
+    {
         return Err(Invalid(format!("unsupported sandbox path source {source}")));
     }
     Ok((name, suffix))

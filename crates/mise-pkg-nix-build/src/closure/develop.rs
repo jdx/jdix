@@ -40,6 +40,13 @@ impl ClosurePlan {
     /// objects and can still fail after the inputs are realized: the shell's
     /// builder must be in the runtime closure of its inputs.
     ///
+    /// As for packages, each cached output is installed on its own, so the
+    /// store's size limits apply per output, not to the shell as a whole.
+    /// The caller's `fetch` transport owns the aggregate download budget. A
+    /// shell the signed cache fully covers is cheaper to stage with
+    /// [crate::LocalFlake::dev_shell_recorded], which checks every cache
+    /// root against one budget; try that first.
+    ///
     /// [Self::output] and [Self::store_path] are empty for such a plan, and
     /// it cannot be relocated. Review [Self::builds] and [Self::fetches], then
     /// call [Self::execute_dev_shell_trusted].
