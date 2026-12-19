@@ -664,16 +664,41 @@ fn walk(top: &File, path: &Below) -> io::Result<File> {
     }
 }
 
+/// An entry a copy opened up in its source, to seal again if the copy is
+/// abandoned: the directory it is in below the source's top, or None for
+/// the top itself, its name, and its stat from before.
+struct Loosened {
+    below: Option<Below>,
+    name: CString,
+    stat: rustix::fs::Stat,
+}
+
 /// Copy the tree at `name` in `from` to a new `to_name` in `to`, with the
 /// same modes. Directories and files a build sealed are opened up in the
-/// source as needed. Links are copied, never followed. A directory is
-/// reached again from the top for each one copied rather than held open,
-/// so a tree of any depth is copied with a few descriptors open at once.
-fn copy_tree_at(from: &File, name: &CStr, to: &File, to_name: &CStr) -> io::Result<()> {
+/// source as needed, each noted in `loosened` so that [reseal] can seal
+/// them again. Links are copied, never followed. A directory is reached
+/// again from the top for each one copied rather than held open, so a tree
+/// of any depth is copied with a few descriptors open at once.
+fn copy_tree_at(
+    from: &File,
+    name: &CStr,
+    to: &File,
+    to_name: &CStr,
+    loosened: &mut Vec<Loosened>,
+) -> io::Result<()> {
     let stat = rustix::fs::statat(from, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        return copy_entry(from, name, &stat, to, to_name, &mut Vec::new());
+        let notes = Notes {
+            below: None,
+            loosened,
+        };
+        return copy_entry(from, name, &stat, to, to_name, notes, &mut Vec::new());
     }
+    loosened.push(Loosened {
+        below: None,
+        name: name.to_owned(),
+        stat,
+    });
     let source = open_unsealed(from, name, &stat)?;
     rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
     let target = open_at(
@@ -693,14 +718,18 @@ fn copy_tree_at(from: &File, name: &CStr, to: &File, to_name: &CStr) -> io::Resu
             let entry = c_name(&entry)?;
             let stat =
                 rustix::fs::statat(&from, &entry, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
-            copy_entry(&from, &entry, &stat, &to, &entry, &mut dirs)?;
+            let notes = Notes {
+                below: Some(&path),
+                loosened: &mut *loosened,
+            };
+            copy_entry(&from, &entry, &stat, &to, &entry, notes, &mut dirs)?;
         }
         to.sync_all()?;
-        for (entry, stat, made_id) in dirs {
+        for (entry, stat, made_stat) in dirs {
             let mut sub = path.clone();
             sub.push((entry.clone(), stat));
             let mut sub_made = made.clone();
-            sub_made.push((entry, made_id));
+            sub_made.push((entry, made_stat));
             modes.push((sub_made.clone(), mode_of(&stat)));
             pending.push((sub, sub_made));
         }
@@ -714,21 +743,70 @@ fn copy_tree_at(from: &File, name: &CStr, to: &File, to_name: &CStr) -> io::Resu
     target.sync_all()
 }
 
+/// Give each entry in `loosened`, which [copy_tree_at] opened up in the
+/// tree at `name` in `from`, its mode from before again, innermost first,
+/// so that a later copy sees the modes the build left. Returns the first
+/// error, after trying every entry.
+fn reseal(from: &File, name: &CStr, loosened: &[Loosened]) -> io::Result<()> {
+    let top = loosened.first().filter(|entry| entry.below.is_none());
+    let mut result = Ok(());
+    for entry in loosened.iter().rev() {
+        let resealed = match &entry.below {
+            None => set_mode(from, &entry.name, &entry.stat, mode_of(&entry.stat)),
+            Some(below) => (|| {
+                let top = top.ok_or_else(|| invalid("a copy noted no top to reseal"))?;
+                let root = open_at(
+                    from,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY,
+                    Mode::empty(),
+                )?;
+                same(&root, &top.stat)?;
+                let dir = walk(&root, below)?;
+                set_mode(&dir, &entry.name, &entry.stat, mode_of(&entry.stat))
+            })(),
+        };
+        if result.is_ok() {
+            result = resealed;
+        }
+    }
+    result
+}
+
+/// Where a copy notes what it opens up: `below` is where the directory
+/// being copied is below the source's top, or None for the directory the
+/// top is in.
+struct Notes<'a> {
+    below: Option<&'a Below>,
+    loosened: &'a mut Vec<Loosened>,
+}
+
 /// Copy the file or link at `name` in `from`, which `stat` found there, to
-/// a new `to_name` in `to`. A directory is only made, empty and this
-/// user's, and added to `dirs` with its stat and the new one's,
-/// to be filled later. Anything else fails with InvalidData.
+/// a new `to_name` in `to`, noting in `notes` what it opens up. A directory
+/// is only made, empty and this user's, and added to `dirs` with its stat
+/// and the new one's, to be filled later. Anything else fails with
+/// InvalidData.
 fn copy_entry(
     from: &File,
     name: &CStr,
     stat: &rustix::fs::Stat,
     to: &File,
     to_name: &CStr,
+    notes: Notes<'_>,
     dirs: &mut Vec<(CString, rustix::fs::Stat, rustix::fs::Stat)>,
 ) -> io::Result<()> {
+    let Notes { below, loosened } = notes;
+    let mut note = || {
+        loosened.push(Loosened {
+            below: below.cloned(),
+            name: name.to_owned(),
+            stat: *stat,
+        })
+    };
     match FileType::from_raw_mode(stat.st_mode) {
         FileType::Directory => {
             // Searched and read when it is copied.
+            note();
             set_mode(from, name, stat, mode_of(stat) | Mode::RWXU)?;
             rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
             let made = rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
@@ -740,6 +818,7 @@ fn copy_entry(
             let mut source = match open_at(from, name, flags, Mode::empty()) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    note();
                     set_mode(from, name, stat, mode_of(stat) | Mode::RUSR)?;
                     open_at(from, name, flags, Mode::empty())?
                 }
@@ -800,7 +879,8 @@ impl Claim {
     /// new name beside `to` under the same lock and checks, renamed into
     /// place, and then removed from the store. Sealed directories and files
     /// are opened up in the source as they are copied, and the copy keeps
-    /// their modes. On any failure before the move the claim is kept. After success the claim is finished, and
+    /// their modes. On any failure before the move the claim is kept, and
+    /// so are the output's modes. After success the claim is finished, and
     /// dropping it does nothing. Make sure nothing still writes at the path
     /// first. This waits for installations into the store to finish, so
     /// never call it while this process holds a lock on the same store.
@@ -932,6 +1012,9 @@ impl Claim {
             Err(error) => return Err(context(errno(error))),
         }
         let mut copy = None;
+        // What the copy opens up in the output is sealed again if the
+        // output stays, so a later copy sees the modes the build left.
+        let mut loosened = Vec::new();
         for n in 0..1000 {
             let tmp = c_name(format!(".mise-pkg-copy-{}-{n}", std::process::id()).as_bytes())?;
             match rustix::fs::statat(parent, &tmp, AtFlags::SYMLINK_NOFOLLOW) {
@@ -939,8 +1022,9 @@ impl Claim {
                 Err(rustix::io::Errno::NOENT) => {}
                 Err(error) => return Err(context(errno(error))),
             }
-            if let Err(error) = copy_tree_at(store_lock.file(), c, parent, &tmp) {
+            if let Err(error) = copy_tree_at(store_lock.file(), c, parent, &tmp, &mut loosened) {
                 let _ = remove_tree_at(parent, &tmp);
+                let _ = reseal(store_lock.file(), c, &loosened);
                 return Err(context(error));
             }
             copy = Some(tmp);
@@ -951,6 +1035,7 @@ impl Claim {
             rustix::fs::renameat_with(parent, &copy, parent, name, RenameFlags::NOREPLACE)
         {
             let _ = remove_tree_at(parent, &copy);
+            let _ = reseal(store_lock.file(), c, &loosened);
             return Err(context(errno(error)));
         }
         parent.sync_all()?;
