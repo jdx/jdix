@@ -312,18 +312,18 @@ impl<'a> Eval<'a> {
                             }) =>
                     {
                         // The origin is the copy's root: a read resolves the
-                        // whole text against it again. Without room to
-                        // mount the copy the text stays plain, as it was
-                        // before origins were kept, so a caller that only
-                        // wants the text still gets it.
-                        self.archive_string_path(value.clone(), depth)
-                            .ok()
-                            .flatten()
-                            .and_then(|path| {
+                        // whole text against it again. Work-budget and
+                        // archive-capacity limits share one error, so both
+                        // stop the evaluation rather than hide the budget.
+                        match self.archive_string_path(value.clone(), depth) {
+                            Ok(origin) => origin.and_then(|path| {
                                 crate::bundle::SourcePath::archive_entry(path.target().0, "")
                                     .ok()
                                     .map(std::rc::Rc::new)
-                            })
+                            }),
+                            Err(Error::Limit) => return Err(Error::Limit),
+                            Err(_) => None,
+                        }
                     }
                     _ => None,
                 };
