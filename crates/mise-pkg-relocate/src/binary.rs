@@ -1,5 +1,6 @@
 mod archive;
 pub(crate) mod python;
+mod zsh;
 
 use crate::{
     Report, invalid,
@@ -39,6 +40,11 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
             ));
         }
         report.python_bytecode_changed += 1;
+        return Ok(false);
+    }
+    if zsh::is_wordcode(bytes) {
+        report.zsh_wordcode_changed +=
+            usize::from(zsh::rewrite(bytes, |text| paths.rewrite(text))?);
         return Ok(false);
     }
     if !paths.rewrite(bytes)? {
@@ -182,6 +188,11 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
             Err(error) if refused => return Err(error),
             Err(_) => {}
         }
+    }
+    if zsh::is_wordcode(bytes) {
+        report.zsh_wordcode_changed +=
+            usize::from(zsh::rewrite(bytes, |text| paths.rewrite(text))?);
+        return Ok(false);
     }
     if !paths.rewrite(bytes)? && !walked {
         return Ok(false);

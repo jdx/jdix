@@ -53,7 +53,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 12;
+pub const TRANSFORM_VERSION: u32 = 13;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,6 +87,8 @@ pub struct Report {
     pub python_source_hashes_changed: usize,
     pub macho_files_signed: usize,
     pub archives_changed: usize,
+    /// zsh wordcode (`.zwc`) from `zcompile`.
+    pub zsh_wordcode_changed: usize,
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.
