@@ -204,6 +204,9 @@ pub enum Skipped {
     Evaluator,
     /// The evaluation read a path that is not UTF-8.
     Path,
+    /// The entry's temporary file was removed before it could be
+    /// published, as cleanup does after a writer stalls for an hour.
+    Interrupted,
 }
 
 impl ActivationCache {
@@ -363,28 +366,24 @@ impl ActivationCache {
         let Some(section) = encode_result(resolved) else {
             return Ok(Err(Skipped::Size));
         };
-        match self.write(key, &stored, &section, None)? {
-            true => Ok(Ok(())),
-            false => Ok(Err(Skipped::Size)),
-        }
+        Ok(self.write(key, &stored, &section, None)?)
     }
 
     // Write a header and an encoded result section in place of the entry,
     // or only in place of the file `replaces` names by device and inode.
-    // Returns false if the entry does not fit or was not replaced.
     fn write(
         &self,
         key: &ActivationKey<'_>,
         stored: &Header,
         section: &[u8],
         replaces: Option<(u64, u64)>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Result<(), Skipped>> {
         let Some(header) = encode_header(stored) else {
-            return Ok(false);
+            return Ok(Err(Skipped::Size));
         };
         let total = (header.len() + section.len()) as u64;
         if total > MAX_ENTRY || total > self.limits.bytes || self.limits.entries == 0 {
-            return Ok(false);
+            return Ok(Err(Skipped::Size));
         }
         let name = entry_name(key);
         let tmp = format!(
@@ -407,55 +406,74 @@ impl ActivationCache {
             drop(file);
             self.publish(&tmp, &name, replaces)
         })();
-        if !matches!(result, Ok(true)) {
+        if !matches!(result, Ok(Ok(()))) {
             let _ = rustix::fs::unlinkat(&self.fd, tmp.as_str(), AtFlags::empty());
         }
-        if result? {
+        let published = result?;
+        if published.is_ok() {
             self.collect(Some(&name));
-            return Ok(true);
         }
-        Ok(false)
+        Ok(published)
     }
 
-    // Rename under the directory's lock, so a refresh can check that the
-    // entry it read is still the one in place.
-    fn publish(&self, tmp: &str, name: &str, replaces: Option<(u64, u64)>) -> io::Result<bool> {
+    // The directory's lock, which publication and collection hold. Without
+    // `wait`, try briefly and return None if another process holds it.
+    fn lock(&self, wait: bool) -> io::Result<Option<OwnedFd>> {
         let lock = rustix::fs::openat(
             &self.fd,
             ".lock",
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )?;
-        if replaces.is_some() {
-            // A refresh is optional. Never hold up a hit waiting on another
-            // writer: try briefly, then leave the entry as it is.
-            let mut tries = 0;
-            loop {
-                match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-                    Ok(()) => break,
-                    Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) if tries < 5 => {
-                        tries += 1;
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => return Ok(false),
-                }
-            }
-        } else {
+        if wait {
             rustix::fs::flock(&lock, FlockOperation::LockExclusive)?;
+            return Ok(Some(lock));
         }
+        for _ in 0..5 {
+            match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(Some(lock)),
+                Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    // Rename under the directory's lock, so a refresh can check that the
+    // entry it read is still the one in place. A refresh is optional and
+    // never waits on another writer.
+    fn publish(
+        &self,
+        tmp: &str,
+        name: &str,
+        replaces: Option<(u64, u64)>,
+    ) -> io::Result<Result<(), Skipped>> {
+        let Some(_lock) = self.lock(replaces.is_none())? else {
+            return Ok(Err(Skipped::Interrupted));
+        };
         if let Some(id) = replaces {
             match rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) if file_id(&stat) == id => {}
-                _ => return Ok(false),
+                _ => return Ok(Err(Skipped::Interrupted)),
             }
         }
-        rustix::fs::renameat(&self.fd, tmp, &self.fd, name)?;
-        Ok(true)
+        match rustix::fs::renameat(&self.fd, tmp, &self.fd, name) {
+            Ok(()) => Ok(Ok(())),
+            // Cleanup removed a temporary file whose writer stalled.
+            Err(rustix::io::Errno::NOENT) => Ok(Err(Skipped::Interrupted)),
+            Err(err) => Err(err.into()),
+        }
     }
 
     // Remove the least recently used entries beyond the limits. Errors are
-    // ignored: another process may be collecting at the same time.
+    // ignored. The lock is held from listing to removal, so no entry
+    // published in between is removed; if it is busy, collect another time.
     fn collect(&self, keep: Option<&str>) {
+        let Ok(Some(_lock)) = self.lock(false) else {
+            return;
+        };
         let Ok(fd) = rustix::fs::openat(
             &self.fd,
             ".",

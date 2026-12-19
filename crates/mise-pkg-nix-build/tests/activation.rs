@@ -998,6 +998,13 @@ fn opening_the_cache_reclaims_what_interrupted_writers_left() {
         .unwrap()
         .set_modified(past)
         .unwrap();
+    // Collection takes the lock that publication holds and skips while
+    // another process has it.
+    let lock = fs::File::open(dir.join(".lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    ActivationCache::open(&dir).unwrap();
+    assert!(stale.exists());
+    drop(lock);
     ActivationCache::open(&dir).unwrap();
     assert!(!stale.exists());
     // A writer may still be working on a recent one.
