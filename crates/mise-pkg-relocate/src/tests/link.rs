@@ -35,7 +35,9 @@ fn only_unchanged_read_only_files_are_linked() {
     let prefix = private();
     crate::tree::CLONES.set(0);
     crate::tree::LINKS.set(0);
-    let report = relocate_linked(sources.path(), prefix.path(), prefix.path(), &objects).unwrap();
+    let all = objects.each_ref().map(|o| o.store_path.as_str());
+    let report =
+        relocate_linked(sources.path(), prefix.path(), prefix.path(), &objects, &all).unwrap();
     let (cloned, linked) = (crate::tree::CLONES.get(), crate::tree::LINKS.get());
     report.verify_at(prefix.path()).unwrap();
     let output = report.objects[0].path.clone();
@@ -99,4 +101,37 @@ fn plain_relocation_never_links() {
     let report = relocate(sources.path(), prefix.path(), prefix.path(), &objects).unwrap();
     assert_eq!(crate::tree::LINKS.get(), 0);
     assert_eq!(report.objects[1].path.metadata().unwrap().nlink(), 1);
+}
+
+// Objects the caller could not record are written even where links work.
+#[test]
+fn only_the_named_objects_are_linked() {
+    let objects = objects();
+    let sources = private();
+    let tree = input(sources.path(), &objects[0]);
+    fs::create_dir(&tree).unwrap();
+    write(&tree.join("data"), b"no store paths", 0o444);
+    write(&input(sources.path(), &objects[1]), b"file object", 0o444);
+    let prefix = private();
+    crate::tree::CLONES.set(0);
+    crate::tree::LINKS.set(0);
+    let named = [objects[1].store_path.as_str()];
+    let report = relocate_linked(
+        sources.path(),
+        prefix.path(),
+        prefix.path(),
+        &objects,
+        &named,
+    );
+    let report = report.unwrap();
+    let ino = |path: &std::path::Path| path.metadata().unwrap().ino();
+    assert_ne!(
+        ino(&tree.join("data")),
+        ino(&report.objects[0].path.join("data"))
+    );
+    if crate::tree::CLONES.get() == 0 {
+        assert_eq!(crate::tree::LINKS.get(), 1);
+        let file = input(sources.path(), &objects[1]);
+        assert_eq!(ino(&file), ino(&report.objects[1].path));
+    }
 }

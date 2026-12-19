@@ -200,6 +200,7 @@ impl Registry {
                     self.check_roots(|path, _| Ok(objects.get(path).copied()))?;
                     for object in objects.into_values() {
                         has_proof(&directory, client, object)?;
+                        super::links::recorded(&self.store, object)?;
                     }
                     Ok(())
                 }
@@ -225,6 +226,10 @@ impl Registry {
                     if publication.is_none() {
                         self.check_object(object)?;
                     }
+                    // A link record is a commitment too. Both are written
+                    // under this registry lock, so neither can contradict
+                    // the other.
+                    super::links::recorded(&self.store, object)?;
                     let name = key(&object.store_path)?;
                     let bytes = infos
                         .borrow_mut()
@@ -258,7 +263,7 @@ impl Registry {
         Ok(installed)
     }
 
-    fn check_object(&self, object: &Object) -> io::Result<()> {
+    pub(super) fn check_object(&self, object: &Object) -> io::Result<()> {
         self.check_roots(|path, _| Ok((path == object.store_path).then_some(object)))
     }
 }
