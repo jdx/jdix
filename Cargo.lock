@@ -2458,6 +2458,7 @@ version = "0.0.3"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "exacl",
  "flate2",
  "log",
  "lzma-rust2",

@@ -106,7 +106,7 @@ let output = BuildGraph::from_json(&json, root, &builds, &inputs)?
     .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut fetcher)?;
 ```
 
-Fixed-output derivations with the same output path, such as one file fetched from different URLs, are realized once. The first by `.drv` path with a supported fetcher and an HTTPS URL to download is used, after expanding `mirror://` URLs with its bound mirrors list. A sibling that is unsupported, has no mirrors list bound, or whose list yields only plain HTTP URLs does not block the others. If none qualifies, one with all its inputs bound is used, which only a binary cache can then supply. Every derivation edge to them gets that output. Ordinary builds that share an output path are still rejected as ambiguous. Each fixed output is realized in its own directory under `builds`:
+Fixed-output derivations with the same output path, such as one file fetched from different URLs, are realized once. The first by `.drv` path with a supported fetcher and an HTTPS URL to download is used, after expanding `mirror://` URLs with its bound mirrors list. A poetry2nix PyPI download, which tries only a predicted URL, comes after every other usable sibling. A sibling that is unsupported, has no mirrors list bound, or whose list yields only plain HTTP URLs does not block the others. If none qualifies, one with all its inputs bound is used, which only a binary cache can then supply. Every derivation edge to them gets that output. Ordinary builds that share an output path are still rejected as ambiguous. Each fixed output is realized in its own directory under `builds`:
 
 1. With a binary cache, look up the output path first. A signed object is installed with `Client::install` and must match the pinned hash. It must have no references: a root whose narinfo lists any fails before another narinfo or any archive is requested. The cache transport must return `io::ErrorKind::NotFound` for a missing `.narinfo`. That is a miss. Any other cache failure stops the build.
 2. On a miss, realize a supported fetcher natively. The derivation's URLs go to the `Fetcher`'s transport in order. A transport error tries the next URL, as `fetchurl` does. Only `https://` URLs with a host, an optional decimal port (empty means the default) and no credentials are requested. Plain HTTP, FTP and URLs with credentials are skipped. Once a response is accepted, any failure is final.
@@ -118,6 +118,7 @@ Supported fetchers are recognized from the structured attributes of nixpkgs' `fe
 | --- | --- | --- |
 | `fetchurl` | `urls`, empty `postFetch`, `downloadToTemp = false` | The download as a file. `flat` with SHA-256 or SHA-512, or `recursive` with `executable` or `recursiveHash` |
 | `fetchzip`, `fetchFromGitHub` | `downloadToTemp = true` and fetchzip's own `postFetch` with `stripRoot = true` | The unpacked gzip, xz, plain tar or, on Linux and macOS, zstdball, which must have exactly one top-level entry. A lone directory is stripped. `recursive` with SHA-256 |
+| poetry2nix `fetchFromPypi` | bash running the reviewed `fetch-from-pypi.sh` (store name `6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh`), an HTTPS `predictedURL`, empty `curlOpts` | `predictedURL` as a file, `flat`. The script's fallback to PyPI's JSON API is not used, so no request depends on a live index |
 
 `mirror://<site>/<path>` URLs are resolved with the derivation's `mirrorsListFile`, which must be bound as a source like any other input. Its `declare -a _mirror_<site>=(...)` lines are read, unknown sites are skipped as in `fetchurl`, and the `NIX_MIRRORS_*` and hashed-mirror fallbacks are not used. Downloads are limited to 1 GiB for files and 256 MiB of unpacked NAR for archives. A fetched file over 256 MiB can be mounted as a build input at its store path, but `mise_pkg_relocate` refuses files that large, so it cannot be relocated as a root. An archive is held in memory, bounded by the unpacker's own budget: the NAR limit plus 4 KiB of tar overhead for each of up to 100,000 entries. Archives follow the unpacking rules of `FetchedSources`, and names are written as raw bytes.
 
@@ -461,7 +462,7 @@ The extracted objects alone lack their signed reference lists. To install the sa
 
 ```rust
 let client = Client::default();
-if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
+if let Some((first, mut receipt)) = ClosurePlan::substitute_recorded(
     &closure, "bin", &client, &store, &prefix, &prefix, cache_get,
 )? {
     // The same evaluated selection and store, with a fresh empty prefix.

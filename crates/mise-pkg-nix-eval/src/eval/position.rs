@@ -92,16 +92,33 @@ impl<'a> Eval<'a> {
         // A logical filename is plain text, without source path authority.
         self.charge(3 * 128 + 2 * pos.file.len())?;
         let file = pos.file.clone();
+        let file_id = self.push(Thunk::Done(Head::String(file.clone().into())));
+        // A file of the root flake is named by the root's store path. Record
+        // that only if code forces the name: nixpkgs' mkDerivation takes
+        // every package's position but rarely reads it.
+        #[cfg(feature = "verified-sources")]
+        let file_id = match self.archive_unobserved(crate::bundle::ROOT_TREE) {
+            Ok((root, path))
+                if root.is_traced()
+                    && file
+                        .strip_prefix(path)
+                        .is_some_and(|rest| rest.starts_with('/')) =>
+            {
+                self.push(Thunk::Observed {
+                    tree: crate::bundle::ROOT_TREE,
+                    value: file_id,
+                    metadata: false,
+                })
+            }
+            _ => file_id,
+        };
         Ok(Head::Set(Rc::new(
             vec![
                 (
                     "column".into(),
                     self.push(Thunk::Done(Head::Int(pos.column.into()))),
                 ),
-                (
-                    "file".into(),
-                    self.push(Thunk::Done(Head::String(file.into()))),
-                ),
+                ("file".into(), file_id),
                 (
                     "line".into(),
                     self.push(Thunk::Done(Head::Int(pos.line.into()))),

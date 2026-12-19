@@ -514,7 +514,9 @@ impl Session {
         let mut dir = Prefix::new(&self.root)?;
         let mut prefix = dir.path();
         let mut substituted = None;
-        if let Some(saved) = saved {
+        // A replay records this version's relocation in the receipt, which
+        // the publish below keeps for a build.
+        if let Some(mut saved) = saved {
             match saved.receipt.replay(
                 closure,
                 name,

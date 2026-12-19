@@ -17,6 +17,41 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# Optimize pure-Rust crypto, decompression, and byte-scanning dependencies in
+# dev/test builds. Workspace crates stay at opt-level = 0 for fast incremental
+# compiles, while tests and catalog:check avoid ~15-20x slower debug hashing,
+# signature verification, and .nar.xz decompression.
+[profile.dev.package.aho-corasick]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.fiat-crypto]
+opt-level = 3
+[profile.dev.package.libbz2-rs-sys]
+opt-level = 3
+[profile.dev.package.lzma-rust2]
+opt-level = 3
+[profile.dev.package.md-5]
+opt-level = 3
+[profile.dev.package.memchr]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.sha1]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.zstd-sys]
+opt-level = 3
+
 [package]
 name = "mise-pkg"
 version.workspace = true

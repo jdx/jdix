@@ -35,9 +35,12 @@ impl TryFrom<CachedProgramReceipt> for SubstitutionReceipt {
                 Ok((key, info.text))
             })
             .collect::<Result<_, _>>()?;
+        // A program run relocates nothing, so no prefix can be reused
+        // until a replay records its version.
         Ok(Self {
             root: receipt.root,
             narinfos,
+            transform_version: 0,
         })
     }
 }

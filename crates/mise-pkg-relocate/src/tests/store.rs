@@ -487,70 +487,81 @@ fn store_renaming_streams_utf8_split_by_a_chunk() {
 /// which needs the whole file if it has to be signed again.
 #[test]
 fn store_relocation_streams_files_above_the_input_limit() {
-    let size = crate::tree::INPUT_LIMIT + 1;
-    let tail = format!("{LIB}/lib");
-    let write = |path: &Path, head: &[u8]| {
-        let mut file = fs::File::create(path).unwrap();
-        std::io::Write::write_all(&mut file, head).unwrap();
-        std::os::unix::fs::FileExt::write_all_at(&file, tail.as_bytes(), size - tail.len() as u64)
+    // Larger than the 1 MiB streaming chunk so the real multi-chunk path runs
+    // without copying 256 MiB per case. The 256 MiB bound itself is checked
+    // with sparse files in tree::signature_growth_is_bounded_separately_from_input_size.
+    const LIMIT: u64 = 2 << 20;
+    crate::tree::with_input_limit(LIMIT, || {
+        let size = LIMIT + 1;
+        let tail = format!("{LIB}/lib");
+        let write = |path: &Path, head: &[u8]| {
+            let mut file = fs::File::create(path).unwrap();
+            std::io::Write::write_all(&mut file, head).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(
+                &file,
+                tail.as_bytes(),
+                size - tail.len() as u64,
+            )
             .unwrap();
-        file.set_len(size).unwrap();
-    };
-    let source = tempfile::tempdir().unwrap();
-    let trees = sources(source.path());
-    let archive = trees[1].1.join("lib/libbig.a");
-    write(&archive, format!("!<arch>\n{TOOL}/bin\0").as_bytes());
-    let store = store_dir();
-    let dir = store.path();
-    let report = relocate_store(&trees, dir).unwrap();
-    assert_eq!(report.archives_changed, 1);
-    let copy = dir.join(&LIB["/nix/store/".len()..]).join("lib/libbig.a");
-    let mut file = fs::File::open(&copy).unwrap();
-    assert_eq!(file.metadata().unwrap().len(), size);
-    let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
-    let mut head = vec![0; 8 + TOOL.len()];
-    std::io::Read::read_exact(&mut file, &mut head).unwrap();
-    assert_eq!(head, format!("!<arch>\n{}", local(TOOL)).as_bytes());
-    let mut end = vec![0; tail.len()];
-    std::os::unix::fs::FileExt::read_exact_at(&file, &mut end, size - tail.len() as u64).unwrap();
-    assert_eq!(end, local(&tail).as_bytes());
-    drop((file, store));
+            file.set_len(size).unwrap();
+        };
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        let archive = trees[1].1.join("lib/libbig.a");
+        write(&archive, format!("!<arch>\n{TOOL}/bin\0").as_bytes());
+        let store = store_dir();
+        let dir = store.path();
+        let report = relocate_store(&trees, dir).unwrap();
+        assert_eq!(report.archives_changed, 1);
+        let copy = dir.join(&LIB["/nix/store/".len()..]).join("lib/libbig.a");
+        let mut file = fs::File::open(&copy).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), size);
+        let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
+        let mut head = vec![0; 8 + TOOL.len()];
+        std::io::Read::read_exact(&mut file, &mut head).unwrap();
+        assert_eq!(head, format!("!<arch>\n{}", local(TOOL)).as_bytes());
+        let mut end = vec![0; tail.len()];
+        std::os::unix::fs::FileExt::read_exact_at(&file, &mut end, size - tail.len() as u64)
+            .unwrap();
+        assert_eq!(end, local(&tail).as_bytes());
+        drop((file, store));
 
-    fs::remove_file(&archive).unwrap();
-    write(&archive, &[0xcf, 0xfa, 0xed, 0xfe]);
-    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-    assert!(
-        error.to_string().contains("libbig.a: Mach-O image exceeds"),
-        "{error}"
-    );
+        fs::remove_file(&archive).unwrap();
+        write(&archive, &[0xcf, 0xfa, 0xed, 0xfe]);
+        let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        assert!(
+            error.to_string().contains("libbig.a: Mach-O image exceeds"),
+            "{error}"
+        );
 
-    // Only a marshal walk delimits CPython strings, so large bytecode fails.
-    fs::remove_file(&archive).unwrap();
-    write(&archive, &pyc(1, &[])[..17]);
-    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains("libbig.a: CPython bytecode exceeds"),
-        "{error}"
-    );
+        // Only a marshal walk delimits CPython strings, so large bytecode fails.
+        fs::remove_file(&archive).unwrap();
+        write(&archive, &pyc(1, &[])[..17]);
+        let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("libbig.a: CPython bytecode exceeds"),
+            "{error}"
+        );
 
-    // A streamed tar archive is refused like a small one.
-    fs::remove_file(&archive).unwrap();
-    write(&archive, &tar_header(false));
-    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
-    assert!(error.to_string().contains("tar archive"), "{error}");
+        // A streamed tar archive is refused like a small one.
+        fs::remove_file(&archive).unwrap();
+        write(&archive, &tar_header(false));
+        let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+        assert!(error.to_string().contains("tar archive"), "{error}");
 
-    // A checked cache of a source too large to hash keeps its hash.
-    fs::remove_file(&archive).unwrap();
-    let py = trees[1].1.join("lib/py");
-    fs::create_dir_all(py.join("__pycache__")).unwrap();
-    write(&py.join("x.py"), b"X = 1\n");
-    fs::write(py.join("__pycache__/x.cpython-312.pyc"), pyc(3, &[])).unwrap();
-    let report = relocate_store(&trees, store_dir().path()).unwrap();
-    assert_eq!(report.python_source_hashes_changed, 0);
+        // A checked cache of a source too large to hash keeps its hash.
+        fs::remove_file(&archive).unwrap();
+        let py = trees[1].1.join("lib/py");
+        fs::create_dir_all(py.join("__pycache__")).unwrap();
+        write(&py.join("x.py"), b"X = 1\n");
+        fs::write(py.join("__pycache__/x.cpython-312.pyc"), pyc(3, &[])).unwrap();
+        let report = relocate_store(&trees, store_dir().path()).unwrap();
+        assert_eq!(report.python_source_hashes_changed, 0);
+    });
 }
 
 /// A Java class starts with the magic number of a universal Mach-O file,
@@ -967,32 +978,35 @@ fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
 /// whether read whole or streamed; one that doesn't copies unchanged.
 #[test]
 fn store_relocation_refuses_unchecked_mach_o_images() {
-    let streamed = crate::tree::INPUT_LIMIT as usize + 1;
-    for magic in [
-        [0xce, 0xfa, 0xed, 0xfe],
-        [0xfe, 0xed, 0xfa, 0xce],
-        [0xfe, 0xed, 0xfa, 0xcf],
-    ] {
-        for size in [256, streamed] {
-            let mut image = magic.to_vec();
-            image.resize(size, 0);
-            let source = tempfile::tempdir().unwrap();
-            let trees = sources(source.path());
-            let path = trees[1].1.join("image");
-            fs::write(&path, &image).unwrap();
-            let store = store_dir();
-            relocate_store(&trees, store.path()).unwrap();
-            let copy = store.path().join(&LIB["/nix/store/".len()..]).join("image");
-            assert!(fs::read(copy).unwrap() == image, "{magic:x?} {size}");
+    const LIMIT: u64 = 2 << 20;
+    crate::tree::with_input_limit(LIMIT, || {
+        let streamed = LIMIT as usize + 1;
+        for magic in [
+            [0xce, 0xfa, 0xed, 0xfe],
+            [0xfe, 0xed, 0xfa, 0xce],
+            [0xfe, 0xed, 0xfa, 0xcf],
+        ] {
+            for size in [256, streamed] {
+                let mut image = magic.to_vec();
+                image.resize(size, 0);
+                let source = tempfile::tempdir().unwrap();
+                let trees = sources(source.path());
+                let path = trees[1].1.join("image");
+                fs::write(&path, &image).unwrap();
+                let store = store_dir();
+                relocate_store(&trees, store.path()).unwrap();
+                let copy = store.path().join(&LIB["/nix/store/".len()..]).join("image");
+                assert!(fs::read(copy).unwrap() == image, "{magic:x?} {size}");
 
-            let mention = format!("{TOOL}/bin/sh");
-            image[32..32 + mention.len()].copy_from_slice(mention.as_bytes());
-            fs::write(&path, &image).unwrap();
-            let error = relocate_store(&trees, store_dir().path()).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-            assert!(error.to_string().contains("big-endian Mach-O"), "{error}");
+                let mention = format!("{TOOL}/bin/sh");
+                image[32..32 + mention.len()].copy_from_slice(mention.as_bytes());
+                fs::write(&path, &image).unwrap();
+                let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+                assert!(error.to_string().contains("big-endian Mach-O"), "{error}");
+            }
         }
-    }
+    });
 }
 
 /// A streamed file with zsh wordcode magic is renamed only if it holds no
@@ -1000,42 +1014,45 @@ fn store_relocation_refuses_unchecked_mach_o_images() {
 /// the whole-file walk.
 #[test]
 fn store_relocation_refuses_streamed_zsh_wordcode_with_references() {
-    let mut dump = 0x0405_0607_u32.to_le_bytes().to_vec();
-    dump.resize(crate::tree::INPUT_LIMIT as usize + 1, 0);
-    let source = tempfile::tempdir().unwrap();
-    let trees = sources(source.path());
-    let path = trees[1].1.join("big.zwc");
-    fs::write(&path, &dump).unwrap();
-    let store = store_dir();
-    relocate_store(&trees, store.path()).unwrap();
-    let copy = store
-        .path()
-        .join(&LIB["/nix/store/".len()..])
-        .join("big.zwc");
-    assert!(fs::read(copy).unwrap() == dump);
-
-    // A literal reference, which the stream renames, and one written with
-    // zsh's Dash token, which it cannot see, across a read chunk's end.
-    let literal = format!("{TOOL}/bin/sh").into_bytes();
-    let tokenized: Vec<u8> = literal
-        .iter()
-        .map(|&b| if b == b'-' { 0x9b } else { b })
-        .collect();
-    // The same after a mention of the store directory it overlaps, with
-    // the mention in one read chunk and the reference in the next.
-    let overlapping = [b"/nix/store".as_slice(), &tokenized].concat();
-    for (mention, at) in [
-        (literal, 64),
-        (tokenized, (1 << 20) - 20),
-        (overlapping, (1 << 20) - 25),
-    ] {
-        let mut dump = dump.clone();
-        dump[at..at + mention.len()].copy_from_slice(&mention);
+    const LIMIT: u64 = 2 << 20;
+    crate::tree::with_input_limit(LIMIT, || {
+        let mut dump = 0x0405_0607_u32.to_le_bytes().to_vec();
+        dump.resize(LIMIT as usize + 1, 0);
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        let path = trees[1].1.join("big.zwc");
         fs::write(&path, &dump).unwrap();
-        let error = relocate_store(&trees, store_dir().path()).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-        assert!(error.to_string().contains("zsh wordcode"), "{error}");
-    }
+        let store = store_dir();
+        relocate_store(&trees, store.path()).unwrap();
+        let copy = store
+            .path()
+            .join(&LIB["/nix/store/".len()..])
+            .join("big.zwc");
+        assert!(fs::read(copy).unwrap() == dump);
+
+        // A literal reference, which the stream renames, and one written with
+        // zsh's Dash token, which it cannot see, across a read chunk's end.
+        let literal = format!("{TOOL}/bin/sh").into_bytes();
+        let tokenized: Vec<u8> = literal
+            .iter()
+            .map(|&b| if b == b'-' { 0x9b } else { b })
+            .collect();
+        // The same after a mention of the store directory it overlaps, with
+        // the mention in one read chunk and the reference in the next.
+        let overlapping = [b"/nix/store".as_slice(), &tokenized].concat();
+        for (mention, at) in [
+            (literal, 64),
+            (tokenized, (1 << 20) - 20),
+            (overlapping, (1 << 20) - 25),
+        ] {
+            let mut dump = dump.clone();
+            dump[at..at + mention.len()].copy_from_slice(&mention);
+            fs::write(&path, &dump).unwrap();
+            let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+            assert!(error.to_string().contains("zsh wordcode"), "{error}");
+        }
+    });
 }
 
 /// The archive check reads the original bytes. A store directory can write

@@ -62,7 +62,13 @@ impl<'a> LargeSource<'a> {
             |suffix| {
                 prefix.truncate(resolved.len() + usize::from(!resolved.is_empty()));
                 prefix.extend_from_slice(suffix);
-                kept(&prefix)
+                let keep = kept(&prefix);
+                // The view exposes every kept node. The filter's walk
+                // recorded the listings that decided which ones.
+                if keep {
+                    self.trace(|trace| trace.entry(&prefix));
+                }
+                keep
             },
             index_budget,
             charge,
@@ -73,7 +79,7 @@ impl<'a> LargeSource<'a> {
                 raw.len = 0;
             }
         }
-        Ok(Some(Self(view)))
+        Ok(Some(Self::untraced(view)))
     }
 
     // Index the subtree at a resolved directory as its own archive, keeping
@@ -126,7 +132,7 @@ impl<'a> LargeSource<'a> {
                 charge(32 + suffix.len())?;
             }
         }
-        Ok(Self(VerifiedSource::from_parts(
+        Ok(Self::untraced(VerifiedSource::from_parts(
             digest,
             nar_size,
             Cow::Owned(entries),

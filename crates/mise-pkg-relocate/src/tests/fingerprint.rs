@@ -305,6 +305,53 @@ fn a_prefix_that_fails_its_precheck_discards_the_manifest() {
     assert!(!fixture.manifest.exists());
 }
 
+// A file at the manifest's name that is not a manifest is never replaced or
+// removed: not by recording, a failed check, or forgetting.
+#[test]
+fn a_file_that_is_not_a_manifest_is_left_alone() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let other = fixture.manifest.with_file_name("other");
+    fs::write(&other, b"not a fingerprint").unwrap();
+    assert!(record_fingerprint(fixture.prefix.path(), &fixture.report, &other).is_err());
+    crate::forget_fingerprint(&other);
+    assert_eq!(fs::read(&other).unwrap(), b"not a fingerprint");
+    // In the manifest's place, a failed check leaves it too.
+    fs::rename(&other, &fixture.manifest).unwrap();
+    fixture.in_directory("share/doc", |dir| fs::write(dir.join("extra"), "").unwrap());
+    fixture.fails();
+    assert_eq!(fs::read(&fixture.manifest).unwrap(), b"not a fingerprint");
+    // A real manifest is forgotten.
+    fs::remove_file(&fixture.manifest).unwrap();
+    record_fingerprint(fixture.prefix.path(), &fixture.report, &other).unwrap();
+    crate::forget_fingerprint(&other);
+    assert!(!other.exists());
+}
+
+// Recording never removes a file at a temporary name it would use: it takes
+// the next name instead.
+#[test]
+fn recording_leaves_files_at_its_temporary_names() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let other = fixture.manifest.with_file_name("other");
+    let planted: Vec<_> = (0..64)
+        .map(|n| {
+            let name = format!(".other.{}.{n}.tmp", std::process::id());
+            let path = other.with_file_name(name);
+            fs::write(&path, b"not ours").unwrap();
+            path
+        })
+        .collect();
+    record_fingerprint(fixture.prefix.path(), &fixture.report, &other).unwrap();
+    assert!(other.exists());
+    for path in &planted {
+        assert_eq!(fs::read(path).unwrap(), b"not ours");
+    }
+}
+
 // A label the full check refuses as Unsupported is never recorded as
 // reusable when a relocation is sealed.
 #[test]
