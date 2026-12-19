@@ -148,14 +148,11 @@ fn a_symlinked_state_directory_is_not_followed() {
 fn forgetting_a_fifo_fails() {
     let temp = tempfile::tempdir().unwrap();
     let fifo = temp.path().join("store");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &fifo,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::from_raw_mode(0o600),
-        0,
-    )
-    .unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
     assert!(forget_verbatim_fingerprints(&fifo).is_err());
 }
 
