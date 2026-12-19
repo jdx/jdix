@@ -1,11 +1,46 @@
-# Interactive `mise flake develop` and the flake shell as a mise env layer
+# Interactive `mise nix dev`, the flake shell as a mise env layer, and one trust store
 
-Status: **accepted 2026-12-19.** jdx accepted all five recommendations in "What
-jdx has to decide". Open questions 1–3 and 5–11 below are still open and
-default to their recommendations until decided.
+Status: **accepted 2026-12-19, then revised the same day for jdx's final calls.**
+jdx accepted the five recommendations in "What jdx has to decide", then made
+the final calls listed next, which override anything below that disagrees.
+Open questions 1–3, 5, 7–9 and 11 are still open and default to their
+recommendations until decided.
 Scope: mise's Nix integration (jdx/mise draft stack `nix/01`–`nix/16`) and the
 mise-pkg APIs it needs. References to mise source are to
 `origin/nix/15-develop-go-proxy`. References to mise-pkg are to `main` at `d3f391d2`.
+
+## jdx's final calls (2026-12-19)
+
+1. **Commands.** `mise flake *` is dropped. Standalone Nix commands live under
+   `mise nix <cmd>` and mirror `jdix <cmd>` one to one: `mise nix dev` (alias
+   `develop`) replaces `mise flake develop`, beside `build`, `run`, `eval`,
+   `info`, `ls`, `lock`, `update`, `prefetch`, `store` and `doctor`. `--flake`
+   on `mise x`, `mise run`, `mise shell`, `mise env` and `mise activate`,
+   `[flake]` in `mise.toml`, and `MISE_FLAKE` stay.
+2. **Precedence follows mise's rule: an explicit CLI selection beats the
+   project's `mise.toml`, which beats base layers** (see "Precedence"):
+   - a persistent selection (`[flake]`, a task's `flake =`, `flake.activate`)
+     sits below `[tools]` and `[env]`, so a mixed project's `mise.toml`
+     extends or overrides the flake;
+   - an explicit selection (`--flake`, or `MISE_FLAKE` from `mise shell
+     --flake`) sits above every config layer, as `mise x node@24` beats
+     `[tools] node = "20"`;
+   - `mise nix dev` puts the flake shell on top as the primary environment,
+     and `--with-packages` opts `[packages]` in.
+
+   This reverses answer 2 in "What jdx has to decide" and correction 1 under
+   "Testing the leaning".
+3. **Code-bearing variables** are still dropped on data-only paths. The
+   global `flake.env_accept_code` is replaced by per-project `env:<VAR>`
+   grants, offered in the trust flow for runtime search paths. Shell and
+   loader injection variables stay behind `--hook`, `mise nix dev` or an
+   explicit `env:<VAR>` grant. Each drop prints one stderr line with the exact
+   `mise trust --allow env:<VAR>` command (see "Code-bearing variables").
+4. **One persistent trust and grant store**, shared by `mise trust` and
+   `jdix trust`, replaces directory trust, hook approval, `nixConfig`
+   acceptance and the Go, shallow-Git and eval flags (see "Part 3").
+5. **Sandbox.** `mise nix dev` uses mise's `--deny-*` flags instead of a
+   separate `--sandbox` (answer 4 in "What jdx has to decide").
 
 ## The central question: `mise x --flake` or develop-only?
 
@@ -16,11 +51,11 @@ recommends one. Everything after it follows the recommendation.
 ### The two options
 
 **A. Develop-only.**
-- The flake shell has one ad hoc entry point, `mise flake develop`.
+- The flake shell has one ad hoc entry point, `mise nix dev`.
 - A `mise.toml` key makes `mise x`, `mise run` and activation use the shell
   persistently.
 - There is no way to apply a flake shell ad hoc to a single `mise x` or
-  `mise run`, other than nesting: `mise flake develop -- mise run test`.
+  `mise run`, other than nesting: `mise nix dev -- mise run test`.
 
 **B. One layer, selected four ways** (the lead's leaning):
 
@@ -30,7 +65,7 @@ recommends one. Everything after it follows the recommendation.
 | This shell session | `mise shell node@24` (sets `MISE_NODE_VERSION`) | `mise shell --flake[=…]` (sets `MISE_FLAKE`) |
 | Persistent | `[tools] node = "24"` | `[flake] shell = "name"` |
 | Every prompt | `mise activate` | `mise activate`, unchanged |
-| Nix muscle memory | — | `mise flake develop [.#name]`, a thin alias for `mise x --flake=.#name --hook -- <launcher>` |
+| Nix muscle memory | — | `mise nix dev [.#name]`, a thin alias for `mise x --flake=.#name --hook -- <launcher>` |
 
 All of these resolve to one selection and run through one implementation:
 evaluate, realize, make the inputs host-visible, capture, then compose at a
@@ -40,9 +75,9 @@ fixed position.
 
 | Criterion | A: develop-only | B: one layer, four selectors |
 |---|---|---|
-| **Discoverability** | Good for Nix users (`develop` is what they type). mise users must find a separate subcommand. | Same for Nix users, because `mise flake develop` remains. mise users find `--flake` in `mise x --help` and `mise run --help`, next to the tool args they already use. |
+| **Discoverability** | Good for Nix users (`develop` is what they type). mise users must find a separate subcommand. | Same for Nix users, because `mise nix dev` remains. mise users find `--flake` in `mise x --help` and `mise run --help`, next to the tool args they already use. |
 | **Consistency with `x`/`shell`/`activate`** | Breaks the pattern. A flake env is the only mise env you can't get through `x` or `shell`. | Matches it exactly: ad hoc, session, persistent and prompt, the same four scopes as tools. `MISE_FLAKE` works like `MISE_NODE_VERSION`. |
-| **Ad hoc CI use** | `mise flake develop -- mise run test` nests. The inner mise sees the flake env as *inherited* (layer 0), *below* outer tools. That differs from the persistent key's precedence, so one project gives two answers. | `mise run --flake test` gives the same precedence as the key. |
+| **Ad hoc CI use** | `mise nix dev -- mise run test` nests. The inner mise sees the flake env as *inherited* (layer 0), *below* outer tools. That differs from the persistent key's precedence, so one project gives two answers. | `mise run --flake test` gives the same precedence as the key. |
 | **Trust prompts** | One place, develop. | Prompt wherever the user *names* the flake on the command line (`--flake`, `mise shell --flake`, develop). That is the same rule as today's `trust_check` prompt, which fires on explicit commands, and hook-env never prompts. Key-based use goes through the existing config trust (the key lives in a config file that must be trusted). |
 | **Precedence** | Two rules: develop is flake-on-top, and the key is flake-under-tools. | One rule. A selector chooses *which* shell; it never moves the layer. This is how `mise x node@24` picks a node without moving node's place in `PATH`. |
 | **Hook** | Simple: the hook runs in develop. | Needs a rule (below). The rule is still simple: the hook runs only with `--hook`, which `develop` implies. |
@@ -55,7 +90,8 @@ fixed position.
 The leaning holds, with three corrections.
 
 1. **"Applies it on top of the mise env" should be "at the flake layer's
-   fixed position."**
+   fixed position."** (Reversed by jdx's final calls: an explicit `--flake`
+   goes on top.)
    - If `--flake` put the flake on top, `mise x --flake -- go` would run the
      flake's `go`. Meanwhile `[flake] shell = "default"` plus `mise x -- go`
      would run mise's `go`. The same project would give two answers depending
@@ -63,9 +99,9 @@ The leaning holds, with three corrections.
    - mise's own precedent decides it. CLI tool args and `MISE_<TOOL>_VERSION`
      change *what* is selected, never *where* it sits.
    - A user who wants the flake's toolchain over mise's uses
-     `mise flake develop --flake-only`. That skips the mise layers entirely, as
+     `mise nix dev --flake-only`. That skips the mise layers entirely, as
      today's develop does.
-2. **`mise flake develop` is `x --flake` plus two things:**
+2. **`mise nix dev` is `x --flake` plus two things:**
    - the hook (`--hook`, see below);
    - a launcher that runs the hook in bash and then `exec`s `$SHELL`, or
      opens `--bash` with stdenv's functions.
@@ -81,7 +117,7 @@ The leaning holds, with three corrections.
    `hook = "capture"`, and nothing more.
 
 **The hook rule under B.** The hook runs only when the command line asks for
-it: `mise flake develop` (implied, `--no-hook` to skip), or `--hook` on
+it: `mise nix dev` (implied, `--no-hook` to skip), or `--hook` on
 `mise x` and `mise run`. It never runs from:
 - the key alone;
 - `MISE_FLAKE`;
@@ -97,11 +133,11 @@ does.
 - `mise x` already has a sandbox: `--deny-net`, `--deny-write`, `--deny-all`
   and friends (`src/cli/exec.rs`).
 - Once the inputs are host-visible, `mise x --flake --deny-net --deny-write -- make`
-  is the natural CI form. `mise flake develop --sandbox` can become an alias
+  is the natural CI form. `mise nix dev --sandbox` can become an alias
   for it rather than a separate Bubblewrap path.
 - Setup capture keeps using mise-pkg's sandbox either way.
-- This is decision 4 below. Until it is decided, Part 1 keeps `--sandbox` as
-  specified.
+- This is decision 4 below. jdx decided it: `mise nix dev` uses the
+  `--deny-*` flags and has no `--sandbox`.
 
 **Selection rules.**
 - **Per command:** `--flake` replaces the key's selection for that command,
@@ -117,7 +153,7 @@ does.
 **B, with the corrections above.**
 - It is one mechanism and matches mise's existing scopes.
 - It gives one precedence rule however the flake is selected.
-- It keeps `mise flake develop` for Nix users, and works with no
+- It keeps `mise nix dev` for Nix users, and works with no
   `mise.toml`.
 
 The extra surface is a flag on commands people already know, not a new
@@ -131,7 +167,7 @@ concept.
 3. **Hook trigger.** Should it be explicit `--hook` on `x`/`run`, with
    develop implying it (recommended)? Or should `--flake` on the command line
    imply the hook too?
-4. **Sandbox.** Should `mise flake develop --sandbox` fold into `mise x`'s
+4. **Sandbox.** Should `mise nix dev --sandbox` fold into `mise x`'s
    existing `--deny-*` flags once inputs are host-visible, or stay a separate
    Bubblewrap/Seatbelt mode? *Recommendation:* fold it, after nix/18 shows the
    `--deny-*` flags cover the current tests.
@@ -141,35 +177,38 @@ concept.
 ## Decision summary
 
 0. **One layer, several selectors (option B above).** The flake shell is a
-   single env layer at a fixed position. It is selected by
+   single env layer. It is selected by
    `mise x`/`run`/`env --flake[=REF]`, `mise shell --flake`, `MISE_FLAKE`, or
-   the `[flake]` key. `mise flake develop` is the same path with `--hook` and
-   an interactive launcher.
-1. **`mise flake develop` becomes a real dev shell.** With no command it opens
+   the `[flake]` key. `mise nix dev` is the same path with `--hook`, an
+   interactive launcher and the layer on top. Where the layer sits depends on
+   how it was selected (item 7).
+1. **`mise nix dev` becomes a real dev shell.** With no command it opens
    an interactive shell, and with `-- cmd` it runs one command. Either way it
    runs on the **live checkout** with the user's TTY, stdin, network, `$HOME`
    and credentials, like `nix develop`. It is unsandboxed and inherits the
    environment, so it is impure. It runs the same way on Linux and macOS.
-2. **The sandbox stays as `--sandbox`**, for CI and for reviewing a project you
-   don't trust yet. It keeps today's behavior: a read-only checkout on Linux, or
-   a disposable copy with `--sandbox=snapshot`, plus no network and a temporary
-   home. `--snapshot` becomes `--sandbox=snapshot`.
+2. **The sandbox uses mise's `--deny-*` flags**, for CI and for reviewing a
+   project you don't trust yet. `mise nix dev --deny-net --deny-write` is
+   today's sandbox: a read-only checkout on Linux, no network and a temporary
+   home. `--snapshot` runs on a disposable copy instead, and `--deny-all`
+   adds mise's read and env restrictions.
 3. **stdenv setup runs in the sandbox, once per shell, and its result is cached
    as data.** mise runs setup in the existing Bubblewrap or Seatbelt sandbox
    and records the exported variables (and, for bash, the functions). This
    captured environment is what both interactive develop and the mise env layer
    use. Package code never runs to compute an environment on `cd`.
 4. **`shellHook` runs only when the command line asks for it, in an
-   explicitly trusted project.** That means `mise flake develop` (`--no-hook`
+   explicitly trusted project.** That means `mise nix dev` (`--no-hook`
    skips it) or `--hook` on `mise x`/`mise run`. Implicit trust never covers
-   the hook, and the first run asks to approve the evaluated hook (see "Trust
-   prompt"). It never runs from `hook-env`,
+   the hook. The first run asks to approve the evaluated hook, and a changed
+   hook asks again (see "Trust prompt"). It never runs from `hook-env`,
    `mise shell`, `mise env`, the `[flake]` key alone, `MISE_FLAKE`, or
    directory discovery. A project can opt into **hook capture**: an explicit
    develop records the variables the hook exported, and activation replays
    them as data. Variables that carry code (`BASH_ENV`, `LD_PRELOAD`,
-   `PROMPT_COMMAND`, …) are never applied as data: only an explicit, trusted
-   hook run applies them (see "Code-bearing variables").
+   `PROMPT_COMMAND`, …) are not applied as data: an explicit, trusted hook
+   run applies them, and so does a per-project `env:<VAR>` grant (see
+   "Code-bearing variables").
 5. **`$SHELL` by default, `--bash` for full `nix develop` parity.** The default
    runs the hook in bash with stdenv's functions defined, then `exec`s the
    user's `$SHELL` with the resulting exports. Functions and aliases are lost
@@ -185,34 +224,39 @@ concept.
    `mise x`, `mise run`, `mise env` and `mise activate`/`hook-env` then use it.
    A global setting, `flake.activate = true`, also activates flake-only
    directories that have no `mise.toml`.
-7. **Precedence is fixed, from lowest to highest:**
+7. **Precedence, from lowest to highest:**
    - the inherited env;
    - tools from outer configs (global and parent dirs);
-   - the **flake shell**;
+   - the **flake shell, when selected persistently** (`[flake]`, a task's
+     `flake =`, `flake.activate`);
    - the project's `[tools]`;
    - every `[env]` (unchanged order);
    - `[packages]`, where mise applies them today;
-   - the task's tools, env and packages.
+   - the task's tools, env and packages;
+   - the **flake shell, when selected explicitly** (`--flake`, `MISE_FLAKE`,
+     `mise nix dev`).
 
-   Put simply, the flake is the project's base system, and `mise.toml` extends
-   and overrides it. A global default tool does not shadow it. On `PATH`, the
-   project's mise tools come before the flake's entries.
+   Put simply, a persistent flake is the project's base system, and
+   `mise.toml` extends and overrides it. A global default tool does not shadow
+   it. A flake named on the command line wins, as any explicit CLI selection
+   does in mise.
 8. **Activation never evaluates, fetches, builds or runs setup.** `hook-env`
    only applies cached, verified data. When the flake has changed, it keeps the
    last good layer and prints one line pointing to `mise install` or
-   `mise flake develop`, which refresh it. Explicit commands (`mise install`,
-   `mise x`, `mise run`, `mise flake develop`) refresh the layer as they
+   `mise nix dev`, which refresh it. Explicit commands (`mise install`,
+   `mise x`, `mise run`, `mise nix dev`) refresh the layer as they
    auto-install tools today.
 9. **Locks stay separate.** `flake.lock` pins the flake layer and `mise.lock`
    pins mise's layers. mise never writes `flake.lock`, `mise lock` never
    records the flake shell, and per-user build pins and captured environments
    are caches outside the repo, not locks.
-10. **Fewer flags.** `--shell-hook`, `--with-packages`, `--go-vendor`,
-    `--go-toolchain`, `--build-import` and `--large-eval` go away.
-    `--public-go-module`, `--public-go-sum` and `--allow-shallow-git` become
-    per-project **trust grants**. mise asks once in a TTY and records the
-    answer in mise's trust store, so offline runs don't need them repeated.
-    `--no-build` and `flake run --sandbox` stay.
+10. **Fewer flags.** `--shell-hook`, `--go-vendor`, `--go-toolchain`,
+    `--build-import`, `--large-eval` and `--allow-shallow-git` go away.
+    `--public-go-module` and `--public-go-sum` become the per-project
+    `go-proxy` **trust grant**, and a flake's `nixConfig` caches the
+    `nix-config` grant. mise and jdix ask once in a TTY and record the answer
+    in the shared trust store, so offline runs don't need them repeated.
+    `--with-packages` stays, on `mise nix dev` only. `--no-build` stays.
 11. **Host-visible paths.** The env layer has to work outside any namespace, so
     the shell's inputs live at paths the host can see. By default that is a
     durable relocated copy under the private Nix root, on Linux as well as
@@ -221,18 +265,19 @@ concept.
 12. **Delivery.** mise-pkg comes first, in five small PRs: env capture, Linux
     host-visible inputs, the interactive launcher, hook capture, and layer
     composition helpers. mise follows as five new stack layers on top of
-    `nix/16` (`nix/17`–`nix/21`), not as rewrites of `nix/05`–`nix/15`.
+    `nix/16` (`nix/17`, then `nix/19`–`nix/22` on the stack session's
+    `nix/18`), not as rewrites of `nix/05`–`nix/15`.
 
 ## Open questions for jdx
 
 1. **Default hook policy for the env layer.** Should it be `develop` (hook only
-   inside `mise flake develop`), or `capture` (activation replays the hook's
+   inside `mise nix dev`), or `capture` (activation replays the hook's
    recorded exports)? `numtide/devshell` shells only get a usable `PATH` from
    their hook (`naked-stdenv` sets `PATH=/path-not-set`), so `develop` leaves
    them broken under activation. *Recommendation:* default to `develop` and
    detect devshell-style shells. When the captured `PATH` is unusable,
    activation prints a single hint about `[flake] hook = "capture"`.
-2. **Default shell.** Should `mise flake develop` open `$SHELL` (like direnv)
+2. **Default shell.** Should `mise nix dev` open `$SHELL` (like direnv)
    or bash (like `nix develop`)? *Recommendation:* `$SHELL`, with `--bash`.
    Which bash should `--bash` use? *Recommendation:* the closure's
    `bashInteractive` if present, then the host's `bash`, then stdenv's
@@ -241,25 +286,19 @@ concept.
    refreshed yet, should activation keep the last good layer and warn
    (nix-direnv's behavior), or drop the layer and warn? *Recommendation:* keep
    it and warn.
-4. **The `--flake` decisions** are listed in "What jdx has to decide" above:
-   A or B, where an ad hoc `--flake` puts the layer, the hook trigger, the
-   sandbox, and which commands get the flag. Under B, `mise flake develop`
-   includes the mise layers, because it is `mise x`. `--flake-only` gives
-   today's flake-only shell.
+4. **Decided:** the `--flake` decisions, by "What jdx has to decide" and
+   jdx's final calls.
 5. **Where the flake-only opt-in lives.** Is a global `flake.activate = true`
    (trusted directories only) acceptable for directories with no `mise.toml`,
    or should flake-only users write a one-line `mise.local.toml`?
-6. **Go proxy and shallow Git grants as trust records.** These grants live in
-   mise's per-user trust store and are bound to the `go.sum` digest or the
-   `flake.lock` entry. Is that acceptable in place of flags? What should the
-   non-TTY behavior be? *Recommendation:* fail with the exact `mise trust`
-   command to run.
+6. **Decided:** grants replace the approval flags, and without a TTY the
+   command fails with the exact `trust --allow` command (Part 3).
 7. **Linux interactive develop over a namespace instead of relocation?** A
    non-isolating `bwrap --bind / /` that only adds `/nix/store` would start
    faster on a cold run. But the env layer needs host-visible paths anyway, so
    this design relocates on both platforms. Should the namespace be an
    optimization for develop only?
-8. **Stack shape.** Should these be new layers `nix/17`–`nix/21` on top, with
+8. **Stack shape.** Should these be new layers `nix/17`–`nix/22` on top, with
    earlier layer descriptions noting what they supersede? Or should
    `nix/05`/`06`/`08`/`15` be rewritten so that flags which are later removed
    never appear? *Recommendation:* add new layers.
@@ -267,15 +306,13 @@ concept.
    natural follow-up: a mixed project could make `nix:` tools resolve against
    the flake's `nixpkgs` input instead of mise's pinned source, giving one
    nixpkgs. Is that worth a separate design?
-10. **Updating `flake.lock` without Nix.** Flake-only users have no
-    `nix flake update`. Is a `mise flake update` in scope for this line of
-    work, or later?
+10. **Decided:** `mise nix update` exists, mirroring `jdix update`.
 11. **Implicit trust and the env layer.** mise implicitly trusts the active
     config for `mise x`, `mise run` and `mise install` outside CI. Should that
     trust also allow the flake layer's sandboxed setup capture?
     *Recommendation:* yes for the sandboxed setup capture, as it allows tasks
     and `_.source` today. Never for the hook: `--hook` on any command, and
-    `mise flake develop`, need an explicit trust entry and the hook approval
+    `mise nix dev`, need an explicit `project` grant and the `hook` grant
     (see "Trust prompt").
 
 ## Background: what exists today
@@ -344,34 +381,40 @@ concept.
 - mise-pkg#463 (open) adds the opt-in user-owned `/nix/store`, plus
   `DevShellPlan::run_in_system_store_trusted` on macOS.
 
-## Part 1: interactive `mise flake develop`
+## Part 1: interactive `mise nix dev`
 
 ### Command surface
 
 ```text
-mise flake develop [FLAKE] [--bash] [--no-hook] [--flake-only]
-                           [--sandbox[=readonly|snapshot]] [--no-build]
-                           [-- COMMAND...]
+mise nix dev [FLAKE] [--bash] [--no-hook] [--with-packages]
+             [--deny-net] [--deny-write] [--deny-all] [--snapshot]
+             [--no-build] [-- COMMAND...]
 ```
+
+`mise nix develop` is an alias, and `jdix dev` takes the same arguments.
 
 | Invocation | Behavior |
 |---|---|
-| `mise flake develop` | Interactive `$SHELL` in the composed env, with the hook, in the cwd on the live checkout |
-| `mise flake develop --bash` | Interactive bash with stdenv functions; the hook runs inside it |
-| `mise flake develop -- make test` | Runs `make test` after the hook, then exits with its status (`nix develop -c`) |
-| `mise flake develop --no-hook -- make` | Same, without the hook |
-| `mise flake develop --sandbox -- make` | Today's behavior: read-only checkout (Linux), no network, temp home |
-| `mise flake develop --sandbox=snapshot -- make` | Today's `--snapshot` |
+| `mise nix dev` | Interactive `$SHELL` with the flake shell on top of the mise env, with the hook, in the cwd on the live checkout |
+| `mise nix dev --bash` | Interactive bash with stdenv functions; the hook runs inside it |
+| `mise nix dev -- make test` | Runs `make test` after the hook, then exits with its status (`nix develop -c`) |
+| `mise nix dev --no-hook -- make` | Same, without the hook |
+| `mise nix dev --with-packages` | Also applies `[packages]`, below the flake shell |
+| `mise nix dev --deny-net --deny-write -- make` | Today's sandbox: read-only checkout (Linux), no network, temp home |
+| `mise nix dev --snapshot -- make` | Today's `--snapshot`: a disposable copy of the checkout, no network, temp home |
 
-Removed: `--shell-hook`, `--snapshot`, `--with-packages`, and the approval
-flags listed under "Fewer flags" below.
+Removed: `--shell-hook`, `--sandbox`, `--flake-only` (the flake shell is on
+top, so it already wins every conflict), and the approval flags listed under
+"Fewer flags" below.
 
 Under option B, develop is not its own implementation:
-`mise flake develop REF -- cmd` runs exactly `mise x --flake=REF --hook -- cmd`,
-and the interactive form runs the launcher in place of `cmd`. Every row above
-except `--bash` and `--flake-only` has a `mise x` spelling.
+`mise nix dev REF -- cmd` runs exactly `mise x --flake=REF --hook -- cmd`,
+with `[packages]` left out unless `--with-packages` is given, and the
+interactive form runs the launcher in place of `cmd`. Every row above except
+`--bash` has a `mise x` spelling.
 
-`IN_NIX_SHELL` is `impure` in live mode and `pure` under `--sandbox`. mise
+`IN_NIX_SHELL` is `impure` in live mode and `pure` under a `--deny-*` flag or
+`--snapshot`. mise
 also sets `MISE_FLAKE_SHELL`, bound to the project root, the selection and
 the drv path, plus `__MISE_FLAKE_DIFF` with what the layer changed, so nested
 mise invocations can recognize the layer and remove it (see "Nesting").
@@ -395,8 +438,10 @@ mise invocations can recognize the layer and remove it (see "Nesting").
    code on `cd`.
 6. **Approve the hook** on its first run (see "Trust prompt").
 7. **Launch on the host.** The launcher applies the composed env, defines
-   stdenv's functions, runs the hook, sets the layers above the flake again
-   (see "Precedence"), and starts the shell or command in the cwd. Nothing is
+   stdenv's functions, runs the hook, and starts the shell or command in the
+   cwd. When the layer is not on top (`mise x --hook` with a persistent
+   selection), it first sets the layers above the flake again (see
+   "Precedence"). Nothing is
    sandboxed: there is a TTY, stdin, network, the real `$HOME` and the live
    checkout.
 
@@ -467,24 +512,57 @@ like `PATH`, they choose what runs only when the user starts that program.
 The Python, Perl and Ruby paths above are the exception, because every run
 of the interpreter loads startup code from them.
 
-- **Data-only consumers** drop the code-bearing variables and report them:
-  activation, `mise shell`, `mise env`, `mise x`/`mise run` without `--hook`,
-  and the composition of the layer (`DevShellLayer { policy: Some(..) }`).
-  Each command reports the names once on stderr, never the values.
-- **Explicit, trusted hook runs** (`mise flake develop`, `--hook`) apply
-  every captured variable and the functions, as `nix develop` does, after the
-  hook approval.
+Code-bearing names come in two classes (`mise_pkg_core::code_class(name) ->
+Option<CodeClass>`):
+
+- **`CodeClass::RuntimePath`**: a list of directories a runtime or the loader
+  searches for libraries, modules or plugins, plus `NODE_OPTIONS`. These are
+  `PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `PERLLIB`, `GEM_PATH`, `R_LIBS`,
+  `R_LIBS_USER`, `R_LIBS_SITE`, `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`,
+  `DYLD_FALLBACK_LIBRARY_PATH`, `QT_PLUGIN_PATH`, `GIO_EXTRA_MODULES`,
+  `GST_PLUGIN_PATH*`, `GST_PLUGIN_SYSTEM_PATH*` and `NODE_OPTIONS`. A dev
+  shell sets them routinely and a developer usually wants them, so the trust
+  flow offers them.
+- **`CodeClass::Injection`**: every other code-bearing name. The value is a
+  command, a startup file, a preloaded library, an exported function or
+  options naming code (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`,
+  `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, …). The trust
+  flow never offers them; only an explicit `trust --allow env:<VAR>` grants
+  one.
+
+The rules:
+
+- **Data-only consumers** drop code-bearing variables that the project has
+  no `env:<VAR>` grant for: activation, `mise shell`, `mise env`,
+  `mise x`/`mise run` without `--hook`, and the composition of the layer
+  (`DevShellLayer { policy: Some(..) }`). Each dropped name gets one stderr
+  line, never the value, once per command, and once per change under
+  activation:
+  ```
+  mise: left out PYTHONPATH from the flake shell (it loads code into Python); allow it with: mise trust --allow env:PYTHONPATH
+  mise: left out BASH_ENV from the flake shell (it runs code in every bash); run with --hook, or allow it with: mise trust --allow env:BASH_ENV
+  ```
+- **Explicit, trusted hook runs** (`mise nix dev`, `--hook`) apply every
+  captured variable and the functions, as `nix develop` does, after the hook
+  approval.
+- **`env:<VAR>` grants.** A grant lets this project's flake layer set that
+  one variable on data-only paths. It lives in the trust store, never in a
+  project's config: a project must not grant itself code on the host. In a
+  TTY, the first data-only command that would drop a `RuntimePath` variable
+  asks once, listing the names and the flake output that sets them; `y`
+  records one grant per name. Without a TTY, or for an `Injection` name, the
+  stderr line above is the only prompt. mise passes the granted names as
+  `EnvPolicy::DenylistExcept(granted)`. The grant pins the name, not the
+  value: values are store paths that change with every `flake.lock` update,
+  and asking again on each update would train users to say yes.
 - **Allowlist mode.** `EnvPolicy::Allowlist` keeps only reviewed names, and
   never a code-bearing one. mise exposes it as a setting,
   `flake.env_allowlist = [...]`, for users who want the layer to carry only
-  named variables.
-- **Accepting named code-bearing variables.** `EnvPolicy::DenylistExcept`
-  lets a user accept specific names as data, for example `PYTHONPATH` for a
-  Python developer. mise reads it only from the user's global settings
-  (`flake.env_accept_code = ["PYTHONPATH"]`), never from a project's config:
-  a project must not grant itself code on the host.
+  named variables. It ignores `env:<VAR>` grants, and says so once when the
+  project has any.
 - A recorded hook export is replayed under the same rule, so a hook that sets
-  `PROMPT_COMMAND` takes effect only when the hook runs again, explicitly.
+  `PROMPT_COMMAND` takes effect only when the hook runs again, explicitly, or
+  when the project has an `env:PROMPT_COMMAND` grant.
 
 ### `$SHELL` versus bash
 
@@ -492,17 +570,19 @@ of the interpreter loads startup code from them.
   0700 runtime dir. The script runs in a non-interactive bash on the live
   checkout, with the composed env. It defines stdenv's captured functions,
   so a hook can call `addToSearchPath` and the like as under `nix develop`,
-  then `eval`s the hook. If the hook exits, the session ends with its status,
-  as in `nix develop`. Otherwise the script sets the layers above the flake
-  again (see "Precedence") and `exec`s `$SHELL` (or the command). The
+  then runs the hook. If the hook exits, the session ends with its status,
+  as in `nix develop`. Otherwise, when the layer is not on top, the script
+  sets the layers above the flake again (see "Precedence"). Then it `exec`s
+  `$SHELL` (or the command). The
   functions are not exported, so they are gone after the `exec`. The user
   keeps their own prompt, completions and rc files. They get the hook's
   exports but not its functions or aliases, the same trade direnv and
   nix-direnv make. If `$SHELL` is unset,
   or is a shell mise can't identify, mise falls back to bash.
 - **`--bash`.** An interactive bash with `--rcfile` set to a generated file.
-  That file defines the `declare -f` functions, `eval`s the hook, then sets
-  the layers above the flake again. `genericBuild`, `unpackPhase` and the other phase functions work,
+  That file defines the `declare -f` functions and runs the hook, then sets
+  the layers above the flake again when the layer is not on top.
+  `genericBuild`, `unpackPhase` and the other phase functions work,
   for people who use the dev shell to debug builds. Which bash to use is open
   question 2.
 - **Rules for generated files.** mise never interpolates user arguments into
@@ -512,15 +592,16 @@ of the interpreter loads startup code from them.
 
 ### Trust prompt
 
-The trust model stays mise's own: a trusted directory may run its code on
-explicit commands. That code includes `[env] _.source`, tasks, and now stdenv
-setup in a sandbox plus the hook on the host.
+A trusted directory may run its code on explicit commands. That code
+includes `[env] _.source`, tasks, and now stdenv setup in a sandbox plus the
+hook on the host. Both steps below record grants in the shared trust store
+(Part 3).
 
 Trust comes in two steps, because the hook is known only after evaluation,
 and evaluation needs trust.
 
-1. **Directory trust, before anything is evaluated.** It covers evaluation,
-   realizing inputs and the sandboxed setup capture.
+1. **The `project` grant, before anything is evaluated.** It covers
+   evaluation, realizing inputs and the sandboxed setup capture.
    - **Untrusted, TTY.** The first command that needs the layer prompts once,
      with mise's existing trust prompt and flake-specific text. It names what
      will run, without evaluating:
@@ -529,35 +610,38 @@ and evaluation needs trust.
      and puts its development shell in this command's environment.
      Trust /home/u/proj? [y/N]
      ```
-     `y` records the same trust entry as `mise trust`.
-   - **Untrusted, no TTY.** The command fails with today's message and hint
-     (`project_dir_trust_hint`).
+     `y` records the `project` grant, as `mise trust` does.
+   - **Untrusted, no TTY.** The command fails with today's message and the
+     exact command, `mise trust --allow project /home/u/proj`.
    - **Implicit trust.** mise implicitly trusts the active config for `exec`,
      `run` and `install` outside CI and paranoid mode. That covers this step,
      the same way it covers tasks and `_.source` today, and nothing more.
-2. **Hook approval, after evaluation, before the hook first runs on the
-   host.** `mise flake develop` and `--hook` on `mise x`/`mise run` need an
-   explicit trust entry (implicit trust is not enough), and then show the
+2. **The `hook` grant, after evaluation, before the hook first runs on the
+   host.** `mise nix dev` and `--hook` on `mise x`/`mise run` need an
+   explicit `project` grant (implicit trust is not enough), and then show the
    evaluated hook:
    ```
    The shellHook of /home/u/proj#default runs with your permissions,
    network and files (24 lines, sha256 3f9a…). [v]iew, [y]es, [N]o?
    ```
-   `v` pages the hook text. `y` records a `hook` grant next to the trust
-   entry. Without a TTY the command fails with the exact
-   `mise trust --allow hook` command to run. `mise trust --show` prints the
-   hook text and its digest, so it can be reviewed first.
-   - **Outside paranoid mode** the grant is `{project}`: once approved, later
-     hook changes are covered, like tasks. The hook is project code pinned by
-     `flake.lock`.
-   - **Paranoid mode** binds the grant to the hook's SHA-256. A changed hook
-     re-asks, or fails without a TTY.
+   `v` pages the hook text. `y` records a `hook` grant pinned to the
+   attribute and the hook's SHA-256. A changed hook asks again, in every
+   mode: the grant approves this text, not the project's future hooks.
+   Without a TTY the command fails with the exact pinned command,
+   `mise trust --allow hook:devShells.x86_64-linux.default=sha256:3f9a…`.
+   `mise trust --show hook` evaluates and prints the current hook text and
+   its digest, so it can be reviewed first.
+   - **`yes` and `MISE_YES` never record a grant.** Only the prompt's answer
+     or `trust --allow` does, so a CI setting meant for other prompts cannot
+     approve a hook nobody read.
 
-- **`--sandbox`.** Develop runs the hook in the sandbox too, by default, and
-  `--no-hook` skips it, the same rule as live develop. CI can run setup-only
-  shells with `--sandbox --no-hook`. Directory trust stays required, because
-  setup and builders run regardless. The hook approval is not needed: the
-  hook runs without the checkout's write access, the network or the real home.
+- **The sandbox flags.** Under `--deny-*` or `--snapshot`, develop runs the
+  hook in the sandbox too, by default, and `--no-hook` skips it, the same
+  rule as live develop. CI can run setup-only shells with
+  `--deny-net --deny-write --no-hook`. The `project` grant stays required,
+  because setup and builders run regardless. The `hook` grant is not
+  needed: the hook runs without the checkout's write access, the network or
+  the real home.
 - **Why this differs from `_.source`.** hook-env already runs a trusted
   config's `_.source` on every recompute. Flake hooks are deliberately
   stricter for two reasons. They routinely have side effects (git-hooks.nix
@@ -571,8 +655,8 @@ and evaluation needs trust.
 |---|---|---|
 | Live develop | Unsandboxed, host-visible relocated tree (or `/nix/store`) | Same |
 | Env capture | Bubblewrap over the host-visible tree, no checkout, no net | Seatbelt, same |
-| `--sandbox` | Bubblewrap, ro checkout or snapshot | Seatbelt, snapshot only (no live checkout), buffered output as today |
-| Hook in `--sandbox` | Yes (today's `HOOK`) | New: run the hook in Seatbelt too, so the flags match |
+| `--deny-*`, `--snapshot` | Bubblewrap, ro checkout or snapshot | Seatbelt, snapshot only (no live checkout), buffered output as today |
+| Hook under the sandbox flags | Yes (today's `HOOK`) | New: run the hook in Seatbelt too, so the flags match |
 | Store | Relocated by default; `/nix/store` with #463 | Relocated and re-signed by default; `/nix/store` with #463 (no re-signing) |
 
 Live develop needs no sandbox primitive, so it works on any Linux and any
@@ -587,7 +671,7 @@ it fails with today's message when Bubblewrap is missing.
   local, and the shell itself has whatever network the host has. A missing
   input fails with today's error naming it, such as
   `missing signed development shell receipt in offline mode`.
-- **`--sandbox` offline** works exactly as today.
+- **The sandbox flags offline** work exactly as today.
 - **Approvals offline.** Trust grants are recorded, so offline runs need no
   repeated flags. That fixes today's "repeat every approval offline".
 
@@ -610,29 +694,20 @@ it fails with today's message when Bubblewrap is missing.
     root, the selector (key, `MISE_FLAKE`, `--flake=REF`, or `--no-flake`)
     and the cached drv path. Only when all three match the marker do they
     treat the layer as already applied, and neither re-add nor revert it.
-  - **No selector of its own.** A flake-only project, or develop's ad hoc
-    `mise flake develop [FLAKE]`, sets no key, `MISE_FLAKE` or `--flake`.
-    Inside the marker's project, the develop selection then is the active
-    one. The project is the marker's anchor, the same one as for
-    precedence: the Git worktree that holds the selected flake, or the
-    flake's own directory outside Git. It does not depend on which
-    `flake.nix` is nearest, so `mise flake develop ./nix#ci` keeps its layer
-    anywhere in the worktree. The marker also records the directory develop
-    started in, which can lie outside the anchor (`mise flake develop
-    ./nix#ci` outside Git anchors at `./nix`). `hook-env` and `mise x` keep
-    the layer while the cwd is under the anchor or under that start
-    directory, not inside a nested Git worktree, and the cached drv path
-    still matches. A nested `flake.nix` ends it only when
-    something selects it (a key, or `flake.activate` in a flake-only
-    directory). That is an explicit selection, and so is `--no-flake`; both
-    still win.
-  - Otherwise the marker is stale: after `cd` out of both of those
-    directories or into another project, a nested `mise x` for another project,
-    `--flake=REF` naming another shell, or `--no-flake`. mise reverts `__MISE_FLAKE_DIFF` from the base, removes
-    both markers for children, and composes the new selection (or none). The
-    hook's live side effects stay, as they do after leaving a `nix develop`
-    shell's directory.
-  - `mise flake develop` inside develop starts a fresh composition from the
+  - **Develop's selection lasts the session.** `mise nix dev` puts the
+    flake shell on top as the session's primary environment, as
+    `nix develop` does. Inside that shell, `hook-env` and `mise x` compare
+    their own selection with the marker's, never the cwd: `cd` alone, into
+    a subdirectory, a sibling, or another project with no selection of its
+    own, keeps the layer. The marker's selection stays active while the
+    cached drv path still matches.
+  - **Something else selects.** A `[flake]` key, a task's `flake =` or
+    `flake.activate` in the directory now in use, `MISE_FLAKE`,
+    `--flake=REF` naming another shell, or `--no-flake` replaces it. mise
+    reverts `__MISE_FLAKE_DIFF` from the base, removes both markers for
+    children, and composes the new selection (or none). The hook's live
+    side effects stay, as they do after leaving a `nix develop` shell.
+  - `mise nix dev` inside develop starts a fresh composition from the
     reverted base.
 
 ## Part 2: the flake shell as a mise env layer
@@ -663,41 +738,45 @@ hook = "develop"           # develop | capture | never
     turns it off.
   - `mise shell --flake[=REF]` sets `MISE_FLAKE` for the session, which
     hook-env reads like `MISE_<TOOL>_VERSION`.
-  - Order, weakest to strongest: key, `MISE_FLAKE`, `--flake`, the task's own
-    `flake =`.
-  - None of these selectors moves the layer's position in the precedence
-    table below.
+  - Which shell, weakest to strongest: key, `MISE_FLAKE`, `--flake`, the
+    task's own `flake =`. The task declares what it needs, so its `flake =`
+    still picks the shell when `--flake` is given.
+  - Where the layer sits follows the selector that won. A config selection
+    (key, task `flake =`, `flake.activate`) puts it at layer 2. An explicit
+    one (`--flake`, `MISE_FLAKE`) puts it at layer 7, above every config
+    layer. `mise shell --flake` is explicit: it is the session form of
+    `mise x --flake`, as `mise shell node@24` is of `mise x node@24`.
   - **The anchor.** Layers 1 and 3 split configs by an anchor directory,
     which depends only on where the flake is, never on the selector: the
     root of the Git worktree that contains the flake's directory, or,
     outside Git, the flake's own directory. Configs in the anchor directory
     or below it are project tools (layer 3). Configs above it, and the
-    global config, are outer tools (layer 1). So `[flake] shell = "./nix#ci"`
-    in the repository's root `mise.toml` and `mise x --flake=./nix#ci` give
-    the same precedence: the root config's tools are above the flake either
-    way. In a monorepo, every config inside the repository is the
-    project's. Outside Git there is no repository boundary: a flake kept in
-    a subdirectory then puts the root config's tools below it, whatever
-    selects it.
+    global config, are outer tools (layer 1). In a monorepo, every config
+    inside the repository is the project's. Outside Git there is no
+    repository boundary: a flake kept in a subdirectory then puts the root
+    config's tools below it. The anchor matters only at layer 2; an explicit
+    selection is above every config however they split.
 - **Flake-only, no `mise.toml`:** set `flake.activate = true` in the global
   config. Activation then treats a trusted directory with `flake.nix` as if a
   config there said `shell = "default"`. `mise x` and `mise run` do the same.
   Without the setting, nothing changes for flake-only directories:
-  `mise flake develop/run/build` still work with no config.
+  `mise nix dev/run/build` still work with no config.
 
 ### Precedence
 
-Lowest to highest. Each layer is computed from the one below it.
+Lowest to highest. Each layer is computed from the one below it. The flake
+shell is at layer 2 or layer 7, never both (see "Opt-in").
 
 | # | Layer | Source | Notes |
 |---|---|---|---|
 | 0 | Inherited env | `PRISTINE_ENV` (the process env with `__MISE_DIFF` reversed) | |
 | 1 | Outer tools | `[tools]` from configs above the anchor (global, parent dirs): bins and `exec_env` | e.g. a global `node` |
-| 2 | **Flake shell** | captured setup env (+ captured hook exports if `hook = "capture"`, or the live hook's exports with `--hook`) | `PATH`, `XDG_DATA_DIRS` prepend; others replace; code-bearing ones only with `--hook` |
-| 3 | Project tools | `[tools]` from configs in the anchor directory or below: bins and `exec_env` (`GOROOT`, `JAVA_HOME`, …) | tool bins go **before** flake `PATH` |
-| 4 | `[env]`, all configs | non-tool directives, global first and closest last, then `tools = true` directives, as today | templates see layers 0–3 (`{{env.PKG_CONFIG_PATH}}` includes the flake's); `_.path` stays ahead of tool bins |
-| 5 | `[packages]` | where mise applies them today (`mise x`, tasks; not hook-env) | prepends pkg-config/CMake dirs onto what 0–4 produced (`mise_pkg_env::activation`) |
+| 2 | **Flake shell, persistent** | captured setup env (+ captured hook exports if `hook = "capture"`, or the live hook's exports with `--hook`) | `PATH`, `XDG_DATA_DIRS` prepend; others replace; code-bearing ones only with `--hook` or an `env:<VAR>` grant |
+| 3 | Project tools | `[tools]` from configs in the anchor directory or below: bins and `exec_env` (`GOROOT`, `JAVA_HOME`, …) | tool bins go **before** a layer-2 flake's `PATH` |
+| 4 | `[env]`, all configs | non-tool directives, global first and closest last, then `tools = true` directives, as today | templates see layers 0–3 (`{{env.PKG_CONFIG_PATH}}` includes a layer-2 flake's); `_.path` stays ahead of tool bins |
+| 5 | `[packages]` | where mise applies them today (`mise x`, tasks; not hook-env); under `mise nix dev` only with `--with-packages` | prepends pkg-config/CMake dirs onto what 0–4 produced (`mise_pkg_env::activation`) |
 | 6 | Task | task tools, `env`, task `[packages]`, task `flake =` override | computed per task from a fresh base, as `prepare_task_context` does today |
+| 7 | **Flake shell, explicit** | as layer 2, selected by `--flake`, `MISE_FLAKE` or `mise nix dev` | the same prepend and replace rules over 0–6, so its `PATH` entries come first and its variables win |
 
 Where this goes in the code:
 
@@ -706,6 +785,9 @@ Where this goes in the code:
   (`ToolSource`).
 - **Layer 2** is inserted between them, both for variables and for
   `tool_paths` in `list_final_paths_split`.
+- **Layer 7** is `dev_shell_layer` applied over the finished env, as
+  `[packages]` is applied today. A live hook at layer 7 runs last and needs
+  nothing below: its exports win, as under `nix develop`.
 - **A live hook stays at layer 2.** The hook runs after the whole env is
   composed, so its exports would otherwise replace layers 3–6. The launcher
   therefore gets what layers 3–6 set (`DevShellLaunch::above`) and sets it
@@ -715,12 +797,15 @@ Where this goes in the code:
   exact only when layers 3–6 do not read layer 2. `[env]` templates
   (`{{env.PKG_CONFIG_PATH}}`) and `tools = true` directives do. When the
   composition has any of them, the launcher records the hook's exports and
-  runs mise's internal `mise flake __compose --exports=<file>`. That
+  runs mise's internal `mise nix __compose --exports=<file>`. That
   recomposes layers 3–6 over layer 2 plus the recorded exports, as data,
-  and prints the changed variables NUL-separated. Layer 2 there leaves out
-  the variables the hook unset (`HookExports::removed`), so a template does
-  not read the setup value back. The launcher applies the output in the same
-  Bash, as it applies `above` today. For a command it then
+  and prints the changed variables NUL-separated. The variables the hook
+  unset (`HookExports::removed`) are removed from the whole base, layers
+  0–2, not only from layer 2: the live shell no longer has them, so a
+  template must not read an inherited or outer-tool value back either.
+  Layers 3–6 may still set them, as they could after any unset. The
+  launcher applies the output in the same Bash, as it applies `above`
+  today. For a command it then
   `exec`s the command; for `--bash` the interactive shell stays, with
   stdenv's functions. The hook runs once. Whenever the hook runs live (develop,
   `--hook`), this step applies, even with a recorded capture: the live
@@ -733,8 +818,8 @@ Where this goes in the code:
 
 What this means in practice:
 
-- **The flake is the project's base system, and `mise.toml` extends and
-  overrides it.** If the flake provides `go` 1.22 and `mise.toml` says
+- **A persistent flake is the project's base system, and `mise.toml`
+  extends and overrides it.** If the flake provides `go` 1.22 and `mise.toml` says
   `go = "1.23"`, `go` is 1.23. If the flake sets `RUST_LOG` and `[env]` sets
   it too, `[env]` wins.
 - **The flake beats less specific tools.** A global `node = "22"` does not
@@ -742,6 +827,11 @@ What this means in practice:
   override the flake's. Without this rule, a user's global tool defaults would
   silently override every project's flake. A global `[env]` entry still wins,
   because it names a variable explicitly.
+- **A flake named on the command line wins.** `mise x --flake -- go`
+  runs the flake's `go` even when `mise.toml` says `go = "1.23"`, and
+  `mise run --flake test` gives the task the flake's variables over its
+  `env`. Without `--flake` the same project gives mise's `go`: the user
+  chose, as with `mise x go@1.22`.
 - **Nested configs.** Configs more specific than the naming one, such as
   `sub/mise.toml` inside the project, sit above the layer like layer 3/4. A
   nested `[flake]` replaces the outer one (one flake layer per scope) instead
@@ -790,10 +880,10 @@ when `[flake]` is set. Without `[flake]`, nothing changes.
 
 ### Hook policy in the env layer
 
-| `hook =` | `mise flake develop`, `mise x --hook`, `mise run --hook` | `hook-env`, `mise shell`, `mise env`, `mise x`/`run` without `--hook` |
+| `hook =` | `mise nix dev`, `mise x --hook`, `mise run --hook` | `hook-env`, `mise shell`, `mise env`, `mise x`/`run` without `--hook` |
 |---|---|---|
 | `develop` (default) | runs the hook | setup env only |
-| `capture` | runs the hook. `mise flake develop` and `mise x --hook` then record which exported variables it added or changed, as data; `mise run --hook` does not record | applies setup env + recorded hook exports, if the recording matches the current hook text and setup env; otherwise setup env only + one warning |
+| `capture` | runs the hook. `mise nix dev` and `mise x --hook` then record which exported variables it added or changed, as data; `mise run --hook` does not record | applies setup env + recorded hook exports, if the recording matches the current hook text and setup env; otherwise setup env only + one warning |
 | `never` | doesn't run it (same as `--no-hook`) | setup env only |
 
 - **`--hook` in tasks.** With `mise run --hook`, each task that uses the layer
@@ -803,12 +893,16 @@ when `[flake]` is set. Without `[flake]`, nothing changes.
   many write to it (git-hooks.nix installs `.git/hooks`). mise therefore
   runs hooks one at a time per checkout, under a lock in the runtime
   directory, so two tasks never run the same hook at once. The task commands
-  still run in parallel. The lock covers independent tasks only: a hook or
-  command running under it that starts `mise run --hook` (or develop) for
-  the same checkout is part of the same invocation chain, and its hooks run
-  without waiting for the lock its ancestor holds. mise passes the chain's
-  identity to its children through the environment. A hook that writes a file a sibling task reads
-  affects that task, as it would under `nix develop` in two terminals.
+  still run in parallel. A hook or task running under the lock may itself
+  start `mise run --hook` (or develop) for the same checkout. Waiting for
+  the lock its ancestor holds would deadlock, so locks are nested by depth:
+  the holder of the lock at depth N passes N to its children through the
+  environment, and a nested invocation takes the lock at depth N+1. Sibling
+  hooks inside that nested run still go one at a time on it, while the
+  ancestor keeps depth N. Depth only grows down the chain, so no two
+  processes wait for each other. A hook that writes a file a sibling task
+  reads affects that task, as it would under `nix develop` in two
+  terminals.
 
 - **Diff rules for a capture.** Changes are diffed against the env the hook
   started with, as `_.source`'s `EnvDiff::from_bash_script` does, before the
@@ -830,7 +924,7 @@ when `[flake]` is set. Without `[flake]`, nothing changes.
   git-hooks.nix installing `.git/hooks` happen only when develop runs the hook.
 - **How a capture is keyed:** hook text SHA-256, captured setup env digest, and
   project root.
-- **Refreshing a capture.** `mise flake develop` and `mise x --hook` refresh
+- **Refreshing a capture.** `mise nix dev` and `mise x --hook` refresh
   it; develop is `mise x --flake --hook` under option B, so this is one rule.
   `mise run --hook` runs the hook once per task, possibly in parallel, and
   does not record. Activation never does.
@@ -843,11 +937,11 @@ evaluates, fetches, builds, runs setup, or runs the hook.
 - **Prompt path (nothing changed).**
   - mise's existing hook-env fast path compares its watch files and session
     state, and returns early.
-  - The flake adds `flake.nix`, `flake.lock`, the trust entry, the project's
+  - The flake adds `flake.nix`, `flake.lock`, the project's trust file, the project's
     **layer generation file**, and files from the `ActivationCache` trace
     (stored in the payload) to the session's `watch_files`.
   - **Layer generation.** Every successful prepare (`mise install`, or a
-    refreshing `mise x`/`mise run`/`mise flake develop`) rewrites
+    refreshing `mise x`/`mise run`/`mise nix dev`) rewrites
     `$MISE_STATE_DIR/flake/<project key>/generation`. The session watches it
     even when no layer is prepared yet, so after a "not prepared" prompt the
     next prompt recomputes as soon as `mise install` finishes. hook-env's
@@ -912,7 +1006,7 @@ Why trusting the seal on the prompt path is acceptable:
 | `mise x`, `mise run` | Use a cache hit after a full fingerprint check. On a miss, refresh like `mise install` when `exec_auto_install` or `task.run_auto_install` allows it (both default to true). Otherwise fail with the miss. |
 | `mise x --hook` | Like `mise x`, then run the hook. In `capture` mode it also refreshes the hook capture. |
 | `mise run --hook` | Like `mise run`, then run the hook in each task. Never records a capture. |
-| `mise flake develop` | Refresh, then launch. In `capture` mode it also refreshes the hook capture. |
+| `mise nix dev` | Refresh, then launch. In `capture` mode it also refreshes the hook capture. |
 | `mise env` | Like `mise x`. |
 | `mise shell --flake` | Refresh like `mise x`, then set `MISE_FLAKE`. Later prompts apply the layer from the cache. |
 | `hook-env` | Never refreshes (see above). |
@@ -925,54 +1019,194 @@ something would need the network. Activation needs no network at all.
 
 - A capture or input tree that fails verification is never applied. Explicit
   commands error. Activation omits the layer and warns.
-- A layer whose trust entry was revoked (`mise trust --untrust`) is never
-  applied, even from cache. The payload is bound to the trust entry's identity.
+- A layer whose grants changed (`mise trust --revoke`, `--untrust`) is
+  never applied from a cache built under the old grants. Each payload
+  records the digest of the grants it used (Part 3), and activation
+  compares it with the project's trust file, which it watches.
 - A capture never contains sandbox-only paths: they are rejected at capture
   time (see "What the capture contains").
+
+## Part 3: one trust and grant store for mise and jdix
+
+### What it replaces
+
+Five approval mechanisms become one store with five grant kinds:
+
+| Today | Grant |
+|---|---|
+| mise directory trust (`trusted-configs`) and jdix's project trust | `project` |
+| hook approvals (`$MISE_STATE_DIR/flake-hooks`, nix/17) | `hook` |
+| `--accept-flake-config`, jdix's `trusted-settings.json` | `nix-config` |
+| `--public-go-module`, `--public-go-sum` | `go-proxy` |
+| `flake.env_accept_code` | `env:<VAR>` |
+
+`--allow-shallow-git` and `--large-eval` need no grant (see "Fewer
+user-facing flags"). mise's paranoid mode keeps its per-file config hashes
+on top of the `project` grant.
+
+### Where it lives
+
+- **Crate:** `mise-pkg-trust`, a new crate (name pending the integration
+  lead's reservation). It holds the file format, matching, locking and
+  revocation, and has no CLI, prompt or evaluation code. Each CLI owns its
+  prompts and its `trust` command. Its dependencies are serde, sha2 and file
+  locking, so a mise path with no flake (directory trust, `env:<VAR>`)
+  does not pull in evaluation or builds.
+- **Directory:** `$JDIX_TRUST_DIR` when set (for tests), else
+  `$XDG_STATE_HOME/jdix/trust`, defaulting to `~/.local/state/jdix/trust` on
+  Linux and macOS, and `%LOCALAPPDATA%\jdix\state\trust` on Windows. mise
+  and jdix resolve it the same way, and `MISE_STATE_DIR` does not move it,
+  so the two tools always see the same grants. It is state, not data or
+  cache: store teardown, GC and cache cleaning never touch it.
+- **Permissions:** the directory is 0700 and each file 0600, owned by the
+  user. Opening refuses a directory or file owned by someone else, writable
+  by group or others, or reached through a symlink, and then no grant
+  applies. Anyone who can write a grant can run code as the user, so a store
+  that might have been written by another user fails closed. Windows checks
+  only ownership.
+
+### File format
+
+One JSON file per project, `v1/projects/<id>.json`, where `<id>` is the
+lowercase SHA-256 of the canonical project root path. Writes to two
+projects never touch the same file, and `--untrust` deletes one file.
+
+```json
+{
+  "format": 1,
+  "root": "/home/u/src/app",
+  "grants": [
+    { "kind": "project", "granted": "2026-12-19T20:15:03Z", "via": "mise 2026.12.4" },
+    { "kind": "hook", "flake": "nix", "attribute": "devShells.x86_64-linux.ci",
+      "sha256": "3f9a…", "granted": "…", "via": "jdix 0.1.0" },
+    { "kind": "nix-config", "substituters": ["https://cache.example.org"],
+      "trusted_public_keys": ["cache.example.org-1:…"], "granted": "…", "via": "…" },
+    { "kind": "go-proxy", "go_sum_sha256": "9c1e…", "granted": "…", "via": "…" },
+    { "kind": "go-proxy", "module": "github.com/acme-public/*", "granted": "…", "via": "…" },
+    { "kind": "env", "name": "PYTHONPATH", "granted": "…", "via": "…" }
+  ]
+}
+```
+
+- **The project root** is the directory a grant covers, canonicalized: for
+  mise, the config root that `mise trust` names today; for a flake with no
+  config, and for jdix, the flake's anchor (the Git worktree holding it, or
+  the flake's directory outside Git). Grants cover every flake inside it.
+  `flake` in a `hook` grant is the flake's directory relative to the root.
+- **Machine-local paths** are fine here: the file never leaves the machine
+  and is not a lock. Nothing from it goes into `flake.lock` or `mise.lock`.
+- **Versions.** An unknown `format` fails closed, naming the version that
+  wrote it. An unknown grant `kind` inside format 1 matches nothing but is
+  kept on rewrite, so an older mise does not delete a newer jdix's grants.
+- **`granted` and `via`** are for `--show`. Matching never reads them.
+
+### Pins and matching
+
+| Grant | Pin | Covers |
+|---|---|---|
+| `project` | none | evaluation, realizing inputs, sandboxed setup capture, mise's tasks and `_.source` |
+| `hook` | attribute and the hook text's SHA-256 | running that exact hook on the host. A new approval for the attribute replaces the old pin, so going back to an old hook asks again |
+| `nix-config` | the exact substituter URLs and public keys | a flake's `nixConfig` when every substituter and key it asks for is in the grant. A new one asks for the flake's current set, and `y` replaces the grant with it. Other `nixConfig` settings follow #499's rules |
+| `go-proxy` | a `go.sum` SHA-256, or a module pattern | a proxy fetch whose `go.sum` digest is granted, or whose every module path matches a granted pattern. mise-pkg still checks each `module@version` against the list before fetching |
+| `env:<VAR>` | the name, compared without ASCII case | this project's flake layer setting that variable on data-only paths |
+
+Every grant except `project` needs `project` as well. `--untrust` removes
+them all.
+
+### Prompts, CI and the `trust` command
+
+- **TTY.** The first command that needs a grant shows the concrete artifact
+  and asks once: the path and what will run (`project`); the attribute,
+  line count, digest and `[v]iew` (`hook`); each URL and key
+  (`nix-config`); the count, `go.sum` digest and `[v]iew` for the names
+  (`go-proxy`); the names, their class and the output that sets them
+  (`env:<VAR>`). `y` persists the grant, online or offline, until its pin
+  changes. `n` refuses this run and records nothing.
+- **No TTY.** The command fails closed and prints the exact pinned command
+  for the CLI that ran it, such as
+  `mise trust --allow hook:devShells.x86_64-linux.default=sha256:3f9a… /home/u/proj`
+  or the same arguments to `jdix trust`. CI runs that command, with the pin
+  it reviewed, before the build. There is no environment-variable form: a
+  nested mise inherits variables that a project's `[env]` or a task sets,
+  and a project must not grant itself anything.
+- **`trust --allow <grant>`** accepts `project`, `hook:<attribute>=sha256:<hex>`,
+  `nix-config=sha256:<digest of the sorted URLs and keys>`,
+  `go-proxy=sha256:<hex>`, `go-proxy:module=<pattern>` and `env:<VAR>`.
+  Before recording a pinned grant it checks the pin against the current
+  artifact, so a typo or a stale pin is refused. In a TTY, a bare `hook`,
+  `nix-config` or `go-proxy` shows the current artifact and pins it after
+  `y`. Without a TTY a bare form is refused: it would approve something
+  nobody saw.
+- **`trust --show [kind]`** lists the project's grants with their pins,
+  `granted` and `via`. With a kind it also evaluates the current artifact
+  and prints it with its pin (the hook text, the `nixConfig` set, the Go
+  module list), so it can be reviewed before `--allow`.
+- **`trust --revoke <grant>`** removes matching grants (`hook` removes every
+  hook grant, `hook:<attribute>` one). **`trust --untrust`** deletes the
+  project's file.
+- **`yes` and `MISE_YES`** never record a grant.
+
+### Writing and caches
+
+- **Writes** take an exclusive lock on `v1/lock`, read the project file,
+  write a temporary file in the same directory, fsync it and rename it over
+  the old one. Readers take no lock: a rename is atomic, so they see the old
+  file or the new one.
+- **Caches** record the grants digest they were built under: the SHA-256 of
+  the canonical JSON of the grants they used, kind and pin only. A cached
+  layer or `ActivationCache` payload whose digest no longer matches is not
+  applied, so a revoke takes effect at the next prompt.
+- **Migration.** mise keeps honoring its existing `trusted-configs` entries
+  as `project` grants and writes new ones to this store. `mise trust
+  --untrust` removes both. The nix/17 hook records are dropped: nothing has
+  shipped. jdix's `trusted-settings.json` is not carried over.
+
+### What jdx/jdix#495 and #513 provide
+
+- `is_code_bearing(name)` decides what a data-only consumer drops.
+- `code_class(name)` decides whether the trust flow offers an `env:<VAR>`
+  grant (`RuntimePath`) or only prints the command (`Injection`).
+- `EnvPolicy::DenylistExcept(granted)` applies the project's `env:<VAR>`
+  grants. Its names come only from the trust store.
 
 ## Fewer user-facing flags
 
 | Flag today | Proposal | Why it's safe |
 |---|---|---|
 | `--shell-hook` | gone; the hook runs in develop, `--no-hook` opts out | explicit command, trusted project |
-| `--snapshot` | `--sandbox=snapshot` | same behavior |
-| `--with-packages` | gone; `[packages]` compose per Part 2 | layer 5 |
+| `--sandbox` | mise's `--deny-net --deny-write` | same behavior, and the flags mise users know |
+| `--snapshot` | stays | same behavior |
+| `--with-packages` | stays on `mise nix dev`, a boolean: every `[packages]` group, below the flake shell | `mise x` and tasks compose `[packages]` per Part 2 |
 | `--build-import <DRV^OUT>` | gone. Import-from-derivation follows `nix.local_builds` (the generator builds in the sandbox like any other local build, announced first). New setting `nix.import_from_derivation = true` to refuse it. | builders are already sandboxed and announced; IFD only adds *when* they run |
 | `--large-eval` | gone. Evaluate with the standard profile, then retry once with the large profile on a budget error, and log it. Setting `nix.eval_memory = "standard" \| "large" \| "auto"` (default `auto`). | grants no trust today |
 | `--go-vendor <DRV>`, `--go-toolchain <PATH>` | gone. The planner identifies Go vendor derivations and their toolchain structurally. They run under the same local-build policy plus the Go proxy grant below. | the grant that matters is what may reach proxy.golang.org |
-| `--public-go-module`, `--public-go-sum` | **trust grant** `go-proxy`, bound to the exact list of `module@version` names that would go to proxy.golang.org (see below). Setting `nix.go_proxy = "ask" \| "never"`. | the risk is leaking private module names; the user reviews every name before any is sent, and recording the grant removes "repeat offline" |
-| `--allow-shallow-git <PIN>` | **trust grant** `shallow-git`: on first need, mise computes the pin itself and asks. It records `{project, flake.lock entry, pin}`, and a changed `flake.lock` entry re-asks. | today the user has to hand-assemble the pin; mise can do that and show it |
+| `--public-go-module`, `--public-go-sum` | **trust grant** `go-proxy`, pinned to the reviewed `go.sum`'s SHA-256 or to explicit module patterns (see below). Setting `nix.go_proxy = "ask" \| "never"`. | the risk is leaking private module names; the user sees every name before any is sent, and recording the grant removes "repeat offline" |
+| `--allow-shallow-git <PIN>` | gone. mise computes the pin from the `flake.lock` entry and the fetched tree itself, and records it in the per-user cache, keyed by that entry. The `project` grant covers it. | the pin is about reproducibility, not about what may run or leave the machine, so it needs no review |
 | `--no-build` | stays (backed by `nix.local_builds`) | |
-| `flake run --sandbox` | stays | |
+| `mise nix run --deny-*` | stays | |
 
-- **The Go proxy grant.** The risk is disclosure of private module names, so
-  approval must come from reviewing those names, not from a count or a
-  digest mise derived from the checkout.
-  - `mise flake go-modules [FLAKE]` lists every `module@version` that the
-    build would request from proxy.golang.org, sorted, one per line, and
-    prints the SHA-256 of that list. It sends nothing. The list is exactly
-    what the fetch is allowed to request, metadata-only (`/go.mod`) entries
-    included. mise-pkg refuses any request outside it, so reviewing the list
-    reviews every name that can leave the machine.
-  - In a TTY, the first build that needs the proxy shows the same list
-    (paged when it is long, with the count first) and asks once. `y` records
-    `{project, list digest}`.
-  - Without a TTY, the build fails with the list's digest and the commands to
-    run: `mise flake go-modules` to review, then
-    `mise trust --allow go-proxy=<sha256>`. The digest is supplied by the
-    user after their review, as `reviewed_go_modules` requires today, and
-    mise records the grant only if it matches the current list. The digest is
-    the evidence of review: it can only be learned from the printed list,
-    and it binds the grant to exactly those names. mise never fills it in
-    itself, and nothing in the project can supply it.
-  - Any change to the list (a new module, a new version) re-asks. Offline
-    runs reuse the recorded grant.
-- **Where grants live.** Grants go in mise's trust store, next to the
-  directory's trust entry, with a `kind`, a `binding` digest and a timestamp.
-  They don't go in the project, because a project must not grant itself
-  permission to send names to a third party.
-- **Inspecting and revoking.** `mise trust --show` lists grants, and
-  `mise trust --untrust` drops them along with the trust entry.
+- **The Go proxy grant.** The risk is disclosure of private module names.
+  - `mise trust --show go-proxy` lists every `module@version` that the build
+    would request from proxy.golang.org, sorted, one per line, with the
+    count and the SHA-256 of the `go.sum` it comes from. It sends nothing.
+    The list is exactly what the fetch is allowed to request,
+    metadata-only (`/go.mod`) entries included, and mise-pkg refuses any
+    request outside it.
+  - In a TTY, the first build that needs the proxy shows the count, the
+    `go.sum` digest and `[v]iew` for the names, and asks once. `y` records a
+    `go-proxy` grant pinned to that `go.sum`'s SHA-256.
+  - Without a TTY, the build fails with the exact command,
+    `mise trust --allow go-proxy=sha256:<go.sum digest>`.
+  - A changed `go.sum` asks again. Offline runs reuse the recorded grant.
+  - **Module patterns** grant by name instead: `go-proxy:module=<pattern>`,
+    in Go's `GOPRIVATE` glob syntax (`github.com/acme-public/*`). A request
+    is covered when every module path matches a granted pattern, so
+    `go.sum` changes don't ask again. A pattern's first element must name a
+    host, so no pattern matches every module.
+  - jdx's call replaces the earlier rule that a digest of the printed list
+    is the evidence of review. Anyone can hash a `go.sum` without reading
+    it, so the pin records what was approved, not that it was read. The
+    TTY prompt is where the names are seen.
 
 ## Shared mise-pkg pieces
 
@@ -992,7 +1226,8 @@ What mise-pkg owns (CLI-independent, synthetic-fixture tested):
   returns a `Command` with no sandbox and inherited stdio, and writes the
   launcher or rcfile to a caller-supplied private dir. It defines the
   functions before the hook and sets `above` again after it.
-- **`mise_pkg_core::is_code_bearing` and `EnvPolicy`**, used by
+- **`mise-pkg-trust`**, the trust and grant store (Part 3).
+- **`mise_pkg_core::is_code_bearing`, `code_class` and `EnvPolicy`**, used by
   `DevShellEnv::data_variables`, `HookExports::data_variables` and
   `DevShellLayer::policy`.
 - **`DevShellEnv::capture_hook(cwd)`** runs the hook on the live checkout in a
@@ -1001,8 +1236,9 @@ What mise-pkg owns (CLI-independent, synthetic-fixture tested):
   the prepend and replace rules. It is a pure function, so it's unit-testable,
   and it composes with the existing `activation()` for `[packages]`.
 
-What stays in mise: config keys, trust store and prompts, precedence across
-configs and tools, hook-env integration, and the CLI.
+What stays in mise: config keys, trust prompts and the `mise trust`
+command, precedence across configs and tools, hook-env integration, and the
+CLI.
 
 ## Migration of the mise draft stack
 
@@ -1014,23 +1250,24 @@ superseded (open question 8).
 | Layer | PR | Change |
 |---|---|---|
 | nix/01–04 | #17141–#17144 | none |
-| nix/05 libraries and apps | #17145 | none in code. Description: note that develop's sandbox-only behavior becomes `--sandbox` in nix/18. |
-| nix/06 flake builds | #17146 | `--shell-hook` and macOS Seatbelt develop are superseded by nix/18 (Seatbelt stays for `--sandbox` and capture) |
+| nix/05 libraries and apps | #17145 | none in code. Description: note that develop's sandbox-only behavior becomes the `--deny-*` flags in nix/19. |
+| nix/06 flake builds | #17146 | `--shell-hook` and macOS Seatbelt develop are superseded by nix/19 (Seatbelt stays for the sandbox flags and capture) |
 | nix/07 install recovery | #17147 | none |
-| nix/08 flake isolation | #17148 | `--snapshot` → `--sandbox=snapshot`. `--build-import`, `--allow-shallow-git`, Go flags and `--large-eval` are superseded by nix/21. Interrupt handling is unchanged and is reused by live develop (Ctrl-C goes to the foreground job via the TTY, not mise). |
+| nix/08 flake isolation | #17148 | `--snapshot` stays. `--build-import`, `--allow-shallow-git`, Go flags and `--large-eval` are superseded by nix/22. Interrupt handling is unchanged and is reused by live develop (Ctrl-C goes to the foreground job via the TTY, not mise). |
 | nix/09 store prune | #17149 | prune must keep the relocated host-visible input trees, captures and hook captures that a live `ActivationCache` entry references (leases already exist) |
-| nix/10 workflow e2e | #17159 | the precedence doc text is replaced. `test_nix_mixed_workflow_slow` and `test_nix_flake_workflow_slow` are rewritten in nix/19 and nix/18. `scripts/nix-real-workflows.sh` gains a live-develop pass. |
+| nix/10 workflow e2e | #17159 | the precedence doc text is replaced. `test_nix_mixed_workflow_slow` and `test_nix_flake_workflow_slow` are rewritten in nix/20 and nix/19. `scripts/nix-real-workflows.sh` gains a live-develop pass. |
 | nix/11 local builds | #17161 | none; the same planner feeds capture |
 | nix/12 locked fetches | #17172 | none |
 | nix/13 store links | #17177 | none; hard-linked unchanged files make the Linux relocated tree cheap |
 | nix/14 macOS reuse | #17179 | `develop/reuse.rs` becomes the shared host-visible input tree on both platforms (moves into mise-pkg `DevShellInputs`) |
-| nix/15 develop Go proxy | #17181 | flags superseded by the `go-proxy` grant in nix/21 |
+| nix/15 develop Go proxy | #17181 | flags superseded by the `go-proxy` grant in nix/22 |
 | nix/16 system store | (in progress) | live develop and the env layer use `/nix/store` in place when the system store is set up |
-| **nix/17** flake-layer | new | the one layer: precedence insertion, `mise x`/`run`/`env --flake`, `--hook`, `--no-flake` |
-| **nix/18** develop-interactive | new | Part 1, built on nix/17 |
-| **nix/19** flake-config | new | `[flake]` key, task `flake =`, `MISE_FLAKE`, `mise shell --flake`, `mise install` prepares, `capture` |
-| **nix/20** flake-activation | new | hook-env, `flake.activate`, stale handling, `mise env --explain` |
-| **nix/21** flake-trust-policy | new | flags → settings and grants |
+| **nix/17** flake-layer | #17195 | the one layer: precedence insertion, `mise x`/`run`/`env --flake`, `--hook`, `--no-flake`. Still to change for jdx's final calls: an explicit `--flake` goes on top (layer 7), the hook grant is pinned in every mode, and `yes` no longer approves the hook |
+| **nix/18** nix-cli | new | `mise flake *` and `mise nix store *` move under `mise nix <cmd>`, mirroring jdix |
+| **nix/19** develop-interactive | new | Part 1 as `mise nix dev`, built on nix/18 |
+| **nix/20** flake-config | new | `[flake]` key, task `flake =`, `MISE_FLAKE`, `mise shell --flake`, `mise install` prepares, `capture` |
+| **nix/21** flake-activation | new | hook-env, `flake.activate`, stale handling, `mise env --explain` |
+| **nix/22** flake-trust-policy | new | the shared trust store behind `mise trust`; flags → settings and grants |
 
 ## Implementation plan
 
@@ -1062,6 +1299,15 @@ superseded (open question 8).
    - Tests: PATH and XDG_DATA_DIRS prepend, others replace, composes under
      `activation()` so package dirs come first.
 
+6. **`feat(trust): one trust and grant store for mise and jdix`.** The new
+   `mise-pkg-trust` crate (Part 3).
+   - Tests: round trip; pins checked on `--allow`; unknown kinds kept on
+     rewrite; an unknown format, a foreign owner, group-writable files and a
+     symlinked directory fail closed; concurrent writers to one project lose
+     no grant; the grants digest changes on revoke.
+7. **`feat(core): tell runtime search paths from injected code`**
+   (jdx/jdix#513): `code_class` with `RuntimePath` and `Injection`.
+
 Also needed from mise-pkg, already in flight: #464 (`ActivationCache`, needs
 `payload` for the env), the fingerprint reuse from cold-run-speed, and #463
 (system store).
@@ -1077,24 +1323,26 @@ added on top of it.
   - Splits the tool layer by source config to insert layer 2.
   - Adds `mise x`/`mise run`/`mise env --flake[=REF]`, `--no-flake` and
     `--hook`, with the trust prompt when a flag names an untrusted flake.
-- **nix/18 `feat(flake): interactive develop on the live checkout`.**
-  - `mise flake develop` re-implemented as `x --flake --hook` plus the
-    launcher.
-  - Adds `--bash`, `--no-hook`, `--sandbox[=snapshot]`, `--flake-only` and
-    `MISE_FLAKE_SHELL`.
-  - Removes `--shell-hook`, `--snapshot` and `--with-packages`.
-- **nix/19 `feat(config): select a flake dev shell in mise.toml and per session`.**
+- **nix/18 `feat(nix): move Nix commands under mise nix`** (the stack
+  session). `mise flake *` and `mise nix store *` become `mise nix <cmd>`.
+- **nix/19 `feat(nix): interactive dev on the live checkout`.**
+  - `mise nix dev` re-implemented as `x --flake --hook` plus the
+    launcher, with the layer on top.
+  - Adds `--bash`, `--no-hook`, `--with-packages`, the `--deny-*` flags,
+    `--snapshot` and `MISE_FLAKE_SHELL`.
+  - Removes `--shell-hook` and `--sandbox`.
+- **nix/20 `feat(config): select a flake dev shell in mise.toml and per session`.**
   - `[flake]` and task `flake =`, with the schema.
   - `MISE_FLAKE` and `mise shell --flake`.
   - `mise install` prepares the layer, and `capture` mode.
-- **nix/20 `feat(activate): apply the flake layer from cache in hook-env`.**
+- **nix/21 `feat(activate): apply the flake layer from cache in hook-env`.**
   - Watch files, the payload fast path and stale handling.
   - `flake.activate`, `mise env --explain`.
-- **nix/21 `feat(flake): move build approvals into settings and trust grants`.**
+- **nix/22 `feat(trust): one trust store for directories, hooks and build approvals`.**
+  - `mise trust` on `mise-pkg-trust`: every grant kind, `--allow`,
+    `--show`, `--revoke`, `--untrust`, and the `env:<VAR>` prompt.
   - `nix.eval_memory`, `nix.import_from_derivation`, `nix.go_proxy`.
-  - The `go-proxy` and `shallow-git` grants, plus `mise trust --show`.
   - Removes the flags.
-  - Independent of nix/17–nix/20, so it can land at any point.
 
 ### End-to-end tests that prove each workflow
 
@@ -1105,13 +1353,13 @@ and run on linux-x64 and macos-arm64.
 
 | Test | Workflow | Proves |
 |---|---|---|
-| `test_flake_selectors` (new, nix/17) | flake only + mixed | `mise x --flake -- cmd` and `mise run --flake` work with no `mise.toml`; the same precedence matrix as the key (mise `go` beats flake `go` either way); `--flake=.#ci` replaces the key's selection and `--no-flake` drops it; a task's own `flake =` beats `--flake`; the hook marker appears only with `--hook`; an untrusted flake named by `--flake` prompts in a TTY and fails without one; a code-bearing export (`BASH_ENV`) reaches the command only with `--hook`, and is reported otherwise; a `--hook` export does not override project `go` or `[env]` |
-| `test_nix_flake_workflow_slow` (rewritten, nix/18) | flake only | develop via `script`: TTY, stdin, a write to the live checkout persists; hook ran exactly once; `--no-hook`; `--sandbox` still leaves `git status --ignored` clean; `--bash` has `genericBuild`; offline rerun with a dead proxy; no `mise.toml`/`mise.lock` created |
-| `test_flake_develop_trust` (new, nix/18) | flake only | untrusted: TTY prompt, non-TTY error with hint; implicit trust runs setup but `--hook` still asks for the hook approval; the approval shows the hook digest; paranoid mode re-prompts on a changed hook; `--sandbox` runs the hook and `--sandbox --no-hook` does not; inside develop, `cd` to another project or `mise x --no-flake` removes the develop layer |
-| `test_flake_trust_grants` (new, nix/21) | flake only | `mise flake go-modules` lists the names and sends nothing; the TTY prompt shows every name; a non-TTY `--allow go-proxy=<sha256>` with a wrong digest is refused; Go proxy grant recorded and reused offline; a changed module list re-asks; `nix.go_proxy = "never"` refuses; shallow Git grant bound to the lock entry |
+| `test_flake_selectors` (new, nix/17) | flake only + mixed | `mise x --flake -- cmd` and `mise run --flake` work with no `mise.toml`; with `--flake` the flake's `go` beats mise's, and with the key mise's beats the flake's; `--flake=.#ci` replaces the key's selection and `--no-flake` drops it; a task's own `flake =` beats `--flake`; the hook marker appears only with `--hook`; an untrusted flake named by `--flake` prompts in a TTY and fails without one; a code-bearing export (`BASH_ENV`) reaches the command only with `--hook` or an `env:BASH_ENV` grant, and is reported otherwise with the exact `mise trust --allow` line; with the key, a `--hook` export does not override project `go` or `[env]` |
+| `test_nix_flake_workflow_slow` (rewritten, nix/19) | flake only | develop via `script`: TTY, stdin, a write to the live checkout persists; hook ran exactly once; `--no-hook`; `--deny-net --deny-write` still leaves `git status --ignored` clean; `--with-packages` adds `[packages]` below the flake; `--bash` has `genericBuild`; offline rerun with a dead proxy; no `mise.toml`/`mise.lock` created |
+| `test_flake_develop_trust` (new, nix/19) | flake only | untrusted: TTY prompt, non-TTY error with the exact `mise trust --allow project` command; implicit trust runs setup but `--hook` still asks for the hook grant; the prompt shows the hook digest; a changed hook asks again; `MISE_YES` does not approve it; the sandbox flags run the hook and `--no-hook` does not; inside develop, `cd` keeps the layer, and another project's `[flake]` or `mise x --no-flake` replaces it |
+| `test_flake_trust_grants` (new, nix/22) | flake only | `mise trust --show go-proxy` lists the names and sends nothing; a non-TTY `--allow go-proxy=sha256:<hex>` with a wrong digest is refused; the grant is reused offline; a changed `go.sum` asks again, a matching module pattern does not; `nix.go_proxy = "never"` refuses; `env:PYTHONPATH` lets activation set it and `--revoke` removes it at the next prompt; `jdix trust --show` lists the grants `mise trust` recorded; a bare `--allow hook` without a TTY is refused |
 | `test_nix_project_workflow_slow` (unchanged) | mise project | no `[flake]` means no layer and today's behavior |
-| `test_nix_mixed_workflow_slow` (rewritten, nix/19) | mixed | precedence matrix: mise `go` beats flake `go`, flake beats a global tool, `[env]` beats a flake var, `{{env.X}}` sees the flake var, task env on top; two parallel tasks with different `flake =` and packages don't leak; `hook = "develop"` never writes the marker from `mise x`/`mise run`; `capture` replays the export without the marker; `MISE_FLAKE` and `mise shell --flake` select a shell for the session without running the hook; `flake.lock` edit leaves `mise.lock` alone and vice versa |
-| `test_flake_activate` (new, nix/20) | mixed + flake only | `cd` before `mise install`: "not prepared" and no layer; after `mise install` the next prompt applies the layer without a `cd`; hook marker absent; `PATH` composes against the current shell's `PATH`, not the one `mise install` ran in; an edit to a file only the trace names is noticed; a devshell-style hook capture replays its `PATH` (placeholder removed); edit `flake.nix`: stale warning, last good kept; `mise install` refreshes; leaving reverts every flake var; offline activation works; untrusted dir gets nothing; `flake.activate = true` covers a flake-only dir |
+| `test_nix_mixed_workflow_slow` (rewritten, nix/20) | mixed | precedence matrix: mise `go` beats flake `go`, flake beats a global tool, `[env]` beats a flake var, `{{env.X}}` sees the flake var, task env on top; two parallel tasks with different `flake =` and packages don't leak; `hook = "develop"` never writes the marker from `mise x`/`mise run`; `capture` replays the export without the marker; `MISE_FLAKE` and `mise shell --flake` select a shell for the session without running the hook; `flake.lock` edit leaves `mise.lock` alone and vice versa |
+| `test_flake_activate` (new, nix/21) | mixed + flake only | `cd` before `mise install`: "not prepared" and no layer; after `mise install` the next prompt applies the layer without a `cd`; hook marker absent; `PATH` composes against the current shell's `PATH`, not the one `mise install` ran in; an edit to a file only the trace names is noticed; a devshell-style hook capture replays its `PATH` (placeholder removed); edit `flake.nix`: stale warning, last good kept; `mise install` refreshes; leaving reverts every flake var; offline activation works; untrusted dir gets nothing; `flake.activate = true` covers a flake-only dir |
 | `test_flake_activate_perf` (mise-pkg harness, not CI-gating) | perf | `hyperfine` of `mise hook-env` on prompt and change paths for nix-direnv and git-hooks.nix shells on bamboo and jdx-mini-m6; target under 10 ms over baseline on a hit |
 
 The real-project script (`scripts/nix-real-workflows.sh`) and mise-pkg's
