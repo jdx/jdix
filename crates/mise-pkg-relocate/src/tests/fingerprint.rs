@@ -406,6 +406,22 @@ fn a_file_that_is_not_a_manifest_is_left_alone() {
     assert!(!other.exists());
 }
 
+// Recording never removes a file at its temporary name: it fails instead.
+#[test]
+fn recording_leaves_a_file_at_its_temporary_name() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let other = fixture.manifest.with_file_name("other");
+    let temporary = other.with_file_name(format!(".other.{}.tmp", std::process::id()));
+    fs::write(&temporary, b"not ours").unwrap();
+    assert!(record_fingerprint(fixture.prefix.path(), &fixture.report, &other).is_err());
+    assert_eq!(fs::read(&temporary).unwrap(), b"not ours");
+    assert!(!other.exists());
+    fs::remove_file(&temporary).unwrap();
+    record_fingerprint(fixture.prefix.path(), &fixture.report, &other).unwrap();
+}
+
 // A label the full check refuses as Unsupported is never recorded as
 // reusable when a relocation is sealed.
 #[test]

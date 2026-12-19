@@ -335,7 +335,8 @@ fn settle(dir: &Path, walk: &Walk) -> io::Result<()> {
     static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let probe = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = dir.join(format!(".settle.{}.{probe}.tmp", std::process::id()));
-    let _ = fs::remove_dir(&name);
+    // Created afresh, never over something else at that name: one left by
+    // an earlier process of this pid only skips recording this time.
     // A directory, like the prefix: overlayfs over layers on different
     // filesystems gives files their layer's device but directories its own.
     fs::DirBuilder::new().mode(0o700).create(&name)?;
@@ -414,7 +415,8 @@ fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::R
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = parent.join(temporary);
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let _ = fs::remove_file(&temporary);
+    // Exclusive, and nothing already there is removed first: the manifest's
+    // directory is the caller's, and only the manifest is ours.
     let mut file = File::from(rustix::fs::open(
         &temporary,
         flags,
