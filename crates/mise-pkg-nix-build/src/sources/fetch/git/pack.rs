@@ -50,6 +50,17 @@ impl Objects {
             (*kind, data.as_slice())
         })
     }
+
+    /// Add an object read from a trusted local object database, keyed by
+    /// the ID computed from its contents.
+    pub(super) fn insert(&mut self, kind: Kind, data: Vec<u8>) -> Oid {
+        let id = object_id(kind, &data);
+        if !self.by_id.contains_key(&id) {
+            self.by_id.insert(id, self.objects.len());
+            self.objects.push((kind, data));
+        }
+        id
+    }
 }
 
 pub(super) fn object_id(kind: Kind, data: &[u8]) -> Oid {

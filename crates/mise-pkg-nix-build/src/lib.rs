@@ -36,6 +36,9 @@
 //! transport, and [FetchedSources::closure] evaluates a package from them
 //! offline into the complete derivation closure that [BuildGraph] schedules.
 //! [FlakeSources] checks the declarations of smaller input sets.
+//! On Linux and macOS, `FlakeLocker` creates and updates a flake's
+//! `flake.lock` through the same kind of transport, and `prefetch_flake`
+//! resolves one flake reference.
 //! [ClosurePlan] installs what a binary cache has from such a closure,
 //! fetches uncached fixed outputs, builds the rest as a [BuildGraph] and
 //! relocates the package.
@@ -117,6 +120,10 @@ pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{
     BoundSource, FetchedSources, FlakeSources, GitSourceInfo, LockedFetchPolicy, LockedFetches,
     Request, SourceCache,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use sources::{
+    FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, locked_flake_url, prefetch_flake,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};

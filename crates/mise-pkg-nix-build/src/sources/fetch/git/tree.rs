@@ -77,7 +77,7 @@ pub(super) struct Limits {
     pub entries: usize,
 }
 
-enum Node {
+pub(super) enum Node {
     Directory(Oid),
     // Nix exposes a submodule as an empty directory when it does not fetch
     // submodules.
@@ -191,7 +191,7 @@ impl<'a> Writer<'a> {
 }
 
 // Parse "<octal mode> <name>\0<20-byte id>" entries.
-fn entries(mut data: &[u8], max: usize) -> io::Result<Vec<(&[u8], Node)>> {
+pub(super) fn entries(mut data: &[u8], max: usize) -> io::Result<Vec<(&[u8], Node)>> {
     let bad = || invalid("invalid git tree");
     let mut out = Vec::new();
     while !data.is_empty() {
