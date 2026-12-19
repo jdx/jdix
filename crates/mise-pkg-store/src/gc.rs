@@ -49,11 +49,15 @@ pub enum RootKind {
     /// restore by another account. It is neither checked nor removed, and
     /// keeps its dependencies. Installs, pins and repair refuse it until the
     /// store is given back to the current user or the object is removed.
+    /// GC walks only the objects it may remove and those whose root fails
+    /// its check, so an object already kept by another root, with a sound
+    /// root over another user's file, keeps that root instead.
     Foreign,
     /// An installed object with a directory this user cannot search, so
-    /// the files below it cannot be checked for another owner. Kept and
-    /// refused like [Self::Foreign]. [crate::gc::Registry::repair] restores
-    /// the directory modes and then decides.
+    /// the files below it cannot be checked for another owner. Kept,
+    /// refused and found like [Self::Foreign].
+    /// [crate::gc::Registry::repair] restores the directory modes and then
+    /// decides.
     Unverifiable,
 }
 

@@ -26,12 +26,14 @@ thread_local! {
 pub struct Reclaimed {
     pub objects: usize,
     pub nar_bytes: u64,
-    /// Installed objects with a node another user owns, kept unchecked with
-    /// their dependencies. See [crate::gc::RootKind::Foreign].
+    /// Installed objects found with a node another user owns, kept
+    /// unchecked with their dependencies. Only objects this pass could
+    /// otherwise remove, or whose root fails its check, are walked: see
+    /// [crate::gc::RootKind::Foreign].
     pub foreign: Vec<String>,
-    /// Installed objects with a directory this user cannot search, kept
-    /// unchecked with their dependencies. See
-    /// [crate::gc::RootKind::Unverifiable].
+    /// Installed objects found with a directory this user cannot search,
+    /// kept unchecked with their dependencies. Walked as for
+    /// [Self::foreign]. See [crate::gc::RootKind::Unverifiable].
     pub unverifiable: Vec<String>,
 }
 
@@ -63,10 +65,12 @@ impl Registry {
     /// every installed tree, as [Self::observe] does. It hashes the full
     /// contents of only the batch it selects, before saving grace history
     /// or removing anything. Success is no integrity check of retained
-    /// trees: see [Self::objects]. An object with any node another user
-    /// owns, or a directory this user cannot search, is kept unchecked with
-    /// its dependencies and listed in [Reclaimed::foreign] or
-    /// [Reclaimed::unverifiable].
+    /// trees: see [Self::objects]. An object it could otherwise remove, or
+    /// whose root fails its check, is walked first. If it has any node
+    /// another user owns, or a directory this user cannot search, it is
+    /// kept unchecked with its dependencies and listed in
+    /// [Reclaimed::foreign] or [Reclaimed::unverifiable]. An object already
+    /// kept by another root, with a sound root, is not walked or listed.
     /// No saved plan or caller-selected paths are accepted. Multi-object cycles
     /// and their dependencies are deferred. Signed proofs survive reclamation.
     ///
