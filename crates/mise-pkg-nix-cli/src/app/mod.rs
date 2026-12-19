@@ -1,0 +1,268 @@
+//! Command dispatch, program names and error output.
+use std::ffi::OsString;
+use std::fmt;
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+mod args;
+mod build;
+mod cache;
+mod config;
+mod dirs;
+mod eval;
+mod flake;
+mod flakeref;
+mod http;
+mod path_info;
+mod profile;
+mod realise;
+mod shell;
+mod source;
+mod store;
+
+use args::{Command, FlakeCommand, Globals, JdixCli, ProfileCommand, StoreCommand};
+
+/// The upstream release whose behavior the differential suite pins.
+pub const NIX_COMPAT_VERSION: &str = "2.36.1";
+
+/// How jdix was invoked. Messages name the program the user typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Program {
+    Jdix,
+    Nix,
+}
+
+impl Program {
+    fn from_argv0(argv0: &OsString) -> std::result::Result<Self, String> {
+        let name = Path::new(argv0)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("jdix");
+        match name {
+            "nix" => Ok(Self::Nix),
+            "nix-shell"
+            | "nix-build"
+            | "nix-instantiate"
+            | "nix-store"
+            | "nix-env"
+            | "nix-channel"
+            | "nix-collect-garbage"
+            | "nix-daemon"
+            | "nix-hash"
+            | "nix-prefetch-url"
+            | "nix-copy-closure" => Err(name.to_owned()),
+            _ => Ok(Self::Jdix),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Jdix => "jdix",
+            Self::Nix => "nix",
+        }
+    }
+}
+
+/// A failure, printed as `error: ...` with exit status 1, or a child's status.
+#[derive(Debug)]
+pub enum Error {
+    /// A command-line mistake; adds the `Try '... --help'` line.
+    Usage(String),
+    /// Anything else.
+    Msg(String),
+    /// Something jdix refuses on purpose.
+    Unsupported(String),
+    /// Exit with this status without printing anything.
+    Exit(u8),
+}
+
+impl Error {
+    pub fn msg(text: impl Into<String>) -> Self {
+        Self::Msg(text.into())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(m) | Self::Msg(m) => f.write_str(m),
+            Self::Unsupported(m) => write!(f, "jdix does not support {m}"),
+            Self::Exit(code) => write!(f, "exit status {code}"),
+        }
+    }
+}
+
+macro_rules! from_display {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Error {
+            fn from(err: $t) -> Self {
+                Self::Msg(err.to_string())
+            }
+        }
+    )*};
+}
+from_display!(
+    io::Error,
+    serde_json::Error,
+    mise_pkg_nix_build::BuildError,
+    mise_pkg_store::Error,
+    mise_pkg_nix_eval::Error
+);
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Everything a command needs besides its own arguments.
+pub struct Context {
+    pub program: Program,
+    pub globals: Globals,
+    pub config: config::Config,
+}
+
+impl Context {
+    pub fn warn(&self, message: &str) {
+        warn(message);
+    }
+
+    /// Whether `-v` was given at least `level` times.
+    pub fn verbose(&self, level: i32) -> bool {
+        self.globals.verbosity >= level
+    }
+}
+
+pub fn warn(message: &str) {
+    let _ = writeln!(io::stderr(), "warning: {message}");
+}
+
+pub fn main() -> ExitCode {
+    let mut argv: Vec<OsString> = std::env::args_os().collect();
+    if argv.is_empty() {
+        argv.push("jdix".into());
+    }
+    let program = match Program::from_argv0(&argv[0]) {
+        Ok(program) => program,
+        Err(name) => {
+            eprintln!(
+                "error: jdix does not implement '{name}'; see https://github.com/jdx/mise-pkg/blob/main/docs/design/jdix-cli.md"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(program, &argv[1..]) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Exit(code)) => ExitCode::from(code),
+        Err(err) => {
+            print_error(&err);
+            if matches!(err, Error::Usage(_)) {
+                eprintln!("Try '{} --help' for more information.", program.name());
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Print `error: ...`, with continuation lines under the message as upstream does.
+pub fn print_error(err: &Error) {
+    eprintln!("{}", format!("error: {err}").replace('\n', "\n       "));
+}
+
+fn run(program: Program, argv: &[OsString]) -> Result<()> {
+    let split = args::split(argv)?;
+    if split.globals.version && split.words.is_empty() {
+        println!("{}", version_line(program));
+        return Ok(());
+    }
+    if split.globals.help {
+        let mut words = split.words.clone();
+        words.push("--help".into());
+        return print_help(&words);
+    }
+    if split.words.is_empty() {
+        return Err(Error::Usage("no subcommand specified".into()));
+    }
+    let cli = parse(&split.words)?;
+    let config = config::Config::load(&split.globals)?;
+    let ctx = Context {
+        program,
+        globals: split.globals,
+        config,
+    };
+    let trailing = split.trailing;
+    match cli.command {
+        Command::Build(cmd) => build::build(&ctx, cmd),
+        Command::Run(cmd) => shell::run(&ctx, cmd, trailing),
+        Command::Shell(cmd) => shell::shell(&ctx, cmd, trailing),
+        Command::Develop(cmd) => shell::develop(&ctx, cmd, trailing),
+        Command::PrintDevEnv(cmd) => shell::print_dev_env(&ctx, cmd),
+        Command::Eval(cmd) => eval::eval(&ctx, cmd),
+        Command::PathInfo(cmd) => path_info::path_info(&ctx, cmd),
+        Command::Flake(flake) => match flake.command {
+            FlakeCommand::Metadata(cmd) => flake::metadata(&ctx, cmd),
+            FlakeCommand::Show(cmd) => flake::show(&ctx, cmd),
+            FlakeCommand::Lock(cmd) => flake::lock(&ctx, cmd),
+            FlakeCommand::Update(cmd) => flake::update(&ctx, cmd),
+            FlakeCommand::Prefetch(cmd) => flake::prefetch(&ctx, cmd),
+        },
+        Command::Store(store) => match store.command {
+            StoreCommand::Gc(cmd) => store::gc(&ctx, cmd),
+        },
+        Command::Profile(profile) => match profile.command {
+            ProfileCommand::WipeHistory(cmd) => profile::wipe_history(&ctx, cmd),
+        },
+    }
+}
+
+fn version_line(program: Program) -> String {
+    match program {
+        Program::Nix => format!("nix (Nix) {NIX_COMPAT_VERSION}"),
+        Program::Jdix => format!(
+            "jdix {} (compatible with Nix {NIX_COMPAT_VERSION})",
+            env!("CARGO_PKG_VERSION")
+        ),
+    }
+}
+
+fn parse(words: &[OsString]) -> Result<JdixCli> {
+    let refs: Vec<&std::ffi::OsStr> = words.iter().map(OsString::as_os_str).collect();
+    JdixCli::parse_from(&refs).map_err(|err| usage_error(&err, &refs))
+}
+
+fn print_help(words: &[OsString]) -> Result<()> {
+    let refs: Vec<&std::ffi::OsStr> = words.iter().map(OsString::as_os_str).collect();
+    match JdixCli::parse_from(&refs) {
+        Err(usage_rs::Error::Help { cmd, long }) => {
+            if let Some(text) = usage_rs::help::render(JdixCli::spec(), cmd, long) {
+                print!("{text}");
+            }
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(err) => Err(usage_error(&err, &refs)),
+    }
+}
+
+/// Say usage-rs errors the way upstream says them.
+fn usage_error(err: &usage_rs::Error<'_, '_>, words: &[&std::ffi::OsStr]) -> Error {
+    use usage_rs::Error as E;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    match err {
+        E::UnknownFlag { token } => Error::Usage(format!("unrecognised flag '{}'", text(token))),
+        E::UnexpectedArg { token } => {
+            let token = text(token);
+            if words
+                .first()
+                .is_some_and(|w| w.as_encoded_bytes() == token.as_bytes())
+            {
+                Error::Usage(format!("'{token}' is not a recognised command"))
+            } else {
+                Error::Usage(format!("unexpected argument '{token}'"))
+            }
+        }
+        E::MissingSubcommand => Error::Usage("no subcommand specified".into()),
+        other => {
+            let rendered = usage_rs::render_failure_plain(JdixCli::spec(), words, other);
+            let first = rendered.lines().next().unwrap_or_default();
+            Error::Usage(first.trim_start_matches("error: ").to_owned())
+        }
+    }
+}

@@ -1,0 +1,596 @@
+//! Evaluate an installable and realise it: signed substitution first, then a
+//! sandboxed local build, each relocated into a private prefix under the
+//! jdix root. Identity paths stay `/nix/store/...`; the paths a user opens
+//! are the relocated ones.
+use super::cache::Cache;
+use super::flakeref::FlakeRef;
+use super::http::{self, Http};
+use super::source::{self, Flake};
+use super::{Context, Error, Result, dirs};
+use mise_pkg_nix_build::{
+    AppProgram, ClosurePlan, FetchedSources, Installable, LocalBuildReceipt, LockedFetchPolicy,
+    LockedFetches, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
+};
+use mise_pkg_relocate::Report;
+use mise_pkg_store::Client;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+pub type Send = Box<dyn FnMut(&Request<'_>) -> io::Result<File> + std::marker::Send>;
+
+const MAX_RECEIPT: u64 = 32 << 20;
+const ID_LEN: usize = 2;
+
+/// Everything a command needs to evaluate and realise.
+pub struct Session<'a> {
+    pub ctx: &'a Context,
+    pub http: Http,
+    pub client: Client,
+    pub root: PathBuf,
+    pub cache: Cache,
+}
+
+impl<'a> Session<'a> {
+    pub fn new(ctx: &'a Context) -> Result<Self> {
+        let keys: Vec<&str> = ctx
+            .config
+            .trusted_public_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let client = Client::with_keys(&keys)
+            .map_err(|err| Error::msg(format!("invalid trusted-public-keys: {err}")))?;
+        Ok(Self {
+            ctx,
+            http: Http {
+                offline: ctx.globals.offline,
+                connect_timeout: ctx.config.connect_timeout,
+            },
+            client,
+            root: dirs::root()?,
+            cache: Cache::open()?,
+        })
+    }
+
+    pub fn system(&self) -> String {
+        self.ctx
+            .globals
+            .system
+            .clone()
+            .or_else(|| self.ctx.config.system.clone())
+            .unwrap_or_else(host_system)
+    }
+
+    /// A transport for locked inputs and the sources evaluation fetches.
+    pub fn sender(&self) -> Send {
+        let http = self.http.clone();
+        Box::new(move |request: &Request<'_>| http.send(request.url, request.headers, request.body))
+    }
+
+    /// Snapshot a local flake and fetch its locked inputs.
+    pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
+        if !self.ctx.globals.overrides.is_empty() {
+            return Err(Error::Unsupported("--override-input yet".into()));
+        }
+        let flake = source::open(self.ctx, flake)?;
+        let mut send = self.sender();
+        let inputs = flake
+            .snapshot
+            .fetch_with(&self.cache, |request| send(request))?;
+        Ok((flake, inputs))
+    }
+
+    pub fn fetches(&self) -> LockedFetches<'_, Send> {
+        LockedFetches::new(&self.cache, LockedFetchPolicy::default(), self.sender())
+    }
+
+    /// Fetch a key from the configured substituters, in order. Only a
+    /// narinfo that every substituter reports missing is a miss.
+    pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
+        let mut last = None;
+        for base in &self.ctx.config.substituters {
+            let base = base.trim_end_matches('/');
+            let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://")
+            {
+                local_cache_file(Path::new(dir), key).map(|f| Box::new(f) as Box<dyn Read>)
+            } else {
+                self.http
+                    .get(&format!("{base}/{key}"))
+                    .map(|f| Box::new(f) as Box<dyn Read>)
+            };
+            match result {
+                Ok(body) => return Ok(body),
+                Err(err) if is_missing(&err) => last = Some(err),
+                Err(err) => return Err(cache_error(key, err)),
+            }
+        }
+        match last {
+            Some(err) => Err(cache_error(key, err)),
+            None => Err(io::Error::other("no substituters are configured")),
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        flake: &Flake,
+        inputs: &FetchedSources,
+        installable: Installable<'_>,
+        fetches: &LockedFetches<'_, Send>,
+    ) -> Result<ResolvedInstallable> {
+        let resolved = flake.snapshot.resolve_installable_with_fetches(
+            inputs,
+            &self.system(),
+            installable,
+            fetches,
+        )?;
+        if !resolved.ignored_nix_config.is_empty() {
+            super::flake::warn_nix_config(self.ctx, &resolved.ignored_nix_config)?;
+        }
+        Ok(resolved)
+    }
+}
+
+fn is_missing(err: &io::Error) -> bool {
+    http::is_not_found(err) || (err.kind() == io::ErrorKind::NotFound && err.get_ref().is_none())
+}
+
+/// Only a definite narinfo miss may authorize a local build. Any other
+/// failure, including a missing NAR, stops.
+fn cache_error(key: &str, err: io::Error) -> io::Error {
+    if key.ends_with(".narinfo") && is_missing(&err) {
+        return io::ErrorKind::NotFound.into();
+    }
+    if err.kind() == io::ErrorKind::NotFound {
+        return io::Error::other(format!("{key}: {err}"));
+    }
+    err
+}
+
+fn local_cache_file(dir: &Path, key: &str) -> io::Result<File> {
+    if key
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(io::Error::other(format!("invalid cache key '{key}'")));
+    }
+    File::open(dir.join(key))
+}
+
+pub fn host_system() -> String {
+    let arch = std::env::consts::ARCH;
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    format!("{arch}-{os}")
+}
+
+/// The narinfo key of a store path.
+pub fn narinfo_key(store_path: &str) -> Option<String> {
+    const NIX_BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+    let (hash, name) = store_path.strip_prefix("/nix/store/")?.split_once('-')?;
+    if hash.len() != 32 || !hash.bytes().all(|b| NIX_BASE32.contains(&b)) || name.is_empty() {
+        return None;
+    }
+    Some(format!("{hash}.narinfo"))
+}
+
+/// A realised output: its logical store path and where it lives.
+#[derive(Clone, Debug)]
+pub struct Realised {
+    pub logical: String,
+    pub path: PathBuf,
+    pub prefix: PathBuf,
+}
+
+/// The marker a kept prefix holds, for `store gc` and store-path lookups.
+/// It never authorizes reuse of the prefix's contents.
+#[derive(Serialize, Deserialize)]
+pub struct Marker {
+    pub logical: String,
+    pub path: PathBuf,
+}
+
+pub const MARKER: &str = "marker.json";
+
+#[derive(Serialize, Deserialize)]
+struct Signed {
+    #[serde(flatten)]
+    receipt: SubstitutionReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Local {
+    pin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
+}
+
+/// Receipts for one identity, under an exclusive lock.
+struct Runtime {
+    _guard: File,
+    store: PathBuf,
+    metadata: PathBuf,
+}
+
+impl Runtime {
+    fn open(root: &Path, identity: &str) -> Result<Self> {
+        let dir = root.join("runtime");
+        dirs::private_dir(&dir)?;
+        let guard = File::options()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::DIRECTORY.bits() as i32)
+            .open(&dir)?;
+        guard.lock()?;
+        let store = dir.join("store");
+        dirs::private_dir(&store)?;
+        let key = hex::encode(Sha256::digest(identity));
+        Ok(Self {
+            _guard: guard,
+            store,
+            metadata: dir.join(format!("{key}.json")),
+        })
+    }
+
+    fn read<T: for<'de> Deserialize<'de>>(&self) -> Result<Option<T>> {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&self.metadata)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > MAX_RECEIPT {
+            return Err(Error::msg("invalid jdix receipt"));
+        }
+        Ok(Some(serde_json::from_reader(file.take(MAX_RECEIPT))?))
+    }
+
+    fn publish(&self, value: &impl Serialize) -> Result<()> {
+        let parent = self.metadata.parent().expect("receipt has a parent");
+        let temp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&temp, value)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&self.metadata).map_err(|e| e.error)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+}
+
+/// A fresh private prefix `<root>/<id>/r`, removed unless kept.
+struct Prefix {
+    dir: PathBuf,
+    keep: bool,
+}
+
+impl Prefix {
+    fn new(root: &Path) -> Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("")
+            .rand_bytes(ID_LEN)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)?
+            .keep();
+        let prefix = Self { dir, keep: false };
+        dirs::private_dir(&prefix.path())?;
+        Ok(prefix)
+    }
+
+    fn existing(root: &Path, id: &str) -> Option<Self> {
+        if id.len() != ID_LEN || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let dir = root.join(id);
+        dir.join("r").is_dir().then_some(Self { dir, keep: true })
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.join("r")
+    }
+
+    fn id(&self) -> String {
+        self.dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn retain(&mut self, logical: &str, path: &Path) -> Result<()> {
+        let mut marker = File::create_new(self.dir.join(MARKER))?;
+        serde_json::to_writer(
+            &mut marker,
+            &Marker {
+                logical: logical.to_owned(),
+                path: path.to_owned(),
+            },
+        )?;
+        marker.flush()?;
+        marker.sync_all()?;
+        self.keep = true;
+        Ok(())
+    }
+}
+
+impl Drop for Prefix {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = remove_tree(&self.dir);
+        }
+    }
+}
+
+/// Remove a tree whose directories may be read-only.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    fn writable(path: &Path) -> io::Result<()> {
+        let meta = path.symlink_metadata()?;
+        if meta.is_dir() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            for entry in fs::read_dir(path)? {
+                writable(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+    match writable(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    }
+    fs::remove_dir_all(path)
+}
+
+fn selected(report: &Report, logical: &str) -> Result<PathBuf> {
+    report
+        .objects
+        .first()
+        .filter(|object| object.source.store_path == logical)
+        .map(|object| object.path.clone())
+        .ok_or_else(|| Error::msg("unexpected Nix package output"))
+}
+
+/// What the realised path is for.
+#[derive(Clone, Copy)]
+pub enum Purpose<'a> {
+    /// Keep the prefix for `result` links and later builds.
+    Build(&'a str),
+    /// Locate an app's program.
+    Run(&'a AppProgram<'a>),
+}
+
+impl Session<'_> {
+    /// Realise `name` of a resolved package.
+    pub fn realise(
+        &self,
+        flake: &Flake,
+        resolved: &ResolvedInstallable,
+        purpose: Purpose<'_>,
+        fetches: &LockedFetches<'_, Send>,
+    ) -> Result<Realised> {
+        let closure = &resolved.closure;
+        let name = match purpose {
+            Purpose::Build(name) => name,
+            Purpose::Run(app) => app.output(),
+        };
+        let logical = closure.outputs().get(name).cloned().ok_or_else(|| {
+            Error::msg(format!(
+                "derivation '{}' does not have wanted outputs '{name}'",
+                closure.drv_path
+            ))
+        })?;
+        let runtime = Runtime::open(&self.root, &format!("output:{logical}"))?;
+        let saved = runtime.read::<Signed>()?;
+
+        // A kept build prefix that still verifies is reused as it is.
+        if let (
+            Purpose::Build(_),
+            Some(Signed {
+                receipt,
+                prefix: Some(id),
+            }),
+        ) = (purpose, &saved)
+            && let Some(dir) = Prefix::existing(&self.root, id)
+        {
+            match receipt.verify_relocated(closure, name, &self.client, &runtime.store, &dir.path())
+            {
+                Ok(report) => {
+                    let path = selected(&report, &logical)?;
+                    return Ok(Realised {
+                        logical,
+                        path,
+                        prefix: dir.path(),
+                    });
+                }
+                Err(err) if self.ctx.verbose(1) => {
+                    eprintln!("replaying {logical}: {err}");
+                }
+                Err(_) => {}
+            }
+        }
+
+        let mut dir = Prefix::new(&self.root)?;
+        let prefix = dir.path();
+        let substituted = match saved {
+            Some(saved) => Some((
+                saved.receipt.replay(
+                    closure,
+                    name,
+                    &self.client,
+                    &runtime.store,
+                    &prefix,
+                    &prefix,
+                )?,
+                saved.receipt,
+                false,
+            )),
+            None => ClosurePlan::substitute_recorded(
+                closure,
+                name,
+                &self.client,
+                &runtime.store,
+                &prefix,
+                &prefix,
+                |key| self.substitute(key),
+            )?
+            .map(|(report, receipt)| (report, receipt, true)),
+        };
+        if let Some((report, receipt, fresh)) = substituted {
+            let path = match purpose {
+                Purpose::Run(app) => app.path(&report, &prefix)?,
+                Purpose::Build(_) => selected(&report, &logical)?,
+            };
+            let keep = matches!(purpose, Purpose::Build(_));
+            dir.retain(&logical, &path)?;
+            if fresh || keep {
+                runtime.publish(&Signed {
+                    receipt,
+                    prefix: keep.then(|| dir.id()),
+                })?;
+            }
+            return Ok(Realised {
+                logical,
+                path,
+                prefix,
+            });
+        }
+        drop(runtime);
+        let report = self.build_locally(flake, resolved, name, fetches, &prefix)?;
+        let path = match purpose {
+            Purpose::Run(app) => app.path(&report, &prefix)?,
+            Purpose::Build(_) => selected(&report, &logical)?,
+        };
+        // A program runs from this prefix too; keep it until `store gc`.
+        dir.retain(&logical, &path)?;
+        Ok(Realised {
+            logical,
+            path,
+            prefix,
+        })
+    }
+
+    fn build_locally(
+        &self,
+        flake: &Flake,
+        resolved: &ResolvedInstallable,
+        name: &str,
+        fetches: &LockedFetches<'_, Send>,
+        prefix: &Path,
+    ) -> Result<Report> {
+        let closure = &resolved.closure;
+        let logical = &closure.outputs()[name];
+        let key = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            "jdix-local-v1",
+            self.root.as_os_str().as_encoded_bytes(),
+            flake.snapshot.nar_hash(),
+            &closure.attribute,
+            &closure.drv_path,
+            name,
+            logical,
+        ))?));
+        let runtime = Runtime::open(&self.root, &format!("local:{key}"))?;
+        let work = self.root.join("local").join(&key);
+        let (store, builds) = (work.join("store"), work.join("builds"));
+        let receipt_path = work.join("receipt.json");
+        let relocate = |package: mise_pkg_nix_build::LocalPackage| -> Result<Report> {
+            let report = package.relocate(prefix, prefix)?;
+            if report
+                .relocation
+                .objects
+                .first()
+                .is_none_or(|o| &o.source.store_path != logical)
+            {
+                return Err(Error::msg("unexpected local build output"));
+            }
+            Ok(report.relocation)
+        };
+        if let Some(saved) = runtime.read::<Local>()? {
+            let mut pin = [0u8; 32];
+            hex::decode_to_slice(&saved.pin, &mut pin)
+                .map_err(|_| Error::msg("invalid jdix receipt"))?;
+            let receipt = LocalBuildReceipt::open(&receipt_path, pin)?;
+            let package = receipt.restore_package_with_fetches(
+                &flake.snapshot,
+                (closure, name),
+                &self.client,
+                (&store, &builds),
+                fetches,
+            )?;
+            return relocate(package);
+        }
+        if self.ctx.globals.offline {
+            return Err(Error::msg(format!(
+                "cannot build '{}' in offline mode",
+                closure.drv_path
+            )));
+        }
+        match check_sandbox() {
+            Ok(SandboxCheck::Verified) => {}
+            Ok(_) => return Err(Error::msg("could not verify the build sandbox")),
+            Err(err) => {
+                return Err(Error::msg(format!(
+                    "the build sandbox is unavailable: {err}"
+                )));
+            }
+        }
+        // Fresh state: an earlier failed attempt leaves nothing to trust.
+        remove_tree(&work)?;
+        dirs::private_dir(&work)?;
+        dirs::private_dir(&store)?;
+        dirs::private_dir(&builds)?;
+        let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
+        let recorded = flake.snapshot.plan_recorded_with_fetches(
+            (closure, name),
+            &self.client,
+            (&store, &builds),
+            fetches,
+            |key: &str| {
+                if key == missing {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                self.substitute(key)
+            },
+        )?;
+        announce(recorded.plan());
+        let http = self.http.clone();
+        let (package, receipt) =
+            recorded.realize_trusted_with_downloads(|url: &str| http.get(url))?;
+        let report = relocate(package)?;
+        let pin = receipt.publish(&receipt_path)?;
+        runtime.publish(&Local {
+            pin: hex::encode(pin),
+            prefix: None,
+        })?;
+        Ok(report)
+    }
+}
+
+/// Say what will be downloaded and built, as upstream does before building.
+pub fn announce(plan: &ClosurePlan) {
+    let (fetches, builds) = (plan.fetches(), plan.builds());
+    if !builds.is_empty() {
+        if builds.len() == 1 {
+            eprintln!("this derivation will be built:");
+        } else {
+            eprintln!("these {} derivations will be built:", builds.len());
+        }
+        for drv in builds {
+            eprintln!("  {drv}");
+        }
+    }
+    if !fetches.is_empty() {
+        eprintln!(
+            "these {} paths will be fetched by pinned hash:",
+            fetches.len()
+        );
+        for drv in fetches {
+            eprintln!("  {drv}");
+        }
+    }
+}

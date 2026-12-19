@@ -53,38 +53,56 @@ pub(crate) const MAX_NAR_SIZE: u64 = 4 << 30;
 /// The per-closure limit on transferred bytes and on signed NAR sizes.
 pub(crate) const MAX_CLOSURE_SIZE: u64 = 16 << 30;
 
+fn parse_key(public_key: &str) -> Result<(String, VerifyingKey), Error> {
+    let (name, encoded) = public_key.split_once(':').ok_or(Error::InvalidKey)?;
+    let bytes = BASE64_STANDARD
+        .decode(encoded)
+        .map_err(|_| Error::InvalidKey)?;
+    let key = VerifyingKey::from_bytes(&bytes.try_into().map_err(|_| Error::InvalidKey)?)
+        .map_err(|_| Error::InvalidKey)?;
+    if name.is_empty() || key.is_weak() {
+        return Err(Error::InvalidKey);
+    }
+    Ok((name.into(), key))
+}
+
 impl Client {
     /// Use a trusted key in `name:base64` form, supplied independently of the cache.
     pub fn new(public_key: &str) -> Result<Self, Error> {
-        let (name, encoded) = public_key.split_once(':').ok_or(Error::InvalidKey)?;
-        let bytes = BASE64_STANDARD
-            .decode(encoded)
-            .map_err(|_| Error::InvalidKey)?;
-        let key = VerifyingKey::from_bytes(&bytes.try_into().map_err(|_| Error::InvalidKey)?)
-            .map_err(|_| Error::InvalidKey)?;
-        if name.is_empty() || key.is_weak() {
+        Self::with_keys(&[public_key])
+    }
+
+    /// Trust each key in `name:base64` form, as Nix's `trusted-public-keys`
+    /// setting lists them. A narinfo needs a valid signature from any one.
+    /// At least one key is required, and every key must be valid.
+    pub fn with_keys(public_keys: &[&str]) -> Result<Self, Error> {
+        if public_keys.is_empty() {
             return Err(Error::InvalidKey);
         }
-        Ok(Self {
-            name: name.into(),
-            key,
-        })
+        let keys = public_keys
+            .iter()
+            .map(|public_key| parse_key(public_key))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { keys })
     }
 
     fn verifies(&self, fingerprint: &str, sig: &str) -> bool {
         let Some((name, encoded)) = sig.split_once(':') else {
             return false;
         };
-        name == self.name
-            && BASE64_STANDARD
-                .decode(encoded)
-                .ok()
-                .and_then(|bytes| Signature::from_slice(&bytes).ok())
-                .is_some_and(|signature| {
-                    self.key
-                        .verify_strict(fingerprint.as_bytes(), &signature)
-                        .is_ok()
-                })
+        let Some(signature) = BASE64_STANDARD
+            .decode(encoded)
+            .ok()
+            .and_then(|bytes| Signature::from_slice(&bytes).ok())
+        else {
+            return false;
+        };
+        self.keys.iter().any(|(trusted, key)| {
+            trusted == name
+                && key
+                    .verify_strict(fingerprint.as_bytes(), &signature)
+                    .is_ok()
+        })
     }
 
     pub(crate) fn parse(&self, path: &str, text: &str) -> Result<Object, &'static str> {
