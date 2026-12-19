@@ -873,7 +873,9 @@ inherits no lock and cannot drop one by closing its descriptors. jdix waits for 
 one outcome: the helper's ready report, or the end of its output (it exited, or could not
 take a lock). Any outcome but the report, or a helper that cannot start, means the program
 runs anyway, without that protection, and jdix warns that `store gc` may remove what it
-uses. Creating a prefix holds a store-wide lock
+uses. The helper writes and flushes the report only once it holds every lock, and it
+exits only after that pid has, so a report always means held locks; a helper killed
+later ends the protection, as killing a jdix that holds its own locks would. Creating a prefix holds a store-wide lock
 shared; collection holds it exclusively while it picks, and skips any prefix it cannot
 lock exclusively without waiting.
 
