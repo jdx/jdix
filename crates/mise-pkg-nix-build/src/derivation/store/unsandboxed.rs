@@ -19,7 +19,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The first descriptor at which the builder receives the locks: the
-/// build directory's, then the output claims', then the input claims'.
+/// build directory's, then the output claims'. Input claims stay in this
+/// process, so a large closure costs the builder no descriptors.
 const LOCK_FDS: i32 = 3;
 
 /// The lock file in a build directory, held by the build and its builder.
@@ -40,7 +41,10 @@ impl StorePlan {
     /// released, every installation and import refuses that path.
     ///
     /// The build directory holds a locked `.lock` file. The builder holds
-    /// duplicates of that lock and the claims' locks from descriptor 3 on.
+    /// duplicates of that lock and the output claims' locks from descriptor 3
+    /// on. Input claims stay with this process: if it dies, the next sweep
+    /// may remove an input under a builder that still runs, but that build's
+    /// outputs are never imported.
     /// If this process dies, they stay locked only while some process keeps
     /// one of those descriptors open, whether or not it is still in the
     /// builder's process group; a process that closed them is not tracked
@@ -134,7 +138,6 @@ impl StorePlan {
         }
         let locks: Vec<BorrowedFd<'_>> = std::iter::once(lock.as_fd())
             .chain(claims.iter().map(|(_, claim)| claim.as_fd()))
-            .chain(inputs.iter().map(AsFd::as_fd))
             .collect();
         let markers = locks
             .iter()

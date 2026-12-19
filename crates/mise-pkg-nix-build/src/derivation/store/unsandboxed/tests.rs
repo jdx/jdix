@@ -594,3 +594,15 @@ fn deep_outputs_copy_with_few_descriptors() {
     copy_tree(&tmp.path().join("out"), &tmp.path().join("copy"), 0).unwrap();
     copy_input(&tmp.path().join("out"), &tmp.path().join("input"), 0).unwrap();
 }
+
+#[test]
+fn input_claims_stay_out_of_the_builder() {
+    let fixture = Fixture::new();
+    let input = private_input(&fixture);
+    // The build directory's lock at 3, the one output's claim at 4, nothing
+    // for the input.
+    let script = r#"[ -e /proc/$$/fd/4 ] || exit 1
+[ -e /proc/$$/fd/5 ] && exit 2
+mkdir -p "$out""#;
+    fixture.build_with(script, &input).unwrap();
+}
