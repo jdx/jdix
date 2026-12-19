@@ -96,7 +96,7 @@ def discovery(result, signed, outcomes, offered=(), deferred=()):
         if held:
             lines += ["", "<details><summary>Jobs not collected</summary>", ""]
             # The same transient outcome is either a first failure queued for
-            # the next run or a second one that is now held.
+            # the next collection pass or a second one that is now held.
             retries = set(result.get("retry_jobs", []))
 
             def disposition(job):
