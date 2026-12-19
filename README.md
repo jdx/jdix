@@ -15,7 +15,10 @@ A ground-up, clean-room MIT reimplementation of [Nix](https://nixos.org/) in Rus
 
 ## Standalone `jdix` CLI (in progress)
 
-A standalone `jdix` binary (with an opt-in `nix` symlink via `argv[0]`) is being built on top of the workspace libraries so tools and scripts such as `direnv`, `devenv`, and CI workflows can run Nix flake commands without installing Nix. Phase 1 targets `build`, `run`, `shell`, `develop`, `print-dev-env`, `flake metadata|show|lock|update|prefetch`, `eval`, `path-info`, `store gc`, and `nix.conf` / trusted `nixConfig` support.
+A standalone `jdix` binary is being built on top of the workspace libraries with two faces in one binary:
+
+- **Native `jdix` CLI** (aligned with `mise`, mirrored 1:1 under `mise nix <cmd>`): `jdix dev`, `x`, `run`, `env`, `build`, `eval`, `info`, `ls`, `lock`, `update`, `prefetch`, `store setup|status|teardown|gc|info`, `trust`, and `doctor`, backed by `jdix.toml` / `config.toml` + `nix.conf` and one shared persistent trust store.
+- **Strict Nix 2.36.x compatibility shim** (`argv[0] == "nix"` via an opt-in symlink, or `jdix nix <args...>`): drop-in compatibility for `direnv`, `devenv`, Makefiles, and CI scripts (`build`, `run`, `shell`, `develop`, `print-dev-env`, `flake metadata|show|lock|update|prefetch`, `eval`, `path-info`, `store gc`, `profile wipe-history`).
 
 The crate names `jdix`, `mise-pkg-flake`, and `mise-pkg-http` are reserved on crates.io; the existing library crates currently keep their `mise-pkg-*` names while the `mise` integration and CLI stabilize.
 
