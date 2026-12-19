@@ -76,7 +76,7 @@ fn literal_delimiters_need_no_pattern_limit_or_search_table() {
         )),
         Ok(Value::Bool(true))
     );
-    for delimiter in ["-+", "(-+)", "\\\\.+"] {
+    for delimiter in ["-+", "(-+)", "\\\\.+", "[A-Z]", "[A-Z]+", "([[:upper:]]+)"] {
         assert_eq!(
             evaluate(&format!(
                 r#"builtins.length (builtins.split "{delimiter}" "{subject}")"#
@@ -88,6 +88,8 @@ fn literal_delimiters_need_no_pattern_limit_or_search_table() {
     for source in [
         r#"builtins.split "(-+)" "a--b-" == ["a" ["--"] "b" ["-"] ""]"#,
         r#"builtins.split "x+" "axxxbx" == ["a" [] "b" [] ""]"#,
+        r#"builtins.split "[,;]" "a,;b" == ["a" [] "" [] "b"]"#,
+        r#"builtins.split "([A-Z]+)" "aBCdE" == ["a" ["BC"] "d" ["E"] ""]"#,
     ] {
         assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
     }
@@ -196,7 +198,9 @@ fn repeated_literals_split_like_single_byte_runs() {
 
 #[test]
 fn bracket_splits_reject_unsupported_forms_and_meter_every_run() {
-    // Nix 2.36 accepts the lazy quantifier but no other.
+    // Nix 2.36 accepts the lazy quantifier but no other. Bracket sets here
+    // hold only ASCII bytes, a restriction of this evaluator, so `[λ]+` is
+    // refused whatever Nix does with it.
     for pattern in ["[a]+?", "[z-a]+", "[λ]+", "[[:bad:]]+"] {
         assert!(
             matches!(

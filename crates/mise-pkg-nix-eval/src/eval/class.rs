@@ -26,6 +26,11 @@ impl Class {
         }
     }
 
+    // Whether every member is an ASCII byte.
+    pub(super) fn is_ascii(&self) -> bool {
+        !self.negated && self.high.is_none()
+    }
+
     pub(super) fn contains(&self, byte: u8) -> bool {
         let member = if byte.is_ascii() {
             self.mask & (1 << byte) != 0

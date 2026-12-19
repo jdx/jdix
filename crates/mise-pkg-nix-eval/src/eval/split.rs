@@ -1,5 +1,6 @@
 //! `builtins.split` iterates over matches as Nix's std::regex_iterator
 //! does, with the expressions `builtins.match` accepts.
+use super::class::Class;
 use super::matching::bytes;
 use super::{Eval, Head, Id, Thunk};
 use crate::{Error, Result};
@@ -12,9 +13,10 @@ impl<'a> Eval<'a> {
             return Err(Error::Type("string pattern for split"));
         };
         self.charge(pattern.len())?;
-        // A literal delimiter or a run of one ASCII byte, optionally in one
-        // capture group, needs no search table or pattern limit: its
-        // leftmost match starts at its first occurrence.
+        // A literal delimiter, or one ASCII byte or bracket set with an
+        // optional `+`, optionally in one capture group, needs no search
+        // table or pattern limit: its leftmost match starts at its first
+        // occurrence.
         let fast = Fast::parse(&pattern);
         let pattern = match fast {
             Some(_) => None,
@@ -82,8 +84,9 @@ struct Fast {
 
 enum Delimiter {
     Literal(String),
-    // One ASCII byte repeated: the greedy match is the whole run.
-    Run(u8),
+    // One byte from an ASCII-only set. A greedy run takes every following
+    // byte of the set.
+    Set { class: Class, run: bool },
 }
 
 impl Fast {
@@ -92,9 +95,13 @@ impl Fast {
             Some(body) => (body, true),
             None => (pattern, false),
         };
-        let delimiter = match body.strip_suffix('+').map(atom) {
-            Some(Some(byte)) => Delimiter::Run(byte),
-            _ => Delimiter::Literal(literal(body)?),
+        let delimiter = match body.strip_suffix('+').and_then(atom) {
+            Some(class) => Delimiter::Set { class, run: true },
+            None if body.starts_with('[') => Delimiter::Set {
+                class: atom(body)?,
+                run: false,
+            },
+            None => Delimiter::Literal(literal(body)?),
         };
         Some(Self {
             delimiter,
@@ -102,7 +109,7 @@ impl Fast {
         })
     }
 
-    // A UTF-8 literal only matches whole characters and a run only ASCII
+    // A UTF-8 literal only matches whole characters and a set only ASCII
     // bytes, so each search starts on a boundary.
     fn search(&self, text: &str, from: usize) -> Option<super::matching::Found> {
         let rest = text.get(from..)?;
@@ -111,12 +118,16 @@ impl Fast {
                 let at = from + rest.find(literal.as_str())?;
                 at..at + literal.len()
             }
-            Delimiter::Run(byte) => {
-                let at = from + rest.bytes().position(|b| b == *byte)?;
-                let len = text.as_bytes()[at..]
-                    .iter()
-                    .take_while(|b| *b == byte)
-                    .count();
+            Delimiter::Set { class, run } => {
+                let at = from + rest.bytes().position(|b| class.contains(b))?;
+                let len = if *run {
+                    text.as_bytes()[at..]
+                        .iter()
+                        .take_while(|b| class.contains(**b))
+                        .count()
+                } else {
+                    1
+                };
                 at..at + len
             }
         };
@@ -132,14 +143,20 @@ impl Fast {
     }
 }
 
-// One ordinary ASCII byte or escaped metacharacter.
-fn atom(body: &str) -> Option<u8> {
+// One ordinary ASCII byte, escaped metacharacter or bracket set that holds
+// only ASCII bytes. A negated set also matches bytes above 127.
+fn atom(body: &str) -> Option<Class> {
     match body.as_bytes() {
-        [b'\\', byte] if META.contains(byte) => Some(*byte),
+        [b'\\', byte] if META.contains(byte) => Some(Class::literal(*byte)),
         [byte]
             if byte.is_ascii() && *byte != 0 && !META.contains(byte) && !b"]}".contains(byte) =>
         {
-            Some(*byte)
+            Some(Class::literal(*byte))
+        }
+        [b'[', ..] => {
+            let mut bytes = body[1..].bytes().peekable();
+            let class = Class::parse(&mut bytes)?;
+            (bytes.next().is_none() && class.is_ascii()).then_some(class)
         }
         _ => None,
     }

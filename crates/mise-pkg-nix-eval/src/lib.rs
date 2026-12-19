@@ -65,8 +65,9 @@
 //! delimiters, 32 unquoted dots along one nested path (including
 //! decimal points), 64 decoded levels including the root and the shared work budget.
 //!
-//! `builtins.match` and `__match` match a whole string using ASCII literal
-//! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
+//! `builtins.match` and `__match` match a whole string using literal bytes
+//! (a multibyte character such as `λ` matches byte by byte), escaped
+//! metacharacters, single-byte dots, bracket sets of ASCII members
 //! (ranges, negation and POSIX named classes), greedy `*`, `+`, `?`, positive
 //! exact counts `{n}` and bounded counts `{min,max}` on single bytes, with a
 //! positive maximum. Nonempty alternatives use declaration order. Anchors
@@ -90,23 +91,15 @@
 //! `base32`), `base64` and `sri`. Bare digests require `hashAlgo`.
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
 //! take the remaining bytes. Slices that break UTF-8 are unsupported.
-//! `builtins.split` accepts nonempty literal delimiters with escaped ERE
-//! metacharacters or ASCII bracket runs (`[a]+` or `[a][b]*`). Runs may
-//! alternate with one literal ASCII character, as in `0|[1-9][0-9]*`.
-//! A literal can have optional spaces on both sides, as in ` *, *`.
-//! Either delimiter can be enclosed in a capture. For two distinct ASCII
-//! literals `A` and `B`, `A+(BA+)*` captures the final repeated group or
-//! null. This includes the path delimiter `/+(\./+)*`.
-//!
-//! A captured delimiter such as `(\[([^\\]|\\.)+])` takes the longest run
-//! of ordinary bytes and backslash pairs between two ASCII literals.
-//! Neither literal may be a backslash. The second capture is the final
-//! byte or escaped pair and must be valid UTF-8.
-//!
-//! Splits such as `(.*)(T.*)` match the entire subject or leave it intact.
-//! These require consecutive unquantified captures of ASCII atoms with
-//! a leading and trailing `.*` and at least one mandatory byte. Nesting,
-//! anchors and alternatives are unsupported in this form.
+//! `builtins.split` accepts the patterns `builtins.match` accepts and
+//! returns the fields between leftmost matches, each followed by the list
+//! of its captures. A pattern that matches the empty string, such as `x*`,
+//! splits there too; after an empty match the search resumes one byte
+//! later, as in Nix. Fields and captures must be valid UTF-8. A literal
+//! delimiter, or one ASCII byte or bracket set of ASCII members with an
+//! optional `+`, either optionally in one capture, is searched directly
+//! in linear time and has no pattern length limit. Other patterns charge
+//! the work budget for the whole search table before searching.
 //!
 //! `builtins.parseDrvName` splits a context-free string into `name` and `version`
 //! at the first hyphen followed by a byte other than an ASCII letter.
