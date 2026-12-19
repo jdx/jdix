@@ -444,17 +444,23 @@ classifies them in `mise_pkg_core::is_code_bearing` (`crates/mise-pkg-core/src/e
 
 | Group | Names | Why |
 |---|---|---|
-| Shell startup | `BASH_ENV`, `ENV`, `ZDOTDIR`, `FPATH`, `XDG_CONFIG_HOME` | the next shell sources files from there |
-| Prompts | `PROMPT_COMMAND`, `PS0`–`PS4`, `PROMPT`, `RPROMPT` | evaluated by the user's interactive shell (prompt expansion runs `$(…)`) |
+| Shell startup | `BASH_ENV`, `ENV`, `HOME`, `ZDOTDIR`, `FPATH`, `XDG_CONFIG_HOME`, `STARSHIP_CONFIG` | the next shell, or its prompt, reads startup files or config from there |
+| Prompts | `PROMPT_COMMAND`, `PS0`–`PS4`, `PROMPT`, `PROMPT2`–`PROMPT4`, `RPROMPT`, `RPROMPT2`, `RPS1`, `RPS2` | evaluated by the user's interactive shell (prompt expansion runs `$(…)`) |
 | Exported functions | `BASH_FUNC_*`, any name containing `%%` | bash imports them as functions |
-| Dynamic loader | `LD_*`, `DYLD_*` | preloads, audit modules and library search paths reach every dynamically linked host program |
-| Commands run for the user | `EDITOR`, `VISUAL`, `PAGER`, `MANPAGER`, `BROWSER`, `LESSOPEN`, `LESSCLOSE`, `SUDO_ASKPASS`, `SSH_ASKPASS` | other programs run the value |
-| Git | `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `GIT_EDITOR`, `GIT_PAGER`, `GIT_EXTERNAL_DIFF`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG`, `GIT_CONFIG_*` | git runs or loads them, and `GIT_CONFIG_*` can set any config, including commands |
-| Runtimes | `PYTHONSTARTUP`, `PERL5OPT`, `PERL5DB`, `RUBYOPT`, `NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `DOTNET_STARTUP_HOOKS`, `CORECLR_*` | startup code or options naming code, loaded into every run |
-| glibc | `GCONV_PATH` | conversion modules loaded by unrelated programs |
+| Dynamic loader | `LD_*`, `DYLD_*`, `NIX_LD`, `NIX_LD_*` | preloads, audit modules, library search paths and nix-ld's loader reach every dynamically linked host program |
+| Commands run for the user | `EDITOR`, `VISUAL`, `SUDO_EDITOR`, `PAGER`, `MANPAGER`, `BROWSER`, `LESSOPEN`, `LESSCLOSE`, `SUDO_ASKPASS`, `SSH_ASKPASS`, `RSYNC_RSH`, `CVS_RSH`, `VIMINIT`, `GVIMINIT`, `EXINIT` | other programs run the value |
+| Git | `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `GIT_EXTERNAL_DIFF`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_CONFIG`, `GIT_CONFIG_*` | git runs or loads them, `GIT_DIR` picks a repository whose config can run commands, and `GIT_CONFIG_*` can set any config |
+| Runtimes | `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5OPT`, `PERL5DB`, `RUBYOPT`, `NODE_OPTIONS`, `NODE_REPL_EXTERNAL_MODULE`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `DOTNET_STARTUP_HOOKS`, `DOTNET_PROFILER*`, `CORECLR_*`, `LUA_INIT`, `LUA_INIT_*`, `R_PROFILE`, `R_PROFILE_USER`, `R_ENVIRON`, `R_ENVIRON_USER`, `PHPRC`, `PHP_INI_SCAN_DIR`, `ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS` | startup code, profiles or options naming code, loaded into every run; CPython imports `sitecustomize` from `PYTHONPATH` at every start |
+| Libraries | `GCONV_PATH`, `GTK_MODULES`, `GTK3_MODULES`, `GTK_PATH`, `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, `OPENSSL_MODULES`, `OPENSSL_ENGINES` | modules or providers loaded into unrelated programs |
 
-Search paths such as `PATH`, `PKG_CONFIG_PATH` or `PYTHONPATH` stay data:
+Names compare without ASCII case. Two names a prefix catches are data:
+`GIT_CONFIG_NOSYSTEM` (it only skips the system config) and `LD_DYLD_PATH`
+(a setting of Nix's macOS linker wrapper, which stdenv exports in every
+shell).
+
+Search paths such as `PATH`, `PKG_CONFIG_PATH` or `NODE_PATH` stay data:
 like `PATH`, they choose what runs only when the user starts that program.
+`PYTHONPATH` is the exception above, because of `sitecustomize`.
 
 - **Data-only consumers** drop the code-bearing variables and report them:
   activation, `mise shell`, `mise env`, `mise x`/`mise run` without `--hook`,
@@ -467,6 +473,11 @@ like `PATH`, they choose what runs only when the user starts that program.
   never a code-bearing one. mise exposes it as a setting,
   `flake.env_allowlist = [...]`, for users who want the layer to carry only
   named variables.
+- **Accepting named code-bearing variables.** `EnvPolicy::DenylistExcept`
+  lets a user accept specific names as data, for example `PYTHONPATH` for a
+  Python developer. mise reads it only from the user's global settings
+  (`flake.env_accept_code = ["PYTHONPATH"]`), never from a project's config:
+  a project must not grant itself code on the host.
 - A recorded hook export is replayed under the same rule, so a hook that sets
   `PROMPT_COMMAND` takes effect only when the hook runs again, explicitly.
 
@@ -594,9 +605,15 @@ it fails with today's message when Bubblewrap is missing.
     root, the selector (key, `MISE_FLAKE`, `--flake=REF`, or `--no-flake`)
     and the cached drv path. Only when all three match the marker do they
     treat the layer as already applied, and neither re-add nor revert it.
-  - Otherwise the marker is stale: after `cd` into another project, a nested
-    `mise x` for another project, `--flake=REF` naming another shell, or
-    `--no-flake`. mise reverts `__MISE_FLAKE_DIFF` from the base, removes
+  - **No selector of its own.** A flake-only project, or develop's ad hoc
+    `mise flake develop [FLAKE]`, sets no key, `MISE_FLAKE` or `--flake`.
+    Inside the marker's root, the develop selection then is the active one:
+    `hook-env` and `mise x` keep the layer as long as the cwd stays under
+    that root and the cached drv path still matches. An explicit different
+    selection or `--no-flake` still wins.
+  - Otherwise the marker is stale: after `cd` out of the marker's root or
+    into another project, a nested `mise x` for another project,
+    `--flake=REF` naming another shell, or `--no-flake`. mise reverts `__MISE_FLAKE_DIFF` from the base, removes
     both markers for children, and composes the new selection (or none). The
     hook's live side effects stay, as they do after leaving a `nix develop`
     shell's directory.
@@ -635,14 +652,18 @@ hook = "develop"           # develop | capture | never
     `flake =`.
   - None of these selectors moves the layer's position in the precedence
     table below.
-  - **The anchor.** Layers 1 and 3 split configs by an anchor directory.
-    With the key, it is the directory of the config that names the flake.
-    With `--flake`, `MISE_FLAKE`, a task's `flake =` or `flake.activate`,
-    no config names it, so the anchor is the flake's own directory (the one
-    with `flake.nix`). Configs in the anchor directory or below it are
-    project tools (layer 3). Configs above it, and the global config, are
-    outer tools (layer 1). So `mise x --flake` from a project whose
-    `mise.toml` sits beside `flake.nix` gives the same precedence as the key.
+  - **The anchor.** Layers 1 and 3 split configs by an anchor directory,
+    which depends only on where the flake is, never on the selector: the
+    root of the Git worktree that contains the flake's directory, or,
+    outside Git, the flake's own directory. Configs in the anchor directory
+    or below it are project tools (layer 3). Configs above it, and the
+    global config, are outer tools (layer 1). So `[flake] shell = "./nix#ci"`
+    in the repository's root `mise.toml` and `mise x --flake=./nix#ci` give
+    the same precedence: the root config's tools are above the flake either
+    way. In a monorepo, every config inside the repository is the
+    project's. Outside Git there is no repository boundary: a flake kept in
+    a subdirectory then puts the root config's tools below it, whatever
+    selects it.
 - **Flake-only, no `mise.toml`:** set `flake.activate = true` in the global
   config. Activation then treats a trusted directory with `flake.nix` as if a
   config there said `shell = "default"`. `mise x` and `mise run` do the same.
@@ -675,6 +696,16 @@ Where this goes in the code:
   therefore gets what layers 3–6 set (`DevShellLaunch::above`) and sets it
   again after the hook: their variables win, and the project's tool bins go
   back ahead of the hook's `PATH` entries. Variables only the hook sets stay.
+- **Layers that read the hook's exports.** Setting saved values again is
+  exact only when layers 3–6 do not read layer 2. `[env]` templates
+  (`{{env.PKG_CONFIG_PATH}}`) and `tools = true` directives do. When the
+  composition has any of them, the launcher records the hook's exports and,
+  instead of starting the command, `exec`s mise's internal
+  `mise flake __compose --exports=<file> -- COMMAND`. That recomposes layers
+  3–6 over layer 2 plus the recorded exports, as data, and starts the
+  command. The hook runs once. With `hook = "capture"`, a matching recorded
+  capture is already part of layer 2 at the first composition, so templates
+  see it without the second step.
 - **Layer 4 is unchanged.** Every `[env]` stays above the flake, including the
   global config's, because an explicit `[env]` entry is always user intent.
   Keeping it unchanged also leaves `Config::load_env` and its cache untouched.
