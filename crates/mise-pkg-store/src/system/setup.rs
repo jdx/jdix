@@ -11,8 +11,9 @@
 //! reports whether the store is set up, absent, partly set up (as after a
 //! macOS update, or before a reboot) or broken.
 //!
-//! On Linux the store is a directory: `/nix` owned by root, the [MARKER]
-//! and `/nix/store` owned by the user with mode 0700.
+//! On Linux the store is a directory: `/nix` owned by root, the [MARKER],
+//! and `/nix/store` and its state directory [STATE] owned by the user with
+//! mode 0700.
 //!
 //! macOS keeps `/` read-only, so `/nix` is a mount point that
 //! `/etc/synthetic.conf` asks the system to create (see
@@ -37,7 +38,9 @@
 //! leaves anything else alone. On macOS `/nix` itself disappears at the
 //! next reboot, once `/etc/synthetic.conf` no longer names it.
 
-use super::{MARKER, Refusal, STORE, SystemStore, check_marker, marker_text, nix_installation};
+use super::{
+    MARKER, Refusal, STATE, STORE, SystemStore, check_marker, marker_text, nix_installation,
+};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -911,6 +914,7 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
     // Root runs tee, chown and chmod on these, which would follow a link.
     for (path, dir) in [
         (STORE, true),
+        (STATE, true),
         (MARKER, false),
         (NEVER_INDEX, false),
         (DAEMON_PLIST, false),
@@ -960,9 +964,10 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
         None => {
             if host.exists("/nix") && !host.exists(MARKER) {
                 let unexpected = fs::read_dir(host.at("/nix")).map_or(true, |entries| {
-                    entries
-                        .filter_map(Result::ok)
-                        .any(|entry| entry.file_name() != "store")
+                    entries.filter_map(Result::ok).any(|entry| {
+                        let name = entry.file_name();
+                        name != "store" && Path::new(STATE).file_name() != Some(&name)
+                    })
                 });
                 if unexpected {
                     return Err(Refusal::NotOurs {
@@ -1024,6 +1029,21 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
             "make /nix/store private to its owner",
             RootCommand::new("/bin/chmod", &["0700", STORE]),
             Check::Mode(STORE, 0o700),
+        ),
+        Step::new(
+            format!("create {STATE} for the store's fingerprints"),
+            RootCommand::new("/bin/mkdir", &["-p", STATE]),
+            Check::Exists(STATE),
+        ),
+        Step::new(
+            format!("give {STATE} to uid {}", host.uid),
+            RootCommand::new(chown, &[&owner, STATE]),
+            Check::UserOwns(STATE),
+        ),
+        Step::new(
+            format!("make {STATE} private to its owner"),
+            RootCommand::new("/bin/chmod", &["0700", STATE]),
+            Check::Mode(STATE, 0o700),
         ),
     ]);
     Ok(plan)
@@ -1387,11 +1407,18 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                 }
                 return Ok(plan);
             }
-            plan.steps.extend([Step::new(
-                "delete /nix/store and every object in it",
-                RootCommand::new("/bin/rm", &["-rf", "--one-file-system", STORE]),
-                Check::Absent(STORE),
-            )]);
+            plan.steps.extend([
+                Step::new(
+                    "delete /nix/store and every object in it",
+                    RootCommand::new("/bin/rm", &["-rf", "--one-file-system", STORE]),
+                    Check::Absent(STORE),
+                ),
+                Step::new(
+                    format!("delete {STATE}, the store's fingerprints"),
+                    RootCommand::new("/bin/rm", &["-rf", "--one-file-system", STATE]),
+                    Check::Absent(STATE),
+                ),
+            ]);
             // One command, so that no retry finds /nix without the marker
             // that attributes it. `rm -d` leaves a /nix holding anything else.
             let mut last = Step::new(
