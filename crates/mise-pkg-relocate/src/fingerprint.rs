@@ -34,7 +34,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// How reuse checks an existing prefix.
@@ -244,7 +244,9 @@ fn settle(dir: &Path, walk: &Walk) -> io::Result<()> {
     // A directory, like the prefix: overlayfs over layers on different
     // filesystems gives files their layer's device but directories its own.
     fs::DirBuilder::new().mode(0o700).create(&name)?;
-    let settled = settle_with(&name, walk);
+    // The umask may have left it unreadable.
+    let settled = fs::set_permissions(&name, fs::Permissions::from_mode(0o700))
+        .and_then(|_| settle_with(&name, walk));
     let _ = fs::remove_dir(&name);
     settled
 }
