@@ -244,7 +244,7 @@ class Propose(unittest.TestCase):
             created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
             value = dict(id=number, path=propose.WORKFLOW, head_branch="main", event="workflow_run",
                          run_attempt=1, conclusion="success", created_at="2000-01-01T00:00:00Z", updated_at=created,
-                         repository=dict(full_name="jdx/mise-pkg"), head_repository=dict(full_name="jdx/mise-pkg"))
+                         repository=dict(full_name="jdx/jdix"), head_repository=dict(full_name="jdx/jdix"))
             value.update(changes)
             return value
 

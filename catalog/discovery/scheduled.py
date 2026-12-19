@@ -18,7 +18,7 @@ from catalog.discovery.capture import decode, read
 from catalog.discovery.discover import require
 from catalog.discovery.release import BASE, RELEASE
 
-REPO = "jdx/mise-pkg"
+REPO = "jdx/jdix"
 WORKFLOW = ".github/workflows/nix-discovery.yml"
 MAX_ARCHIVE = 2 << 30
 MAX_STATE = 1 << 30

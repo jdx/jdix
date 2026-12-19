@@ -17,7 +17,7 @@ jobs:
     permissions:
       contents: write
     if: >-
-      github.repository == 'jdx/mise-pkg' && github.actor == 'jdx' &&
+      github.repository == 'jdx/jdix' && github.actor == 'jdx' &&
       !github.event.deleted && !contains(github.ref_name, '-tmp-') &&
       startsWith(github.event.head_commit.message, 'chore: release v')
     runs-on: ubuntu-latest

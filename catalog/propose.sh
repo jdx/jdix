@@ -5,7 +5,7 @@
 # and PROPOSAL_BODY (a Markdown file) select a new-tool proposal.
 # With --open it only prints the number of an open proposal, if any.
 set -euo pipefail
-repository=jdx/mise-pkg
+repository=jdx/jdix
 repo="repos/$repository"
 proposals() {
   gh api --method GET "$repo/pulls" --paginate -f state=open -f base=main -f per_page=100 \

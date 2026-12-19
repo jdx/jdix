@@ -1,0 +1,399 @@
+//! Environment variables that carry code. A development shell's captured
+//! environment is data only while none of these is applied: setting one makes
+//! a shell or an unrelated host program run code that the value chooses, as
+//! soon as it starts, without the user starting any program from the shell.
+//!
+//! Search paths such as `PATH`, `PKG_CONFIG_PATH` or `NODE_PATH` stay data:
+//! like the shell's own `PATH`, they choose what runs only when the user
+//! starts that program or loads that module. The variables here differ in
+//! that the value is a command, a startup file, a preloaded library, a plugin
+//! the dynamic loader or a runtime loads into every process, options that
+//! name such code, or a directory whose files a program reads at startup and
+//! obeys as commands. `PYTHONPATH` is one of them: CPython imports
+//! `sitecustomize` from it whenever any Python starts. So are the module
+//! paths of Perl and Ruby: nearly every Perl program, host tools included,
+//! loads `strict` and `warnings` from `PERL5LIB` first, and Ruby loads
+//! `rubygems` from `RUBYLIB` at every start.
+//!
+//! The list is best-effort: programs keep adding variables like these, and
+//! no list names all of them. Data-only consumers that must not miss one use
+//! [EnvPolicy::Allowlist], which applies only reviewed names.
+//!
+//! Names compare without regard to ASCII case. Windows treats environment
+//! names that way, and on Unix a lowercase spelling is never the loader's or
+//! a shell's variable, so leaving it out costs nothing.
+//!
+//! Callers that apply a captured environment without an explicit, trusted
+//! request (shell activation, `mise shell`, `mise env`, a config key) drop
+//! these and report them. Only an explicit run of the shell's hook applies
+//! them. [EnvPolicy::Allowlist] keeps only reviewed names instead.
+
+/// Exact names that carry code.
+pub const CODE_BEARING: &[&str] = &[
+    // Shells: startup files, the directories they are found in, prompt
+    // commands and function search paths.
+    "BASH_ENV",
+    "ENV",
+    "HOME",
+    "ZDOTDIR",
+    "FPATH",
+    "XDG_CONFIG_HOME",
+    "PROMPT_COMMAND",
+    "PS0",
+    "PS1",
+    "PS2",
+    "PS3",
+    "PS4",
+    "PROMPT",
+    "PROMPT2",
+    "PROMPT3",
+    "PROMPT4",
+    "RPROMPT",
+    "RPROMPT2",
+    "RPS1",
+    "RPS2",
+    "STARSHIP_CONFIG",
+    // Commands other programs run on the user's behalf.
+    "EDITOR",
+    "VISUAL",
+    "SUDO_EDITOR",
+    "PAGER",
+    "MANPAGER",
+    "BROWSER",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "SUDO_ASKPASS",
+    "SSH_ASKPASS",
+    "RSYNC_RSH",
+    "CVS_RSH",
+    "SVN_SSH",
+    // ripgrep reads arguments, such as `--pre COMMAND`, from this file.
+    "RIPGREP_CONFIG_PATH",
+    // Editors run these as commands at startup.
+    "VIMINIT",
+    "GVIMINIT",
+    "EXINIT",
+    // Vim sources the plugins in its runtime directory at startup.
+    "VIMRUNTIME",
+    // Git runs these, or loads code or config from them. `GIT_DIR` and
+    // `GIT_COMMON_DIR` choose a repository whose config can run commands.
+    "GIT_ASKPASS",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_DIR",
+    "GIT_EDITOR",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_PROXY_COMMAND",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_TEMPLATE_DIR",
+    // Mercurial config can enable extensions and hooks.
+    "HGRCPATH",
+    // Interpreter and runtime startup code, options or config that can name
+    // code to run first.
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTHONSTARTUP",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYLIB",
+    "GEM_HOME",
+    "GEM_PATH",
+    "PERL5OPT",
+    "PERL5DB",
+    "RUBYOPT",
+    "NODE_OPTIONS",
+    "NODE_REPL_EXTERNAL_MODULE",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "DOTNET_STARTUP_HOOKS",
+    // Turns on loading the profiler that an inherited `CORECLR_PROFILER_PATH`
+    // or `DOTNET_PROFILER_PATH` names.
+    "DOTNET_ENABLE_PROFILING",
+    "DOTNET_ROOT",
+    // `DOTNET_ROOT(x86)`, the 32-bit runtime root on 64-bit Windows.
+    "DOTNET_ROOT(X86)",
+    "LUA_INIT",
+    "R_ENVIRON",
+    "R_ENVIRON_USER",
+    "R_PROFILE",
+    "R_PROFILE_USER",
+    // R attaches its default packages from these libraries at startup.
+    "R_DEFAULT_PACKAGES",
+    "R_LIBS",
+    "R_LIBS_SITE",
+    "R_LIBS_USER",
+    // Emacs loads `site-start` from its load path before the user's init.
+    "EMACSLOADPATH",
+    "MONO_ENV_OPTIONS",
+    "PHPRC",
+    "PHP_INI_SCAN_DIR",
+    "ERL_FLAGS",
+    "ERL_AFLAGS",
+    "ERL_ZFLAGS",
+    // Libraries that load modules named by these into unrelated programs.
+    "GCONV_PATH",
+    "GTK_MODULES",
+    "GTK3_MODULES",
+    "GTK_PATH",
+    "OPENSSL_CONF",
+    "OPENSSL_CONF_INCLUDE",
+    "OPENSSL_ENGINES",
+    "OPENSSL_MODULES",
+    "GIO_EXTRA_MODULES",
+    "GDK_PIXBUF_MODULE_FILE",
+    "GDK_PIXBUF_MODULEDIR",
+    "GTK_IM_MODULE",
+    "GTK_IM_MODULE_FILE",
+    "GTK_EXE_PREFIX",
+    "GIO_MODULE_DIR",
+    "QT_PLUGIN_PATH",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+    "LIBGL_DRIVERS_PATH",
+    "__EGL_VENDOR_LIBRARY_DIRS",
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
+    // nix-ld picks the dynamic linker of foreign programs from this.
+    "NIX_LD",
+];
+
+/// Name prefixes that carry code.
+pub const CODE_BEARING_PREFIXES: &[&str] = &[
+    // The dynamic loaders: preloads, audit modules and library search
+    // paths that reach every dynamically linked host program, and nix-ld's
+    // per-platform loaders and library paths.
+    "LD_",
+    "DYLD_",
+    "NIX_LD_",
+    // Exported Bash functions.
+    "BASH_FUNC_",
+    // `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_PARAMETERS`,
+    // `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set any Git config,
+    // including commands Git runs. `GIT_CONFIG_NOSYSTEM` drops the system
+    // config with its administrator's controls.
+    "GIT_CONFIG_",
+    // .NET profilers loaded into every runtime.
+    "CORECLR_",
+    "DOTNET_PROFILER",
+    // `DOTNET_ROOT_X64` and the other per-architecture runtime roots.
+    "DOTNET_ROOT_",
+    // .NET Framework profilers: `COR_ENABLE_PROFILING`, `COR_PROFILER`,
+    // `COR_PROFILER_PATH` and its per-architecture forms.
+    "COR_",
+    // Vulkan layers and drivers, loaded into every Vulkan program.
+    "VK_",
+    // GStreamer plugin directories.
+    "GST_PLUGIN_",
+    // `LUA_INIT_5_4` and the other versioned startup code.
+    "LUA_INIT_",
+];
+
+/// Names a prefix in [CODE_BEARING_PREFIXES] matches that are data:
+/// `LD_DYLD_PATH` is a setting of Nix's macOS linker wrapper, read only by
+/// the linker, like `NIX_LDFLAGS`. Neither dynamic loader reads it.
+/// `GIT_CONFIG_NOSYSTEM` is not one: it turns off the system Git config and
+/// the controls an administrator keeps there.
+pub const DATA_EXCEPTIONS: &[&str] = &["LD_DYLD_PATH"];
+
+/// Whether setting `name` makes a shell or an unrelated program run code
+/// the value chooses. See the module documentation.
+pub fn is_code_bearing(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let name = name.as_str();
+    if DATA_EXCEPTIONS.contains(&name) {
+        return false;
+    }
+    CODE_BEARING.contains(&name)
+        || CODE_BEARING_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        // A Bash function exported under any name.
+        || name.contains("%%")
+}
+
+/// Which captured variables a data-only consumer applies.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum EnvPolicy<'a> {
+    /// Every variable except the [is_code_bearing] ones.
+    #[default]
+    Denylist,
+    /// Every variable except the [is_code_bearing] ones the user did not
+    /// name here. This is for the user's own settings, such as a Python
+    /// developer accepting `PYTHONPATH`, never for a project's config: a
+    /// project must not grant itself code on the host.
+    DenylistExcept(&'a [&'a str]),
+    /// Only these names, and never a [is_code_bearing] one.
+    Allowlist(&'a [&'a str]),
+}
+
+impl EnvPolicy<'_> {
+    /// Whether a data-only consumer may apply `name`.
+    pub fn allows(&self, name: &str) -> bool {
+        let named = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+        match self {
+            Self::Denylist => !is_code_bearing(name),
+            Self::DenylistExcept(names) => !is_code_bearing(name) || named(names),
+            Self::Allowlist(names) => !is_code_bearing(name) && named(names),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lists_are_uppercase() {
+        for name in CODE_BEARING
+            .iter()
+            .chain(CODE_BEARING_PREFIXES)
+            .chain(DATA_EXCEPTIONS)
+        {
+            assert_eq!(*name, name.to_ascii_uppercase());
+        }
+    }
+
+    #[test]
+    fn startup_code_loaders_and_commands_are_code() {
+        for name in [
+            "BASH_ENV",
+            "ENV",
+            "HOME",
+            "ZDOTDIR",
+            "PROMPT_COMMAND",
+            "PS1",
+            "RPS1",
+            "PROMPT2",
+            "STARSHIP_CONFIG",
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "NIX_LD",
+            "NIX_LD_LIBRARY_PATH",
+            "NIX_LD_x86_64_linux",
+            "PYTHONHOME",
+            "PYTHONUSERBASE",
+            "RUBYLIB",
+            "GEM_PATH",
+            "PERL5LIB",
+            "SVN_SSH",
+            "VIMRUNTIME",
+            "QT_PLUGIN_PATH",
+            "DOTNET_ROOT",
+            "DOTNET_ROOT_X64",
+            "DOTNET_ROOT(x86)",
+            "GIO_EXTRA_MODULES",
+            "HGRCPATH",
+            "RIPGREP_CONFIG_PATH",
+            "VK_LAYER_PATH",
+            "VK_ADD_LAYER_PATH",
+            "VK_INSTANCE_LAYERS",
+            "GST_PLUGIN_PATH_1_0",
+            "GDK_PIXBUF_MODULE_FILE",
+            "GTK_IM_MODULE_FILE",
+            "EMACSLOADPATH",
+            "R_LIBS_USER",
+            "R_DEFAULT_PACKAGES",
+            "MONO_ENV_OPTIONS",
+            "COR_PROFILER_PATH",
+            "COR_ENABLE_PROFILING",
+            "GIT_SSH_COMMAND",
+            "GIT_SEQUENCE_EDITOR",
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_NOSYSTEM",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PERL5OPT",
+            "RUBYOPT",
+            "NODE_OPTIONS",
+            "NODE_REPL_EXTERNAL_MODULE",
+            "JAVA_TOOL_OPTIONS",
+            "DOTNET_PROFILER_PATH",
+            "DOTNET_PROFILER_PATH_64",
+            "DOTNET_ENABLE_PROFILING",
+            "CORECLR_PROFILER",
+            "LUA_INIT",
+            "LUA_INIT_5_4",
+            "R_PROFILE",
+            "R_PROFILE_USER",
+            "R_ENVIRON",
+            "R_ENVIRON_USER",
+            "PHPRC",
+            "PHP_INI_SCAN_DIR",
+            "ERL_FLAGS",
+            "ERL_AFLAGS",
+            "ERL_ZFLAGS",
+            "VIMINIT",
+            "EXINIT",
+            "EDITOR",
+            "SUDO_EDITOR",
+            "PAGER",
+            "RSYNC_RSH",
+            "GTK_MODULES",
+            "GTK3_MODULES",
+            "OPENSSL_CONF",
+            "OPENSSL_MODULES",
+            "BASH_FUNC_genericBuild%%",
+            "anything%%",
+        ] {
+            assert!(is_code_bearing(name), "{name}");
+            assert!(!EnvPolicy::Denylist.allows(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn search_paths_and_settings_are_data() {
+        for name in [
+            "PATH",
+            "XDG_DATA_DIRS",
+            "PKG_CONFIG_PATH",
+            "NODE_PATH",
+            "GOROOT",
+            "CC",
+            "NIX_CFLAGS_COMPILE",
+            "NIX_LDFLAGS",
+            "SOURCE_DATE_EPOCH",
+            "LDFLAGS",
+            "GIT_AUTHOR_NAME",
+            "LD_DYLD_PATH",
+        ] {
+            assert!(!is_code_bearing(name), "{name}");
+            assert!(EnvPolicy::Denylist.allows(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn names_compare_without_case() {
+        for name in ["bash_env", "Ld_Preload", "dyld_insert_libraries", "home"] {
+            assert!(is_code_bearing(name), "{name}");
+        }
+        assert!(!is_code_bearing("ld_dyld_path"));
+        assert!(EnvPolicy::Allowlist(&["GOROOT"]).allows("goroot"));
+    }
+
+    #[test]
+    fn an_allowlist_keeps_only_its_names_and_never_code() {
+        let policy = EnvPolicy::Allowlist(&["GOROOT", "LD_PRELOAD"]);
+        assert!(policy.allows("GOROOT"));
+        assert!(!policy.allows("PKG_CONFIG_PATH"));
+        assert!(!policy.allows("LD_PRELOAD"));
+    }
+
+    #[test]
+    fn a_user_can_accept_named_code_bearing_variables() {
+        let policy = EnvPolicy::DenylistExcept(&["PYTHONPATH"]);
+        assert!(policy.allows("PYTHONPATH"));
+        assert!(policy.allows("GOROOT"));
+        assert!(!policy.allows("LD_PRELOAD"));
+    }
+}
