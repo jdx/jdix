@@ -405,6 +405,19 @@ fn a_shell_plan_rejects_what_it_cannot_build_before_anything_runs() {
             "{error}"
         );
     }
+    // So does a stdenv that only reaches the shell through another input.
+    let mut shell = closure();
+    let stdenv = shell.derivations.get_mut(ROOT_DRV).unwrap().json["inputs"]["drvs"]
+        .as_object_mut()
+        .unwrap()
+        .remove(base(STDENV_DRV))
+        .unwrap();
+    shell.derivations.get_mut(TOOL_DRV).unwrap().json["inputs"]["drvs"][base(STDENV_DRV)] = stdenv;
+    let error = plan_shell(&dirs, &cache, &shell).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m == "stdenv is not a direct input"),
+        "{error}"
+    );
     // Dynamic outputs fail before any request.
     let mut shell = closure();
     shell.derivations.get_mut(ROOT_DRV).unwrap().json["inputs"]["drvs"][base(TOOL_DRV)]["dynamicOutputs"] =

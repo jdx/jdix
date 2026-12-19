@@ -104,6 +104,14 @@ pub struct DevShellPlan {
     command_hook: Option<String>,
 }
 
+/// A shell configuration that passed [DevShellPlan::preflight].
+struct Checked {
+    shell: String,
+    drv: Derivation,
+    out: String,
+    bindings: BTreeMap<Input, String>,
+}
+
 impl DevShellPlan {
     /// Maximum number of non-root files, directories and links combined
     /// in a development snapshot. Hosts can check this before staging inputs.
@@ -116,25 +124,12 @@ impl DevShellPlan {
     /// shell hook and shell control variables cannot use file transport.
     /// Extra objects are not mounted. No shell output, package build or host Nix is needed.
     pub fn new(closure: &FlakeClosure, objects: &[LocalObject]) -> Result<Self, BuildError> {
-        let (shell, drv, out) = Self::checked(closure)?;
-        let mut bindings = BTreeMap::new();
-        for edge in drv.inputs.required()? {
-            let path = match &edge {
-                Input::Source(src) => {
-                    let path = format!("{STORE}{src}");
-                    if !closure.sources.contains(&path) {
-                        return Err(Invalid(format!("undeclared shell source {path}")));
-                    }
-                    path
-                }
-                Input::Output { drv, output } => closure.derivations[&format!("{STORE}{drv}")]
-                    .outputs
-                    .get(output)
-                    .ok_or_else(|| Invalid(format!("missing shell input {drv}:{output}")))?
-                    .clone(),
-            };
-            bindings.insert(edge, path);
-        }
+        let Checked {
+            shell,
+            drv,
+            out,
+            bindings,
+        } = Self::checked(closure)?;
         let pool = Pool::new(objects)?;
         let sandbox_paths = BTreeMap::from([("/bin/sh".into(), shell.clone())]);
         check_sandbox_paths(&sandbox_paths, &pool)?;
@@ -198,9 +193,9 @@ impl DevShellPlan {
         Self::checked(closure).map(drop)
     }
 
-    /// [Self::preflight], returning the stdenv shell and the parsed shell
-    /// derivation with its output.
-    fn checked(closure: &FlakeClosure) -> Result<(String, Derivation, String), BuildError> {
+    /// [Self::preflight], returning the stdenv shell, the parsed shell
+    /// derivation with its output, and the store path of each input.
+    fn checked(closure: &FlakeClosure) -> Result<Checked, BuildError> {
         let shell = crate::closure::dev_shell(closure)?;
         let name = closure
             .drv_path
@@ -245,8 +240,37 @@ impl DevShellPlan {
                 return Err(Unsupported(format!("passAsFile for {key}")));
             }
         }
+        let mut bindings = BTreeMap::new();
+        for edge in drv.inputs.required()? {
+            let path = match &edge {
+                Input::Source(src) => {
+                    let path = format!("{STORE}{src}");
+                    if !closure.sources.contains(&path) {
+                        return Err(Invalid(format!("undeclared shell source {path}")));
+                    }
+                    path
+                }
+                Input::Output { drv, output } => closure.derivations[&format!("{STORE}{drv}")]
+                    .outputs
+                    .get(output)
+                    .ok_or_else(|| Invalid(format!("missing shell input {drv}:{output}")))?
+                    .clone(),
+            };
+            bindings.insert(edge, path);
+        }
+        if !bindings
+            .values()
+            .any(|path| Some(path) == drv.env.get("stdenv"))
+        {
+            return Err(Invalid("stdenv is not a direct input".into()));
+        }
         let out = out.to_string();
-        Ok((shell, drv, out))
+        Ok(Checked {
+            shell,
+            drv,
+            out,
+            bindings,
+        })
     }
 
     /// The derivation's original hook, for inspection only.
