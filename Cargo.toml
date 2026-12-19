@@ -6,7 +6,7 @@ resolver = "3"
 version = "0.0.3"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/jdx/mise-pkg"
+repository = "https://github.com/jdx/jdix"
 
 [workspace.dependencies]
 mise-pkg-core = { version = "=0.0.3", path = "crates/mise-pkg-core" }

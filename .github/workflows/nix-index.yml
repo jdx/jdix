@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   discover:
-    if: github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main'
+    if: github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Serializes proposal opening with nix-propose.yml. The publish job is
@@ -103,7 +103,7 @@ jobs:
     # signs with a disposable key and writes nothing durable. Discovery and
     # publication stay on main, where the nix-index environment allows them.
     if: >-
-      github.repository == 'jdx/mise-pkg' &&
+      github.repository == 'jdx/jdix' &&
       (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -123,7 +123,7 @@ jobs:
   publish:
     needs: rehearse
     if: >-
-      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       vars.NIX_INDEX_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.publish)
     runs-on: ubuntu-latest
     timeout-minutes: 20
