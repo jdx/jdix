@@ -28,7 +28,6 @@ impl Snapshot<'_> {
 pub struct ShallowGitSources<'a> {
     snapshots: Vec<Snapshot<'a>>,
     // Only the demand driver can bind these trees to an evaluated graph.
-    #[cfg(target_os = "linux")]
     pub(crate) binding: Option<[u8; 32]>,
 }
 
@@ -73,7 +72,6 @@ impl<'a> ShallowGitSources<'a> {
         }
         Ok(Self {
             snapshots,
-            #[cfg(target_os = "linux")]
             binding: None,
         })
     }
@@ -150,7 +148,6 @@ impl<'a> ShallowGitSources<'a> {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl ShallowGitSources<'_> {
     pub(in crate::sources) fn bound(mut self, binding: Option<[u8; 32]>) -> Self {
         self.binding = binding;

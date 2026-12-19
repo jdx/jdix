@@ -44,7 +44,6 @@ pub struct ShallowGitPolicy<'a> {
 pub struct ShallowGitResolution {
     /// Untrusted build metadata and, for apps, a logical program path.
     pub resolved: ResolvedInstallable,
-    #[cfg(target_os = "linux")]
     binding: Option<[u8; 32]>,
     snapshots: Vec<(FetchPin, PinnedArchive)>,
 }
@@ -53,7 +52,6 @@ impl ShallowGitResolution {
     /// Recover the same verified source bytes for [ShallowGitSources::plan_sources].
     pub fn sources(&self) -> Result<ShallowGitSources<'_>, BuildError> {
         let trees = sources(&self.snapshots)?;
-        #[cfg(target_os = "linux")]
         let trees = trees.bound(self.binding);
         Ok(trees)
     }
@@ -130,7 +128,6 @@ fn sources(snapshots: &[(FetchPin, PinnedArchive)]) -> Result<ShallowGitSources<
 
 #[derive(Default)]
 pub(crate) struct GitDemands<'a> {
-    #[cfg(target_os = "linux")]
     root: &'a str,
     pending: BTreeMap<(Box<str>, Box<str>), Grant<'a>>,
     snapshots: Vec<(FetchPin, PinnedArchive)>,
@@ -169,7 +166,6 @@ impl<'a> GitDemands<'a> {
             }
         }
         Ok(Self {
-            #[cfg(target_os = "linux")]
             root: policy.root_nar_hash,
             pending,
             packs: MAX_PACK_BYTES,
@@ -227,7 +223,6 @@ impl<'a> GitDemands<'a> {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     fn binding(
         &self,
         graph: &crate::FlakeClosure,
@@ -249,11 +244,10 @@ impl<'a> GitDemands<'a> {
 
     pub(crate) fn sources(
         &self,
-        _producer: &crate::FlakeClosure,
+        producer: &crate::FlakeClosure,
     ) -> Result<ShallowGitSources<'_>, BuildError> {
         let trees = sources(&self.snapshots)?;
-        #[cfg(target_os = "linux")]
-        let trees = trees.bound(self.binding(_producer, true)?);
+        let trees = trees.bound(self.binding(producer, true)?);
         Ok(trees)
     }
 
@@ -262,7 +256,6 @@ impl<'a> GitDemands<'a> {
         resolved: ResolvedInstallable,
     ) -> Result<ShallowGitResolution, BuildError> {
         Ok(ShallowGitResolution {
-            #[cfg(target_os = "linux")]
             binding: self.binding(&resolved.closure, false)?,
             resolved,
             snapshots: self.snapshots,

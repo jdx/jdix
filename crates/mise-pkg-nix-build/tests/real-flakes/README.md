@@ -67,7 +67,7 @@ the same mirror (`LocalFlake::dev_shell_recorded`, no local builds) and runs
 `uname -m` in it, as `nix develop --command` would. The shell hook never
 runs and no project files are exposed. It writes `develop.json`.
 
-`run.py --develop-local` (Linux only) takes each matching dev shell through
+`run.py --develop-local` takes each matching dev shell through
 the same online and offline mirror runs with local builds. `before` stages its inputs from the cache alone with
 `LocalFlake::dev_shell_recorded`, as `mise flake develop` did. `cold` plans
 them with `LocalFlake::plan_dev_shell_recorded`, which builds what the cache
@@ -78,7 +78,9 @@ project files). Setup runs in the same process as the command, so a passing
 check shows that the sandboxed invocation succeeded and printed the marker,
 not on its own that setup handed over to the command. `warm` restores the inputs offline from the receipt with
 `LocalBuildReceipt::restore_dev_shell` and runs the command again. Results go
-to `results/develop-local.json`.
+to `results/develop-local.json`. On macOS the builds run under Seatbelt and
+the command is `sh -c 'echo dev-shell-ok'` from the shell's PATH, in a
+relocated copy of its inputs, as `--develop` runs its command there.
 
 ## Run it
 
@@ -148,6 +150,7 @@ bin=$(bash $tool/build.sh)
 python3 -I $tool/run.py "$data" "$bin" --system aarch64-darwin --results results-aarch64-darwin --recorded-nix
 python3 -I $tool/run.py "$data" "$bin" --system aarch64-darwin --results results-aarch64-darwin --realize
 python3 -I $tool/run.py "$data" "$bin" --system aarch64-darwin --results results-aarch64-darwin --develop
+python3 -I $tool/run.py "$data" "$bin" --system aarch64-darwin --results results-aarch64-darwin --develop-local
 python3 -I $tool/report.py "$data/results-aarch64-darwin"
 ```
 

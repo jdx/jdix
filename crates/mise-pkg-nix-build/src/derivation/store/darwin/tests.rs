@@ -72,6 +72,10 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  setsid();\n\
                  return sleep(atoi(argv[2]));\n\
                }}\n\
+               if (argc == 2 && !strcmp(argv[1], \"-cwd\")) {{\n\
+                 char cwd[1024];\n\
+                 return !getcwd(cwd, sizeof cwd) || puts(cwd) < 0;\n\
+               }}\n\
                if (argc == 2)\n\
                  return fstat(1, &out) || fstat(2, &err) || !S_ISFIFO(out.st_mode) || !S_ISFIFO(err.st_mode);\n\
                if (argc == 3) {{\n\
@@ -116,7 +120,9 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
 /// `attrs` uses structured attributes and both of its outputs.
 const MULTI_SCRIPT: &str = r#"
 test "${#NIX_STORE}" = 10
-test "$NIX_BUILD_TOP" = "$NIX_STORE/$BUILD_NAME"
+test "$NIX_BUILD_TOP" = "$BUILD_TOP"
+# getcwd reports the path the builder was given.
+test "$("$probe/bin/probe" -cwd)" = "$NIX_BUILD_TOP"
 test "$TMPDIR" = "$NIX_BUILD_TOP" && test "$PWD" = "$NIX_BUILD_TOP"
 test "$HOME" = /homeless-shelter
 test "$out" = "$NIX_STORE/77777777777777777777777777777777-multi"
@@ -135,7 +141,7 @@ test "$("$probe/bin/probe")" = "$tool/data"
 # The builder writes its output to a pipe.
 "$probe/bin/probe" pipes
 "$probe/bin/probe" "$probe/bin/probe" "$dev"
-printf '%s\n' "$dev" "$tool/data" "$NIX_BUILD_TOP/x" "$EXTRA" "${NIX_STORE#/tmp/}" > "$out"
+printf '%s\n' "$dev" "$tool/data" "$("$probe/bin/probe" -cwd)/x" "$EXTRA" "${NIX_STORE#/tmp/}" > "$out"
 "#;
 
 const ATTRS_SCRIPT: &str = r#"
@@ -173,7 +179,7 @@ fn document(extra: &str) -> Value {
                     "dev": DEV,
                     "tool": TOOL,
                     "probe": PROBE,
-                    "BUILD_NAME": build_name(),
+                    "BUILD_TOP": build_top(),
                     "EXTRA": extra,
                     "passAsFile": "selfPath",
                     "selfPath": format!("{OUT}\n"),
@@ -246,13 +252,14 @@ fn builds_in_a_relocated_store_and_restores_original_paths() {
         [
             DEV,
             &format!("{TOOL}/data"),
-            &format!("/nix/store/{}/x", build_name()),
+            &format!("{}/x", build_top()),
             "plain"
         ]
     );
-    // The private store directory is gone.
+    // The private store and build directories are gone.
     assert_eq!(format!("/tmp/{}", lines[4]), MULTI_STORE);
     assert!(!Path::new(MULTI_STORE).exists());
+    assert!(!Path::new(&build_top()).exists());
 
     // The probe image now embeds the original path and is signed again.
     // codesign names the image after its file, so it refers to itself.
@@ -300,6 +307,36 @@ fn references_continued_by_name_bytes_bind_to_their_input() {
     };
     let text = fs::read_to_string(&multi["out"].object.path).unwrap();
     assert_eq!(text.lines().nth(3), Some("bound"));
+}
+
+/// Like Nix, a store path outside the closure is text. The builder sees it
+/// unchanged, cannot reach it, and the output keeps it as a dangling path,
+/// never a reference.
+#[test]
+fn store_paths_outside_the_closure_are_text() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    // Not `eeee…`, which the scan takes for a scrubbed hash.
+    let outside = "/nix/store/n3y1agsxk00472a1f0jwyp9jmzpy7xl8-source";
+    let mut doc = document(outside);
+    doc["derivations"][MULTI]["args"][2] = json!(format!("! test -e \"$EXTRA\"\n{MULTI_SCRIPT}"));
+    let json = serde_json::to_vec(&doc).unwrap();
+    // `attrs` stages the output that keeps the path.
+    let graph = BuildGraph::from_json(&json, ATTRS, &builds, &inputs).unwrap();
+    let nodes = graph
+        .execute_each_trusted(&mut BuildCache::default(), None)
+        .unwrap();
+    let [(_, multi, _), (_, attrs, _)] = &nodes[..] else {
+        panic!("expected two nodes")
+    };
+    let out = &multi["out"];
+    let text = fs::read_to_string(&out.object.path).unwrap();
+    assert_eq!(text.lines().nth(3), Some(outside));
+    assert_eq!(out.object.references, [DEV, TOOL].map(String::from).into());
+    assert_eq!(out.dangling, [outside.to_owned()].into());
+    assert!(attrs["out"].object.references.contains(OUT));
 }
 
 #[test]
@@ -353,10 +390,13 @@ fn failed_builders_report_their_status() {
     ));
 }
 
-/// The build directory of [MULTI], named after its first output, `dev`.
-fn build_name() -> String {
+/// The build directory of [MULTI], named after its first output, `dev`, in
+/// the canonical temporary directory.
+fn build_top() -> String {
     let digest = Sha256::digest(format!("mise-pkg build directory\0{}", &DEV[11..]));
-    format!(".build-{}", hex::encode(&digest[..16]))
+    let tmp = Path::new("/tmp").canonicalize().unwrap();
+    let top = tmp.join(format!("mise-pkg-build-{}", hex::encode(&digest[..16])));
+    top.into_os_string().into_string().unwrap()
 }
 
 /// Removes whatever a test placed at [MULTI_STORE], even on a panic. Every
@@ -374,9 +414,11 @@ impl Placed {
             .open(&lock)
             .unwrap_or_else(|e| panic!("{} is held by another test run: {e}", lock.display()));
         // Arm the guard only once nothing else is at the path.
-        if Path::new(MULTI_STORE).symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&lock);
-            panic!("{MULTI_STORE} exists; remove it to run this test");
+        for path in [MULTI_STORE, &build_top()] {
+            if Path::new(path).symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&lock);
+                panic!("{path} exists; remove it to run this test");
+            }
         }
         Placed(lock)
     }
@@ -385,6 +427,7 @@ impl Placed {
 impl Drop for Placed {
     fn drop(&mut self) {
         let _ = crate::derivation::store::remove_tree(Path::new(MULTI_STORE));
+        let _ = crate::derivation::store::remove_tree(Path::new(&build_top()));
         let _ = fs::remove_file(&self.0);
     }
 }
@@ -455,6 +498,31 @@ fn leftover_and_foreign_store_directories_fail_untouched() {
     rejected(build_multi(&json));
     fs::remove_dir(store).unwrap();
 
+    // A build directory left by a build that did not finish.
+    let top = build_top();
+    fs::DirBuilder::new().mode(0o700).create(&top).unwrap();
+    fs::write(Path::new(&top).join("work"), "keep").unwrap();
+    let result = build_multi(&json);
+    assert!(
+        matches!(&result, Err(BuildError::Invalid(message)) if message.contains(&top)),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(Path::new(&top).join("work")).unwrap(),
+        "keep"
+    );
+    assert!(!store.exists());
+    crate::derivation::store::remove_tree(Path::new(&top)).unwrap();
+    // Something else at its path, such as a link, is not this user's.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), &top).unwrap();
+    let result = build_multi(&json);
+    assert!(
+        matches!(&result, Err(BuildError::Invalid(message)) if message.contains("not a build directory of this user")),
+        "{result:?}"
+    );
+    fs::remove_file(&top).unwrap();
+
     // A link, even to a marked directory.
     let elsewhere = tempfile::tempdir().unwrap();
     fs::set_permissions(elsewhere.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -486,4 +554,51 @@ fn processes_left_running_are_stopped_or_left_behind() {
 "$probe/bin/probe" -sleep 5"#,
     ));
     assert_eq!(build_multi(&second).unwrap(), "two");
+}
+
+/// The build directory is created, never adopted, and only where nobody
+/// else can replace it.
+#[test]
+fn build_directories_are_created_privately_or_refused() {
+    let uid = rustix::process::getuid().as_raw();
+    let invalid = |result: Result<(), BuildError>, text: &str| {
+        assert!(
+            matches!(&result, Err(BuildError::Invalid(message)) if message.contains(text)),
+            "{result:?}"
+        );
+    };
+    // A parent another user could write to and is not sticky.
+    let open = tempfile::tempdir().unwrap();
+    invalid(
+        super::create_private(open.path(), "build", uid),
+        "must belong to root",
+    );
+    assert!(!open.path().join("build").exists());
+
+    let tmp = Path::new("/tmp").canonicalize().unwrap();
+    let name = format!("mise-pkg-build-test-{}", std::process::id());
+    let path = tmp.join(&name);
+    super::create_private(&tmp, &name, uid).unwrap();
+    let meta = fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_dir());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    // Even this user's directory is never adopted.
+    fs::write(path.join("keep"), "x").unwrap();
+    invalid(super::create_private(&tmp, &name, uid), "already exists");
+    assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "x");
+    fs::remove_dir_all(&path).unwrap();
+    // A link is refused without following it.
+    let target = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(target.path(), &path).unwrap();
+    invalid(
+        super::create_private(&tmp, &name, uid),
+        "not a build directory of this user",
+    );
+    fs::remove_file(&path).unwrap();
+    assert_eq!(target.path().read_dir().unwrap().count(), 0);
+    // So is another user's directory: root's /usr.
+    invalid(
+        super::create_private(Path::new("/"), "usr", uid),
+        "not a build directory of this user",
+    );
 }

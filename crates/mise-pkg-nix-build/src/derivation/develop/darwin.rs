@@ -334,14 +334,18 @@ fn cleanup_failure_preserves_the_command_result_without_logging_it() {
 
 // The shell environment can also contain plain text mentioning the store
 // directory. Replace only complete references, once, in the original value.
+// Like Nix, and like Linux dev shells, leave a store path outside the
+// closure as it is: without string context it is text, and the sandbox
+// hides the host's store.
 fn environment_value(value: &str, names: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
     let mut result = String::with_capacity(value.len());
     let mut copied = 0;
     // Bind references as planning checked them, so text right after a
     // store path stays text.
     for (start, name) in references(value)? {
-        let bound = bound_name(name, |name| names.contains_key(name))
-            .ok_or_else(|| Invalid(format!("unbound {STORE}{name}")))?;
+        let Some(bound) = bound_name(name, |name| names.contains_key(name)) else {
+            continue;
+        };
         // Relocated aliases are chosen per width, so an alias followed by
         // that text could spell another selected object's path. The text
         // then means something other than in the store: refuse it. Default
@@ -382,7 +386,12 @@ fn rewrites_only_complete_selected_references() {
         "/private/tool. /private/tool-other"
     );
     let other = "cccccccccccccccccccccccccccccccc-tool";
-    assert!(environment_value(&format!("{STORE}{other}"), &names).is_err());
+    // A path outside the closure is text.
+    let outside = format!("{STORE}{other}/bin:{STORE}{name}");
+    assert_eq!(
+        environment_value(&outside, &names).unwrap(),
+        format!("{STORE}{other}/bin:/private/tool")
+    );
     // Text that would turn one alias into another selected one is refused.
     let names = BTreeMap::from([(name, "/private/AB"), (other, "/private/ABX")]);
     assert!(environment_value(&format!("{STORE}{name}X"), &names).is_err());

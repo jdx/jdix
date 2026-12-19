@@ -16,7 +16,9 @@
 //! has no `/nix/store` without root, so there each build runs under Seatbelt
 //! in a relocated copy of its closure in a private store directory exactly as
 //! long as `/nix/store`, keeping every `<hash>-<name>`, and its outputs are
-//! restored to their original paths before the same audit.
+//! restored to their original paths before the same audit. Text naming a
+//! store path outside the closure moves with that directory, where nothing
+//! exists, and is restored with the rest.
 //!
 //! [BuildPlan] and [RelocatedBuildGraph] are the older mode for self-contained
 //! builders. Their inputs are relocated before the build and mounted at their
@@ -69,12 +71,12 @@ mod sandbox;
 mod sources;
 #[cfg(test)]
 mod test_support;
+#[cfg(target_os = "linux")]
+pub use closure::GoVendorPackage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::SubstitutionReceipt;
-#[cfg(target_os = "linux")]
-pub use closure::{
-    DerivationImports, GoVendorPackage, LocalBuildReceipt, LocalPackage, RecordedPlan,
-};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::LocalFlake;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

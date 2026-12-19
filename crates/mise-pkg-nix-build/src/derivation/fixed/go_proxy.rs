@@ -53,7 +53,7 @@ impl PublicGoProxy {
             })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn restricted_to(&self, drvs: impl Iterator<Item = String>) -> Self {
         Self {
             approved: self.approved.clone(),
