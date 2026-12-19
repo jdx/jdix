@@ -16,7 +16,7 @@ tar = { version = "0.4", default-features = false }
 thiserror = "2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "process", "system"] }
 tempfile = "3"
 zstd = { version = "0.14", default-features = false }
 
