@@ -1796,6 +1796,10 @@ def nix_stop(nix):
     return None
 
 
+# Nix phases run once for the whole project, before its selections.
+PROJECT_PHASES = ("prime fetch", "prime", "cache", "seed")
+
+
 def timeouts(row, native, nix):
     """(side, phase, limit in seconds) for each phase of a selection that
     ran out of time. Medians leave these out, so the report lists them."""
@@ -1925,7 +1929,7 @@ def stage_report(ctx, ids, output, title, record=False):
     checks = load(ctx.results / "checks.json")
     buckets = collections.defaultdict(list)
     projects, totals = [], collections.Counter()
-    selection_rows, timed_out = [], []
+    selection_rows, timed_out, project_timeouts = [], [], set()
     harness_causes = collections.Counter()
     for pid in ids:
         sels = ctx.selections.get(pid, [])
@@ -1960,7 +1964,15 @@ def stage_report(ctx, ids, output, title, record=False):
                 if n and n.get("command") != "realize" and (n.get("offline") or {}).get("hook") is not None:
                     p["hooks"] += 1
             for side, phase, limit in timeouts(row, n, x):
-                timed_out.append((pid, selection, side, phase, limit))
+                if side == "nix" and phase in PROJECT_PHASES:
+                    # The project's prime, shared by its selections: once.
+                    if (pid, phase) in project_timeouts:
+                        continue
+                    project_timeouts.add((pid, phase))
+                    selection_shown = None
+                else:
+                    selection_shown = selection
+                timed_out.append((pid, selection_shown, side, phase, limit))
             eval_seconds = (row or {}).get("native", {}).get("seconds")
             nm, xm = native_metrics(n, eval_seconds), nix_metrics(x)
             if nm and xm:
@@ -2193,10 +2205,13 @@ def timeout_section(ctx, timed_out):
     if not timed_out:
         return []
     lines = ["", "## Timeouts", "",
-             "Phases that ran out of time. They have no time, so the medians above leave them out.", "",
+             "Phases that ran out of time. A selection a timeout stopped has no time, so the medians above "
+             "leave it out. The Nix prime phases serve a whole project and are listed once for it; a prime "
+             "fetch that ran out of time can still leave a cold time.", "",
              "| Project | Selection | Side | Phase | Limit |", "|---|---|---|---|---|"]
     for pid, selection, side, phase, limit in timed_out:
-        lines.append(f"| {ctx.slug(pid)} | `{selection.command()}` | {side} | {phase} | {limit_text(limit)} |")
+        shown = f"`{selection.command()}`" if selection else "whole project"
+        lines.append(f"| {ctx.slug(pid)} | {shown} | {side} | {phase} | {limit_text(limit)} |")
     return lines
 
 
