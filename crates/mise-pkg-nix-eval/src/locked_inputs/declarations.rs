@@ -359,6 +359,36 @@ fn cache_hint(expr: &Expr) -> bool {
     }
 }
 
+// Settings for the command line, downloads and builds. None of them can change
+// what a flake evaluates to, so a literal value passes through unread, and the
+// caller may report it as ignored.
+const INERT_SETTINGS: [&str; 15] = [
+    "builders-use-substitutes",
+    "connect-timeout",
+    "cores",
+    "download-attempts",
+    "fallback",
+    "http-connections",
+    "keep-derivations",
+    "keep-going",
+    "keep-outputs",
+    "log-lines",
+    "max-jobs",
+    "max-silent-time",
+    "stalled-download-timeout",
+    "timeout",
+    "warn-dirty",
+];
+
+// A string, an integer, `true` or `false`: nothing to evaluate.
+fn literal_scalar(expr: &Expr) -> bool {
+    match expr {
+        Expr::String(_) | Expr::Int(_) => true,
+        Expr::Var(name, _) => name == "true" || name == "false",
+        _ => false,
+    }
+}
+
 // Do not evaluate, store or relay any of these values. Only the static
 // names are safe to expose in diagnostics, even for a verified source.
 fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
@@ -376,6 +406,12 @@ fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Res
             // Native evaluation never builds a derivation to import it.
             ("allow-import-from-derivation", Expr::Var(flag, _)) if flag == "false" => {
                 "allow-import-from-derivation"
+            }
+            (name, hint) if literal_scalar(hint) => {
+                match INERT_SETTINGS.iter().find(|inert| **inert == name).copied() {
+                    Some(inert) => inert,
+                    None => return Err(unsupported("nixConfig setting")),
+                }
             }
             _ => return Err(unsupported("nixConfig setting")),
         };

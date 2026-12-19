@@ -119,6 +119,12 @@ pub fn develop(ctx: &Context, cmd: Develop, trailing: Option<Vec<OsString>>) -> 
         .prefix("jdix-develop-")
         .suffix(".sh")
         .tempfile()?;
+    // The file removes itself as soon as bash reads it, with or without -c.
+    let remove = format!(
+        "rm -f -- {}\n",
+        devenv::quote(&rcfile.path().display().to_string())
+    );
+    std::io::Write::write_all(&mut rcfile, remove.as_bytes())?;
     std::io::Write::write_all(&mut rcfile, script.as_bytes())?;
     let (_, rcfile) = rcfile.keep().map_err(|e| Error::from(e.error))?;
     let bash = captured.bash().unwrap_or_else(|| PathBuf::from("bash"));
@@ -133,9 +139,9 @@ pub fn develop(ctx: &Context, cmd: Develop, trailing: Option<Vec<OsString>>) -> 
     }
     match trailing {
         Some(argv) if !argv.is_empty() => {
-            // Source the environment, remove the file, then replace the shell.
+            // Save the command first: the shell hook may run `set --`.
             command.args(["--noprofile", "--norc", "-c"]);
-            command.arg("source \"$0\"; rm -f -- \"$0\"; exec \"$@\"");
+            command.arg("jdix_command=(\"$@\"); source \"$0\"; exec \"${jdix_command[@]}\"");
             command.arg(&rcfile).args(&argv);
         }
         _ => {

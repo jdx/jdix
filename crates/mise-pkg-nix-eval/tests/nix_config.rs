@@ -13,6 +13,8 @@ const HINTS: &str = r#"
         bash-prompt = "shell> ";
         bash-prompt-prefix = "(dev) ";
         bash-prompt-suffix = "";
+        warn-dirty = false;
+        max-jobs = 4;
     };
 "#;
 
@@ -58,6 +60,10 @@ fn config_cannot_evaluate_values_or_set_other_options() {
         r#"{ allow-import-from-derivation = true; }"#,
         r#"{ allow-import-from-derivation = "false"; }"#,
         r#"{ allow-import-from-derivation = !true; }"#,
+        r#"{ warn-dirty = !false; }"#,
+        r#"{ warn-dirty = [ false ]; }"#,
+        r#"{ max-jobs = 1 + 1; }"#,
+        r#"{ pure-eval = false; }"#,
         r#"{ allow-import-from-derivation = throw "do not evaluate"; }"#,
         r#"{ substituters = [ "${throw "untrusted"}" ]; }"#,
         r#"{ trusted-public-keys = 7; }"#,
@@ -119,8 +125,10 @@ fn ignored_names_are_safe_to_report_and_shell_matches_nix_2_36() {
             "commit-lock-file-summary",
             "extra-substituters",
             "extra-trusted-public-keys",
+            "max-jobs",
             "substituters",
-            "trusted-public-keys"
+            "trusted-public-keys",
+            "warn-dirty"
         ]
     );
     assert_eq!(result.closure, original.closure);

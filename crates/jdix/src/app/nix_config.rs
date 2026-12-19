@@ -9,9 +9,13 @@ use std::path::PathBuf;
 /// Only change an interactive prompt, so upstream applies them unasked.
 const PROMPTS: [&str; 3] = ["bash-prompt", "bash-prompt-prefix", "bash-prompt-suffix"];
 
-/// Bash expands parameters, commands and arithmetic in PS1 only after a
-/// `$` or a backquote. Without either, a prompt value runs nothing. The
-/// prompt escapes `\$` and `\\` are allowed: bash quotes what they produce.
+/// Bash expands parameters, commands and arithmetic in PS1 after a `$` or a
+/// backquote, and it decodes prompt escapes first: `\044` becomes `$` and
+/// `\140` a backquote. So a value is inert only when it has neither character
+/// and every backslash starts an escape that yields fixed or quoted text.
+/// Octal escapes and `\D{format}` need a trust decision.
+const SAFE_ESCAPES: &str = "$\\[]aenrhHuwWsvVjltT@Ad!#";
+
 fn inert_prompt(name: &str, value: &str) -> bool {
     if !PROMPTS.contains(&name) {
         return false;
@@ -19,17 +23,17 @@ fn inert_prompt(name: &str, value: &str) -> bool {
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
         match c {
-            '\\' => {
-                if let Some('$' | '\\') = chars.clone().next() {
-                    chars.next();
-                }
-            }
+            '\\' => match chars.next() {
+                Some(escape) if SAFE_ESCAPES.contains(escape) => {}
+                _ => return false,
+            },
             '$' | '`' => return false,
             _ => {}
         }
     }
     true
 }
+
 const CACHES: [&str; 4] = [
     "substituters",
     "extra-substituters",
@@ -164,6 +168,11 @@ mod tests {
         assert!(!inert_prompt("bash-prompt", "${PWD}"));
         assert!(!inert_prompt("bash-prompt", "\\\\$(id)"));
         assert!(!inert_prompt("bash-prompt", "\\`id`"));
+        assert!(!inert_prompt("bash-prompt", "\\044(id)"));
+        assert!(!inert_prompt("bash-prompt", "\\140id\\140"));
+        assert!(!inert_prompt("bash-prompt", "\\D{%H}"));
+        assert!(!inert_prompt("bash-prompt", "trailing\\"));
+        assert!(inert_prompt("bash-prompt", "\\[\\e[1m\\]\\u@\\h:\\w\\$ "));
         assert!(!inert_prompt("extra-substituters", "https://x"));
     }
 }
