@@ -703,3 +703,151 @@ fn a_move_out_never_lands_in_the_store() {
     );
     claim.release().unwrap();
 }
+
+/// A tree with what a build may leave: sealed directories and files, a
+/// directory and a file no one may read, a link and an executable.
+fn sealed_output(path: &Path) {
+    partial(path);
+    fs::create_dir(path.join("closed")).unwrap();
+    fs::write(path.join("closed/secret"), "secret").unwrap();
+    fs::set_permissions(path.join("closed"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(path.join("unreadable"), "unreadable").unwrap();
+    fs::set_permissions(path.join("unreadable"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(path.join("run"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(path.join("run"), fs::Permissions::from_mode(0o555)).unwrap();
+    std::os::unix::fs::symlink("lib/sealed/half", path.join("link")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// Check a copy of [sealed_output], opening it up to read it.
+fn check_sealed_output(out: &Path) {
+    assert_eq!(mode(out), 0o555);
+    assert_eq!(mode(&out.join("lib/sealed")), 0o555);
+    assert_eq!(
+        fs::read_to_string(out.join("lib/sealed/half")).unwrap(),
+        "half"
+    );
+    assert_eq!(mode(&out.join("run")), 0o555);
+    assert_eq!(
+        fs::read_link(out.join("link")).unwrap(),
+        Path::new("lib/sealed/half")
+    );
+    assert_eq!(mode(&out.join("closed")), 0o000);
+    assert_eq!(mode(&out.join("unreadable")), 0o000);
+    fs::set_permissions(out.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        fs::read_to_string(out.join("closed/secret")).unwrap(),
+        "secret"
+    );
+    fs::set_permissions(out.join("unreadable"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        fs::read_to_string(out.join("unreadable")).unwrap(),
+        "unreadable"
+    );
+}
+
+#[test]
+fn a_sealed_output_is_copied_out_across_file_systems_and_its_claim_finished() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    sealed_output(&claim.path());
+    crate::store::FORCE_COPY.set(true);
+    let out = root.path().join("out");
+    // An existing destination is never replaced, and the claim stays.
+    fs::create_dir(&out).unwrap();
+    let error = claim.move_out(&out).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    assert_eq!(
+        import(&store).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    fs::remove_dir(&out).unwrap();
+    claim.move_out(&out).unwrap();
+    crate::store::FORCE_COPY.set(false);
+    assert!(store.path().join(name()).symlink_metadata().is_err());
+    assert!(!marker(root.path()).exists());
+    // Nothing is left beside the destination.
+    let beside: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".mise-pkg-copy-"))
+        .collect();
+    assert!(beside.is_empty(), "{beside:?}");
+    check_sealed_output(&out);
+    drop(claim);
+    import(&store).unwrap();
+}
+
+#[test]
+fn a_copy_out_never_takes_what_was_published_after_the_claims_were_replaced() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    let claims = marker(root.path()).parent().unwrap().to_owned();
+    fs::rename(&claims, claims.with_file_name("old-claims")).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&claims).unwrap();
+    import(&store).unwrap();
+    crate::store::FORCE_COPY.set(true);
+    let out = root.path().join("out");
+    let error = claim.move_out(&out).unwrap_err();
+    crate::store::FORCE_COPY.set(false);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(!out.exists());
+    claim.release().unwrap();
+    intact(&store);
+}
+
+#[test]
+fn a_deep_output_is_copied_out_under_a_low_descriptor_limit() {
+    if !with_descriptor_limit(64) {
+        return;
+    }
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    deep(&claim.path(), 300);
+    crate::store::FORCE_COPY.set(true);
+    let out = root.path().join("out");
+    claim.move_out(&out).unwrap();
+    crate::store::FORCE_COPY.set(false);
+    assert!(store.path().join(name()).symlink_metadata().is_err());
+    let mut dir = File::open(&out).unwrap();
+    for _ in 0..300 {
+        use rustix::fs::{Mode, OFlags, openat};
+        dir = File::from(
+            openat(&dir, "a", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn a_claimed_output_moves_to_another_file_system() {
+    use std::os::unix::fs::MetadataExt;
+    let root = store_root();
+    let device = fs::metadata(root.path()).unwrap().dev();
+    let Some(elsewhere) = ["/dev/shm", "/tmp", "/var/tmp"]
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(std::env::var_os("HOME").map(PathBuf::from))
+        .find(|path| fs::metadata(path).is_ok_and(|meta| meta.is_dir() && meta.dev() != device))
+    else {
+        eprintln!("no other file system to move to");
+        return;
+    };
+    let target = tempfile::tempdir_in(elsewhere).unwrap();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    sealed_output(&claim.path());
+    let out = target.path().join("out");
+    claim.move_out(&out).unwrap();
+    assert!(store.path().join(name()).symlink_metadata().is_err());
+    assert!(!marker(root.path()).exists());
+    check_sealed_output(&out);
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(out.join("lib/sealed"), fs::Permissions::from_mode(0o700)).unwrap();
+}

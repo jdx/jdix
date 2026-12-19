@@ -506,12 +506,18 @@ fn same(opened: &impl AsFd, stat: &rustix::fs::Stat) -> io::Result<()> {
     Ok(())
 }
 
-/// Set the mode of the directory at `name` in `dir`, which `stat` found
-/// there, even one a build sealed with mode `0000`. A link is never
+/// Set the mode of the directory or file at `name` in `dir`, which `stat`
+/// found there, even one a build sealed with mode `0000`. A link is never
 /// followed, and a different entry at the name by now is refused, so the
 /// change never reaches outside the claimed tree.
 fn set_mode(dir: &File, name: &CStr, stat: &rustix::fs::Stat, mode: Mode) -> io::Result<()> {
-    match open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()) {
+    // A file opens without blocking, whatever may be swapped in for it.
+    let kind = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+        OFlags::DIRECTORY
+    } else {
+        OFlags::NONBLOCK
+    };
+    match open_at(dir, name, OFlags::RDONLY | kind, Mode::empty()) {
         Ok(opened) => {
             same(&opened, stat)?;
             return rustix::fs::fchmod(&opened, mode).map_err(errno);
@@ -525,7 +531,7 @@ fn set_mode(dir: &File, name: &CStr, stat: &rustix::fs::Stat, mode: Mode) -> io:
         use std::os::fd::AsRawFd;
         // A path descriptor needs no access to the directory. fchmod
         // refuses one, but its /proc link names exactly that directory.
-        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC | (kind & OFlags::DIRECTORY);
         let entry = rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(errno)?;
         same(&entry, stat)?;
         let link = format!("/proc/self/fd/{}", entry.as_raw_fd());
@@ -628,6 +634,134 @@ fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
     rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(errno)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Make [Claim::move_out] copy, as across file systems.
+    pub(crate) static FORCE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A directory below a copy's top, by its names from the top, each with the
+/// stat of the directory first found there.
+type Below = Vec<(CString, rustix::fs::Stat)>;
+
+/// Open the directory `path` below `top`, one no-follow step at a time,
+/// checking each step is the directory first found there.
+fn walk(top: &File, path: &Below) -> io::Result<File> {
+    let mut dir: Option<File> = None;
+    for (name, stat) in path {
+        let next = open_at(
+            dir.as_ref().unwrap_or(top),
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )?;
+        same(&next, stat)?;
+        dir = Some(next);
+    }
+    match dir {
+        Some(dir) => Ok(dir),
+        None => top.try_clone(),
+    }
+}
+
+/// Copy the tree at `name` in `from` to a new `to_name` in `to`, with the
+/// same modes. Directories and files a build sealed are opened up in the
+/// source as needed. Links are copied, never followed. A directory is
+/// reached again from the top for each one copied rather than held open,
+/// so a tree of any depth is copied with a few descriptors open at once.
+fn copy_tree_at(from: &File, name: &CStr, to: &File, to_name: &CStr) -> io::Result<()> {
+    let stat = rustix::fs::statat(from, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return copy_entry(from, name, &stat, to, to_name, &mut Vec::new());
+    }
+    let source = open_unsealed(from, name, &stat)?;
+    rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
+    let target = open_at(
+        to,
+        to_name,
+        OFlags::RDONLY | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?;
+    // Each directory still to copy, below the source and the target.
+    let mut pending: Vec<(Below, Below)> = vec![(Vec::new(), Vec::new())];
+    let mut modes: Vec<(Below, Mode)> = Vec::new();
+    while let Some((path, made)) = pending.pop() {
+        let from = walk(&source, &path)?;
+        let to = walk(&target, &made)?;
+        let mut dirs = Vec::new();
+        for entry in names(&from)? {
+            let entry = c_name(&entry)?;
+            let stat =
+                rustix::fs::statat(&from, &entry, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+            copy_entry(&from, &entry, &stat, &to, &entry, &mut dirs)?;
+        }
+        to.sync_all()?;
+        for (entry, stat, made_id) in dirs {
+            let mut sub = path.clone();
+            sub.push((entry.clone(), stat));
+            let mut sub_made = made.clone();
+            sub_made.push((entry, made_id));
+            modes.push((sub_made.clone(), mode_of(&stat)));
+            pending.push((sub, sub_made));
+        }
+    }
+    // Deepest first, so each parent can still be searched.
+    modes.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+    for (path, mode) in modes {
+        rustix::fs::fchmod(walk(&target, &path)?, mode).map_err(errno)?;
+    }
+    rustix::fs::fchmod(&target, mode_of(&stat)).map_err(errno)?;
+    target.sync_all()
+}
+
+/// Copy the file or link at `name` in `from`, which `stat` found there, to
+/// a new `to_name` in `to`. A directory is only made, empty and this
+/// user's, and added to `dirs` with its stat and the new one's,
+/// to be filled later. Anything else fails with InvalidData.
+fn copy_entry(
+    from: &File,
+    name: &CStr,
+    stat: &rustix::fs::Stat,
+    to: &File,
+    to_name: &CStr,
+    dirs: &mut Vec<(CString, rustix::fs::Stat, rustix::fs::Stat)>,
+) -> io::Result<()> {
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => {
+            // Searched and read when it is copied.
+            set_mode(from, name, stat, mode_of(stat) | Mode::RWXU)?;
+            rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
+            let made = rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+            dirs.push((name.to_owned(), *stat, made));
+            Ok(())
+        }
+        FileType::RegularFile => {
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+            let mut source = match open_at(from, name, flags, Mode::empty()) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    set_mode(from, name, stat, mode_of(stat) | Mode::RUSR)?;
+                    open_at(from, name, flags, Mode::empty())?
+                }
+                Err(error) => return Err(error),
+            };
+            same(&source, stat)?;
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+            let mut target = open_at(to, to_name, flags, Mode::RUSR | Mode::WUSR)?;
+            io::copy(&mut source, &mut target)?;
+            rustix::fs::fchmod(&target, mode_of(stat)).map_err(errno)?;
+            target.sync_all()
+        }
+        FileType::Symlink => {
+            let link = rustix::fs::readlinkat(from, name, Vec::new()).map_err(errno)?;
+            rustix::fs::symlinkat(&link, to, to_name).map_err(errno)
+        }
+        _ => Err(invalid(
+            "a claimed tree holds something other than a directory, file or link",
+        )),
+    }
+}
+
 impl Claim {
     /// The claimed path, `<store>/<name>`.
     pub fn path(&self) -> PathBuf {
@@ -662,10 +796,11 @@ impl Claim {
     /// in. Otherwise something else may be at the path, so nothing is
     /// moved and this fails with InvalidData.
     ///
-    /// `to` must not exist, and must be on the store's file system: across
-    /// file systems this fails with CrossesDevices. On any failure before
-    /// the move the claim is kept, so the caller can still copy the output
-    /// out and then release it. After success the claim is finished, and
+    /// `to` must not exist. Across file systems the output is copied to a
+    /// new name beside `to` under the same lock and checks, renamed into
+    /// place, and then removed from the store. Sealed directories and files
+    /// are opened up in the source as they are copied, and the copy keeps
+    /// their modes. On any failure before the move the claim is kept. After success the claim is finished, and
     /// dropping it does nothing. Make sure nothing still writes at the path
     /// first. This waits for installations into the store to finish, so
     /// never call it while this process holds a lock on the same store.
@@ -722,11 +857,25 @@ impl Claim {
         }
         let moved =
             rustix::fs::renameat_with(&store_lock.0, &c, &parent, name, RenameFlags::NOREPLACE);
+        #[cfg(test)]
+        let moved = match moved {
+            Ok(()) if FORCE_COPY.get() => {
+                rustix::fs::renameat_with(&parent, name, &store_lock.0, &c, RenameFlags::NOREPLACE)
+                    .map_err(errno)?;
+                Err(rustix::io::Errno::XDEV)
+            }
+            moved => moved,
+        };
         if sealed {
             let _ = match moved {
                 Ok(()) => set_mode(&parent, &c_name(name.as_bytes())?, &stat, mode_of(&stat)),
                 Err(_) => set_mode(&store_lock.0, &c, &stat, mode_of(&stat)),
             };
+        }
+        if moved == Err(rustix::io::Errno::XDEV) {
+            // Across file systems: copied, still under the exclusive store
+            // lock and after the checks above, then removed here.
+            return self.copy_out(&store_lock, &c, &parent, name, to);
         }
         moved.map_err(|error| {
             io::Error::new(
@@ -744,6 +893,67 @@ impl Claim {
         // marker for a sweep, over a name that is empty now.
         let marker = StoreLock(self.marker.take().expect("checked above"));
         retire(&marker.0, &self.claims, &c, true)
+    }
+
+    /// Finish [Claim::move_out] across file systems, under the exclusive
+    /// store lock `store_lock` it took: copy the output to a new name
+    /// beside `to` in `parent`, rename that into place, never over
+    /// anything, then remove the output and retire the marker. On a failure
+    /// before the rename the copy is removed and the claim kept. A crash
+    /// during the copy can leave it beside `to`.
+    fn copy_out(
+        &mut self,
+        store_lock: &StoreLock,
+        c: &CStr,
+        parent: &File,
+        name: &OsStr,
+        to: &Path,
+    ) -> io::Result<()> {
+        let path = self.path();
+        let context = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot copy {} to {}: {error}",
+                    path.display(),
+                    to.display()
+                ),
+            )
+        };
+        match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err(context(io::ErrorKind::AlreadyExists.into())),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(context(errno(error))),
+        }
+        let mut copy = None;
+        for n in 0..1000 {
+            let tmp = c_name(format!(".mise-pkg-copy-{}-{n}", std::process::id()).as_bytes())?;
+            match rustix::fs::statat(parent, &tmp, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => continue,
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => return Err(context(errno(error))),
+            }
+            if let Err(error) = copy_tree_at(&store_lock.0, c, parent, &tmp) {
+                let _ = remove_tree_at(parent, &tmp);
+                return Err(context(error));
+            }
+            copy = Some(tmp);
+            break;
+        }
+        let copy = copy.ok_or_else(|| context(io::ErrorKind::AlreadyExists.into()))?;
+        if let Err(error) =
+            rustix::fs::renameat_with(parent, &copy, parent, name, RenameFlags::NOREPLACE)
+        {
+            let _ = remove_tree_at(parent, &copy);
+            return Err(context(errno(error)));
+        }
+        parent.sync_all()?;
+        // From here the output is out. A failure leaves the claim, and a
+        // later sweep removes what is left at the path.
+        remove_tree_at(&store_lock.0, c)?;
+        store_lock.0.sync_all()?;
+        let marker = StoreLock(self.marker.take().expect("checked by move_out"));
+        retire(&marker.0, &self.claims, c, true)
     }
 
     /// Whether the claim still covers its name, under the store lock
