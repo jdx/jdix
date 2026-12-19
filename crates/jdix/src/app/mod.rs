@@ -174,6 +174,11 @@ impl Context {
         let trust = nix_config::Trust {
             accept: self.config.accept_flake_config,
             refuse: self.config.refuse_flake_config,
+            conf_prompts: [
+                self.config.bash_prompt_prefix.is_some(),
+                self.config.bash_prompt.is_some(),
+                self.config.bash_prompt_suffix.is_some(),
+            ],
         };
         Ok(realise::Session::new(
             settings,
