@@ -1,7 +1,8 @@
 //! Run only a signed Go toolchain to produce a pinned vendor directory.
 
 use super::CachedProgram;
-use crate::derivation::{host_system, store::private_dir, store::store_name, supplied_nar_hash};
+use crate::derivation::store::{private_dir, store_dir, store_name};
+use crate::derivation::{host_system, supplied_nar_hash};
 use crate::{BuildError, GoProxyInput, LocalFlake, SandboxError, check_sandbox, sandbox};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::source::nar_from_directory;
@@ -103,7 +104,8 @@ impl LocalFlake {
             return Err(BuildError::Invalid("invalid Go vendor limits".into()));
         }
         let (store, work) = directories;
-        private_dir(store)?;
+        // A private store, or the system store.
+        store_dir(store)?;
         private_dir(work)?;
         let VendorRecipe {
             source,

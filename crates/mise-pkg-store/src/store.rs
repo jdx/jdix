@@ -99,9 +99,10 @@ fn install_recursive_nar(
     {
         return Err(invalid("source NAR does not match its store path"));
     }
-    crate::system::guard(store)?;
+    // The system store keeps links verbatim, as at their original paths.
+    let verbatim = crate::system::guard(store)?;
     if store.canonicalize()?.as_os_str() != store.as_os_str() {
-        return Err(invalid("expected a canonical private store"));
+        return Err(invalid("expected a canonical store directory"));
     }
     let _activity = private_dir(store)?;
     let path = store.join(basename);
@@ -109,7 +110,7 @@ fn install_recursive_nar(
     let links = nar::Links {
         store,
         dependencies: HashSet::new(),
-        verbatim: false,
+        verbatim,
     };
     let expected = (nar.len() as u64, nar_hash.as_str());
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
@@ -147,6 +148,11 @@ pub(crate) fn import_verbatim<R: Read>(
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), open)?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
+        // An earlier publication may have left this rename to a later sync.
+        let dir = File::open(store)?;
+        if batched_sync(&dir)? {
+            sync_store(&dir)?;
+        }
     }
     Ok(path)
 }

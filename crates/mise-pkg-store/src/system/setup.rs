@@ -401,7 +401,7 @@ pub struct Volume {
     pub device: String,
     pub mount_point: Option<String>,
     pub ownership: bool,
-    /// `mdutil -s` reports indexing disabled at the mount point.
+    /// `mdutil -s` does not report indexing enabled at the mount point.
     pub indexing_off: bool,
 }
 
@@ -487,12 +487,21 @@ impl MacHost {
             }
             _ => None,
         };
-        let filevault = Command::new("/usr/bin/fdesetup")
+        // Only a definite answer counts: an unknown state is not "off".
+        let output = Command::new("/usr/bin/fdesetup")
             .arg("isactive")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .output()
-            .is_ok_and(|output| output.stdout.trim_ascii() == b"true");
+            .output()?;
+        let filevault = match output.stdout.trim_ascii() {
+            b"true" => true,
+            b"false" => false,
+            _ => {
+                return Err(io::Error::other(
+                    "cannot tell whether FileVault is on: `fdesetup isactive` gave no answer",
+                ));
+            }
+        };
         Ok(Self {
             container,
             filevault,
@@ -504,7 +513,9 @@ impl MacHost {
     }
 }
 
-/// Whether `mdutil -s` reports Spotlight indexing off for a mount point.
+/// Whether Spotlight indexing is off for a mount point: `mdutil -s` does
+/// not report it enabled. With Spotlight off for the whole machine, it
+/// reports an unknown state, even after `mdutil -i off`.
 #[cfg(target_os = "macos")]
 fn indexing_off(mount_point: &str) -> bool {
     Command::new("/usr/bin/mdutil")
@@ -514,7 +525,7 @@ fn indexing_off(mount_point: &str) -> bool {
         .output()
         .is_ok_and(|output| {
             output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("Indexing disabled")
+                && !String::from_utf8_lossy(&output.stdout).contains("Indexing enabled")
         })
 }
 
@@ -609,6 +620,7 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
             reason: "set it up for a regular user, not root".into(),
         });
     }
+    real_nix(host)?;
     // Never adopt someone else's marker or store.
     // A marker with the wrong mode is fine: its own step fixes that.
     if host.exists(MARKER) {
@@ -728,6 +740,12 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
             reason: "another entry mounts a volume at /nix".into(),
         });
     }
+    if mac.synthetic.as_deref().is_some_and(links_nix) {
+        return Err(Refusal::NotOurs {
+            path: SYNTHETIC.into(),
+            reason: "it makes /nix a link to somewhere else".into(),
+        });
+    }
     let synthetic = match mac.synthetic.as_deref() {
         Some(text) if !text.is_empty() && !text.ends_with('\n') => "\nnix\n",
         _ => "nix\n",
@@ -746,17 +764,18 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
          to finish",
     );
     plan.steps.extend([
+        // First, so that it attributes every later change to mise-pkg.
+        Step::new(
+            "mount the volume at /nix at boot, hidden from the Finder",
+            RootCommand::new("/usr/bin/tee", &["-a", FSTAB]).with_stdin(fstab),
+            Check::FstabLine(true),
+        ),
         Step::new(
             "ask macOS for an empty /nix mount point",
             RootCommand::new("/usr/bin/tee", &["-a", SYNTHETIC]).with_stdin(synthetic),
             Check::SyntheticNamesNix(true),
         ),
         stitch,
-        Step::new(
-            "mount the volume at /nix at boot, hidden from the Finder",
-            RootCommand::new("/usr/bin/tee", &["-a", FSTAB]).with_stdin(fstab),
-            Check::FstabLine(true),
-        ),
         Step::new(
             format!(
                 "add the APFS volume {VOLUME} to {} and mount it at /nix",
@@ -822,12 +841,13 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
 }
 
 fn teardown(host: &Host) -> Result<Plan, Refusal> {
-    // Only a marker for this user, or no marker, lets teardown delete.
-    if host.exists(MARKER)
-        && let Err(refusal @ (Refusal::Foreign { .. } | Refusal::NotOurs { .. })) =
-            check_marker(&host.at(MARKER), host.uid)
-    {
-        return Err(refusal);
+    real_nix(host)?;
+    // Teardown deletes only what setup's evidence attributes to mise-pkg:
+    // a valid marker for this user, or on macOS the fstab entry, which
+    // setup writes before anything else and teardown removes last.
+    let marked = host.exists(MARKER);
+    if marked {
+        check_marker(&host.at(MARKER), host.uid)?;
     }
     let mut plan = Plan {
         action: Action::Teardown,
@@ -842,10 +862,16 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                     reason: format!("the volume {name} is mounted there"),
                 });
             }
-            // The synthetic entry is ours only next to our volume or entry.
-            let attributable = mac.volume.is_some()
-                || mac.fstab.as_deref().is_some_and(has_fstab_line)
-                || host.exists(MARKER);
+            let attributable = marked || mac.fstab.as_deref().is_some_and(has_fstab_line);
+            if mac.volume.is_some() && !attributable {
+                return Err(Refusal::NotOurs {
+                    path: "/nix".into(),
+                    reason: format!(
+                        "the volume {VOLUME} has neither the fstab entry nor the marker \
+                         that setup writes"
+                    ),
+                });
+            }
             plan.steps.push(Step::new(
                 format!("delete the APFS volume {VOLUME} and every object in it"),
                 RootCommand::new(DISKUTIL, &["apfs", "deleteVolume", VOLUME]),
@@ -879,11 +905,15 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
             ));
         }
         None => {
-            if host.exists(STORE) && !host.exists(MARKER) {
-                return Err(Refusal::NotOurs {
-                    path: STORE.into(),
-                    reason: "no marker shows that mise-pkg set it up".into(),
-                });
+            if !marked {
+                if host.exists(STORE) {
+                    return Err(Refusal::NotOurs {
+                        path: STORE.into(),
+                        reason: "no marker shows that mise-pkg set it up".into(),
+                    });
+                }
+                // Nothing here is attributable to mise-pkg.
+                return Ok(plan);
             }
             plan.steps.extend([
                 Step::new(
@@ -908,15 +938,26 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
     Ok(plan)
 }
 
-/// Whether synthetic.conf creates `/nix`, as a directory or a link.
+/// Whether synthetic.conf creates `/nix` as an empty directory.
 fn names_nix(text: &str) -> bool {
+    text.lines().any(|line| line.trim_end() == "nix")
+}
+
+/// Whether synthetic.conf makes `/nix` a link to somewhere else.
+fn links_nix(text: &str) -> bool {
     text.lines()
-        .filter(|line| !line.starts_with('#'))
-        .any(|line| {
-            line.split('\t')
-                .next()
-                .is_some_and(|name| name.trim() == "nix")
-        })
+        .any(|line| line.split('\t').next() == Some("nix") && line.trim_end() != "nix")
+}
+
+/// Refuse a `/nix` that is a link or a file: every step works through it.
+fn real_nix(host: &Host) -> Result<(), Refusal> {
+    match host.at("/nix").symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => Err(Refusal::Unsafe {
+            path: "/nix".into(),
+            reason: "expected a directory, not a link or file".into(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn has_fstab_line(text: &str) -> bool {

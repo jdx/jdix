@@ -93,11 +93,15 @@ fn refuses_a_store_set_up_for_another_user() {
 fn refuses_a_store_others_can_reach_or_a_linked_one() {
     let root = store_root();
     let store = root.path().join("nix/store");
-    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(matches!(
-        SystemStore::open_in(root.path()),
-        Err(Refusal::Unsafe { .. })
-    ));
+    // Others can reach it, or its owner cannot add objects.
+    for mode in [0o755, 0o500] {
+        fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(matches!(
+            SystemStore::open_in(root.path()),
+            Err(Refusal::Unsafe { .. })
+        ));
+    }
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
     fs::remove_dir(&store).unwrap();
     let elsewhere = root.path().join("elsewhere");
     fs::DirBuilder::new()
@@ -405,9 +409,9 @@ fn plans_a_macos_setup_on_its_own_volume() {
     assert_eq!(
         commands(&plan),
         [
+            "/usr/bin/tee -a /etc/fstab <<< 'LABEL=mise-pkg-nix /nix apfs rw,nobrowse'",
             "/usr/bin/tee -a /etc/synthetic.conf <<< $'\\nnix'",
             "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util -t",
-            "/usr/bin/tee -a /etc/fstab <<< 'LABEL=mise-pkg-nix /nix apfs rw,nobrowse'",
             "/usr/sbin/diskutil apfs addVolume disk3 'Case-sensitive APFS' mise-pkg-nix -mountpoint /nix",
             "/usr/sbin/diskutil mount -mountPoint /nix mise-pkg-nix",
             "/usr/sbin/diskutil enableOwnership /nix",
@@ -434,18 +438,19 @@ fn macos_setup_asks_for_a_reboot_when_it_cannot_create_nix() {
         root.path(),
         MacHost {
             synthetic: Some("nix\n".into()),
+            fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
             ..clean_mac()
         },
     );
     let plan = plan_for(Action::Setup, &host).unwrap();
-    assert!(plan.steps[0].done);
+    assert!(plan.steps[0].done && plan.steps[1].done);
     let Status::Partial { reboot, .. } = status_for(&host) else {
         panic!("{:?}", status_for(&host));
     };
     assert!(reboot);
     let mut runner = NoEffect(Vec::new());
     let error = plan.run_with(&mut runner, || Ok(host.clone())).unwrap_err();
-    assert_eq!(error.number, 2);
+    assert_eq!(error.number, 3);
     assert!(error.reason.contains("Reboot"), "{error}");
     assert_eq!(
         runner.0,
@@ -907,7 +912,7 @@ fn macos_setup_and_teardown_run_to_completion() {
     // Without a reboot, setup stops once synthetic.conf names /nix.
     let setup = plan_for(Action::Setup, &host.borrow()).unwrap();
     let error = setup.run_with(&mut runner, probe).unwrap_err();
-    assert_eq!(error.number, 2);
+    assert_eq!(error.number, 3);
     let Status::Partial { reboot, .. } = status_for(&host.borrow()) else {
         panic!();
     };
@@ -915,7 +920,7 @@ fn macos_setup_and_teardown_run_to_completion() {
     // After the reboot, running it again finishes.
     runner.stitches = true;
     let setup = plan_for(Action::Setup, &host.borrow()).unwrap();
-    assert!(setup.steps[0].done);
+    assert!(setup.steps[1].done);
     setup.run_with(&mut runner, probe).unwrap();
     assert!(status_for(&host.borrow()).is_healthy());
     assert!(plan_for(Action::Setup, &host.borrow()).unwrap().is_done());
@@ -932,4 +937,42 @@ fn macos_setup_and_teardown_run_to_completion() {
     assert_eq!(mac.synthetic.as_deref(), Some("opt\tUsers/me/opt\n"));
     assert_eq!(mac.fstab.as_deref(), Some(""));
     assert!(mac.volume.is_none());
+}
+
+#[test]
+fn refuses_what_teardown_cannot_attribute() {
+    let root = tempfile::tempdir().unwrap();
+    // A volume with mise-pkg's name but none of setup's evidence.
+    let volume = mac(
+        root.path(),
+        MacHost {
+            volume: Some(Volume::default()),
+            ..clean_mac()
+        },
+    );
+    let error = plan_for(Action::Teardown, &volume).unwrap_err();
+    assert!(matches!(error, Refusal::NotOurs { .. }), "{error:?}");
+    // An empty /nix that setup did not mark is left alone.
+    fs::create_dir(root.path().join("nix")).unwrap();
+    let plan = plan_for(Action::Teardown, &linux(root.path())).unwrap();
+    assert!(plan.steps.is_empty());
+    // A /nix that is a link is refused either way.
+    fs::remove_dir(root.path().join("nix")).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), root.path().join("nix")).unwrap();
+    for action in [Action::Setup, Action::Teardown] {
+        let error = plan_for(action, &linux(root.path())).unwrap_err();
+        assert!(matches!(error, Refusal::Unsafe { .. }), "{error:?}");
+    }
+    // So is a synthetic.conf that makes /nix a link.
+    let clean = tempfile::tempdir().unwrap();
+    let linked = mac(
+        clean.path(),
+        MacHost {
+            synthetic: Some("nix\tUsers/me/nix\n".into()),
+            ..clean_mac()
+        },
+    );
+    let error = plan_for(Action::Setup, &linked).unwrap_err();
+    assert!(error.to_string().contains("link"), "{error}");
 }

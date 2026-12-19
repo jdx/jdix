@@ -49,8 +49,11 @@ Rootless relocation stays the default: it needs no root, daemon or `/nix`.
 A user who prefers speed can instead give mise-pkg a `/nix/store` of their
 own. Objects then install and run at their original store paths, with no
 relocation, no rewritten bytes and no re-signed Mach-O binaries. It is a
-single-user store with no daemon, and nothing selects it on its own: a
-caller opts in by passing `/nix/store` as the store directory.
+single-user store with no daemon, and nothing selects it on its own. A
+caller opts in explicitly: package installs call
+`mise_pkg::nix::install_in_system_store` instead of `install`, which still
+refuses `/nix`, and `ClosurePlan` and the other build APIs take `/nix/store`
+as their store directory.
 
 - `mise_pkg::nix::install_in_system_store` installs a catalog output and its
   closure verbatim, verified against the signed NAR hashes.
@@ -63,7 +66,11 @@ caller opts in by passing `/nix/store` as the store directory.
   inputs at their original paths. macOS builds still run in a relocated
   copy of their inputs under Seatbelt, and their outputs are restored to
   their original paths before publication.
-- GC, links and leases use the same registry as in a private store.
+- Links, leases and GC planning use the same registry as in a private store.
+  Offline reclaim authenticates every store entry from its recorded signed
+  narinfo, so it stops, deleting nothing, once the store holds an entry
+  without one, such as a local build output. `Registry::install` does not
+  install into the system store yet.
 
 `mise_pkg_store::system::SystemStore::open` accepts `/nix/store` only if
 mise-pkg set it up for the current user: a real directory owned by the user
@@ -100,12 +107,14 @@ Without a terminal to ask on, setup and teardown refuse unless given
 On Linux, setup creates `/nix` owned by root, the marker, and `/nix/store`
 owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
 
-1. adds `nix` to `/etc/synthetic.conf` (see `man synthetic.conf`) and runs
+1. adds `LABEL=mise-pkg-nix /nix apfs rw,nobrowse` to `/etc/fstab`, so the
+   volume mounts at `/nix` at boot and stays hidden from the Finder. This
+   entry comes first and goes last, so it attributes every other change to
+   mise-pkg;
+2. adds `nix` to `/etc/synthetic.conf` (see `man synthetic.conf`) and runs
    `apfs.util -t` to create the `/nix` mount point. If macOS cannot create it
    without a reboot, setup stops there and asks for one, and running it
    again afterwards finishes;
-2. adds `LABEL=mise-pkg-nix /nix apfs rw,nobrowse` to `/etc/fstab`, so the
-   volume mounts at `/nix` at boot and stays hidden from the Finder;
 3. adds the case-sensitive APFS volume `mise-pkg-nix` to the boot volume's
    container, mounts it at `/nix`, and enables ownership on it;
 4. turns off Spotlight indexing with `mdutil -i off` and
@@ -113,8 +122,9 @@ owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
 5. makes `/nix` root's, writes the marker and creates `/nix/store` for the
    user.
 
-Teardown deletes the `mise-pkg-nix` volume, removes the fstab entry and the
-`nix` line from `/etc/synthetic.conf` and leaves other entries alone. The
+Teardown deletes only what that entry or the marker attributes to mise-pkg:
+the `mise-pkg-nix` volume, the `nix` line in `/etc/synthetic.conf` and then
+the fstab entry, leaving other entries alone. The
 empty `/nix` mount point disappears at the next reboot. With FileVault on,
 setup refuses: an unencrypted volume would sit outside FileVault's
 protection, and an encrypted one needs an unlock at every boot that

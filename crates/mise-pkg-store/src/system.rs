@@ -105,6 +105,7 @@ impl From<Refusal> for io::Error {
 #[derive(Debug, Clone)]
 pub struct SystemStore {
     root: PathBuf,
+    user: u32,
 }
 
 impl SystemStore {
@@ -149,17 +150,16 @@ impl SystemStore {
                 user,
             });
         }
-        if meta.mode() & 0o077 != 0 {
+        // Its owner must be able to add objects, and no one else reach them.
+        if meta.mode() & 0o777 != 0o700 {
             return Err(Refusal::Unsafe {
                 path: store,
-                reason: format!(
-                    "mode {:o} grants access to other users",
-                    meta.mode() & 0o777
-                ),
+                reason: format!("mode {:o}, expected 700", meta.mode() & 0o777),
             });
         }
         Ok(Self {
             root: root.to_owned(),
+            user,
         })
     }
 
@@ -182,6 +182,8 @@ impl SystemStore {
         nar_hash: &str,
         nar: impl io::Read,
     ) -> io::Result<PathBuf> {
+        // The store may have changed since it was opened.
+        Self::open_for(&self.root, self.user)?;
         crate::store::import_verbatim(&self.path(), store_path, (nar_size, nar_hash), nar)
     }
 }
@@ -197,6 +199,21 @@ pub fn is_system_store(path: &Path) -> bool {
 /// outside `/nix` passes untouched, as before.
 pub(crate) fn guard(store: &Path) -> io::Result<bool> {
     if !store.starts_with("/nix") {
+        // Another spelling of /nix, as on a case-insensitive file system,
+        // or a link to it, would skip these checks.
+        if let Ok(nix) = fs::metadata("/nix")
+            && store.ancestors().any(|dir| {
+                fs::metadata(dir).is_ok_and(|m| m.dev() == nix.dev() && m.ino() == nix.ino())
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is /nix under another name. Use {STORE} itself",
+                    store.display()
+                ),
+            ));
+        }
         return Ok(false);
     }
     if !is_system_store(store) {

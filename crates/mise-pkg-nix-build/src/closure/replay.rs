@@ -1231,6 +1231,13 @@ impl LocalBuildReceipt {
             }
             (plan.runtime_closure()?, Vec::new())
         };
+        // As in a cold realization, local outputs join the system store
+        // at their original paths, checked against their recorded hashes.
+        let objects = if plan.system {
+            super::system::publish(objects)?
+        } else {
+            objects
+        };
         let result = Realization {
             closure: objects,
             cached: plan.cached.clone(),

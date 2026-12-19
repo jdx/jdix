@@ -1139,8 +1139,12 @@ def realize_locked(data, binary, row, project, rev, last_modified, out, result, 
             try:
                 # Rust's temporary directory falls back to /tmp, which is
                 # short enough for relocated prefixes on macOS too.
+                env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
+                # The opt-in system store mode, see develop_local.rs.
+                if "REAL_FLAKES_SYSTEM_STORE" in os.environ:
+                    env["REAL_FLAKES_SYSTEM_STORE"] = os.environ["REAL_FLAKES_SYSTEM_STORE"]
                 rc = run_limited([*time_command(time_file), *cmd], REALIZE_TIMEOUT, 10, stdout=so, stderr=se,
-                                 env={"PATH": "/usr/bin:/bin", "HOME": str(work)})
+                                 env=env)
             except OSError as error:
                 rc = str(error)
             _, peak = read_time(time_file)
