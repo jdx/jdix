@@ -1757,3 +1757,43 @@ fn the_volume_record_goes_on_its_own_line() {
         format!("{FSTAB_LINE}\nUUID=1 /other apfs rw\n{VOLUME_RECORD}{VOLUME_UUID}\n")
     );
 }
+
+#[test]
+fn the_daemon_plist_is_valid_xml_for_its_command() {
+    let plist = super::setup::daemon_plist(UUID);
+    let command = super::setup::unlock_command(UUID);
+    assert!(command.contains("&&"));
+    // Every `&` in the plist starts an entity.
+    for (at, _) in plist.match_indices('&') {
+        let rest = &plist[at..];
+        assert!(
+            ["&amp;", "&lt;", "&gt;"]
+                .iter()
+                .any(|e| rest.starts_with(e)),
+            "{rest}"
+        );
+    }
+    let escaped = command
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    assert!(plist.contains(&format!("<string>{escaped}</string>")));
+    // Where plutil exists, it reads the command back exactly.
+    if Path::new("/usr/bin/plutil").exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.plist");
+        fs::write(&path, &plist).unwrap();
+        let lint = std::process::Command::new("/usr/bin/plutil")
+            .arg("-lint")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(lint.success());
+        let read = std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", "ProgramArguments.2", "raw"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(read.stdout).unwrap().trim_end(), command);
+    }
+}

@@ -1467,8 +1467,15 @@ pub(super) fn daemon_plist(uuid: &str) -> String {
 </dict>
 </plist>
 "#,
-        unlock_command(uuid)
+        xml_escape(&unlock_command(uuid))
     )
+}
+
+/// The command as XML text: plist strings take `&`, `<` and `>` escaped.
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// What the unlock daemon runs or reads. Root alone must be able to change
