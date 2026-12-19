@@ -1,6 +1,7 @@
 //! A bounded-descriptor lower tree for large development snapshots.
 //! Only Bubblewrap's private tmpfs upper layer receives command writes.
 
+use crate::flock::Held;
 use crate::sandbox::snapshot_links as links;
 
 use super::{BuildError, Command, Entry, LargeSource};
@@ -88,7 +89,7 @@ fn fits(needed: u64, free: u64, total: u64) -> bool {
 // measuring availability and keep it locked until their copy is accounted
 // for by tmpfs. Cleanup can only increase available space. Never hold this
 // lock during a command or remove the coordination directory on exit.
-fn lock_area(area: &Path, device: u64, uid: u32) -> io::Result<File> {
+fn lock_area(area: &Path, device: u64, uid: u32) -> io::Result<Held<File>> {
     match fs::DirBuilder::new().mode(0o700).create(area) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -107,6 +108,7 @@ fn lock_area(area: &Path, device: u64, uid: u32) -> io::Result<File> {
     rustix::io::retry_on_intr(|| {
         rustix::fs::flock(&directory, rustix::fs::FlockOperation::LockExclusive)
     })?;
+    let directory = Held::new(directory);
     let current = fs::symlink_metadata(area)?;
     if current.dev() != device || current.ino() != metadata.ino() {
         return Err(io::Error::other("snapshot staging directory changed"));
@@ -230,6 +232,7 @@ mod tests {
         assert!(fits(40, 100, 100));
         drop(first);
         second.try_lock().unwrap();
+        second.unlock().unwrap();
         assert!(!fits(40, 60, 100));
         assert!(fits(10, 60, 100));
         assert!(!fits(1, 49, 100));
