@@ -602,3 +602,87 @@ fn build_directories_are_created_privately_or_refused() {
         "not a build directory of this user",
     );
 }
+
+/// A build whose executor was killed leaves its private store directory.
+/// The next build removes it only once no process of the old build can
+/// still run: the lock on the builder's standard input is free and its
+/// process group is empty.
+#[test]
+fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let json = multi(None);
+    let store = Path::new(MULTI_STORE);
+    let leave = || {
+        fs::DirBuilder::new().mode(0o700).create(store).unwrap();
+        rustix::fs::setxattr(
+            store,
+            super::MARKER,
+            super::VERSION,
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        fs::write(store.join("left"), "x").unwrap();
+    };
+    let group = |pid: u32| fs::write(store.join(super::BUILDER), format!("{pid}\n")).unwrap();
+    let refused = |result: Result<String, BuildError>| {
+        assert!(
+            matches!(&result, Err(BuildError::Invalid(message)) if message.contains("did not finish")),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(store.join("left")).unwrap(), "x");
+    };
+    let sleeper = |stdin: Stdio| {
+        Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(stdin)
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+
+    // Killed while staging its inputs: no builder started.
+    leave();
+    assert_eq!(build_multi(&json).unwrap().lines().count(), 5);
+    assert!(!store.exists());
+
+    // Killed while its builder runs and keeps the lock.
+    leave();
+    let mut builder = sleeper(super::alive(store).unwrap().into());
+    group(builder.id());
+    refused(build_multi(&json));
+    // A process of its group still runs without the lock.
+    builder.kill().unwrap();
+    builder.wait().unwrap();
+    let mut other = sleeper(Stdio::null());
+    group(other.id());
+    refused(build_multi(&json));
+    // Once every process exited, the next build recovers the directory.
+    other.kill().unwrap();
+    other.wait().unwrap();
+    build_multi(&json).unwrap();
+    assert!(!store.exists());
+
+    // Power loss: nothing runs, and the build directory is left too.
+    leave();
+    drop(super::alive(store).unwrap());
+    let mut gone = Command::new("/usr/bin/true")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    gone.wait().unwrap();
+    group(gone.id());
+    let top = build_top();
+    fs::DirBuilder::new().mode(0o700).create(&top).unwrap();
+    fs::write(Path::new(&top).join("work"), "x").unwrap();
+    build_multi(&json).unwrap();
+    assert!(!store.exists() && !Path::new(&top).exists());
+
+    // Unreadable process group: left as it is.
+    leave();
+    drop(super::alive(store).unwrap());
+    fs::write(store.join(super::BUILDER), "?\n").unwrap();
+    refused(build_multi(&json));
+}

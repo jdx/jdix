@@ -13,10 +13,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -46,6 +46,21 @@ const DONE: &str = ".done";
 /// The extended attribute that marks a private store directory as this
 /// executor's. Only a directory carrying it is ever emptied and reused.
 const MARKER: &str = "dev.mise-pkg.store";
+
+/// [MARKER]'s value. From version 2 on, the executor creates [ALIVE] right
+/// before it starts the builder, and [BUILDER] right after, so a stale
+/// directory shows whether its builder can still run. A directory of an
+/// earlier version is never recovered.
+const VERSION: &[u8] = b"2";
+
+/// The builder's standard input: an empty file the executor locks before
+/// starting it. The builder and every process that keeps the descriptor
+/// share that lock, so it stays held while any of them runs. It replaces
+/// `/dev/null`, as the sandbox closes every other inherited descriptor.
+const ALIVE: &str = ".alive";
+
+/// The builder's process group, written once it started.
+const BUILDER: &str = ".builder";
 
 impl StorePlan {
     pub(super) fn run(&self) -> Result<Built, BuildError> {
@@ -78,8 +93,10 @@ impl StorePlan {
     /// into place. Another build that finds it waits for the lock. A build
     /// removes its directory before unlocking it, so one still there once
     /// the lock is free was left by a build that did not finish, whose
-    /// processes may still be able to write to it: that fails the build, as
-    /// does anything else at the path.
+    /// processes may still be able to write to it. When it proves that none
+    /// of them can still run, see [stale], remove it and its build directory
+    /// and start again. Otherwise fail the build without touching them, as
+    /// for anything else at the path.
     fn reserve(&self) -> Result<(PathBuf, fs::File), BuildError> {
         let first = self.outputs.values().next();
         let name = first
@@ -93,8 +110,13 @@ impl StorePlan {
                 .prefix("mise-pkg-store-")
                 .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir_in("/tmp")?;
-            rustix::fs::setxattr(fresh.path(), MARKER, b"1", rustix::fs::XattrFlags::empty())
-                .map_err(io::Error::from)?;
+            rustix::fs::setxattr(
+                fresh.path(),
+                MARKER,
+                VERSION,
+                rustix::fs::XattrFlags::empty(),
+            )
+            .map_err(io::Error::from)?;
             let lock = fs::File::open(fresh.path())?;
             lock.lock()?;
             let cwd = rustix::fs::CWD;
@@ -136,11 +158,17 @@ impl StorePlan {
             other.lock()?;
             match store.symlink_metadata() {
                 Ok(now) if (now.dev(), now.ino()) == (found.dev(), found.ino()) => {
-                    return Err(Invalid(format!(
-                        "{} was left by a build that did not finish. Make sure none of its \
-                         processes still run, then remove it.",
-                        store.display()
-                    )));
+                    let physical = store.canonicalize()?;
+                    let build = physical
+                        .parent()
+                        .ok_or_else(|| Invalid("private store directory at the root".into()))?
+                        .join(self.build_name()?);
+                    if stale(&physical, &build, uid)? {
+                        remove_tree(&build)?;
+                        remove_tree(&physical)?;
+                        continue;
+                    }
+                    return Err(Invalid(left_behind(&store, &physical, &build)));
                 }
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -246,12 +274,19 @@ impl StorePlan {
         // process's stderr: LLVM tools fail when they cannot inspect their
         // output stream, and a log file outside the sandbox hides it.
         let (log, writer) = io::pipe()?;
+        let alive = alive(physical)?;
         sandboxed
-            .stdin(Stdio::null())
+            .stdin(alive.try_clone()?)
             .stdout(writer.try_clone()?)
             .stderr(writer)
             .process_group(0);
         let mut child = sandboxed.spawn().map_err(SandboxError::Launch)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(physical.join(BUILDER))?
+            .write_all(format!("{}\n", child.id()).as_bytes())?;
         // Close the parent's write ends so the log ends with the build.
         drop(sandboxed);
         let (finished, logged) = mpsc::channel();
@@ -301,7 +336,9 @@ impl StorePlan {
         for entry in fs::read_dir(physical)? {
             let name = entry?.file_name();
             let known = name.to_str().is_some_and(|name| {
-                name == DONE || outputs.contains(name) || self.closure.contains_key(name)
+                [DONE, ALIVE, BUILDER].contains(&name)
+                    || outputs.contains(name)
+                    || self.closure.contains_key(name)
             });
             if !known {
                 return Err(BuildError::Output(physical.join(name)));
@@ -351,6 +388,139 @@ impl StorePlan {
     }
 }
 
+/// Open a directory without following a link at its path.
+const DIRECTORY: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
+    .union(rustix::fs::OFlags::DIRECTORY)
+    .union(rustix::fs::OFlags::NOFOLLOW)
+    .union(rustix::fs::OFlags::CLOEXEC);
+
+/// Open `parent`, which must belong to root and be sticky or writable only
+/// by root, so that only the owner and root can rename or remove an entry
+/// there, as in `/private/tmp`.
+fn trusted_parent(parent: &Path) -> Result<rustix::fd::OwnedFd, BuildError> {
+    use rustix::fs::{Mode, fstat};
+    let dir = rustix::fs::open(parent, DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
+    let stat = fstat(&dir).map_err(io::Error::from)?;
+    let mode = stat.st_mode as u32;
+    if stat.st_uid != 0 || (mode & 0o022 != 0 && mode & 0o1000 == 0) {
+        return Err(Invalid(format!(
+            "{} must belong to root and be sticky or writable only by root",
+            parent.display()
+        )));
+    }
+    Ok(dir)
+}
+
+/// Create [ALIVE] in the private store directory and lock it, to become
+/// the builder's standard input.
+fn alive(physical: &Path) -> io::Result<fs::File> {
+    let path = physical.join(ALIVE);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&path)?;
+    // Nothing else has it open yet.
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
+}
+
+/// Whether the private store directory `physical`, which the caller has
+/// locked and found left by a build that did not finish, can be removed
+/// with its build directory `build`: no process of that build can still
+/// run, and both are this user's and private. The executor that held the
+/// lock is gone, but nothing stopped its builder, which could still write
+/// to the same paths in a new build. It cannot run if the build never got
+/// to start it, as [ALIVE] is missing in a directory of the current
+/// [VERSION]. Otherwise both must hold: [ALIVE] is no longer locked, so no
+/// process keeps the builder's standard input, and the process group in
+/// [BUILDER] is empty. A process that left the group and closed its
+/// standard input survives both, as it survives a build that finished; see
+/// the crate's README. Anything inconclusive leaves both in place.
+fn stale(physical: &Path, build: &Path, uid: u32) -> Result<bool, BuildError> {
+    use rustix::fs::{AtFlags, FileType, Mode, fstat, openat, statat};
+    let mut version = [0; 8];
+    match rustix::fs::lgetxattr(physical, MARKER, &mut version) {
+        Ok(len) if version[..len] == *VERSION => (),
+        _ => return Ok(false),
+    }
+    let entry = |name: &str| match physical.join(name).symlink_metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    match (entry(ALIVE)?, entry(BUILDER)?) {
+        (None, None) => (),
+        (Some(alive), Some(builder)) => {
+            let file = |meta: &fs::Metadata| meta.is_file() && meta.uid() == uid;
+            if !file(&alive) || !file(&builder) || builder.len() > 32 {
+                return Ok(false);
+            }
+            // Released by every process that kept the descriptor.
+            let lock = fs::File::open(physical.join(ALIVE))?;
+            if lock.try_lock().is_err() {
+                return Ok(false);
+            }
+            let text = fs::read_to_string(physical.join(BUILDER))?;
+            let Some(group) = text
+                .trim_end()
+                .parse::<i32>()
+                .ok()
+                .filter(|&pid| pid > 1)
+                .and_then(Pid::from_raw)
+            else {
+                return Ok(false);
+            };
+            // Only an empty group reports ESRCH. A group reused since, or
+            // one this user cannot signal, counts as running.
+            if rustix::process::test_kill_process_group(group) != Err(rustix::io::Errno::SRCH) {
+                return Ok(false);
+            }
+        }
+        _ => return Ok(false),
+    }
+    let name = build
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Invalid("build directory name".into()))?;
+    let parent = trusted_parent(build.parent().unwrap_or(Path::new("/")))?;
+    match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => return Ok(true),
+        Err(e) => return Err(io::Error::from(e).into()),
+        Ok(found) if FileType::from_raw_mode(found.st_mode as _) != FileType::Directory => {
+            return Ok(false);
+        }
+        Ok(_) => (),
+    }
+    let dir = openat(&parent, name, DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
+    let stat = fstat(&dir).map_err(io::Error::from)?;
+    Ok(stat.st_uid == uid && stat.st_mode as u32 & 0o077 == 0)
+}
+
+/// The error for a private store directory a build left behind that
+/// [stale] could not prove safe to remove.
+fn left_behind(store: &Path, physical: &Path, build: &Path) -> String {
+    let group = fs::read_to_string(physical.join(BUILDER))
+        .ok()
+        .and_then(|text| text.trim_end().parse::<u32>().ok());
+    let running = match group {
+        Some(group) => format!("`pgrep -lg {group}` and `pgrep -lf {}`", store.display()),
+        None => format!("`pgrep -lf {}`", store.display()),
+    };
+    format!(
+        "{} was left by a build that did not finish, and its builder may still run. Make \
+         sure none of its processes do ({running} list none), then remove it and its build \
+         directory: `chmod -R u+w {physical} {build}; rm -rf {physical} {build}`",
+        store.display(),
+        physical = physical.display(),
+        build = build.display(),
+    )
+}
+
 /// Create `name` in `parent` as a new directory of `uid`, mode 0700, and
 /// never adopt one that is already there. The builder and the cleanup use
 /// its path, so check through descriptors that nobody else can replace it:
@@ -360,18 +530,9 @@ impl StorePlan {
 /// with no access for anyone else. Nothing below it can then be swapped
 /// either.
 fn create_private(parent: &Path, name: &str, uid: u32) -> Result<(), BuildError> {
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, mkdirat, openat, statat};
+    use rustix::fs::{AtFlags, FileType, Mode, fstat, mkdirat, openat, statat};
     let path = parent.join(name);
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let dir = rustix::fs::open(parent, flags, Mode::empty()).map_err(io::Error::from)?;
-    let stat = fstat(&dir).map_err(io::Error::from)?;
-    let mode = stat.st_mode as u32;
-    if stat.st_uid != 0 || (mode & 0o022 != 0 && mode & 0o1000 == 0) {
-        return Err(Invalid(format!(
-            "{} must belong to root and be sticky or writable only by root",
-            parent.display()
-        )));
-    }
+    let dir = trusted_parent(parent)?;
     match mkdirat(&dir, name, Mode::from_raw_mode(0o700)) {
         Ok(()) => (),
         Err(rustix::io::Errno::EXIST) => {
@@ -393,7 +554,7 @@ fn create_private(parent: &Path, name: &str, uid: u32) -> Result<(), BuildError>
         }
         Err(e) => return Err(io::Error::from(e).into()),
     }
-    let created = openat(&dir, name, flags, Mode::empty()).map_err(io::Error::from)?;
+    let created = openat(&dir, name, DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
     let stat = fstat(&created).map_err(io::Error::from)?;
     if stat.st_uid != uid || stat.st_mode as u32 & 0o077 != 0 {
         return Err(Invalid(format!(
