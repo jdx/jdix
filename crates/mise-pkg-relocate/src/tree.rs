@@ -1458,10 +1458,24 @@ fn copy_directory(
             // pending copies, each holding a private directory open, never
             // accumulate with depth.
             for name in &group[1..] {
-                if fs::symlink_metadata(input.join(name))?.is_dir() {
-                    break;
+                let next =
+                    fs::symlink_metadata(input.join(name)).and_then(|meta| match meta.is_dir() {
+                        true => Ok(None),
+                        false => child(name, state).map(Some),
+                    });
+                match next {
+                    Ok(Some(node)) => nodes.push(node),
+                    Ok(None) => break,
+                    Err(error) => {
+                        // Compare the staged copies before this one first,
+                        // so that a mismatch among them, earlier in walk
+                        // order, is the one reported.
+                        if state.existing.is_some() {
+                            let _ = sign_images(&mut nodes, state);
+                        }
+                        return Err(error);
+                    }
                 }
-                nodes.push(child(name, state)?);
             }
             sign_images(&mut nodes, state)?;
             let taken = nodes.len();
