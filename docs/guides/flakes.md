@@ -1,0 +1,114 @@
+---
+title: Flake projects
+description: Build packages, execute tools, run apps, inspect outputs, and manage flake.lock directly from any Nix flake with zero checkout clutter.
+---
+
+# Flake projects
+
+`jdix` treats existing `flake.nix` and `flake.lock` repositories as first-class projects. Clone any flake and run it immediately — no `mise.toml`, no generated files, no automatic `./result` symlinks, and no host Nix installation.
+
+## Building packages
+
+Build the default package (`packages.<system>.default`, falling back to `defaultPackage.<system>`):
+
+```sh
+jdix build
+```
+
+Unlike upstream `nix build`, `jdix build` prints realized output paths and **does not** create a `./result` symlink in your checkout by default. Pass `-o` / `--out-link` when you want a symlink:
+
+```sh
+jdix build .#server -o ./result
+jdix build .#zlib^dev
+jdix build .#openssl^out,dev
+jdix build '.#pkg^*'
+```
+
+Inspect what would be fetched or built without executing anything, or fail closed if any derivation requires a local build:
+
+```sh
+jdix build --dry-run
+jdix build --json
+jdix build --no-build
+```
+
+When invoked with `--json`, `jdix` emits:
+
+```json
+[{"drvPath":"/nix/store/...-app.drv","outputs":{"out":"/nix/store/...-app"}}]
+```
+
+*(Need upstream `nix build` behavior including automatic `./result` symlinks? Use `jdix nix build` or the `nix` symlink.)*
+
+## Executing tools & running flake apps
+
+Run a command with a flake dev shell or ad-hoc packages on `PATH` using `jdix x` (alias `exec`):
+
+```sh
+jdix x nixpkgs#ripgrep nixpkgs#fd -- rg TODO src/
+jdix x .#ci -- cargo clippy
+```
+
+Run a flake app (`apps.<system>.default`, falling back to the matching package's `mainProgram`) or a named app directly with `jdix run`:
+
+```sh
+jdix run -- --help
+jdix run .#formatter -- --check .
+jdix run nixpkgs#jq -- '.version' package.json
+```
+
+Everything after `--` is forwarded verbatim to the command or application.
+
+## Inspecting and managing `flake.lock`
+
+`jdix` flattens Nix's nested `flake` subcommands into clean top-level commands and never mutates `flake.lock` silently during `build`, `run`, `x`, or `dev`:
+
+```sh
+# Inspect resolved URL, revision metadata, and locked inputs
+jdix info
+jdix info --json
+
+# List flake outputs (packages, devShells, apps, checks)
+jdix ls
+jdix ls --all-systems --json
+
+# Create or refresh flake.lock
+jdix lock
+jdix update
+jdix update nixpkgs
+
+# Override an input for a single invocation without editing flake.lock
+jdix build --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
+
+# Prefetch a flake archive into the local store
+jdix prefetch github:NixOS/nixpkgs/nixos-25.05
+
+# Evaluate arbitrary flake attributes or Nix expressions
+jdix eval .#packages.x86_64-linux.default.version --raw
+jdix eval --expr '1 + 2' --json
+```
+
+## Git source selection & fidelity
+
+`jdix` follows upstream Nix's Git snapshot rules so evaluation matches `nix` byte-for-byte:
+
+- **Git repositories:** Includes tracked files (with their current working-tree contents) and ignores untracked files.
+- **Dirty metadata:** Clean checkouts receive exact `self.rev`, `self.shortRev`, `self.lastModified`, and `self.revCount`; modified checkouts receive dirty metadata matching Nix.
+- **Subdirectory flakes:** `jdix build ./dev` reads `dev/flake.nix` and `dev/flake.lock` while allowing access to tracked files in the repository.
+- **Explicit `path:` references:** `jdix build path:.` includes untracked files and omits Git metadata.
+- **Submodules:** Handled identically to upstream Nix, including `?submodules=1`, replaced checkouts, and missing submodules.
+
+## Supported flake inputs
+
+`jdix` evaluates arbitrary lock graphs with `follows` overrides, flake-less inputs (`flake = false`), and locked sources including:
+
+- `github:` (branches, tags, commits, and archive tarballs)
+- `git+https://`, `git+ssh://`, and `git+file://` (including shallow pins and pinned commits via `builtins.fetchGit`)
+- `tarball` URLs and FlakeHub releases
+- `path:` and local relative inputs
+- Evaluation-time fetches (`builtins.fetchTarball`, `builtins.fetchTree`, `builtins.fetchGit`) and import-from-derivation (IFD)
+
+## Offline & checkout guarantees
+
+- **Zero checkout edits:** Build outputs, receipts, evaluation caches, and relocated prefixes live outside the repository.
+- **Offline replay:** Once evaluated and realized, `jdix build --offline`, `jdix run --offline`, `jdix x --offline`, and `jdix dev --offline` verify cached NARs and receipts locally with zero network requests.

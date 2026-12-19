@@ -24,7 +24,7 @@ edition.workspace = true
 description = "Native package management for mise"
 license.workspace = true
 repository.workspace = true
-include = ["src/**", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
+include = ["/src/**", "/README.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
 
 [features]
 nix-eval = ["dep:mise-pkg-nix-eval"]
