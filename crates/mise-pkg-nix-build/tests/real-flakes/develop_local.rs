@@ -1,6 +1,7 @@
-//! Realize one dev shell's inputs with local builds (Linux only): what the
-//! mirror of cache.nixos.org lacks is fetched or built in Bubblewrap, then a
-//! command runs in the shell, and the receipt restores it offline. Unlike
+//! Realize one dev shell's inputs with local builds: what the mirror of
+//! cache.nixos.org lacks is fetched or built in the host sandbox (Bubblewrap
+//! on Linux, Seatbelt on macOS), then a command runs in the shell, and the
+//! receipt restores it offline. Unlike
 //! `develop`, which only stages from the cache, this measures what local
 //! builds add.
 use super::realize::{CACHE, Mirror, plan_json, private_dir};
@@ -14,8 +15,21 @@ use std::time::Instant;
 /// Run a fixed command in the development shell with the sandbox /bin/sh,
 /// which every shell has: stdenv setup, no hook,
 /// no project files, no network.
-fn smoke_shell(plan: &DevShellPlan) -> Value {
-    match plan.run_trusted(&["/bin/sh", "-c", "echo dev-shell-ok"]) {
+#[cfg(target_os = "linux")]
+fn run(plan: &DevShellPlan, _work: &Path) -> Result<std::process::Output, BuildError> {
+    plan.run_trusted(&["/bin/sh", "-c", "echo dev-shell-ok"])
+}
+
+/// macOS runs a command name from the shell's PATH in a relocated copy of
+/// the inputs. `sh` is stdenv's Bash, on PATH in every stdenv shell.
+#[cfg(target_os = "macos")]
+fn run(plan: &DevShellPlan, work: &Path) -> Result<std::process::Output, BuildError> {
+    let scratch = private_dir(&work.join("x"))?;
+    plan.run_relocated_trusted(&scratch, &["sh", "-c", "echo dev-shell-ok"])
+}
+
+fn smoke_shell(plan: &DevShellPlan, work: &Path) -> Value {
+    match run(plan, work) {
         Ok(output) if output.status.success() && output.stdout.starts_with(b"dev-shell-ok") => {
             json!({"status": "ok"})
         }
@@ -121,11 +135,11 @@ pub fn develop(args: &[String]) -> Value {
             });
         }
     };
-    let cold_smoke = smoke_shell(&shell);
+    let cold_smoke = smoke_shell(&shell, work);
     let start = Instant::now();
     let warm = receipt
         .restore_dev_shell_with_fetches(&root, &closure, &client, (&store, &builds), &fetches)
-        .map(|shell| (start.elapsed().as_secs_f64(), smoke_shell(&shell)));
+        .map(|shell| (start.elapsed().as_secs_f64(), smoke_shell(&shell, work)));
     let warm = match warm {
         Ok((seconds, smoke)) => json!({"status": "ok", "seconds": seconds, "smoke": smoke}),
         Err(err) => json!({"status": "error", "error": err.to_string()}),

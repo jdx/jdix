@@ -506,7 +506,7 @@ impl Fixed {
 
     // Locate only the path derived from this recipe. Check the original
     // fixed-output hash here. realize also checks the recorded NAR hash.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn reopen_download(
         &self,
         builds: &Path,

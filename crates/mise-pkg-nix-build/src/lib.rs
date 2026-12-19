@@ -67,12 +67,12 @@ mod paths;
 mod runtime;
 mod sandbox;
 mod sources;
+#[cfg(target_os = "linux")]
+pub use closure::GoVendorPackage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::SubstitutionReceipt;
-#[cfg(target_os = "linux")]
-pub use closure::{
-    DerivationImports, GoVendorPackage, LocalBuildReceipt, LocalPackage, RecordedPlan,
-};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::LocalFlake;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -1250,7 +1250,7 @@ def main():
     parser.add_argument("--develop", action="store_true",
                         help="stage each matching dev shell from the cache and run a command in it")
     parser.add_argument("--develop-local", action="store_true",
-                        help="as --develop, but fetch or build what the cache lacks first (Linux only)")
+                        help="as --develop, but fetch or build what the cache lacks first")
     parser.add_argument("--fetch", action="store_true",
                         help="compare with the network, so both sides can fetch and cache "
                              "sources that evaluation locks itself")
@@ -1273,8 +1273,6 @@ def main():
         signal.signal(sig, interrupt)
     if DARWIN and args.fetch:
         parser.error("--fetch compares with official Nix, which runs on Linux only")
-    if DARWIN and args.develop_local:
-        parser.error("--develop-local needs Linux local builds")
     data = args.data.resolve()
     # IFD rows go apart: `--realize` evaluates without import from derivation.
     results = data / (args.results or ("results-ifd" if args.ifd else "results"))

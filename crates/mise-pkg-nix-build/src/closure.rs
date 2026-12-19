@@ -18,7 +18,6 @@ mod execute;
 #[cfg(target_os = "linux")]
 mod program;
 mod receipt;
-#[cfg(target_os = "linux")]
 mod replay;
 pub use develop::{DevShellInputs, dev_shell_inputs};
 #[cfg(target_os = "linux")]
@@ -30,9 +29,8 @@ pub use program::{
 pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
 #[cfg(target_os = "linux")]
-pub use replay::{
-    DerivationImports, GoVendorPackage, LocalBuildReceipt, LocalPackage, RecordedPlan,
-};
+pub use replay::GoVendorPackage;
+pub use replay::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
 
 fn local_object(entry: mise_pkg_store::Installed) -> LocalObject {
     LocalObject {
@@ -122,12 +120,8 @@ pub struct CachedOutput {
 
 /// A fixed output downloaded and checked against its pinned hash, by this
 /// execution or an earlier one that shared the [crate::BuildCache].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(
-    target_os = "linux",
-    derive(serde::Deserialize),
-    serde(deny_unknown_fields)
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FetchedOutput {
     /// The full `.drv` store path of the derivation this plan realized the
     /// output for. When the bytes come from an earlier execution's download,
@@ -140,12 +134,8 @@ pub struct FetchedOutput {
 }
 
 /// A derivation output built locally.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(
-    target_os = "linux",
-    derive(serde::Deserialize),
-    serde(deny_unknown_fields)
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LocalBuild {
     /// The full `.drv` store path.
     pub drv: String,

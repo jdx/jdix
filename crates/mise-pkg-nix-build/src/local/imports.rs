@@ -2,7 +2,6 @@
 use super::{
     BuildError, FetchedSources, Installable, LocalFlake, ResolvedInstallable, SourceSnapshot,
 };
-#[cfg(target_os = "linux")]
 use crate::DerivationImports;
 use crate::sources::{GitDemands, retry};
 use crate::{
@@ -161,7 +160,6 @@ impl LocalFlake {
     /// Evaluation only realizes the outputs that a read forces. A
     /// realized output never changes the selected graph: the result is the
     /// closure Nix evaluates with the same output.
-    #[cfg(target_os = "linux")]
     pub fn resolve_with_derivation_imports(
         &self,
         inputs: &FetchedSources,
