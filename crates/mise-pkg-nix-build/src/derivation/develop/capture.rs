@@ -20,6 +20,12 @@ use std::process::Output;
 pub(super) const CAPTURE: &str = r#"
 trap - EXIT
 set +eu
+# Setup cannot make the script's own variables read-only: the loop would
+# then skip variables, or all of them, and report an empty environment.
+if ! ( builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value ) 2>/dev/null; then
+    builtin printf 'setup made a mise_dev_ variable read-only\n' >&2
+    exit 125
+fi
 for mise_dev_name in \
     "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}" "${!H@}" \
     "${!I@}" "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}" "${!O@}" "${!P@}" \
@@ -52,7 +58,10 @@ for mise_dev_name in \
             mise_dev_attrs=${mise_dev_attrs%% *}
         fi
         [[ $mise_dev_attrs != *x* ]] || continue
-        IFS= builtin read -r -d '' mise_dev_value < "${!mise_dev_name}"
+        # A file that cannot be opened fails the capture. `read` returns 1 at
+        # the end of a file without a NUL, so only the redirection is checked.
+        mise_dev_value=
+        { IFS= builtin read -r -d '' mise_dev_value; builtin true; } < "${!mise_dev_name}" || exit 125
         builtin printf 'E%s\0%s\0' "$mise_dev_base" "$mise_dev_value" || exit 125
     fi
 done
@@ -372,22 +381,20 @@ mod tests {
 
     #[test]
     fn the_script_lists_pass_as_file_contents_and_drops_its_own_names() {
+        // The build directory is passed as data, never as script text.
         let top = tempfile::tempdir().unwrap();
-        let top_str = top.path().to_str().unwrap();
-        std::fs::write(top.path().join(".attr-0"), "a b\nc\n").unwrap();
-        std::fs::write(top.path().join(".attr-1"), "unused").unwrap();
-        std::fs::write(top.path().join(".attr-2"), "from file").unwrap();
+        let top = top.path();
+        let top_str = top.to_str().unwrap();
+        std::fs::write(top.join(".attr-0"), "a b\nc\n").unwrap();
+        std::fs::write(top.join(".attr-1"), "unused").unwrap();
+        std::fs::write(top.join(".attr-2"), "from file").unwrap();
         let setup = format!(
-            "export NIX_BUILD_TOP={top_str} textPath={top_str}/.attr-0 \
-             keptPath={top_str}/.attr-1 kept=own mise_dev_name=theirs \
-             mise_dev_attrs=theirs PLAIN=1 localPath={top_str}/.attr-2\n\
+            "export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\" \
+             keptPath=\"$1/.attr-1\" kept=own mise_dev_name=theirs \
+             mise_dev_attrs=theirs PLAIN=1 localPath=\"$1/.attr-2\"\n\
              local=unexported\n{CAPTURE}"
         );
-        let output = std::process::Command::new("/bin/bash")
-            .args(["--noprofile", "--norc", "-c", &setup])
-            .env_clear()
-            .output()
-            .unwrap();
+        let output = run_capture(&setup, top_str);
         let env = DevShellEnv::parse(output, None, top_str).unwrap();
         assert_eq!(env.variables["text"], "a b\nc\n");
         assert_eq!(env.variables["kept"], "own");
@@ -397,6 +404,36 @@ mod tests {
             assert!(env.dropped.contains(&name.to_owned()), "{name}");
             assert!(!env.variables.contains_key(name), "{name}");
         }
+    }
+
+    fn run_capture(setup: &str, top: &str) -> std::process::Output {
+        std::process::Command::new("/bin/bash")
+            .args(["--noprofile", "--norc", "-c", setup, "bash", top])
+            .env_clear()
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_read_only_reserved_variable_or_an_unreadable_file_fails_the_capture() {
+        let top = tempfile::tempdir().unwrap();
+        let top_str = top.path().to_str().unwrap();
+        for prefix in [
+            "readonly mise_dev_name=theirs",
+            "export mise_dev_attrs=theirs; readonly mise_dev_attrs",
+            "declare -rx mise_dev_value=theirs",
+        ] {
+            let setup = format!("export PLAIN=1\n{prefix}\n{CAPTURE}");
+            let error = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("read-only"), "{prefix}: {error}");
+        }
+        // A passAsFile file that cannot be opened: no descriptor is left.
+        std::fs::write(top.path().join(".attr-0"), "text").unwrap();
+        let setup =
+            format!("export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\nulimit -n 3\n{CAPTURE}");
+        assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err());
     }
 
     #[test]
