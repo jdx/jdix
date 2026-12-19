@@ -212,15 +212,17 @@ fn zsh_wordcode_refuses_references_it_cannot_place() {
     // Two preludes in opposite byte orders, the other copy starting inside
     // the first one's prelude, so the first copy is shorter than its own
     // prelude and headers. The first is from review.
+    // A whole reference makes the parse necessary.
+    let reference = format!("/nix/store/{}-x", "0".repeat(32));
     for (other, flags) in [(8, [1, 3]), (12, [0, 2])] {
-        let mut overlapping = vec![0; 64];
+        let mut overlapping = vec![0; 68];
         overlapping[..4].copy_from_slice(&0x0405_0607_u32.to_le_bytes());
         overlapping[4] = flags[0];
         overlapping[5] = other;
         let other = usize::from(other);
         overlapping[other..other + 4].copy_from_slice(&0x0405_0607_u32.to_be_bytes());
         overlapping[other + 4] = flags[1];
-        overlapping[other + 8..other + 18].copy_from_slice(b"/nix/store");
+        overlapping[other + 8..other + 8 + reference.len()].copy_from_slice(reference.as_bytes());
         cases.push(overlapping);
     }
     for mut data in cases {
@@ -236,4 +238,77 @@ fn zsh_wordcode_refuses_references_it_cannot_place() {
     let cut = u32::try_from(last + 20 - code).unwrap();
     split[52..56].copy_from_slice(&cut.to_le_bytes());
     check(&mut split, ErrorKind::Unsupported);
+}
+
+/// The dump followed by a ZIP entry, its central directory and an end
+/// record with a two-byte comment, which keeps the length a whole number
+/// of words: a prefixed ZIP whose leading bytes are wordcode.
+fn behind_zip(dump: Vec<u8>) -> Vec<u8> {
+    let mut zip = dump;
+    zip.extend(b"PK\x03\x04");
+    zip.extend([0; 26]);
+    let central = zip.len();
+    zip.extend(b"PK\x01\x02");
+    zip.extend([0; 42]);
+    let size = u32::try_from(zip.len() - central).unwrap();
+    zip.extend(b"PK\x05\x06");
+    zip.extend([0; 8]);
+    zip.extend(size.to_le_bytes());
+    zip.extend(u32::try_from(central).unwrap().to_le_bytes());
+    zip.extend(2u16.to_le_bytes());
+    zip.extend(b"ok");
+    assert_eq!(zip.len() % 4, 0);
+    zip
+}
+
+/// A rewrite never changes instructions or a checksummed archive, and a
+/// file that only names the store directory stays as it is, whether
+/// relocating or renaming the store.
+#[test]
+fn zsh_wordcode_keeps_instructions_checksums_and_bare_mentions() {
+    let objects = jq();
+    let path = &objects[0].store_path;
+    let renaming = Paths::store(Path::new("/tmp/abcde"), &objects).unwrap();
+    for paths in [paths(), renaming] {
+        let rewrite = |data: &mut Vec<u8>| binary::rewrite(data, &paths, &mut Report::default());
+
+        // `one` holds a store path in its wordcode, and `two` declares a
+        // string table over all of it.
+        let mut one = function("one", b"print\0");
+        one.code.extend(path.as_bytes().chunks(4).map(|c| {
+            let mut word = [0; 4];
+            word[..c.len()].copy_from_slice(c);
+            u32::from_le_bytes(word)
+        }));
+        let mut data = zwc(&[one, function("two", b"print\0")]);
+        // `one`'s header is 7 words, so `two`'s starts at word 19.
+        let word = |data: &[u8], at: usize| data[at * 4..at * 4 + 4].to_vec();
+        let (start, len) = (word(&data, 12), word(&data, 13));
+        data[76..80].copy_from_slice(&start);
+        data[80..84].copy_from_slice(&len);
+        data[88..92].copy_from_slice(&[0; 4]);
+        let original = data.clone();
+        let error = rewrite(&mut data).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        assert!(error.to_string().contains("instructions"), "{error}");
+        assert_eq!(&data[..], &original[..]);
+
+        // A prefixed ZIP's checksums would go stale.
+        let mut zip = behind_zip(zwc(&functions(path)));
+        let error = rewrite(&mut zip).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        assert!(error.to_string().contains("ZIP"), "{error}");
+        // One with nothing to rewrite copies unchanged.
+        let plain = behind_zip(zwc(&[function("one", b"echo /nix/store\0")]));
+        let mut data = plain.clone();
+        assert!(!rewrite(&mut data).unwrap());
+        assert_eq!(data, plain);
+
+        // Wordcode magic, then only the store directory, in no valid dump.
+        let mut bare = 0x0405_0607_u32.to_le_bytes().to_vec();
+        bare.extend(b"\0\0\0\0see /nix/store and /nix/store/\0\0\0\0");
+        let mut data = bare.clone();
+        assert!(!rewrite(&mut data).unwrap());
+        assert_eq!(data, bare);
+    }
 }

@@ -62,6 +62,12 @@ pub mod fuzzing {
         let paths = Paths::new(prefix, closure)?;
         binary::zsh::rewrite(bytes, |text| paths.rewrite(text))
     }
+
+    /// The ranges of a zsh wordcode dump that no rewrite may change: its
+    /// preludes, header words and instructions.
+    pub fn zsh_instructions(bytes: &[u8]) -> io::Result<Vec<std::ops::Range<usize>>> {
+        binary::zsh::instructions(bytes)
+    }
 }
 
 /// Change when the naming scheme or transformation changes.

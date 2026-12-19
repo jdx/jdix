@@ -78,13 +78,13 @@ impl Copy<'_> {
         Ok(word as usize)
     }
 
-    /// The names and string tables, as file ranges, with each name's
-    /// function-name offset (zsh's tail, after its last slash).
-    fn strings(
-        &self,
-        names: &mut Vec<(Range<usize>, usize)>,
-        tables: &mut Vec<Range<usize>>,
-    ) -> io::Result<()> {
+    /// Add this copy's names, string tables and instructions to `spans`.
+    fn spans(&self, spans: &mut Spans) -> io::Result<()> {
+        let Spans {
+            names,
+            tables,
+            code: words,
+        } = spans;
         let version = self.bytes.get(8..PRELUDE * 4).ok_or_else(malformed)?;
         let end = version.iter().position(|&b| b == 0).ok_or_else(malformed)?;
         if end == 0 || !version[..end].iter().all(u8::is_ascii_graphic) {
@@ -98,6 +98,7 @@ impl Copy<'_> {
         {
             return Err(malformed());
         }
+        words.push(self.base..self.base + PRELUDE * 4);
         let mut at = PRELUDE;
         while at < headers {
             let start = self.word(at)?;
@@ -116,6 +117,7 @@ impl Copy<'_> {
             if tail > name_len {
                 return Err(malformed());
             }
+            words.push(self.base + at * 4..self.base + (at + HEADER) * 4);
             names.push((
                 self.base + name.start..self.base + name.start + name_len,
                 tail,
@@ -125,6 +127,7 @@ impl Copy<'_> {
             if start < headers || strs > len || code_end > self.bytes.len() {
                 return Err(malformed());
             }
+            words.push(self.base + code..self.base + code + strs);
             tables.push(self.base + code + strs..self.base + code_end);
             at += size;
         }
@@ -132,6 +135,72 @@ impl Copy<'_> {
             return Err(malformed());
         }
         Ok(())
+    }
+}
+
+/// Where a dump's strings and instructions are, as file ranges.
+#[derive(Default)]
+struct Spans {
+    /// Each function's name, with its function-name offset (zsh's tail,
+    /// after its last slash).
+    names: Vec<(Range<usize>, usize)>,
+    /// Each function's string table.
+    tables: Vec<Range<usize>>,
+    /// The preludes, header words and each function's wordcode, which a
+    /// rewrite must leave as they are.
+    code: Vec<Range<usize>>,
+}
+
+fn spans(bytes: &[u8]) -> io::Result<Spans> {
+    let mut spans = Spans::default();
+    for copy in copies(bytes)? {
+        copy.spans(&mut spans)?;
+    }
+    Ok(spans)
+}
+
+/// The ranges of a dump that no rewrite may change: its preludes, header
+/// words and instructions.
+pub(crate) fn instructions(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
+    Ok(spans(bytes)?.code)
+}
+
+/// Ranges sorted by start, each with the furthest end up to it, so one
+/// binary search finds whether any range covers or touches another.
+struct Sorted {
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+impl Sorted {
+    fn new(ranges: impl IntoIterator<Item = Range<usize>>) -> Self {
+        let mut ranges: Vec<_> = ranges.into_iter().filter(|r| !r.is_empty()).collect();
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut end = 0;
+        let ends = ranges
+            .iter()
+            .map(|r| {
+                end = end.max(r.end);
+                end
+            })
+            .collect();
+        Self {
+            starts: ranges.iter().map(|r| r.start).collect(),
+            ends,
+        }
+    }
+
+    /// Whether one range holds all of `range`: of those starting at or
+    /// before it, the one reaching furthest.
+    fn covers(&self, range: &Range<usize>) -> bool {
+        let n = self.starts.partition_point(|&start| start <= range.start);
+        n > 0 && self.ends[n - 1] >= range.end
+    }
+
+    /// Whether any range shares a byte with `range`.
+    fn touches(&self, range: &Range<usize>) -> bool {
+        let n = self.starts.partition_point(|&start| start < range.end);
+        !range.is_empty() && n > 0 && self.ends[n - 1] > range.start
     }
 }
 
@@ -228,18 +297,33 @@ pub(crate) fn rewrite(
     if memchr::memmem::find(bytes, store.as_bytes()).is_none() {
         return Ok(false);
     }
-    let mut names = Vec::new();
-    let mut tables = Vec::new();
-    for copy in copies(bytes)? {
-        copy.strings(&mut names, &mut tables)?;
+    // Only a whole reference, read detokenized, can change. A file with
+    // none, such as one that only names the store directory, is left as
+    // it is, whatever its format.
+    let text: Vec<u8> = bytes.iter().map(|&b| detokenize(b)).collect();
+    if crate::paths::next_reference(&text, 0).is_none() {
+        return Ok(false);
     }
-    let inside = |range: &Range<usize>| {
-        names
-            .iter()
-            .map(|(name, _)| name)
-            .chain(&tables)
-            .any(|r| r.start <= range.start && range.end <= r.end)
-    };
+    let Spans {
+        names,
+        tables,
+        code,
+    } = spans(bytes)?;
+    let strings = Sorted::new(names.iter().map(|(r, _)| r.clone()).chain(tables.clone()));
+    // A table that also holds instructions, its own function's or
+    // another's, would let a rewrite change them.
+    let code = Sorted::new(code);
+    if names
+        .iter()
+        .map(|(r, _)| r)
+        .chain(&tables)
+        .any(|r| code.touches(r))
+    {
+        return Err(unsupported(
+            "zsh wordcode string table overlaps its instructions",
+        ));
+    }
+    let inside = |range: &Range<usize>| strings.covers(range);
     // The whole reference, through its object name, must lie in one name or
     // string table. Otherwise the rewrite would see only part of it and
     // leave the rest pointing at the store.

@@ -43,9 +43,7 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
         return Ok(false);
     }
     if zsh::is_wordcode(bytes) {
-        report.zsh_wordcode_changed +=
-            usize::from(zsh::rewrite(bytes, |text| paths.rewrite(text))?);
-        return Ok(false);
+        return wordcode(bytes, paths, archive_in(bytes)?, report);
     }
     if !paths.rewrite(bytes)? {
         return Ok(false);
@@ -190,9 +188,7 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         }
     }
     if zsh::is_wordcode(bytes) {
-        report.zsh_wordcode_changed +=
-            usize::from(zsh::rewrite(bytes, |text| paths.rewrite(text))?);
-        return Ok(false);
+        return wordcode(bytes, paths, archive, report);
     }
     if !paths.rewrite(bytes)? && !walked {
         return Ok(false);
@@ -209,6 +205,25 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         || !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
         report,
     )?;
+    Ok(false)
+}
+
+/// Rewrite a zsh wordcode dump. A dump can also be a prefixed ZIP,
+/// `archive`, read from the original bytes, whose checksums a change would
+/// leave stale, so it is refused if anything changed.
+fn wordcode(
+    bytes: &mut [u8],
+    paths: &Paths,
+    archive: Option<&'static str>,
+    report: &mut Report,
+) -> io::Result<bool> {
+    if !zsh::rewrite(bytes, |text| paths.rewrite(text))? {
+        return Ok(false);
+    }
+    if let Some(kind) = archive {
+        return Err(stale_archive(kind));
+    }
+    report.zsh_wordcode_changed += 1;
     Ok(false)
 }
 
