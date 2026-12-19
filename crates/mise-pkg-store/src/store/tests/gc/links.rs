@@ -576,6 +576,12 @@ fn repair_changes_nothing_without_links() -> io::Result<()> {
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
     let error = registry.repair(&object).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    // The same answer while an installer holds the store lock.
+    let held = File::open(&store)?;
+    held.lock_shared()?;
+    let error = registry.repair(&object).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    drop(held);
     assert!(root.join("bin").try_exists()?);
     let registry_dir = store.join(".mise-pkg-roots-v1");
     assert!(!registry_dir.join("quarantine-v1").try_exists()?);
@@ -616,6 +622,47 @@ fn a_link_retargeted_to_a_missing_file_is_repaired() -> io::Result<()> {
     assert_eq!(
         registry.repair(&objects[0]).unwrap_err().kind(),
         io::ErrorKind::NotFound
+    );
+    Ok(())
+}
+
+// A reinstall after repair is a new tree with its own grace, even through
+// a direct Client install that registers no root.
+#[test]
+fn a_repaired_object_does_not_keep_its_old_grace() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    let grace = 100;
+    let since = |now| {
+        registry
+            .with_candidates(
+                &cache.client,
+                now,
+                grace,
+                || Ok(vec![]),
+                |plan, _| Ok(plan.objects[0].unreferenced_since),
+            )
+            .unwrap()
+    };
+    // The collector starts the object's grace at 1.
+    assert_eq!(since(1), Some(1));
+    fs::set_permissions(store.join(NAME), fs::Permissions::from_mode(0o755))?;
+    assert!(registry.repair(&object)?);
+    cache
+        .client
+        .install(ROOT, &store, |key| Ok(cache.fetch(key)))
+        .unwrap();
+    // Without the reset, the replacement would be past grace at 150.
+    assert_eq!(since(150), Some(150));
+    assert_eq!(
+        registry
+            .reclaim(&cache.client, 150, grace, 10, || Ok(vec![]))?
+            .objects,
+        0
     );
     Ok(())
 }

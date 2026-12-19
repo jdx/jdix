@@ -241,6 +241,14 @@ impl Registry {
     /// inspection and never read again. Returns Unsupported, changing
     /// nothing, on a store without [Self::enable_links].
     pub fn repair(&self, object: &Object) -> io::Result<bool> {
+        // Only a store that opted in may hold link records and quarantine.
+        // Checked first, so the answer does not depend on the lock.
+        if !self.links_enabled()? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "repair needs a store with Registry::enable_links",
+            ));
+        }
         let observation = self.observation()?;
         observation.repair(object)
     }
@@ -261,13 +269,6 @@ impl Observation<'_> {
 
     fn repair(&self, object: &Object) -> io::Result<bool> {
         let store = &self.registry.store;
-        // Only a store that opted in may hold link records and quarantine.
-        if !self.registry.links_enabled()? {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "repair needs a store with Registry::enable_links",
-            ));
-        }
         // Check the metadata before forming any path from it.
         identity(object)?;
         let name = name(object)?;
@@ -306,6 +307,9 @@ impl Observation<'_> {
         // again. A crash before the move leaves a root whose mode every
         // check refuses as damage, so the next repair moves it.
         unseal_directory(&self.activity.0, name)?;
+        // A reinstall is a new tree. Restart its grace, as a new root would,
+        // rather than let it inherit the age of the one moved aside.
+        super::history::invalidate(&registry, object)?;
         // Name the entry by hash part only, so it fits any name limit. Keep
         // it after the returned handle drops, which would otherwise unlink it.
         let hash = name.get(..32).unwrap_or(name);
