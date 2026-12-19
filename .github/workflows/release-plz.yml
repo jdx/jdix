@@ -146,8 +146,11 @@ jobs:
           persist-credentials: false
       - run: cargo test --workspace --locked
       # Use the packaging check from this workflow's commit, so a retry of an
-      # older release commit gets the current check.
-      - run: bash <(git show "$GITHUB_SHA:scripts/package-publishable.sh")
+      # older release commit gets the current check. Write it to a file first:
+      # a failed `git show` must fail the step, not run an empty script.
+      - run: |
+          git show "$GITHUB_SHA:scripts/package-publishable.sh" > "$RUNNER_TEMP/package-publishable.sh"
+          bash "$RUNNER_TEMP/package-publishable.sh"
       # release-plz orders runtime dependencies, but Cargo also resolves the
       # versioned dev-dependency on store when packaging mise-pkg-nix-build.
       # Use the same release logic for retries and leave tagging to the root.
