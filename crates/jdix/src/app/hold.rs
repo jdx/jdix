@@ -15,13 +15,17 @@ pub const ARG: &str = "__jdix-hold-prefixes";
 
 /// Start the helper for this process's prefixes, if it holds any, and wait
 /// until it holds them. Best effort: if no helper starts, the program
-/// still runs, without that protection.
+/// still runs, without that protection, after a warning.
 pub fn before_exec() {
     let held = store::held_prefixes();
     if held.is_empty() {
         return;
     }
-    let _ = start(&held);
+    if start(&held).is_err() {
+        super::warn(
+            "could not keep the prefixes this program uses locked; `store gc` may remove them while it runs",
+        );
+    }
 }
 
 fn start(held: &[PathBuf]) -> std::io::Result<()> {

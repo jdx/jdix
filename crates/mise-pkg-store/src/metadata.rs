@@ -74,11 +74,8 @@ impl Client {
 
     /// Trust each key in `name:base64` form, as Nix's `trusted-public-keys`
     /// setting lists them. A narinfo needs a valid signature from any one.
-    /// At least one key is required, and every key must be valid.
+    /// Every key must be valid. With none, every narinfo is refused.
     pub fn with_keys(public_keys: &[&str]) -> Result<Self, Error> {
-        if public_keys.is_empty() {
-            return Err(Error::InvalidKey);
-        }
         let keys = public_keys
             .iter()
             .map(|public_key| parse_key(public_key))
@@ -201,5 +198,21 @@ mod tests {
         for name in [".", "..", ".-foo", "..-foo", "../nested"] {
             assert!(!valid(name));
         }
+    }
+
+    #[test]
+    fn no_trusted_keys_trusts_no_signature() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let signer = SigningKey::from_bytes(&[7; 32]);
+        let public = BASE64_STANDARD.encode(signer.verifying_key().as_bytes());
+        let sig = BASE64_STANDARD.encode(signer.sign(b"fingerprint").to_bytes());
+        let sig = format!("test:{sig}");
+        let keyed = Client::with_keys(&[&format!("test:{public}")]).unwrap();
+        assert!(keyed.verifies("fingerprint", &sig));
+        assert!(
+            !Client::with_keys(&[])
+                .unwrap()
+                .verifies("fingerprint", &sig)
+        );
     }
 }
