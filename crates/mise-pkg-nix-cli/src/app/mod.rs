@@ -9,6 +9,7 @@ mod args;
 mod build;
 mod cache;
 mod config;
+mod devenv;
 mod dirs;
 mod eval;
 mod flake;

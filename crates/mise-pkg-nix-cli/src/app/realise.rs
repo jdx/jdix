@@ -212,15 +212,17 @@ struct Local {
     prefix: Option<String>,
 }
 
-/// Receipts for one identity, under an exclusive lock.
-struct Runtime {
+/// Receipts for one identity, under an exclusive lock on the runtime
+/// directory. Open one per process at a time: a second open waits for the
+/// first. Use [Self::read_for] and [Self::publish_for] for other records.
+pub struct Runtime {
     _guard: File,
-    store: PathBuf,
+    pub store: PathBuf,
     metadata: PathBuf,
 }
 
 impl Runtime {
-    fn open(root: &Path, identity: &str) -> Result<Self> {
+    pub fn open(root: &Path, identity: &str) -> Result<Self> {
         let dir = root.join("runtime");
         dirs::private_dir(&dir)?;
         let guard = File::options()
@@ -238,11 +240,30 @@ impl Runtime {
         })
     }
 
-    fn read<T: for<'de> Deserialize<'de>>(&self) -> Result<Option<T>> {
+    fn record(&self, identity: &str) -> PathBuf {
+        let key = hex::encode(Sha256::digest(identity));
+        self.metadata.with_file_name(format!("{key}.json"))
+    }
+
+    pub fn read<T: for<'de> Deserialize<'de>>(&self) -> Result<Option<T>> {
+        Self::read_path(&self.metadata)
+    }
+
+    /// Read another identity's record under the same lock.
+    pub fn read_for<T: for<'de> Deserialize<'de>>(&self, identity: &str) -> Result<Option<T>> {
+        Self::read_path(&self.record(identity))
+    }
+
+    /// Publish another identity's record under the same lock.
+    pub fn publish_for(&self, identity: &str, value: &impl Serialize) -> Result<()> {
+        Self::publish_path(&self.record(identity), value)
+    }
+
+    fn read_path<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
         let file = match File::options()
             .read(true)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&self.metadata)
+            .open(path)
         {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -255,25 +276,29 @@ impl Runtime {
         Ok(Some(serde_json::from_reader(file.take(MAX_RECEIPT))?))
     }
 
-    fn publish(&self, value: &impl Serialize) -> Result<()> {
-        let parent = self.metadata.parent().expect("receipt has a parent");
+    pub fn publish(&self, value: &impl Serialize) -> Result<()> {
+        Self::publish_path(&self.metadata, value)
+    }
+
+    fn publish_path(path: &Path, value: &impl Serialize) -> Result<()> {
+        let parent = path.parent().expect("receipt has a parent");
         let temp = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&temp, value)?;
         temp.as_file().sync_all()?;
-        temp.persist(&self.metadata).map_err(|e| e.error)?;
+        temp.persist(path).map_err(|e| e.error)?;
         File::open(parent)?.sync_all()?;
         Ok(())
     }
 }
 
 /// A fresh private prefix `<root>/<id>/r`, removed unless kept.
-struct Prefix {
-    dir: PathBuf,
+pub struct Prefix {
+    pub dir: PathBuf,
     keep: bool,
 }
 
 impl Prefix {
-    fn new(root: &Path) -> Result<Self> {
+    pub fn new(root: &Path) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("")
             .rand_bytes(ID_LEN)
@@ -285,7 +310,7 @@ impl Prefix {
         Ok(prefix)
     }
 
-    fn existing(root: &Path, id: &str) -> Option<Self> {
+    pub fn existing(root: &Path, id: &str) -> Option<Self> {
         if id.len() != ID_LEN || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
@@ -293,18 +318,18 @@ impl Prefix {
         dir.join("r").is_dir().then_some(Self { dir, keep: true })
     }
 
-    fn path(&self) -> PathBuf {
+    pub fn path(&self) -> PathBuf {
         self.dir.join("r")
     }
 
-    fn id(&self) -> String {
+    pub fn id(&self) -> String {
         self.dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
 
-    fn retain(&mut self, logical: &str, path: &Path) -> Result<()> {
+    pub fn retain(&mut self, logical: &str, path: &Path) -> Result<()> {
         let mut marker = File::create_new(self.dir.join(MARKER))?;
         serde_json::to_writer(
             &mut marker,

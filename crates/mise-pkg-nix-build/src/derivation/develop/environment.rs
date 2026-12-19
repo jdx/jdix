@@ -23,11 +23,34 @@ trap - EXIT DEBUG RETURN ERR
 set +eux +o pipefail +o functrace +o errtrace
 exec 1>&"$mise_capture_fd" {mise_capture_fd}>&- || exit 125
 printf 'mise-dev-env-v1\0' || exit 125
-mise_capture_list=$(compgen -v) || exit 125
-mapfile -t mise_capture_names <<< "$mise_capture_list" || exit 125
+# `compgen` is missing from Bash built without programmable completion, as
+# stdenv's is. Every variable name starts with a letter or an underscore.
+mise_capture_names=("${!a@}" "${!b@}" "${!c@}" "${!d@}" "${!e@}" "${!f@}" "${!g@}" "${!h@}" \
+    "${!i@}" "${!j@}" "${!k@}" "${!l@}" "${!m@}" "${!n@}" "${!o@}" "${!p@}" "${!q@}" \
+    "${!r@}" "${!s@}" "${!t@}" "${!u@}" "${!v@}" "${!w@}" "${!x@}" "${!y@}" "${!z@}" \
+    "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}" "${!H@}" "${!I@}" \
+    "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}" "${!O@}" "${!P@}" "${!Q@}" "${!R@}" \
+    "${!S@}" "${!T@}" "${!U@}" "${!V@}" "${!W@}" "${!X@}" "${!Y@}" "${!Z@}" "${!_@}")
+# Those expansions skip arrays declared without elements. `declare -a` and
+# `declare -A` list them, but a value can hold a newline, so their lines
+# are only candidates: each must name an array that exists.
+mise_capture_list=$(declare -a; declare -A) || exit 125
+mapfile -t mise_capture_lines <<< "$mise_capture_list" || exit 125
+for mise_capture_name in "${mise_capture_lines[@]}"; do
+    [[ $mise_capture_name == "declare -"[aA]* ]] || continue
+    mise_capture_name=${mise_capture_name#declare -* }
+    mise_capture_name=${mise_capture_name%%=*}
+    [[ $mise_capture_name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    mise_capture_attrs=$(declare -p -- "$mise_capture_name" 2> /dev/null) || continue
+    mise_capture_names+=("$mise_capture_name")
+done
+declare -A mise_capture_seen=()
 for mise_capture_name in "${mise_capture_names[@]}"; do
+    [[ -n ${mise_capture_seen[$mise_capture_name]+set} ]] && continue
+    mise_capture_seen[$mise_capture_name]=1
     case $mise_capture_name in
     mise_capture_fd | mise_capture_list | mise_capture_names | mise_capture_name | mise_capture_ref | \
+    mise_capture_lines | mise_capture_seen | \
     mise_capture_attrs | mise_capture_key | mise_capture_body | \
     mise_dev_home | mise_dev_dir | mise_dev_root | mise_dev_argv | mise_setup_status | \
     BASH_ALIASES | BASH_ARGC | BASH_ARGV | BASH_ARGV0 | BASH_CMDS | BASH_COMMAND | \
@@ -60,10 +83,12 @@ for mise_capture_name in "${mise_capture_names[@]}"; do
         printf 'v\0%s\0%s\0' "$mise_capture_name" "$mise_capture_ref" || exit 125 ;;
     esac
 done
-mise_capture_list=$(compgen -A function)
+mise_capture_list=$(declare -F) || exit 125
 mapfile -t mise_capture_names <<< "$mise_capture_list" || exit 125
 for mise_capture_name in "${mise_capture_names[@]}"; do
     [[ -n $mise_capture_name ]] || continue
+    # Each line is `declare -f<attributes> <name>`.
+    mise_capture_name=${mise_capture_name#declare -* }
     # A name with a newline splits into pieces that are not functions.
     declare -F -- "$mise_capture_name" > /dev/null || exit 125
     mise_capture_body=$(declare -f -- "$mise_capture_name") || exit 125
@@ -513,16 +538,21 @@ mod tests {
         std::fs::write(
             home.join("setup"),
             r#"
+# stdenv's Bash has no programmable completion builtins.
+enable -n compgen complete compopt
 export EXPORTED='it'\''s "$(exit 7)" $HOME `x`'
 plain=$'two\nlines\ttab \\ é'
 declare -i number=41+1
 declare -a list=('a b' '' $'c\nd' '$(exit 8)')
 declare -a sparse=([3]=three [9]=nine)
 declare -a none=()
+declare -A nomap=()
+declare -a tricky=($'x\ndeclare -a fake=(1)' $'y\ndeclare -a sparse=()')
 declare -A map=([@]=at ['*']=star [']']=bracket [$'new\nline']='$x' [' ']=space)
 declare -n reference=plain
 greet() { local who="$1"; printf '%s\n' "hi \"$who\" \$PATH"$'\n'; }
 odd-name() { :; }
+export -f greet
 trap 'echo debug-trap-output' DEBUG
 trap 'echo exit-trap-output' EXIT
 set -x
@@ -563,6 +593,12 @@ set -u
             ShellVariable::Array(vec![text("three"), text("nine")])
         );
         assert_eq!(variables["none"], ShellVariable::Array(vec![]));
+        assert_eq!(
+            variables["nomap"],
+            ShellVariable::Associative(Default::default())
+        );
+        // Text in a value that looks like a declaration names nothing.
+        assert!(!variables.contains_key("fake"));
         assert_eq!(
             variables["map"],
             ShellVariable::Associative(BTreeMap::from([

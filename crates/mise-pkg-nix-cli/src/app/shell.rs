@@ -3,9 +3,10 @@ use super::args::{Develop, PrintDevEnv, Run, Shell};
 use super::build::select_outputs;
 use super::flakeref::{self, Installable};
 use super::realise::{Purpose, Session};
-use super::{Context, Error, Result, store};
+use super::{Context, Error, Result, devenv, store};
 use mise_pkg_nix_build::{AppProgram, Installable as Select};
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -101,10 +102,61 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Resu
     exec(command, &argv[0])
 }
 
-pub fn develop(_ctx: &Context, _cmd: Develop, _trailing: Option<Vec<OsString>>) -> Result<()> {
-    Err(Error::Unsupported("'develop' yet".into()))
+pub fn develop(ctx: &Context, cmd: Develop, trailing: Option<Vec<OsString>>) -> Result<()> {
+    let session = Session::new(ctx)?;
+    let captured = devenv::capture(&session, cmd.installable.as_deref())?;
+    if let Some(profile) = &cmd.profile {
+        devenv::write_profile(&session.root, profile, &captured)?;
+    }
+    let cwd = std::env::current_dir()?;
+    let mut script = captured.script(&cwd);
+    script += &format!(
+        "export NIX_GCROOT={}\n",
+        devenv::quote(&captured.dir(&session.root).display().to_string())
+    );
+    let mut rcfile = tempfile::Builder::new()
+        .prefix("jdix-develop-")
+        .suffix(".sh")
+        .tempfile()?;
+    std::io::Write::write_all(&mut rcfile, script.as_bytes())?;
+    let (_, rcfile) = rcfile.keep().map_err(|e| Error::from(e.error))?;
+    let bash = captured.bash().unwrap_or_else(|| PathBuf::from("bash"));
+    let mut command = Command::new(&bash);
+    if cmd.ignore_environment {
+        let kept: Vec<(String, OsString)> = cmd
+            .keep
+            .iter()
+            .filter_map(|name| std::env::var_os(name).map(|v| (name.clone(), v)))
+            .collect();
+        command.env_clear().envs(kept);
+    }
+    match trailing {
+        Some(argv) if !argv.is_empty() => {
+            // Source the environment, remove the file, then replace the shell.
+            command.args(["--noprofile", "--norc", "-c"]);
+            command.arg("source \"$0\"; rm -f -- \"$0\"; exec \"$@\"");
+            command.arg(&rcfile).args(&argv);
+        }
+        _ => {
+            command.arg("--rcfile").arg(&rcfile);
+        }
+    }
+    exec(command, bash.as_os_str())
 }
 
-pub fn print_dev_env(_ctx: &Context, _cmd: PrintDevEnv) -> Result<()> {
-    Err(Error::Unsupported("'print-dev-env' yet".into()))
+pub fn print_dev_env(ctx: &Context, cmd: PrintDevEnv) -> Result<()> {
+    let session = Session::new(ctx)?;
+    let captured = devenv::capture(&session, cmd.installable.as_deref())?;
+    if let Some(profile) = &cmd.profile {
+        devenv::write_profile(&session.root, profile, &captured)?;
+    }
+    let mut out = std::io::stdout().lock();
+    if cmd.json {
+        writeln!(out, "{}", captured.json())?;
+    } else {
+        let cwd = std::env::current_dir()?;
+        // Upstream ends the script with an empty line.
+        writeln!(out, "{}", captured.script(&cwd))?;
+    }
+    Ok(())
 }
