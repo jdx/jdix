@@ -994,18 +994,23 @@ set -- replaced
         fixture.env.insert("SHELLOPTS".into(), "noexec".into());
         fixture.env.insert("BASHOPTS".into(), "nullglob".into());
         fixture.env.insert("POSIXLY_CORRECT".into(), "1".into());
-        let args = argv(&[
-            "/bin/sh",
-            "-c",
-            r#"printf '%s|%s|%s' "$FROM_HOOK" "${SHELLOPTS-unset}" "$POSIXLY_CORRECT""#,
-        ]);
+        // `env`, not a shell: macOS's /bin/sh rewrites both variables.
+        let args = argv(&["/usr/bin/env"]);
         let hook = "[[ $- != *n* ]] && ! shopt -q nullglob && export FROM_HOOK=1";
         let output = launch(&fixture, Some(hook), false)
             .command(DevShellProgram::Command(&args))
             .unwrap()
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), "1|unset|1");
+        let env = String::from_utf8(output.stdout).unwrap();
+        let env: Vec<&str> = env.lines().collect();
+        assert!(env.contains(&"FROM_HOOK=1"), "{env:?}");
+        assert!(env.contains(&"POSIXLY_CORRECT=1"), "{env:?}");
+        assert!(
+            !env.iter()
+                .any(|line| line.starts_with("SHELLOPTS=") || line.starts_with("BASHOPTS=")),
+            "{env:?}"
+        );
         // An interactive Bash reads its rcfile, not $ENV.
         let mut fixture = self::fixture();
         fixture.env.insert("SHELLOPTS".into(), "posix".into());
