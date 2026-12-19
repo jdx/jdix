@@ -137,7 +137,32 @@ install_stable() {
   rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
 }
 
-if ! rustup_verified; then
+# Pure-metadata fingerprint of files under a directory (no restored binaries
+# are executed). Used to detect whether rustup/stable changed during bootstrap.
+rustup_fingerprint() {
+  python3 -I -c '
+import os, sys
+count = 0
+total = 0
+for root in sys.argv[1:]:
+    if not os.path.isdir(root):
+        continue
+    for base, _, files in os.walk(root):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(base, name))
+            except OSError:
+                continue
+            count += 1
+            total += st.st_size
+print("{}:{}".format(count, total))
+' "$@" 2>/dev/null || echo "unknown"
+}
+
+rustup_before=unknown
+if rustup_verified; then
+  rustup_before=$(rustup_fingerprint "$ci_dir/rustup")
+else
   [[ -e $rustup_bin/rustup ]] && echo "Cached rustup failed verification; reinstalling"
   install_rustup
 fi
@@ -146,6 +171,7 @@ export PATH="$rustup_bin:$PATH"
 # entry cannot fail every later build.
 if ! install_stable; then
   echo "Reinstalling Rust without the cached toolchain"
+  rustup_before=unknown
   install_rustup
   install_stable
 fi
@@ -156,11 +182,31 @@ for cmd in cargo rustc rustfmt cargo-clippy; do
     exit 1
   fi
 done
+CI_RUSTC_COMMIT=$(rustc -vV | sed -n 's/^commit-hash: //p')
+export CI_RUSTC_COMMIT
+rustup_after=$(rustup_fingerprint "$ci_dir/rustup")
+if [[ $rustup_before != unknown && $rustup_before == "$rustup_after" ]]; then
+  CI_RUSTUP_CHANGED=0
+else
+  CI_RUSTUP_CHANGED=1
+fi
+export CI_RUSTUP_CHANGED
 
-download "https://github.com/jdx/mise/releases/download/v$mise_version/mise-v$mise_version-$mise_platform.tar.gz" \
-  "$tmp/mise.tar.gz" "$mise_checksum"
+# Reuse the cached mise release tarball when it still matches the pinned
+# checksum, avoiding a GitHub download in every job.
+mise_cache_dir="$MISE_DATA_DIR/ci-mise"
+mise_tar="$mise_cache_dir/mise-v$mise_version-$mise_platform.tar.gz"
+if [[ -f $mise_tar && ! -L $mise_tar && $(sha256 "$mise_tar") == "$mise_checksum" ]]; then
+  echo "Using cached mise v$mise_version"
+else
+  download "https://github.com/jdx/mise/releases/download/v$mise_version/mise-v$mise_version-$mise_platform.tar.gz" \
+    "$tmp/mise.tar.gz" "$mise_checksum"
+  mkdir -p "$mise_cache_dir"
+  rm -f "$mise_cache_dir"/mise-v*.tar.gz
+  cp "$tmp/mise.tar.gz" "$mise_tar"
+fi
 mkdir -p "$ci_dir/bin"
-tar -xzf "$tmp/mise.tar.gz" -C "$tmp" mise/bin/mise
+tar -xzf "$mise_tar" -C "$tmp" mise/bin/mise
 mv "$tmp/mise/bin/mise" "$ci_dir/bin/mise"
 export PATH="$ci_dir/bin:$PATH"
 

@@ -435,7 +435,7 @@ impl CopyState {
         if let Some(kind) = kind {
             return Err(unsupported(format!(
                 "{kind} exceeds the {} MiB file limit",
-                INPUT_LIMIT >> 20
+                input_limit() >> 20
             )));
         }
         // A dump's strings and instructions need the whole-file walk, which
@@ -445,7 +445,7 @@ impl CopyState {
         let too_large = || {
             unsupported(format!(
                 "zsh wordcode with store references exceeds the {} MiB file limit",
-                INPUT_LIMIT >> 20
+                input_limit() >> 20
             ))
         };
         if wordcode
@@ -1006,14 +1006,15 @@ fn copy_node(
             return Ok(copied);
         }
         let executable = meta.mode() & 0o111 != 0;
-        if paths.renames_store() && state.existing.is_none() && meta.len() > INPUT_LIMIT {
+        let limit = input_limit();
+        if paths.renames_store() && state.existing.is_none() && meta.len() > limit {
             return state
                 .stream_store_file(input, output, paths, executable)
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())));
         }
         // Scanning and validating the embedded binary tables needs the whole
         // file. Avoid unbounded allocations for unexpectedly large artifacts.
-        let mut data = read_file(input, INPUT_LIMIT)?;
+        let mut data = read_file(input, limit)?;
         let terminfo = !executable && depth == 4 && crate::terminfo::candidate(input, &data);
         let sign = if terminfo && paths.renames_store() {
             // Renaming the store directory keeps every length, so terminfo
@@ -1035,7 +1036,7 @@ fn copy_node(
         } else {
             binary::rewrite_file(&mut data, paths, &mut state.report, || {
                 cache_source(input, depth, paths)?
-                    .map(|py| read_file(&py, INPUT_LIMIT))
+                    .map(|py| read_file(&py, limit))
                     .transpose()
             })
         }
@@ -1061,7 +1062,7 @@ fn check_linked_python_cache(link: &Path, depth: usize, paths: &Paths) -> io::Re
         return Err(unsupported("linked __pycache__ directory"));
     }
     if let Some(source) = python_source(link, depth)?
-        && paths.rewrite(&mut read_file(&source, INPUT_LIMIT)?)?
+        && paths.rewrite(&mut read_file(&source, input_limit())?)?
     {
         return Err(unsupported(
             "linked CPython cache whose source is relocated",
@@ -1079,7 +1080,9 @@ fn cache_source(pyc: &Path, depth: usize, paths: &Paths) -> io::Result<Option<Pa
         Err(error) if paths.renames_store() && error.kind() == io::ErrorKind::Unsupported => {
             Ok(None)
         }
-        Ok(Some(source)) if paths.renames_store() && fs::metadata(&source)?.len() > INPUT_LIMIT => {
+        Ok(Some(source))
+            if paths.renames_store() && fs::metadata(&source)?.len() > input_limit() =>
+        {
             Ok(None)
         }
         found => found,
@@ -1177,6 +1180,35 @@ pub(super) const INPUT_LIMIT: u64 = 256 << 20;
 // The verifier has no pre-signing size, so use the same absolute bound
 // here and when reading the signed image for entitlement checks.
 pub(super) const FINAL_LIMIT: u64 = INPUT_LIMIT + (16 << 20);
+
+#[cfg(not(test))]
+#[inline]
+pub(super) fn input_limit() -> u64 {
+    INPUT_LIMIT
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INPUT_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(INPUT_LIMIT) };
+}
+
+#[cfg(test)]
+pub(super) fn input_limit() -> u64 {
+    TEST_INPUT_LIMIT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn with_input_limit<T>(limit: u64, f: impl FnOnce() -> T) -> T {
+    struct Reset(u64);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_INPUT_LIMIT.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_INPUT_LIMIT.with(|cell| cell.replace(limit));
+    let _reset = Reset(prev);
+    f()
+}
 
 fn open_file(path: &Path, limit: u64) -> io::Result<(io::Take<File>, u64)> {
     let file = File::open(path)?;

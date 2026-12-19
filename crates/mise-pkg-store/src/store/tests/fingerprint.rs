@@ -431,10 +431,15 @@ fn forgetting_leaves_what_is_not_a_fingerprint() {
     let fixture = Fixture::new();
     assert_eq!(fixture.reuse().unwrap(), 1);
     let directory = manifests::directory(&fixture.store).unwrap();
-    fs::write(directory.join(".tmp-left"), b"partial").unwrap();
+    fs::write(directory.join(".tmp-1-0"), b"partial").unwrap();
     fs::create_dir(directory.join(".settle-1-0")).unwrap();
+    fs::write(directory.join(".settle-1-1"), b"").unwrap();
     fs::write(directory.join("notes"), b"not a fingerprint").unwrap();
     fs::create_dir(directory.join("kept")).unwrap();
+    // Names that only start like an install's leftovers.
+    for name in [".tmp-notes", ".settle-notes", ".tmp-1-0-x", ".tmp-1"] {
+        fs::write(directory.join(name), b"not a fingerprint").unwrap();
+    }
     forget_verbatim_fingerprints(&fixture.store).unwrap();
     assert!(!fixture.manifest().exists());
     let mut names: Vec<_> = fs::read_dir(&directory)
@@ -442,13 +447,68 @@ fn forgetting_leaves_what_is_not_a_fingerprint() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     names.sort();
-    assert_eq!(names, ["kept", "notes"]);
+    assert_eq!(
+        names,
+        [
+            ".settle-notes",
+            ".tmp-1",
+            ".tmp-1-0-x",
+            ".tmp-notes",
+            "kept",
+            "notes"
+        ]
+    );
     assert_eq!(
         fs::read(directory.join("notes")).unwrap(),
         b"not a fingerprint"
     );
     // The next reuse hashes in full again.
     assert_eq!(fixture.reuse().unwrap(), 1);
+}
+
+// A manifest that can't be read, as at mode 000, fails the reset instead
+// of surviving it: a later change of mode would make it usable again.
+#[test]
+fn forgetting_an_unreadable_manifest_fails() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let manifest = fixture.manifest();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(forget_verbatim_fingerprints(&fixture.store).is_err());
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    forget_verbatim_fingerprints(&fixture.store).unwrap();
+    assert!(!manifest.exists());
+}
+
+// A file at an object's name that is not a manifest is never replaced or
+// removed. Every reuse hashes in full instead.
+#[test]
+fn a_file_at_a_manifest_name_is_left_alone() {
+    let fixture = Fixture::new();
+    let manifest = fixture.manifest();
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    fs::set_permissions(
+        manifest.parent().unwrap().parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::set_permissions(
+        manifest.parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::write(&manifest, b"not a fingerprint").unwrap();
+    for _ in 0..2 {
+        assert_eq!(fixture.reuse().unwrap(), 1);
+    }
+    Fixture::settle();
+    fixture.edit(b"DATA");
+    assert!(fixture.install().is_err());
+    forget_verbatim_fingerprints(&fixture.store).unwrap();
+    assert_eq!(fs::read(&manifest).unwrap(), b"not a fingerprint");
 }
 
 #[test]
@@ -608,4 +668,91 @@ fn settling_waits_for_the_clock_and_refuses_what_it_cannot_order() {
         field.copy_from_slice(&old.wrapping_add(value).max(value).to_le_bytes());
         assert!(manifests::settle(temp.path(), &changed).is_err(), "{index}");
     }
+}
+
+// All objects are checked at once. Each answer is its own: a change in a
+// late chunk of a large object fails that object alone.
+#[test]
+fn objects_are_matched_together_and_each_on_its_own() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let names: Vec<String> = (0..20).map(|i| format!("{:032}-object{i}", i)).collect();
+    for (i, name) in names.iter().enumerate() {
+        let root = store.join(name);
+        fs::create_dir(&root).unwrap();
+        // The first object has many entries, so many jobs.
+        for file in 0..if i == 0 { 3000 } else { 3 } {
+            fs::write(root.join(format!("f{file:05}")), b"").unwrap();
+        }
+        let key = (1, "sha256:0");
+        manifests::verify(&store, &root, key, || Ok(())).unwrap();
+    }
+    Fixture::settle();
+    let keys = |hash: &'static str| -> Vec<(&OsStr, u64, &str)> {
+        names
+            .iter()
+            .map(|name| (OsStr::new(name), 1, hash))
+            .collect()
+    };
+    assert!(
+        manifests::matched(&store, &keys("sha256:0"))
+            .iter()
+            .all(|m| *m)
+    );
+    // Another signed hash matches nothing.
+    assert!(
+        !manifests::matched(&store, &keys("sha256:1"))
+            .iter()
+            .any(|m| *m)
+    );
+    // A change to the last file of the large object, and to a small one.
+    for (object, file) in [(0, "f02999"), (7, "f00002")] {
+        let path = store.join(&names[object]).join(file);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let matched = manifests::matched(&store, &keys("sha256:0"));
+    for (index, matched) in matched.into_iter().enumerate() {
+        assert_eq!(matched, index != 0 && index != 7, "{index}");
+    }
+    // An object without a manifest.
+    let mut missing = keys("sha256:0");
+    missing.push((
+        OsStr::new("00000000000000000000000000000099-none"),
+        1,
+        "sha256:0",
+    ));
+    assert!(!manifests::matched(&store, &missing)[20]);
+}
+
+// Objects are matched at once only when every one is present. An install
+// that fetches checks each existing object in turn, after the fetches
+// before it.
+#[test]
+fn manifests_over_the_budget_are_matched_one_at_a_time() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let before = manifests::MATCHED.get();
+    manifests::BUDGET.set(1);
+    let reused = fixture.reuse();
+    manifests::BUDGET.set(64 << 20);
+    // Not at once, but each object still matches its own fingerprint.
+    assert_eq!(reused.unwrap(), 0);
+    assert_eq!(manifests::MATCHED.get(), before);
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    assert_eq!(manifests::MATCHED.get(), before + 1);
+}
+
+#[test]
+fn objects_are_matched_at_once_only_when_none_is_missing() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let batches = || manifests::MATCHED.get();
+    let before = batches();
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    assert_eq!(batches(), before + 1);
+    make_writable(&fixture.store, 0).unwrap();
+    fs::remove_dir_all(fixture.object()).unwrap();
+    fixture.install().unwrap();
+    assert_eq!(batches(), before + 1);
 }

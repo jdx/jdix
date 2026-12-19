@@ -37,22 +37,15 @@ steps:
     command: bash .buildkite/run.sh test:cargo
     retry: *retry
 
-  # Installs approved Nix outputs beside the tests rather than after them.
-  # run.sh decides how many rows a build checks. Linux agents have two cores
-  # and installs are CPU-bound there, so two jobs split the rows.
+  # Installs approved Linux Nix outputs beside the tests rather than after them.
+  # run.sh skips this on PRs that leave the catalog and install path alone.
+  # Apple Silicon catalog rows are verified in nix-index.yml before publishing
+  # (and new tools in nix-native.yml), keeping Buildkite to one Mac VM per build.
   - label: ":linux: catalog"
     key: linux-catalog
     parallelism: 2
     agents:
       queue: linux
-    timeout_in_minutes: 25
-    command: bash .buildkite/run.sh catalog:check
-    retry: *retry
-
-  - label: ":mac: catalog"
-    key: macos-catalog
-    agents:
-      queue: macos
     timeout_in_minutes: 25
     command: bash .buildkite/run.sh catalog:check
     retry: *retry
