@@ -465,3 +465,31 @@ fn refuses_an_import_that_does_not_match_its_hash() {
     // Nothing is left behind but the store itself.
     assert_eq!(fs::read_dir(store.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn installers_refuse_a_nix_store_before_fetching() {
+    let client = crate::Client::default();
+    let root = "/nix/store/00000000000000000000000000000000-example";
+    let fetch = |key: &str| -> io::Result<io::Empty> { panic!("fetched {key}") };
+    let host_has_store = SystemStore::open().is_ok();
+    for (store, verbatim) in [
+        ("/nix/store", true),
+        ("/nix/store", false),
+        ("/nix/var/nix", true),
+        ("/nix", false),
+    ] {
+        if host_has_store && store == STORE && verbatim {
+            continue;
+        }
+        let result = if verbatim {
+            client.install_verbatim(root, Path::new(store), fetch)
+        } else {
+            client.install(root, Path::new(store), fetch)
+        };
+        assert!(result.is_err(), "{store}");
+    }
+    assert!(crate::gc::Registry::initialize(Path::new("/nix/var")).is_err());
+    assert!(!Path::new("/nix/var/.mise-pkg-roots-v1").exists());
+    let source = crate::install_source(Path::new("/nix/var"), root, b"");
+    assert!(source.is_err());
+}
