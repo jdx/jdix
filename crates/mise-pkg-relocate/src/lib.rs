@@ -286,6 +286,29 @@ pub fn verify_relocated(
     walk_store(extracted, prefix, prefix, &paths, closure, Some(existing))
 }
 
+/// Like [verify_relocated], reading each object from its own tree as for
+/// [relocate_trees]. Verifies a prefix that [relocate_trees] wrote.
+pub fn verify_relocated_trees(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+) -> io::Result<Report> {
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    let paths = paths::Paths::new(prefix, &closure)?;
+    let existing = tree::Existing::open(prefix, &paths)?;
+    let mut sources = Vec::with_capacity(objects.len());
+    for (source, tree) in objects {
+        let tree = tree.canonicalize()?;
+        check_overlap(&tree, prefix, prefix)?;
+        if tree.starts_with(prefix) {
+            return Err(invalid("relocation contains its source tree"));
+        }
+        sources.push((source, tree));
+    }
+    let mut state = tree::CopyState::default();
+    state.existing = Some(existing);
+    copy_all(&sources, &paths, prefix, state)
+}
+
 fn walk_store(
     extracted: &Path,
     output: &Path,
