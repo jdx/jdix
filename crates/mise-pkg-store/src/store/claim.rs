@@ -198,6 +198,53 @@ pub(crate) fn claimed(store: &Path, name: &str) -> io::Result<bool> {
 
 /// Refuse to publish or reuse `name` in `store` while it is claimed. The
 /// caller holds the store directory's lock.
+/// Every name with a confirmed claim in `store`, in lower case, read once
+/// for a pass over the whole store. The same locking rule as [claimed]
+/// applies.
+pub(crate) struct Claimed(std::collections::BTreeSet<String>);
+
+impl Claimed {
+    pub(crate) fn read(store: &Path) -> io::Result<Self> {
+        let mut names = std::collections::BTreeSet::new();
+        let claims = claims_directory(store)?;
+        let entries = match fs::read_dir(&claims) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(Self(names));
+            }
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_ascii_lowercase) else {
+                continue;
+            };
+            match open_marker(&entry.path(), false) {
+                Ok(file) if is_confirmed(&file)? => {
+                    names.insert(name);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Self(names))
+    }
+
+    /// Fail with WouldBlock if a claim covers `name`, in any ASCII case.
+    pub(crate) fn refuse(&self, store: &Path, name: &str) -> io::Result<()> {
+        if self.0.contains(&name.to_ascii_lowercase()) {
+            return Err(busy(store, name));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn refuse_claimed(store: &Path, name: &str) -> io::Result<()> {
     if claimed(store, name)? {
         return Err(busy(store, name));

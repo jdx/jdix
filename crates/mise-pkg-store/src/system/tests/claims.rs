@@ -369,3 +369,34 @@ fn setup_creates_the_state_directory_the_store_uses() {
         Path::new(STATE)
     );
 }
+
+#[test]
+fn gc_refuses_a_claimed_name_even_when_the_inventory_names_it() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let registry = Registry::initialize(&store.path()).unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    let object = crate::Object {
+        store_path: BUILT.to_owned(),
+        nar_hash: format!("sha256:{:052}", 1),
+        nar_size: 1,
+        references: vec![],
+        url: format!("nar/{:052}.nar", 1),
+        compression: crate::Compression::None,
+        file_hash: format!("sha256:{:052}", 1),
+        file_size: 1,
+    };
+    let entries = [crate::gc::Entry {
+        object: &object,
+        unreferenced_since: Some(0),
+    }];
+    let inventory = Inventory {
+        complete: true,
+        entries: &entries,
+        roots: &[],
+    };
+    let error = registry.plan(&inventory, 1, 0).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    assert!(claim.path().join("lib/sealed/half").exists());
+}

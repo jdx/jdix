@@ -36,7 +36,7 @@ pub(crate) fn state_directory(store: &Path) -> io::Result<PathBuf> {
     state.push(name);
     Ok(parent.join(state))
 }
-pub(crate) use claim::{refuse_claimed, take as claim};
+pub(crate) use claim::{Claimed, take as claim};
 pub use replay::VerifiedGroup;
 
 const STAGE_PREFIX: &str = ".mise-pkg-stage-";
