@@ -129,7 +129,8 @@ fn install_recursive_nar(
 ///
 /// [Client::install_verbatim] and the other verbatim installs hash an
 /// existing object in full once, then record its file metadata in the
-/// store's private `.mise-pkg-fingerprints-v1` directory. Later installs
+/// store's private state directory, `.mise-pkg-state-<store name>` beside
+/// the store. Later installs
 /// reuse it by that metadata alone while nothing about it changed, change
 /// times included, and hash it in full otherwise. This removes those
 /// records. Use it to check for corruption the metadata cannot show, such
@@ -189,8 +190,9 @@ impl Client {
     /// the other layout fails verification.
     ///
     /// An existing object is hashed in full on its first reuse, which then
-    /// records its file metadata in the store's reserved
-    /// `.mise-pkg-fingerprints-v1` directory. Later reuses skip the hash
+    /// records its file metadata in the store's private state directory,
+    /// `.mise-pkg-state-<store name>` beside the store, never in the store
+    /// itself. Later reuses skip the hash
     /// while that metadata, change times included, is unchanged. See
     /// [forget_verbatim_fingerprints].
     pub fn install_verbatim<R: Read>(

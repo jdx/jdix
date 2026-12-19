@@ -41,7 +41,7 @@ impl Fixture {
     }
 
     fn manifest(&self) -> PathBuf {
-        self.store.join(manifests::DIRECTORY).join(NAME)
+        manifests::directory(&self.store).unwrap().join(NAME)
     }
 
     // Change times are coarse on some filesystems. Let a later change land
@@ -75,14 +75,32 @@ fn an_unchanged_object_is_hashed_once() {
     let meta = fixture.manifest().symlink_metadata().unwrap();
     assert!(meta.is_file());
     assert_eq!(meta.mode() & 0o777, 0o600);
-    let directory = fixture.manifest().parent().unwrap().metadata().unwrap();
-    assert_eq!(directory.mode() & 0o777, 0o700);
+    // In private state beside the store. The store holds only its object.
+    let directory = fixture.manifest().parent().unwrap().to_owned();
+    let state = directory.parent().unwrap();
+    assert_eq!(directory.file_name().unwrap(), "fingerprints-v1");
+    assert_eq!(
+        state,
+        fixture
+            .store
+            .parent()
+            .unwrap()
+            .join(".mise-pkg-state-store")
+    );
+    for path in [&directory, state] {
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o700);
+    }
+    let names: Vec<_> = fs::read_dir(&fixture.store)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [NAME]);
     for _ in 0..3 {
         assert_eq!(fixture.reuse().unwrap(), 0);
     }
     // Forcing a full check removes every record. The next reuse records again.
     forget_verbatim_fingerprints(&fixture.store).unwrap();
-    assert!(!fixture.store.join(manifests::DIRECTORY).exists());
+    assert!(!manifests::directory(&fixture.store).unwrap().exists());
     assert_eq!(fixture.reuse().unwrap(), 1);
     assert_eq!(fixture.reuse().unwrap(), 0);
 }
@@ -155,12 +173,16 @@ fn untrusted_manifests_are_ignored() {
 
     // Each of these must lead to a full hash, which then records the
     // manifest again.
-    let cases: [(&str, &dyn Fn()); 6] = [
+    let state = directory.parent().unwrap().to_owned();
+    let cases: [(&str, &dyn Fn()); 7] = [
         ("group-writable manifest", &|| {
             fs::set_permissions(&manifest, fs::Permissions::from_mode(0o620)).unwrap();
         }),
         ("readable directory", &|| {
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).unwrap();
+        }),
+        ("readable state directory", &|| {
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).unwrap();
         }),
         ("symlinked manifest", &|| {
             let elsewhere = fixture.store.parent().unwrap().join("elsewhere");
@@ -194,7 +216,9 @@ fn untrusted_manifests_are_ignored() {
         assert_eq!(manifests::FULL.get() - before, 1, "{case}");
         // The full check records the same manifest again, except in a
         // directory it cannot trust, which it leaves alone.
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        for path in [&directory, &state] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let meta = manifest.symlink_metadata().unwrap();
         assert!(meta.is_file() && meta.mode() & 0o777 == 0o600, "{case}");
         assert_eq!(fs::read(&manifest).unwrap(), recorded, "{case}");
@@ -227,7 +251,7 @@ fn only_verbatim_stores_record_fingerprints() {
     for _ in 0..3 {
         cache.install(&store).unwrap();
     }
-    assert!(!store.join(manifests::DIRECTORY).exists());
+    assert!(!manifests::directory(&store).unwrap().exists());
     make_writable(&store, 0).unwrap();
 }
 
@@ -322,4 +346,20 @@ fn recorded_paths_stay_inside_the_object() {
     for len in (1..whole.len()).filter(|&len| len != entry(b"").len()) {
         assert!(manifests::recorded(&whole[..len]).is_none(), "{len}");
     }
+}
+
+// Like /nix/store under a /nix that only root can change: nothing can be
+// recorded, so every reuse hashes in full, and nothing fails.
+#[test]
+fn a_store_without_writable_state_is_hashed_every_time() {
+    let fixture = Fixture::new();
+    let parent = fixture.store.parent().unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let reuses = [fixture.reuse(), fixture.reuse()];
+    let recorded = manifests::directory(&fixture.store).unwrap().exists();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    for reuse in reuses {
+        assert_eq!(reuse.unwrap(), 1);
+    }
+    assert!(!recorded);
 }

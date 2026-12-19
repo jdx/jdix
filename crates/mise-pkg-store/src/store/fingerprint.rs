@@ -18,22 +18,26 @@
 //! bit rot on the device, and a change by root or by raw writes to the disk
 //! that keeps or resets the change time.
 //!
-//! Manifests live in [DIRECTORY], one per object under its store name.
+//! Manifests live outside the store, in the store's private state
+//! directory beside it ([directory]), one per object under its store name.
+//! Nothing is added to the store itself, which may be `/nix/store`.
 //! Anything that removes an object should remove its manifest too, though a
 //! manifest left behind can never vouch for a later object at the same name:
 //! it binds the signed NAR hash and size, and a new tree has new inodes and
 //! change times.
 use super::invalid;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// The store's private directory of object fingerprints. Never an object
-/// name, which starts with a 32-character hash.
-pub(crate) const DIRECTORY: &str = ".mise-pkg-fingerprints-v1";
+/// The private state of the store `<parent>/<name>` lives in
+/// `<parent>/.mise-pkg-state-<name>`.
+const STATE_PREFIX: &str = ".mise-pkg-state-";
+/// Object fingerprints, in the state directory.
+const DIRECTORY: &str = "fingerprints-v1";
 const MAGIC: &[u8] = b"mise-pkg store fingerprint\0";
 const FORMAT: u8 = 1;
 // 100,000 nodes with long names stay well below this.
@@ -58,9 +62,10 @@ pub(super) fn verify(
     let name = path
         .file_name()
         .ok_or_else(|| invalid("invalid store name"))?;
-    let manifest = store.join(DIRECTORY).join(name);
+    let directory = directory(store)?;
+    let manifest = directory.join(name);
     let binding = binding(name, nar_size, nar_hash);
-    if let Ok(recorded) = read(store, &manifest)
+    if let Ok(recorded) = read(&directory, &manifest)
         && let Some(entries) = recorded.strip_prefix(binding.as_slice())
         && unchanged(path, entries)
     {
@@ -74,7 +79,7 @@ pub(super) fn verify(
     if let Err(error) = full() {
         // Only an unchanged tree can match a manifest, so a stale one could
         // only cost a walk. Remove it anyway.
-        let _ = forget(store, &manifest);
+        let _ = forget(&directory, &manifest);
         return Err(error);
     }
     // A manifest is a cache. Failing to write one leaves the next reuse
@@ -82,7 +87,7 @@ pub(super) fn verify(
     if let Ok(before) = before {
         let mut after = before[..header].to_vec();
         if snapshot(path, &mut after).is_ok() && after == before {
-            let _ = write(store, name, &before);
+            let _ = write(&directory, name, &before);
         }
     }
     Ok(())
@@ -91,16 +96,36 @@ pub(super) fn verify(
 /// Remove every fingerprint in `store`, so that the next reuse of each
 /// verbatim object hashes it in full.
 pub(crate) fn forget_all(store: &Path) -> io::Result<()> {
-    let directory = store.join(DIRECTORY);
-    match super::open_private(&directory) {
+    let directory = directory(store)?;
+    match open(&directory) {
         Ok(_) => fs::remove_dir_all(directory),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
 }
 
-fn forget(store: &Path, manifest: &Path) -> io::Result<()> {
-    super::open_private(&store.join(DIRECTORY))?;
+/// The directory of fingerprints for the objects in `store`. It may not
+/// exist, or this user may not be able to create it, as for `/nix/store`
+/// under a `/nix` that only root can change. Then nothing is recorded and
+/// every reuse hashes in full.
+pub(super) fn directory(store: &Path) -> io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (store.parent(), store.file_name()) else {
+        return Err(invalid("expected a named store directory"));
+    };
+    let mut state = OsString::from(STATE_PREFIX);
+    state.push(name);
+    Ok(parent.join(state).join(DIRECTORY))
+}
+
+/// Open the fingerprint `directory` if it and its state directory are
+/// private and this user's.
+fn open(directory: &Path) -> io::Result<File> {
+    super::open_private(directory.parent().unwrap())?;
+    super::open_private(directory)
+}
+
+fn forget(directory: &Path, manifest: &Path) -> io::Result<()> {
+    open(directory)?;
     match fs::remove_file(manifest) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -288,12 +313,12 @@ pub(super) fn recorded(mut rest: &[u8]) -> Option<Vec<Recorded<'_>>> {
 
 // Only a private manifest in a private directory, both owned by this user,
 // can vouch for an object.
-fn read(store: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
-    use rustix::fs::{Mode, OFlags, open};
+fn read(directory: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags};
 
-    super::open_private(&store.join(DIRECTORY))?;
+    open(directory)?;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = File::from(open(manifest, flags, Mode::empty())?);
+    let file = File::from(rustix::fs::open(manifest, flags, Mode::empty())?);
     let meta = file.metadata()?;
     if !meta.is_file()
         || meta.uid() != rustix::process::geteuid().as_raw()
@@ -310,13 +335,14 @@ fn read(store: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
 
 // Neither the file nor the rename is synced: a manifest lost or cut short
 // in a crash only fails to match, which costs one full hash.
-fn write(store: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
-    let directory = super::create_private(&store.join(DIRECTORY))?;
-    drop(directory);
+fn write(directory: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    // Creates the state directory too, both 0700.
+    super::create_private(directory)?;
+    open(directory)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".tmp-")
-        .tempfile_in(store.join(DIRECTORY))?;
+        .tempfile_in(directory)?;
     temp.write_all(bytes)?;
-    temp.persist(store.join(DIRECTORY).join(name))?;
+    temp.persist(directory.join(name))?;
     Ok(())
 }
