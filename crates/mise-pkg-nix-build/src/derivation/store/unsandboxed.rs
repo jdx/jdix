@@ -577,8 +577,8 @@ struct Reap {
     /// Whether every process [Self::settle] gave up on holds every lock in
     /// [Self::markers], so that the locks last exactly as long as they do.
     survivors_hold_every_lock: bool,
-    /// Pidfds of processes killed and not yet reaped.
-    killed: Vec<rustix::fd::OwnedFd>,
+    /// Pidfds of processes killed and not yet reaped, one per pid.
+    killed: Vec<(u32, rustix::fd::OwnedFd)>,
     /// Held until the builder's processes are settled, after the fields
     /// above.
     _subreaper: Subreaper,
@@ -648,8 +648,13 @@ impl Reap {
                 let _ = rustix::process::kill_process_group(group, Signal::KILL);
             }
             for found in &left {
-                self.killed
-                    .extend(kill(found.pid, self.group, &self.markers, self.since));
+                if let Some(pidfd) = kill(found.pid, self.group, &self.markers, self.since) {
+                    track(
+                        &mut self.killed,
+                        found.pid.as_raw_nonzero().get() as u32,
+                        pidfd,
+                    );
+                }
             }
             reap(&mut self.killed);
             if Instant::now() > deadline {
@@ -939,14 +944,23 @@ fn kill(
     }
 }
 
+/// Track the pidfd of a killed process, replacing any earlier one for the
+/// same pid, so a process that survives many rounds of settling holds one
+/// descriptor. A pid is reused only once its process was reaped, so an
+/// earlier pidfd for it never names a process still to reap.
+fn track(killed: &mut Vec<(u32, rustix::fd::OwnedFd)>, pid: u32, pidfd: rustix::fd::OwnedFd) {
+    killed.retain(|(tracked, _)| *tracked != pid);
+    killed.push((pid, pidfd));
+}
+
 /// Reap each killed process that has exited and is this process's child,
 /// adopted as [Subreaper], keeping the others. One whose parent still runs
 /// is not this process's child yet (ECHILD); it is kept, since once that
 /// parent exits it is adopted here. A pidfd names one process, so another
 /// child, such as one another thread waits for, is never reaped.
-fn reap(killed: &mut Vec<rustix::fd::OwnedFd>) {
+fn reap(killed: &mut Vec<(u32, rustix::fd::OwnedFd)>) {
     use rustix::process::{WaitId, WaitIdOptions, waitid};
-    killed.retain(|pidfd| {
+    killed.retain(|(_, pidfd)| {
         loop {
             match waitid(
                 WaitId::PidFd(pidfd.as_fd()),

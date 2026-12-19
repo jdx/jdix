@@ -441,6 +441,17 @@ mkdir -p "$out" && echo done > "$out/x""#;
     assert_eq!(fixture.claims(), 0);
 }
 
+#[test]
+fn a_process_killed_again_keeps_one_pidfd() {
+    let me = rustix::process::getpid();
+    let open = || rustix::process::pidfd_open(me, rustix::process::PidfdFlags::empty()).unwrap();
+    let mut killed = Vec::new();
+    for _ in 0..3 {
+        track(&mut killed, me.as_raw_nonzero().get() as u32, open());
+    }
+    assert_eq!(killed.len(), 1);
+}
+
 const INPUT: &str = "ffffffffffffffffffffffffffffffff-input";
 
 /// A local input in a private store beside the fixture's system store.
@@ -852,7 +863,7 @@ fn what_an_exited_builder_leaves_is_still_found() {
     let pid = rustix::process::Pid::from_raw(left as i32).unwrap();
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
     rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).unwrap();
-    let mut killed = vec![pidfd];
+    let mut killed = vec![(left, pidfd)];
     for _ in 0..500 {
         reap(&mut killed);
         if killed.is_empty() {
