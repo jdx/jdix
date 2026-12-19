@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 
 interface InstallMethod {
   id: string;
@@ -16,17 +16,29 @@ const methods: InstallMethod[] = [
 
 const selected = ref("mise");
 const status = ref("");
+let copyTimer: number | undefined;
+
+function clearCopyTimer() {
+  if (copyTimer !== undefined) {
+    window.clearTimeout(copyTimer);
+    copyTimer = undefined;
+  }
+}
+
+onBeforeUnmount(clearCopyTimer);
 
 const current = computed(
   () => methods.find((m) => m.id === selected.value) ?? methods[0],
 );
 
 async function copyCommand() {
+  clearCopyTimer();
   try {
     await navigator.clipboard.writeText(current.value.command);
     status.value = "Copied";
-    window.setTimeout(() => {
-      if (status.value === "Copied") status.value = "";
+    copyTimer = window.setTimeout(() => {
+      status.value = "";
+      copyTimer = undefined;
     }, 2000);
   } catch {
     status.value = "Select the command to copy it.";
@@ -42,7 +54,7 @@ async function copyCommand() {
         :key="method.id"
         type="button"
         :aria-pressed="selected === method.id"
-        @click="selected = method.id; status = ''"
+        @click="clearCopyTimer(); selected = method.id; status = ''"
       >
         {{ method.label }}
       </button>

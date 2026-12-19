@@ -16,13 +16,13 @@ Compatibility with upstream Nix is measured against **real, unchanged open-sourc
 
 Every project is frozen at an exact commit SHA and evaluated side-by-side against **official Nix 2.36** on Linux (`x86_64-linux`), alongside a 20-project subset on Apple Silicon (`aarch64-darwin`).
 
-### What is verified on evaluated selections
+### What the scoreboard verifies
 
-1. **Exact `.drv` closure equality:** For every selection that evaluates natively, both evaluators must pick the same root `.drv`, produce the exact same set of transitive `.drv` paths, and emit identical v4 derivation JSON for every node (plus identical app `program` strings). Any mismatch is logged as a regression case — **0 mismatches** across all natively evaluated selections.
-2. **End-to-end realization & smoke test:** Realizes packages, apps, and dev shells from `cache.nixos.org` + local sandboxed builds, then executes each selection's smoke command inside a network-less sandbox.
-3. **Offline `strace` audit (Linux):** Verifies that warm offline runs execute **zero network `connect()` calls** and **zero host `nix` binaries**.
-4. **Checkout cleanliness:** Confirms every Git repository stays at its exact commit with zero untracked, ignored, or modified files and zero installed Git hooks.
-5. **Cold & warm latency, peak RSS, and disk usage:** Tracked per selection against official Nix from matching compressed binary caches.
+1. **Exact `.drv` closure equality (evaluated subset):** For every selection that evaluates natively, both evaluators must pick the same root `.drv`, produce the exact same set of transitive `.drv` paths, and emit identical v4 derivation JSON for every node (plus identical app `program` strings). Any mismatch is logged as a regression case — **0 mismatches** across all natively evaluated selections.
+2. **End-to-end realization & smoke test (realized subset):** For the subset of selections marked for realization in `selections.tsv`, realizes packages, apps, and dev shells from `cache.nixos.org` + local sandboxed builds and executes each selection's smoke command inside a network-less sandbox.
+3. **Offline `strace` audit (Linux audited runs):** Verifies that audited warm offline runs execute **zero network `connect()` calls** and **zero host `nix` binaries**.
+4. **Checkout cleanliness (all projects):** Confirms every Git repository stays at its exact commit with zero untracked, ignored, or modified files and zero installed Git hooks.
+5. **Cold & warm latency, peak RSS, and disk usage (Linux comparable subset):** Tracked on Linux over the selections realized with comparable timings on both sides against official Nix.
 
 ## Differential & nixpkgs sweeps
 
