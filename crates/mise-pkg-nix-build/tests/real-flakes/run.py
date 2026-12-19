@@ -116,15 +116,17 @@ TIME_MOUNTS = [
 ]
 
 
-def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.DEVNULL, mounts=TIME_MOUNTS):
+def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.DEVNULL, mounts=TIME_MOUNTS,
+             final=()):
     """Run inner inside sandbox and return (exit code, wall seconds, peak RSS in MiB).
-    `sandbox` is a Bubblewrap command line ending before `--`."""
+    `sandbox` is a Bubblewrap command line ending before `--`; `final`
+    follows every mount, such as a read-only remount of the root."""
     with tempfile.TemporaryDirectory() as report:
         # Only the file is writable inside: with `--ifd`, Nix's builds run
         # in this sandbox, and a tree they left here would have to be removed.
         time_file = Path(report, "time")
         time_file.touch()
-        cmd = [*prlimit(), *sandbox, *mounts, "--bind", str(time_file), "/report/time", "--",
+        cmd = [*prlimit(), *sandbox, *mounts, "--bind", str(time_file), "/report/time", *final, "--",
                "/usr/bin/time", "-f", "%e %M", "-o", "/report/time", *inner]
         rc = run_limited(cmd, timeout, 5, stdout=stdout, stderr=stderr, stdin=stdin)
         return rc, *read_time(time_file)

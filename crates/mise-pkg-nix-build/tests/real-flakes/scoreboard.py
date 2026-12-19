@@ -21,6 +21,7 @@ except hash-pinned fixed-output fetches during the Nix prime.
 """
 
 import argparse
+import base64
 import collections
 import concurrent.futures
 import fcntl
@@ -163,6 +164,7 @@ class Context:
                 self.cohort[fields[0]] = fields
         self.selections = read_selections(args.selections) if args.selections.exists() else {}
         self.jobs = args.jobs
+        self.nix_cold = getattr(args, "nix_cold", COLD_MODES[0])
 
     def slug(self, pid):
         return self.cohort[pid][1]
@@ -238,21 +240,17 @@ def override(options, settings):
 
 class Nix(h.Nix):
     """run.py's official Nix with per-phase settings. `net` shares the
-    network (for substitution and hash-pinned fetches only), `cache`
-    replaces the file:// substituter `--ifd` mounts, and `prime` mounts
-    another private store read-only at /prime for substitution."""
+    network (for substitution and hash-pinned fetches only), and `mounts`
+    adds Bubblewrap mounts, such as a substituter for a cold run."""
 
-    def __init__(self, data, system, ifd, net=False, settings=None, prime=None):
+    def __init__(self, data, system, ifd, net=False, settings=None, mounts=()):
         super().__init__(data, system, online=net, ifd=ifd)
         self.settings = dict(settings or {})
-        self.prime = prime
+        self.mounts = list(mounts)
         self.path = None
 
     def store_mounts(self, dirs):
-        mounts = super().store_mounts(dirs)
-        if self.prime is not None:
-            mounts += ["--ro-bind", str(self.prime), "/prime/nix"]
-        return mounts
+        return super().store_mounts(dirs) + self.mounts
 
     def command(self, dirs, project, args, extra_mounts=(), program=h.NIX):
         sandbox, inner = super().command(dirs, project, args, extra_mounts, program)
@@ -272,7 +270,13 @@ class Nix(h.Nix):
         """Run Nix with a timeout of its own; (exit, seconds, peak MiB)."""
         with open(out, "wb") as stdout, open(err, "wb") as stderr:
             sandbox, inner = self.command(dirs, project, args)
-            return h.measured(sandbox, inner, stdout, stderr, timeout=timeout)
+            # Builds run unsandboxed here (`sandbox = false`). In Nix's own
+            # sandbox a build user cannot create directories at the root,
+            # such as its HOME, /homeless-shelter, which Nix refuses to
+            # build with once a build left it behind. So offline phases,
+            # which build, get a read-only root after every mount.
+            final = ["--remount-ro", "/"] if self.ifd and not self.online else []
+            return h.measured(sandbox, inner, stdout, stderr, timeout=timeout, final=final)
 
 
 def pool_map(jobs, function, items):
@@ -888,7 +892,8 @@ def native_selection(ctx, selection, row, work_root):
     h.clear(out)
     out.mkdir(parents=True)
     command = native_command(selection)
-    result = {"id": pid, "tag": selection.tag, "kind": selection.kind, "command": command}
+    result = {"id": pid, "tag": selection.tag, "kind": selection.kind, "command": command,
+              "warm_method": WARM_METHOD}
     # stage_native requires strace on Linux.
     linux_audit = not h.DARWIN
     # The library refuses directories others can write to, up to its own.
@@ -966,6 +971,12 @@ def comparison_id(selection, row, side):
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()[:16]
 
 
+# What a native warm run measures: a second build, run or develop that
+# reuses the cold run's store, build directories and prefix. Rows from the
+# earlier method, which relocated into a fresh second prefix, are superseded.
+WARM_METHOD = "same-prefix"
+
+
 def current(ctx, results, compared, side):
     """The realization rows in `results` that belong to the current
     comparison of their selection. A native row realized with another
@@ -978,6 +989,10 @@ def current(ctx, results, compared, side):
             if not (result and row and result.get("comparison") == comparison_id(selection, row, side)):
                 continue
             if side == "native" and result.get("command") != native_command(selection):
+                continue
+            if side == "native" and result.get("warm_method") != WARM_METHOD:
+                continue
+            if side == "nix" and result.get("cold_from", "local-store") != ctx.nix_cold:
                 continue
             rows[selection.key] = result
     return rows
@@ -1163,6 +1178,81 @@ def nix_prime(ctx, pid, chosen, out):
     return dirs, summary
 
 
+# The key cache.nixos.org signs with, which the native side checks too.
+CACHE_KEY = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+COLD_CACHE = "/cold-cache"
+# Where Nix's cold run substitutes from: `binary-cache` is a file:// cache
+# of compressed NARs with signatures checked, as the native side reads its
+# mirror; `local-store` is the earlier unpacked, trusted store.
+COLD_MODES = ("binary-cache", "local-store")
+
+
+def public_key(secret):
+    """The public key of a Nix secret signing key: `name:base64(seed ||
+    public key)` in libsodium's layout, so the last 32 bytes."""
+    name, _, key = secret.strip().partition(":")
+    return f"{name}:{base64.b64encode(base64.b64decode(key)[32:]).decode()}"
+
+
+def path_infos(document):
+    """(store path, info) pairs from `nix path-info --json`, a map or a
+    list depending on the Nix version."""
+    if isinstance(document, dict):
+        items = document.items()
+    else:
+        items = ((info.get("path"), info) for info in document)
+    for path, info in items:
+        if path and info:
+            yield path if path.startswith("/") else "/nix/store/" + path, info
+
+
+def cold_cache(ctx, pid, prime_dirs, out):
+    """Copy the prime store into a file:// binary cache of zstd-compressed
+    NARs, the compression cache.nixos.org serves most paths in, so Nix's
+    cold run decompresses and checks signatures as the native side does
+    with its mirror. Paths from cache.nixos.org keep its signatures and
+    fixed outputs their content address. The few paths built offline for
+    the fetchers have neither, so a key made for this prime signs them.
+    Returns (cache directory, public key, summary)."""
+    root = prime_dirs.base.parent
+    cache, keys = root / "k", root / "keys"
+    for path in (cache, keys):
+        h.clear(path)
+    (cache / h.TRACE).mkdir(parents=True)
+    keys.mkdir(mode=0o700)
+    project = ctx.data / "git" / pid
+    nix = Nix(ctx.data, ctx.system, ifd=True, settings={"substituters": ""},
+              mounts=["--bind", str(cache), COLD_CACHE, "--ro-bind", str(keys), "/keys"])
+    summary = {}
+
+    def run(label, args):
+        rc, seconds, _ = nix.timed(prime_dirs, project, args, out / f"cache.{label}.out", out / f"cache.{label}.err",
+                                   PHASE_TIMEOUT)
+        summary[f"{label}_seconds"] = seconds
+        if rc:
+            raise RuntimeError(f"{label}: {tail(out / f'cache.{label}.err', 1500)}")
+
+    try:
+        run("paths", ["path-info", "--json", "--all", "--sigs"])
+        infos = list(path_infos(json.loads((out / "cache.paths.out").read_text())))
+        unsigned = sorted(path for path, info in infos if not info.get("ca") and not any(
+            str(sig).startswith(CACHE_KEY.split(":")[0] + ":") for sig in info.get("signatures") or ()))
+        summary.update(paths=len(infos), signed_here=len(unsigned))
+        run("key", ["key", "generate-secret", "--key-name", f"real-flakes-prime-{pid}"])
+        secret = (out / "cache.key.out").read_text()
+        (keys / "secret").write_text(secret)
+        (out / "cache.key.out").unlink()
+        public = public_key(secret)
+        if unsigned:
+            run("sign", ["store", "sign", "--key-file", "/keys/secret", *unsigned])
+        run("copy", ["copy", "--all", "--to", f"file://{COLD_CACHE}?compression=zstd"])
+    except (RuntimeError, OSError, ValueError) as error:
+        return None, None, dict(summary, status="error", stage="cache", error=str(error))
+    finally:
+        h.clear(keys)
+    return cache, public, dict(summary, status="ok")
+
+
 def nix_smoke(store_nix, program, args):
     """Run a program from a Nix store, mounted read-only at /nix: no
     network, empty home, no credentials."""
@@ -1181,35 +1271,53 @@ def nix_smoke(store_nix, program, args):
     return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[-300:]}
 
 
-def main_program(store_nix, out_path, row):
-    """The program `nix run` would pick from a package output."""
+def main_program(store_nix, out_paths, row):
+    """The program `nix run` would pick from the built outputs: the first
+    output with `bin/<mainProgram>`, else a single executable in `bin`.
+    `nix build` prints every output it installs, such as a `man` output
+    before `out`, so the first path alone is not where the program is."""
     name = row.get("mainProgram")
-    bin_dir = store_nix / "store" / h.strip(out_path) / "bin"
-    if name:
-        return f"{out_path}/bin/{name}"
-    try:
-        programs = sorted(p.name for p in bin_dir.iterdir() if os.access(p, os.X_OK))
-    except OSError:
-        return None
-    return f"{out_path}/bin/{programs[0]}" if len(programs) == 1 else None
+    for out_path in out_paths:
+        bin_dir = store_nix / "store" / h.strip(out_path) / "bin"
+        try:
+            programs = sorted(p.name for p in bin_dir.iterdir() if os.access(p, os.X_OK))
+        except OSError:
+            continue
+        if name:
+            if name in programs:
+                return f"{out_path}/bin/{name}"
+        elif len(programs) == 1:
+            return f"{out_path}/bin/{programs[0]}"
+    return None
 
 
-def nix_selection(ctx, selection, row, prime_dirs, prime, out):
+def nix_selection(ctx, selection, row, prime_dirs, prime, out, cache=None):
     pid = selection.pid
     project = ctx.data / "git" / pid
     base = ctx.results / "work" / "nix" / pid / "c"
     h.clear(base)
     dirs = dirs_at(ctx.data, pid, base, True)
     dirs.make()
-    settings = {
+    if cache is None:
         # Nix skips this store as a substituter unless it is trusted. Its
         # paths are cache.nixos.org's (signed), fixed outputs (checked by
         # hash) and the few builds those fetchers needed.
-        "substituters": "local?root=/prime&read-only=true&trusted=true",
-        "extra-experimental-features": "read-only-local-store", **NIX_BUILD,
-    }
-    nix = Nix(ctx.data, ctx.system, ifd=True, settings=settings, prime=prime_dirs.nix)
-    result = {"id": pid, "tag": selection.tag, "kind": selection.kind}
+        settings = {"substituters": "local?root=/prime&read-only=true&trusted=true",
+                    "extra-experimental-features": "read-only-local-store"}
+        mounts = ["--ro-bind", str(prime_dirs.nix), "/prime/nix"]
+    else:
+        # Untrusted, so every path needs a signature from one of these keys
+        # or a valid content address. Nix skips a file:// substituter it
+        # cannot write a build trace to: only this run's trace is writable.
+        directory, public = cache
+        trace = base / "cache-trace"
+        trace.mkdir(parents=True)
+        settings = {"substituters": f"file://{COLD_CACHE}", "require-sigs": "true",
+                    "trusted-public-keys": f"{CACHE_KEY} {public}"}
+        mounts = ["--ro-bind", str(directory), COLD_CACHE, "--bind", str(trace), f"{COLD_CACHE}/{h.TRACE}"]
+    nix = Nix(ctx.data, ctx.system, ifd=True, settings={**settings, **NIX_BUILD}, mounts=mounts)
+    result = {"id": pid, "tag": selection.tag, "kind": selection.kind,
+              "cold_from": "local-store" if cache is None else "binary-cache"}
     error = h.seed(nix, ctx.data, pid, dirs, missing_ok=True)
     if error:
         result["cold"] = {"status": "error", "stage": "seed", "error": error}
@@ -1265,7 +1373,7 @@ def nix_selection(ctx, selection, row, prime_dirs, prime, out):
         else:
             paths = [p for p in tail(out / "cold.out", 10 ** 6).split() if p.startswith("/nix/store/")]
             program = row["nix"].get("program") if selection.kind == "app" else (
-                main_program(dirs.nix, paths[0], row) if paths else None)
+                main_program(dirs.nix, paths, row))
             result["smoke"] = nix_smoke(dirs.nix, program, selection.smoke_args())
     h.clear(base)
     return result
@@ -1279,6 +1387,12 @@ def nix_project(ctx, pid, compared):
     h.clear(out_root)
     out_root.mkdir(parents=True)
     prime_dirs, prime = nix_prime(ctx, pid, chosen, out_root)
+    cache = None
+    if prime.get("status") == "ok" and ctx.nix_cold == "binary-cache":
+        directory, public, prime["cache"] = cold_cache(ctx, pid, prime_dirs, out_root)
+        if directory is None:
+            prime.update(status="error", stage="cache", error=prime["cache"]["error"])
+        cache = (directory, public)
     results = {}
     for selection, row in chosen:
         out = out_root / selection.tag
@@ -1288,11 +1402,12 @@ def nix_project(ctx, pid, compared):
                                       "cold": dict(prime, stage="prime"),
                                       "comparison": comparison_id(selection, row, "nix")}
             continue
-        result = nix_selection(ctx, selection, row, prime_dirs, prime, out)
+        result = nix_selection(ctx, selection, row, prime_dirs, prime, out, cache)
         result["prime"] = {k: v for k, v in prime.items() if k != "fod_outputs"}
         result["comparison"] = comparison_id(selection, row, "nix")
         results[selection.key] = result
     h.clear(prime_dirs.base)
+    h.clear(prime_dirs.base.parent / "k")
     return results
 
 
@@ -1457,6 +1572,34 @@ def bucket_for(stage, text):
 
 BOTH_FAIL = ("both eval", "native smoke (Nix too)")
 NIX_FAIL = ("nix realize",)
+NIX_HARNESS = "nix harness"
+# Official Nix failures caused by how this harness runs it, not by Nix or
+# the project: builds unsandboxed in a shared outer sandbox, or a prime
+# that could not prepare what the cold run substitutes. Counted apart, not
+# as Nix failing.
+HARNESS_ERRORS = [
+    ("home directory left by an earlier unsandboxed build",
+     re.compile(r'home directory "/homeless-shelter" exists')),
+    ("temporary directory outside the build directory", re.compile(r"/tmp/[\w.-]+: createDirectory")),
+    ("working directory missing in the unsandboxed build", re.compile(r"Failed to setup working directory")),
+    ("Nix internal assertion with builds unsandboxed", re.compile(r"Assertion '!\(flags & O_NOFOLLOW\)'")),
+]
+
+
+def harness_failure(nix):
+    """The harness cause of an official Nix realization failure, if any."""
+    for phase in ("cold", "warm"):
+        value = (nix or {}).get(phase) or {}
+        if value.get("status") in (None, "ok"):
+            continue
+        if value.get("stage") in ("prime", "cache", "seed"):
+            return f"{value['stage']} failed"
+        text = error_text(value) or ""
+        for name, pattern in HARNESS_ERRORS:
+            if pattern.search(text):
+                return name
+        return None
+    return None
 
 
 def outcome(selection, compared, native, nix):
@@ -1531,6 +1674,10 @@ def nix_stop(nix):
     listed apart in the report. A selection Nix did not realize has none."""
     if nix is None:
         return None
+    harness = harness_failure(nix)
+    if harness:
+        value = nix.get("cold") if (nix.get("cold") or {}).get("status") != "ok" else nix.get("warm")
+        return f"{NIX_HARNESS}: {harness}", error_text(value) or ""
     for phase in ("cold", "warm"):
         value = nix.get(phase)
         if value is not None and value.get("status") != "ok":
@@ -1540,6 +1687,23 @@ def nix_stop(nix):
         text = smoke_error(nix["smoke"])
         return bucket_for("nix realize smoke", text), text
     return None
+
+
+def timeouts(row, native, nix):
+    """(side, phase, limit in minutes) for each phase of a selection that
+    ran out of time. Medians leave these out, so the report lists them."""
+    found = []
+    if row and str(row["native"].get("exit")) == "124":
+        found.append(("native", "eval", h.TIMEOUT // 60))
+    for mode in ("online", "offline"):
+        value = (native or {}).get(mode) or {}
+        if value.get("stage") == "timeout" or value.get("exit") == 124:
+            found.append(("native", f"realize {mode}", PHASE_TIMEOUT // 60))
+    for phase in ("cold", "warm"):
+        value = (nix or {}).get(phase) or {}
+        if value.get("stage") == "timeout" or value.get("exit") == 124:
+            found.append(("nix", phase, PHASE_TIMEOUT // 60))
+    return found
 
 
 def median(values):
@@ -1622,7 +1786,8 @@ def stage_report(ctx, ids, output, title, record=False):
     checks = load(ctx.results / "checks.json")
     buckets = collections.defaultdict(list)
     projects, totals = [], collections.Counter()
-    selection_rows = []
+    selection_rows, timed_out = [], []
+    harness_causes = collections.Counter()
     for pid in ids:
         sels = ctx.selections.get(pid, [])
         fields = ctx.cohort[pid]
@@ -1644,7 +1809,10 @@ def stage_report(ctx, ids, output, title, record=False):
                 p["realize"] += 1
                 p["native_works"] += bool(works(n, "native"))
                 p["nix_works"] += bool(works(x, "nix"))
-                p["nix_tried"] += x is not None
+                p["nix_tried"] += x is not None and not harness_failure(x)
+                p["nix_harness"] += bool(harness_failure(x))
+                if harness_failure(x):
+                    harness_causes[harness_failure(x)] += 1
                 audit_result = ((n or {}).get("offline") or {}).get("audit")
                 if audit_result:
                     p["audited"] += 1
@@ -1652,6 +1820,8 @@ def stage_report(ctx, ids, output, title, record=False):
                     p["nix_execs"] += bool(audit_result.get("nix_programs"))
                 if n and n.get("command") != "realize" and (n.get("offline") or {}).get("hook") is not None:
                     p["hooks"] += 1
+            for side, phase, limit in timeouts(row, n, x):
+                timed_out.append((pid, selection, side, phase, limit))
             eval_seconds = (row or {}).get("native", {}).get("seconds")
             nm, xm = native_metrics(n, eval_seconds), nix_metrics(x)
             if nm and xm:
@@ -1666,7 +1836,11 @@ def stage_report(ctx, ids, output, title, record=False):
         projects.append((pid, fields, p, nmet, xmet, stops))
     lines = [f"# {title}", ""]
     timed = [(nm, xm) for *_, nm, xm in selection_rows if nm.get("cold") and xm.get("cold")]
-    lines += report_header(ctx, totals, checks, len(ids), buckets, timed)
+    coverage = {"selections": totals["selections"], "realize": totals["realize"], "timed_out": timed_out,
+                "native": [nm for *_, nm, _ in selection_rows if nm.get("cold")],
+                "nix": [xm for *_, xm in selection_rows if xm.get("cold")]}
+    lines += report_header(ctx, totals, checks, len(ids), buckets, timed, coverage)
+    lines += timeout_section(ctx, timed_out)
     lines += ["", "## Failure buckets", "",
               "Each selection stops at its first failure. Ranked by selections, then projects. "
               "The example error is exact, from the first project listed.", "",
@@ -1678,7 +1852,7 @@ def stage_report(ctx, ids, output, title, record=False):
     nix_only = [(b, hits) for b, hits in ranked if b.startswith(NIX_FAIL)]
     rank = 0
     for bucket, hits in ranked:
-        if bucket.startswith(BOTH_FAIL + NIX_FAIL):
+        if bucket.startswith(BOTH_FAIL + NIX_FAIL + (NIX_HARNESS,)):
             continue
         rank += 1
         pids = sorted({p for p, *_ in hits})
@@ -1693,6 +1867,11 @@ def stage_report(ctx, ids, output, title, record=False):
         lines += ["", f"Official Nix failed to realize {sum(len(h) for _, h in nix_only)} selections where the "
                   "native side had no failure (it may not have realized them), also not counted above: "
                   + "; ".join(f"{md(b)} ({len(h)})" for b, h in nix_only) + "."]
+    if harness_causes:
+        lines += ["", f"Official Nix could not be run fairly on {sum(harness_causes.values())} realized "
+                  "selections, a fault of this harness rather than of Nix, so they count neither as Nix "
+                  "failing nor among those it tried: " + "; ".join(
+                      f"{md(cause)} ({n})" for cause, n in harness_causes.most_common()) + "."]
     ledger, cases, problems = regressions(ctx, compared, ids)
     if record:
         record_regressions(ledger)
@@ -1768,7 +1947,7 @@ def rerun_section(ctx, ids):
             "```", ""]
 
 
-def report_header(ctx, totals, checks, projects, buckets, timed=()):
+def report_header(ctx, totals, checks, projects, buckets, timed=(), coverage=None):
     host = checks.get("host", {})
     project_checks = checks.get("projects", {})
     unchanged = sum(1 for r in project_checks.values() if r.get("status") == "ok")
@@ -1787,19 +1966,26 @@ def report_header(ctx, totals, checks, projects, buckets, timed=()):
         f"| Identical output paths | {t['outputs_match']} | – |",
         f"| Derivation mismatches | {t['mismatch']} | – |",
         f"| Realized selections that work, smoke included (of {t['realize']}) | {t['native_works']} | "
-        + (f"{t['nix_works']} (tried {t['nix_tried']}) |" if not darwin else "not run: Linux only |"),
+        + (f"{t['nix_works']} (tried {t['nix_tried']}"
+           + (f"; {t['nix_harness']} harness failures not counted" if t["nix_harness"] else "") + ") |"
+           if not darwin else "not run: no Nix on macOS (see below) |"),
         "| Warm offline runs with no network or host program use | "
         + (f"{t['audit_ok']} of {t['audited']} audited | network blocked by namespace |" if not darwin else
            "not audited: no strace on macOS | – |"),
         "| Audited runs that executed a host Nix binary | "
         + (f"{t['nix_execs']} of {t['audited']} | – |" if not darwin else "not audited | – |"),
-        *timing_rows(timed),
+        *timing_rows(timed, coverage, darwin),
         "| Checkouts unchanged at the final check | "
         + (f"{unchanged} of {len(project_checks)} | – |" if project_checks else "not checked | – |"),
         "| Host has `/nix` or `nix` on PATH | "
         + (("yes" if host.get("nix_dir") or host.get("nix_on_path") else "no") if host else "not checked")
         + " | – |",
     ]
+    if darwin:
+        lines += ["", "There is no official Nix side on macOS. Nix needs `/nix`, which a rootless account "
+                  "cannot create, and this harness never installs Nix on a host. So Nix's column covers only "
+                  "evaluation, done on Linux for the Darwin outputs: nothing is built, run or timed with Nix "
+                  "on macOS, and the native results here have no Nix baseline to compare with."]
     lines += ["", "Bucket counts by stage:", ""]
     by_stage = collections.Counter()
     for bucket, hits in buckets.items():
@@ -1808,25 +1994,59 @@ def report_header(ctx, totals, checks, projects, buckets, timed=()):
     return lines
 
 
-def timing_rows(timed):
+def timing_rows(timed, coverage=None, no_nix=False):
     """Medians over the selections both sides realized: cold and warm
     seconds, and the share of native cold time spent in the plan step,
     which probes the cache and installs every substitute (reads, verifies
-    and unpacks its NAR) before any build starts."""
-    if not timed:
-        return []
-    native, nix = [n for n, _ in timed], [x for _, x in timed]
-    shares = [n["planning"] / n["cold"] for n in native if n.get("planning") and n.get("cold")]
-    share = statistics.median(shares) if shares else None
-    return [
-        f"| Median cold seconds, over the {len(timed)} selections both sides realized with comparable "
-        f"times (a shell's include its smoke command on both sides) | "
-        f"{fmt(median(n['cold'] for n in native))} | {fmt(median(x['cold'] for x in nix))} |",
-        f"| Median warm seconds, same selections | {fmt(median(n.get('warm') for n in native))} | "
-        f"{fmt(median(x.get('warm') for x in nix))} |",
-        f"| Median share of native cold time spent substituting (the plan step) | "
-        f"{'–' if share is None else f'{round(100 * share)}%'} | – |",
+    and unpacks its NAR) before any build starts. Then how small that
+    sample is, each side's own medians, and the timeouts left out."""
+    coverage = coverage or {}
+    rows = []
+    if timed:
+        native, nix = [n for n, _ in timed], [x for _, x in timed]
+        shares = [n["planning"] / n["cold"] for n in native if n.get("planning") and n.get("cold")]
+        share = statistics.median(shares) if shares else None
+        rows += [
+            f"| Median cold seconds, over the {len(timed)} selections both sides realized with comparable "
+            f"times (a shell's include its smoke command on both sides) | "
+            f"{fmt(median(n['cold'] for n in native))} | {fmt(median(x['cold'] for x in nix))} |",
+            f"| Median warm seconds, same selections | {fmt(median(n.get('warm') for n in native))} | "
+            f"{fmt(median(x.get('warm') for x in nix))} |",
+            f"| Median share of native cold time spent substituting (the plan step) | "
+            f"{'–' if share is None else f'{round(100 * share)}%'} | – |",
+        ]
+    if not coverage:
+        return rows
+    own_native, own_nix = coverage.get("native", []), coverage.get("nix", [])
+    out = coverage.get("timed_out", [])
+
+    def count(side):
+        phases = collections.Counter(f"{phase} ({limit} min)" for _, _, s, phase, limit in out if s == side)
+        return ", ".join(f"{n} {phase}" for phase, n in sorted(phases.items())) or "none"
+
+    def nix(cell):
+        return "–" if no_nix else cell
+    if not no_nix:
+        rows.append(f"| Selections with comparable times on both sides (the sample above), of "
+                    f"{coverage['realize']} realized and {coverage['selections']} listed | {len(timed)} | – |")
+    rows += [
+        f"| Selections each side realized with times | {len(own_native)} | {nix(len(own_nix))} |",
+        f"| Median cold seconds over each side's own timed selections | "
+        f"{fmt(median(n['cold'] for n in own_native))} | {nix(fmt(median(x['cold'] for x in own_nix)))} |",
+        f"| Timeouts, left out of every median (listed below) | {count('native')} | {nix(count('nix'))} |",
     ]
+    return rows
+
+
+def timeout_section(ctx, timed_out):
+    if not timed_out:
+        return []
+    lines = ["", "## Timeouts", "",
+             "Phases that ran out of time. They have no time, so the medians above leave them out.", "",
+             "| Project | Selection | Side | Phase | Limit |", "|---|---|---|---|---|"]
+    for pid, selection, side, phase, limit in timed_out:
+        lines.append(f"| {ctx.slug(pid)} | `{selection.command()}` | {side} | {phase} | {limit} min |")
+    return lines
 
 
 def write_details(ctx, selection_rows, ranked):
@@ -1911,6 +2131,9 @@ def main():
     parser.add_argument("--revision", help="report: the mise-pkg commit the native side was built from")
     parser.add_argument("--redo", action="store_true",
                         help="native, nix: realize selections that already have results again")
+    parser.add_argument("--nix-cold", choices=COLD_MODES, default=COLD_MODES[0],
+                        help="nix: substitute the cold run from a signed binary cache of compressed NARs "
+                             "(default), or from the unpacked, trusted prime store as before")
     parser.add_argument("--record", action="store_true",
                         help="report: write every mismatch to regressions.tsv")
     args = parser.parse_args()

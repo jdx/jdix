@@ -55,8 +55,12 @@ evaluation.
    Bubblewrap sandbox.
 2. **Cold (offline)**: empty private store and build directories. Only the
    mirror is consulted, and any key it lacks fails closed with no request.
-3. **Warm (offline)**: the same process, store, build directories and build
-   receipts, relocating into a second prefix.
+3. **Warm (offline)**: a second build of the installed package. The same
+   process restores the cold run's build receipt against the same store
+   and build directories, which checks every input offline and builds
+   nothing, and reuses the cold run's prefix, as a host keeps its install.
+   Nothing is relocated again. A shell's warm run restores its inputs the
+   same way and runs the command again.
 
 Relocation needs a private prefix shorter than every store path in the
 closure, so this step works under `~/.cache/rf` (override with
@@ -172,8 +176,8 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    shell's smoke command. A selection compared with import from
    derivation (Linux) is realized the same way (`REAL_FLAKES_IFD`), so it
    is realized from the closure that matched. The offline invocation, a
-   cold run into empty directories and a warm run with the same
-   directories, runs under `strace -f`, which records every `connect` and
+   cold run into empty directories and a warm run that reuses the same
+   directories and prefix, runs under `strace -f`, which records every `connect` and
    `execve`; on Linux the stage refuses to start without `strace`. A
    non-loopback internet connection that was not refused for lack of a
    route counts as network use: the builds' own sandbox has no route, so
@@ -188,15 +192,27 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    that would otherwise be built, which get the network as hash-pinned
    fetches; anything else they need is built before, offline, and if that
    fails the prime stops there, so the fetch step never builds project
-   code with the network. Each
-   selection then gets an empty **cold** store that substitutes only from
-   the prime store (`local?root=/prime`, read-only and trusted, which Nix
-   needs to use it at all; its paths are cache.nixos.org's, fixed outputs
-   and the few builds those fetchers needed). An untimed setup evaluation with
+   code with the network. The prime store is then copied into a `file://`
+   binary cache of zstd-compressed NARs, the compression cache.nixos.org
+   serves most paths in. Its paths keep cache.nixos.org's signatures and
+   fixed outputs their content address; the few builds those fetchers
+   needed are signed with a key made for this prime. Each selection then
+   gets an empty **cold** store that substitutes only from that cache,
+   untrusted, with `require-sigs` and only cache.nixos.org's key and the
+   prime's: Nix decompresses and checks signatures as the native side does
+   with its mirror. `nix --nix-cold local-store` substitutes from the
+   unpacked prime store instead (`local?root=/prime`, trusted), as runs
+   before 2026-12-20 did; each row records which (`cold_from`) and the
+   report counts only rows of the mode asked for. Builds run unsandboxed
+   in the outer Bubblewrap, so offline phases remount its root read-only
+   after every mount: as in Nix's sandbox, a build cannot create
+   directories there, such as its home, `/homeless-shelter`, which Nix
+   refuses to build with once an earlier build left it. An untimed setup evaluation with
    the network, no substituters and no builds fills Nix's fetcher cache
    first. The cold run is `nix build` (or `nix develop --command` with the
    smoke script, which runs the shell hook as Nix does), then a **warm**
    repeat in the same store, both without network. A package's program
+   (the first output with `bin/<mainProgram>`, else a single executable)
    runs from the store, read-only, in Bubblewrap with no network and an
    empty home.
 5. **check**: each checkout is still the recorded commit with no changed,
@@ -215,9 +231,12 @@ after evaluating; Nix's include its evaluation. A shell's times include
 its smoke command on both sides, as `nix develop --command` times it;
 shell rows realized before the native smoke was timed have no comparable
 times and are left out. Medians are `statistics.median` throughout.
-Native cold substitutes
-from the local mirror of cache.nixos.org's compressed NARs, Nix's from the
-uncompressed prime store, which favours Nix slightly. Cache hits and local
+The report says how many selections the paired medians cover, of those
+realized and listed, gives each side's medians over its own timed
+selections too, and lists every phase that timed out, which has no time
+and is in no median. Both cold runs substitute compressed, signed NARs:
+native from the mirror of cache.nixos.org, Nix from the prime's binary
+cache. Cache hits and local
 builds come from each side's plan for the cold run (`nix build --dry-run`
 for Nix). A phase stops after `SCOREBOARD_PHASE_TIMEOUT` seconds (30
 minutes by default), which counts as a timeout, not a verdict.
@@ -227,7 +246,11 @@ comparison (native evaluation error, derivation mismatch, or an error from
 Nix alone), the native online and offline runs, the smoke command, then the
 network audit. A match whose offline replay of the imports fails is an
 import replay failure. Official Nix's own realization failures, where the
-native side had none, are kept in the failure data and listed apart. The
+native side had none, are kept in the failure data and listed apart.
+Failures this harness causes on the Nix side (a prime or cache that could
+not be prepared, or a known effect of building unsandboxed, such as
+`/homeless-shelter` left by an earlier build) are `nix harness` buckets:
+they count neither as Nix failing nor among the selections Nix tried. The
 bucket is the stage and the normalized first line of the
 error (store paths, hashes and numbers replaced), with a few named buckets
 for common shapes of one cause. Every derivation mismatch is listed in
