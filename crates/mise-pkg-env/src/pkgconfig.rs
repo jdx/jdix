@@ -79,6 +79,9 @@ pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<P
         .collect::<io::Result<Vec<_>>>()?;
     // Files are written next to dest and moved into place only when all
     // are copied, so dest never holds a partial overlay.
+    // One overlay per parent: group installs pass a fresh root per attempt
+    // (see group::install). A concurrent builder sharing it fails on the
+    // exclusive create below and never removes another's staging directory.
     let partial = parent.join(PARTIAL);
     if fs::symlink_metadata(dest).is_ok() {
         return Err(io::Error::new(
