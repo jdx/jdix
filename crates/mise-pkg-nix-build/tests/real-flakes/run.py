@@ -857,9 +857,12 @@ def run_project(data, results, binary, nix, pid, slug, kinds, system):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             # The owner publishes this project's rows.
-            return [dict(row, busy=True) for row in
+            return [dict(row, busy=True, ifd=True) for row in
                     setup_error(pid, slug, kinds, "another invocation is comparing it with --ifd")]
-        return compare_project(data, results, binary, nix, pid, slug, kinds, system)
+        rows = compare_project(data, results, binary, nix, pid, slug, kinds, system)
+    # Every row of an IFD invocation, setup errors included, so that
+    # `--realize`, `--develop` and `--recorded-nix` never select one.
+    return [dict(row, ifd=True) for row in rows]
 
 
 def compare_project(data, results, binary, nix, pid, slug, kinds, system):
@@ -961,7 +964,6 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
         row["nix"] = nix_row
         if nix.ifd:
             # The official side may have run a build since the last check.
-            row["ifd"] = True
             if not native.get("setup_error") and not intact(nix, project, dirs):
                 native["setup_error"] = "an import-from-derivation build changed a seeded input"
         row["verdict"] = verdict(row, out, kind)
