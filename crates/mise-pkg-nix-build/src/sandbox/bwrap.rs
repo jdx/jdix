@@ -6,10 +6,12 @@ use super::Workspace;
 mod snapshot;
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan, StorePlan};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 pub(super) const LAUNCHER: &str = "/usr/bin/bwrap";
 pub(super) const NAME: &str = "Bubblewrap";
@@ -103,6 +105,86 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     }
 }
 
+/// Options that older Bubblewrap releases lack, with the release that added
+/// each. Every other option mise-pkg passes is in Bubblewrap 0.4.0, older
+/// than any release a supported distribution ships.
+const NEWER_OPTIONS: [(&str, &str); 6] = [
+    ("--clearenv", "0.5.0"),
+    ("--size", "0.7.0"),
+    ("--disable-userns", "0.8.0"),
+    ("--ro-bind-fd", "0.10.0"),
+    ("--overlay-src", "0.11.0"),
+    ("--tmp-overlay", "0.11.0"),
+];
+
+/// Run the host's Bubblewrap with `arg` once per process and keep its
+/// standard output, or None if it could not run.
+fn launcher_output(
+    arg: &'static str,
+    cell: &'static OnceLock<Option<String>>,
+) -> Option<&'static str> {
+    cell.get_or_init(|| {
+        let output = Command::new(LAUNCHER)
+            .arg(arg)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    })
+    .as_deref()
+}
+
+/// Refuse a command that passes an option the host's Bubblewrap lacks,
+/// naming the release that added it, rather than let Bubblewrap fail with
+/// "Unknown option". Options are read from `bwrap --help`, which also lists
+/// those a distribution backported. If Bubblewrap can't run, launching the
+/// command reports that.
+fn require_options(command: &Command) -> Result<(), SandboxError> {
+    static HELP: OnceLock<Option<String>> = OnceLock::new();
+    static VERSION: OnceLock<Option<String>> = OnceLock::new();
+    let Some(help) = launcher_output("--help", &HELP) else {
+        return Ok(());
+    };
+    match missing_option(command, help) {
+        Some((option, since)) => Err(SandboxError::Outdated {
+            version: launcher_output("--version", &VERSION)
+                .unwrap_or("an unknown version")
+                .to_owned(),
+            option,
+            since,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The first of [NEWER_OPTIONS] among the Bubblewrap arguments of `command`
+/// that `help` does not list. A command such as `prlimit … -- bwrap …`
+/// starts Bubblewrap through another program; its arguments start after
+/// [LAUNCHER]. They end at the `--` before the sandboxed command.
+fn missing_option(command: &Command, help: &str) -> Option<(&'static str, &'static str)> {
+    let mut args = command.get_args();
+    if command.get_program() != OsStr::new(LAUNCHER) {
+        args.by_ref().find(|arg| *arg == OsStr::new(LAUNCHER))?;
+    }
+    let listed = |option: &str| {
+        help.lines()
+            .any(|line| line.split_whitespace().next() == Some(option))
+    };
+    args.take_while(|arg| *arg != OsStr::new("--"))
+        .filter_map(|arg| {
+            NEWER_OPTIONS
+                .iter()
+                .find(|(option, _)| arg == OsStr::new(option))
+        })
+        .find(|(option, _)| !listed(option))
+        .copied()
+}
+
 fn sandbox_command() -> Command {
     guarded_sandbox(Command::new(LAUNCHER))
 }
@@ -156,6 +238,7 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
         .arg("--")
         .arg(builder.get_program())
         .args(builder.get_args());
+    require_options(&sandbox)?;
     Ok(sandbox)
 }
 
@@ -186,6 +269,7 @@ pub(crate) fn program_command(
     sandbox
         .args(["--remount-ro", "/", "--chdir", "/tmp", "--"])
         .arg(executable);
+    require_options(&sandbox)?;
     Ok(sandbox)
 }
 
@@ -315,6 +399,7 @@ pub(crate) fn go_vendor_command(
             },
         ])
         .map_err(io::Error::other)?;
+    require_options(&sandbox)?;
     Ok((
         sandbox,
         GoVendorMount {
@@ -411,7 +496,9 @@ impl StorePlan {
         sandbox.arg("--bind").arg(store).arg("/nix/store");
         self.mount_inputs(&mut sandbox);
         sandbox.arg("--bind").arg(build).arg("/build");
-        Ok(self.command(sandbox, etc))
+        let command = self.command(sandbox, etc);
+        require_options(&command)?;
+        Ok(command)
     }
 
     #[cfg(target_os = "linux")]
@@ -467,7 +554,9 @@ impl StorePlan {
         if !mappings.is_empty() {
             sandbox.fd_mappings(mappings).map_err(io::Error::other)?;
         }
-        Ok((self.command(sandbox, etc), lower))
+        let command = self.command(sandbox, etc);
+        require_options(&command)?;
+        Ok((command, lower))
     }
 
     fn mount_inputs(&self, sandbox: &mut Command) {
@@ -754,6 +843,90 @@ mod tests {
                     "could not launch /usr/bin/bwrap for isolated build \
                      (install Bubblewrap to build locally): "
                 )
+        );
+    }
+
+    /// `bwrap --help` lines in the format of every release, without the
+    /// options `missing` names.
+    fn help_without(missing: &[&str]) -> String {
+        let mut help = String::from("usage: bwrap [OPTIONS...] [--] COMMAND [ARGS...]\n\n");
+        for option in ISOLATION
+            .iter()
+            .chain(&[
+                "--ro-bind",
+                "--bind",
+                "--remount-ro",
+                "--setenv",
+                "--ro-bind-data",
+            ])
+            .chain(NEWER_OPTIONS.iter().map(|(option, _)| option))
+        {
+            if option.starts_with("--") && !missing.contains(option) {
+                help.push_str(&format!("    {option:<28} Description\n"));
+            }
+        }
+        help
+    }
+
+    #[test]
+    fn missing_options_name_the_release_that_added_them() {
+        let mut vendor = Command::new("/usr/bin/prlimit");
+        vendor
+            .args(["--core=0", "--", LAUNCHER])
+            .args([
+                "--clearenv",
+                "--disable-userns",
+                "--size",
+                "1",
+                "--tmpfs",
+                "/tmp",
+            ])
+            .args(["--", "/nix/store/go/bin/go", "--size"]);
+        // Ubuntu 22.04 ships 0.6.1, without --size or --disable-userns.
+        let old = help_without(&["--size", "--disable-userns", "--ro-bind-fd"]);
+        assert_eq!(
+            missing_option(&vendor, &old),
+            Some(("--disable-userns", "0.8.0"))
+        );
+        assert_eq!(missing_option(&vendor, &help_without(&[])), None);
+        // Ubuntu 24.04 ships 0.9.0, without overlays.
+        let noble = help_without(&["--ro-bind-fd", "--overlay-src", "--tmp-overlay"]);
+        let mut shell = sandbox_command();
+        shell.args([
+            "--overlay-src",
+            "/a",
+            "--tmp-overlay",
+            "/workspace",
+            "--",
+            "true",
+        ]);
+        assert_eq!(
+            missing_option(&shell, &noble),
+            Some(("--overlay-src", "0.11.0"))
+        );
+        // Arguments of the sandboxed command don't count.
+        let mut build = sandbox_command();
+        build.args(["--", "/bin/sh", "--overlay-src"]);
+        assert_eq!(missing_option(&build, &noble), None);
+        // Neither does a program that never starts Bubblewrap.
+        let mut other = Command::new("/usr/bin/env");
+        other.arg("--size");
+        assert_eq!(missing_option(&other, &old), None);
+        // A description that mentions an option doesn't list it.
+        assert_eq!(
+            missing_option(&shell, "    --tmpfs DEST   see --overlay-src\n"),
+            Some(("--overlay-src", "0.11.0"))
+        );
+        let error = SandboxError::Outdated {
+            version: "bubblewrap 0.9.0".into(),
+            option: "--overlay-src",
+            since: "0.11.0",
+        };
+        assert_eq!(
+            error.to_string(),
+            "/usr/bin/bwrap is bubblewrap 0.9.0, which lacks --overlay-src (added in \
+             Bubblewrap 0.11.0). Install Bubblewrap 0.11.0 or later as /usr/bin/bwrap. \
+             Installs from a binary cache need no sandbox"
         );
     }
 

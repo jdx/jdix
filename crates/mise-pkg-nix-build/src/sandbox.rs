@@ -30,6 +30,19 @@ pub(crate) enum Workspace<'a> {
 pub enum SandboxError {
     #[error("could not launch {LAUNCHER} for isolated build{LAUNCH_ADVICE}: {0}")]
     Launch(#[source] io::Error),
+    /// The host's sandbox tool is too old for an option this sandbox needs.
+    /// Only Linux reports it.
+    #[error(
+        "{LAUNCHER} is {version}, which lacks {option} (added in Bubblewrap {since}). \
+         Install Bubblewrap {since} or later as {LAUNCHER}. Installs from a binary \
+         cache need no sandbox"
+    )]
+    Outdated {
+        /// `bwrap --version` output, such as `bubblewrap 0.9.0`.
+        version: String,
+        option: &'static str,
+        since: &'static str,
+    },
     #[error("{NAME} could not create the build sandbox: {message}{hint}")]
     Setup {
         /// The sandbox tool's own diagnostic, or its exit status if it
