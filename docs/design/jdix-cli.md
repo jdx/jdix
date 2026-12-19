@@ -243,13 +243,13 @@ not in this table are refused with upstream's usage error,
 | `-v`, `--verbose`, `--quiet`, `--debug` | Raise or lower stderr verbosity. Never changes stdout. |
 | `-L`, `--print-build-logs` | Stream builder output, each line prefixed `<name>> `, as upstream. |
 | `--offline` | No network. A missing input or object fails. |
-| `--refresh` | Refetch unlocked inputs instead of using the cached ref resolution. |
-| `--impure` | Accepted. Only `builtins.getEnv` changes (see `eval`). Other impure builtins stay unsupported. |
+| `--refresh` | Accepted, with no effect: jdix keeps no resolution of unlocked references and resolves them on every command. Its caches hold only hash-verified locked sources. |
+| `--impure` | `eval` only, where `builtins.getEnv` reads the process environment (see `eval`). Other impure builtins stay unsupported. Every other command refuses it (jdx/jdix#536). |
 | `--system <system>` | Evaluates for this system. Building for another system fails. |
 | `--no-warn-dirty` | Suppresses the dirty Git tree warning. |
 | `--override-input <input> <ref>` | Replaces a locked input for this command. The lock file is not written, except by `flake lock`. |
-| `--keep-going`, `-k` | Continue with other installables after a failed build. |
-| `-j`, `--max-jobs <n>`, `--cores <n>` | Parallelism limits. `--max-jobs 0` is refused, since there are no remote builders. |
+| `--keep-going`, `-k` | Continue with other installables after a failed build. In `develop`, `-k <name>` is `--keep <name>`. |
+| `-j`, `--max-jobs <n>`, `--cores <n>` | Parallelism limits. `--max-jobs 0` is refused, also through `--option`, since there are no remote builders; otherwise the value is a number or `auto`. `--cores` must be a number, and a value other than 1 warns that builders still see `NIX_BUILD_CORES=1` (jdx/jdix#534). Value options also accept `--name=value`. |
 | `-h`, `--help` | Prints jdix's own help to stdout, exit 0. The text is jdix's, not upstream's. |
 | `--version` | See [`--version`](#--version). |
 
@@ -562,7 +562,9 @@ jdix develop [installable] [-c|--command cmd args...] [-i|--ignore-environment] 
 
 - Same selection and environment as `print-dev-env`.
 - With `-c`, jdix writes the `print-dev-env` script to a temporary file whose first line
-  removes the file and whose last line is `exec -- 'cmd' 'args'...`. Each word is
+  removes the file and whose last lines are `POSIXLY_CORRECT=1` and
+  `\exec -- 'cmd' 'args'...`, so neither a function nor an alias named `exec`,
+  `builtin` or `command` can take it over. Each word is
   single-quoted, with every `'` inside it written as `'\''`, so Bash reads back exactly
   the original bytes. jdix runs `bash --noprofile --norc <tmp>` on the host with
   the caller's environment. The command is literal text after everything the script
@@ -575,7 +577,10 @@ jdix develop [installable] [-c|--command cmd args...] [-i|--ignore-environment] 
   number differ.
 - Without `-c`, jdix starts an interactive `bash --rcfile <tmp>`. The rcfile removes
   itself, sources the environment, runs the hook and sets `PS1` from `bash-prompt`, `bash-prompt-prefix` and
-  `bash-prompt-suffix` when set.
+  `bash-prompt-suffix` when set. `NIX_GCROOT` is exported before the environment, and
+  everything jdix adds after it (`NIX_GCROOT` again, the prompt, the final `exec`) is a
+  plain assignment or `\exec` under `POSIXLY_CORRECT=1`, so a captured function named
+  `export`, `exec`, `builtin` or `command` cannot replace it.
 - Upstream with stdin from a pipe (`echo '...' | nix develop`) ran the piped commands
   in a shell where the hook had **not** run and `FOO` was empty. jdix does the same:
   without a terminal and without `-c`, it reads commands from stdin in a plain
@@ -625,14 +630,22 @@ jdix eval [installable] [--expr <expr>] [-f|--file <file>] [--raw|--json] [--app
   - functions `«lambda @ «string»:1:1»`, or `«lambda <name> @ <file>:<line>:<col>»`
     when bound to a name;
   - a set or list already printed earlier in the same value is `«repeated»`.
-- `--json`: one line. Derivations become their `outPath` string. Floats print with at
+- `--json`: one line. A set with `__toString` becomes the string it returns, and
+  otherwise a set with `outPath` (a derivation included) becomes that value, without
+  forcing its other fields, nested sets too: `{ a = { outPath = "x"; b = throw "u"; }; }`
+  prints `{"a":"x"}`. Floats print with at
   least one decimal (`[1.5,100000000.0,1e-07,2.0,0.1]`). Functions fail with
   `error: cannot convert a function to JSON`.
-- `--raw`: the string with no quotes and no trailing newline. Derivations print their
-  `outPath`. Other types fail with
+- `--raw`: the string with no quotes and no trailing newline. Sets coerce as in `--json`.
+  A set that cannot be coerced fails without forcing its fields:
+  `error: cannot coerce a set to a string: { a = «thunk»; }`. Other types fail with
   `error:` / `… while generating the eval command output` / `error: cannot coerce an integer to a string: 42`.
 - `--apply <fn>` applies a function to the value first.
-- `--expr` and `-f <file> [attr]` evaluate outside a flake. An `--expr` in pure mode
+- Default output forces every field, so a field that fails fails the command, where
+  Nix 2.36.1 prints it inline as `«error: unused»` (jdx/jdix#537).
+- `--expr` and `-f <file> [attr]` evaluate outside a flake. A path relative to the
+  `-f` file is refused with `jdix does not support paths relative to an 'eval --file'
+  file yet` (jdx/jdix#535). An `--expr` in pure mode
   sees `builtins.getEnv` return `""`. With `--impure` it reads the process environment.
 - Exit: 0, or 1 on any evaluation error. Errors print upstream's frame format
   (`error:` / `… while calling the 'throw' builtin` / position / `error: boom`) as far as
