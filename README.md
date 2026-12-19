@@ -47,8 +47,8 @@ run in Bubblewrap (`/usr/bin/bwrap`) and need an unprivileged user namespace.
 They work without root on hosts that allow one, including Ubuntu 25.04 and
 later, whose AppArmor policy ships a profile for `/usr/bin/bwrap`. They are
 refused with the cause and a fix where user namespaces are restricted: stock
-Ubuntu 24.04, Docker with its default profiles, a host with
-`user.max_user_namespaces=0`, or inside another sandbox. See
+Ubuntu 24.04, Docker or rootless Podman with their default profiles, a host
+with `user.max_user_namespaces=0`, or inside another sandbox. See
 [Linux sandbox requirements](crates/mise-pkg-nix-build/README.md#linux-sandbox-requirements).
 
 The caller authenticates the mapping from a package to its store path. Cache

@@ -43,6 +43,7 @@ mkdir -p "$work"
 chmod 755 "$work"
 work=$(realpath "$work")
 image=${MATRIX_IMAGE:-ubuntu:26.04}
+system=$(uname -m)-linux
 results=$work/results.tsv
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -60,19 +61,19 @@ envs=${ENVS:-$(default_envs)}
 fixture() {
 	local dir=$1
 	mkdir -p "$dir/flake" "$dir/pkgs" "$dir/empty"
-	cat >"$dir/flake/flake.nix" <<'NIX'
+	sed "s/SYSTEM/$system/g" >"$dir/flake/flake.nix" <<'NIX'
 {
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade";
   outputs = { self, nixpkgs }:
-    let pkgs = nixpkgs.legacyPackages.x86_64-linux;
+    let pkgs = nixpkgs.legacyPackages.SYSTEM;
     in {
-      packages.x86_64-linux = {
+      packages.SYSTEM = {
         tool = pkgs.jq;
         # Not in any cache: needs a local, sandboxed build.
         local = pkgs.writeShellScriptBin "matrix-local" "echo matrix-local-ok";
       };
-      apps.x86_64-linux.jq = { type = "app"; program = "${pkgs.jq}/bin/jq"; };
-      devShells.x86_64-linux.ci = pkgs.mkShell { packages = [ pkgs.hello ]; };
+      apps.SYSTEM.jq = { type = "app"; program = "${pkgs.jq}/bin/jq"; };
+      devShells.SYSTEM.ci = pkgs.mkShell { packages = [ pkgs.hello ]; };
     };
 }
 NIX
