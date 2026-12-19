@@ -52,11 +52,11 @@ assert_eq!(key, "m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo");
 
 ## Example: multi-provider library groups
 
-Use `mise_pkg::group` to solve, lock, and install a coherent set of native libraries (Nix, Conda, or Homebrew) and feed the returned `PackageEnvironment` into `mise-pkg-env`:
+Use `mise_pkg::group` to solve, lock, and install a coherent set of native libraries (Nix, Conda, or Homebrew) and pass `Installed.environment` (`PackageEnvironment`) into `mise-pkg-env`:
 
 - Configure trusted sources with `mise_pkg::group::Sources`.
-- Resolve and lock with `mise_pkg::group::lock(&policy, existing_lock)` (compatible locks replay deterministically after verifying every pin).
-- Materialize with `mise_pkg::group::install(&sources, &lock)`.
+- Resolve and lock with `mise_pkg::group::lock(&requests, &policy, existing_lock, &sources)` (compatible locks replay deterministically after verifying every pin).
+- Materialize with `mise_pkg::group::install(&lock, &sources, &mut artifacts, &root)` (returns `Result<Installed, Error>`, with `Installed.environment` holding the `PackageEnvironment`).
 
 ## Clean-room & dependency policy
 

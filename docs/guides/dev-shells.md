@@ -55,7 +55,7 @@ Merely discovering or entering a directory with a `flake.nix` never executes `sh
 
 ## `direnv` (`use flake`) & `devenv`
 
-With the [opt-in `nix` symlink](/installation#optional-nix-shim-for-direnv-and-scripts) installed (or via `jdix nix`), `direnv`'s built-in `use flake` works out of the box:
+With the [opt-in `nix` symlink](/installation#optional-nix-shim-for-direnv-and-scripts) installed on `PATH` (or with a host Nix installation), `direnv`'s built-in `use flake` works out of the box:
 
 ```sh
 # .envrc

@@ -37,7 +37,7 @@ On Linux, local builds run inside Bubblewrap (`/usr/bin/bwrap`) with unprivilege
 
 - **Standard Linux hosts:** Works out of the box once `bubblewrap` is installed (verify with `jdix doctor`).
 - **Ubuntu 24.04+ AppArmor:** If `kernel.apparmor_restrict_unprivileged_userns=1` blocks `bwrap`, install or enable Ubuntu's standard `bwrap` AppArmor profile.
-- **Docker / Podman containers:** Enable user namespaces (`--security-opt seccomp=unconfined --security-opt apparmor=unconfined` or rootless Podman) when local builds are needed. If all dependencies come from signed binary caches, substitution (`--no-build`) works without user namespaces.
+- **Docker / Podman containers:** Enable user namespaces and unmasked `/proc` (`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`, or rootless Podman) when local builds are needed — note that relaxing these security options weakens isolation between the container and the host. If all dependencies come from signed binary caches, substitution (`--no-build`) works without user namespaces.
 
 `jdix` always fails closed when a sandbox cannot be initialized — it never silently falls back to unsandboxed builds.
 

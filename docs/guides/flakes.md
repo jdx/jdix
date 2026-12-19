@@ -21,7 +21,7 @@ Unlike upstream `nix build`, `jdix build` prints realized output paths and **doe
 jdix build .#server -o ./result
 jdix build .#zlib^dev
 jdix build .#openssl^out,dev
-jdix build .#pkg^*
+jdix build '.#pkg^*'
 ```
 
 Inspect what would be fetched or built without executing anything, or fail closed if any derivation requires a local build:

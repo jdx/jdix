@@ -20,7 +20,10 @@ mise nix info                 # flake metadata
 mise nix ls                   # flake outputs
 mise nix lock                 # create/update missing lock entries
 mise nix update nixpkgs       # refresh inputs in flake.lock
-mise nix store setup|status|teardown|gc
+mise nix store setup          # opt into single-user /nix/store
+mise nix store status         # check store health
+mise nix store teardown       # remove opt-in /nix/store
+mise nix store gc             # reclaim unreferenced objects
 mise nix doctor               # check sandbox, store, prefix & caches
 ```
 

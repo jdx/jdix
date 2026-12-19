@@ -114,19 +114,18 @@ const scenario = computed(
         <span>jdix workflow</span>
         <span class="demo-badge">{{ scenario.badge }}</span>
       </div>
-      <div class="scenario-tabs" role="tablist" aria-label="Workflow examples">
+      <div class="scenario-tabs" role="group" aria-label="Workflow examples">
         <button
           v-for="item in scenarios"
           :key="item.id"
           type="button"
-          role="tab"
-          :aria-selected="active === item.id"
+          :aria-pressed="active === item.id"
           @click="active = item.id"
         >
           {{ item.tab }}
         </button>
       </div>
-      <div class="screen" role="tabpanel" aria-live="polite">
+      <div class="screen" role="region" aria-live="polite" aria-label="Workflow terminal preview">
         <div
           v-for="(line, i) in scenario.lines"
           :key="`${scenario.id}-${i}`"
@@ -207,7 +206,7 @@ const scenario = computed(
   padding: 6px 11px;
   transition: color 0.15s, background 0.15s, border-color 0.15s;
 }
-.scenario-tabs button[aria-selected="true"] {
+.scenario-tabs button[aria-pressed="true"] {
   background: rgba(88, 180, 255, 0.14);
   border-color: rgba(88, 180, 255, 0.35);
   color: #7cc6ff;

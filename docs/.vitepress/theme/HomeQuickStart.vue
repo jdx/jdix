@@ -36,13 +36,12 @@ async function copyCommand() {
 
 <template>
   <section class="JdixQuickStart" aria-label="Install jdix">
-    <div class="method-tabs" role="tablist" aria-label="Installation method">
+    <div class="method-tabs" role="group" aria-label="Installation method">
       <button
         v-for="method in methods"
         :key="method.id"
         type="button"
-        role="tab"
-        :aria-selected="selected === method.id"
+        :aria-pressed="selected === method.id"
         @click="selected = method.id; status = ''"
       >
         {{ method.label }}
@@ -60,6 +59,7 @@ async function copyCommand() {
         {{ status === "Copied" ? "Copied" : "Copy" }}
       </button>
     </div>
+    <p class="copy-status" role="status" aria-live="polite">{{ status }}</p>
     <p class="install-note">
       <span>Linux (x86_64 &amp; aarch64) · macOS (Apple Silicon &amp; Intel) · MIT License</span>
       <a href="/installation"
@@ -90,7 +90,7 @@ async function copyCommand() {
   padding: 4px 10px;
   transition: color 0.15s, background 0.15s, border-color 0.15s;
 }
-.method-tabs button[aria-selected="true"] {
+.method-tabs button[aria-pressed="true"] {
   background: var(--vp-c-brand-soft);
   border-color: var(--vp-c-divider);
   color: var(--vp-c-brand-1);
@@ -140,6 +140,13 @@ code {
   border-color: var(--vp-c-brand-1);
   background: var(--vp-c-brand-soft);
 }
+.copy-status {
+  color: var(--vp-c-brand-1);
+  font-size: 12px;
+  margin: 6px 0 0;
+  min-height: 18px;
+  text-align: left;
+}
 .install-note {
   color: var(--vp-c-text-2);
   display: flex;
@@ -148,7 +155,7 @@ code {
   gap: 8px 20px;
   justify-content: space-between;
   line-height: 1.6;
-  margin-top: 10px;
+  margin-top: 4px;
 }
 a {
   color: var(--vp-c-brand-1);

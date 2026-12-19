@@ -5,7 +5,7 @@ description: How jdix verifies exact .drv closure equality, end-to-end realizati
 
 # Upstream Nix parity
 
-Compatibility with upstream Nix is measured continuously against **real, unchanged open-source repositories** — never synthetic toy fixtures alone.
+Compatibility with upstream Nix is measured against **real, unchanged open-source repositories** on dedicated Linux and Apple Silicon test machines (the harness runs locally rather than in PR CI) — never synthetic toy fixtures alone.
 
 ## The 106-project real-flake scoreboard
 
@@ -14,11 +14,11 @@ Compatibility with upstream Nix is measured continuously against **real, unchang
 - **Ecosystems:** Rust (26), Nix tooling (14), Python (12), Haskell (12), Go (11), C/C++ (10), Zig (7), Node (6), plus OCaml, Lua, Scala, Lean, Clojure, and Android.
 - **Flake frameworks:** `crane`, `naersk`, `rust-overlay`, `gomod2nix`, `buildGoModule`, `uv2nix`, `poetry2nix`, `flake-parts`, `flake-utils`, `devenv`, `numtide/devshell`, `blueprint`, and plain `mkShell`.
 
-Every project is frozen at an exact commit SHA and evaluated side-by-side against **official Nix 2.36** on Linux (`x86_64-linux`) and on Apple Silicon (`aarch64-darwin`).
+Every project is frozen at an exact commit SHA and evaluated side-by-side against **official Nix 2.36** on Linux (`x86_64-linux`), alongside a 20-project subset on Apple Silicon (`aarch64-darwin`).
 
-### What is verified on every selection
+### What is verified on evaluated selections
 
-1. **Exact `.drv` closure equality:** Both evaluators must pick the same root `.drv`, produce the exact same set of transitive `.drv` paths, and emit identical v4 derivation JSON for every node (plus identical app `program` strings). Any mismatch is automatically logged as a regression case — **currently 0 mismatches**.
+1. **Exact `.drv` closure equality:** For every selection that evaluates natively, both evaluators must pick the same root `.drv`, produce the exact same set of transitive `.drv` paths, and emit identical v4 derivation JSON for every node (plus identical app `program` strings). Any mismatch is logged as a regression case — **0 mismatches** across all natively evaluated selections.
 2. **End-to-end realization & smoke test:** Realizes packages, apps, and dev shells from `cache.nixos.org` + local sandboxed builds, then executes each selection's smoke command inside a network-less sandbox.
 3. **Offline `strace` audit (Linux):** Verifies that warm offline runs execute **zero network `connect()` calls** and **zero host `nix` binaries**.
 4. **Checkout cleanliness:** Confirms every Git repository stays at its exact commit with zero untracked, ignored, or modified files and zero installed Git hooks.

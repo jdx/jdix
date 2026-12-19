@@ -72,6 +72,11 @@ summary:focus-visible {
 }
 
 /* GitHub star badge */
+.VPSocialLinks a[href*="github.com/jdx/jdix"] {
+  padding: 0 6px;
+  width: auto;
+}
+
 .VPSocialLinks .star-count {
   align-items: center;
   background: var(--vp-c-bg-soft);
