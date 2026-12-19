@@ -121,12 +121,13 @@ def prepare(data, binary):
 
 
 def nix_setup(data, system):
-    nix = run.Nix(data, system)
-    dirs = run.Dirs(data, PID, nix.ifd)
-    # Sweeps with different results names share this store. Seed one at a time.
+    # Sweeps with different results names share Nix and this store. Unpack
+    # and seed one at a time.
     (data / "work").mkdir(parents=True, exist_ok=True)
     with open(data / "work" / f"{PID}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        nix = run.Nix(data, system)
+        dirs = run.Dirs(data, PID, nix.ifd)
         dirs.make()
         error = run.seed(nix, data, PID, dirs)
     if error:
@@ -178,7 +179,7 @@ def sample(data, top_file, wide):
     rows += [("aarch64-darwin", "darwin", q(n)) for n in top[:DARWIN_TOP]]
     out = data / PID / "sample.tsv"
     out.parent.mkdir(exist_ok=True)
-    out.write_text("".join(f"{s}\t{k}\t{a}\n" for s, k, a in rows))
+    publish(out, "".join(f"{s}\t{k}\t{a}\n" for s, k, a in rows).encode())
     print(f"{len(top)} top, {len(picked)} random of {len(rest)}, {len(py)} python of {len(python)}, "
           f"{min(DARWIN_TOP, len(top))} darwin -> {out}", file=sys.stderr)
 
@@ -216,7 +217,7 @@ def sample_wide(data, nix, dirs):
         print(f"{name}: {len(picked)} of {len(members)}", file=sys.stderr)
     out = data / PID / "sample-wide.tsv"
     out.parent.mkdir(exist_ok=True)
-    out.write_text("".join(f"{s}\t{k}\t{a}\n" for s, k, a in rows))
+    publish(out, "".join(f"{s}\t{k}\t{a}\n" for s, k, a in rows).encode())
     print(f"{len(rows)} rows -> {out}", file=sys.stderr)
 
 
@@ -337,6 +338,10 @@ def claim(results, binary, sample):
     publish(staged, binary.read_bytes())
     staged.chmod(0o555)
     text = sample.read_bytes()
+    # Check the whole sample before binding the directory to it.
+    for number, line in enumerate(text.decode().splitlines(), 1):
+        if len(line.split("\t")) != 3:
+            sys.exit(f"{sample}:{number}: expected system, set and attribute")
     inputs = {"binary": sha256_file(staged), "sample": sample.name,
               "sample_sha256": hashlib.sha256(text).hexdigest()}
     meta = results / "inputs.json"
