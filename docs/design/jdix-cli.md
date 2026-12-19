@@ -202,7 +202,9 @@ jdix warns and prints the `jdix trust --allow nix-config=sha256:<digest>` comman
 ### Trust
 
 `jdix trust` and every prompt use the grant store of jdx/jdix#479, Part 3. The kinds
-that matter to jdix are `project`, `hook` (pinned to the `shellHook` SHA-256) and
+that matter to jdix are `project`, `hook` (pinned to the `shellHook` SHA-256 and named
+by the attribute the evaluator selected, such as `devShells.x86_64-linux.default`, so
+`.#dev` and its expanded form are one grant) and
 `nix-config` (the exact substituter URLs and keys). In a terminal the first command that
 needs a grant shows the artifact and asks once; `y` records the grant. Without a
 terminal the command fails and prints the exact `jdix trust --allow <grant> <path>`
@@ -494,18 +496,23 @@ contract in phase 1.
   1. `unset shellHook`;
   2. `PATH=${PATH:-}`, `nix_saved_PATH="$PATH"`, `XDG_DATA_DIRS=${XDG_DATA_DIRS:-}` and
      `nix_saved_XDG_DATA_DIRS="$XDG_DATA_DIRS"`;
-  3. every variable in byte order of its name: `NAME='value'`, single-quoted with `'`
+  3. `export NIX_BUILD_TOP="$(command mktemp -d -t nix-shell.XXXXXX)"`, then
+     `export TMP="$NIX_BUILD_TOP"` and the same for `TMPDIR`, `TEMP` and `TEMPDIR`,
+     before the captured `PATH` replaces the caller's;
+  4. every variable in byte order of its name: `NAME='value'`, single-quoted with `'`
      written as `'\''`, then `export NAME` for an exported one;
      `declare -a NAME=('a' 'b' )` for an array, and `declare -A` for an associative array;
-  4. every function as `name ()` followed by its body;
   5. `PATH="$PATH${nix_saved_PATH:+:$nix_saved_PATH}"` and the same for `XDG_DATA_DIRS`;
-  6. `export NIX_BUILD_TOP="$(mktemp -d -t nix-shell.XXXXXX)"`, then
-     `export TMP="$NIX_BUILD_TOP"` and the same for `TMPDIR`, `TEMP` and `TEMPDIR`;
-  7. `eval "${shellHook:-}"`.
+  6. every function, inside one `{ ... }` group parsed with `extglob` on, whose first
+     command restores the caller's `extglob` setting before any definition runs. A
+     function is written `name ()` followed by its body, or `function name ()` for a name
+     Bash reserves (such as `then`); a name Bash could not define is refused;
+  7. `eval "${shellHook:-}"`, only when a hook is to run. Without one, `shellHook` stays
+     unset and the script ends with the functions, so nothing runs after they exist.
 - Left out of the script but kept in `--json`: `HOME`, `NIX_BUILD_TOP`,
   `NIX_ENFORCE_PURITY`, `NIX_LOG_FD`, `TEMP`, `TEMPDIR`, `TERM`, `TMP`, `TMPDIR` and `TZ`.
-- Every occurrence of the shell's own output path in a value is replaced with
-  `$PWD/outputs/<output>`, as upstream did (`out='/work/np/outputs/out'`,
+- Every occurrence of the shell's own output path in a value or function body is replaced
+  with `$PWD/outputs/<output>`, quoted for where it lands, as upstream did (`out='/work/np/outputs/out'`,
   `NIX_LDFLAGS='-rpath /work/np/outputs/out/lib '`). In `--json` `out` stays the logical
   path, as upstream.
 - In the rootless store, every logical store path in values and function bodies is then
@@ -514,7 +521,9 @@ contract in phase 1.
 - `IN_NIX_SHELL='impure'` is exported.
 - `--profile <path>`: makes `<path>` a link to `<path>-<n>-link`, which links to the
   environment's store object, as upstream. The same environment keeps generation `<n>`,
-  and a changed one adds `<n+1>`. The parent directory must exist: upstream fails with
+  and a changed one adds `<n+1>`, both under an exclusive lock on `<path>.lock` held from
+  reading the current generation until the links change. A regular file at `<path>` is
+  refused. The parent directory must exist (direnv creates it): upstream fails with
   `error: cannot read directory "<dir>": No such file or directory`, and so does jdix.
   In the rootless store, the target is a jdix-owned object holding the captured
   environment. It is a GC root for the whole dev-shell closure.
@@ -587,7 +596,9 @@ on the host.
 
 Only `jdix profile wipe-history --profile <path>`, which direnv runs after
 `print-dev-env`. It removes every `<path>-<n>-link` except the one `<path>` points to,
-prints nothing and exits 0. A missing profile fails as upstream:
+prints nothing and exits 0. It holds the same `<path>.lock` while it works, and fails,
+keeping every link, when `<path>` cannot be read or names none of its generations. A
+missing profile fails as upstream:
 `error: opening lock file "<path>.lock": No such file or directory`, exit 1. Every other
 `profile` subcommand, and `wipe-history` without `--profile`, is refused.
 
