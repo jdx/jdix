@@ -79,15 +79,27 @@ fn a_suffix_maps_through_the_longest_object_and_never_onto_another() {
         paths.by_source[&objects[5].store_path],
         Path::new(&long).join("AAAAA")
     );
-    for suffix in ["AAAA", "aaaa"] {
+    // libidn2's alias is `AAAAAB`, which `AAAAB-config` spells before its `-`.
+    for suffix in [
+        "AAAA",
+        "aaaa",
+        "AAAA?x=1",
+        "AAAA-config",
+        "AAAA.d",
+        "AAAAB-config",
+    ] {
         let error = paths
             .rewrite(&mut format!("{jq}{suffix}").into_bytes())
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
     }
-    let mut text = format!("{jq}AAAB").into_bytes();
-    assert!(paths.rewrite(&mut text).unwrap());
-    assert_eq!(text, format!("{long}/AAAAB").as_bytes());
+    // Its own alias before a separator, and another alias continued by more
+    // alias bytes, name nothing else.
+    for suffix in ["AAAB", "?x=1", "AAAC-config"] {
+        let mut text = format!("{jq}{suffix}").into_bytes();
+        assert!(paths.rewrite(&mut text).unwrap());
+        assert_eq!(text, format!("{long}/A{suffix}").as_bytes());
+    }
 }
 
 /// glibc-bin's `bin/ld.so -> ../../<glibc>/lib/ld-linux-x86-64.so.2`. The

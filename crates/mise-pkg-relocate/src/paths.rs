@@ -327,7 +327,9 @@ impl Paths {
     /// its hash, so map the longest such object path and keep the suffix.
     ///
     /// Short aliases are ranks, so an alias and a suffix can spell another
-    /// object's alias. Refuse that rather than point at the other object.
+    /// object's alias, whole or before a separator such as the `?` of a URL
+    /// query (`A` + `AAAA?x=1`). Refuse that, ignoring case as macOS volumes
+    /// do, rather than point at the other object.
     fn suffixed(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         use std::ops::Bound;
         let object = &key[..STORE.len() + 33];
@@ -342,11 +344,15 @@ impl Paths {
         };
         let mut target = local.as_os_str().as_bytes().to_vec();
         target.extend_from_slice(&key.as_bytes()[path.len()..]);
-        if self
-            .by_source
-            .values()
-            .any(|local| local.as_os_str().as_bytes().eq_ignore_ascii_case(&target))
-        {
+        if self.by_source.iter().any(|(other, other_local)| {
+            let other_local = other_local.as_os_str().as_bytes();
+            other != path
+                && target.len() >= other_local.len()
+                && target[..other_local.len()].eq_ignore_ascii_case(other_local)
+                && target
+                    .get(other_local.len())
+                    .is_none_or(|b| !b.is_ascii_alphanumeric())
+        }) {
             return Err(unsupported(format!(
                 "{key} would name another object after relocation"
             )));
