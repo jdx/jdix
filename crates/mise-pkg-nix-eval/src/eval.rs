@@ -267,6 +267,7 @@ pub(crate) struct Printing<'a> {
     pub attribute: &'a [&'a str],
     pub apply: Option<&'a Expr>,
     pub environment: Option<&'a BTreeMap<String, String>>,
+    pub output: crate::Output,
 }
 
 #[cfg(feature = "verified-sources")]
@@ -288,7 +289,7 @@ pub(crate) fn print<'a>(
                 .try_select(&head, name, 0)?
                 .ok_or_else(|| Error::MissingAttribute(vec![request.attribute[..=i].join(".")]))?;
         }
-        eval.print_value(head, request.apply)
+        eval.print_value(head, request.apply, request.output)
     })();
     result.map_err(|error| eval.located(error))
 }

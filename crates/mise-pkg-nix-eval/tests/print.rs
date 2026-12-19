@@ -5,7 +5,7 @@
 use mise_pkg_nix_eval::verified::{
     Attribute, AttributeRequest, EvaluatedAttribute, SourceOptions, evaluate_attribute,
 };
-use mise_pkg_nix_eval::{CompatibilityTarget, Error, Expression, Printed};
+use mise_pkg_nix_eval::{CompatibilityTarget, Error, Expression, Output, Printed};
 use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -16,6 +16,23 @@ const ROOT_LOCK: &str = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
 
 fn expr(source: &str) -> Result<Printed, Error> {
     CompatibilityTarget::Nix2_36.evaluate_printed(&Expression::new(source))
+}
+
+fn expr_for(source: &str, output: Output) -> Result<Printed, Error> {
+    let mut expression = Expression::new(source);
+    expression.output = output;
+    CompatibilityTarget::Nix2_36.evaluate_printed(&expression)
+}
+
+fn json(source: &str) -> String {
+    expr_for(source, Output::Json).unwrap().to_json().unwrap()
+}
+
+fn raw(source: &str) -> Result<String, String> {
+    expr_for(source, Output::Raw)
+        .unwrap()
+        .to_raw()
+        .map_err(|err| err.to_string())
 }
 
 fn show(source: &str) -> String {
@@ -217,6 +234,73 @@ fn render_raw_output_only_for_strings_and_store_paths() {
         cycle.to_raw().unwrap_err().to_string(),
         "infinite recursion encountered"
     );
+}
+
+// Recorded from Nix 2.36.1 (`nix eval --json` and `--raw`).
+#[test]
+fn json_uses_out_path_without_forcing_other_fields() {
+    assert_eq!(
+        json(r#"{ outPath = "ok"; ignored = throw "unused"; }"#),
+        r#""ok""#
+    );
+}
+
+#[test]
+fn raw_uses_out_path_without_forcing_other_fields() {
+    assert_eq!(
+        raw(r#"{ outPath = "ok"; ignored = throw "unused"; }"#).unwrap(),
+        "ok"
+    );
+}
+
+#[test]
+fn raw_describes_a_set_it_cannot_coerce_without_forcing_it() {
+    assert_eq!(
+        raw(r#"{ a = throw "unused"; }"#).unwrap_err(),
+        "cannot coerce a set to a string: { a = «thunk»; }"
+    );
+    assert_eq!(
+        raw("[ 1 ]").unwrap_err(),
+        "cannot coerce a list to a string: [ 1 ]"
+    );
+    assert_eq!(
+        raw("42").unwrap_err(),
+        "cannot coerce an integer to a string: 42"
+    );
+}
+
+#[test]
+fn json_prefers_to_string_over_out_path() {
+    assert_eq!(
+        json(r#"{ __toString = s: "t"; outPath = "ok"; ignored = throw "unused"; }"#),
+        r#""t""#
+    );
+    assert_eq!(raw(r#"{ __toString = s: "t"; }"#).unwrap(), "t");
+}
+
+#[test]
+fn json_coerces_nested_sets_without_forcing_siblings() {
+    assert_eq!(
+        json(r#"{ a = { outPath = "x"; b = throw "u"; }; }"#),
+        r#"{"a":"x"}"#
+    );
+    assert_eq!(
+        json(r#"[ { outPath = "x"; b = throw "u"; } 1 ]"#),
+        r#"["x",1]"#
+    );
+}
+
+#[test]
+fn flake_attributes_take_the_output_mode() {
+    let mut request = AttributeRequest::new(Attribute::Fragment("value"));
+    request.output = Output::Json;
+    let value = flake(
+        r#"{ value = { outPath = "ok"; ignored = throw "unused"; }; }"#,
+        request,
+    )
+    .unwrap()
+    .value;
+    assert_eq!(value.to_json().unwrap(), r#""ok""#);
 }
 
 #[test]

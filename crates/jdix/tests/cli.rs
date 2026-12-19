@@ -100,6 +100,9 @@ fn eval_values() {
         "{\"a\":1,\"b\":[true,null,\"x\"]}\n"
     );
     assert_eq!(eval(&["--expr", "1 + 1"]), "2\n");
+    let lazy = r#"{ outPath = "ok"; ignored = throw "unused"; }"#;
+    assert_eq!(eval(&["--json", "--expr", lazy]), "\"ok\"\n");
+    assert_eq!(eval(&["--raw", "--expr", lazy]), "ok");
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("plain.nix"), "{ a = 1; }").unwrap();
     fs::write(dir.path().join("main.nix"), "import ./plain.nix").unwrap();

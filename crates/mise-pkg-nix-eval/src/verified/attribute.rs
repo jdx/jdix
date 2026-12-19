@@ -40,6 +40,9 @@ pub struct AttributeRequest<'a> {
     /// the default, keeps evaluation pure: every name reads as `""`. The
     /// evaluator never reads the process environment itself.
     pub environment: Option<&'a BTreeMap<String, String>>,
+    /// What the value is forced for. [crate::Output::Display], the
+    /// default, forces it deeply except into derivations.
+    pub output: crate::Output,
 }
 
 impl<'a> AttributeRequest<'a> {
@@ -49,6 +52,7 @@ impl<'a> AttributeRequest<'a> {
             attribute,
             apply: None,
             environment: None,
+            output: crate::Output::Display,
         }
     }
 }

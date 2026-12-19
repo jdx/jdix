@@ -217,7 +217,7 @@ pub use locked_inputs::FlakeInput;
 pub use plan::{
     PackagePlan, plan_locked_package, plan_locked_package_bundle, plan_locked_package_graph,
 };
-pub use print::{Printed, RenderError};
+pub use print::{Output, Printed, RenderError};
 
 use std::collections::BTreeMap;
 use std::fmt;

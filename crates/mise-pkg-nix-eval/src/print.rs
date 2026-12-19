@@ -6,6 +6,23 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 
+/// What a value is forced for: `nix eval` with no flag, `--json` or `--raw`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Output {
+    /// Force everything except the inside of a derivation.
+    #[default]
+    Display,
+    /// Force what the JSON needs. A set with `__toString` becomes the
+    /// string that function returns, and one with `outPath` becomes that
+    /// value. The other fields of such a set are never forced.
+    Json,
+    /// Coerce to a string as `--raw` does: a string, the result of
+    /// `__toString`, or `outPath`. A value that cannot be coerced is
+    /// described for the error without forcing anything more.
+    Raw,
+}
+
 /// A deeply forced value, except that a derivation is never entered.
 ///
 /// Attribute sets and lists that are not empty are numbered in the order
@@ -44,6 +61,8 @@ pub enum Printed {
     /// The second use of a shared value, including a cycle back to an
     /// enclosing one, prints as `«repeated»`.
     Repeated(usize),
+    /// A value [Output::Raw] did not force, printed as `«thunk»`.
+    Thunk,
 }
 
 /// A value that `nix eval --json` or `--raw` cannot output. The message is
@@ -102,6 +121,7 @@ impl fmt::Display for Printed {
             }
             Self::PrimOp => f.write_str("«primop»"),
             Self::Repeated(_) => f.write_str("«repeated»"),
+            Self::Thunk => f.write_str("«thunk»"),
         }
     }
 }
@@ -171,6 +191,7 @@ impl Printed {
             Self::List(_) => "a list",
             Self::Lambda { .. } => "a function",
             Self::PrimOp => "a built-in function",
+            Self::Thunk => "a thunk",
         }
     }
 
@@ -238,6 +259,7 @@ impl Printed {
             Self::Lambda { .. } | Self::PrimOp => {
                 return Err(RenderError("cannot convert a function to JSON".into()));
             }
+            Self::Thunk => return Err(RenderError("cannot convert a thunk to JSON".into())),
             Self::Repeated(index) => {
                 return Self::target(*index, containers, open)?.json(containers, open, out);
             }
