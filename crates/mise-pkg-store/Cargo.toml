@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Verify signed Nix binary cache closures and materialize private store objects"
 
 [dependencies]
+mise-pkg-core.workspace = true
 base64 = "0.23"
 ed25519-dalek = { version = "3", default-features = false }
 flate2 = "1"

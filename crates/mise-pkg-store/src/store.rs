@@ -570,32 +570,10 @@ pub(crate) fn open_private(path: &Path) -> io::Result<File> {
 }
 
 // Closing a descriptor alone leaves its lock live if a concurrent spawn
-// duplicated the open file description before exec. Unlock at the end of
-// each operation. Each holder opens its own independent description.
-pub(crate) struct StoreLock(pub(crate) File);
-
-impl StoreLock {
-    pub(crate) fn shared(file: File) -> io::Result<Self> {
-        file.lock_shared()?;
-        Ok(Self(file))
-    }
-
-    pub(crate) fn exclusive(file: File) -> io::Result<Self> {
-        file.lock()?;
-        Ok(Self(file))
-    }
-
-    pub(crate) fn try_exclusive(file: File) -> io::Result<Self> {
-        file.try_lock()?;
-        Ok(Self(file))
-    }
-}
-
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
+// duplicated the open file description before exec. The guard unlocks at
+// the end of each operation. Each holder opens its own independent
+// description.
+pub(crate) type StoreLock = mise_pkg_core::FileLock;
 
 pub(crate) fn is_stage_name(name: &std::ffi::OsStr) -> bool {
     (34 - nar::FILE_SUFFIX_LEN..=244).contains(&name.len())
@@ -621,7 +599,7 @@ pub(crate) fn locked_existing(
 ) -> io::Result<StoreLock> {
     let activity = StoreLock::shared(open_private(path)?)?;
     check()?;
-    let (held, now) = (activity.0.metadata()?, path.symlink_metadata()?);
+    let (held, now) = (activity.file().metadata()?, path.symlink_metadata()?);
     if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
         return Err(invalid("the store was replaced while importing"));
     }
@@ -692,7 +670,7 @@ fn try_lock_stage(path: &Path) -> io::Result<Option<StoreLock>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let locked = lock.0.metadata()?;
+    let locked = lock.file().metadata()?;
     Ok((current.dev() == locked.dev() && current.ino() == locked.ino()).then_some(lock))
 }
 

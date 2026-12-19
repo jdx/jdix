@@ -64,7 +64,6 @@ pub mod activation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closure;
 mod derivation;
-mod flock;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local;
 mod output;
