@@ -238,30 +238,46 @@ fn busy(store: &Path, name: &str) -> io::Error {
 
 /// Every name with a confirmed claim in `store`, in lower case. Read it
 /// only while holding the store directory's lock, shared or exclusive: then
-/// no claim is being taken, so only a confirmed marker counts.
+/// no claim is being taken, so only a confirmed marker counts. A marker
+/// that cannot be read counts as a claim on its own name only.
 pub(crate) struct Claimed(std::collections::BTreeSet<Vec<u8>>);
 
 impl Claimed {
     pub(crate) fn read(store: &Path) -> io::Result<Self> {
+        Self::read_matching(store, None)
+    }
+
+    /// Read only the markers for `only`, in any ASCII case, if given.
+    fn read_matching(store: &Path, only: Option<&str>) -> io::Result<Self> {
         let mut confirmed = std::collections::BTreeSet::new();
         let Some(claims) = claims_directory(store)? else {
             return Ok(Self(confirmed));
         };
-        let dir = match File::open(&claims) {
-            Ok(dir) => dir,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        // Claims are only ever created in a private directory, never
+        // through a link or in anything else at this path.
+        let dir = match rustix::fs::open(
+            &claims,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => File::from(dir),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
                 return Ok(Self(confirmed));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(errno(error)),
         };
         for name in names(&dir)? {
-            match open_marker(&dir, &c_name(&name)?, false) {
-                Ok(file) if is_confirmed(&file)? => {
-                    confirmed.insert(name.to_ascii_lowercase());
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            if only.is_some_and(|only| !name.eq_ignore_ascii_case(only.as_bytes())) {
+                continue;
+            }
+            let claim = match open_marker(&dir, &c_name(&name)?, false) {
+                Ok(file) => is_confirmed(&file).unwrap_or(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                // Fail closed for this name alone.
+                Err(_) => true,
+            };
+            if claim {
+                confirmed.insert(name.to_ascii_lowercase());
             }
         }
         Ok(Self(confirmed))
@@ -279,7 +295,7 @@ impl Claimed {
 /// Refuse to publish or reuse `name` in `store` while it is claimed. The
 /// caller holds the store directory's lock.
 pub(crate) fn refuse_claimed(store: &Path, name: &str) -> io::Result<()> {
-    Claimed::read(store)?.refuse(store, name)
+    Claimed::read_matching(store, Some(name))?.refuse(store, name)
 }
 
 /// The device and inode of a file.
@@ -555,6 +571,20 @@ impl Claim {
         // taken in, and this claim's marker is still the one in place. Both
         // hold unless the store was torn down and set up again.
         if identity(&store_lock.0)? != self.store_id {
+            return Ok(());
+        }
+        // Publications look for claims at the claims directory's path, so
+        // a marker counts only while that path still names the directory
+        // the claim was taken in.
+        let current = match claims_directory(&self.store)? {
+            Some(claims) => match claims.symlink_metadata() {
+                Ok(meta) => (meta.dev(), meta.ino()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            },
+            None => return Ok(()),
+        };
+        if identity(&self.claims)? != current {
             return Ok(());
         }
         match same_at(&self.claims, &c, &marker.0) {

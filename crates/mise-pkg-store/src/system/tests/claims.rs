@@ -456,3 +456,53 @@ fn a_stale_marker_this_user_cannot_write_blocks_only_its_name() {
     let error = import(&store).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
 }
+
+#[test]
+fn an_unreadable_marker_refuses_only_its_own_name() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    sweep(&store);
+    let other = marker(root.path()).with_file_name("11111111111111111111111111111111-other");
+    fs::write(&other, CONFIRMED).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o000)).unwrap();
+    import(&store).unwrap();
+    let archive = output_nar("#!/bin/sh\n");
+    let error = store
+        .import_nar(
+            "/nix/store/11111111111111111111111111111111-other",
+            archive.len() as u64,
+            &hash(&archive),
+            &archive[..],
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn a_claims_path_that_is_no_directory_holds_no_claims() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let claims = marker(root.path()).parent().unwrap().to_owned();
+    let _ = fs::remove_dir_all(&claims);
+    fs::write(&claims, "not a directory").unwrap();
+    import(&store).unwrap();
+    intact(&store);
+}
+
+#[test]
+fn a_release_never_touches_a_store_whose_claims_were_replaced() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    let claims = marker(root.path()).parent().unwrap().to_owned();
+    fs::rename(&claims, claims.with_file_name("old-claims")).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&claims).unwrap();
+    // Nothing refuses the name now, so it is installed.
+    import(&store).unwrap();
+    claim.release().unwrap();
+    intact(&store);
+}
