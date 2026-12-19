@@ -47,6 +47,9 @@ work=$(realpath "$work")
 image=${MATRIX_IMAGE:-ubuntu:26.04}
 system=$(uname -m)-linux
 results=$work/results.tsv
+# Every environment runs this copy as `mise`, whatever MISE_BIN is called.
+mkdir -p "$work/bin"
+cp "$mise_bin" "$work/bin/mise"
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -147,8 +150,7 @@ in_env() {
 	local env=$1 dir=$2 home=$3 cwd=$4 log=$5 nix_root=$2/root
 	shift 5
 	# Containers see the env's volume at /lsm and the binary in the image.
-	local bin_dir
-	bin_dir=$(dirname "$mise_bin")
+	local bin_dir=$work/bin
 	if [[ $env != host && $env != userns-off ]]; then
 		cwd=/lsm${cwd#"$dir"} dir=/lsm home=/lsm/home nix_root=/lsm/root
 		bin_dir=/opt/mise-bin
@@ -199,7 +201,8 @@ first_error() {
 	[[ -n $line ]] || line=$(grep -m1 -E 'bwrap:|Bubblewrap|sandbox|[Ee]rror' <<<"$plain" ||
 		tail -n1 <<<"$plain")
 	# Mask the per-run directory and collapse whitespace for the table.
-	echo "$line" | sed -e "s#$work#WORK#g" -e 's/|/\\|/g' |
+	line=${line//"$work"/WORK}
+	echo "$line" | sed -e 's/|/\\|/g' |
 		tr -s ' \t' ' ' | cut -c1-900
 }
 

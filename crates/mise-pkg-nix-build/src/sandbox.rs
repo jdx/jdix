@@ -68,9 +68,10 @@ pub enum SandboxHint {
     /// such as inside another Bubblewrap sandbox on Ubuntu, which cannot
     /// create another.
     Nested,
-    /// A namespace limit is zero: unprivileged user namespaces are disabled
-    /// by a sysctl, another `user.max_*_namespaces` limit is zero, or a parent
-    /// sandbox allows no more of them.
+    /// Creating a namespace hit a limit: unprivileged user namespaces are
+    /// disabled by a sysctl, a `user.max_*_namespaces` limit is zero or used
+    /// up, the nesting depth is reached, or a parent sandbox
+    /// (`bwrap --disable-userns`) allows no more.
     UserNamespacesDisabled,
     Unknown,
 }
@@ -103,10 +104,13 @@ impl fmt::Display for SandboxHint {
                  create another. Run outside that sandbox"
             }
             Self::UserNamespacesDisabled => {
-                "A namespace limit is zero here: unprivileged user namespaces are \
-                 disabled (kernel.unprivileged_userns_clone or user.max_user_namespaces), \
-                 another user.max_*_namespaces limit such as max_net_namespaces is zero, \
-                 or a parent sandbox allows no more namespaces. No container setting \
+                "Creating a namespace hit a limit here. Unprivileged user namespaces \
+                 may be disabled (kernel.unprivileged_userns_clone = 0 or \
+                 user.max_user_namespaces = 0), a user.max_*_namespaces limit such as \
+                 max_net_namespaces may be zero or used up, or a parent sandbox \
+                 (bwrap --disable-userns) or the nesting depth may allow no more. An \
+                 administrator can raise a sysctl; for a parent sandbox, run outside \
+                 it or start it without --disable-userns. No container setting \
                  changes that"
             }
             Self::Unknown => return Ok(()),

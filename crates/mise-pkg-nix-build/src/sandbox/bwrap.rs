@@ -56,13 +56,22 @@ impl SandboxHint {
         let sysctl = |path| read(path).map(|value| value.trim().to_owned());
         // AppArmor labels a process that runs in a user namespace it
         // restricted, including every process inside a Bubblewrap sandbox on
-        // Ubuntu: "unprivileged_userns" or "bwrap//&unpriv_bwrap".
-        let nested = sysctl("/proc/self/attr/apparmor/current")
-            .is_some_and(|label| label.contains("unpriv"));
+        // Ubuntu: "unprivileged_userns (enforce)" or
+        // "bwrap//&unpriv_bwrap (enforce)". Match those profile names, not a
+        // substring, so another profile with a similar name isn't taken for
+        // them.
+        let nested = sysctl("/proc/self/attr/apparmor/current").is_some_and(|label| {
+            label.split_whitespace().next().is_some_and(|stack| {
+                stack
+                    .split("//&")
+                    .any(|profile| matches!(profile, "unprivileged_userns" | "unpriv_bwrap"))
+            })
+        });
         // Bubblewrap reports ENOSPC from clone(2) this way: one of the
         // namespace limits it needs (user, mount, pid, net, ipc, uts or
-        // cgroup) is zero here, or a parent sandbox (bwrap --disable-userns,
-        // a nested container) set it so.
+        // cgroup) is zero or used up here, the nesting depth is reached, or a
+        // parent sandbox (bwrap --disable-userns, a nested container) allows
+        // no more.
         let exhausted = stderr.contains("max_*_namespaces exceeded");
         // A disabled namespace sysctl blocks Bubblewrap whatever the container
         // allows, so it takes precedence over container markers.
@@ -774,10 +783,23 @@ mod tests {
         for current in [
             "bwrap//&unpriv_bwrap (enforce)\n",
             "unprivileged_userns (enforce)\n",
+            "unpriv_bwrap (enforce)\n",
         ] {
             assert_eq!(
                 classify_failure(nested, &[apparmor, (label, current)]),
                 SandboxHint::Nested,
+                "{current}"
+            );
+        }
+        // Another profile whose name only contains "unpriv" is not one of
+        // them, so the kernel's restriction is the hint.
+        for current in [
+            "unpriv-dev (enforce)\n",
+            "my_unprivileged_userns (complain)\n",
+        ] {
+            assert_eq!(
+                classify_failure(nested, &[apparmor, (label, current)]),
+                SandboxHint::AppArmor,
                 "{current}"
             );
         }
