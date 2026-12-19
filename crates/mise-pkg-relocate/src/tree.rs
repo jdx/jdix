@@ -14,9 +14,9 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "macos")]
 mod clone;
 mod existing;
-pub(crate) use existing::Existing;
 #[cfg(test)]
 pub(crate) use existing::LABELED;
+pub(crate) use existing::{Checks, Existing};
 #[cfg(target_os = "linux")]
 pub(crate) mod sync;
 
@@ -61,10 +61,15 @@ const VERIFY_BATCH: usize = 32;
 pub struct CopyState {
     pub report: Report,
     pub(crate) existing: Option<Existing>,
+    /// Comparisons with an existing tree, run while the walk goes on.
+    pub(crate) checks: Option<Checks>,
     #[cfg(target_os = "linux")]
     writes: sync::Writes,
     #[cfg(target_os = "macos")]
     pending: Vec<std::path::PathBuf>,
+    // The last full batch of [Self::pending], still being verified.
+    #[cfg(target_os = "macos")]
+    verifying: Option<binary::Verifying>,
     #[cfg(target_os = "macos")]
     pub(super) scratch: bool,
     // A private directory for signing copies: the relocation output.
@@ -100,14 +105,45 @@ impl CopyState {
     }
 
     // Strict verification spans directories, independent of signing groups.
+    // A full batch is verified while the copy continues, and its result is
+    // taken before the next batch starts or the copy finishes.
     #[cfg(target_os = "macos")]
     fn queue_check(&mut self, path: &Path) -> io::Result<()> {
         self.pending.push(path.to_owned());
         if self.pending.len() == VERIFY_BATCH {
-            binary::verify(&self.pending, &self.stage)?;
+            self.checked()?;
+            self.verifying = Some(binary::Verifying::start(&self.pending, &self.stage)?);
             self.pending.clear();
         }
         Ok(())
+    }
+
+    /// The result of the batch [Self::queue_check] is verifying, if any.
+    #[cfg(target_os = "macos")]
+    fn checked(&mut self) -> io::Result<()> {
+        match self.verifying.take() {
+            Some(verifying) => verifying.wait(),
+            None => Ok(()),
+        }
+    }
+
+    /// Compare the existing file at `output` with `data`, on the threads of
+    /// [Self::checks] when there are any.
+    fn compare(
+        &mut self,
+        existing: Existing,
+        input: &Path,
+        output: &Path,
+        executable: bool,
+        data: Vec<u8>,
+    ) -> io::Result<Copied> {
+        let copied = Copied::file(executable, &data);
+        let mode = sealed_mode(executable);
+        match &mut self.checks {
+            Some(checks) => checks.file(existing, input, output, mode, data)?,
+            None => existing.file(input, output, mode, &data)?,
+        }
+        Ok(copied)
     }
 
     fn finish_file(
@@ -118,12 +154,17 @@ impl CopyState {
         executable: bool,
         sign: bool,
     ) -> io::Result<Copied> {
-        if let Some(existing) = &self.existing {
+        // Cheap: a mount ID and a shared label.
+        if let Some(existing) = self.existing.clone() {
             if sign {
                 let name = output
                     .file_name()
                     .ok_or_else(|| invalid("expected a named Mach-O image"))?;
                 self.report.macho_files_signed += 1;
+                #[cfg(target_os = "macos")]
+                if binary::sign_in_place(input, &mut data)? {
+                    return self.compare(existing, input, output, executable, data);
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(staged) = binary::Staged::prepare(input, name, &data)? {
                     return Ok(Copied::Reused(Box::new(Reused {
@@ -135,11 +176,17 @@ impl CopyState {
                 }
                 data = binary::signed_copy(input, name, &data)?;
             }
-            existing.file(input, output, sealed_mode(executable), &data)?;
+            return self.compare(existing, input, output, executable, data);
         } else {
             // Signing rewrites the file. [seal] removes write access once the
             // entire relocation has been checked.
             let mode = if executable { 0o755 } else { 0o644 };
+            // An image signed in place is written once, already signed.
+            #[cfg(target_os = "macos")]
+            let signed = sign && binary::sign_in_place(input, &mut data)?;
+            #[cfg(not(target_os = "macos"))]
+            let signed = false;
+            let codesign = sign && !signed;
             let cloned = match sign {
                 false => self.clone_unchanged(input, output, &data)?,
                 true => None,
@@ -176,7 +223,12 @@ impl CopyState {
             self.writes.sync(file)?;
             #[cfg(not(target_os = "linux"))]
             self.sync_file(file)?;
-            if sign {
+            #[cfg(target_os = "macos")]
+            if signed {
+                self.report.macho_files_signed += 1;
+                self.queue_check(output)?;
+            }
+            if codesign {
                 drop(data);
                 self.report.macho_files_signed += 1;
                 #[cfg(target_os = "macos")]
@@ -470,8 +522,13 @@ impl CopyState {
         then: impl FnOnce(&Report) -> io::Result<()>,
     ) -> io::Result<Report> {
         #[cfg(target_os = "macos")]
-        if !self.pending.is_empty() {
-            binary::verify(&self.pending, &self.stage)?;
+        {
+            if let Some(verifying) = self.verifying {
+                verifying.wait()?;
+            }
+            if !self.pending.is_empty() {
+                binary::verify(&self.pending, &self.stage)?;
+            }
         }
         then(&self.report)?;
         #[cfg(target_os = "linux")]
@@ -1538,12 +1595,20 @@ fn rejects_damage_in_full_and_partial_signature_batches() {
     fs::write(&damaged, b"truncated").unwrap();
     assert!(state.finish(dir.path(), |_| Ok(())).is_err());
 
+    // A full batch is verified while the copy continues. Its failure
+    // stops the next batch, or the finish.
     let mut full = CopyState::default();
     full.queue_check(&damaged).unwrap();
-    for _ in 1..VERIFY_BATCH - 1 {
+    for _ in 1..VERIFY_BATCH {
         full.queue_check(&signed).unwrap();
     }
-    assert!(full.queue_check(&signed).is_err());
+    assert!(full.finish(dir.path(), |_| Ok(())).is_err());
+    let mut next = CopyState::default();
+    next.queue_check(&damaged).unwrap();
+    for _ in 1..2 * VERIFY_BATCH - 1 {
+        next.queue_check(&signed).unwrap();
+    }
+    assert!(next.queue_check(&signed).is_err());
 }
 
 #[test]
