@@ -871,6 +871,12 @@ def audit(trace):
     }
 
 
+def native_command(selection):
+    """The tool command that realizes a selection. Shells build what the
+    cache lacks on both systems: Bubblewrap on Linux, Seatbelt on macOS."""
+    return "develop-local" if selection.kind == "shell" else "realize"
+
+
 def native_selection(ctx, selection, row, work_root):
     """Prime (online: fills the mirror, may build), then offline: a cold run
     into empty directories and a warm run with the same directories, both
@@ -881,9 +887,7 @@ def native_selection(ctx, selection, row, work_root):
     out = ctx.results / "native" / pid / selection.tag
     h.clear(out)
     out.mkdir(parents=True)
-    # Shells build what the cache lacks on both systems: Bubblewrap on
-    # Linux, Seatbelt on macOS.
-    command = "develop-local" if selection.kind == "shell" else "realize"
+    command = native_command(selection)
     result = {"id": pid, "tag": selection.tag, "kind": selection.kind, "command": command}
     # stage_native requires strace on Linux.
     linux_audit = not h.DARWIN
@@ -964,13 +968,18 @@ def comparison_id(selection, row, side):
 
 def current(ctx, results, compared, side):
     """The realization rows in `results` that belong to the current
-    comparison of their selection."""
+    comparison of their selection. A native row realized with another
+    command, such as a Darwin shell staged from the cache only by `develop`,
+    is superseded too."""
     rows = {}
     for selections in ctx.selections.values():
         for selection in selections:
             result, row = results.get(selection.key), compared.get(selection.key)
-            if result and row and result.get("comparison") == comparison_id(selection, row, side):
-                rows[selection.key] = result
+            if not (result and row and result.get("comparison") == comparison_id(selection, row, side)):
+                continue
+            if side == "native" and result.get("command") != native_command(selection):
+                continue
+            rows[selection.key] = result
     return rows
 
 
