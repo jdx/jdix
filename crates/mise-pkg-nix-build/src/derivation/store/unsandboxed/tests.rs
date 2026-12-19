@@ -409,6 +409,38 @@ mkdir -p "$out" && echo done > "$out/x""#;
     assert_eq!(fixture.claims(), 0);
 }
 
+#[test]
+fn killed_descendants_are_reaped() {
+    let setsid = Path::new("/usr/bin/setsid");
+    if !setsid.exists() {
+        eprintln!("skipping: no {}", setsid.display());
+        return;
+    }
+    let fixture = Fixture::new();
+    let pids = fixture.root.join("pids");
+    // A process that leaves the session, keeping the claim's descriptor,
+    // with a child of its own. Killed while its parent still runs, the
+    // child is not this process's yet; it is adopted once the parent dies,
+    // and must not stay a zombie.
+    let script = r#"/usr/bin/setsid sh -c 'echo $$ >> "$PIDS"; sleep 60 & echo $! >> "$PIDS"; wait' &
+while [ "$(wc -l < "$PIDS" 2>/dev/null || echo 0)" -lt 2 ]; do sleep 0.01; done
+mkdir -p "$out" && echo done > "$out/x""#;
+    let mut plan = fixture.plan(script);
+    plan.env.insert("PIDS".into(), pids.display().to_string());
+    plan.execute_unsandboxed_in(&|| fixture.open()).unwrap();
+    let pids: Vec<u32> = fs::read_to_string(&pids)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2);
+    for pid in pids {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
+        assert!(stat.is_err(), "{pid} is left unreaped: {stat:?}");
+    }
+    assert_eq!(fixture.claims(), 0);
+}
+
 const INPUT: &str = "ffffffffffffffffffffffffffffffff-input";
 
 /// A local input in a private store beside the fixture's system store.

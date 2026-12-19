@@ -940,19 +940,23 @@ fn kill(
 }
 
 /// Reap each killed process that has exited and is this process's child,
-/// adopted as [Subreaper], keeping the others. A pidfd names one process,
-/// so another child, such as one another thread waits for, is never
-/// reaped.
+/// adopted as [Subreaper], keeping the others. One whose parent still runs
+/// is not this process's child yet (ECHILD); it is kept, since once that
+/// parent exits it is adopted here. A pidfd names one process, so another
+/// child, such as one another thread waits for, is never reaped.
 fn reap(killed: &mut Vec<rustix::fd::OwnedFd>) {
     use rustix::process::{WaitId, WaitIdOptions, waitid};
     killed.retain(|pidfd| {
-        matches!(
-            waitid(
+        loop {
+            match waitid(
                 WaitId::PidFd(pidfd.as_fd()),
-                WaitIdOptions::EXITED | WaitIdOptions::NOHANG
-            ),
-            Ok(None)
-        )
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG,
+            ) {
+                Ok(None) | Err(rustix::io::Errno::CHILD) => return true,
+                Err(rustix::io::Errno::INTR) => {}
+                Ok(Some(_)) | Err(_) => return false,
+            }
+        }
     });
 }
 
