@@ -10,7 +10,7 @@ mod develop;
 #[cfg(target_os = "linux")]
 pub use develop::DevShellLibraries;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use develop::DevShellPlan;
+pub use develop::{DevEnvironment, DevShellOutput, DevShellPlan, ShellVariable};
 
 mod fixed;
 mod graph;

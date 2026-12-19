@@ -1,6 +1,8 @@
 //! Explicit development commands over already realised, unrelocated inputs.
 
-use super::store::{Context, LocalObject, Pool, StorePlan, check_sandbox_paths};
+use super::store::{
+    Context, LocalObject, Pool, StorePlan, bound_name, check_sandbox_paths, references,
+};
 use super::{Derivation, STORE};
 use crate::{BuildError, Input};
 #[cfg(target_os = "linux")]
@@ -18,8 +20,10 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod darwin;
+mod environment;
 #[cfg(target_os = "linux")]
 mod libraries;
+pub use environment::{DevEnvironment, DevShellOutput, ShellVariable};
 #[cfg(target_os = "linux")]
 pub use libraries::DevShellLibraries;
 
@@ -100,7 +104,8 @@ exec -- "${mise_dev_argv[@]}"
 pub struct DevShellPlan {
     plan: StorePlan,
     hook: Option<String>,
-    #[cfg(target_os = "linux")]
+    /// The hook with resolved placeholders. On Linux the output is
+    /// `/build/out` here, as in the rest of the environment.
     command_hook: Option<String>,
 }
 
@@ -181,10 +186,7 @@ impl DevShellPlan {
         }
         plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
         // Remove the hook before setup, after resolving output placeholders.
-        #[cfg(target_os = "macos")]
-        plan.env.remove("shellHook");
         Ok(Self {
-            #[cfg(target_os = "linux")]
             command_hook: plan.env.remove("shellHook"),
             plan,
             hook,
@@ -297,6 +299,46 @@ impl DevShellPlan {
     pub fn shell_hook(&self) -> Option<&str> {
         self.hook.as_deref()
     }
+
+    /// The verified store objects the shell uses: its inputs, the stdenv
+    /// shell and their complete reference closures, in store path order.
+    /// These are the objects the sandbox mounts, and that
+    /// [Self::relocate_inputs] relocates.
+    pub fn inputs(&self) -> impl Iterator<Item = &LocalObject> {
+        self.plan.closure.values()
+    }
+
+    /// Relocate [Self::inputs] into a private prefix with `mise_pkg_relocate`,
+    /// for a host shell that uses a captured [DevEnvironment]. `output` and
+    /// `prefix` follow [mise_pkg_relocate::relocate_trees]: empty, private
+    /// (0700), user-owned, exclusively held, and a prefix reserved for this
+    /// exact closure and short enough for its store paths. Publish `output`
+    /// at `prefix` only after success, and discard it on error. Each
+    /// reported object's `path` is its host path; pass the report to
+    /// [DevEnvironment::relocate]. Keep the prefix unchanged while any shell
+    /// uses it, and check it with [mise_pkg_relocate::Report::verify_at]
+    /// before reusing it. The shell's own output is not an input and is
+    /// never relocated.
+    pub fn relocate_inputs(
+        &self,
+        output: &Path,
+        prefix: &Path,
+    ) -> Result<mise_pkg_relocate::Report, BuildError> {
+        let trees = super::store::relocation_trees(self.inputs());
+        Ok(mise_pkg_relocate::relocate_trees(&trees, output, prefix)?)
+    }
+}
+
+/// Add the derivation's hook to a captured environment as Nix records it,
+/// an exported `shellHook`, unless setup defined one itself. The hook text
+/// is data here: it never ran.
+fn record_hook(environment: &mut DevEnvironment, hook: Option<String>) {
+    if let Some(hook) = hook {
+        environment
+            .variables
+            .entry("shellHook".into())
+            .or_insert(ShellVariable::Exported(hook));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -359,6 +401,45 @@ impl DevShellPlan {
         let mut checkout = Checkout::open(checkout, cwd)?;
         checkout.libraries = Some(libraries);
         self.invoke(argv, Some(checkout), None, Command::status)
+    }
+
+    /// Run setup with null stdin and inherited stderr in a fresh private
+    /// /build, then record the variables and functions it defined, as
+    /// `nix print-dev-env` does. The shell hook does not run: it is recorded
+    /// as the exported variable `shellHook`, unless setup set that itself.
+    /// See [DevEnvironment] for what is recorded. Values name store objects
+    /// at their logical `/nix/store` paths, which exist only inside the
+    /// sandbox. Use [Self::relocate_inputs] and [DevEnvironment::relocate]
+    /// to rewrite them for the host. The shell's output is `/build/out`, as
+    /// [DevEnvironment::outputs] reports.
+    ///
+    /// Trust setup and all inputs, and impose resource limits, as for
+    /// [Self::run_trusted]. A failed setup returns [BuildError::Failed].
+    /// Setup must return normally: if it exits or replaces the shell, this
+    /// fails. Whatever setup prints, and traps it leaves until capture
+    /// clears them, goes to stderr. Capturing needs stdenv's Bash to be
+    /// 4.4 or later.
+    pub fn environment_trusted(&self) -> Result<DevEnvironment, BuildError> {
+        let output = self.launch(
+            None,
+            None,
+            (environment::KEEP_STDOUT, environment::CAPTURE),
+            &[] as &[&str],
+            |command| command.stderr(std::process::Stdio::inherit()).output(),
+        )?;
+        if !output.status.success() {
+            return Err(BuildError::Failed(output.status));
+        }
+        let mut environment = environment::parse(&output.stdout)?;
+        environment.outputs.insert(
+            "out".into(),
+            DevShellOutput {
+                store_path: format!("{STORE}{}", self.plan.outputs["out"]),
+                path: "/build/out".into(),
+            },
+        );
+        record_hook(&mut environment, self.command_hook.clone());
+        Ok(environment)
     }
 
     /// Like [Self::run_trusted], explicitly trusting the shell hook as Bash
@@ -473,6 +554,19 @@ impl DevShellPlan {
                 "shellHook environment entry exceeds 128 KiB".into(),
             ));
         }
+        self.launch(checkout, hook, ("", EXEC), argv, run)
+    }
+
+    /// Run the fixed `head` fragment, setup and then the fixed `tail`
+    /// fragment, which receives `argv`.
+    fn launch<T: CommandOutcome>(
+        &self,
+        checkout: Option<Checkout<'_>>,
+        hook: Option<&str>,
+        (head, tail): (&str, &str),
+        argv: &[impl AsRef<OsStr>],
+        run: impl FnOnce(&mut Command) -> std::io::Result<T>,
+    ) -> Result<T, BuildError> {
         check_sandbox()?;
         let etc = tempfile::tempdir()?;
         StorePlan::write_etc(etc.path())?;
@@ -490,7 +584,7 @@ impl DevShellPlan {
             _ => ("", ""),
         };
         command
-            .arg(format!("{before}{SETUP}{extra}{EXEC}"))
+            .arg(format!("{head}{before}{SETUP}{extra}{tail}"))
             .arg("mise-develop");
         if let Some(group) = libraries {
             command.arg(&group.pkg_config).arg(&group.cmake);
@@ -616,4 +710,77 @@ impl<'a> Checkout<'a> {
             cwd: directory,
         })
     }
+}
+
+// A shell environment can also contain plain text mentioning the store
+// directory. Replace only complete references, once, in the original value.
+// Like Nix, and like Linux dev shells, leave a store path outside the
+// closure as it is: without string context it is text, and the sandbox
+// hides the host's store.
+pub(super) fn environment_value(
+    value: &str,
+    names: &BTreeMap<&str, &str>,
+) -> Result<String, BuildError> {
+    let mut result = String::with_capacity(value.len());
+    let mut copied = 0;
+    // Bind references as planning checked them, so text right after a
+    // store path stays text.
+    for (start, name) in references(value)? {
+        let Some(bound) = bound_name(name, |name| names.contains_key(name)) else {
+            continue;
+        };
+        // Relocated aliases are chosen per width, so an alias followed by
+        // that text could spell another selected object's path. The text
+        // then means something other than in the store: refuse it. Default
+        // macOS volumes ignore case, and store names are ASCII, so compare
+        // ignoring ASCII case; that only refuses more on other volumes.
+        let relocated = names[bound];
+        let text = &name[bound.len()..];
+        let spelled = format!("{relocated}{text}");
+        if !text.is_empty()
+            && names
+                .values()
+                .any(|path| path.eq_ignore_ascii_case(&spelled))
+        {
+            return Err(Invalid(format!(
+                "{STORE}{name} would name another relocated object"
+            )));
+        }
+        result.push_str(&value[copied..start]);
+        result.push_str(relocated);
+        copied = start + STORE.len() + bound.len();
+    }
+    result.push_str(&value[copied..]);
+    Ok(result)
+}
+
+#[test]
+fn rewrites_only_complete_selected_references() {
+    let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
+    let names = BTreeMap::from([(name, "/private/tool")]);
+    let value = format!("/nix/store/:/nix/store/x:/nix/store{STORE}{name}/bin:{STORE}{name}");
+    assert_eq!(
+        environment_value(&value, &names).unwrap(),
+        "/nix/store/:/nix/store/x:/nix/store/private/tool/bin:/private/tool"
+    );
+    // Text right after a bound path stays, as in `Build with ${ghc}.`.
+    assert_eq!(
+        environment_value(&format!("{STORE}{name}. {STORE}{name}-other"), &names).unwrap(),
+        "/private/tool. /private/tool-other"
+    );
+    let other = "cccccccccccccccccccccccccccccccc-tool";
+    // A path outside the closure is text.
+    let outside = format!("{STORE}{other}/bin:{STORE}{name}");
+    assert_eq!(
+        environment_value(&outside, &names).unwrap(),
+        format!("{STORE}{other}/bin:/private/tool")
+    );
+    // Text that would turn one alias into another selected one is refused.
+    let names = BTreeMap::from([(name, "/private/AB"), (other, "/private/ABX")]);
+    assert!(environment_value(&format!("{STORE}{name}X"), &names).is_err());
+    assert!(environment_value(&format!("{STORE}{name}x"), &names).is_err());
+    assert_eq!(
+        environment_value(&format!("{STORE}{name}Y"), &names).unwrap(),
+        "/private/ABY"
+    );
 }
