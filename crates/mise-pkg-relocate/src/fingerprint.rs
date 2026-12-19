@@ -73,11 +73,7 @@ pub(crate) fn reuse(
         return full();
     };
     // Nothing vouches for a prefix that failed.
-    let discard = || {
-        if private_parent(manifest).is_ok() {
-            let _ = fs::remove_file(manifest);
-        }
-    };
+    let discard = || forget(manifest);
     // The owner and permission checks of the full check.
     crate::tree::check_prefix(prefix).inspect_err(|_| discard())?;
     let binding = binding(prefix, closure);
@@ -241,7 +237,8 @@ fn settle(dir: &Path, walk: &Walk) -> io::Result<()> {
     static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let probe = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = dir.join(format!(".settle.{}.{probe}.tmp", std::process::id()));
-    let _ = fs::remove_dir(&name);
+    // Created afresh, never over something else at that name: one left by
+    // an earlier process of this pid only skips recording this time.
     // A directory, like the prefix: overlayfs over layers on different
     // filesystems gives files their layer's device but directories its own.
     fs::DirBuilder::new().mode(0o700).create(&name)?;
@@ -306,23 +303,33 @@ fn read(path: &Path, binding: &[u8], snapshot: &[u8]) -> Option<Report> {
 /// Replace the manifest at `path` atomically, readable by the owner alone.
 fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::Result<()> {
     let parent = private_parent(path)?;
+    if !replaceable(path) {
+        return Err(invalid("a file that is not a fingerprint is in the way"));
+    }
     let mut bytes = binding.to_vec();
     put_report(&mut bytes, report);
     put_bytes(&mut bytes, snapshot);
     let name = path
         .file_name()
         .ok_or_else(|| invalid("expected a manifest file name"))?;
-    let mut temporary = OsString::from(".");
-    temporary.push(name);
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    let temporary = parent.join(temporary);
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let _ = fs::remove_file(&temporary);
-    let mut file = File::from(rustix::fs::open(
-        &temporary,
-        flags,
-        Mode::from_raw_mode(0o600),
-    )?);
+    // Each write its own name, created exclusively. Nothing already there is
+    // removed: the manifest's directory is the caller's, and only the
+    // manifest is ours. A taken name moves on to the next.
+    static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut attempts = 0;
+    let (temporary, mut file) = loop {
+        let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut temporary = OsString::from(".");
+        temporary.push(name);
+        temporary.push(format!(".{}.{write}.tmp", std::process::id()));
+        let temporary = parent.join(temporary);
+        match rustix::fs::open(&temporary, flags, Mode::from_raw_mode(0o600)) {
+            Ok(file) => break (temporary, File::from(file)),
+            Err(rustix::io::Errno::EXIST) if attempts < 100 => attempts += 1,
+            Err(error) => return Err(error.into()),
+        }
+    };
     // The umask may have left it unreadable.
     let written = rustix::fs::fchmod(&file, Mode::from_raw_mode(0o600))
         .map_err(io::Error::from)
@@ -333,6 +340,37 @@ fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::R
         let _ = fs::remove_file(&temporary);
     }
     written
+}
+
+/// Remove the manifest at `path`, if it is one in a private directory.
+/// Anything else at that path is left alone.
+pub(crate) fn forget(path: &Path) {
+    if private_parent(path).is_ok() && path.symlink_metadata().is_ok() && replaceable(path) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Whether `path` is free for a manifest or holds one: nothing there, or a
+/// regular file of this user's that starts like a manifest. Anything else
+/// there is not ours to replace or remove. In a private directory only its
+/// owner can change this before the rename or unlink that follows.
+fn replaceable(path: &Path) -> bool {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    };
+    if !meta.is_file() || meta.uid() != rustix::process::geteuid().as_raw() {
+        return false;
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(file) = rustix::fs::open(path, flags, Mode::empty()) else {
+        return false;
+    };
+    let mut start = Vec::with_capacity(MAGIC.len());
+    File::from(file)
+        .take(MAGIC.len() as u64)
+        .read_to_end(&mut start)
+        .is_ok_and(|_| start == MAGIC)
 }
 
 /// The directory holding a manifest: the owner's, and writable by no one else.

@@ -58,7 +58,7 @@ impl DevShellPlan {
             scratch,
             &[] as &[&OsStr],
             None,
-            Some(inputs),
+            Inputs::Reused(inputs),
         )?;
         let private = physical(scratch)?;
         super::DevShellEnv::parse(output, self.hook.as_deref(), private)
@@ -92,10 +92,12 @@ impl DevShellPlan {
     /// An empty `inputs` receives a durable, read-only relocation. A
     /// populated one is verified against the inputs as
     /// [mise_pkg_relocate::verify_relocated_trees] does, and is never
-    /// changed. That reads every byte only when the directory changed since
-    /// its relocation or last full check, by the fingerprint kept beside it
-    /// as `.mise-pkg-fingerprint-<name>` (see [mise_pkg_relocate::Check]),
-    /// in the same private parent. Remove that file with the directory. Only the
+    /// changed. It skips reading every byte only when a usable fingerprint
+    /// kept beside it, as `.mise-pkg-fingerprint-<name>` in the same private
+    /// parent (see [mise_pkg_relocate::Check]), shows the directory unchanged
+    /// since its relocation or last full check. Without one, as when that
+    /// file is missing or the parent is not private, every byte is read.
+    /// Remove that file with the directory. Only the
     /// command's build directory is created under `scratch` and removed.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated
@@ -207,17 +209,13 @@ impl DevShellPlan {
         snapshot: Option<Snapshot<'_>>,
         source: Inputs<'_>,
     ) -> Result<Output, BuildError> {
-        let reuse = match source {
-            Inputs::Reused(inputs) => Some(inputs),
-            Inputs::Scratch | Inputs::System => None,
-        };
         if argv.first().is_none_or(|arg| {
             let program = arg.as_ref().as_encoded_bytes();
             program.is_empty() || program.starts_with(b"-") || program.contains(&b'/')
         }) {
             return Err(Invalid("expected a development command name".into()));
         }
-        self.launch_relocated(super::EXEC, scratch, argv, snapshot, reuse)
+        self.launch_relocated(super::EXEC, scratch, argv, snapshot, source)
     }
 
     /// Run setup, then the fixed `tail` script, over relocated inputs.
@@ -227,8 +225,12 @@ impl DevShellPlan {
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
         snapshot: Option<Snapshot<'_>>,
-        reuse: Option<&Path>,
+        source: Inputs<'_>,
     ) -> Result<Output, BuildError> {
+        let reuse = match source {
+            Inputs::Reused(inputs) => Some(inputs),
+            Inputs::Scratch | Inputs::System => None,
+        };
         private_dir(scratch)?;
         if let Some(inputs) = reuse {
             private_dir(inputs)?;
@@ -410,10 +412,10 @@ fn record_fingerprint(prefix: &Path, report: &mise_pkg_relocate::Report) {
 }
 
 /// Remove the fingerprint of `prefix`, which is being emptied or replaced,
-/// if it can.
+/// if it can. A file at that name that is not a fingerprint is left alone.
 fn forget_fingerprint(prefix: &Path) {
     if let Some(manifest) = fingerprint(prefix) {
-        let _ = fs::remove_file(manifest);
+        mise_pkg_relocate::forget_fingerprint(&manifest);
     }
 }
 

@@ -467,6 +467,14 @@ pub fn record_fingerprint(prefix: &Path, report: &Report, manifest: &Path) -> io
     fingerprint::sealed(prefix, manifest, report)
 }
 
+/// Remove the fingerprint manifest at `manifest`, as when its prefix is
+/// emptied or replaced. A file there that is not a manifest, or one in a
+/// directory not private to its owner, is left alone. Best effort: a
+/// manifest left behind never matches a prefix made again.
+pub fn forget_fingerprint(manifest: &Path) {
+    fingerprint::forget(manifest);
+}
+
 /// Relocate for one macOS command in a fresh, exclusively held private
 /// directory. The caller must authenticate the input trees as for
 /// [relocate_trees] and discard the destination after use or interruption.
