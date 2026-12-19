@@ -63,11 +63,15 @@ impl StorePlan {
     /// without unlocking them ([Claim::abandon]), so the locks last exactly
     /// as long as those processes. Otherwise, or if `/proc` can't be read,
     /// the claims and the build directory stay locked until this process
-    /// exits. So do they if a process of this user started during the
-    /// build and its descriptors can't be read, such as a non-dumpable one,
-    /// even if it is unrelated: it might hold a lock unseen. A process that
-    /// left the group and closed the descriptors is not tracked: with no
-    /// sandbox, nothing contains it.
+    /// exits. So do they, and the build fails, if a process that may be the
+    /// builder's started during the build and its descriptors can't be
+    /// read, such as a non-dumpable one: it might hold a lock unseen. One
+    /// may be the builder's if it is in the builder's group, in this
+    /// process's session, which the builder inherits, or below the builder.
+    /// Others, such as another login or another user's process, are left
+    /// out. A process that left the group and closed the descriptors is not
+    /// tracked, nor is one that left the session, can't be read and is no
+    /// longer below the builder: with no sandbox, nothing contains it.
     ///
     /// After a successful build, each output moves from the store directory
     /// the claims were taken in, held open since, to the private build
@@ -235,16 +239,16 @@ impl StorePlan {
             return Err(error);
         }
         let mut claims = claims.into_iter();
-        while let Some((name, claim)) = claims.next() {
+        while let Some((name, mut claim)) = claims.next() {
             let moved = if store.entry(&name).is_none() {
                 Err(BuildError::Output(claim.path()))
             } else {
-                store
-                    .move_out(&name, &self.directory.join(&name))
+                take_output(store, &name, &mut claim, &self.directory.join(&name))
                     .map_err(BuildError::from)
             };
             // Release before anything slower, so a kill from here on leaves no
-            // claim that a later sweep could take for this build's.
+            // claim that a later sweep could take for this build's. After a
+            // move the claim is finished already, and this does nothing.
             claim.release()?;
             if let Err(error) = moved {
                 release(claims.collect())?;
@@ -307,6 +311,40 @@ impl StorePlan {
 }
 
 /// Release every claim, removing what the build left at each path.
+/// Move the output `name` to `target` through its claim, which first checks
+/// that the claim still covers the name, so only this build's output is
+/// ever taken. Across file systems the output is copied out under the
+/// claim, whose release then removes it from the store.
+fn take_output(store: &HeldStore, name: &str, claim: &mut Claim, target: &Path) -> io::Result<()> {
+    let moved = match claim.move_out(target) {
+        // Moving a directory to another parent rewrites its `..`, which
+        // needs write access to it; the builder may have sealed it. The
+        // claim covered the name, or this would have failed with
+        // InvalidData, so open it up and move it again, then restore its
+        // mode.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let Some(mode) = store.sealed(name) else {
+                return Err(error);
+            };
+            rustix::fs::chmodat(
+                &store.dir,
+                name,
+                rustix::fs::Mode::from_raw_mode(mode | 0o700),
+                rustix::fs::AtFlags::empty(),
+            )?;
+            claim.move_out(target)?;
+            return fs::set_permissions(target, fs::Permissions::from_mode(mode & 0o7777));
+        }
+        moved => moved,
+    };
+    match moved {
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            copy_tree(&store.path(name), target, 0)
+        }
+        moved => moved,
+    }
+}
+
 fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
     claims
         .into_iter()
@@ -642,8 +680,9 @@ fn builder_processes(
 /// shares. A descriptor for a lock's file counts only if it shares the
 /// lock: another process that opens the file on its own, such as a store
 /// operation checking a claim, holds no lock through it. Fails for a
-/// process that started at or after `since` and whose descriptors can't be
-/// read, such as a non-dumpable one: it may hold a lock unseen.
+/// process that started at or after `since`, may be the builder's
+/// ([ProcessStat::may_be_builders]) and whose descriptors can't be read,
+/// such as a non-dumpable one: it may hold a lock unseen.
 fn classify(
     pid: u32,
     group: Option<&str>,
@@ -660,8 +699,9 @@ fn classify(
     let fds = match fs::read_dir(proc.join("fd")) {
         Ok(fds) => fds,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) if stat.start < since => {
-            // Older than the builder: not one of its processes.
+        Err(error) if stat.start < since || !stat.may_be_builders(group) => {
+            // Older than the builder, or unrelated to it: not one of its
+            // processes.
             let _ = error;
             return Ok(member.then_some((true, 0)));
         }
@@ -696,9 +736,42 @@ fn classify(
 struct ProcessStat {
     /// A zombie or dead process.
     dead: bool,
+    parent: u32,
     group: String,
+    session: String,
     /// Clock ticks since boot.
     start: u64,
+}
+
+impl ProcessStat {
+    /// Whether the process may be one the builder started: in its process
+    /// `group` (the builder's own ID), in this process's session, which the
+    /// builder inherits, or below the builder. Another login, a system
+    /// service or another user's process is none of these. True if this
+    /// process's session can't be read.
+    fn may_be_builders(&self, group: Option<&str>) -> bool {
+        if group.is_some_and(|group| self.group == group) {
+            return true;
+        }
+        match rustix::process::getsid(None) {
+            Ok(session) if self.session != session.as_raw_nonzero().to_string() => {}
+            _ => return true,
+        }
+        let Some(builder) = group.and_then(|group| group.parse::<u32>().ok()) else {
+            return false;
+        };
+        let mut parent = self.parent;
+        for _ in 0..128 {
+            if parent == builder {
+                return true;
+            }
+            match process_stat(parent) {
+                Some(stat) if parent > 1 => parent = stat.parent,
+                _ => return false,
+            }
+        }
+        false
+    }
 }
 
 fn process_stat(pid: u32) -> Option<ProcessStat> {
@@ -707,7 +780,9 @@ fn process_stat(pid: u32) -> Option<ProcessStat> {
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
     Some(ProcessStat {
         dead: matches!(*fields.first()?, "Z" | "X"),
+        parent: fields.get(1)?.parse().ok()?,
         group: fields.get(2)?.to_string(),
+        session: fields.get(3)?.to_string(),
         start: fields.get(19)?.parse().ok()?,
     })
 }
@@ -892,40 +967,12 @@ impl HeldStore {
         rustix::fs::statat(&self.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()
     }
 
-    /// Move `name` out of the held directory to `target`: a rename, or a
-    /// copy and removal when the build directory is on another file system.
-    fn move_out(&self, name: &str, target: &Path) -> io::Result<()> {
-        // Moving a directory to another parent rewrites its `..`, which
-        // needs write access to it; a builder may have sealed it. Its mode
-        // is restored once it has moved.
-        let stat = rustix::fs::statat(&self.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
-        let sealed = rustix::fs::FileType::from_raw_mode(stat.st_mode)
-            == rustix::fs::FileType::Directory
-            && stat.st_mode & 0o700 != 0o700;
-        if sealed {
-            rustix::fs::chmodat(
-                &self.dir,
-                name,
-                rustix::fs::Mode::from_raw_mode(stat.st_mode | 0o700),
-                rustix::fs::AtFlags::empty(),
-            )?;
-        }
-        self.rename_out(name, target)?;
-        if sealed {
-            fs::set_permissions(target, fs::Permissions::from_mode(stat.st_mode & 0o7777))?;
-        }
-        Ok(())
-    }
-
-    fn rename_out(&self, name: &str, target: &Path) -> io::Result<()> {
-        match rustix::fs::renameat(&self.dir, name, rustix::fs::CWD, target) {
-            Err(rustix::io::Errno::XDEV) => {
-                let source = self.path(name);
-                copy_tree(&source, target, 0)?;
-                remove_tree(&source)
-            }
-            result => result.map_err(io::Error::from),
-        }
+    /// The mode of `name` if it is a directory its owner can't write to.
+    fn sealed(&self, name: &str) -> Option<u32> {
+        let stat = self.entry(name)?;
+        let directory =
+            rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory;
+        (directory && stat.st_mode & 0o700 != 0o700).then_some(stat.st_mode)
     }
 }
 

@@ -714,3 +714,68 @@ fn a_reservation_left_unpublished_is_cleared() {
         [std::ffi::OsString::from(".fixture.reserve-held")]
     );
 }
+
+#[test]
+fn an_output_whose_claim_was_replaced_stays_in_the_store() {
+    let fixture = Fixture::new();
+    // The builder swaps in a new claims directory, so the build's claim no
+    // longer covers its output's name: something else may be there.
+    let swap = r#"mkdir -p "$out" && echo x > "$out/x" &&
+        claims="$(dirname "$(dirname "$out")")/.mise-pkg-state-store/claims-v1" &&
+        mv "$claims" "$claims.old" && mkdir "$claims""#;
+    let error = fixture.build(swap).unwrap_err();
+    assert!(error.to_string().contains("no longer covers"), "{error}");
+    assert!(fixture.store.join(OUT).join("x").exists());
+    assert!(!fixture.builds.join("fixture").join(OUT).exists());
+}
+
+#[test]
+fn only_a_process_that_may_be_the_builders_counts() {
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    // A builder in its own group, as builds run, whose child leaves the
+    // session.
+    let mut builder = std::process::Command::new("/bin/sh")
+        .args(["-c", "/usr/bin/setsid /bin/sleep 30 & echo $!; wait"])
+        .process_group(0)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    io::BufReader::new(builder.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let escaped: u32 = line.trim().parse().unwrap();
+    let stat = |pid| process_stat(pid).unwrap();
+    let ours = rustix::process::getsid(None).unwrap();
+    let ours = ours.as_raw_nonzero().to_string();
+    for _ in 0..500 {
+        if stat(escaped).session != ours {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let left = stat(escaped).session != ours;
+    let group = builder.id().to_string();
+    let counted = [
+        // In the builder's group.
+        stat(builder.id()).may_be_builders(Some(&group)),
+        // Out of its group and session, but below it.
+        stat(escaped).may_be_builders(Some(&group)),
+    ];
+    // In another session and below nothing of the build's, as another
+    // login is.
+    let other_login = stat(escaped).may_be_builders(None);
+    // In this session, as the builder is.
+    let session = stat(std::process::id()).may_be_builders(None);
+    let _ = rustix::process::kill_process(
+        rustix::process::Pid::from_raw(escaped as i32).unwrap(),
+        rustix::process::Signal::KILL,
+    );
+    let _ = builder.kill();
+    builder.wait().unwrap();
+    assert!(left, "the child never left the session");
+    assert_eq!(counted, [true, true]);
+    assert!(!other_login);
+    assert!(session);
+}
