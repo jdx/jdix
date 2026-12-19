@@ -270,6 +270,35 @@ fn absolute_literals_are_inert_until_demanded() {
     assert_eq!(eval("import (./. + /lib/n)"), Ok(Value::Int(42)));
     assert_eq!(eval("import (./lib/n + /.)"), Ok(Value::Int(42)));
     assert_eq!(eval("./lib + /n == ./lib/n"), Ok(Value::Bool(true)));
+    // With an absolute literal on the left, Nix 2.36 joins the text. The
+    // result is just as inert, unless it is exactly an archive path.
+    for (expr, text) in [
+        (r#"/nix + "pkgs""#, "/nixpkgs"),
+        ("/a + /b", "/a/b"),
+        ("/a + /.", "/a"),
+        ("/. + /nix", "/nix"),
+        (r#"dirOf /a/b + "/c""#, "/a/c"),
+        (r#"/a + "/../b""#, "/b"),
+    ] {
+        assert_eq!(
+            eval(&format!("toString ({expr})")),
+            Ok(Value::String(text.into())),
+            "{expr}"
+        );
+    }
+    assert_eq!(eval(r#"builtins.isPath (/a + "b")"#), Ok(Value::Bool(true)));
+    assert_eq!(eval(r#"/a + "/b" == /a/b"#), Ok(Value::Bool(true)));
+    assert_eq!(
+        eval(r#"toString (/tmp + ./lib/n) == "/tmp" + toString ./lib/n"#),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(eval("import (/. + ./lib/n)"), Ok(Value::Int(42)));
+    for expr in [
+        "import (/tmp + ./lib/n)",
+        r#"builtins.readFile (/nix + "/store")"#,
+    ] {
+        assert!(eval(expr).is_err(), "{expr}");
+    }
     assert_eq!(eval("import ./lib/n"), Ok(Value::Int(42)));
 }
 
@@ -408,16 +437,27 @@ fn archive_ancestors_cannot_grant_source_access() {
         "builtins.readDir p",
         "builtins.pathExists p",
         r#"builtins.readFile (p + "lib/n")"#,
-        r#"toString (p + "lib/n")"#,
         r#"import (p + toString ./.)"#,
+        r#"import (p + ("/" + baseNameOf ./.) + "/lib/n")"#,
         "builtins.path { path = p; }",
         r#""${p}""#,
-        r#"toString (p + ("/" + baseNameOf ./.))"#,
         r#"builtins.readFile (toString p + "/" + baseNameOf ./. + "/lib/version")"#,
     ] {
         for parent in ["dirOf ./.", "/."] {
             let expr = format!("let p = {parent}; in {op}");
             assert!(Nix2_36.evaluate_archive(&expr, &source).is_err(), "{expr}");
         }
+    }
+    // Joining text to an ancestor is lexical in Nix 2.36 and yields the same
+    // inert text that toString ./. already gives, never a readable path.
+    for expr in [
+        r#"toString (dirOf ./. + "lib/n") == "/nix/storelib/n""#,
+        r#"toString (dirOf ./. + ("/" + baseNameOf ./.)) == toString ./."#,
+    ] {
+        assert_eq!(
+            Nix2_36.evaluate_archive(expr, &source),
+            Ok(Value::Bool(true)),
+            "{expr}"
+        );
     }
 }

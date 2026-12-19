@@ -7,6 +7,8 @@ pub(crate) use validate::validate;
 mod position;
 pub(crate) use position::Position;
 mod strings;
+#[cfg(feature = "verified-sources")]
+pub(crate) use strings::canonical_absolute;
 
 use self::lexer::{Token, identifier, tokenize};
 use crate::bundle::{Origin, SourcePath};

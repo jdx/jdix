@@ -167,6 +167,42 @@ impl<'a> Eval<'a> {
                     Head::Path(Rc::new(base.append_archive_path(&suffix)?))
                 }
             }
+            // An absolute literal on the left joins lexically, as in Nix:
+            // /nix + "pkgs" is /nixpkgs and /a + /b is /a/b. A path on the
+            // right contributes its store text, uncopied. The result stays
+            // inert unless it is exactly that path.
+            #[cfg(feature = "verified-sources")]
+            (Arithmetic::Add, Head::LexicalPath(base, None), right)
+                if self.archive_mode()
+                    && matches!(
+                        right,
+                        Head::String(_) | Head::LexicalPath(..) | Head::Path(_)
+                    ) =>
+            {
+                let suffix: Rc<str> = match right {
+                    Head::String(text) => text.text.clone(),
+                    Head::LexicalPath(text, _) => text,
+                    Head::Path(path) if base.as_ref() == "/" => return Ok(Head::Path(path)),
+                    Head::Path(path) => {
+                        let (tree, relative) = path.target();
+                        let (_, root) = self.archive(tree)?;
+                        if relative.is_empty() {
+                            root.into()
+                        } else {
+                            format!("{root}/{relative}").into()
+                        }
+                    }
+                    _ => unreachable!("matched above"),
+                };
+                self.charge(128 + base.len() + suffix.len())?;
+                if suffix.contains('\0') || base.len() + suffix.len() > crate::bundle::MAX_PATH {
+                    return Err(Error::InvalidSourcePath);
+                }
+                Head::LexicalPath(
+                    crate::parse::canonical_absolute(&format!("{base}{suffix}")).into(),
+                    None,
+                )
+            }
             (Arithmetic::Add, Head::Path(_), _) | (Arithmetic::Add, _, Head::Path(_)) => {
                 return Err(Error::Unsupported("path addition"));
             }
