@@ -378,6 +378,7 @@ impl Registry {
         let observation = self.observation()?;
         let roots = external_roots()?;
         observation.with_plan(client, now, grace, &roots, |plan| {
+            observation.verify_candidates(candidates(&plan))?;
             inspect(&plan, plan.candidate_order())
         })
     }
@@ -396,7 +397,9 @@ impl Registry {
     ) -> io::Result<Plan<'a>> {
         let observation = self.observation()?;
         let (graph, roots) = observation.snapshot(inventory, now)?;
-        decide(graph, &roots, now, grace).map_err(invalid)
+        let plan = decide(graph, &roots, now, grace).map_err(invalid)?;
+        observation.verify_candidates(candidates(&plan))?;
+        Ok(plan)
     }
 }
 
@@ -439,12 +442,28 @@ impl Observation<'_> {
             });
             Ok(Some(object))
         })?;
+        // Signed proofs, not installed bytes, supply every reference, so a
+        // retained object's contents cannot make removing another object
+        // unsafe. Check each published root cheaply here and hash only the
+        // objects a caller may remove: see [Self::verify_candidates].
         let registry = self.registry.store.join(DIRECTORY);
         for entry in inventory.entries {
             inventory::check_identity(&registry, entry.object)?;
-            store::verify_inventory_object(&self.registry.store, entry.object)?;
+            store::check_inventory_root(&self.registry.store, entry.object)?;
         }
         Ok((graph, roots))
+    }
+
+    // Rehash the installed trees of these objects against their signed NAR
+    // hashes before exposing or removing them. Damage fails closed.
+    fn verify_candidates<'a>(
+        &self,
+        objects: impl IntoIterator<Item = &'a Object>,
+    ) -> io::Result<()> {
+        for object in objects {
+            store::verify_inventory_object(&self.registry.store, object)?;
+        }
+        Ok(())
     }
 }
 
@@ -520,6 +539,13 @@ impl Registry {
 
 mod owner;
 pub use owner::{ApplicationLease, ClaimError};
+
+fn candidates<'a>(plan: &'a Plan<'_>) -> impl Iterator<Item = &'a Object> {
+    plan.objects
+        .iter()
+        .filter(|decision| decision.is_candidate())
+        .map(|decision| decision.object)
+}
 
 fn is_pending(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes()

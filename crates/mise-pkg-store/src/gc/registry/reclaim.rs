@@ -120,6 +120,9 @@ impl Registry {
             if batch.is_empty() {
                 return Ok(result);
             }
+            // Only the selected objects are hashed, so the cost follows the
+            // limit rather than the size of the store.
+            observation.verify_candidates(batch.iter().copied())?;
             // A prior publication or retirement might have stopped before
             // syncing its destination. Recovery needs the signed proof even
             // if a crash follows the first rename.
