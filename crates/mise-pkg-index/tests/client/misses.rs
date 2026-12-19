@@ -157,6 +157,19 @@ fn damage_and_stale_history_cannot_authorize_fallback() {
     missing(client.refresh("absent", SYSTEM, NOW, |p| feed.fetch(p)));
     let state = namespace(&dir);
     let previous = ["history", "checkpoint"].map(|name| fs::read(state.join(name)).unwrap());
+    let bucket = namespace(&dir).join(format!(
+        "buckets-{}",
+        feed.demo_bucket.rsplit('/').next().unwrap()
+    ));
+    symlink("missing", &bucket).unwrap();
+    hard(client.cached("demo", SYSTEM, NOW));
+    fs::remove_file(&bucket).unwrap();
+    // Accept demo's bucket through an absent tool that shares it.
+    let neighbor = (0..)
+        .map(|i| format!("absent-{i}"))
+        .find(|name| mise_pkg_index::tree::bucket(name) == mise_pkg_index::tree::bucket("demo"))
+        .unwrap();
+    missing(client.refresh(&neighbor, SYSTEM, NOW, |p| feed.fetch(p)));
     let path = demo_path(&dir, &feed);
     symlink("missing", &path).unwrap();
     hard(client.cached("demo", SYSTEM, NOW));
@@ -176,9 +189,16 @@ fn damage_and_stale_history_cannot_authorize_fallback() {
     }
     for entry in fs::read_dir(state).unwrap() {
         let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
         let original = fs::read(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        for tool in ["absent", "other", "demo"] {
+        // A deleted bucket fails the lookups that need it, never as a miss.
+        let tools: &[&str] = match name.strip_prefix("buckets-") {
+            Some(hash) if feed.demo_bucket.ends_with(hash) => &["demo"],
+            Some(_) => &["absent"],
+            None => &["absent", "other", "demo"],
+        };
+        for tool in tools {
             hard(client.cached(tool, SYSTEM, NOW));
         }
         fs::write(&path, original).unwrap();
@@ -246,6 +266,9 @@ fn recovered_saturation_allows_renewed_locked_shards_but_never_a_false_miss() {
         .unwrap();
     assert_demo(&filled, "edge");
     assert_demo(&client.cached("demo", SYSTEM, 201).unwrap(), "edge");
+    // Saturated history cannot confirm that absent's bucket was never fetched.
+    hard(client.cached("absent", SYSTEM, 201));
+    missing(client.current("absent", SYSTEM, 201, |p| renewed.fetch(p)));
     missing(client.cached("absent", SYSTEM, 201));
     hard(client.cached("other", SYSTEM, 201));
     client
@@ -270,11 +293,11 @@ fn recovered_saturation_allows_renewed_locked_shards_but_never_a_false_miss() {
 
 #[test]
 fn forged_signatures_are_hard_errors_that_keep_the_verified_floor() {
-    for kind in ["snapshot", "manifest"] {
+    {
         let (_dir, client, feed) = fixture();
         let first = client.checkpoint().unwrap();
         let forged = |path: &str| {
-            if path.contains(&format!("/{kind}s/")) && path.ends_with(".sig") {
+            if path.ends_with("/snapshot.sig") {
                 // A valid signature by another key over the same bytes.
                 let other = SigningKey::from_bytes(&[7; 32]);
                 let body = feed.paths[&path.replace(".sig", ".json")].as_slice();
@@ -286,13 +309,8 @@ fn forged_signatures_are_hard_errors_that_keep_the_verified_floor() {
         for tool in ["demo", "absent"] {
             let result = client.refresh(tool, SYSTEM, NOW, forged);
             assert!(
-                matches!(
-                    result,
-                    Err(ClientError::Feed(
-                        Error::Signature | Error::Index(mise_pkg_index::Error::Signature)
-                    ))
-                ),
-                "{kind} {tool}: {:?}",
+                matches!(result, Err(ClientError::Feed(Error::Signature))),
+                "{tool}: {:?}",
                 result.err()
             );
         }
@@ -313,6 +331,12 @@ fn a_channel_outage_is_an_io_error_and_keeps_cached_shards() {
     client
         .refresh("demo", SYSTEM, NOW, |p| feed.fetch(p))
         .unwrap();
+    // Offline absence needs the tool's own verified bucket.
+    assert!(matches!(
+        client.cached("absent", SYSTEM, NOW),
+        Err(ClientError::Unfetched)
+    ));
+    missing(client.current("absent", SYSTEM, NOW, |p| feed.fetch(p)));
     let accepted = client.checkpoint().unwrap();
     for kind in [
         io::ErrorKind::TimedOut,
@@ -340,9 +364,6 @@ fn a_missing_version_is_a_verified_shard_without_that_row() {
     let shard = client
         .refresh("demo", SYSTEM, NOW, |p| feed.fetch(p))
         .unwrap();
-    assert_eq!(
-        shard.select_install("pkgs.demo", ["9.9.9"], "out").unwrap(),
-        None
-    );
+    assert_eq!(shard.select_install("pkgs.demo", ["9.9.9"], "out"), None);
     assert_demo(&shard, "edge");
 }

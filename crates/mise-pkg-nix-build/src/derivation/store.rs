@@ -4,6 +4,7 @@ use super::structured::{self, OutputChecks};
 use super::{Derivation, Document, STORE, check_name, name_byte};
 use crate::{BuildError, Input, check_sandbox};
 use BuildError::{Invalid, Unsupported};
+use mise_pkg_store::system;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,6 +171,27 @@ pub(crate) fn private_dir(path: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// A directory of verbatim objects: a private one, or the user's
+/// [mise_pkg_store::system::SystemStore], which keeps every object at its
+/// original store path. Returns whether it is the system store.
+pub(crate) fn store_dir(path: &Path) -> Result<bool, BuildError> {
+    if system::is_system_store(path) {
+        system::SystemStore::open().map_err(io::Error::from)?;
+        return Ok(true);
+    }
+    private_dir(path)?;
+    Ok(false)
+}
+
+/// Whether `path` is an object at its original path in a valid system store.
+fn in_system_store(path: &Path) -> Result<bool, BuildError> {
+    if !path.parent().is_some_and(system::is_system_store) {
+        return Ok(false);
+    }
+    system::SystemStore::open().map_err(io::Error::from)?;
+    Ok(true)
+}
+
 fn check_nar_hash(hash: &str) -> bool {
     hash.strip_prefix("sha256:").is_some_and(|nix32| {
         nix32.len() == 52
@@ -328,6 +350,7 @@ impl Pool {
     ) -> Result<BTreeMap<String, LocalObject>, BuildError> {
         let mut pending: Vec<String> = roots.into_iter().map(str::to_owned).collect();
         let mut closure = BTreeMap::new();
+        let mut system_checked = false;
         while let Some(name) = pending.pop() {
             if closure.contains_key(&name) {
                 continue;
@@ -337,8 +360,15 @@ impl Pool {
                 .get(&name)
                 .ok_or_else(|| Invalid(format!("missing closure object {STORE}{name}")))?;
             // Check private trees only for objects a build will mount.
-            // Unused objects in the pool are ignored.
-            canonical(&object.path)?;
+            // Unused objects in the pool are ignored. One in the system
+            // store must be at its own store path.
+            if object.path.as_os_str() != object.store_path.as_str()
+                || !(system_checked || in_system_store(&object.path)?)
+            {
+                canonical(&object.path)?;
+            } else {
+                system_checked = true;
+            }
             let meta = object.path.symlink_metadata()?;
             if !(meta.is_dir() || meta.is_file()) {
                 return Err(Invalid(format!(
@@ -408,6 +438,27 @@ impl StorePlan {
         identity: &[u8],
         context: &Context<'_>,
         bindings: &BTreeMap<Input, String>,
+    ) -> Result<Self, BuildError> {
+        Self::prepare_with(drv, identity, context, bindings, true)
+    }
+
+    /// [Self::prepare] for a development shell's root, which is never built,
+    /// so its output checks are never parsed or kept.
+    pub(super) fn prepare_unbuilt(
+        drv: &Derivation,
+        identity: &[u8],
+        context: &Context<'_>,
+        bindings: &BTreeMap<Input, String>,
+    ) -> Result<Self, BuildError> {
+        Self::prepare_with(drv, identity, context, bindings, false)
+    }
+
+    fn prepare_with(
+        drv: &Derivation,
+        identity: &[u8],
+        context: &Context<'_>,
+        bindings: &BTreeMap<Input, String>,
+        built: bool,
     ) -> Result<Self, BuildError> {
         let outputs: BTreeMap<&str, &str> = drv
             .outputs
@@ -502,7 +553,11 @@ impl StorePlan {
         // Structured attributes reach the builder only through the two files.
         let mut build_files = Vec::new();
         let mut build_paths = BTreeSet::new();
-        let checks = drv.output_checks(&outputs)?;
+        let checks = if built {
+            drv.output_checks(&outputs)?
+        } else {
+            BTreeMap::new()
+        };
         match &drv.structured_attrs {
             Some(attrs) => {
                 // Like Nix, render first and rewrite the text, so keys

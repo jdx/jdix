@@ -121,7 +121,10 @@ impl SubstitutionReceipt {
     /// [Check::Fingerprint] names a manifest in a private directory outside
     /// the prefix, which the first full comparison writes and later ones
     /// compare before reading any bytes. Remove it with the prefix. The
-    /// signatures and verbatim objects are checked in full either way.
+    /// signatures are checked either way. `check` covers only the prefix:
+    /// verbatim store objects are checked as the verbatim installs do, in
+    /// full or, once a full hash recorded it, by the store's fingerprint
+    /// of the object (see `forget_verbatim_fingerprints`).
     pub fn verify_relocated_with(
         &self,
         closure: &FlakeClosure,
