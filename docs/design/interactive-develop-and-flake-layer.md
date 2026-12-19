@@ -1,6 +1,8 @@
 # Interactive `mise flake develop` and the flake shell as a mise env layer
 
-Status: **design for review, nothing implemented.** Written 2026-12-19 for jdx.
+Status: **accepted 2026-12-19.** jdx accepted all five recommendations in "What
+jdx has to decide". Open questions 1–3 and 5–11 below are still open and
+default to their recommendations until decided.
 Scope: mise's Nix integration (jdx/mise draft stack `nix/01`–`nix/16`) and the
 mise-pkg APIs it needs. References to mise source are to
 `origin/nix/15-develop-go-proxy`. References to mise-pkg are to `main` at `d3f391d2`.
@@ -121,7 +123,7 @@ does.
 The extra surface is a flag on commands people already know, not a new
 concept.
 
-### What jdx has to decide
+### What jdx has to decide (accepted 2026-12-19: all five recommendations)
 
 1. **A or B.** *Recommendation:* B.
 2. **Where an ad hoc `--flake` puts the layer.** Same position as the key
