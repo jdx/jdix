@@ -14,10 +14,31 @@ use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+mod claim;
 mod fingerprint;
 mod nar;
 mod owner;
 mod replay;
+
+pub use claim::Claim;
+
+/// The private state of the store `<parent>/<name>`, such as its claims and
+/// object fingerprints, lives beside it in `<parent>/.mise-pkg-state-<name>`,
+/// never in the store, which may be `/nix/store`. Every kind of state keeps
+/// its own versioned subdirectory there. For the system store this is
+/// [crate::system::STATE], which setup creates, since only root can.
+const STATE_PREFIX: &str = ".mise-pkg-state-";
+
+/// The private state directory of `store`. See [STATE_PREFIX].
+pub(crate) fn state_directory(store: &Path) -> io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (store.parent(), store.file_name()) else {
+        return Err(invalid("expected a named store directory"));
+    };
+    let mut state = std::ffi::OsString::from(STATE_PREFIX);
+    state.push(name);
+    Ok(parent.join(state))
+}
+pub(crate) use claim::{Claimed, take as claim};
 pub use replay::VerifiedGroup;
 
 const STAGE_PREFIX: &str = ".mise-pkg-stage-";
@@ -777,6 +798,9 @@ fn install_archive<R: Read>(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
+    // A build writing this name in place owns whatever is there. The
+    // caller's store lock keeps claims from changing until this returns.
+    claim::refuse_claimed(links.store, basename)?;
     let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
     match path.symlink_metadata() {
         // Prefixes never link a verbatim object, so its fingerprint covers

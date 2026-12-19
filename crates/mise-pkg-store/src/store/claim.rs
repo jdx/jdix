@@ -1,0 +1,869 @@
+//! Claims on store names that a build writes in place, as an unsandboxed
+//! build does in the system store.
+//!
+//! A claim is a marker file, `<state>/claims-v1/<name>`, in the store's
+//! private state directory beside the store, `<parent>/.mise-pkg-state-<store
+//! name>`. Nothing is added to the store itself. The holder keeps an
+//! exclusive lock on the marker for as long as the claim lasts.
+//!
+//! Every publication into the store holds the store directory's shared
+//! lock. Taking, releasing and sweeping claims hold its exclusive lock, the
+//! one a GC observation takes, so none of them overlaps a publication.
+//!
+//! # Taking a claim
+//!
+//! Under the exclusive store lock:
+//!
+//! 1. Sweep stale claims (below).
+//! 2. Create the marker empty, which is *unconfirmed*, and lock it. A marker
+//!    that already exists is another holder's, so the claim is refused.
+//! 3. Check that nothing is at `<store>/<name>`. If something is, remove the
+//!    marker and refuse.
+//! 4. Write the confirmation into the marker and sync it and its directory.
+//!
+//! Only then may the holder write at the name. So a *confirmed* marker means
+//! that the name was empty when it was confirmed. It also means that no
+//! publication has written there since, because every publication refuses
+//! a confirmed name. Whatever is at the name is the holder's own unfinished
+//! work.
+//!
+//! # Crash recovery
+//!
+//! A marker whose lock is free belongs to a holder that is gone: it crashed,
+//! or a [Claim] was dropped while it could not take the store lock. Each
+//! claim first sweeps them, under the exclusive store lock:
+//!
+//! - A confirmed stale marker: remove whatever is at the name and sync the
+//!   store directory. Then empty the marker, sync it, and only then remove
+//!   it. A crash before the emptying leaves the confirmed marker for the
+//!   next sweep. A removal that a crash undoes brings back only an empty,
+//!   unconfirmed marker, never a confirmed one over a name that something
+//!   was published at since. If emptying the marker cannot be made durable,
+//!   the confirmation is written back, so the name stays refused. Releasing
+//!   a claim and failing to confirm one retire their marker the same way.
+//! - A stale marker that cannot be finished, such as one this user cannot
+//!   write, stays: the name stays
+//!   refused, and the error is reported to the claim that asks for that
+//!   name. Claims on other names go ahead.
+//! - An unconfirmed stale marker: remove the marker only. Its holder stopped
+//!   before step 4, so the name may hold a valid object that the claim was
+//!   about to be refused for. That object is never touched.
+//! - A locked marker is a live claim and stays.
+//!
+//! A publication sees only a confirmed marker as a claim, stale or live, and
+//! refuses that name until a sweep or the holder's release removes it. It
+//! ignores an unconfirmed marker, which can only be stale while it holds the
+//! store lock.
+//!
+//! Store names are ASCII, and a store may fold case, so a claim covers every
+//! spelling of its name that differs only in ASCII case.
+//!
+//! The holder must stop everything that writes at the name before it
+//! releases or drops the [Claim], including while a panic unwinds: both
+//! remove what is at the name, as soon as the store lock is free. The lock
+//! is on the marker's open file description, which every duplicate of
+//! [Claim::as_fd] shares, so releasing or dropping the claim unlocks it for
+//! a builder holding a duplicate too.
+//!
+//! A builder that might outlive the holder's process can hold a duplicate
+//! of [Claim::as_fd]. If the process exits without dropping the claim, or
+//! lets go with [Claim::abandon], the duplicate keeps the claim live until
+//! the builder exits too, and the next sweep then finishes it. Without one,
+//! the claim goes stale when the holder's process does, and the next sweep
+//! removes the name even if something still writes there.
+//!
+//! Removals go through the descriptor of the locked store directory, after
+//! checking that it is the store the claim was taken in, so a claim never
+//! removes anything from a store that replaced it.
+//!
+//! Every process that writes into the store must honor claims. An earlier
+//! release of mise-pkg does not, and could publish over a claimed name, so
+//! stop or upgrade every such writer before the first claim. Before going
+//! back to such a release, finish every claim: with no build running, take
+//! and release any claim, which sweeps the stale ones, and then check that
+//! `<state>/claims-v1` is empty. A marker left there is one the sweep could
+//! not finish, and taking a claim on its name reports why. Resolve it, or
+//! remove the name and then the marker by hand, before the older release
+//! runs. Otherwise a stale claim over an empty name lets the older release
+//! publish there, and the next sweep after upgrading again removes what it
+//! published.
+//!
+//! Claims live only in a state directory that this user owns. Any other
+//! state path, missing, of another type or owner, or too long to name,
+//! holds no claims, as beside a private store that never had any.
+use super::{StoreLock, invalid, open_private, state_directory};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+const CLAIMS: &str = "claims-v1";
+/// The content of a confirmed marker.
+const CONFIRMED: &[u8] = b"mise-pkg claim v1\n";
+/// How deep a removal descends before it moves a subtree up. Each level
+/// holds a descriptor while its subtree is removed, so this bounds the
+/// descriptors a removal needs, well below a low limit such as 64.
+const MAX_DEPTH: usize = 16;
+
+fn errno(error: rustix::io::Errno) -> io::Error {
+    io::Error::from(error)
+}
+
+fn c_name(name: &[u8]) -> io::Result<CString> {
+    CString::new(name).map_err(|_| invalid("invalid name"))
+}
+
+/// The claims directory of `store`, if its state directory can hold claims:
+/// a directory this user owns. Anything else there holds none.
+fn claims_directory(store: &Path) -> io::Result<Option<PathBuf>> {
+    // A store path with no name, such as one ending in `..`, has no state
+    // directory, so it holds no claims.
+    if store.file_name().is_none() {
+        return Ok(None);
+    }
+    let state = state_directory(store)?;
+    match state.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw() => {
+            Ok(Some(state.join(CLAIMS)))
+        }
+        Ok(_) => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::InvalidFilename
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Open the claims directory of `store`, creating it, and the state
+/// directory where this user can, private to this user. For the system
+/// store, setup creates the state directory, since only root can.
+/// Each directory and its entry in its parent are synced, so a crash cannot
+/// lose the claims written in them.
+fn open_claims(store: &Path) -> io::Result<File> {
+    let state = state_directory(store)?;
+    // Sync the parent whenever the entry may be new: an earlier claim that
+    // created it may have stopped before its sync.
+    let create = |path: &Path, parent: &Path| {
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("cannot create {}: {error}", path.display()),
+                ));
+            }
+            _ => {}
+        }
+        File::open(parent)?.sync_all()
+    };
+    let parent = state
+        .parent()
+        .ok_or_else(|| invalid("expected a named store directory"))?;
+    create(&state, parent)?;
+    open_private(&state)?;
+    let claims = state.join(CLAIMS);
+    create(&claims, &state)?;
+    open_private(&claims)
+}
+
+/// Every entry name in `dir`.
+fn names(dir: &File) -> io::Result<Vec<Vec<u8>>> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(dir).map_err(errno)? {
+        let entry = entry.map_err(errno)?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(name.to_vec());
+        }
+    }
+    Ok(names)
+}
+
+/// Open `name` in `dir`, never following a link.
+fn open_at(dir: &File, name: &CStr, flags: OFlags, mode: Mode) -> io::Result<File> {
+    rustix::fs::openat(dir, name, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC, mode)
+        .map(File::from)
+        .map_err(errno)
+}
+
+fn open_marker(dir: &File, name: &CStr, write: bool) -> io::Result<File> {
+    let access = if write { OFlags::RDWR } else { OFlags::RDONLY };
+    open_at(dir, name, access, Mode::empty())
+}
+
+/// Whether `name` in `dir` is still the file `held`.
+fn same_at(dir: &File, name: &CStr, held: &File) -> io::Result<bool> {
+    let now = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+    let held = held.metadata()?;
+    Ok((held.dev(), held.ino()) == (now.st_dev as u64, now.st_ino as u64))
+}
+
+/// Remove a marker so that a crash can only bring it back unconfirmed:
+/// empty it and sync it first. If that fails and `confirmed` says the
+/// marker may hold the confirmation, write it back, so that publications
+/// keep refusing the name until a sweep finishes it.
+fn retire(marker: &File, dir: &File, name: &CStr, confirmed: bool) -> io::Result<()> {
+    if let Err(error) = marker.set_len(0).and_then(|()| marker.sync_all()) {
+        if confirmed {
+            let restored = marker
+                .set_len(0)
+                .and_then(|()| marker.write_all_at(CONFIRMED, 0))
+                .and_then(|()| marker.sync_all());
+            if let Err(again) = restored {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{error}, and restoring the claim failed: {again}"),
+                ));
+            }
+        }
+        return Err(error);
+    }
+    rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno)?;
+    dir.sync_all()
+}
+
+fn is_confirmed(marker: &File) -> io::Result<bool> {
+    let meta = marker.metadata()?;
+    if !meta.is_file() || meta.len() != CONFIRMED.len() as u64 {
+        return Ok(false);
+    }
+    let mut text = Vec::with_capacity(CONFIRMED.len());
+    let reader = marker;
+    reader.take(CONFIRMED.len() as u64).read_to_end(&mut text)?;
+    Ok(text == CONFIRMED)
+}
+
+fn busy(store: &Path, name: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!(
+            "{} is claimed by a build that writes it in place",
+            store.join(name).display()
+        ),
+    )
+}
+
+/// Every name with a confirmed claim in `store`, in lower case. Read it
+/// only while holding the store directory's lock, shared or exclusive: then
+/// no claim is being taken, so only a confirmed marker counts. A marker
+/// that cannot be read counts as a claim on its own name only.
+pub(crate) struct Claimed(std::collections::BTreeSet<Vec<u8>>);
+
+impl Claimed {
+    pub(crate) fn read(store: &Path) -> io::Result<Self> {
+        Self::read_matching(store, None)
+    }
+
+    /// Read only the markers for `only`, in any ASCII case, if given.
+    fn read_matching(store: &Path, only: Option<&str>) -> io::Result<Self> {
+        let mut confirmed = std::collections::BTreeSet::new();
+        let Some(claims) = claims_directory(store)? else {
+            return Ok(Self(confirmed));
+        };
+        // Claims are only ever created in a private directory, never
+        // through a link or in anything else at this path.
+        let dir = match rustix::fs::open(
+            &claims,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => File::from(dir),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                return Ok(Self(confirmed));
+            }
+            Err(error) => return Err(errno(error)),
+        };
+        for name in names(&dir)? {
+            if only.is_some_and(|only| !name.eq_ignore_ascii_case(only.as_bytes())) {
+                continue;
+            }
+            let claim = match open_marker(&dir, &c_name(&name)?, false) {
+                Ok(file) => is_confirmed(&file).unwrap_or(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                // Fail closed for this name alone.
+                Err(_) => true,
+            };
+            if claim {
+                confirmed.insert(name.to_ascii_lowercase());
+            }
+        }
+        Ok(Self(confirmed))
+    }
+
+    /// Fail with WouldBlock if a claim covers `name`, in any ASCII case.
+    pub(crate) fn refuse(&self, store: &Path, name: &str) -> io::Result<()> {
+        if self.0.contains(&name.as_bytes().to_ascii_lowercase()) {
+            return Err(busy(store, name));
+        }
+        Ok(())
+    }
+}
+
+/// Refuse to publish or reuse `name` in `store` while it is claimed. The
+/// caller holds the store directory's lock.
+pub(crate) fn refuse_claimed(store: &Path, name: &str) -> io::Result<()> {
+    Claimed::read_matching(store, Some(name))?.refuse(store, name)
+}
+
+/// The device and inode of a file.
+fn identity(file: &File) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Lock an existing store exclusively, approve it with `check` under the
+/// lock, and make sure the path still names the locked directory.
+fn exclusive(
+    store: &Path,
+    check: impl FnOnce() -> io::Result<()>,
+    wait: bool,
+) -> io::Result<StoreLock> {
+    let dir = open_private(store)?;
+    let lock = if wait {
+        StoreLock::exclusive(dir)?
+    } else {
+        StoreLock::try_exclusive(dir)?
+    };
+    check()?;
+    let now = store.symlink_metadata()?;
+    if identity(&lock.0)? != (now.dev(), now.ino()) {
+        return Err(invalid("the store was replaced while it was locked"));
+    }
+    Ok(lock)
+}
+
+/// A store name that a build writes in place. Dropping it releases it if
+/// the store lock is free at once. Otherwise it only unlocks the marker,
+/// which leaves the claim stale for the next sweep to finish.
+pub struct Claim {
+    store: PathBuf,
+    /// The store directory the claim was taken in.
+    store_id: (u64, u64),
+    name: String,
+    claims: File,
+    /// The locked marker. [Self::finish] unlocks it explicitly, which
+    /// unlocks every duplicate of it too. [Self::abandon] only closes it.
+    marker: Option<File>,
+}
+
+impl std::fmt::Debug for Claim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Claim").field("path", &self.path()).finish()
+    }
+}
+
+/// Claim `name` in `store`, approved by `check` under the exclusive store
+/// lock. Sweeps stale claims first. Fails with WouldBlock if `name` is
+/// claimed already, and with AlreadyExists if anything is at `name`.
+///
+/// This waits for every installation into `store` to finish, so never call
+/// it while this process holds a lock on the same store.
+pub(crate) fn take(
+    store: &Path,
+    name: &str,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Claim> {
+    if crate::metadata::path_hash(&format!("{}{name}", crate::metadata::PREFIX)).is_none() {
+        return Err(invalid("invalid store name"));
+    }
+    let store_lock = exclusive(store, check, true)?;
+    // One descriptor, opened under the store lock, serves every step below,
+    // so the marker is created in, and synced with, the same directory.
+    let claims = open_claims(store)?;
+    // A stale claim that could not be finished keeps only its own name.
+    for (stale, error) in sweep_locked(&store_lock.0, &claims)? {
+        if stale.eq_ignore_ascii_case(name.as_bytes()) {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "a crashed build's claim on {} cannot be finished: {error}",
+                    store.join(OsStr::from_bytes(&stale)).display()
+                ),
+            ));
+        }
+    }
+    // Every marker left is a live claim, perhaps on another spelling of
+    // the same name.
+    if names(&claims)?
+        .iter()
+        .any(|other| other.eq_ignore_ascii_case(name.as_bytes()))
+    {
+        return Err(busy(store, name));
+    }
+    let c = c_name(name.as_bytes())?;
+    let file = match open_at(
+        &claims,
+        &c,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(busy(store, name));
+        }
+        Err(error) => return Err(error),
+    };
+    let store_id = identity(&store_lock.0)?;
+    // Nothing else opens a new marker while the store lock is held. A
+    // process spawned meanwhile may inherit a duplicate of it, so a failure
+    // below unlocks it explicitly rather than only closing it.
+    file.try_lock()?;
+    let lock = file;
+    // From here a crash leaves an unconfirmed marker, which a sweep removes
+    // without touching the name.
+    let mut written = false;
+    let mut confirm = || -> io::Result<()> {
+        match rustix::fs::statat(&store_lock.0, &c, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is in the store already", store.join(name).display()),
+                ));
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(errno(error)),
+        }
+        written = true;
+        lock.write_all_at(CONFIRMED, 0)?;
+        lock.sync_all()?;
+        claims.sync_all()
+    };
+    if let Err(error) = confirm() {
+        // The marker may be confirmed already. Retire it so that no crash
+        // can bring it back confirmed over something published later.
+        let _ = retire(&lock, &claims, &c, written);
+        let _ = lock.unlock();
+        return Err(error);
+    }
+    Ok(Claim {
+        store: store.to_owned(),
+        store_id,
+        name: name.to_owned(),
+        claims,
+        marker: Some(lock),
+    })
+}
+
+/// Finish every stale claim in the store `store_dir`, whose exclusive lock
+/// the caller holds. Returns each stale claim it could not finish, which
+/// stays, with the reason.
+fn sweep_locked(store_dir: &File, claims: &File) -> io::Result<Vec<(Vec<u8>, io::Error)>> {
+    let mut stuck = Vec::new();
+    for name in names(claims)? {
+        let valid = std::str::from_utf8(&name).is_ok_and(|name| {
+            crate::metadata::path_hash(&format!("{}{name}", crate::metadata::PREFIX)).is_some()
+        });
+        if !valid {
+            continue;
+        }
+        let c = c_name(&name)?;
+        let finish = || -> io::Result<()> {
+            let file = match open_marker(claims, &c, true) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let lock = match StoreLock::try_exclusive(file) {
+                Ok(lock) => lock,
+                // A live claim.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            // Finish only the marker at this name, never one it replaced.
+            if !same_at(claims, &c, &lock.0)? {
+                return Ok(());
+            }
+            let confirmed = is_confirmed(&lock.0)?;
+            if confirmed {
+                remove_tree_at(store_dir, &c)?;
+                store_dir.sync_all()?;
+            }
+            retire(&lock.0, claims, &c, confirmed)
+        };
+        if let Err(error) = finish() {
+            stuck.push((name, error));
+        }
+    }
+    Ok(stuck)
+}
+
+/// Refuse a descriptor for anything but the entry `stat` describes.
+fn same(opened: &impl AsFd, stat: &rustix::fs::Stat) -> io::Result<()> {
+    let now = rustix::fs::fstat(opened).map_err(errno)?;
+    if (now.st_dev, now.st_ino) != (stat.st_dev, stat.st_ino) {
+        return Err(invalid("a claimed tree changed while it was handled"));
+    }
+    Ok(())
+}
+
+/// Set the mode of the directory at `name` in `dir`, which `stat` found
+/// there, even one a build sealed with mode `0000`. A link is never
+/// followed, and a different entry at the name by now is refused, so the
+/// change never reaches outside the claimed tree.
+fn set_mode(dir: &File, name: &CStr, stat: &rustix::fs::Stat, mode: Mode) -> io::Result<()> {
+    match open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()) {
+        Ok(opened) => {
+            same(&opened, stat)?;
+            return rustix::fs::fchmod(&opened, mode).map_err(errno);
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(error) => return Err(error),
+    }
+    // Sealed against reading, so it cannot be opened to change its mode.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // A path descriptor needs no access to the directory. fchmod
+        // refuses one, but its /proc link names exactly that directory.
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let entry = rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(errno)?;
+        same(&entry, stat)?;
+        let link = format!("/proc/self/fd/{}", entry.as_raw_fd());
+        rustix::fs::chmod(link.as_str(), mode).map_err(errno)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // fchmodat with this flag changes a link itself, never its target,
+        // so at most a link swapped in meanwhile changes mode.
+        rustix::fs::chmodat(dir, name, mode, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+        let now = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+        if (now.st_dev, now.st_ino) != (stat.st_dev, stat.st_ino) {
+            return Err(invalid("a claimed tree changed while it was handled"));
+        }
+        Ok(())
+    }
+}
+
+/// The permission bits `stat` holds.
+fn mode_of(stat: &rustix::fs::Stat) -> Mode {
+    Mode::from_raw_mode(stat.st_mode)
+        & (Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SUID | Mode::SGID | Mode::SVTX)
+}
+
+/// Make the directory at `name`, which `stat` found there, this user's to
+/// search, read and write, as a build may have sealed it, and open it.
+fn open_unsealed(dir: &File, name: &CStr, stat: &rustix::fs::Stat) -> io::Result<File> {
+    set_mode(dir, name, stat, Mode::RWXU)?;
+    let opened = open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+    same(&opened, stat)?;
+    Ok(opened)
+}
+
+/// Remove whatever is at `name` in `dir`, making directories writable
+/// first, as a build may have sealed them. Links are removed, never
+/// followed, and every step is relative to a held directory. A subtree at
+/// [MAX_DEPTH] is moved up to the top of the tree and removed in a later
+/// pass, so a tree of any depth goes, while at most [MAX_DEPTH] descriptors
+/// are open at once.
+fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
+    fn remove(
+        top: &File,
+        dir: &File,
+        name: &CStr,
+        depth: usize,
+        moved: &mut u64,
+    ) -> io::Result<()> {
+        let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(errno(error)),
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno);
+        }
+        if depth >= MAX_DEPTH {
+            // Nothing else writes in the tree: its claim is being finished
+            // under the exclusive store lock. Moving a directory to another
+            // parent rewrites its `..`, which needs write access to it.
+            set_mode(dir, name, &stat, Mode::RWXU)?;
+            loop {
+                let to = c_name(format!(".mise-pkg-deep-{moved}").as_bytes())?;
+                *moved += 1;
+                match rustix::fs::statat(top, &to, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(rustix::io::Errno::NOENT) => {
+                        return rustix::fs::renameat(dir, name, top, &to).map_err(errno);
+                    }
+                    Ok(_) => continue,
+                    Err(error) => return Err(errno(error)),
+                }
+            }
+        }
+        let sub = open_unsealed(dir, name, &stat)?;
+        for entry in names(&sub)? {
+            remove(top, &sub, &c_name(&entry)?, depth + 1, moved)?;
+        }
+        rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(errno)
+    }
+    let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(errno(error)),
+    };
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno);
+    }
+    let top = open_unsealed(dir, name, &stat)?;
+    // Each pass empties the top but for the subtrees it moved there, each
+    // MAX_DEPTH levels shallower than it was.
+    let mut moved = 0;
+    loop {
+        let entries = names(&top)?;
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            remove(&top, &top, &c_name(&entry)?, 1, &mut moved)?;
+        }
+    }
+    rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(errno)
+}
+
+impl Claim {
+    /// The claimed path, `<store>/<name>`.
+    pub fn path(&self) -> PathBuf {
+        self.store.join(&self.name)
+    }
+
+    /// Release the claim: remove anything left at its path, then the
+    /// marker. This waits for installations into the store to finish, so
+    /// never call it while this process holds a lock on the same store.
+    /// Move a finished output out of the store before releasing it, and
+    /// make sure nothing still writes at its path. On an error the claim
+    /// stays, refusing its name, until a later claim's sweep finishes it.
+    pub fn release(mut self) -> io::Result<()> {
+        self.finish(true)
+    }
+
+    /// Let go of the claim without finishing it: close this process's
+    /// descriptor of the marker without unlocking it, and leave the marker
+    /// and whatever is at the path. Use it when a builder that holds a
+    /// duplicate of [Claim::as_fd] may still be running and cannot be
+    /// stopped. The claim stays live until the last duplicate closes, and
+    /// then the next claim's sweep removes the path and the marker. With
+    /// no duplicate open, the claim is stale at once.
+    pub fn abandon(mut self) {
+        drop(self.marker.take());
+    }
+
+    /// Move whatever is at the claimed path to `to`, then finish the claim,
+    /// as a build does with its output. Under the exclusive store lock it
+    /// first checks that the claim still covers the path: the store, its
+    /// claims directory and this claim's marker are the ones it was taken
+    /// in. Otherwise something else may be at the path, so nothing is
+    /// moved and this fails with InvalidData.
+    ///
+    /// `to` must not exist, and must be on the store's file system: across
+    /// file systems this fails with CrossesDevices. On any failure before
+    /// the move the claim is kept, so the caller can still copy the output
+    /// out and then release it. After success the claim is finished, and
+    /// dropping it does nothing. Make sure nothing still writes at the path
+    /// first. This waits for installations into the store to finish, so
+    /// never call it while this process holds a lock on the same store.
+    pub fn move_out(&mut self, to: &Path) -> io::Result<()> {
+        let marker = self
+            .marker
+            .as_ref()
+            .ok_or_else(|| invalid("the claim was finished already"))?;
+        let store_lock = exclusive(&self.store, || Ok(()), true)?;
+        let c = c_name(self.name.as_bytes())?;
+        if !self.covers(&store_lock.0, &c, marker)? {
+            return Err(invalid(
+                "the claim no longer covers its path, so nothing was moved",
+            ));
+        }
+        let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot move a claimed output to {}", to.display()),
+            ));
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let parent_dir = File::from(rustix::fs::open(parent, flags, Mode::empty()).map_err(errno)?);
+        // Anywhere in the store, by any spelling, the output could take a
+        // name another claim reserves, or be taken for a store object.
+        let store_id = identity(&store_lock.0)?;
+        for ancestor in fs::canonicalize(parent)?.ancestors() {
+            let meta = fs::metadata(ancestor)?;
+            if (meta.dev(), meta.ino()) == store_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "cannot move a claimed output to {}, inside the store",
+                        to.display()
+                    ),
+                ));
+            }
+        }
+        let parent = parent_dir;
+        let stat =
+            rustix::fs::statat(&store_lock.0, &c, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+        // Moving a directory to another parent rewrites its `..`, which
+        // needs write access to it. A sealed one is opened up for the move
+        // and sealed again where it lands.
+        let sealed = FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+            && !mode_of(&stat).contains(Mode::WUSR);
+        if sealed {
+            set_mode(&store_lock.0, &c, &stat, mode_of(&stat) | Mode::RWXU)?;
+        }
+        let moved =
+            rustix::fs::renameat_with(&store_lock.0, &c, &parent, name, RenameFlags::NOREPLACE);
+        if sealed {
+            let _ = match moved {
+                Ok(()) => set_mode(&parent, &c_name(name.as_bytes())?, &stat, mode_of(&stat)),
+                Err(_) => set_mode(&store_lock.0, &c, &stat, mode_of(&stat)),
+            };
+        }
+        moved.map_err(|error| {
+            io::Error::new(
+                io::Error::from(error).kind(),
+                format!(
+                    "cannot move {} to {}: {error}",
+                    self.path().display(),
+                    to.display()
+                ),
+            )
+        })?;
+        parent.sync_all()?;
+        store_lock.0.sync_all()?;
+        // Unlocked once retired, or on an error, which leaves the confirmed
+        // marker for a sweep, over a name that is empty now.
+        let marker = StoreLock(self.marker.take().expect("checked above"));
+        retire(&marker.0, &self.claims, &c, true)
+    }
+
+    /// Whether the claim still covers its name, under the store lock
+    /// `store`: the locked store is the one the claim was taken in, the
+    /// claims directory's path still names the directory it was taken in,
+    /// and this claim's marker is still the one in place. All hold unless
+    /// the store or its state was torn down and set up again.
+    fn covers(&self, store: &File, c: &CStr, marker: &File) -> io::Result<bool> {
+        if identity(store)? != self.store_id {
+            return Ok(false);
+        }
+        // Publications look for claims at the claims directory's path.
+        let current = match claims_directory(&self.store)? {
+            Some(claims) => match claims.symlink_metadata() {
+                Ok(meta) => (meta.dev(), meta.ino()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            },
+            None => return Ok(false),
+        };
+        if identity(&self.claims)? != current {
+            return Ok(false);
+        }
+        match same_at(&self.claims, c, marker) {
+            Ok(same) => Ok(same),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn finish(&mut self, wait: bool) -> io::Result<()> {
+        // Dropping the marker's lock unlocks it on every path below, for
+        // every duplicate of its descriptor too.
+        let Some(marker) = self.marker.take() else {
+            return Ok(());
+        };
+        let marker = StoreLock(marker);
+        let store_lock = exclusive(&self.store, || Ok(()), wait)?;
+        let c = c_name(self.name.as_bytes())?;
+        // Touch nothing unless the claim still covers its name.
+        if !self.covers(&store_lock.0, &c, &marker.0)? {
+            return Ok(());
+        }
+        remove_tree_at(&store_lock.0, &c)?;
+        store_lock.0.sync_all()?;
+        // The store lock is held until the marker's removal is durable.
+        retire(&marker.0, &self.claims, &c, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn marker(&self) -> &File {
+        self.marker.as_ref().unwrap()
+    }
+}
+
+/// The marker's descriptor, whose lock is the claim. Every duplicate of it,
+/// such as one a builder inherits, shares one open file description and so
+/// one lock: releasing or dropping the [Claim] unlocks them all. A
+/// duplicate keeps the claim live only once this process lets go without
+/// unlocking: it exits without dropping the claim, or calls
+/// [Claim::abandon].
+impl AsFd for Claim {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.marker
+            .as_ref()
+            .expect("a claim holds its marker until released")
+            .as_fd()
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let _ = self.finish(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn stat_at(dir: &File, name: &CStr) -> rustix::fs::Stat {
+        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).unwrap()
+    }
+
+    #[test]
+    fn a_mode_change_never_follows_a_link_swapped_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = File::open(temp.path()).unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o750)).unwrap();
+        for sealed in [false, true] {
+            fs::create_dir(temp.path().join("a")).unwrap();
+            if sealed {
+                fs::set_permissions(temp.path().join("a"), fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+            let stat = stat_at(&dir, c"a");
+            fs::remove_dir(temp.path().join("a")).unwrap();
+            std::os::unix::fs::symlink(&outside, temp.path().join("a")).unwrap();
+            assert!(set_mode(&dir, c"a", &stat, Mode::RWXU).is_err(), "{sealed}");
+            let mode = fs::metadata(&outside).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o750, "{sealed}");
+            fs::remove_file(temp.path().join("a")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_mode_change_opens_a_directory_sealed_against_everything() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = File::open(temp.path()).unwrap();
+        fs::create_dir(temp.path().join("a")).unwrap();
+        fs::set_permissions(temp.path().join("a"), fs::Permissions::from_mode(0o000)).unwrap();
+        let stat = stat_at(&dir, c"a");
+        set_mode(&dir, c"a", &stat, Mode::RWXU).unwrap();
+        let mode = fs::metadata(temp.path().join("a"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}

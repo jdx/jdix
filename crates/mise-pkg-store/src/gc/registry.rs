@@ -429,12 +429,18 @@ impl Observation<'_> {
         // only over-retain objects until the next snapshot.
         let graph = validate(inventory.entries, now).map_err(invalid)?;
         let mut missing: BTreeSet<_> = graph.keys().copied().collect();
+        let claimed = store::Claimed::read(&self.registry.store)?;
         for entry in fs::read_dir(&self.registry.store)? {
             let name = entry?.file_name();
             if name == DIRECTORY {
                 continue;
             }
             let name = name.to_str().ok_or_else(|| invalid(Error::Incomplete))?;
+            // A build writing this name in place holds a claim on it. It
+            // belongs to the build until released, even if the caller's
+            // inventory names it and it verifies, so it is never a
+            // candidate.
+            claimed.refuse(&self.registry.store, name)?;
             if !missing.remove(format!("{}{name}", metadata::PREFIX).as_str()) {
                 return Err(invalid(Error::Incomplete));
             }
