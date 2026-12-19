@@ -19,6 +19,23 @@ mod owner;
 mod replay;
 
 pub use claim::Claim;
+
+/// The private state of the store `<parent>/<name>`, such as its claims and
+/// object fingerprints, lives beside it in `<parent>/.mise-pkg-state-<name>`,
+/// never in the store, which may be `/nix/store`. Every kind of state keeps
+/// its own versioned subdirectory there. For the system store this is
+/// [crate::system::STATE], which setup creates, since only root can.
+const STATE_PREFIX: &str = ".mise-pkg-state-";
+
+/// The private state directory of `store`. See [STATE_PREFIX].
+pub(crate) fn state_directory(store: &Path) -> io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (store.parent(), store.file_name()) else {
+        return Err(invalid("expected a named store directory"));
+    };
+    let mut state = std::ffi::OsString::from(STATE_PREFIX);
+    state.push(name);
+    Ok(parent.join(state))
+}
 pub(crate) use claim::{refuse_claimed, take as claim};
 pub use replay::VerifiedGroup;
 

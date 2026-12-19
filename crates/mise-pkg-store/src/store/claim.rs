@@ -67,31 +67,18 @@
 //! Every process that writes into the store must honor claims. An earlier
 //! release of mise-pkg does not, and could publish over a claimed name, so
 //! stop or upgrade every such writer before the first claim.
-use super::{StoreLock, invalid, open_private};
+use super::{StoreLock, invalid, open_private, state_directory};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-/// The private state of the store `<parent>/<name>` lives in
-/// `<parent>/.mise-pkg-state-<name>`.
-const STATE_PREFIX: &str = ".mise-pkg-state-";
 const CLAIMS: &str = "claims-v1";
 /// The content of a confirmed marker.
 const CONFIRMED: &[u8] = b"mise-pkg claim v1\n";
 /// A deeper tree than any build should write fails its removal instead.
 const MAX_DEPTH: usize = 1024;
-
-/// The private state directory of `store`, beside it.
-pub(crate) fn state_directory(store: &Path) -> io::Result<PathBuf> {
-    let (Some(parent), Some(name)) = (store.parent(), store.file_name()) else {
-        return Err(invalid("expected a named store directory"));
-    };
-    let mut state = std::ffi::OsString::from(STATE_PREFIX);
-    state.push(name);
-    Ok(parent.join(state))
-}
 
 fn claims_directory(store: &Path) -> io::Result<PathBuf> {
     Ok(state_directory(store)?.join(CLAIMS))

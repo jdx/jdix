@@ -361,3 +361,11 @@ fn an_old_claim_never_touches_a_store_set_up_again() {
     claim.release().unwrap();
     intact(&store);
 }
+
+#[test]
+fn setup_creates_the_state_directory_the_store_uses() {
+    assert_eq!(
+        crate::store::state_directory(Path::new(STORE)).unwrap(),
+        Path::new(STATE)
+    );
+}
