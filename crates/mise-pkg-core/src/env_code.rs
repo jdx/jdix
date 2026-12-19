@@ -112,6 +112,9 @@ pub const CODE_BEARING: &[&str] = &[
     "_JAVA_OPTIONS",
     "JDK_JAVA_OPTIONS",
     "DOTNET_STARTUP_HOOKS",
+    // Turns on loading the profiler that an inherited `CORECLR_PROFILER_PATH`
+    // or `DOTNET_PROFILER_PATH` names.
+    "DOTNET_ENABLE_PROFILING",
     "DOTNET_ROOT",
     // `DOTNET_ROOT(x86)`, the 32-bit runtime root on 64-bit Windows.
     "DOTNET_ROOT(X86)",
@@ -317,6 +320,7 @@ mod tests {
             "JAVA_TOOL_OPTIONS",
             "DOTNET_PROFILER_PATH",
             "DOTNET_PROFILER_PATH_64",
+            "DOTNET_ENABLE_PROFILING",
             "CORECLR_PROFILER",
             "LUA_INIT",
             "LUA_INIT_5_4",
