@@ -198,18 +198,18 @@ impl<'a> Eval<'a> {
 // Whether any line could set export-ignore, directly or in a macro.
 // Comments and unset (`-`) or unspecified (`!`) attributes filter
 // nothing. Any other token naming it counts, even a value or a pattern.
+// Git ends a token at whitespace, a NUL or a quote, so a quoted pattern
+// can touch its attributes.
 fn sets_export_ignore(bytes: &[u8]) -> bool {
     bytes.split(|b| *b == b'\n').any(|line| {
-        let mut tokens = line
-            .split(|b| b.is_ascii_whitespace())
-            .filter(|token| !token.is_empty())
-            .peekable();
-        tokens.peek().is_some_and(|first| !first.starts_with(b"#"))
-            && tokens.any(|token| {
-                let token = token.strip_prefix(b"\"").unwrap_or(token);
-                token.starts_with(b"export-ignore")
-                    && matches!(token.get(13), None | Some(b'=' | b'"'))
-            })
+        let start = line.iter().position(|b| !b.is_ascii_whitespace());
+        !start.is_some_and(|i| line[i] == b'#')
+            && line
+                .split(|b| b.is_ascii_whitespace() || matches!(b, 0 | b'"'))
+                .any(|token| {
+                    token.starts_with(b"export-ignore")
+                        && matches!(token.get(13), None | Some(b'='))
+                })
     })
 }
 

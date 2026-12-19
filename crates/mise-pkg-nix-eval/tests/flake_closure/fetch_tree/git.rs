@@ -179,6 +179,18 @@ fn export_ignore_attributes_and_submodules_fail_closed() {
             ("tree-sitter.json", json),
             (".gitattributes", "\"docs\" export-ignore\n"),
         ],
+        [
+            ("tree-sitter.json", json),
+            (".gitattributes", "\"docs\"export-ignore\n"),
+        ],
+        [
+            ("tree-sitter.json", json),
+            (".gitattributes", "docs export-ignore\0junk\n"),
+        ],
+        [
+            ("tree-sitter.json", json),
+            (".gitattributes", "\"#docs\" export-ignore\n"),
+        ],
     ] {
         let fetcher = served(&files);
         for args in [
