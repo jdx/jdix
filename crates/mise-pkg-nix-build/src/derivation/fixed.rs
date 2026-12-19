@@ -430,6 +430,7 @@ impl Fixed {
                     .map(Ok);
                 module
                     .or_else(|| zig_mirrors(&json, method, hash, &inputs))
+                    .or_else(|| pypi_download(&json, method, &inputs))
                     .or_else(|| unstructured_fetchurl(&json, method, hash, &inputs))
                     .unwrap_or_else(|| {
                         Err("unsupported fetcher without structured fetchurl attributes".into())
@@ -1291,6 +1292,62 @@ fn zig_mirrors(
                 name: name.to_owned(),
                 format: ListFormat::Lines,
             }),
+            kind: Kind::File { executable: false },
+        })
+    })())
+}
+
+/// The reviewed `fetchers/fetch-from-pypi.sh` of nix-community/poetry2nix,
+/// by its store base name, which fixes its contents.
+const PYPI_FETCH_SCRIPTS: &[&str] = &["6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh"];
+
+/// Recognize poetry2nix's PyPI download, which runs its script directly
+/// through bash. The script downloads `predictedURL` with `curlOpts`, and
+/// only if that fails asks PyPI's JSON API for the URL of `file`. Natively
+/// only `predictedURL` is tried, with certificates checked, which the
+/// script skips: the pinned hash makes the lookup redundant, and no request
+/// depends on a live index.
+fn pypi_download(
+    json: &Json,
+    method: Method,
+    inputs: &BTreeSet<Input>,
+) -> Option<Result<Recipe, String>> {
+    let [flag, script] = json.args.as_slice() else {
+        return None;
+    };
+    let script = script.strip_prefix(STORE)?;
+    let shell = json
+        .builder
+        .strip_prefix(STORE)?
+        .strip_suffix("/bin/bash")?;
+    if flag != "-e"
+        || !PYPI_FETCH_SCRIPTS.contains(&script)
+        || check_name(shell).is_err()
+        || !inputs.contains(&Input::Source(script.to_owned()))
+    {
+        return None;
+    }
+    let env = &json.env;
+    Some((|| {
+        if method != Method::Flat {
+            return Err("poetry2nix PyPI download without a flat hash".to_owned());
+        }
+        if env.get("outputHashMode").map(String::as_str) != Some("flat") {
+            return Err("outputHashMode disagrees with the output".into());
+        }
+        if env.get("passAsFile").is_some_and(|names| !names.is_empty()) {
+            return Err("passAsFile is unsupported".into());
+        }
+        if env.get("curlOpts").is_some_and(|opts| !opts.is_empty()) {
+            return Err("curl options are unsupported".into());
+        }
+        let url = env.get("predictedURL").map_or("", String::as_str);
+        if !downloadable(url) {
+            return Err("poetry2nix predictedURL must be a plain HTTPS URL".into());
+        }
+        Ok(Recipe {
+            urls: vec![url.to_owned()],
+            mirrors: None,
             kind: Kind::File { executable: false },
         })
     })())
