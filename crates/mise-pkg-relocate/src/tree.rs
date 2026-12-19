@@ -393,19 +393,27 @@ impl CopyState {
     }
 
     /// Complete the copy into `output`, the directory holding every tree.
-    pub fn finish(self, output: &Path) -> io::Result<Report> {
+    /// `then` runs on the completed copy before the one device cache flush,
+    /// so what it changes, such as sealed modes and cleared ACLs, is as
+    /// durable as the copy.
+    pub(crate) fn finish(
+        self,
+        output: &Path,
+        then: impl FnOnce(&Report) -> io::Result<()>,
+    ) -> io::Result<Report> {
         #[cfg(target_os = "macos")]
         if !self.pending.is_empty() {
             binary::verify(&self.pending, &self.stage)?;
         }
+        #[cfg(target_os = "linux")]
+        self.writes.finish()?;
+        then(&self.report)?;
         #[cfg(target_os = "macos")]
         if self.flush {
             flush_device(output)?;
         }
         #[cfg(not(target_os = "macos"))]
         let _ = output;
-        #[cfg(target_os = "linux")]
-        self.writes.finish()?;
         Ok(self.report)
     }
 }
@@ -416,7 +424,10 @@ impl CopyState {
 #[cfg(target_os = "macos")]
 pub(crate) fn flush_device(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
-    DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
+    {
+        DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
+        SEALED_UNFLUSHED.with(|n| n.set(0));
+    }
     let dir = File::open(dir)?;
     Ok(rustix::io::retry_on_intr(|| {
         rustix::fs::fcntl_fullfsync(&dir)
@@ -426,6 +437,8 @@ pub(crate) fn flush_device(dir: &Path) -> io::Result<()> {
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
     pub(crate) static DEVICE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Entries sealed since the last device cache flush.
+    pub(crate) static SEALED_UNFLUSHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 enum Copied {
@@ -514,6 +527,8 @@ fn sealed_mode(executable: bool) -> u32 {
 /// 0444 or 0555. Programs such as CPython otherwise write caches back into
 /// it. Links are never followed. A directory is changed after its entries.
 pub(crate) fn seal(path: &Path) -> io::Result<()> {
+    #[cfg(all(test, target_os = "macos"))]
+    SEALED_UNFLUSHED.with(|n| n.set(n.get() + 1));
     let meta = path.symlink_metadata()?;
     #[cfg(target_os = "macos")]
     clear_acl(path)?;
@@ -579,7 +594,8 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    // The parent may allow search and write but not read (mode 0300).
+    let flags = search_only() | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let removed = openat(CWD, parent, flags, Mode::empty())
         .map_err(io::Error::from)
         .and_then(|parent| remove_in(parent, name));
@@ -622,7 +638,10 @@ fn remove_in(parent: std::os::fd::OwnedFd, name: &OsStr) -> io::Result<()> {
         let Some(name) = levels.pop().unwrap().name else {
             return Ok(());
         };
-        current = reopen_parent(&current, levels.last().unwrap().id)?;
+        // The names below the parent are listed already, so search is
+        // enough, as for the top, which need not be readable.
+        let id = levels.last().unwrap().id;
+        current = reopen_parent_with(&current, id, search_only())?;
         unlinkat(&current, &name, AtFlags::REMOVEDIR)?;
     }
 }
@@ -704,6 +723,21 @@ pub(crate) fn within<T>(
     Ok(result)
 }
 
+/// Access to a directory that needs only search permission, for a
+/// descriptor used as the base of `*at` calls but never listed: `O_PATH` on
+/// Linux and `O_SEARCH` on macOS (`O_EXEC` with `O_DIRECTORY`, which rustix
+/// does not name; libc defines `O_EXEC` as 0x40000000). Elsewhere a
+/// directory must also be readable.
+fn search_only() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    return OFlags::from_bits_retain(0x4000_0000);
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    return OFlags::RDONLY;
+}
+
 /// A directory's device and inode.
 pub(crate) type Identity = (rustix::fs::Dev, u64);
 
@@ -718,9 +752,18 @@ pub(crate) fn reopen_parent(
     dir: impl std::os::fd::AsFd,
     id: Identity,
 ) -> io::Result<std::os::fd::OwnedFd> {
+    reopen_parent_with(dir, id, rustix::fs::OFlags::RDONLY)
+}
+
+/// [reopen_parent], opening it with `access`, such as [search_only].
+fn reopen_parent_with(
+    dir: impl std::os::fd::AsFd,
+    id: Identity,
+    access: rustix::fs::OFlags,
+) -> io::Result<std::os::fd::OwnedFd> {
     use rustix::fs::{Mode, OFlags, fstat, openat};
 
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let parent = openat(dir, "..", flags, Mode::empty())?;
     if identity(&fstat(&parent)?) != id {
         return Err(invalid("directory moved during the walk"));
@@ -1238,17 +1281,24 @@ fn copy_directory(
         let node = child(name, state)?;
         #[cfg(target_os = "macos")]
         if matches!(node, Copied::Image(..) | Copied::Reused(_)) {
-            let (group, next) = rest.split_at(rest.len().min(group_size));
+            let group = &rest[..rest.len().min(group_size)];
             let mut nodes = Vec::with_capacity(group.len());
             nodes.push(node);
+            // Sign the group before descending into a directory, so that
+            // pending copies, each holding a private directory open, never
+            // accumulate with depth.
             for name in &group[1..] {
+                if fs::symlink_metadata(input.join(name))?.is_dir() {
+                    break;
+                }
                 nodes.push(child(name, state)?);
             }
             sign_images(&mut nodes, state)?;
+            let taken = nodes.len();
             for (name, node) in group.iter().zip(nodes) {
                 hash.add(name, node.digest()?);
             }
-            rest = next;
+            rest = &rest[taken..];
             continue;
         }
         hash.add(name, node.digest()?);
@@ -1386,7 +1436,7 @@ fn rejects_damage_in_full_and_partial_signature_batches() {
         state.queue_check(path).unwrap();
     }
     fs::write(&damaged, b"truncated").unwrap();
-    assert!(state.finish(dir.path()).is_err());
+    assert!(state.finish(dir.path(), |_| Ok(())).is_err());
 
     let mut full = CopyState::default();
     full.queue_check(&damaged).unwrap();

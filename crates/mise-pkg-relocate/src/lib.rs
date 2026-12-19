@@ -515,13 +515,16 @@ fn copy_all(
         });
     }
     state.report.dangling = paths.dangling();
-    let report = state.finish(output)?;
-    if sealing {
-        for object in &report.objects {
-            tree::seal(&output.join(object.path.file_name().unwrap()))?;
+    // Seal before the device cache flush, which then covers the sealed
+    // modes and cleared ACLs too.
+    state.finish(output, |report| {
+        if sealing {
+            for object in &report.objects {
+                tree::seal(&output.join(object.path.file_name().unwrap()))?;
+            }
         }
-    }
-    Ok(report)
+        Ok(())
+    })
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

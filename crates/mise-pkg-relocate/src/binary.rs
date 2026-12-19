@@ -567,6 +567,37 @@ fn codesign_alone(args: &[&str], path: &Path, stage: &Path) -> io::Result<()> {
 pub(crate) struct SignScratch {
     dir: tempfile::TempDir,
     fd: std::os::fd::OwnedFd,
+    #[cfg(test)]
+    _live: Live,
+}
+
+// Tests check how many signing directories are open at once, per thread.
+#[cfg(all(test, target_os = "macos"))]
+struct Live;
+
+#[cfg(all(test, target_os = "macos"))]
+impl Live {
+    fn new() -> Self {
+        LIVE_SCRATCH.with(|(live, peak)| {
+            live.set(live.get() + 1);
+            peak.set(peak.get().max(live.get()));
+        });
+        Self
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE_SCRATCH.with(|(live, _)| live.set(live.get() - 1));
+    }
+}
+
+// Signing directories open now, and the most open at once.
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    pub(crate) static LIVE_SCRATCH: (std::cell::Cell<usize>, std::cell::Cell<usize>) =
+        const { (std::cell::Cell::new(0), std::cell::Cell::new(0)) };
 }
 
 #[cfg(target_os = "macos")]
@@ -587,7 +618,12 @@ impl SignScratch {
         }
         #[cfg(test)]
         SIGN_DIRS.with(|dirs| dirs.borrow_mut().push(dir.path().to_owned()));
-        Ok(Self { dir, fd })
+        Ok(Self {
+            dir,
+            fd,
+            #[cfg(test)]
+            _live: Live::new(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -634,6 +670,20 @@ impl SignScratch {
         }
         Ok(bytes)
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn syncs_signed_images_through_linked_directories() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    symlink("real", dir.path().join("link")).unwrap();
+    std::fs::write(dir.path().join("real/image"), b"signed").unwrap();
+    sync_signed(&dir.path().join("link/image")).unwrap();
+    // The image itself is never a link.
+    symlink("real/image", dir.path().join("image")).unwrap();
+    assert!(sync_signed(&dir.path().join("image")).is_err());
 }
 
 // Tests check where signing copies were made, and which signed images were
@@ -758,7 +808,9 @@ pub fn sign_from(original: &[u8], path: &Path, stage: &Path) -> io::Result<Vec<u
 /// Hand a signed image to the device again: the caller synced it before
 /// signing, and codesign then rewrote it in place or replaced it. Sync the
 /// file and the directory entry that names it. The caller's single device
-/// cache flush, before publication, then covers the signed bytes.
+/// cache flush, before publication, then covers the signed bytes. The
+/// parent is resolved as the caller's path was when the image was created,
+/// links included. Only the image itself must not be a link.
 #[cfg(target_os = "macos")]
 fn sync_signed(path: &Path) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags};
@@ -766,17 +818,17 @@ fn sync_signed(path: &Path) -> io::Result<()> {
     let sync = |path: &Path, flags: OFlags| -> io::Result<()> {
         let fd = rustix::fs::open(
             path,
-            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            flags | OFlags::RDONLY | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
         Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(&fd))?)
     };
-    sync(path, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    sync(path, OFlags::NOFOLLOW | OFlags::NONBLOCK)?;
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    sync(parent, OFlags::RDONLY | OFlags::DIRECTORY)?;
+    sync(parent, OFlags::DIRECTORY)?;
     #[cfg(test)]
     SIGNED_SYNCS.with(|synced| synced.borrow_mut().push(path.to_owned()));
     Ok(())
