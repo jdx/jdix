@@ -4,11 +4,13 @@
 // other dirty data on the filesystem.
 //
 // Since Linux 5.8, syncfs reports any writeback error on the filesystem
-// since the descriptor it is given was opened. The first file the copy
-// writes is kept open for that, so an error from any later write still
-// fails the copy. All of a copy's trees are in one output directory.
-// An older kernel, which syncfs would not tell of a lost write, syncs each
-// file instead.
+// since the descriptor it is given was opened. The output directory is
+// opened before the copy writes anything, and every tree of the copy is
+// created inside it, so an error from any write of the copy still fails
+// it. Only filesystems whose own superblock records those errors qualify:
+// a stacked one such as OverlayFS can lose an error on the filesystem
+// beneath it. Elsewhere, and on an older kernel, each file is synced as it
+// is written.
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -16,52 +18,59 @@ use std::sync::OnceLock;
 
 #[derive(Default)]
 pub(super) struct Writes {
-    anchor: Option<File>,
-    created: bool,
+    // The output directory, while one sync covers the copy.
+    batch: Option<File>,
+    wrote: bool,
 }
 
 impl Writes {
-    /// A file the copy wrote and closed with this call.
-    pub(super) fn sync(&mut self, file: File) -> io::Result<()> {
-        if !batched() {
-            return file.sync_all();
-        }
-        if self.anchor.is_none() {
-            self.anchor = Some(file);
+    /// Start a copy into `output` before anything is written to it. Without
+    /// this call each file is synced on its own.
+    pub(super) fn begin(&mut self, output: &Path) -> io::Result<()> {
+        let dir = File::open(output)?;
+        if batched(&dir)? {
+            self.batch = Some(dir);
         }
         Ok(())
     }
 
-    /// A directory or symbolic link the copy created.
-    pub(super) fn created(&mut self) {
-        self.created = true;
+    /// A file the copy wrote and closes with this call.
+    pub(super) fn sync(&mut self, file: File) -> io::Result<()> {
+        if self.batch.is_none() {
+            return file.sync_all();
+        }
+        self.wrote = true;
+        Ok(())
     }
 
-    /// Persist everything written into `output`. A copy that wrote nothing,
-    /// such as a check of an existing installation, syncs nothing.
-    pub(super) fn finish(self, output: &Path) -> io::Result<()> {
-        if !batched() {
+    /// A directory, symbolic link or hard link the copy created.
+    pub(super) fn created(&mut self) {
+        self.wrote = true;
+    }
+
+    /// Persist everything written into the output. A copy that wrote
+    /// nothing, such as a check of an existing installation, syncs nothing.
+    pub(super) fn finish(self) -> io::Result<()> {
+        let Some(dir) = self.batch.filter(|_| self.wrote) else {
             return Ok(());
-        }
-        let anchor = match self.anchor {
-            Some(file) => file,
-            None if self.created => File::open(output)?,
-            None => return Ok(()),
         };
         #[cfg(test)]
         SYNCS.with(|n| n.set(n.get() + 1));
-        Ok(rustix::io::retry_on_intr(|| rustix::fs::syncfs(&anchor))?)
+        Ok(rustix::io::retry_on_intr(|| rustix::fs::syncfs(&dir))?)
     }
 }
 
-/// Whether this kernel's syncfs reports writeback errors: Linux 5.8 and
-/// later. A release that does not parse counts as older.
-fn batched() -> bool {
-    static BATCHED: OnceLock<bool> = OnceLock::new();
-    *BATCHED.get_or_init(|| reports_writeback_errors(rustix::system::uname().release().to_bytes()))
+/// Whether one syncfs through `dir` reports every writeback error of what
+/// is written below it.
+fn batched(dir: &File) -> io::Result<bool> {
+    static KERNEL: OnceLock<bool> = OnceLock::new();
+    let kernel = *KERNEL
+        .get_or_init(|| reports_writeback_errors(rustix::system::uname().release().to_bytes()));
+    Ok(kernel && records_own_errors(rustix::fs::fstatfs(dir)?.f_type as u32))
 }
 
 /// Whether a kernel release such as `5.15.0-91-generic` is 5.8 or later.
+/// A release that does not parse counts as older.
 fn reports_writeback_errors(release: &[u8]) -> bool {
     let mut parts = release.split(|&byte| byte == b'.').map(|part| {
         let digits = part.iter().take_while(|byte| byte.is_ascii_digit()).count();
@@ -76,6 +85,13 @@ fn reports_writeback_errors(release: &[u8]) -> bool {
     }
 }
 
+/// Local filesystems whose writeback errors are recorded on their own
+/// superblock, by statfs magic: ext2, ext3 and ext4 share one; then XFS,
+/// Btrfs and tmpfs.
+fn records_own_errors(magic: u32) -> bool {
+    matches!(magic, 0xEF53 | 0x5846_5342 | 0x9123_683E | 0x0102_1994)
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -85,30 +101,57 @@ thread_local! {
 mod tests {
     use super::*;
 
+    fn expected(dir: &Path) -> usize {
+        usize::from(batched(&File::open(dir).unwrap()).unwrap())
+    }
+
     #[test]
     fn one_sync_covers_every_file() {
         let dir = tempfile::tempdir().unwrap();
         SYNCS.with(|n| n.set(0));
         let mut writes = Writes::default();
+        writes.begin(dir.path()).unwrap();
         for _ in 0..16 {
             writes
                 .sync(tempfile::tempfile_in(dir.path()).unwrap())
                 .unwrap();
         }
-        writes.finish(dir.path()).unwrap();
-        assert_eq!(SYNCS.with(|n| n.get()), usize::from(batched()));
+        writes.finish().unwrap();
+        assert_eq!(SYNCS.with(|n| n.get()), expected(dir.path()));
     }
 
     #[test]
     fn only_a_copy_that_wrote_something_syncs() {
         let dir = tempfile::tempdir().unwrap();
         SYNCS.with(|n| n.set(0));
-        Writes::default().finish(dir.path()).unwrap();
+        let mut writes = Writes::default();
+        writes.begin(dir.path()).unwrap();
+        writes.finish().unwrap();
         assert_eq!(SYNCS.with(|n| n.get()), 0);
         let mut writes = Writes::default();
+        writes.begin(dir.path()).unwrap();
         writes.created();
-        writes.finish(dir.path()).unwrap();
-        assert_eq!(SYNCS.with(|n| n.get()), usize::from(batched()));
+        writes.finish().unwrap();
+        assert_eq!(SYNCS.with(|n| n.get()), expected(dir.path()));
+    }
+
+    #[test]
+    fn without_begin_each_file_is_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        SYNCS.with(|n| n.set(0));
+        let mut writes = Writes::default();
+        writes
+            .sync(tempfile::tempfile_in(dir.path()).unwrap())
+            .unwrap();
+        writes.created();
+        writes.finish().unwrap();
+        assert_eq!(SYNCS.with(|n| n.get()), 0);
+        // Linux rejects fsync on /dev/null, so this file was synced at once.
+        assert!(
+            Writes::default()
+                .sync(File::open("/dev/null").unwrap())
+                .is_err()
+        );
     }
 
     #[test]
@@ -131,6 +174,17 @@ mod tests {
                 batched,
                 "{release}"
             );
+        }
+    }
+
+    #[test]
+    fn stacked_and_remote_filesystems_sync_each_file() {
+        for magic in [0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994] {
+            assert!(records_own_errors(magic), "{magic:#x}");
+        }
+        // OverlayFS, FUSE, NFS, ZFS and SMB2.
+        for magic in [0x794C_7630, 0x6573_5546, 0x6969, 0x2FC1_2FC1, 0xFE53_4D42] {
+            assert!(!records_own_errors(magic), "{magic:#x}");
         }
     }
 }

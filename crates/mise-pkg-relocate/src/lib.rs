@@ -534,6 +534,8 @@ fn copy_all(
     {
         state.stage = output.to_owned();
     }
+    #[cfg(target_os = "linux")]
+    state.begin(output)?;
     let sealing = state.existing.is_none();
     // Nothing created in the private output inherits an ACL from it. Its
     // contents are cleared again when sealed.

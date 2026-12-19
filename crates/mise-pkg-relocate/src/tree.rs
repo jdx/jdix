@@ -82,6 +82,13 @@ pub struct CopyState {
 }
 
 impl CopyState {
+    /// Start a copy into `output`, the directory that will hold every
+    /// tree, before anything is written to it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn begin(&mut self, output: &Path) -> io::Result<()> {
+        self.writes.begin(output)
+    }
+
     // Strict verification spans directories, independent of signing groups.
     #[cfg(target_os = "macos")]
     fn queue_check(&mut self, path: &Path) -> io::Result<()> {
@@ -258,6 +265,7 @@ impl CopyState {
             fs::remove_file(output)?;
             return Err(invalid("linked input changed during relocation"));
         }
+        self.writes.created();
         count_link();
         Ok(true)
     }
@@ -440,12 +448,12 @@ impl CopyState {
         }
         then(&self.report)?;
         #[cfg(target_os = "linux")]
-        self.writes.finish(output)?;
+        self.writes.finish()?;
         #[cfg(target_os = "macos")]
         if self.flush {
             flush_device(output)?;
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(target_os = "macos"))]
         let _ = output;
         Ok(self.report)
     }
