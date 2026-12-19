@@ -575,6 +575,10 @@ fn capture_plan(
 /// current generation already holds the same one. Either way, the profile
 /// ends up with its lock file and recorded as a root.
 pub fn write_profile(root: &Path, profile: &Path, captured: &Captured) -> Result<()> {
+    // Held by this process from here on, so `store gc` cannot remove it
+    // before its root is recorded.
+    Prefix::existing(root, &captured.prefix)
+        .ok_or_else(|| Error::msg("the development environment is no longer kept"))?;
     let json = captured.json();
     let digest = hex::encode(&Sha256::digest(json.as_bytes())[..16]);
     let target = captured.dir(root).join(format!("env-{digest}.json"));
@@ -890,7 +894,7 @@ eval \"${shellHook:-}\"
         let path = root.path().canonicalize().unwrap();
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
-        fs::create_dir(path.join("ab")).unwrap();
+        fs::create_dir_all(path.join("ab/r")).unwrap();
         (root, path)
     }
 
@@ -947,6 +951,17 @@ eval \"${shellHook:-}\"
         fs::write(&profile, "mine").unwrap();
         assert!(write_profile(&root, &profile, &captured()).is_err());
         assert_eq!(fs::read_to_string(&profile).unwrap(), "mine");
+        assert!(generations(dir.path(), "flake-profile").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_prefix_that_is_gone_gets_no_profile() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("flake-profile");
+        fs::remove_dir_all(root.join("ab")).unwrap();
+        assert!(write_profile(&root, &profile, &captured()).is_err());
+        assert!(fs::symlink_metadata(&profile).is_err());
         assert!(generations(dir.path(), "flake-profile").unwrap().is_empty());
     }
 
