@@ -81,22 +81,47 @@ fn a_group_without_pc_files_has_no_pkg_config_directory() {
     };
     let overlay = pkg_config_overlay(&env, &root.join("overlay")).unwrap();
     assert!(overlay.pkg_config_dirs.is_empty());
-    fs::set_permissions(root.join("overlay"), fs::Permissions::from_mode(0o755)).unwrap();
+    // Its absence tells a later reader that the group adds no directory.
+    assert!(!root.join("overlay").exists());
 }
 
 #[test]
-fn links_outside_the_output_and_relative_paths_are_refused() {
+fn links_may_point_into_another_pkg_config_directory_of_the_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let dev = root.join("dev/lib/pkgconfig");
+    let out = root.join("out/share/pkgconfig");
+    write(&out.join("real.pc"), "Libs: -lreal\n");
+    fs::create_dir_all(&dev).unwrap();
+    symlink(out.join("real.pc"), dev.join("alias.pc")).unwrap();
+    let env = PackageEnvironment {
+        pkg_config_dirs: vec![dev, out],
+        ..Default::default()
+    };
+    let dest = root.join("overlay");
+    pkg_config_overlay(&env, &dest).unwrap();
+    assert_eq!(
+        fs::read_to_string(dest.join("alias.pc")).unwrap(),
+        "Libs: -lreal\n"
+    );
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn links_outside_the_group_and_relative_paths_are_refused() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let pc = root.join("out/lib/pkgconfig");
-    write(&root.join("secret.pc"), "Libs: -lsecret\n");
-    fs::create_dir_all(&pc).unwrap();
-    symlink(root.join("secret.pc"), pc.join("secret.pc")).unwrap();
+    // Inside the same output, but not in one of the group's directories.
+    write(&root.join("out/secret.pc"), "Libs: -lsecret\n");
+    write(&pc.join("ok.pc"), "Libs: -lok\n");
+    symlink(root.join("out/secret.pc"), pc.join("secret.pc")).unwrap();
     let env = PackageEnvironment {
         pkg_config_dirs: vec![pc],
         ..Default::default()
     };
     assert!(pkg_config_overlay(&env, &root.join("overlay")).is_err());
+    assert!(!root.join("overlay").exists());
     assert!(pkg_config_overlay(&PackageEnvironment::default(), Path::new("relative")).is_err());
     assert!(pkg_config_overlay(&PackageEnvironment::default(), &root.join("pkgconfig")).is_err());
     assert!(!root.join("pkgconfig").exists());
