@@ -326,3 +326,27 @@ fn interpolated_absolute_paths_extend_a_source_path() {
         assert!(evaluate(&broken).is_err(), "{expr}");
     }
 }
+
+// Stock Nix 2.36.0. A set plus an absolute path literal coerces the set
+// through outPath, appends the literal's text and keeps the source in the
+// result's context. haskell-template imports
+// `inputs.git-hooks + /flake-module.nix` from a `flake = false` input.
+#[test]
+fn a_set_plus_an_absolute_literal_names_a_file_in_its_source() {
+    let values = r#"value = builtins.toJSON [
+          (builtins.typeOf (self + /sub/n))
+          (builtins.readFile (self + /sub/n))
+          (import (self + /plain.nix))
+          (self + /sub/n == "${self}/sub/n")
+          (builtins.getContext (self + /sub/n) == builtins.getContext self.outPath)
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(env["value"], r#"["string","proof\n",42,true,true]"#);
+    let broken = flake.replace("(import (self + /plain.nix))", "(import (self + /outside))");
+    assert!(evaluate(&broken).is_err());
+}

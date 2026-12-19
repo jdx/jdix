@@ -73,7 +73,11 @@ impl<'a> Eval<'a> {
             (
                 Arithmetic::Add,
                 x @ (Head::String(_) | Head::ContextString(..) | Head::Set(_)),
-                y @ (Head::String(_) | Head::ContextString(..) | Head::Set(_) | Head::Path(_)),
+                y @ (Head::String(_)
+                | Head::ContextString(..)
+                | Head::Set(_)
+                | Head::Path(_)
+                | Head::LexicalPath(..)),
             ) if self.archive_mode() => {
                 let mut output = StringBuffer::default();
                 // In Nix 2.36 only a string on the left requests a store
