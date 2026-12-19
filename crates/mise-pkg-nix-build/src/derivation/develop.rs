@@ -502,6 +502,14 @@ impl DevShellPlan {
         use super::rewrite;
         use super::store::{private_dir, store_name};
 
+        // The sandbox's build directory is private and every value naming
+        // it is dropped, so inputs there would lose their variables.
+        if inputs.starts_with("/build") {
+            return Err(Invalid(format!(
+                "the reused inputs cannot be under /build: {}",
+                inputs.display()
+            )));
+        }
         private_dir(inputs)?;
         let plan = &self.plan;
         if plan
