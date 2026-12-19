@@ -10,7 +10,13 @@
 //! the dynamic loader or a runtime loads into every process, options that
 //! name such code, or a directory whose files a program reads at startup and
 //! obeys as commands. `PYTHONPATH` is one of them: CPython imports
-//! `sitecustomize` from it whenever any Python starts.
+//! `sitecustomize` from it whenever any Python starts. So are the module
+//! paths of Perl and Ruby, which every script loads `strict` or `rubygems`
+//! from.
+//!
+//! The list is best-effort: programs keep adding variables like these, and
+//! no list names all of them. Data-only consumers that must not miss one use
+//! [EnvPolicy::Allowlist], which applies only reviewed names.
 //!
 //! Names compare without regard to ASCII case. Windows treats environment
 //! names that way, and on Unix a lowercase spelling is never the loader's or
@@ -59,10 +65,15 @@ pub const CODE_BEARING: &[&str] = &[
     "SSH_ASKPASS",
     "RSYNC_RSH",
     "CVS_RSH",
+    "SVN_SSH",
+    // ripgrep reads arguments, such as `--pre COMMAND`, from this file.
+    "RIPGREP_CONFIG_PATH",
     // Editors run these as commands at startup.
     "VIMINIT",
     "GVIMINIT",
     "EXINIT",
+    // Vim sources the plugins in its runtime directory at startup.
+    "VIMRUNTIME",
     // Git runs these, or loads code or config from them. `GIT_DIR` and
     // `GIT_COMMON_DIR` choose a repository whose config can run commands.
     "GIT_ASKPASS",
@@ -78,10 +89,19 @@ pub const CODE_BEARING: &[&str] = &[
     "GIT_SSH",
     "GIT_SSH_COMMAND",
     "GIT_TEMPLATE_DIR",
+    // Mercurial config can enable extensions and hooks.
+    "HGRCPATH",
     // Interpreter and runtime startup code, options or config that can name
     // code to run first.
     "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
     "PYTHONSTARTUP",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYLIB",
+    "GEM_HOME",
+    "GEM_PATH",
     "PERL5OPT",
     "PERL5DB",
     "RUBYOPT",
@@ -91,6 +111,7 @@ pub const CODE_BEARING: &[&str] = &[
     "_JAVA_OPTIONS",
     "JDK_JAVA_OPTIONS",
     "DOTNET_STARTUP_HOOKS",
+    "DOTNET_ROOT",
     "LUA_INIT",
     "R_ENVIRON",
     "R_ENVIRON_USER",
@@ -110,6 +131,13 @@ pub const CODE_BEARING: &[&str] = &[
     "OPENSSL_CONF_INCLUDE",
     "OPENSSL_ENGINES",
     "OPENSSL_MODULES",
+    "GIO_EXTRA_MODULES",
+    "GIO_MODULE_DIR",
+    "QT_PLUGIN_PATH",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+    "LIBGL_DRIVERS_PATH",
+    "__EGL_VENDOR_LIBRARY_DIRS",
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
     // nix-ld picks the dynamic linker of foreign programs from this.
     "NIX_LD",
 ];
@@ -131,6 +159,12 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
     // .NET profilers loaded into every runtime.
     "CORECLR_",
     "DOTNET_PROFILER",
+    // `DOTNET_ROOT_X64` and the other per-architecture runtime roots.
+    "DOTNET_ROOT_",
+    // Vulkan layers and drivers, loaded into every Vulkan program.
+    "VK_",
+    // GStreamer plugin directories.
+    "GST_PLUGIN_",
     // `LUA_INIT_5_4` and the other versioned startup code.
     "LUA_INIT_",
 ];
@@ -208,6 +242,23 @@ mod tests {
             "NIX_LD",
             "NIX_LD_LIBRARY_PATH",
             "NIX_LD_x86_64_linux",
+            "PYTHONHOME",
+            "PYTHONUSERBASE",
+            "RUBYLIB",
+            "GEM_PATH",
+            "PERL5LIB",
+            "SVN_SSH",
+            "VIMRUNTIME",
+            "QT_PLUGIN_PATH",
+            "DOTNET_ROOT",
+            "DOTNET_ROOT_X64",
+            "GIO_EXTRA_MODULES",
+            "HGRCPATH",
+            "RIPGREP_CONFIG_PATH",
+            "VK_LAYER_PATH",
+            "VK_ADD_LAYER_PATH",
+            "VK_INSTANCE_LAYERS",
+            "GST_PLUGIN_PATH_1_0",
             "GIT_SSH_COMMAND",
             "GIT_SEQUENCE_EDITOR",
             "GIT_DIR",
