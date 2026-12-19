@@ -30,7 +30,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 /// The private state of the store `<parent>/<name>` lives in
@@ -446,28 +446,36 @@ pub(super) fn settle(directory: &Path, entries: &[u8]) -> io::Result<()> {
     static PROBES: AtomicUsize = AtomicUsize::new(0);
     let probe = PROBES.fetch_add(1, Ordering::Relaxed);
     let name = directory.join(format!(".settle-{}-{probe}", std::process::id()));
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let _ = fs::remove_file(&name);
-    let mut probe = File::from(rustix::fs::open(&name, flags, Mode::from_raw_mode(0o600))?);
-    fs::remove_file(&name)?;
-    let start = std::time::Instant::now();
-    loop {
-        // A write sets the change time from the filesystem's clock.
-        probe.write_all(b"\0")?;
-        let meta = probe.metadata()?;
-        if meta.dev() != dev {
-            return Err(invalid("store fingerprints on another filesystem"));
+    let _ = fs::remove_dir(&name);
+    // A directory, like the object's root: overlayfs over layers on
+    // different filesystems gives files their layer's device but
+    // directories its own.
+    fs::DirBuilder::new().mode(0o700).create(&name)?;
+    let settled = (|| {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let probe = File::from(rustix::fs::open(&name, flags, Mode::empty())?);
+        let start = std::time::Instant::now();
+        for mode in [0o500, 0o700].into_iter().cycle() {
+            // A change of mode sets the change time from the filesystem's clock.
+            rustix::fs::fchmod(&probe, Mode::from_raw_mode(mode))?;
+            let meta = probe.metadata()?;
+            if meta.dev() != dev {
+                return Err(invalid("store fingerprints on another filesystem"));
+            }
+            if (meta.ctime(), meta.ctime_nsec()) > newest {
+                return Ok(());
+            }
+            if start.elapsed() > SETTLE_LIMIT {
+                return Err(invalid(
+                    "filesystem clock did not pass the recorded change times",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        if (meta.ctime(), meta.ctime_nsec()) > newest {
-            return Ok(());
-        }
-        if start.elapsed() > SETTLE_LIMIT {
-            return Err(invalid(
-                "filesystem clock did not pass the recorded change times",
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+        unreachable!("an endless cycle")
+    })();
+    let _ = fs::remove_dir(&name);
+    settled
 }
 
 /// Whether `path` has an access control list, or one cannot be read. On
