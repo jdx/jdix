@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 mod binary;
+mod fingerprint;
 mod paths;
 mod restore;
 mod terminfo;
@@ -16,6 +17,7 @@ use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+pub use fingerprint::Check;
 pub use restore::{Restored, restore_store};
 
 /// Check only the character set of a prospective relocation prefix.
@@ -343,6 +345,33 @@ pub fn verify_relocated(
     walk_store(extracted, prefix, prefix, &paths, closure, Some(existing))
 }
 
+/// Like [verify_relocated], reading every byte only when `check` says to,
+/// or when the prefix changed since its fingerprint was recorded. See
+/// [Check::Fingerprint] for what that does not notice.
+pub fn verify_relocated_with(
+    extracted: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+    check: Check<'_>,
+) -> io::Result<Report> {
+    fingerprint::reuse(prefix, closure, check, || {
+        verify_relocated(extracted, prefix, closure)
+    })
+}
+
+/// Like [verify_relocated_trees], reading every byte only when `check` says
+/// to, as for [verify_relocated_with].
+pub fn verify_relocated_trees_with(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+    check: Check<'_>,
+) -> io::Result<Report> {
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    fingerprint::reuse(prefix, &closure, check, || {
+        verify_relocated_trees(objects, prefix)
+    })
+}
+
 /// Like [verify_relocated], reading each object from its own tree as for
 /// [relocate_trees]. Verifies a prefix that [relocate_trees] wrote.
 pub fn verify_relocated_trees(
@@ -413,6 +442,23 @@ pub fn relocate_trees(
     prefix: &Path,
 ) -> io::Result<Report> {
     copy_trees(objects, output, prefix, tree::CopyState::default())
+}
+
+/// Like [relocate_trees], then record the fingerprint `check` names for a
+/// later [verify_relocated_trees_with] when the relocation went directly
+/// into `prefix`. Failing to record it fails nothing: the next reuse reads
+/// every byte instead.
+pub fn relocate_trees_with(
+    objects: &[(StoreObject, PathBuf)],
+    output: &Path,
+    prefix: &Path,
+    check: Check<'_>,
+) -> io::Result<Report> {
+    let report = relocate_trees(objects, output, prefix)?;
+    if output == prefix {
+        let _ = fingerprint::sealed(prefix, check, &report);
+    }
+    Ok(report)
 }
 
 /// Relocate for one macOS command in a fresh, exclusively held private
