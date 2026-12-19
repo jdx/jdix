@@ -105,10 +105,14 @@ and text), and never execute anything a run produced elsewhere. Give each
 build of the tool its own data directory: every stage installs its
 binary into `bin/` there.
 
-Use Linux x86-64 with working Bubblewrap user namespaces, Rust and Cargo,
-Git, curl, Python 3, GNU time, `prlimit` and `ps`. The tool builds offline, so
-run `cargo fetch --locked` in the repository first. Get the official
-`nix-2.36.0-x86_64-linux.tar.xz`. Its digest is checked before anything runs.
+Use Linux (x86-64 or aarch64) with working Bubblewrap user namespaces, Rust
+and Cargo, Git, curl, Python 3, GNU time, `prlimit` and `ps`. On a host
+without GNU time, unpack the distribution's package (`apt-get download
+time`, then `dpkg-deb -x`) and name its binary in `REAL_FLAKES_TIME`. The
+tool builds offline, so run `cargo fetch --locked` in the repository first.
+Get the official `nix-2.36.0-x86_64-linux.tar.xz`, or
+`nix-2.36.0-aarch64-linux.tar.xz` on aarch64. Its digest, the same as
+mise-pkg-nix-runtime pins, is checked before anything runs.
 
 ```sh
 data=~/.cache/mise-pkg-real-flakes
@@ -265,7 +269,8 @@ they count neither as Nix failing nor among the selections Nix tried. The
 bucket is the stage and the normalized first line of the
 error (store paths, hashes and numbers replaced), with a few named buckets
 for common shapes of one cause. Every derivation mismatch is listed in
-[regressions.tsv](regressions.tsv), which `report` checks: a case stays
+[regressions.tsv](regressions.tsv) (`regressions-<system>.tsv` for
+another system), which `report` checks: a case stays
 `open` until it matches, then `fixed` for good, and a fixed case that
 mismatches again fails the report. `report --record` merges what it
 observed into the file and keeps every case it did not observe, such as
@@ -319,6 +324,13 @@ audit. The Nix
 evaluation times in a Darwin report were measured on the Linux host.
 
 ## Other systems and macOS
+
+On aarch64 Linux the scoreboard runs natively, as on x86-64: its
+`--system` defaults to the host's (`aarch64-linux`), it writes
+`scoreboard-aarch64-linux/`, and `report --title "Real-project
+scoreboard: aarch64-linux" --output SCOREBOARD-aarch64-linux.md` renders
+it. The selections are those drafted for x86_64-linux, so one a project
+does not define for aarch64-linux counts as absent, not failed.
 
 `--system aarch64-darwin` selects and evaluates that system's outputs, and
 `--results results-aarch64-darwin` keeps its rows apart. Official Nix needs

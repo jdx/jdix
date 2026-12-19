@@ -368,7 +368,7 @@ def enumerate_project(ctx, pid):
         else:
             result[category] = json.loads((out / f"{category}.json").read_text())
     needs_build = [c for c, e in result["errors"].items() if BUILD_NEEDED.search(e)]
-    if needs_build and ctx.system == "x86_64-linux" and not h.DARWIN:
+    if needs_build and ctx.system == h.HOST_SYSTEM and not h.DARWIN:
         # Evaluation imports from a derivation cache.nixos.org lacks: list
         # these categories again with the imports obtained, as compare does.
         h.clear(base)
@@ -646,7 +646,7 @@ def compare_project(ctx, pid, recorded=None):
     names = ctx.names(pid)
     base = ctx.results / "compare" / pid
     base.mkdir(parents=True, exist_ok=True)
-    ifd = ctx.system == "x86_64-linux" and not h.DARWIN
+    ifd = ctx.system == h.HOST_SYSTEM and not h.DARWIN
     if recorded is not None:
         nix_root_hash = h.recorded_root_hash(base)
         rows = {}
@@ -813,7 +813,7 @@ def stage_compare(ctx, ids, recorded_only):
     recorded = load(path) if recorded_only else None
     if recorded_only and not recorded:
         sys.exit(f"{path} has no recorded official rows")
-    if not recorded_only and ctx.system == "x86_64-linux":
+    if not recorded_only and ctx.system == h.HOST_SYSTEM and not h.DARWIN:
         h.ifd_cache(ctx.data)
     for pid, rows in pool_map(ctx.jobs, lambda p: compare_project(ctx, p, recorded), ids):
         for key, row in rows.items():
@@ -1786,11 +1786,16 @@ def works(result, side):
     return (result.get("smoke") or {}).get("status") in ("ok", "skipped", "no-program", None)
 
 
-def record_regressions(ledger):
+def ledger_name(system):
+    """Each system's regression ledger: x86_64-linux keeps `regressions.tsv`."""
+    return "regressions.tsv" if system == "x86_64-linux" else f"regressions-{system}.tsv"
+
+
+def record_regressions(ctx, ledger):
     lines = ["# id\tkind\tfragment\tstatus\tfirst differing derivation"]
     for (pid, kind, fragment), (status, first) in sorted(ledger.items()):
         lines.append("\t".join([pid, kind, fragment or "-", status, first]))
-    (HERE / "regressions.tsv").write_text("\n".join(lines) + "\n")
+    (HERE / ledger_name(ctx.system)).write_text("\n".join(lines) + "\n")
 
 
 def stage_report(ctx, ids, output, title, record=False):
@@ -1889,9 +1894,10 @@ def stage_report(ctx, ids, output, title, record=False):
                       f"{md(cause)} ({n})" for cause, n in harness_causes.most_common()) + "."]
     ledger, cases, problems = regressions(ctx, compared, ids)
     if record:
-        record_regressions(ledger)
+        record_regressions(ctx, ledger)
+    ledger_file = ledger_name(ctx.system)
     lines += ["", "## Regression cases", "",
-              "Every derivation mismatch, recorded in [regressions.tsv](regressions.tsv). "
+              f"Every derivation mismatch, recorded in [{ledger_file}]({ledger_file}). "
               "`report` fails when a fixed case mismatches again.", ""]
     if cases:
         lines += ["| Project | Selection | Status | First differing derivation | Differing / only native / only Nix |",
@@ -1935,15 +1941,21 @@ def stage_report(ctx, ids, output, title, record=False):
 def rerun_section(ctx, ids):
     run = 'python3 -I $tool/scoreboard.py "$data" "$bin"'
     if not ctx.system.endswith("darwin"):
-        return ["", "## Rerun", "", "See README.md, \"Scoreboard\". In short, on Linux x86-64:", "", "```sh",
+        x86 = ctx.system == "x86_64-linux"
+        flags = "" if x86 else f" --system {ctx.system}"
+        output = "SCOREBOARD.md" if x86 else (
+            f"SCOREBOARD-{ctx.system}.md --title 'Real-project scoreboard: {ctx.system}'")
+        return ["", "## Rerun", "",
+                f"See README.md, \"Scoreboard\". In short, on Linux {'x86-64' if x86 else ctx.system.split('-')[0]}:",
+                "", "```sh",
                 'bin=$(bash $tool/prepare.sh "$data")',
-                f"{run} enumerate --jobs 8",
-                f"{run} compare --jobs 8",
+                f"{run} enumerate{flags} --jobs 8",
+                f"{run} compare{flags} --jobs 8",
                 "# --redo: realizations from another build of the tool are not kept.",
-                f"{run} native --redo --jobs 8",
-                f"{run} nix --jobs 8",
-                f"{run} check",
-                f"{run} report --record --revision $(git rev-parse --short HEAD) --output $tool/SCOREBOARD.md",
+                f"{run} native --redo{flags} --jobs 8",
+                f"{run} nix{flags} --jobs 8",
+                f"{run} check{flags}",
+                f"{run} report{flags} --record --revision $(git rev-parse --short HEAD) --output $tool/{output}",
                 "```", ""]
     only = " ".join(ids)
     flags = f"--system {ctx.system} --only {only}"
@@ -2096,7 +2108,7 @@ def regressions(ctx, compared, ids):
     mismatch again is a regression every time. Cases this run did not
     observe (outside `--only`, or not compared) stay as recorded. Returns
     (the updated ledger, rows for the report, problems)."""
-    path = HERE / "regressions.tsv"
+    path = HERE / ledger_name(ctx.system)
     recorded = {}
     if path.exists():
         for line in path.read_text().splitlines():
@@ -2147,7 +2159,7 @@ def main():
     parser.add_argument("stage", choices=["enumerate", "select", "compare", "native", "nix", "check", "report"])
     parser.add_argument("--only", nargs="*", help="project ids")
     parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--system", default="x86_64-linux")
+    parser.add_argument("--system", default=h.HOST_SYSTEM)
     parser.add_argument("--results", help="results directory inside the data directory")
     parser.add_argument("--selections", type=Path, default=HERE / "selections.tsv")
     parser.add_argument("--recorded-nix", action="store_true",

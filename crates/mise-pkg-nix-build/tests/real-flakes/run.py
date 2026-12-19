@@ -32,8 +32,20 @@ import time
 from pathlib import Path
 
 DARWIN = platform.system() == "Darwin"
-NIX_ARCHIVE_SHA256 = "c4d1aed088f62aa729823cffa3269e880de6ce6102fecb8909f2821eedb2f2eb"
-NIX = "/nix/store/wmva6d5hsanyh2lbl08fcc5a3xhn1szq-nix-2.36.0/bin/nix"
+# The host's architecture as Nix names it, and the Linux system it runs.
+ARCH = {"arm64": "aarch64"}.get(platform.machine(), platform.machine())
+HOST_SYSTEM = f"{ARCH}-linux"
+# Official Nix 2.36.0 for Linux on the host's architecture: the release
+# archive's digest and its executable, as mise-pkg-nix-runtime pins them.
+NIX_RELEASES = {
+    "x86_64": ("c4d1aed088f62aa729823cffa3269e880de6ce6102fecb8909f2821eedb2f2eb",
+               "wmva6d5hsanyh2lbl08fcc5a3xhn1szq-nix-2.36.0/bin/nix"),
+    "aarch64": ("ee696971de946d311699f6dd639cccc8c6734aec9a061b8e205de0ce6515e5ae",
+                "r86n2x9d817xjk96ljx8hpa72cpn3bxm-nix-2.36.0/bin/nix"),
+}
+NIX_ARCHIVE = f"nix-2.36.0-{HOST_SYSTEM}"
+NIX_ARCHIVE_SHA256, _NIX_EXECUTABLE = NIX_RELEASES.get(ARCH, NIX_RELEASES["x86_64"])
+NIX = f"/nix/store/{_NIX_EXECUTABLE}"
 TIMEOUT = 900
 MEMORY = 24 << 30
 # The selection order of `nix build`, `nix develop` and `nix run`.
@@ -109,10 +121,18 @@ APP_PROGRAM = (
 # GNU time runs inside each sandbox. Outside, Bubblewrap's PID namespace
 # hides the evaluator's resource usage, and a child forked directly from
 # Python would inherit this process's RSS high-water mark.
+# `REAL_FLAKES_TIME` names another GNU time binary, such as one unpacked
+# from the distribution's package on a host without it; it is mounted as
+# /usr/bin/time and needs only the C library.
+_LOADERS = {
+    "x86_64": ("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2"),
+    "aarch64": ("/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", "/lib/ld-linux-aarch64.so.1"),
+}
+_LIBC = f"/usr/lib/{ARCH}-linux-gnu/libc.so.6"
 TIME_MOUNTS = [
-    "--ro-bind", "/usr/bin/time", "/usr/bin/time",
-    "--ro-bind", "/usr/lib/x86_64-linux-gnu/libc.so.6", "/usr/lib/x86_64-linux-gnu/libc.so.6",
-    "--ro-bind", "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2",
+    "--ro-bind", os.environ.get("REAL_FLAKES_TIME", "/usr/bin/time"), "/usr/bin/time",
+    "--ro-bind", _LIBC, _LIBC,
+    "--ro-bind", *_LOADERS.get(ARCH, _LOADERS["x86_64"]),
 ]
 
 
@@ -442,22 +462,22 @@ class Nix:
         self.data = data
         self.store = data / "nix" / "store"
         if not (self.store / NIX[len("/nix/store/"):]).exists():
-            archive = data / "nix-2.36.0-x86_64-linux.tar.xz"
+            archive = data / f"{NIX_ARCHIVE}.tar.xz"
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             if digest != NIX_ARCHIVE_SHA256:
                 sys.exit(f"unexpected Nix archive digest {digest}")
             (data / "nix").mkdir(exist_ok=True)
             subprocess.run(
                 ["tar", "-xJf", archive, "-C", data / "nix", "--strip-components=1",
-                 "nix-2.36.0-x86_64-linux/store"],
+                 f"{NIX_ARCHIVE}/store"],
                 check=True,
             )
         # Registers Nix's own closure in a store that --ifd mounts at /nix.
         self.reginfo = data / "nix" / ".reginfo"
         if self.ifd and not self.reginfo.exists():
             subprocess.run(
-                ["tar", "-xJf", data / "nix-2.36.0-x86_64-linux.tar.xz", "-C", data / "nix",
-                 "--strip-components=1", "nix-2.36.0-x86_64-linux/.reginfo"],
+                ["tar", "-xJf", data / f"{NIX_ARCHIVE}.tar.xz", "-C", data / "nix",
+                 "--strip-components=1", f"{NIX_ARCHIVE}/.reginfo"],
                 check=True,
             )
 
@@ -1268,7 +1288,7 @@ def main():
     parser.add_argument("--only", nargs="*")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--kinds", nargs="*", default=["package", "app", "shell"])
-    parser.add_argument("--system", default="x86_64-linux",
+    parser.add_argument("--system", default=HOST_SYSTEM,
                         help="the flake output system to select and evaluate")
     parser.add_argument("--results",
                         help="results directory name inside the data directory: by default "

@@ -5,17 +5,25 @@
 #
 #   MISE_PKG_TEST_NIX_ARCHIVE=.../nix-2.36.0-x86_64-linux.tar.xz \
 #     bash prepare.sh DATA_DIR [ID...]
+#
+# The archive is the Linux one for the host's architecture (aarch64 on an
+# arm64 Mac).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 data=$(mkdir -p "$1" && cd "$1" && pwd)
 shift
 cp -- "$here/cohort.tsv" "$data/cohort.tsv"
-archive="$data/nix-2.36.0-x86_64-linux.tar.xz"
+case $(uname -m) in
+    x86_64) arch=x86_64 digest=c4d1aed088f62aa729823cffa3269e880de6ce6102fecb8909f2821eedb2f2eb ;;
+    aarch64 | arm64) arch=aarch64 digest=ee696971de946d311699f6dd639cccc8c6734aec9a061b8e205de0ce6515e5ae ;;
+    *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+archive="$data/nix-2.36.0-$arch-linux.tar.xz"
 if [[ ! -f $archive ]]; then
-    cp -- "${MISE_PKG_TEST_NIX_ARCHIVE:?expected the Linux x86-64 Nix 2.36.0 archive}" "$archive"
+    cp -- "${MISE_PKG_TEST_NIX_ARCHIVE:?expected the Linux $arch Nix 2.36.0 archive}" "$archive"
 fi
-# Same release and digest as mise-pkg-nix-runtime's provisioning.
-echo "c4d1aed088f62aa729823cffa3269e880de6ce6102fecb8909f2821eedb2f2eb  $archive" | sha256sum -c - >&2
+# Same release and digests as mise-pkg-nix-runtime's provisioning.
+echo "$digest  $archive" | sha256sum -c - >&2
 binary=$(bash "$here/build.sh")
 mkdir -p "$data/git" "$data/nars" "$data/fetch"
 # Git runs without the operator's environment, global or system config,
