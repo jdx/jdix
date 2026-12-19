@@ -786,7 +786,8 @@ def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, onlin
                 clear(ifd)
                 ifd.mkdir(mode=0o700)
             except OSError as error:
-                return {"status": "error", "stage": "setup", "error": f"preparing {ifd}: {error}",
+                message = f"preparing {ifd}: {error}"
+                return {"status": "error", "stage": "setup", "error": message, "setup_error": message,
                         "exit": None, "seconds": None, "rss_mib": None}
             rc, secs, rss = native_ifd(data, binary, pid, kind, name, native_out, system, ifd, so, se)
         elif DARWIN:
@@ -901,10 +902,10 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
             ifd_cache(data)
             error = seed(nix, data, pid, dirs, native.get("timing", {}).get("fetched_nar_hashes", []))
             if error:
-                native["seed_error"] = error
+                native["setup_error"] = error
         # Official.
         nix_row = {}
-        if native.get("seed_error"):
+        if native.get("setup_error"):
             nix_row = {"status": "skipped"}
         elif attribute is None:
             nix_row = {"status": "absent"}
@@ -957,8 +958,8 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
         if nix.ifd:
             # The official side may have run a build since the last check.
             row["ifd"] = True
-            if not native.get("seed_error") and not intact(nix, project, dirs):
-                native["seed_error"] = "an import-from-derivation build changed a seeded input"
+            if not native.get("setup_error") and not intact(nix, project, dirs):
+                native["setup_error"] = "an import-from-derivation build changed a seeded input"
         row["verdict"] = verdict(row, out, kind)
         rows.append(row)
     return rows
@@ -986,7 +987,7 @@ def clear(path):
 
 def verdict(row, out, kind):
     native, nix = row["native"], row["nix"]
-    if native.get("seed_error"):
+    if native.get("setup_error"):
         return "setup-error"
     if nix.get("status") == "absent":
         return "both-absent" if native.get("status") != "ok" else "native-only"
