@@ -138,12 +138,64 @@ pub(crate) fn forget_all(store: &Path) -> io::Result<()> {
         return Ok(());
     };
     let result = match open(&directory) {
-        Ok(_) => fs::remove_dir_all(directory),
+        Ok(_) => remove_recorded(&directory),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     };
     drop(lock);
     result
+}
+
+/// Remove what installs record in the fingerprint `directory`: manifests,
+/// and the temporary files and settle probes an interrupted install leaves.
+/// Anything else there is not ours and stays, and so does the directory.
+fn remove_recorded(directory: &Path) -> io::Result<()> {
+    let uid = rustix::process::geteuid().as_raw();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if meta.uid() != uid {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.as_bytes();
+        let removed = if name.starts_with(b".settle-") && meta.is_dir() {
+            fs::remove_dir(&path)
+        } else if (name.starts_with(b".settle-") || name.starts_with(b".tmp-")) && meta.is_file()
+            || meta.is_file() && is_manifest(&path)
+        {
+            fs::remove_file(&path)
+        } else {
+            continue;
+        };
+        match removed {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    match fs::remove_dir(directory) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result,
+    }
+}
+
+/// Whether the regular file at `path` starts like a manifest.
+fn is_manifest(path: &Path) -> bool {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(file) = rustix::fs::open(path, flags, Mode::empty()) else {
+        return false;
+    };
+    let mut start = Vec::with_capacity(MAGIC.len());
+    File::from(file)
+        .take(MAGIC.len() as u64)
+        .read_to_end(&mut start)
+        .is_ok_and(|_| start == MAGIC)
 }
 
 /// The directory of fingerprints for the objects in `store`. It may not
