@@ -158,6 +158,10 @@ pub(crate) fn rewrite(contents: &[u8], pcfiledir: &Path) -> io::Result<Vec<u8>> 
         let mut dirs = Vec::new();
         match field(&text) {
             Some((name, b'=', value)) => {
+                // Implementations disagree on redefinitions: pkg-config
+                // rejects them and pkgconf expands a self-reference to
+                // nothing. Dropping the old value first makes a
+                // self-reference undefined, so no runtime path is guessed.
                 kept -= vars.remove(name).map_or(0, |v| v.len());
                 match expand(value, &vars) {
                     Some(value) if kept + value.len() <= MAX_VARS => {
@@ -449,6 +453,7 @@ mod tests {
             "Libs: -L/a \\",
             "# Libs: -L/a\n",
             "# prefix=${pcfiledir}\n",
+            "libdir=/a\nlibdir=${libdir}/b\nLibs: -L${libdir}\n",
             "",
         ] {
             check(input, input);
