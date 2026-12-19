@@ -19,17 +19,10 @@ impl StorePlan {
             if path.symlink_metadata().is_err() {
                 return Err(BuildError::Output(path));
             }
+            // On macOS, relocate_store moves dangling text with the store
+            // directory when a dependent build stages this output, where it
+            // resolves to nothing, as it does for cached inputs.
             let audit = output::audit_store(&path, &candidates)?;
-            // macOS stages inputs with relocate_store, which keeps store
-            // names and cannot point a dangling reference anywhere safe.
-            // Refuse the output here, before a dependent build would.
-            #[cfg(target_os = "macos")]
-            if let Some(reference) = audit.dangling.first() {
-                return Err(BuildError::Reference {
-                    output: path,
-                    reference: reference.clone(),
-                });
-            }
             audits.insert(name.as_str(), audit);
         }
         self.check_cycles(&audits)?;

@@ -310,24 +310,33 @@ fn references_continued_by_name_bytes_bind_to_their_input() {
 }
 
 /// Like Nix, a store path outside the closure is text. The builder sees it
-/// unchanged, cannot reach it, and the output keeps it.
+/// unchanged, cannot reach it, and the output keeps it as a dangling path,
+/// never a reference.
 #[test]
 fn store_paths_outside_the_closure_are_text() {
     let _serial = serial();
     let _placed = Placed::claim();
     let tmp = tempfile::tempdir().unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
-    let outside = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-source";
+    // Not `eeee…`, which the scan takes for a scrubbed hash.
+    let outside = "/nix/store/n3y1agsxk00472a1f0jwyp9jmzpy7xl8-source";
     let mut doc = document(outside);
-    doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
     doc["derivations"][MULTI]["args"][2] = json!(format!("! test -e \"$EXTRA\"\n{MULTI_SCRIPT}"));
     let json = serde_json::to_vec(&doc).unwrap();
-    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
-    let outputs = graph.execute_trusted(&mut BuildCache::default()).unwrap();
-    let out = &outputs["out"].object;
-    let text = fs::read_to_string(&out.path).unwrap();
+    // `attrs` stages the output that keeps the path.
+    let graph = BuildGraph::from_json(&json, ATTRS, &builds, &inputs).unwrap();
+    let nodes = graph
+        .execute_each_trusted(&mut BuildCache::default(), None)
+        .unwrap();
+    let [(_, multi, _), (_, attrs, _)] = &nodes[..] else {
+        panic!("expected two nodes")
+    };
+    let out = &multi["out"];
+    let text = fs::read_to_string(&out.object.path).unwrap();
     assert_eq!(text.lines().nth(3), Some(outside));
-    assert_eq!(out.references, [DEV, TOOL].map(String::from).into());
+    assert_eq!(out.object.references, [DEV, TOOL].map(String::from).into());
+    assert_eq!(out.dangling, [outside.to_owned()].into());
+    assert!(attrs["out"].object.references.contains(OUT));
 }
 
 #[test]

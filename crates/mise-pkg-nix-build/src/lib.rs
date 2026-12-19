@@ -16,7 +16,9 @@
 //! has no `/nix/store` without root, so there each build runs under Seatbelt
 //! in a relocated copy of its closure in a private store directory exactly as
 //! long as `/nix/store`, keeping every `<hash>-<name>`, and its outputs are
-//! restored to their original paths before the same audit.
+//! restored to their original paths before the same audit. Text naming a
+//! store path outside the closure moves with that directory, where nothing
+//! exists, and is restored with the rest.
 //!
 //! [BuildPlan] and [RelocatedBuildGraph] are the older mode for self-contained
 //! builders. Their inputs are relocated before the build and mounted at their
