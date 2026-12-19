@@ -646,7 +646,25 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
     let top = build_top();
     let ours = Path::new(&top).file_name().unwrap().to_str().unwrap();
     let leave = || leave_store(Some(ours));
-    let group = |pid: u32| fs::write(store.join(super::BUILDER), format!("{pid}\n")).unwrap();
+    // The builder was spawned: the state says so before its group is
+    // recorded.
+    let started = || {
+        let flags = rustix::fs::XattrFlags::REPLACE;
+        rustix::fs::setxattr(store, super::STATE, super::STARTED, flags).unwrap()
+    };
+    let group = |pid: u32| {
+        started();
+        fs::write(store.join(super::BUILDER), format!("{pid}\n")).unwrap()
+    };
+    let lock_line = || {
+        let alive = store.canonicalize().unwrap().join(super::ALIVE);
+        format!(
+            "{alive} is still locked, so a process of that build still runs: `lsof {alive}` \
+             lists it. While that lock is held, `pgrep` finding nothing does not make the \
+             directory safe to remove.",
+            alive = alive.display()
+        )
+    };
     let refused = |result: Result<String, BuildError>| {
         assert!(
             matches!(&result, Err(BuildError::Invalid(message)) if message.contains("did not finish")),
@@ -673,13 +691,21 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
     leave();
     let mut builder = sleeper(super::alive(store).unwrap().into());
     group(builder.id());
-    refused(build_multi(&json));
+    // The error says the lock is held, and how to find who holds it.
+    let result = build_multi(&json);
+    assert!(format!("{result:?}").contains(&lock_line()), "{result:?}");
+    refused(result);
     // A process of its group still runs without the lock.
     builder.kill().unwrap();
     builder.wait().unwrap();
     let mut other = sleeper(Stdio::null());
     group(other.id());
-    refused(build_multi(&json));
+    let result = build_multi(&json);
+    assert!(
+        !format!("{result:?}").contains("is still locked"),
+        "{result:?}"
+    );
+    refused(result);
     // Once every process exited, the next build recovers the directory.
     other.kill().unwrap();
     other.wait().unwrap();
@@ -724,7 +750,20 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
     // Unreadable process group: left as it is.
     leave();
     drop(super::alive(store).unwrap());
+    started();
     fs::write(store.join(super::BUILDER), "?\n").unwrap();
+    refused(build_multi(&json));
+
+    // Its removal was interrupted after unlinking the records: the state
+    // still says the builder started, so the missing records prove nothing.
+    fs::remove_dir_all(store).unwrap();
+    leave();
+    started();
+    refused(build_multi(&json));
+    // No state at all, as an earlier version leaves.
+    fs::remove_dir_all(store).unwrap();
+    leave();
+    rustix::fs::removexattr(store, super::STATE).unwrap();
     refused(build_multi(&json));
 }
 
@@ -758,7 +797,8 @@ fn only_esrch_shows_a_process_group_gone() {
 }
 
 /// Place a private store directory at [MULTI_STORE] as a build of the
-/// current version left it, recording `build` as its build directory.
+/// current version left it before starting its builder, recording `build`
+/// as its build directory.
 fn leave_store(build: Option<&str>) {
     let store = Path::new(MULTI_STORE);
     fs::DirBuilder::new().mode(0o700).create(store).unwrap();
@@ -766,6 +806,7 @@ fn leave_store(build: Option<&str>) {
         rustix::fs::setxattr(store, name, value, rustix::fs::XattrFlags::empty()).unwrap()
     };
     set(super::MARKER, super::VERSION);
+    set(super::STATE, super::PENDING);
     if let Some(build) = build {
         set(super::BUILD_MARKER, build.as_bytes());
     }

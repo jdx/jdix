@@ -69,6 +69,15 @@ const BUILDER: &str = ".builder";
 /// never the one the next build would use.
 const BUILD_MARKER: &str = "dev.mise-pkg.build";
 
+/// The extended attribute holding whether the builder may have started:
+/// [PENDING] from the reservation on, replaced by [STARTED] right before
+/// the builder is spawned. An attribute of the directory itself, it stays
+/// while removing the directory unlinks the records inside it, so an
+/// interrupted removal never looks like a builder that never started.
+const STATE: &str = "dev.mise-pkg.state";
+const PENDING: &[u8] = b"pending";
+const STARTED: &[u8] = b"started";
+
 /// The extended attribute holding the [Identity] of the build directory
 /// this build created, set right after creating it. Recovery removes a
 /// build directory only when it still has that identity: before it is set,
@@ -176,6 +185,13 @@ impl StorePlan {
                 fresh.path(),
                 BUILD_MARKER,
                 self.build_name()?.as_bytes(),
+                rustix::fs::XattrFlags::empty(),
+            )
+            .map_err(io::Error::from)?;
+            rustix::fs::setxattr(
+                fresh.path(),
+                STATE,
+                PENDING,
                 rustix::fs::XattrFlags::empty(),
             )
             .map_err(io::Error::from)?;
@@ -346,6 +362,8 @@ impl StorePlan {
         // output stream, and a log file outside the sandbox hides it.
         let (log, writer) = io::pipe()?;
         let alive = alive(physical)?;
+        rustix::fs::setxattr(physical, STATE, STARTED, rustix::fs::XattrFlags::REPLACE)
+            .map_err(io::Error::from)?;
         sandboxed
             .stdin(alive.try_clone()?)
             .stdout(writer.try_clone()?)
@@ -566,7 +584,16 @@ impl Left {
             .iter()
             .map(|p| p.display().to_string())
             .collect();
+        let alive = self.physical.join(ALIVE);
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&alive);
+        let locked = lock.as_ref().is_ok_and(|file| file.try_lock().is_err());
         let mut checks = Vec::new();
+        if lock.is_ok() {
+            checks.push(format!("`lsof {}`", alive.display()));
+        }
         if let Some(group) = fs::read_to_string(self.physical.join(BUILDER))
             .ok()
             .and_then(|text| text.trim_end().parse::<u32>().ok())
@@ -575,13 +602,25 @@ impl Left {
         }
         checks.push(format!("`pgrep -lf '{}'`", paths.join("|")));
         let mut text = format!(
-            "{} was left by a build that did not finish, and its builder may still run. Make \
-             sure none of its processes do ({} list none), then remove it: \
-             `chmod -R u+w {physical}; rm -rf {physical}`.",
-            self.store.display(),
-            checks.join(" and "),
-            physical = self.physical.display(),
+            "{} was left by a build that did not finish, and its builder may still run.",
+            self.store.display()
         );
+        if locked {
+            text.push_str(&format!(
+                " Its builder's standard input {alive} is still locked, so a process of that \
+                 build still runs: `lsof {alive}` lists it. While that lock is held, `pgrep` \
+                 finding nothing does not make the directory safe to remove.",
+                alive = alive.display(),
+            ));
+        }
+        text.push_str(&format!(
+            " Make sure none of its processes still run: {} must all list none. The `pgrep` \
+             searches alone are not enough, as they miss a process that left its group and \
+             names neither directory. Then remove it: `chmod -R u+w {physical}; rm -rf \
+             {physical}`.",
+            checks.join(", "),
+            physical = self.physical.display(),
+        ));
         // Never in the command: the directory at that name may since be
         // another one, or a later build's.
         if let (Some(build), Some(id)) = (&self.build, self.identity) {
@@ -696,17 +735,19 @@ fn alive(physical: &Path) -> io::Result<fs::File> {
 
 /// Whether the private store directory `left`, which the caller has locked
 /// and found left by a build that did not finish, can be removed with the
-/// build directory it created: no process of that build can still run. The executor that held the
-/// lock is gone, but nothing stopped its builder, which could still write
-/// to the same paths in a new build. It cannot run if the build never got
-/// to start it, as [ALIVE] is missing in a directory of the current
-/// [VERSION]. Otherwise both must hold: [ALIVE] is no longer locked, so no
-/// process keeps the builder's standard input, and the process group in
-/// [BUILDER] is empty. A process that left the group and closed its
-/// standard input survives both, as it survives a build that finished; see
-/// the crate's README. To catch the common case of such a daemon, no
-/// process of this user may mention either directory in its arguments.
-/// Anything inconclusive leaves both in place.
+/// build directory it created: no process of that build can still run. The
+/// executor that held the lock is gone, but nothing stopped its builder,
+/// which could still write to the same paths in a new build. It cannot run
+/// if [STATE] is still [PENDING], as the build never got to start it.
+/// Otherwise [STATE] must be [STARTED] and both records there, and both
+/// must hold: [ALIVE] is no longer locked, so no process keeps the
+/// builder's standard input, and the process group in [BUILDER] is empty.
+/// Missing records, as an interrupted removal leaves, are inconclusive. A
+/// process that left the group and closed its standard input survives both
+/// checks, as it survives a build that finished; see the crate's README. To
+/// catch the common case of such a daemon, no process of this user may
+/// mention either directory in its arguments. Anything inconclusive leaves
+/// both in place.
 fn stale(left: &Left, uid: u32) -> Result<bool, BuildError> {
     let physical = &left.physical;
     let mut version = [0; 8];
@@ -719,9 +760,15 @@ fn stale(left: &Left, uid: u32) -> Result<bool, BuildError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    match (entry(ALIVE)?, entry(BUILDER)?) {
-        (None, None) => (),
-        (Some(alive), Some(builder)) => {
+    let mut state = [0; 16];
+    let state = match rustix::fs::lgetxattr(physical, STATE, &mut state) {
+        Ok(len) => &state[..len],
+        Err(_) => return Ok(false),
+    };
+    match (state, entry(ALIVE)?, entry(BUILDER)?) {
+        // The builder was never spawned.
+        (PENDING, ..) => (),
+        (STARTED, Some(alive), Some(builder)) => {
             let file = |meta: &fs::Metadata| meta.is_file() && meta.uid() == uid;
             if !file(&alive) || !file(&builder) || builder.len() > 32 {
                 return Ok(false);
