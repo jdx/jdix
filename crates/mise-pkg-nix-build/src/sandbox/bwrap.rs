@@ -108,8 +108,9 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
 /// Options that older Bubblewrap releases lack, with the release that added
 /// each. Every other option mise-pkg passes is in Bubblewrap 0.4.0, older
 /// than any release a supported distribution ships.
-const NEWER_OPTIONS: [(&str, &str); 6] = [
+const NEWER_OPTIONS: [(&str, &str); 7] = [
     ("--clearenv", "0.5.0"),
+    ("--perms", "0.5.0"),
     ("--size", "0.7.0"),
     ("--disable-userns", "0.8.0"),
     ("--ro-bind-fd", "0.10.0"),
@@ -141,16 +142,17 @@ fn launcher_output(
 
 /// Refuse a command that passes an option the host's Bubblewrap lacks,
 /// naming the release that added it, rather than let Bubblewrap fail with
-/// "Unknown option". Options are read from `bwrap --help`, which also lists
+/// "Unknown option". `hidden` names options passed outside the command line,
+/// through `--args`. Options are read from `bwrap --help`, which also lists
 /// those a distribution backported. If Bubblewrap can't run, launching the
 /// command reports that.
-fn require_options(command: &Command) -> Result<(), SandboxError> {
+fn require_options(command: &Command, hidden: &[&str]) -> Result<(), SandboxError> {
     static HELP: OnceLock<Option<String>> = OnceLock::new();
     static VERSION: OnceLock<Option<String>> = OnceLock::new();
     let Some(help) = launcher_output("--help", &HELP) else {
         return Ok(());
     };
-    match missing_option(command, help) {
+    match missing_option(command, hidden, help) {
         Some((option, since)) => Err(SandboxError::Outdated {
             version: launcher_output("--version", &VERSION)
                 .unwrap_or("an unknown version")
@@ -162,25 +164,72 @@ fn require_options(command: &Command) -> Result<(), SandboxError> {
     }
 }
 
-/// The first of [NEWER_OPTIONS] among the Bubblewrap arguments of `command`
-/// that `help` does not list. A command such as `prlimit … -- bwrap …`
-/// starts Bubblewrap through another program; its arguments start after
-/// [LAUNCHER]. They end at the `--` before the sandboxed command.
-fn missing_option(command: &Command, help: &str) -> Option<(&'static str, &'static str)> {
+/// How many operands a Bubblewrap option takes, from bwrap(1) in
+/// Bubblewrap 0.11, or None for an option it doesn't have.
+fn operands(option: &str) -> Option<usize> {
+    Some(match option {
+        "--overlay" => 3,
+        "--setenv" | "--bind" | "--bind-try" | "--dev-bind" | "--dev-bind-try" | "--ro-bind"
+        | "--ro-bind-try" | "--bind-fd" | "--ro-bind-fd" | "--file" | "--bind-data"
+        | "--ro-bind-data" | "--symlink" | "--chmod" => 2,
+        "--args" | "--argv0" | "--userns" | "--userns2" | "--pidns" | "--uid" | "--gid"
+        | "--hostname" | "--chdir" | "--unsetenv" | "--lock-file" | "--sync-fd"
+        | "--remount-ro" | "--overlay-src" | "--tmp-overlay" | "--ro-overlay" | "--exec-label"
+        | "--file-label" | "--proc" | "--dev" | "--tmpfs" | "--mqueue" | "--dir" | "--seccomp"
+        | "--add-seccomp-fd" | "--block-fd" | "--userns-block-fd" | "--info-fd"
+        | "--json-status-fd" | "--cap-add" | "--cap-drop" | "--perms" | "--size" => 1,
+        "--unshare-all"
+        | "--share-net"
+        | "--unshare-user"
+        | "--unshare-user-try"
+        | "--unshare-ipc"
+        | "--unshare-pid"
+        | "--unshare-net"
+        | "--unshare-uts"
+        | "--unshare-cgroup"
+        | "--unshare-cgroup-try"
+        | "--disable-userns"
+        | "--assert-userns-disabled"
+        | "--clearenv"
+        | "--new-session"
+        | "--die-with-parent"
+        | "--as-pid-1"
+        | "--level-prefix" => 0,
+        _ => return None,
+    })
+}
+
+/// The first of [NEWER_OPTIONS] among the Bubblewrap options of `command`,
+/// or in `hidden`, that `help` does not list. A command such as
+/// `prlimit … -- bwrap …` starts Bubblewrap through another program; its
+/// arguments start after [LAUNCHER]. Each option's operands are skipped, so
+/// `--setenv FLAG --size` passes no `--size`. Options end at `--` or the
+/// sandboxed command, or at an option Bubblewrap doesn't have, whose operands
+/// can't be told apart; Bubblewrap then reports that option itself.
+fn missing_option(
+    command: &Command,
+    hidden: &[&str],
+    help: &str,
+) -> Option<(&'static str, &'static str)> {
     let mut args = command.get_args();
     if command.get_program() != OsStr::new(LAUNCHER) {
         args.by_ref().find(|arg| *arg == OsStr::new(LAUNCHER))?;
+    }
+    let mut options = hidden.to_vec();
+    while let Some(option) = args.next().and_then(OsStr::to_str) {
+        let Some(count) = operands(option) else {
+            break;
+        };
+        options.push(option);
+        args.by_ref().take(count).for_each(drop);
     }
     let listed = |option: &str| {
         help.lines()
             .any(|line| line.split_whitespace().next() == Some(option))
     };
-    args.take_while(|arg| *arg != OsStr::new("--"))
-        .filter_map(|arg| {
-            NEWER_OPTIONS
-                .iter()
-                .find(|(option, _)| arg == OsStr::new(option))
-        })
+    options
+        .into_iter()
+        .filter_map(|arg| NEWER_OPTIONS.iter().find(|(option, _)| *option == arg))
         .find(|(option, _)| !listed(option))
         .copied()
 }
@@ -238,7 +287,7 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
         .arg("--")
         .arg(builder.get_program())
         .args(builder.get_args());
-    require_options(&sandbox)?;
+    require_options(&sandbox, &[])?;
     Ok(sandbox)
 }
 
@@ -269,7 +318,7 @@ pub(crate) fn program_command(
     sandbox
         .args(["--remount-ro", "/", "--chdir", "/tmp", "--"])
         .arg(executable);
-    require_options(&sandbox)?;
+    require_options(&sandbox, &[])?;
     Ok(sandbox)
 }
 
@@ -399,7 +448,7 @@ pub(crate) fn go_vendor_command(
             },
         ])
         .map_err(io::Error::other)?;
-    require_options(&sandbox)?;
+    require_options(&sandbox, &[])?;
     Ok((
         sandbox,
         GoVendorMount {
@@ -497,7 +546,7 @@ impl StorePlan {
         self.mount_inputs(&mut sandbox);
         sandbox.arg("--bind").arg(build).arg("/build");
         let command = self.command(sandbox, etc);
-        require_options(&command)?;
+        require_options(&command, &[])?;
         Ok(command)
     }
 
@@ -514,6 +563,7 @@ impl StorePlan {
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
         self.mount_inputs(&mut sandbox);
         let mut mappings = Vec::new();
+        let mut hidden: &[&str] = &[];
         if let Some(code) = hook {
             // Hook and library mounts are mutually exclusive.
             mappings.push(dev_file(4, code.as_bytes(), true)?);
@@ -547,7 +597,9 @@ impl StorePlan {
                 lower = Some(snapshot::overlay(source, &mut sandbox)?);
             }
             Some(Workspace::Snapshot(source)) => {
-                snapshot::mount(source, self.build_files.len(), &mut sandbox, &mut mappings)?;
+                if snapshot::mount(source, self.build_files.len(), &mut sandbox, &mut mappings)? {
+                    hidden = &["--perms"];
+                }
             }
             None => {}
         }
@@ -555,7 +607,7 @@ impl StorePlan {
             sandbox.fd_mappings(mappings).map_err(io::Error::other)?;
         }
         let command = self.command(sandbox, etc);
-        require_options(&command)?;
+        require_options(&command, hidden)?;
         Ok((command, lower))
     }
 
@@ -885,10 +937,10 @@ mod tests {
         // Ubuntu 22.04 ships 0.6.1, without --size or --disable-userns.
         let old = help_without(&["--size", "--disable-userns", "--ro-bind-fd"]);
         assert_eq!(
-            missing_option(&vendor, &old),
+            missing_option(&vendor, &[], &old),
             Some(("--disable-userns", "0.8.0"))
         );
-        assert_eq!(missing_option(&vendor, &help_without(&[])), None);
+        assert_eq!(missing_option(&vendor, &[], &help_without(&[])), None);
         // Ubuntu 24.04 ships 0.9.0, without overlays.
         let noble = help_without(&["--ro-bind-fd", "--overlay-src", "--tmp-overlay"]);
         let mut shell = sandbox_command();
@@ -901,20 +953,35 @@ mod tests {
             "true",
         ]);
         assert_eq!(
-            missing_option(&shell, &noble),
+            missing_option(&shell, &[], &noble),
             Some(("--overlay-src", "0.11.0"))
         );
         // Arguments of the sandboxed command don't count.
         let mut build = sandbox_command();
         build.args(["--", "/bin/sh", "--overlay-src"]);
-        assert_eq!(missing_option(&build, &noble), None);
+        assert_eq!(missing_option(&build, &[], &noble), None);
+        // Nor do operands: a derivation may set FLAG to "--size".
+        let mut env = sandbox_command();
+        env.args(["--setenv", "FLAG", "--size", "--chdir", "--overlay-src"])
+            .args(["--", "true"]);
+        assert_eq!(missing_option(&env, &[], &old), None);
+        // Options passed through --args count once the caller names them.
+        // Bubblewrap 0.4.0, in Ubuntu 20.04, lacks --perms.
+        let focal = help_without(&["--perms", "--clearenv", "--size", "--disable-userns"]);
+        let mut snapshot = Command::new(LAUNCHER);
+        snapshot.args(["--args", "3", "--", "true"]);
+        assert_eq!(missing_option(&snapshot, &[], &focal), None);
+        assert_eq!(
+            missing_option(&snapshot, &["--perms"], &focal),
+            Some(("--perms", "0.5.0"))
+        );
         // Neither does a program that never starts Bubblewrap.
         let mut other = Command::new("/usr/bin/env");
         other.arg("--size");
-        assert_eq!(missing_option(&other, &old), None);
+        assert_eq!(missing_option(&other, &[], &old), None);
         // A description that mentions an option doesn't list it.
         assert_eq!(
-            missing_option(&shell, "    --tmpfs DEST   see --overlay-src\n"),
+            missing_option(&shell, &[], "    --tmpfs DEST   see --overlay-src\n"),
             Some(("--overlay-src", "0.11.0"))
         );
         let error = SandboxError::Outdated {
