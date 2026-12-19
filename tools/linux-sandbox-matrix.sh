@@ -142,7 +142,10 @@ TOML
 # MATRIX_IMAGE, which may be a digest reference.
 run_id=$(date +%s)-$$
 image_tag=mise-pkg-matrix-run:$run_id
+# Engines this run built its image with, and those it may have left one
+# in, which cleanup covers even if the build failed partway.
 built_images=""
+image_engines=""
 created_volumes=""
 
 # Remove this run's volumes and images on any exit. The base image stays.
@@ -151,7 +154,7 @@ cleanup() {
 	for item in $created_volumes; do
 		"${item%%/*}" volume rm -f "${item#*/}" >/dev/null 2>&1
 	done
-	for item in $built_images; do
+	for item in $image_engines; do
 		"$item" rmi -f "$image_tag" >/dev/null 2>&1
 	done
 	rm -rf "$work/image"
@@ -171,9 +174,10 @@ build_image() {
 	cp "$mise_bin" "$context/mise"
 	printf 'FROM %s\nRUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap ca-certificates git && rm -rf /var/lib/apt/lists/*\nCOPY mise /opt/mise-bin/mise\n' \
 		"$image" >"$context/Dockerfile"
-	built_images+=" $1"
+	image_engines+=" $1"
 	"$1" build -q -t "$image_tag" "$context" >/dev/null || return 1
 	rm -rf "$context"
+	built_images+=" $1"
 }
 
 # Container rows keep their homes, stores and fixture in a named volume at
