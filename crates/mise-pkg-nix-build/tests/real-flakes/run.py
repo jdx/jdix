@@ -1264,11 +1264,18 @@ def smoke(offline, row, args=("--version",)):
         store_path = runs[-1]["package_store_path"]
         program = str(package) + program[len(store_path):] if program.startswith(store_path) else None
     if not program and package and (package / "bin").is_dir():
-        programs = sorted(p for p in (package / "bin").iterdir() if os.access(p, os.X_OK))
         name = row.get("mainProgram")
-        # As `nix run`: a declared program or nothing, else a lone executable.
-        chosen = [p for p in programs if p.name == name] if name else (programs if len(programs) == 1 else [])
-        program = str(chosen[0]) if chosen else None
+        if name:
+            # As `nix run`: a declared program is a path under bin, nested
+            # or not, as on the Nix side; it must stay in the prefix.
+            declared = package / "bin" / name
+            real = Path(os.path.realpath(declared))
+            inside = real.is_relative_to(Path(os.path.realpath(package.parent)))
+            program = str(declared) if inside and real.is_file() and os.access(real, os.X_OK) else None
+        else:
+            # Else a lone executable.
+            programs = sorted(p for p in (package / "bin").iterdir() if os.access(p, os.X_OK))
+            program = str(programs[0]) if len(programs) == 1 else None
     if not program:
         return {"status": "no-program"}
     prefix = package.parent
