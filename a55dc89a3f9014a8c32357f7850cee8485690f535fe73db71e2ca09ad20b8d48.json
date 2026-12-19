@@ -1,1 +1,1 @@
-{"key": "a55dc89a3f9014a8c32357f7850cee8485690f535fe73db71e2ca09ad20b8d48", "reserved": 4, "confirmed": "{\"sequence\":3,\"snapshot_sha256\":\"2b9f7818463234baec5d1a2c8830a2b67495a3ffd602bf18b6f1c58325d25591\"}", "pending": null}
+{"key": "a55dc89a3f9014a8c32357f7850cee8485690f535fe73db71e2ca09ad20b8d48", "reserved": 4, "confirmed": "{\"sequence\":3,\"snapshot_sha256\":\"2b9f7818463234baec5d1a2c8830a2b67495a3ffd602bf18b6f1c58325d25591\"}", "pending": ["{\"sequence\":4,\"snapshot_sha256\":\"379bd79954dc50c97e3af19aa5f59bc48c136dc0704a5c475cf5ab95d819bd10\"}"]}
