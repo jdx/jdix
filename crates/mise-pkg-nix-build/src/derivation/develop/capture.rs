@@ -314,7 +314,11 @@ impl DevShellEnv {
     }
 }
 
-fn split(stdout: &[u8]) -> Result<(Vec<(String, Option<String>)>, String), BuildError> {
+/// A variable and its value, or no value for `passAsFile` contents that
+/// hold a NUL.
+type Record = (String, Option<String>);
+
+fn split(stdout: &[u8]) -> Result<(Vec<Record>, String), BuildError> {
     match records(stdout)? {
         (records, Some(functions)) => Ok((records, functions)),
         (_, None) => Err(malformed()),
@@ -332,7 +336,7 @@ fn text(bytes: &[u8]) -> Result<String, BuildError> {
 
 /// Exported variables in order, and the functions if the stream has them.
 /// A variable has no value when its `passAsFile` contents hold a NUL.
-pub(super) type Records = (Vec<(String, Option<String>)>, Option<String>);
+pub(super) type Records = (Vec<Record>, Option<String>);
 
 /// Parse `E` and `D` records up to the end, or up to an `F` and its
 /// NUL-terminated functions.
