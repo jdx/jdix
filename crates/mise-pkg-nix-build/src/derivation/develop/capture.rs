@@ -1,0 +1,302 @@
+//! The environment a development shell's stdenv setup leaves behind,
+//! captured once in the sandbox and kept as data.
+
+use crate::BuildError;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::process::Output;
+
+/// Run after setup instead of a command. Lists every exported scalar
+/// variable and then the shell functions on stdout, NUL-separated, using only
+/// Bash builtins. Bash values cannot contain NUL. Names start with a letter
+/// or underscore, so these 53 prefixes enumerate them all without `eval`.
+pub(super) const CAPTURE: &str = r#"
+trap - EXIT
+set +eu
+for mise_dev_name in \
+    "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}" "${!H@}" \
+    "${!I@}" "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}" "${!O@}" "${!P@}" \
+    "${!Q@}" "${!R@}" "${!S@}" "${!T@}" "${!U@}" "${!V@}" "${!W@}" "${!X@}" \
+    "${!Y@}" "${!Z@}" "${!a@}" "${!b@}" "${!c@}" "${!d@}" "${!e@}" "${!f@}" \
+    "${!g@}" "${!h@}" "${!i@}" "${!j@}" "${!k@}" "${!l@}" "${!m@}" "${!n@}" \
+    "${!o@}" "${!p@}" "${!q@}" "${!r@}" "${!s@}" "${!t@}" "${!u@}" "${!v@}" \
+    "${!w@}" "${!x@}" "${!y@}" "${!z@}" "${!_@}"; do
+    # Bash 4.4 reports attributes directly. Older Bash, such as macOS's
+    # /bin/bash in tests, needs one declare per variable.
+    if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then
+        mise_dev_attrs=${!mise_dev_name@a}
+    else
+        mise_dev_attrs=$(builtin declare -p "$mise_dev_name" 2>/dev/null)
+        mise_dev_attrs=${mise_dev_attrs#declare -}
+        mise_dev_attrs=${mise_dev_attrs%% *}
+    fi
+    [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aA]* ]] || continue
+    builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || exit 125
+done
+builtin printf 'F' || exit 125
+builtin declare -f || exit 125
+builtin printf '\0' || exit 125
+exit 0
+"#;
+
+/// Host identity, the sandbox's private directories and setup's own
+/// control variables. None of them describes the shell's inputs.
+const SANDBOX_ONLY: [&str; 21] = [
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "TZ",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TEMPDIR",
+    "NIX_BUILD_TOP",
+    "NIX_LOG_FD",
+    "IN_NIX_SHELL",
+    "shellHook",
+    "_",
+    // The shell's own outputs only exist in the sandbox's build directory.
+    "out",
+    "outputs",
+    "builder",
+];
+
+/// stdenv points TLS at a file that does not exist, so a pure build cannot
+/// reach the network by accident. That must not leak into a host shell.
+const NO_CERT_FILE: &str = "/no-cert-file.crt";
+
+/// The environment that stdenv setup produced for a development shell, as
+/// data. It never contains code that runs by itself: [Self::functions] is
+/// Bash source to load only into an interactive Bash on request, and
+/// [Self::hook] is the derivation's `shellHook`, to run only when asked.
+///
+/// Variables are the exported scalar variables after setup, minus host
+/// identity, the sandbox's private directories and the shell's own outputs.
+/// Store paths appear as the sandbox saw them: the original store paths on
+/// Linux, the reused relocated inputs on macOS.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DevShellEnv {
+    pub variables: BTreeMap<String, String>,
+    pub functions: String,
+    pub hook: Option<String>,
+    /// Variables left out because they name the sandbox's private build
+    /// directory or are setup's control variables. Callers may report them.
+    pub dropped: Vec<String>,
+}
+
+impl DevShellEnv {
+    /// Identify this capture, for cache keys and change detection.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"mise-pkg-dev-shell-env-v1\0");
+        // serde_json writes the maps in their sorted order.
+        hasher.update(serde_json::to_vec(self).expect("serializable capture"));
+        hasher.finalize().into()
+    }
+
+    /// Parse the output of [CAPTURE]. `private` is the sandbox's build
+    /// directory as the shell saw it: a value naming it is dropped.
+    pub(super) fn parse(
+        output: Output,
+        hook: Option<&str>,
+        private: &str,
+    ) -> Result<Self, BuildError> {
+        if !output.status.success() {
+            // Setup's output is the user's own project; keep only its end.
+            let tail = String::from_utf8_lossy(&output.stderr);
+            let tail = tail
+                .char_indices()
+                .rev()
+                .nth(4095)
+                .map_or(&*tail, |(at, _)| &tail[at..]);
+            return Err(BuildError::Invalid(format!(
+                "development shell setup failed ({}): {}",
+                output.status,
+                tail.trim_end()
+            )));
+        }
+        let (records, functions) = split(&output.stdout)?;
+        let mut variables = BTreeMap::new();
+        let mut dropped = Vec::new();
+        for (name, value) in records {
+            let sandbox_only = SANDBOX_ONLY.contains(&name.as_str())
+                || (matches!(name.as_str(), "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE")
+                    && value == NO_CERT_FILE)
+                || mentions(&value, private);
+            if sandbox_only {
+                dropped.push(name);
+            } else {
+                variables.insert(name, value);
+            }
+        }
+        Ok(Self {
+            variables,
+            functions,
+            hook: hook.map(str::to_owned),
+            dropped,
+        })
+    }
+}
+
+fn split(stdout: &[u8]) -> Result<(Vec<(String, String)>, String), BuildError> {
+    let malformed = || BuildError::Invalid("malformed development shell capture".into());
+    let text = |bytes: &[u8]| {
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| BuildError::Unsupported("non-UTF-8 development shell environment".into()))
+    };
+    let mut records = Vec::new();
+    let mut rest = stdout;
+    loop {
+        match rest.split_first() {
+            Some((b'E', tail)) => {
+                let mut fields = tail.splitn(3, |&b| b == 0);
+                let name = fields.next().ok_or_else(malformed)?;
+                let value = fields.next().ok_or_else(malformed)?;
+                rest = fields.next().ok_or_else(malformed)?;
+                records.push((text(name)?, text(value)?));
+            }
+            Some((b'F', tail)) => {
+                let functions = tail.strip_suffix(b"\0").ok_or_else(malformed)?;
+                if functions.contains(&0) {
+                    return Err(malformed());
+                }
+                return Ok((records, text(functions)?));
+            }
+            _ => return Err(malformed()),
+        }
+    }
+}
+
+/// Whether a value names `private` as a path, alone or in a list. Tokens
+/// are split on list and flag separators, and a leading compiler flag such
+/// as `-I` before an absolute path is ignored.
+fn mentions(value: &str, private: &str) -> bool {
+    value
+        .split([':', ';', ',', '=', ' ', '\t', '\n'])
+        .map(|token| {
+            let flag = token
+                .strip_prefix('-')
+                .map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_alphabetic()));
+            match flag {
+                Some(path) if path.starts_with('/') => path,
+                _ => token,
+            }
+        })
+        .any(|token| {
+            token
+                .strip_prefix(private)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    fn output(stdout: &[u8]) -> Output {
+        Output {
+            status: ExitStatus::from_raw(0),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parses_variables_and_functions_and_drops_sandbox_values() {
+        let stdout = b"EPATH\0/nix/store/a-tool/bin:/nix/store/b/bin\0\
+            EHOME\0/build\0\
+            Eout\0/build/out\0\
+            ESSL_CERT_FILE\0/no-cert-file.crt\0\
+            ENIX_SSL_CERT_FILE\0/etc/ssl/certs/ca.pem\0\
+            ENIX_CFLAGS_COMPILE\0 -isystem /nix/store/c/include\0\
+            ELEAK\0-I/build/include\0\
+            EMULTI\0line one\nline two=x\0\
+            EEMPTY\0\0\
+            Fgenphase () \n{ \n    echo hi\n}\n\0";
+        let env = DevShellEnv::parse(output(stdout), Some("echo hook"), "/build").unwrap();
+        assert_eq!(
+            env.variables.keys().collect::<Vec<_>>(),
+            [
+                "EMPTY",
+                "MULTI",
+                "NIX_CFLAGS_COMPILE",
+                "NIX_SSL_CERT_FILE",
+                "PATH"
+            ]
+        );
+        assert_eq!(env.variables["MULTI"], "line one\nline two=x");
+        assert_eq!(env.variables["EMPTY"], "");
+        assert_eq!(env.dropped, ["HOME", "out", "SSL_CERT_FILE", "LEAK"]);
+        assert!(env.functions.starts_with("genphase ()"));
+        assert_eq!(env.hook.as_deref(), Some("echo hook"));
+        let again = DevShellEnv::parse(output(stdout), Some("echo hook"), "/build").unwrap();
+        assert_eq!(env.digest(), again.digest());
+        let other = DevShellEnv::parse(output(stdout), None, "/build").unwrap();
+        assert_ne!(env.digest(), other.digest());
+    }
+
+    #[test]
+    fn mentions_only_whole_paths_under_the_private_directory() {
+        for value in [
+            "/build",
+            "/build/out",
+            "/a:/build/x",
+            "-L/build/lib",
+            "-isystem /build/include",
+            "--prefix=/build/out",
+        ] {
+            assert!(mentions(value, "/build"), "{value}");
+        }
+        for value in [
+            "/nix/store/x-foo/build/bin",
+            "/builder",
+            "/build-x",
+            "relative/build",
+            "-I/nix/store/x/build",
+        ] {
+            assert!(!mentions(value, "/build"), "{value}");
+        }
+        assert!(mentions(
+            "/private/tmp/m/.dabcd/b/work/out",
+            "/private/tmp/m/.dabcd"
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_or_failed_captures() {
+        for stdout in [
+            &b""[..],
+            b"Ename\0value",
+            b"Ename\0value\0",
+            b"X\0",
+            b"Ffunctions",
+            b"Fa\0b\0",
+        ] {
+            assert!(
+                DevShellEnv::parse(output(stdout), None, "/build").is_err(),
+                "{stdout:?}"
+            );
+        }
+        assert!(matches!(
+            DevShellEnv::parse(output(b"Ebad\0\xff\0F\0"), None, "/build"),
+            Err(BuildError::Unsupported(_))
+        ));
+        let failed = Output {
+            status: ExitStatus::from_raw(3 << 8),
+            stdout: Vec::new(),
+            stderr: b"setup: missing input\n".to_vec(),
+        };
+        let message = DevShellEnv::parse(failed, None, "/build")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("setup: missing input"), "{message}");
+    }
+}
