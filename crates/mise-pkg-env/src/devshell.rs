@@ -22,6 +22,11 @@ pub struct DevShellLayer<'a> {
     pub hook_variables: Option<&'a BTreeMap<String, String>>,
     /// Entries a recorded shell hook prepended to `PATH`.
     pub hook_path_prepend: Option<&'a str>,
+    /// Entries a recorded shell hook removed from `PATH`. They are removed
+    /// from the shell's own entries only, such as stdenv's `/path-not-set`
+    /// that numtide's devshell removes. Removing an inherited entry is not
+    /// replayed, and `PATH` is then reported in [DevShellOverrides::dropped].
+    pub hook_path_remove: Option<&'a str>,
     /// For a consumer that applies the shell as data only (activation,
     /// `mise shell`, `mise env`, a command without the hook): which
     /// variables it may apply. Code-bearing ones are always left out (see
@@ -43,8 +48,8 @@ pub struct DevShellOverrides {
 /// does for packages. Apply [crate::activation] afterwards with the result
 /// merged into the inherited map, so package directories come first.
 ///
-/// [PREPENDED] variables put the shell's entries, then the hook's `PATH`
-/// entries ahead of them, before the inherited entries, keeping the first
+/// [PREPENDED] variables put the shell's entries, less those the hook
+/// removed, then the hook's `PATH` entries ahead of them, before the inherited entries, keeping the first
 /// occurrence. Empty entries are dropped: they would mean the working
 /// directory. Every other variable replaces the inherited value.
 pub fn dev_shell_layer(
@@ -86,10 +91,22 @@ pub fn dev_shell_layer(
         if (hook.is_none() && shell.is_none()) || !allowed(name) {
             continue;
         }
-        let ours = [hook, shell]
-            .into_iter()
+        let removed: Vec<PathBuf> = (name == "PATH")
+            .then_some(layer.hook_path_remove)
             .flatten()
-            .flat_map(|value| env::split_paths(OsStr::new(value)).collect::<Vec<_>>());
+            .map(|value| env::split_paths(OsStr::new(value)).collect())
+            .unwrap_or_default();
+        let shell: Vec<PathBuf> = shell
+            .map(|value| env::split_paths(OsStr::new(value)).collect())
+            .unwrap_or_default();
+        if removed.iter().any(|entry| !shell.contains(entry)) {
+            dropped.push(name.to_owned());
+        }
+        let ours = hook
+            .map(|value| env::split_paths(OsStr::new(value)).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(shell.into_iter().filter(|entry| !removed.contains(entry)));
         let theirs = inherited
             .get(OsStr::new(name))
             .into_iter()
@@ -142,6 +159,7 @@ mod tests {
             variables: &variables,
             hook_variables: None,
             hook_path_prepend: None,
+            hook_path_remove: None,
             policy: None,
         };
         let overrides = dev_shell_layer(layer, &inherited).unwrap().variables;
@@ -164,6 +182,7 @@ mod tests {
             variables: &variables,
             hook_variables: Some(&hook),
             hook_path_prepend: Some("/proj/bin"),
+            hook_path_remove: None,
             policy: None,
         };
         let overrides = dev_shell_layer(layer, &os(&[("PATH", "/bin")]))
@@ -178,6 +197,7 @@ mod tests {
             variables: &empty,
             hook_variables: None,
             hook_path_prepend: Some("/proj/bin"),
+            hook_path_remove: None,
             policy: None,
         };
         let overrides = dev_shell_layer(layer, &os(&[("PATH", "/bin")]))
@@ -193,6 +213,7 @@ mod tests {
             variables: &variables,
             hook_variables: None,
             hook_path_prepend: None,
+            hook_path_remove: None,
             policy: None,
         };
         let mut env = os(&[("PATH", "/bin")]);
@@ -209,6 +230,32 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_hook_removes_only_the_shells_own_path_entries() {
+        let variables = map(&[("PATH", "/path-not-set:/s/bash/bin")]);
+        let layer = |remove| DevShellLayer {
+            variables: &variables,
+            hook_variables: None,
+            hook_path_prepend: Some("/ds/bin"),
+            hook_path_remove: Some(remove),
+            policy: None,
+        };
+        let inherited = os(&[("PATH", "/usr/bin:/bin")]);
+        let devshell = dev_shell_layer(layer("/path-not-set:/s/bash/bin"), &inherited).unwrap();
+        assert_eq!(
+            devshell.variables[OsStr::new("PATH")],
+            "/ds/bin:/usr/bin:/bin"
+        );
+        assert!(devshell.dropped.is_empty());
+        let inherited_removal =
+            dev_shell_layer(layer("/path-not-set:/usr/bin"), &inherited).unwrap();
+        assert_eq!(
+            inherited_removal.variables[OsStr::new("PATH")],
+            "/ds/bin:/s/bash/bin:/usr/bin:/bin"
+        );
+        assert_eq!(inherited_removal.dropped, ["PATH"]);
+    }
+
+    #[test]
     fn data_only_consumers_leave_out_code_bearing_variables() {
         let variables = map(&[
             ("PATH", "/s/bin"),
@@ -221,6 +268,7 @@ mod tests {
             variables: &variables,
             hook_variables: Some(&hook),
             hook_path_prepend: None,
+            hook_path_remove: None,
             policy,
         };
         let inherited = os(&[("PATH", "/bin")]);
@@ -257,6 +305,7 @@ mod tests {
                 variables: &variables,
                 hook_variables: None,
                 hook_path_prepend: None,
+                hook_path_remove: None,
                 policy: None,
             };
             assert!(
