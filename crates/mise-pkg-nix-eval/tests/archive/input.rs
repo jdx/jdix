@@ -154,12 +154,23 @@ fn rebuilt_archive_root_matches_the_source_without_granting_access() {
         "builtins.path { path = p; }",
         r#""${p}""#,
         r#"import (p + "/sub")"#,
-        r#"toString (root + "/etc")"#,
-        r#"toString (root + "/nix/store/unverified")"#,
-        r#"toString (root + (toString ./. + "/sub"))"#,
-        r#"toString (root + (toString ./. + "/../"))"#,
         r#"toString (root + "${./.}")"#,
+        r#"builtins.readFile (root + "/etc/passwd")"#,
+        r#"builtins.readFile (root + (toString ./. + "/sub/default.nix"))"#,
+        r#"import (root + (toString ./. + "/sub"))"#,
+        r#"builtins.readDir (root + (toString ./. + "/../"))"#,
     ] {
         assert!(eval(expr).is_err(), "{expr}");
     }
+    // Any other text joins lexically, as in Nix 2.36, into an inert path.
+    assert_eq!(
+        eval(
+            r#"toString (root + "/etc") == "/etc"
+            && toString (root + "/nix/store/unverified") == "/nix/store/unverified"
+            && toString (root + (toString ./. + "/sub")) == toString ./sub
+            && toString (root + (toString ./. + "/../")) == "/nix/store"
+            && builtins.isPath (root + "/etc")"#
+        ),
+        Ok(Value::Bool(true))
+    );
 }

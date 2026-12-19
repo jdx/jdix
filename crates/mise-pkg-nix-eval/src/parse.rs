@@ -7,6 +7,8 @@ pub(crate) use validate::validate;
 mod position;
 pub(crate) use position::Position;
 mod strings;
+#[cfg(feature = "verified-sources")]
+pub(crate) use strings::canonical_absolute;
 
 use self::lexer::{Token, identifier, tokenize};
 use crate::bundle::{Origin, SourcePath};
@@ -233,6 +235,10 @@ pub(crate) enum Expr {
     Var(String, Cell<Option<LexicalSlot>>),
     Path(Rc<SourcePath>),
     FilesystemRoot,
+    // An absolute path literal other than /., canonical as Nix stores it.
+    // Inert: it names no source tree and grants no filesystem access.
+    #[cfg(feature = "verified-sources")]
+    AbsolutePath(Rc<str>),
     BlockedPath,
     InterpolatedPath(Vec<Expr>),
     FetchUrlPath,

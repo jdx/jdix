@@ -68,6 +68,15 @@ impl<'a> Eval<'a> {
                 Expr::FilesystemRoot if self.archive_mode() => {
                     Ok(Head::LexicalPath("/".into(), None))
                 }
+                // Nix reads an absolute literal only when a builtin or an
+                // interpolation uses it, which pure evaluation forbids
+                // outside the store. Text and path arithmetic remain.
+                #[cfg(feature = "verified-sources")]
+                Expr::AbsolutePath(path) if self.archive_mode() => {
+                    Ok(Head::LexicalPath(path.clone(), None))
+                }
+                #[cfg(feature = "verified-sources")]
+                Expr::AbsolutePath(_) => Err(Error::InvalidSourcePath),
                 Expr::FilesystemRoot
                 | Expr::BlockedPath
                 | Expr::InterpolatedPath(_)

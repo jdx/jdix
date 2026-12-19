@@ -142,6 +142,8 @@ fn visit<'a>(
         | Expr::BlockedPath
         | Expr::FetchUrlPath
         | Expr::LookupPath(_) => {}
+        #[cfg(feature = "verified-sources")]
+        Expr::AbsolutePath(_) => {}
     }
     Ok(())
 }

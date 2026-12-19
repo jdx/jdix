@@ -138,9 +138,15 @@ fn filename_addition_preserves_the_verified_tree_and_path_type() {
     ] {
         assert_eq!(eval(expr), Err(Error::InvalidSourcePath), "{expr}");
     }
+    // As in Nix 2.36, extending a name past 255 bytes gives a path that no
+    // file can have: it stays lexical, and reading it fails.
     let suffix = "x".repeat(255);
     assert_eq!(
-        eval(&format!(r#"toString (./v + "{suffix}")"#)),
-        Err(Error::InvalidSourcePath)
+        eval(&format!(
+            r#"builtins.isPath (./v + "{suffix}")
+            && toString (./v + "{suffix}") == toString ./. + "/v{suffix}""#
+        )),
+        Ok(Value::Bool(true))
     );
+    assert!(eval(&format!(r#"builtins.readFile (./v + "{suffix}")"#)).is_err());
 }
