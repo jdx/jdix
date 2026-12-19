@@ -93,6 +93,7 @@ Rootless relocation is the default. A user who wants zero-relocation performance
 - `ClosurePlan::execute_in_system_store_trusted`, `LocalPackage::in_system_store`, and (on macOS) `DevShellPlan::run_in_system_store_trusted` operate directly against `/nix/store`.
 - On Linux, `ClosurePlan::without_sandbox` builds without any sandbox, straight into the system store, for a container or machine that is itself the isolation, such as Docker with its default profiles, where no user namespace can be created. It is never automatic, every build prints a warning, and a private store refuses it. See [Build without a sandbox](crates/mise-pkg-nix-build/README.md#build-without-a-sandbox-on-linux).
 - `mise_pkg_store::system::SystemStore::open` verifies ownership, mode `0700`, and the `/nix/.mise-pkg-store` user marker, and refuses any sign of an existing Nix installation (`/nix/var/nix/db`, daemon socket, or `nix-daemon` service).
+- `SystemStore::claim` reserves a store path for a build that writes its output in place. While the claim lasts, every install and import refuses that path and GC refuses to plan; the next claim cleans up after a holder that crashed. Every writer to the store must honor claims, and the holder must keep its builder from outliving it (for example by passing it a duplicate of `Claim::as_fd()`). See `crates/mise-pkg-store/src/store/claim.rs` for the protocol and crash recovery.
 
 One-time setup inspects the host and builds an explicit plan of `sudo` commands (no shell) that the caller displays and confirms before running:
 
@@ -103,7 +104,7 @@ mise-pkg store system status
 mise-pkg store system teardown          # remove the store and undo setup
 ```
 
-On Linux, setup creates `/nix`, the user marker, `/nix/store`, and its fingerprint state directory `/nix/.mise-pkg-state-store` (`0700`). On macOS, setup adds a case-sensitive APFS volume (`mise-pkg-nix`) mounted at `/nix` via `/etc/synthetic.conf` and `/etc/fstab` with Spotlight disabled (also creating `/nix/store` and `/nix/.mise-pkg-state-store`); when FileVault is enabled, setup creates the volume encrypted with a random 256-bit passphrase stored in `/Library/Keychains/System.keychain` (scoped to `diskutil` and `security`) and installs the `dev.jdx.mise-pkg.nix-volume` LaunchDaemon to unlock it at boot. Teardown reverses only what setup attributed to itself.
+On Linux, setup creates `/nix`, the user marker, `/nix/store`, and its state directory `/nix/.mise-pkg-state-store` (for fingerprints and claims, `0700`). On macOS, setup adds a case-sensitive APFS volume (`mise-pkg-nix`) mounted at `/nix` via `/etc/synthetic.conf` and `/etc/fstab` with Spotlight disabled (also creating `/nix/store` and `/nix/.mise-pkg-state-store`); when FileVault is enabled, setup creates the volume encrypted with a random 256-bit passphrase stored in `/Library/Keychains/System.keychain` (scoped to `diskutil` and `security`) and installs the `dev.jdx.mise-pkg.nix-volume` LaunchDaemon to unlock it at boot. Teardown reverses only what setup attributed to itself.
 
 ### Multi-provider package groups & signed catalog
 

@@ -2,6 +2,7 @@
 use super::*;
 use crate::gc::{Inventory, Registry};
 use crate::store::{StoreLock, open_private};
+use std::fs::File;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -258,4 +259,144 @@ fn a_claim_takes_only_a_store_path() {
         assert!(store.claim(path).is_err(), "{path}");
     }
     assert!(!claims(root.path()).join("x").exists());
+}
+
+#[test]
+fn gc_candidates_refuse_a_claimed_name_without_a_proof() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let registry = Registry::initialize(&store.path()).unwrap();
+    let client =
+        crate::Client::new("cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=")
+            .unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    let error = registry
+        .with_candidates(&client, 1, 0, || Ok(vec![]), |_, _| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    assert!(claim.path().join("lib/sealed/half").exists());
+}
+
+#[test]
+fn a_file_beside_a_private_store_is_no_claim() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    fs::write(temp.path().join(".mise-pkg-state-store"), "unrelated").unwrap();
+    let archive = output_nar("#!/bin/sh\n");
+    let expected = (archive.len() as u64, hash(&archive));
+    for _ in 0..2 {
+        crate::store::import_verbatim(
+            &store,
+            || Ok(()),
+            BUILT,
+            (expected.0, &expected.1),
+            &archive[..],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_claim_covers_every_ascii_case_of_its_name() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let upper = "/nix/store/00000000000000000000000000000000-BUILT";
+    let claim = store.claim(BUILT).unwrap();
+    let error = store.claim(upper).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    let archive = output_nar("#!/bin/sh\n");
+    let error = store
+        .import_nar(upper, archive.len() as u64, &hash(&archive), &archive[..])
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    claim.release().unwrap();
+    store
+        .import_nar(upper, archive.len() as u64, &hash(&archive), &archive[..])
+        .unwrap();
+}
+
+#[test]
+fn a_stale_claim_that_cannot_be_finished_blocks_only_its_name() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    sweep(&store);
+    fs::write(marker(root.path()), CONFIRMED).unwrap();
+    // A tree deeper than a sweep walks, made level by level, since its
+    // path is longer than macOS allows.
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    fs::create_dir(store.path().join(name())).unwrap();
+    let mut dir = File::open(store.path().join(name())).unwrap();
+    for _ in 0..1030 {
+        mkdirat(&dir, "a", Mode::RWXU).unwrap();
+        dir = File::from(
+            openat(&dir, "a", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap(),
+        );
+    }
+    // Claims on other names go ahead.
+    sweep(&store);
+    let error = store.claim(BUILT).unwrap_err();
+    assert!(error.to_string().contains("cannot be finished"), "{error}");
+    let error = import(&store).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    assert_eq!(fs::read_to_string(marker(root.path())).unwrap(), CONFIRMED);
+}
+
+#[test]
+fn an_old_claim_never_touches_a_store_set_up_again() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    // Teardown removes the store and its state; setup makes them again.
+    for dir in ["nix/store", "nix/.mise-pkg-state-store"] {
+        fs::remove_dir_all(root.path().join(dir)).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.path().join(dir))
+            .unwrap();
+    }
+    let store = SystemStore::open_in(root.path()).unwrap();
+    import(&store).unwrap();
+    claim.release().unwrap();
+    intact(&store);
+}
+
+#[test]
+fn setup_creates_the_state_directory_the_store_uses() {
+    assert_eq!(
+        crate::store::state_directory(Path::new(STORE)).unwrap(),
+        Path::new(STATE)
+    );
+}
+
+#[test]
+fn gc_refuses_a_claimed_name_even_when_the_inventory_names_it() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let registry = Registry::initialize(&store.path()).unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    let object = crate::Object {
+        store_path: BUILT.to_owned(),
+        nar_hash: format!("sha256:{:052}", 1),
+        nar_size: 1,
+        references: vec![],
+        url: format!("nar/{:052}.nar", 1),
+        compression: crate::Compression::None,
+        file_hash: format!("sha256:{:052}", 1),
+        file_size: 1,
+    };
+    let entries = [crate::gc::Entry {
+        object: &object,
+        unreferenced_since: Some(0),
+    }];
+    let inventory = Inventory {
+        complete: true,
+        entries: &entries,
+        roots: &[],
+    };
+    let error = registry.plan(&inventory, 1, 0).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    assert!(claim.path().join("lib/sealed/half").exists());
 }

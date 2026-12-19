@@ -131,6 +131,7 @@ impl Observation<'_> {
         store::open_private(&registry)?;
         let directory = registry.join(DIRECTORY);
         let mut objects = Vec::new();
+        let claimed = store::Claimed::read(&self.registry.store)?;
         for entry in fs::read_dir(&self.registry.store)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -141,10 +142,12 @@ impl Observation<'_> {
             if !kind.is_dir() && !kind.is_file() {
                 return Err(invalid("unexpected store object type"));
             }
+            let name = name.to_str().ok_or_else(|| invalid("invalid store name"))?;
+            // A build writing this name in place has no proof to load yet.
+            claimed.refuse(&self.registry.store, name)?;
             if objects.is_empty() {
                 store::open_private(&directory)?;
             }
-            let name = name.to_str().ok_or_else(|| invalid("invalid store name"))?;
             let path = format!("{}{name}", metadata::PREFIX);
             objects.push(authenticated(&directory, client, &path)?);
         }
