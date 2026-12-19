@@ -67,6 +67,16 @@ the same mirror (`LocalFlake::dev_shell_recorded`, no local builds) and runs
 `uname -m` in it, as `nix develop --command` would. The shell hook never
 runs and no project files are exposed. It writes `develop.json`.
 
+`run.py --develop-local` (Linux only) takes each matching dev shell through
+the same online and offline mirror runs with local builds. `before` stages its inputs from the cache alone with
+`LocalFlake::dev_shell_recorded`, as `mise flake develop` did. `cold` plans
+them with `LocalFlake::plan_dev_shell_recorded`, which builds what the cache
+lacks in the sandbox, into empty directories. It then runs
+`bash -c 'echo dev-shell-ok'` in the shell (stdenv setup, no hook or
+project files). `warm` restores the inputs offline from the receipt with
+`LocalBuildReceipt::restore_dev_shell` and runs the command again. Results go
+to `results/develop-local.json`.
+
 ## Run it
 
 Use Linux x86-64 with working Bubblewrap user namespaces, Rust and Cargo,
@@ -83,13 +93,15 @@ python3 -I $tool/run.py "$data" "$bin"           # compare, about 4 minutes
 python3 -I $tool/run.py "$data" "$bin" --fetch   # compare, fetching during evaluation
 python3 -I $tool/run.py "$data" "$bin" --ifd     # compare with IFD, into results-ifd/
 python3 -I $tool/run.py "$data" "$bin" --realize # build and run packages
+python3 -I $tool/run.py "$data" "$bin" --develop # stage dev shells, run a command
+python3 -I $tool/run.py "$data" "$bin" --develop-local # also build what the cache lacks
 python3 -I $tool/report.py "$data/results"       # Markdown tables
 python3 -I $tool/report.py "$data/results-ifd"   # the same for --ifd
 ```
 
 Files:
 
-- `tool.rs`, `realize.rs` and `develop.rs`: the native side, built by `build.sh` as the
+- `tool.rs`, `realize.rs`, `develop.rs` and `develop_local.rs`: the native side, built by `build.sh` as the
   `real-flakes` scratch binary. The entry point is not named `main.rs`, so
   Cargo does not pick it up as an integration test of this crate.
 - `run.py`: the driver for both evaluators and for `--realize`.

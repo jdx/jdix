@@ -134,6 +134,20 @@ impl BuildGraph {
         inputs: &StoreInputs,
         preferred: &BTreeSet<String>,
     ) -> Result<Self, BuildError> {
+        Self::from_json_roots(json, &[root], builds, inputs, preferred)
+    }
+
+    /// Like [Self::from_json_preferring] with several roots, as a
+    /// development shell's inputs need. Every derivation must be reachable
+    /// from one of them. [Self::order] ends with the last root unless
+    /// another root depends on it.
+    pub(crate) fn from_json_roots(
+        json: &[u8],
+        roots: &[&str],
+        builds: &Path,
+        inputs: &StoreInputs,
+        preferred: &BTreeSet<String>,
+    ) -> Result<Self, BuildError> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Unsupported(
                 "store-path graph builds require Linux Bubblewrap or macOS Seatbelt".into(),
@@ -154,7 +168,10 @@ impl BuildGraph {
             };
             drvs.insert(name, recipe);
         }
-        if !drvs.contains_key(root) {
+        if roots.is_empty() {
+            return Err(Invalid("a graph needs a root".into()));
+        }
+        if let Some(root) = roots.iter().find(|root| !drvs.contains_key(**root)) {
             return Err(Invalid(format!("unknown graph root {root}")));
         }
         // Fixed outputs with the same name and hash have the same store path,
@@ -202,10 +219,11 @@ impl BuildGraph {
                 .unwrap_or_else(|| name.to_owned())
         };
         let mut reached_aliases: BTreeSet<&str> = BTreeSet::new();
-        if let Some((alias, _)) = aliases.get_key_value(root) {
-            reached_aliases.insert(alias);
+        for root in roots {
+            if let Some((alias, _)) = aliases.get_key_value(*root) {
+                reached_aliases.insert(alias);
+            }
         }
-        let root = resolve(root);
         private_dir(builds)?;
         let pool = Pool::new(&inputs.objects)?;
         check_sandbox_paths(&inputs.sandbox_paths, &pool)?;
@@ -297,7 +315,13 @@ impl BuildGraph {
 
         // Iterative postorder avoids recursion on deep input chains. A shared
         // dependency is completed once, irrespective of how many parents use it.
-        let mut pending = vec![(root.clone(), false)];
+        // Complete the roots in the given order, so the last one ends the
+        // order unless another root depends on it.
+        let mut pending: Vec<_> = roots
+            .iter()
+            .rev()
+            .map(|root| (resolve(root), false))
+            .collect();
         let mut visiting = BTreeSet::new();
         let mut complete = BTreeSet::new();
         let mut order = Vec::new();
@@ -533,6 +557,20 @@ impl BuildGraph {
         records: &[crate::LocalBuild],
         downloads: &[crate::FetchedOutput],
     ) -> Result<(StoreOutputs, Vec<crate::LocalBuild>), BuildError> {
+        let (mut outputs, built) = self.replay_each(records, downloads)?;
+        let root = outputs
+            .pop()
+            .expect("a validated graph always contains its root");
+        Ok((root, built))
+    }
+
+    /// Like [Self::replay], returning every node's outputs in [Self::order].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replay_each(
+        &self,
+        records: &[crate::LocalBuild],
+        downloads: &[crate::FetchedOutput],
+    ) -> Result<(Vec<StoreOutputs>, Vec<crate::LocalBuild>), BuildError> {
         let mut cache = BuildCache::default();
         let mut fetched = downloads.iter();
         let mut built = records.iter();
@@ -569,7 +607,7 @@ impl BuildGraph {
         // Only the effective outputs are reported as locally built. Every
         // raw copy still participates in the audit, including a kept sibling.
         let mut effective = Vec::new();
-        let root = self.run(&mut cache, None, |plan| {
+        let outputs = self.run_each(&mut cache, None, |plan| {
             let (group, rest) = remaining
                 .split_at_checked(plan.outputs.len())
                 .ok_or_else(|| Invalid("missing local outputs".into()))?;
@@ -594,7 +632,8 @@ impl BuildGraph {
             }
             Ok(built)
         })?;
-        Ok((root, effective))
+        let outputs = outputs.into_iter().map(|(outputs, _)| outputs).collect();
+        Ok((outputs, effective))
     }
 
     fn run(
