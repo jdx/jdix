@@ -109,7 +109,10 @@ case_ update-unknown /work/fx 'nix flake update nope'
 case_ eval-dep /work/fx 'nix eval --raw .#lib.dep'
 case_ prefetch-git /work 'nix flake prefetch git+file:///work/dep'
 case_ prefetch-git-json /work 'nix flake prefetch git+file:///work/dep --json'
-case_ prefetch-path-json /work 'nix flake prefetch path:/work/dep --json'
+# A copy without .git and with fixed mtimes: earlier cases write into
+# /work/dep, so its Git index and mtimes depend on when they ran.
+step 'cp -r /work/dep /tmp/pdep && rm -rf /tmp/pdep/.git && find /tmp/pdep -exec touch -h -d @1797707685 {} +'
+case_ prefetch-path-json /work 'nix flake prefetch path:/tmp/pdep --json'
 
 # nixpkgs (network)
 case_ np-lock-noop /work/np 'nix flake lock; git status --short'

@@ -20,3 +20,4 @@ np-profile: the dev-shell build needs Bubblewrap to set a hostname, which run-un
 eval-dep: locked git inputs other than GitHub are not evaluated yet (jdx/jdix#521)
 metadata-github: remote flakes as installables are not supported yet (jdx/jdix#520)
 registry-run: the built-in nixpkgs registry name is not supported yet (jdx/jdix#520)
+prefetch-github-json: no 'unpacking ... into the Git cache' progress message: jdix keeps no Git cache
