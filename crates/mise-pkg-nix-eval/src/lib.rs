@@ -60,7 +60,8 @@
 //! floats have the same restrictions as JSON numbers. Dates, times, embedded
 //! NULs, non-finite numbers, TOML 1.1 escapes, multiline inline tables and
 //! trailing commas in inline tables are unsupported. Each document is limited
-//! to 64 KiB (512 KiB in the Nixpkgs archive profile) and 262,144 TOML tokens
+//! to 64 KiB (512 KiB in the Nixpkgs archive profile, 1 MiB in the Nixpkgs
+//! closure profile) and 262,144 TOML tokens
 //! including whitespace and comments. Other limits include 24 nested
 //! delimiters, 32 unquoted dots along one nested path (including
 //! decimal points), 64 decoded levels including the root and the shared work budget.
