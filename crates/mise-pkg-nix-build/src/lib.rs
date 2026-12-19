@@ -84,8 +84,8 @@ pub use sources::ShallowGitSources;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{
-    CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, FixedOutputNars, LocalBuild, Origin,
-    SystemReport,
+    BuildDirs, CachedOutput, ClosureOptions, ClosurePlan, ClosureReport, FetchedOutput,
+    FixedOutputNars, LocalBuild, Origin, PlanOptions, SystemReport,
 };
 #[cfg(target_os = "linux")]
 pub use closure::{
@@ -97,14 +97,14 @@ pub use closure::{DevShellInputs, DevShellReceipt, dev_shell_inputs};
 pub use derivation::AppProgram;
 #[cfg(target_os = "linux")]
 pub use derivation::DevShellLibraries;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use derivation::DevShellPlan;
 pub use derivation::PublicGoProxy;
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput,
     StoreOutputs, StorePlan,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use derivation::{DataVariables, DevShellEnv, DevShellPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits};
 pub use mise_pkg_nix_eval::locked_inputs::{

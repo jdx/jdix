@@ -3,8 +3,8 @@ use super::{LocalBuildReceipt, LocalPackage, RecordedPlan, Target};
 use crate::closure::Transport;
 use crate::derivation::store::{private_dir, store_name};
 use crate::{
-    BuildError, CachedProgram, ClosurePlan, ClosureReport, FixedOutputNars, GoProxyLimits,
-    GoVendorLimits, LocalFlake, PublicGoProxy,
+    BuildDirs, BuildError, CachedProgram, ClosurePlan, ClosureReport, FixedOutputNars,
+    GoProxyLimits, GoVendorLimits, LocalFlake, PlanOptions, PublicGoProxy,
 };
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::{
@@ -140,8 +140,8 @@ impl<'a> GoVendorPackage<'a> {
             self.closure,
             target,
             client,
-            directories,
-            None,
+            BuildDirs::new(store, builds),
+            PlanOptions::new(),
             |key| cache.get(key),
         )
     }
@@ -167,12 +167,15 @@ impl<'a> GoVendorPackage<'a> {
         client: &Client,
         directories: (&Path, &Path),
     ) -> Result<LocalPackage, BuildError> {
+        let dirs = BuildDirs::new(directories.0, directories.1);
         if matches!(receipt.0.inputs.target, Target::Package(_)) {
             return receipt.restore_package(
                 self.root,
-                (self.closure, self.name),
+                self.closure,
+                self.name,
                 client,
-                directories,
+                dirs,
+                PlanOptions::new(),
             );
         }
         let (plan, result) = receipt.restore(
@@ -180,8 +183,8 @@ impl<'a> GoVendorPackage<'a> {
             self.closure,
             self.target(),
             client,
-            directories,
-            None,
+            dirs,
+            PlanOptions::new(),
         )?;
         Ok(LocalPackage::new(plan, result, &receipt.0.inputs))
     }
@@ -193,21 +196,21 @@ impl Target {
         root: &LocalFlake,
         closure: &FlakeClosure,
         client: &Client,
-        directories: (&Path, &Path),
+        dirs: BuildDirs<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<ClosurePlan, BuildError> {
         let Self::GoVendor { drv, package, .. } = self else {
             return Err(BuildError::Invalid("expected Go vendor target".into()));
         };
-        crate::derivation::store::store_dir(directories.0)?;
+        crate::derivation::store::store_dir(dirs.store)?;
         let path = &closure.derivations[drv].outputs["out"];
         // Re-encode the bounded tree, including on replay. Supplying the
         // bytes to the planner rechecks the recursive pin and store identity.
-        let nar = nar_from_directory(&directories.0.join(store_name(path)?), |_| true)?;
+        let nar = nar_from_directory(&dirs.store.join(store_name(path)?), |_| true)?;
         let fixed = FixedOutputNars::new(
             BTreeMap::from([(path.clone(), nar.as_slice())]),
             LargeSource::MAX_NAR,
         )?;
-        root.plan_with_fixed_nars(closure, Some(package), client, directories, &fixed, fetch)
+        root.plan_with_fixed_nars(closure, Some(package), client, dirs, &fixed, fetch)
     }
 }

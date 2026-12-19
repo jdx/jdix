@@ -1,6 +1,9 @@
 //! Import from derivation: realize each derivation output evaluation reads.
-use super::{LocalBuildReceipt, RecordedPlan, Target};
-use crate::{BuildCache, BuildError, LocalFlake, LockedFetcher, LockedFetches, Request};
+use super::{LocalBuildReceipt, RecordedPlan, Resolved, Target};
+use crate::{
+    BuildCache, BuildDirs, BuildError, LocalFlake, LockedFetcher, LockedFetches, PlanOptions,
+    Request,
+};
 use mise_pkg_nix_eval::verified::{FetchedArchive, FlakeClosure, LockedFetch};
 use mise_pkg_store::{Client, source::SourceSnapshot};
 use std::collections::BTreeMap;
@@ -233,8 +236,11 @@ impl<'a> DerivationImports<'a> {
                     producer,
                     target,
                     store.client,
-                    (store.store, store.builds),
-                    (None, &fetched),
+                    BuildDirs::new(store.store, store.builds),
+                    Resolved {
+                        options: PlanOptions::new(),
+                        fetched: &fetched,
+                    },
                     |key| cache(key),
                 )?;
                 let (snapshot, receipt) =
@@ -264,8 +270,11 @@ impl<'a> DerivationImports<'a> {
                             producer,
                             Target::source(producer)?,
                             store.client,
-                            (store.store, store.builds),
-                            (None, &fetched),
+                            BuildDirs::new(store.store, store.builds),
+                            Resolved {
+                                options: PlanOptions::new(),
+                                fetched: &fetched,
+                            },
                         )
                         .and_then(|(plan, result)| plan.capture_source(&result.closure));
                     match restored {
