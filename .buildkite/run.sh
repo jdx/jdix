@@ -60,9 +60,11 @@ restore mbx
 # stalled TLS handshake to GitHub once held a job for five minutes, so stop
 # waiting after a minute. Callers treat a failure as "check everything".
 fetch_base() {
-  git fetch --quiet --no-tags origin "+refs/heads/$1:refs/remotes/origin/$1" &
+  # Keep both off stdout: a caller may run this inside $(...), which would
+  # otherwise wait for the watchdog's sleep to exit.
+  git fetch --quiet --no-tags origin "+refs/heads/$1:refs/remotes/origin/$1" >&2 &
   local fetch=$! watchdog status=0
-  (sleep 60 && kill "$fetch" 2>/dev/null) &
+  (sleep 60 && kill "$fetch") >/dev/null 2>&1 &
   watchdog=$!
   wait "$fetch" || status=$?
   kill "$watchdog" 2>/dev/null || true
@@ -106,6 +108,10 @@ if [[ $task == catalog:check ]]; then
     args=(--since "$since")
   else
     echo "Checking every approved row"
+  fi
+  # A step with parallelism splits each system's rows between its jobs.
+  if ((${BUILDKITE_PARALLEL_JOB_COUNT:-1} > 1)); then
+    args+=(--shard "$BUILDKITE_PARALLEL_JOB/$BUILDKITE_PARALLEL_JOB_COUNT")
   fi
 fi
 

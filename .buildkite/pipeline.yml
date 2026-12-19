@@ -38,9 +38,11 @@ steps:
     retry: *retry
 
   # Installs approved Nix outputs beside the tests rather than after them.
-  # run.sh decides how many rows a build checks.
+  # run.sh decides how many rows a build checks. Linux agents have two cores
+  # and installs are CPU-bound there, so two jobs split the rows.
   - label: ":linux: catalog"
     key: linux-catalog
+    parallelism: 2
     agents:
       queue: linux
     timeout_in_minutes: 25

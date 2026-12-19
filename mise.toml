@@ -97,5 +97,6 @@ depends = ["lint", "test"]
 description = "Verify and install the approved outputs for this Buildkite host without executing them"
 usage = '''
 flag "--since <rev>" help="Install only rows added since this revision's review, plus a fixed sample"
+flag "--shard <part>" help="Install part I/N of each system's rows, counting from 0"
 '''
-run = 'bash catalog/check-platform.sh ${usage_since:+--since "$usage_since"}'
+run = 'bash catalog/check-platform.sh ${usage_since:+--since "$usage_since"} ${usage_shard:+--shard "$usage_shard"}'

@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from catalog import build, select
+from catalog import build, rows, select
 
 
 def row(tool, version="1", system="x86_64-linux"):
@@ -49,6 +49,19 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(chosen, [r for r in head if r in chosen])
 
 
+class ShardTest(unittest.TestCase):
+    def test_shards_partition_each_system_into_contiguous_runs(self):
+        rows = [row(f"t{i}") for i in range(7)] + [row(f"d{i}", system="aarch64-darwin") for i in range(3)]
+        for count in (1, 2, 3, 4):
+            parts = [select.shard(rows, index, count) for index in range(count)]
+            self.assertEqual(sorted(json.dumps(r) for part in parts for r in part),
+                             sorted(json.dumps(r) for r in rows))
+            for part in parts:
+                linux = [rows.index(r) for r in part if r["system"] == "x86_64-linux"]
+                self.assertEqual(linux, list(range(linux[0], linux[0] + len(linux))) if linux else [])
+        self.assertEqual(select.shard(rows, 0, 1), rows)
+
+
 class CheckRowsTest(unittest.TestCase):
     head = [row(f"t{i}") for i in range(10)] + [{"preferred": row("t10")}]
 
@@ -70,6 +83,12 @@ class CheckRowsTest(unittest.TestCase):
             chosen = build.check_rows(Path("cli"), Path("base.json"))
         self.assertIn(row("t10"), chosen)
         self.assertLess(len(chosen), len(self.head))
+
+    def test_a_shard_applies_after_selection(self):
+        with self.approved(None):
+            first = build.check_rows(Path("cli"), shard=(0, 2))
+            second = build.check_rows(Path("cli"), shard=(1, 2))
+        self.assertEqual(first + second, [rows.resolution(r) for r in self.head])
 
     def test_an_unreadable_base_checks_every_row(self):
         stderr = io.StringIO()

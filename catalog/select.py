@@ -43,3 +43,19 @@ def partial(head, base):
     keep = {_key(row) for row in changed(head, base)}
     keep.update(_key(row) for row in sample(head))
     return [row for row in head if _key(row) in keep]
+
+
+def shard(rows, index, count):
+    """Part `index` of `count` of each system's rows, as contiguous runs.
+
+    Neighbouring rows are often versions of one tool that share a closure,
+    so each part keeps them together. Every row lands in exactly one part.
+    """
+    systems = {}
+    for position, row in enumerate(rows):
+        systems.setdefault(row["system"], []).append(position)
+    keep = set()
+    for positions in systems.values():
+        size = len(positions)
+        keep.update(positions[size * index // count:size * (index + 1) // count])
+    return [row for position, row in enumerate(rows) if position in keep]
