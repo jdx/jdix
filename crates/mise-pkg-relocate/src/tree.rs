@@ -392,6 +392,17 @@ impl CopyState {
         file.sync_all()
     }
 
+    /// Note a directory or symbolic link created in a durable copy. Neither
+    /// is synced, so on macOS only the device cache flush in [Self::finish]
+    /// makes it, and the mode sealing gives it, durable. A copy of only
+    /// directories and links still needs that flush.
+    fn created(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.flush |= !self.scratch;
+        }
+    }
+
     /// Complete the copy into `output`, the directory holding every tree.
     /// `then` runs on the completed copy before the one device cache flush,
     /// so what it changes, such as sealed modes and cleared ACLs, is as
@@ -813,6 +824,7 @@ fn copy_node(
             fs::create_dir(output)?;
             // Creation modes are filtered through the caller's umask.
             fs::set_permissions(output, Permissions::from_mode(0o700))?;
+            state.created();
         }
         copy_directory(input, output, depth, state, |name, state| {
             copy_node(
@@ -834,6 +846,7 @@ fn copy_node(
             existing.link(output, &target)?;
         } else {
             symlink(&target, output)?;
+            state.created();
         }
         state.report.links_changed += usize::from(old != target);
         Ok(Copied::Ready(link_digest(&target)))

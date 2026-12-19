@@ -108,3 +108,36 @@ fn durable_relocation_flushes_the_device_cache_once() {
     relocate_scratch(&trees, scratch.path()).unwrap();
     assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
 }
+
+/// A durable copy of only directories and symbolic links, which are never
+/// synced, still ends with the one device cache flush, after sealing.
+#[cfg(target_os = "macos")]
+#[test]
+fn durable_relocation_of_directories_and_links_flushes_the_device_cache() {
+    use crate::relocate_scratch;
+    use crate::tree::{DEVICE_FLUSHES, SEALED_UNFLUSHED};
+
+    let objects = jq();
+    let source = private();
+    for object in &objects {
+        let root = input(source.path(), object);
+        fs::create_dir_all(root.join("share/empty")).unwrap();
+        std::os::unix::fs::symlink("share", root.join("link")).unwrap();
+    }
+    let output = private();
+    let prefix = output.path();
+    DEVICE_FLUSHES.with(|n| n.set(0));
+    SEALED_UNFLUSHED.with(|n| n.set(0));
+    relocate(source.path(), prefix, prefix, &objects).unwrap();
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+    assert_eq!(SEALED_UNFLUSHED.with(|n| n.get()), 0);
+
+    // Scratch still never asks for one.
+    let trees: Vec<_> = objects
+        .iter()
+        .map(|object| (object.clone(), input(source.path(), object)))
+        .collect();
+    let scratch = private();
+    relocate_scratch(&trees, scratch.path()).unwrap();
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+}
