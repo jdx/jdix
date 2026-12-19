@@ -47,7 +47,10 @@ pub struct Http {
 /// A proxy that requests go through, as upstream's downloads accept it:
 /// `http://` and `https://` proxies tunnel with `CONNECT`, and `socks4://`,
 /// `socks4a://`, `socks5://` and `socks5h://` are SOCKS proxies. Credentials
-/// in the URL go only to the proxy and never appear in an error.
+/// in the URL go only to the proxy, as Basic authentication to an HTTP(S)
+/// proxy or RFC 1929 username and password to SOCKS5, and never appear in an
+/// error. SOCKS4 has no password, so a SOCKS4 URL with credentials is an
+/// error rather than a connection made without them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proxy {
     pub url: String,
@@ -84,6 +87,11 @@ impl Proxy {
         }
         // ureq's own errors can quote the URL, credentials included.
         let parsed = ureq::Proxy::new(&self.url).map_err(|_| invalid("not a valid proxy URL"))?;
+        if matches!(scheme, Some("socks4" | "socks4a")) && parsed.username().is_some() {
+            return Err(invalid(
+                "SOCKS4 proxies take no password; use socks5:// for an authenticated proxy",
+            ));
+        }
         let mut builder = ureq::Proxy::builder(parsed.protocol())
             .host(parsed.host())
             .port(parsed.port())
@@ -692,6 +700,7 @@ mod tests {
             "socks5h://p:1080",
             "socks4a://p:1080",
             "http://user:secret@p:3128",
+            "socks5h://user:secret@p:1080",
         ] {
             let proxy = Proxy {
                 url: url.into(),
@@ -712,6 +721,15 @@ mod tests {
             "proxy 'ftp://***@p:21': unsupported scheme; use http, https, socks4, socks4a, socks5 or socks5h"
         );
         assert!(!err.to_string().contains("secret"));
+        let proxy = Proxy {
+            url: "socks4a://user:secret@p:1080".into(),
+            no_proxy: Vec::new(),
+        };
+        let err = new_agent(5, RootCerts::WebPki, Some(&proxy)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "proxy 'socks4a://***@p:1080': SOCKS4 proxies take no password; use socks5:// for an authenticated proxy"
+        );
     }
 
     #[test]
