@@ -923,14 +923,20 @@ Pass '--accept-flake-config' to trust it
 The second line has no `warning:` prefix. In the same run, `bash-prompt` produced no
 warning, so upstream applies prompt settings without asking. Bash expands parameters,
 commands and arithmetic in `PS1`, so a prompt value can run code as the user. Bash also
-decodes prompt escapes before it expands, so `\044` becomes `$` and `\140` a
-backquote. jdix applies `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix`
-without asking only when the value has no `$`, no backquote, and no backslash except
-in an escape that yields fixed or Bash-quoted text: `\$`, `\\`, `\[`, `\]`, `\a`,
-`\e`, `\n`, `\r`, `\h`, `\H`, `\u`, `\w`, `\W`, `\s`, `\v`, `\V`, `\j`, `\l`,
-`\t`, `\T`, `\@`, `\A`, `\d`, `\!` and `\#`. Octal escapes and `\D{...}` make the
-value need a decision. A prompt value that needs one is applied only with
-`--accept-flake-config` for that run: the `nix-config` grant pins caches and keys, not
+decodes prompt escapes before it expands, so `\044`, or the short `\44`, becomes `$`
+and `\140` a backquote. Bash also joins `bash-prompt-prefix`, `bash-prompt` and
+`bash-prompt-suffix` in that order, so an escape can be split across them: `\4` in the
+prefix and `4` in the prompt decode to `$`. jdix therefore judges the joined `PS1`, and
+each of the flake's values on its own as well. A piece the flake leaves to the user
+(nix.conf's value, or the inherited `PS1` when no `bash-prompt` is set) counts as
+unknown text: it can complete an escape the flake starts, and the user's own prompt
+never makes the flake's untrusted. A prompt is inert only if every backslash starts
+one of the display escapes `\u`, `\h`, `\H`, `\w`, `\W`, `\n`, `\r`, `\e`, `\a`, `\[`,
+`\]`, `\\`, `\t`, `\T`, `\@`, `\A`, `\d`, `\j`, `\l`, `\s`, `\v`, `\V`, `\!` and `\#`,
+there is no other `$` and no backquote, and `\$` comes only before the end or a space,
+so the usual `\$ ` ending stays inert. Inert prompts apply without asking. Anything else,
+including any numeric escape and `\D{...}`, applies only with `--accept-flake-config`
+for that run and is never recorded: the `nix-config` grant pins caches and keys, not
 prompts.
 
 jdix's decision, in order:
