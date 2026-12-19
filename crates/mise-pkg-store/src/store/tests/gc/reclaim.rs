@@ -331,3 +331,43 @@ fn a_local_output_keeps_what_it_names_and_never_stops_reclaim() -> io::Result<()
     assert!(local.join("run").is_file());
     Ok(())
 }
+
+#[test]
+fn a_local_output_keeps_what_it_names_only_in_an_entry_name() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    let object = install(&registry, &library);
+    // Named only by an empty file's name, which is in the NAR too.
+    let local = store.join("11111111111111111111111111111111-local");
+    fs::DirBuilder::new().mode(0o755).create(&local)?;
+    fs::write(local.join(NAME), "")?;
+    let run = |now| registry.reclaim(&library.client, now, 0, 10, || Ok(vec![]));
+    for now in 1..4 {
+        assert_eq!(run(now)?.objects, 0);
+    }
+    assert_eq!(
+        registry.objects(&library.client)?,
+        std::slice::from_ref(&object)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unlisted_store_entry_of_another_type_fails_closed() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    let object = install(&registry, &library);
+    symlink(NAME, store.join("11111111111111111111111111111111-link"))?;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let error = registry.plan(&inventory(&entries), 1, 0).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(registry.observe(&inventory(&entries), 1, 0).is_err());
+    Ok(())
+}

@@ -433,7 +433,8 @@ impl Observation<'_> {
         let mut local = Vec::new();
         let claimed = store::Claimed::read(&self.registry.store)?;
         for entry in fs::read_dir(&self.registry.store)? {
-            let name = entry?.file_name();
+            let entry = entry?;
+            let name = entry.file_name();
             if name == DIRECTORY {
                 continue;
             }
@@ -448,6 +449,12 @@ impl Observation<'_> {
                 // An entry with a proof that the inventory leaves out makes
                 // it incomplete. One without is a local output.
                 if inventory::has_record(&self.registry.store.join(DIRECTORY), &path)? {
+                    return Err(invalid(Error::Incomplete));
+                }
+                // A store object is a directory or a file. Anything else
+                // at a store name is no local output, and fails closed.
+                let kind = entry.file_type()?;
+                if !kind.is_dir() && !kind.is_file() {
                     return Err(invalid(Error::Incomplete));
                 }
                 local.push(name.to_owned());
