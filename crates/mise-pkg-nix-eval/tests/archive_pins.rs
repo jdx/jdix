@@ -139,6 +139,11 @@ fn flakehub_releases_match_their_declared_version_range() {
     for url in [
         crane.replace("0.24.0", &format!("0.24.0%2Brev-{}", "1".repeat(40))),
         crane.replace("0.24.0", "0.24.0%2F"),
+        crane.replace("0.24.0", "."),
+        crane.replace("0.24.0", ".."),
+        crane.replace("0.24.0", "0..24"),
+        crane.replace("0.24.0", "0.24."),
+        crane.replace("0.24.0", "v0.24.0"),
         crane.replace("ipetkov", "ip%2Fetkov"),
         crane.replace("8efd", "../."),
         crane.replace("source.tar.gz", "other.tar.gz"),

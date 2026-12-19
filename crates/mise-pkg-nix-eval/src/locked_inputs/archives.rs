@@ -30,18 +30,22 @@ fn hub<'a>(path: &'a str, count: u64, rev: &str) -> Option<(&'a str, &'a str)> {
     if parts.next()? != "source.tar.gz" || parts.next().is_some() {
         return None;
     }
-    // Versions are SemVer with an encoded `+`. A `+rev-` build names
-    // the locked commit.
+    // Versions are SemVer with an encoded `+`: dot-separated nonempty
+    // identifiers led by a numeric major, so no segment is `.` or `..`.
+    // A `+rev-` build names the locked commit.
     let (release, build) = match version.split_once("%2B") {
         Some((release, build)) => (release, Some(build)),
         None => (version, None),
     };
     let semver = |part: &str| {
-        !part.is_empty()
-            && part.len() <= 128
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        part.len() <= 128
+            && part.starts_with(|c: char| c.is_ascii_digit())
+            && part.split('.').all(|identifier| {
+                !identifier.is_empty()
+                    && identifier
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
     };
     let valid = github_owner(org)
         && component(project)
