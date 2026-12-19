@@ -62,7 +62,15 @@ pub(super) fn verify(
     let name = path
         .file_name()
         .ok_or_else(|| invalid("invalid store name"))?;
-    let directory = directory(store)?;
+    let full = || {
+        #[cfg(test)]
+        FULL.with(|n| n.set(n.get() + 1));
+        full()
+    };
+    // A store named `..` or `/` has no state directory: hash in full.
+    let Ok(directory) = directory(store) else {
+        return full();
+    };
     let manifest = directory.join(name);
     let binding = binding(name, nar_size, nar_hash);
     if let Ok(recorded) = read(&directory, &manifest)
@@ -71,11 +79,17 @@ pub(super) fn verify(
     {
         return Ok(());
     }
-    #[cfg(test)]
-    FULL.with(|n| n.set(n.get() + 1));
     let header = binding.len();
     let mut before = binding;
     let before = snapshot(path, &mut before).map(|()| before);
+    // Before the full hash reads anything, so that every later change has a
+    // newer change time than the snapshot records.
+    let settled = match &before {
+        Ok(before) => super::create_private(&directory)
+            .and_then(|_| open(&directory))
+            .and_then(|_| settle(&directory, &before[header..])),
+        Err(_) => Err(invalid("no snapshot")),
+    };
     if let Err(error) = full() {
         // Only an unchanged tree can match a manifest, so a stale one could
         // only cost a walk. Remove it anyway.
@@ -84,7 +98,7 @@ pub(super) fn verify(
     }
     // A manifest is a cache. Failing to write one leaves the next reuse
     // to hash in full, so it never fails an object.
-    if let Ok(before) = before {
+    if let (Ok(before), Ok(())) = (before, settled) {
         let mut after = before[..header].to_vec();
         if snapshot(path, &mut after).is_ok() && after == before {
             let _ = write(&directory, name, &before);
@@ -96,7 +110,12 @@ pub(super) fn verify(
 /// Remove every fingerprint in `store`, so that the next reuse of each
 /// verbatim object hashes it in full.
 pub(crate) fn forget_all(store: &Path) -> io::Result<()> {
-    let directory = directory(store)?;
+    // As the installs do: absolute, without trailing slashes or `/.`.
+    let store = std::path::absolute(store.components().as_path())?;
+    // A store without a state directory records nothing.
+    let Ok(directory) = directory(&store) else {
+        return Ok(());
+    };
     match open(&directory) {
         Ok(_) => fs::remove_dir_all(directory),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -120,6 +139,11 @@ pub(super) fn directory(store: &Path) -> io::Result<PathBuf> {
 /// Open the fingerprint `directory` if it and its state directory are
 /// private and this user's.
 fn open(directory: &Path) -> io::Result<File> {
+    if has_acl(directory.parent().unwrap()) || has_acl(directory) {
+        return Err(invalid(
+            "store fingerprint directory has an access control list",
+        ));
+    }
     super::open_private(directory.parent().unwrap())?;
     super::open_private(directory)
 }
@@ -148,7 +172,7 @@ fn bytes_field(out: &mut Vec<u8>, bytes: &[u8]) {
 
 /// Append the metadata of every entry under `root`, root first, in sorted
 /// order, without following links. Bounded like an object.
-fn snapshot(root: &Path, out: &mut Vec<u8>) -> io::Result<()> {
+pub(super) fn snapshot(root: &Path, out: &mut Vec<u8>) -> io::Result<()> {
     let mut remaining = crate::nar::MAX_NODES;
     entry(root, &mut Vec::new(), out, 0, &mut remaining)
 }
@@ -311,6 +335,79 @@ pub(super) fn recorded(mut rest: &[u8]) -> Option<Vec<Recorded<'_>>> {
     (!entries.is_empty()).then_some(entries)
 }
 
+/// Longest wait for a filesystem's clock to pass a recorded change time.
+#[cfg(not(test))]
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(test)]
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Wait until a change made now in `directory` gets a later change time
+/// than any of `entries`, so that every later change to an entry shows. A
+/// coarse clock can give changes within one tick the same change time.
+/// `directory` must be on the object's filesystem, which sets the
+/// timestamps' granularity.
+pub(super) fn settle(directory: &Path, entries: &[u8]) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let entries = recorded(entries).ok_or_else(|| invalid("unreadable snapshot"))?;
+    // Fields after the path and type: dev, ino, size, mode, uid, gid,
+    // nlink, mtime, mtime_nsec, ctime, ctime_nsec.
+    let field = |entry: &Recorded<'_>, index: usize| {
+        let at = 8 + entry.relative.len() + 1 + index * 8;
+        i64::from_le_bytes(entry.bytes[at..at + 8].try_into().unwrap())
+    };
+    let dev = field(&entries[0], 0) as u64;
+    let newest = entries
+        .iter()
+        .map(|entry| (field(entry, 9), field(entry, 10)))
+        .max()
+        .unwrap_or_default();
+    static PROBES: AtomicUsize = AtomicUsize::new(0);
+    let probe = PROBES.fetch_add(1, Ordering::Relaxed);
+    let name = directory.join(format!(".settle-{}-{probe}", std::process::id()));
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let _ = fs::remove_file(&name);
+    let mut probe = File::from(rustix::fs::open(&name, flags, Mode::from_raw_mode(0o600))?);
+    fs::remove_file(&name)?;
+    let start = std::time::Instant::now();
+    loop {
+        // A write sets the change time from the filesystem's clock.
+        probe.write_all(b"\0")?;
+        let meta = probe.metadata()?;
+        if meta.dev() != dev {
+            return Err(invalid("store fingerprints on another filesystem"));
+        }
+        if (meta.ctime(), meta.ctime_nsec()) > newest {
+            return Ok(());
+        }
+        if start.elapsed() > SETTLE_LIMIT {
+            return Err(invalid(
+                "filesystem clock did not pass the recorded change times",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Whether `path` has an access control list, or one cannot be read. On
+/// macOS an entry, possibly inherited from a parent, can grant another
+/// user access that the mode bits do not show. On Linux a POSIX ACL's
+/// mask is the group bits, so no group or other bits means no one else
+/// has access.
+fn has_acl(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    return !matches!(
+        exacl::getfacl(path, exacl::AclOption::SYMLINK_ACL),
+        Ok(acl) if acl.is_empty()
+    );
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 // Only a private manifest in a private directory, both owned by this user,
 // can vouch for an object.
 fn read(directory: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
@@ -325,6 +422,7 @@ fn read(directory: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
         || meta.mode() & 0o077 != 0
         || meta.nlink() != 1
         || meta.len() > LIMIT
+        || has_acl(manifest)
     {
         return Err(invalid("untrusted store fingerprint"));
     }

@@ -10,8 +10,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::at(|temp| temp.join("store"))
+    }
+
+    /// A store at the path `store` gives for a fresh temporary directory.
+    fn at(store: impl FnOnce(&Path) -> PathBuf) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let store = temp.path().join("store");
+        let store = store(temp.path());
         let bytes = tree("bin", "bin");
         let cache = Cache::new(&bytes, &bytes);
         let fixture = Self {
@@ -349,17 +354,114 @@ fn recorded_paths_stay_inside_the_object() {
 }
 
 // Like /nix/store under a /nix that only root can change: nothing can be
-// recorded, so every reuse hashes in full, and nothing fails.
+// recorded, so every reuse hashes in full, and nothing fails. A file where
+// the state directory belongs stops root as well.
 #[test]
-fn a_store_without_writable_state_is_hashed_every_time() {
+fn a_store_without_usable_state_is_hashed_every_time() {
     let fixture = Fixture::new();
-    let parent = fixture.store.parent().unwrap();
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
-    let reuses = [fixture.reuse(), fixture.reuse()];
-    let recorded = manifests::directory(&fixture.store).unwrap().exists();
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
-    for reuse in reuses {
-        assert_eq!(reuse.unwrap(), 1);
+    let directory = manifests::directory(&fixture.store).unwrap();
+    let state = directory.parent().unwrap();
+    fs::write(state, b"not a directory").unwrap();
+    for _ in 0..2 {
+        assert_eq!(fixture.reuse().unwrap(), 1);
     }
-    assert!(!recorded);
+    assert!(state.is_file());
+}
+
+// A store spelled with a final `..` has no name to derive its state
+// directory from. Its objects are hashed in full, and still reused.
+#[test]
+fn a_store_ending_in_dot_dot_is_hashed_every_time() {
+    let fixture = Fixture::at(|temp| {
+        // The store is `temp` itself, which must be private.
+        fs::set_permissions(temp, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(temp.join("inner"))
+            .unwrap();
+        temp.join("inner/..")
+    });
+    assert!(manifests::directory(&fixture.store).is_err());
+    for _ in 0..2 {
+        assert_eq!(fixture.reuse().unwrap(), 1);
+    }
+    forget_verbatim_fingerprints(&fixture.store).unwrap();
+}
+
+// Forgetting takes the store's path as the installs do.
+#[test]
+fn forgetting_normalizes_the_store_path() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert!(fixture.manifest().exists());
+    forget_verbatim_fingerprints(&fixture.store.join(".")).unwrap();
+    assert!(!fixture.manifest().exists());
+    assert_eq!(fixture.reuse().unwrap(), 1);
+}
+
+// On macOS an ACL entry, possibly inherited, can let another user write a
+// manifest or its directories whatever the mode bits say.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_manifest_with_an_acl_is_not_trusted() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let entry = exacl::AclEntry::allow_user("nobody", exacl::Perm::WRITE, None);
+    exacl::setfacl(&[fixture.manifest()], std::slice::from_ref(&entry), None).unwrap();
+    // Hashed in full, and a manifest without the ACL replaces it.
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    for directory in [
+        fixture.manifest().parent().unwrap().to_owned(),
+        fixture
+            .manifest()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned(),
+    ] {
+        exacl::setfacl(&[&directory], std::slice::from_ref(&entry), None).unwrap();
+        for _ in 0..2 {
+            assert_eq!(fixture.reuse().unwrap(), 1);
+        }
+        // Without it, the manifest written before is trusted again. No
+        // other user could have replaced it: a file they create is theirs.
+        exacl::setfacl(&[&directory], &[], None).unwrap();
+        assert_eq!(fixture.reuse().unwrap(), 0);
+    }
+}
+
+#[test]
+fn settling_waits_for_the_clock_and_refuses_what_it_cannot_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("object");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"").unwrap();
+    let newest = [&root, &root.join("file")]
+        .map(|path| {
+            let meta = path.symlink_metadata().unwrap();
+            (meta.ctime(), meta.ctime_nsec())
+        })
+        .into_iter()
+        .max()
+        .unwrap();
+    let mut entries = Vec::new();
+    manifests::snapshot(&root, &mut entries).unwrap();
+    manifests::settle(temp.path(), &entries).unwrap();
+    // A change after settling has a newer change time than any recorded.
+    fs::write(root.join("file"), b"x").unwrap();
+    let meta = root.join("file").metadata().unwrap();
+    assert!((meta.ctime(), meta.ctime_nsec()) > newest);
+    // Nothing is left behind.
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    // A change time the clock never passes, and another filesystem.
+    for (index, value) in [(9, i64::MAX), (0, 1)] {
+        let mut changed = entries.clone();
+        let at = 8 + 1 + index * 8;
+        let field = &mut changed[at..at + 8];
+        let old = i64::from_le_bytes((&*field).try_into().unwrap());
+        field.copy_from_slice(&old.wrapping_add(value).max(value).to_le_bytes());
+        assert!(manifests::settle(temp.path(), &changed).is_err(), "{index}");
+    }
 }
