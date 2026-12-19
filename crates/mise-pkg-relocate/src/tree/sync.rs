@@ -10,7 +10,8 @@
 // it. Only filesystems whose own superblock records those errors qualify:
 // a stacked one such as OverlayFS can lose an error on the filesystem
 // beneath it. Elsewhere, and on an older kernel, each file is synced as it
-// is written.
+// is written, which reports its errors, and the final syncfs still makes
+// the directories, links and sealed modes durable.
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -18,29 +19,30 @@ use std::sync::OnceLock;
 
 #[derive(Default)]
 pub(super) struct Writes {
-    // The output directory, while one sync covers the copy.
-    batch: Option<File>,
+    // The output directory, opened before the copy wrote anything.
+    output: Option<File>,
+    // Whether the final sync alone covers the files too.
+    batched: bool,
     wrote: bool,
 }
 
 impl Writes {
     /// Start a copy into `output` before anything is written to it. Without
-    /// this call each file is synced on its own.
+    /// this call each file is synced on its own and nothing else is.
     pub(super) fn begin(&mut self, output: &Path) -> io::Result<()> {
         let dir = File::open(output)?;
-        if batched(&dir)? {
-            self.batch = Some(dir);
-        }
+        self.batched = batched(&dir)?;
+        self.output = Some(dir);
         Ok(())
     }
 
     /// A file the copy wrote and closes with this call.
     pub(super) fn sync(&mut self, file: File) -> io::Result<()> {
-        if self.batch.is_none() {
-            return file.sync_all();
-        }
         self.wrote = true;
-        Ok(())
+        if self.batched {
+            return Ok(());
+        }
+        file.sync_all()
     }
 
     /// A directory, symbolic link or hard link the copy created.
@@ -51,7 +53,7 @@ impl Writes {
     /// Persist everything written into the output. A copy that wrote
     /// nothing, such as a check of an existing installation, syncs nothing.
     pub(super) fn finish(self) -> io::Result<()> {
-        let Some(dir) = self.batch.filter(|_| self.wrote) else {
+        let Some(dir) = self.output.filter(|_| self.wrote) else {
             return Ok(());
         };
         #[cfg(test)]
@@ -101,8 +103,13 @@ thread_local! {
 mod tests {
     use super::*;
 
-    fn expected(dir: &Path) -> usize {
-        usize::from(batched(&File::open(dir).unwrap()).unwrap())
+    // A copy into `dir`, forced onto the batched path or the fallback.
+    fn writes(dir: &Path, batched: bool) -> Writes {
+        Writes {
+            output: Some(File::open(dir).unwrap()),
+            batched,
+            wrote: false,
+        }
     }
 
     #[test]
@@ -117,22 +124,38 @@ mod tests {
                 .unwrap();
         }
         writes.finish().unwrap();
-        assert_eq!(SYNCS.with(|n| n.get()), expected(dir.path()));
+        assert_eq!(SYNCS.with(|n| n.get()), 1);
     }
 
     #[test]
     fn only_a_copy_that_wrote_something_syncs() {
         let dir = tempfile::tempdir().unwrap();
+        for batched in [true, false] {
+            SYNCS.with(|n| n.set(0));
+            writes(dir.path(), batched).finish().unwrap();
+            assert_eq!(SYNCS.with(|n| n.get()), 0);
+            // A copy of only directories and links.
+            let mut created = writes(dir.path(), batched);
+            created.created();
+            created.finish().unwrap();
+            assert_eq!(SYNCS.with(|n| n.get()), 1);
+        }
+    }
+
+    #[test]
+    fn the_fallback_syncs_each_file_then_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        // Linux rejects fsync on /dev/null: only the fallback syncs it.
+        let null = || File::open("/dev/null").unwrap();
+        assert!(writes(dir.path(), false).sync(null()).is_err());
+        writes(dir.path(), true).sync(null()).unwrap();
         SYNCS.with(|n| n.set(0));
-        let mut writes = Writes::default();
-        writes.begin(dir.path()).unwrap();
-        writes.finish().unwrap();
-        assert_eq!(SYNCS.with(|n| n.get()), 0);
-        let mut writes = Writes::default();
-        writes.begin(dir.path()).unwrap();
-        writes.created();
-        writes.finish().unwrap();
-        assert_eq!(SYNCS.with(|n| n.get()), expected(dir.path()));
+        let mut fallback = writes(dir.path(), false);
+        fallback
+            .sync(tempfile::tempfile_in(dir.path()).unwrap())
+            .unwrap();
+        fallback.finish().unwrap();
+        assert_eq!(SYNCS.with(|n| n.get()), 1);
     }
 
     #[test]
@@ -146,7 +169,6 @@ mod tests {
         writes.created();
         writes.finish().unwrap();
         assert_eq!(SYNCS.with(|n| n.get()), 0);
-        // Linux rejects fsync on /dev/null, so this file was synced at once.
         assert!(
             Writes::default()
                 .sync(File::open("/dev/null").unwrap())
