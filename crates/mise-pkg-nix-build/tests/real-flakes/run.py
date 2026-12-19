@@ -625,6 +625,16 @@ def intact(nix, project, dirs):
 
 
 def seed(nix, data, pid, dirs, extra=()):
+    """Seed the private store; see `seed_inputs`. Returns an error message,
+    or None."""
+    try:
+        return seed_inputs(nix, data, pid, dirs, extra)
+    except OSError as error:
+        # A reset or cleanup that cannot remove what a build left.
+        return f"seeding failed: {error}"
+
+
+def seed_inputs(nix, data, pid, dirs, extra):
     """Restore each verified input NAR and add it to the private store under
     the name every fetcher here uses, `source`. `extra` lists the trees the
     native side fetched during evaluation, for Nix without network.
@@ -772,8 +782,12 @@ def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, onlin
     sandbox, inner = native_command(data, binary, pid, kind, name, native_out, system, online)
     with open(out / f"{kind}.native.out", "wb") as so, open(out / f"{kind}.native.err", "wb") as se:
         if ifd is not None:
-            clear(ifd)
-            ifd.mkdir(mode=0o700)
+            try:
+                clear(ifd)
+                ifd.mkdir(mode=0o700)
+            except OSError as error:
+                return {"status": "error", "stage": "setup", "error": f"preparing {ifd}: {error}",
+                        "exit": None, "seconds": None, "rss_mib": None}
             rc, secs, rss = native_ifd(data, binary, pid, kind, name, native_out, system, ifd, so, se)
         elif DARWIN:
             with tempfile.TemporaryDirectory() as report:
