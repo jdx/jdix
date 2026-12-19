@@ -139,6 +139,17 @@ fn rejects_modified_bodies_unsafe_zip_paths_and_excess_checksum_work() {
 }
 
 #[test]
+fn parses_single_element_module_paths() {
+    // gomod2nix 6df2d275f3b204b528f41ae9679b30e08e183a70 go.sum line 81.
+    let sum = METADATA_SUM.replace("example.org/metadata v1.0.0", "go.opencensus.io v0.22.5");
+    let module = GoModule::new("go.opencensus.io", "v0.22.5").unwrap();
+    let pins = PublicGoProxy::parse_pins(&format!("{SUM}{sum}"), |_| true).unwrap();
+    assert!(pins[&module].module.is_some() && pins[&module].zip.is_none());
+    let policy = PublicGoProxy::new([(MODULE, VERSION), ("go.opencensus.io", "v0.22.5")]).unwrap();
+    assert!(policy.offline_pins(&format!("{SUM}{sum}")).is_ok());
+}
+
+#[test]
 fn escaped_proxy_paths_are_checked_before_any_download() {
     for name in [
         format!("example.org/{}", "A".repeat(130)),

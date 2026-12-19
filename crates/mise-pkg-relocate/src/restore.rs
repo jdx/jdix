@@ -63,6 +63,9 @@ pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<R
         stage: stage.to_owned(),
         ..State::default()
     };
+    // Before anything is written, so the final sync reports every error.
+    #[cfg(target_os = "linux")]
+    state.writes.begin(stage)?;
     let node = Node {
         dir: &mut parent,
         name,
@@ -76,6 +79,10 @@ pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<R
     // Every file was handed to the device. Persist its cache once.
     #[cfg(target_os = "macos")]
     crate::tree::flush_device(stage)?;
+    // One sync for the whole restored tree, or one after the per-file syncs
+    // where that alone would not report every error.
+    #[cfg(target_os = "linux")]
+    state.writes.finish()?;
     Ok(state.restored)
 }
 
@@ -102,6 +109,8 @@ fn a_bare_target_name_is_in_the_current_directory() {
 struct State {
     restored: Restored,
     stage: std::path::PathBuf,
+    #[cfg(target_os = "linux")]
+    writes: crate::tree::sync::Writes,
     #[cfg(target_os = "macos")]
     signed: Vec<std::path::PathBuf>,
 }
@@ -152,6 +161,8 @@ fn restore_node(
             let dir = input.open(OFlags::RDONLY | OFlags::DIRECTORY, &meta)?;
             fs::create_dir(output)?;
             fs::set_permissions(output, Permissions::from_mode(0o755))?;
+            #[cfg(target_os = "linux")]
+            state.writes.created();
             // Hold only this directory while restoring below it.
             crate::tree::within(input.dir, dir, |dir| {
                 let mut names = Vec::new();
@@ -178,6 +189,8 @@ fn restore_node(
             let mut target = rfs::readlinkat(&*input.dir, input.name, Vec::new())?.into_bytes();
             let changed = rewriter.rewrite(&mut target).map_err(context)?;
             symlink(OsStr::from_bytes(&target), output)?;
+            #[cfg(target_os = "linux")]
+            state.writes.created();
             state.restored.links_changed += usize::from(changed);
             Ok(())
         }
@@ -194,6 +207,9 @@ fn restore_node(
                 } else {
                     0o644
                 }))?;
+                #[cfg(target_os = "linux")]
+                state.writes.sync(writer)?;
+                #[cfg(not(target_os = "linux"))]
                 sync_file(&writer)?;
                 result
             };
@@ -234,7 +250,7 @@ fn sync_file(file: &File) -> io::Result<()> {
     Ok(rustix::io::retry_on_intr(|| rfs::fsync(file))?)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn sync_file(file: &File) -> io::Result<()> {
     file.sync_all()
 }
