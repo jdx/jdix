@@ -1084,3 +1084,62 @@ fn a_local_git_input_compares_staged_gitlinks_and_counts_history_only_when_neede
     std::fs::write(path.join("flake.nix"), LEAF).unwrap();
     FlakeLocker::new(&shallow, None).resolve(offline).unwrap();
 }
+
+// Recorded from Nix 2.36.1 with synthetic path flakes: after the root drops
+// `inputs.dep.inputs.child.url`, a plain `nix flake lock` keeps `dep/child`
+// at the override's pin. Only an update of `dep` reads its declaration again.
+#[test]
+fn removing_a_nested_override_keeps_its_pin_until_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let flake_dir = |name: &str, text: String| {
+        let path = base.join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("flake.nix"), text).unwrap();
+        path.display().to_string()
+    };
+    let child = flake_dir("child", r#"{ outputs = _: { value = "child"; }; }"#.into());
+    let child2 = flake_dir(
+        "child2",
+        r#"{ outputs = _: { value = "child2"; }; }"#.into(),
+    );
+    let dep = flake_dir(
+        "dep",
+        format!(r#"{{ inputs.child.url = "path:{child}"; outputs = _: {{ }}; }}"#),
+    );
+    let plain = format!(r#"{{ inputs.dep.url = "path:{dep}"; outputs = _: {{ }}; }}"#);
+    let overridden = format!(
+        r#"{{ inputs.dep.url = "path:{dep}"; inputs.dep.inputs.child.url = "path:{child2}"; outputs = _: {{ }}; }}"#
+    );
+    let child_path = |lock: &str| {
+        let lock: Value = serde_json::from_str(lock).unwrap();
+        let nodes = &lock["nodes"];
+        let dep = nodes["root"]["inputs"]["dep"].as_str().unwrap();
+        let child = nodes[dep]["inputs"]["child"].as_str().unwrap();
+        assert_eq!(
+            nodes[child]["original"]["path"],
+            nodes[child]["locked"]["path"]
+        );
+        nodes[child]["original"]["path"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let with = FlakeLocker::new(&overridden, None)
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(child_path(with.lock()), child2);
+    // The override is gone, but the reused dep keeps the overridden child.
+    let without = FlakeLocker::new(&plain, Some(with.lock()))
+        .resolve(offline)
+        .unwrap();
+    assert!(!without.should_write());
+    assert_eq!(child_path(without.lock()), child2);
+    // Updating dep reads its declaration again.
+    let updated = FlakeLocker::new(&plain, Some(without.lock()))
+        .update_inputs(["dep"])
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(child_path(updated.lock()), child);
+}
