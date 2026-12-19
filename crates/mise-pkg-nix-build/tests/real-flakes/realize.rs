@@ -1,12 +1,15 @@
-//! Realize one package through `ClosurePlan`: cache hits from a local mirror
-//! of cache.nixos.org, local builds for the rest, then relocation into a
-//! private prefix. `online` fills the mirror; `offline` fails closed on any
-//! key the mirror lacks.
+//! Realize one package through a recorded `ClosurePlan`: cache hits from a
+//! local mirror of cache.nixos.org, local builds for the rest, then
+//! relocation into a private prefix (cold). Then restore the receipt against
+//! the same directories and reuse that prefix, as a second build of an
+//! installed package would (warm). `online` fills the mirror; `offline`
+//! fails closed on any key the mirror lacks.
 use super::{DirCache, git_snapshot, hex, installable, offline};
 use mise_pkg_nix_build::{
-    BuildCache, BuildError, ClosurePlan, LocalFlake, LockedFetchPolicy,
-    LockedFetches, Request,
+    BuildDirs, BuildError, ClosurePlan, LocalBuildReceipt, LocalFlake, LockedFetchPolicy,
+    LockedFetches, PlanOptions, Request,
 };
+use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::Client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -142,53 +145,107 @@ pub(crate) fn plan_json(plan: &ClosurePlan) -> Value {
     })
 }
 
-fn attempt(
+/// The cold run: plan with a receipt, fetch and build into empty private
+/// store and build directories, then relocate into the empty prefix.
+fn cold(
     root: &LocalFlake,
-    closure: &mise_pkg_nix_eval::verified::FlakeClosure,
+    package: (&FlakeClosure, &str),
     fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
     mirror: &mut Mirror,
-    cache: &mut BuildCache,
     work: &Path,
-    prefix: &Path,
-) -> Result<Value, (Value, BuildError)> {
+) -> Result<(Value, LocalBuildReceipt), (Value, BuildError)> {
     let client = Client::default();
     let store = private_dir(&work.join("s")).map_err(|e| (json!({}), e.into()))?;
     let builds = private_dir(&work.join("b")).map_err(|e| (json!({}), e.into()))?;
-    // Relocation needs an existing, empty, private prefix.
-    let prefix = private_dir(prefix).map_err(|e| (json!({}), e.into()))?;
-    let prefix = prefix.as_path();
+    // Relocation needs an existing, empty, private prefix, shorter than
+    // every store path in the closure, so the name stays short.
+    let prefix = private_dir(&work.join("c")).map_err(|e| (json!({}), e.into()))?;
     let start = Instant::now();
     let plan = root
-        .plan_with_fetches(closure, None, (&client, &store, &builds), fetches, |key| {
-            mirror.cache(key)
-        })
+        .plan_recorded(
+            package.0,
+            package.1,
+            &client,
+            BuildDirs::new(&store, &builds),
+            PlanOptions::new().with_fetches(fetches),
+            |key| mirror.cache(key),
+        )
         .map_err(|e| (json!({"plan_seconds": start.elapsed().as_secs_f64()}), e))?;
     let plan_seconds = start.elapsed().as_secs_f64();
-    let summary = plan_json(&plan);
-    let report = plan
-        .execute_trusted(
-            cache,
-            |url| mirror.get("upstream", url, url),
-            prefix,
-            prefix,
+    let summary = plan_json(plan.plan());
+    let failed = |e| {
+        (
+            json!({"plan": summary.clone(), "plan_seconds": plan_seconds}),
+            e,
         )
-        .map_err(|e| {
-            (
-                json!({"plan": summary.clone(), "plan_seconds": plan_seconds}),
-                e,
-            )
-        })?;
-    let package = &report.relocation.objects[0];
+    };
+    let (local, receipt) = plan
+        .realize_trusted_with_downloads(|url| mirror.get("upstream", url, url))
+        .map_err(failed)?;
+    let report = local.relocate(&prefix, &prefix).map_err(failed)?;
+    let object = &report.relocation.objects[0];
+    Ok((
+        json!({
+            "plan": summary,
+            "plan_seconds": plan_seconds,
+            "seconds": start.elapsed().as_secs_f64(),
+            "cached": report.cached.len(),
+            "fetched": report.fetched.len(),
+            "built": report.built.len(),
+            "objects": report.relocation.objects.len(),
+            "package_path": object.path,
+            "package_store_path": object.source.store_path,
+        }),
+        receipt,
+    ))
+}
+
+/// The warm run, as a second build of an installed package: restore the
+/// receipt offline against the same store and build directories, which
+/// checks that every input is still in place and builds or fetches
+/// nothing, and reuse the prefix the cold run relocated into, as a host
+/// keeps its install. Nothing is relocated again.
+fn warm(
+    root: &LocalFlake,
+    package: (&FlakeClosure, &str),
+    fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
+    receipt: &LocalBuildReceipt,
+    work: &Path,
+    cold: &Value,
+) -> Result<Value, (Value, BuildError)> {
+    let client = Client::default();
+    let store = work
+        .join("s")
+        .canonicalize()
+        .map_err(|e| (json!({}), e.into()))?;
+    let builds = work
+        .join("b")
+        .canonicalize()
+        .map_err(|e| (json!({}), e.into()))?;
+    let start = Instant::now();
+    receipt
+        .restore_package(
+            root,
+            package.0,
+            package.1,
+            &client,
+            BuildDirs::new(&store, &builds),
+            PlanOptions::new().with_fetches(fetches),
+        )
+        .map_err(|e| (json!({"seconds": start.elapsed().as_secs_f64()}), e))?;
+    let installed = cold["package_path"].as_str().map(Path::new);
+    if !installed.is_some_and(Path::exists) {
+        return Err((
+            json!({"seconds": start.elapsed().as_secs_f64()}),
+            BuildError::Invalid("the cold run's prefix no longer holds the package".into()),
+        ));
+    }
     Ok(json!({
-        "plan": summary,
-        "plan_seconds": plan_seconds,
         "seconds": start.elapsed().as_secs_f64(),
-        "cached": report.cached.len(),
-        "fetched": report.fetched.len(),
-        "built": report.built.len(),
-        "objects": report.relocation.objects.len(),
-        "package_path": package.path,
-        "package_store_path": package.source.store_path,
+        "reused_prefix": true,
+        "objects": cold["objects"],
+        "package_path": cold["package_path"],
+        "package_store_path": cold["package_store_path"],
     }))
 }
 
@@ -234,33 +291,37 @@ pub fn realize(args: &[String]) -> Value {
         downloads: 0,
     };
     let work = Path::new(work);
-    let mut cache = BuildCache::default();
-    let mut runs = Vec::new();
-    // Cold: empty private store and build directories. Warm: the same
-    // directories and in-process build receipts, into a second prefix.
-    // Relocation needs prefixes shorter than every store path in the
-    // closure, so these names stay short.
-    for (label, prefix) in [("cold", "c"), ("warm", "w")] {
-        let result = attempt(
-            &root,
-            &closure,
-            &fetches,
-            &mut mirror,
-            &mut cache,
-            work,
-            &work.join(prefix),
+    let Some(output) = closure.output_name.clone() else {
+        let mut value = super::error_json(
+            "realize",
+            &"the package names no output to build (`outputName` is not a string)",
         );
-        match result {
-            Ok(mut value) => {
-                value["run"] = json!(label);
-                runs.push(value);
-            }
-            Err((mut value, err)) => {
-                value["run"] = json!(label);
-                value["error"] = json!(err.to_string());
-                runs.push(value);
-                break;
-            }
+        value["drv_path"] = json!(closure.drv_path);
+        return value;
+    };
+    let package = (&closure, output.as_str());
+    let mut runs = Vec::new();
+    match cold(&root, package, &fetches, &mut mirror, work) {
+        Ok((mut value, receipt)) => {
+            value["run"] = json!("cold");
+            let warm = warm(&root, package, &fetches, &receipt, work, &value);
+            runs.push(value);
+            runs.push(match warm {
+                Ok(mut value) => {
+                    value["run"] = json!("warm");
+                    value
+                }
+                Err((mut value, err)) => {
+                    value["run"] = json!("warm");
+                    value["error"] = json!(err.to_string());
+                    value
+                }
+            });
+        }
+        Err((mut value, err)) => {
+            value["run"] = json!("cold");
+            value["error"] = json!(err.to_string());
+            runs.push(value);
         }
     }
     let ok = runs.iter().all(|r| r.get("error").is_none());

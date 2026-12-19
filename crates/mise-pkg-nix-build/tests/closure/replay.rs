@@ -1,5 +1,7 @@
 use super::{Dirs, FakeCache, Node, base};
-use mise_pkg_nix_build::{BuildError, LocalBuildReceipt, LocalFlake, Origin};
+use mise_pkg_nix_build::{
+    BuildDirs, BuildError, LocalBuildReceipt, LocalFlake, Origin, PlanOptions,
+};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::{fs, io, process::Command};
@@ -61,19 +63,21 @@ fn only_definite_misses_can_be_recorded() {
     let dirs = Dirs::new();
     let client = cache.client();
     let result = root.plan_recorded(
-        (&closure, "out"),
+        &closure,
+        "out",
         &client,
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        PlanOptions::new(),
         |_| Err::<io::Empty, _>(io::ErrorKind::TimedOut.into()),
     );
     assert!(matches!(result, Err(BuildError::Fetch { .. })));
     let record = |c: &FakeCache| {
         root.plan_recorded(
-            (&closure, "out"),
+            &closure,
+            "out",
             &client,
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| c.fetch(key),
         )
     };
@@ -86,10 +90,11 @@ fn only_definite_misses_can_be_recorded() {
         .outputs
         .insert("out".into(), super::OUT.into());
     let changed = root.plan_recorded(
-        (&inconsistent, "out"),
+        &inconsistent,
+        "out",
         &client,
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        PlanOptions::new(),
         |key| cache.fetch(key),
     );
     assert!(matches!(changed, Err(BuildError::Invalid(reason)) if reason.contains("inconsistent")));
@@ -107,10 +112,11 @@ fn planning_reserves_space_for_the_complete_encoded_receipt() {
     // inputs, JSON escaping and local records must fit alongside it.
     closure.attribute = "x".repeat(16 * 1024 * 1024 - 4096) + &"\n".repeat(1800);
     let result = root.plan_recorded(
-        (&closure, "out"),
+        &closure,
+        "out",
         &cache.client(),
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        PlanOptions::new(),
         |key| cache.fetch(key),
     );
     assert!(matches!(result, Err(BuildError::Invalid(reason)) if reason.contains("too large")));
@@ -135,13 +141,15 @@ fn fresh_process() {
         let receipt = LocalBuildReceipt::open(&dir.join("receipt"), pin).unwrap();
         let client = FakeCache::new().client();
         let dest = dir.join("again");
+        let store = dir.join("store");
+        let builds = dir.join("builds");
         let replay = |source: &LocalFlake, graph: &FlakeClosure, client: &super::Client| {
             receipt.replay(
                 source,
                 (graph, "out"),
                 client,
-                &dir.join("store"),
-                &dir.join("builds"),
+                BuildDirs::new(&store, &builds),
+                PlanOptions::new(),
                 (&dest, &dest),
             )
         };
@@ -192,10 +200,11 @@ fn fresh_process() {
     let client = cache.client();
     let planned = root
         .plan_recorded(
-            (&closure, "out"),
+            &closure,
+            "out",
             &client,
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| cache.fetch(key),
         )
         .unwrap();
@@ -222,8 +231,8 @@ fn fresh_process() {
             &root,
             (&closure, "out"),
             &client,
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             (&dest, &dest),
         )
     };
@@ -259,9 +268,14 @@ fn a_fixed_file_receipt_does_not_authorize_an_app() {
     let client = cache.client();
     let dirs = Dirs::new();
     let plan = root
-        .plan_recorded((&closure, "out"), &client, &dirs.store, &dirs.builds, |k| {
-            cache.fetch(k)
-        })
+        .plan_recorded(
+            &closure,
+            "out",
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |k| cache.fetch(k),
+        )
         .unwrap();
     let (package, saved) = plan
         .realize_trusted_with_downloads(|_| Ok(SRC_TEXT))
@@ -276,9 +290,11 @@ fn a_fixed_file_receipt_does_not_authorize_an_app() {
         saved
             .restore_package(
                 &root,
-                (&closure, "out"),
+                &closure,
+                "out",
                 &client,
-                (&dirs.store, &dirs.builds),
+                dirs.build_dirs(),
+                PlanOptions::new(),
             )
             .unwrap()
     };
@@ -317,10 +333,11 @@ fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
     let dirs = Dirs::new();
     let plan = || {
         root.plan_recorded(
-            (&closure, "out"),
+            &closure,
+            "out",
             &client,
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| cache.fetch(key),
         )
         .unwrap()
@@ -358,8 +375,8 @@ fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
             &root,
             (&closure, "out"),
             &client,
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             (&dst.prefix, &dst.prefix),
         )
     };
@@ -433,10 +450,11 @@ fn mixed_downloads_replay() {
     let dirs = Dirs::new();
     let plan = || {
         root.plan_recorded(
-            (&closure, "out"),
+            &closure,
+            "out",
             &client,
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| cache.fetch(key),
         )
         .unwrap()
@@ -460,8 +478,8 @@ fn mixed_downloads_replay() {
             &root,
             (&closure, "out"),
             &client,
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             (&dst.prefix, &dst.prefix),
         )
         .unwrap();
@@ -478,8 +496,8 @@ fn mixed_downloads_replay() {
         &root,
         &closure,
         &client,
-        &raw.store,
-        &raw.builds,
+        raw.build_dirs(),
+        PlanOptions::new(),
         |key| cache.fetch(key),
     )
     .unwrap();
@@ -488,7 +506,15 @@ fn mixed_downloads_replay() {
         .execute_source_trusted_with_downloads(|url| upstream.get(url))
         .unwrap();
     assert_eq!(upstream.requested(), [SRC_URL]);
-    let replay = || receipt.replay_source(&root, &closure, &client, &raw.store, &raw.builds);
+    let replay = || {
+        receipt.replay_source(
+            &root,
+            &closure,
+            &client,
+            raw.build_dirs(),
+            PlanOptions::new(),
+        )
+    };
     let restored = replay().unwrap();
     assert_eq!(restored.nar(), snapshot.nar());
     assert_eq!(

@@ -129,6 +129,29 @@ impl Existing {
     }
 }
 
+/// The checks of [Existing] that do not depend on the expected bytes, for
+/// every one of `paths` in `prefix`: the prefix has exactly mode 0700, and
+/// each path is this user's, on the prefix's mount, without file flags,
+/// unexpected extended attributes or ACLs. A host label returns
+/// `Unsupported`, as [Existing::finish] does.
+pub(crate) fn check_host(prefix: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    if prefix.symlink_metadata()?.mode() & 0o7777 != 0o700 {
+        return Err(mismatch(prefix));
+    }
+    let labels = Labels::new();
+    let mount = checked_mount(prefix, &labels)?;
+    let uid = rustix::process::geteuid().as_raw();
+    for path in paths {
+        if path.symlink_metadata()?.uid() != uid || checked_mount(path, &labels)? != mount {
+            return Err(mismatch(path));
+        }
+    }
+    match labels.get() {
+        Some(label) => Err(unsupported(*label)),
+        None => Ok(()),
+    }
+}
+
 /// Byte-for-byte comparisons of existing files with their expected bytes,
 /// run on a bounded set of threads while the walk goes on. Comparisons are
 /// numbered in walk order, and [Checks::finish] reports the failure that
@@ -142,11 +165,13 @@ pub(crate) struct Checks {
 }
 
 struct Shared {
-    /// Expected bytes queued or being compared.
-    queued: Mutex<usize>,
+    queued: Mutex<Queued>,
     room: Condvar,
     /// The first failure in walk order so far, by its number.
     failed: Mutex<Option<(usize, io::Error)>>,
+    /// Tests hold this to keep received jobs from running.
+    #[cfg(test)]
+    gate: std::sync::RwLock<()>,
 }
 
 struct Job {
@@ -158,11 +183,22 @@ struct Job {
     expected: Vec<u8>,
 }
 
+/// Comparisons queued or running.
+#[derive(Default)]
+struct Queued {
+    jobs: usize,
+    /// Their expected bytes.
+    bytes: usize,
+}
+
 /// At most this many threads compare files.
 const CHECK_THREADS: usize = 8;
 /// At most this many expected bytes wait for comparison, unless one file
 /// alone is larger.
 const QUEUED_BYTES: usize = 256 << 20;
+/// At most this many comparisons wait or run, however small their files,
+/// so a tree of many empty files cannot queue a job and two paths for each.
+const QUEUED_JOBS: usize = 8 * CHECK_THREADS;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -188,7 +224,10 @@ struct Release<'a>(&'a Shared, usize);
 
 impl Drop for Release<'_> {
     fn drop(&mut self) {
-        *lock(&self.0.queued) -= self.1;
+        let mut queued = lock(&self.0.queued);
+        queued.jobs -= 1;
+        queued.bytes -= self.1;
+        drop(queued);
         self.0.room.notify_all();
     }
 }
@@ -199,9 +238,11 @@ impl Checks {
             .map_or(1, std::num::NonZero::get)
             .min(CHECK_THREADS);
         let shared = Arc::new(Shared {
-            queued: Mutex::new(0),
+            queued: Mutex::new(Queued::default()),
             room: Condvar::new(),
             failed: Mutex::new(None),
+            #[cfg(test)]
+            gate: std::sync::RwLock::new(()),
         });
         let (jobs, receiver) = mpsc::channel::<Job>();
         let receiver = Arc::new(Mutex::new(receiver));
@@ -215,6 +256,8 @@ impl Checks {
                         let job = lock(&receiver).recv();
                         let Ok(job) = job else { break };
                         let _release = Release(&shared, job.expected.len());
+                        #[cfg(test)]
+                        drop(shared.gate.read());
                         // A later file cannot change which failure is first.
                         if shared.failed_before(job.at) {
                             continue;
@@ -254,14 +297,15 @@ impl Checks {
         }
         let len = expected.len();
         let mut queued = lock(&self.shared.queued);
-        while *queued > 0 && *queued + len > QUEUED_BYTES {
+        while queued.jobs >= QUEUED_JOBS || queued.bytes > 0 && queued.bytes + len > QUEUED_BYTES {
             queued = self
                 .shared
                 .room
                 .wait(queued)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        *queued += len;
+        queued.jobs += 1;
+        queued.bytes += len;
         drop(queued);
         let job = Job {
             at: self.next,
@@ -274,10 +318,30 @@ impl Checks {
         self.next += 1;
         let sent = self.jobs.as_ref().map(|jobs| jobs.send(job));
         if !matches!(sent, Some(Ok(()))) {
-            *lock(&self.shared.queued) -= len;
+            let mut queued = lock(&self.shared.queued);
+            queued.jobs -= 1;
+            queued.bytes -= len;
             return Err(io::Error::other("file comparisons stopped"));
         }
         Ok(())
+    }
+
+    /// Take the next number in walk order for a comparison made elsewhere,
+    /// whose failure is passed to [Self::fail].
+    // Only staged Mach-O images, on macOS, compare outside the queue.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn reserve(&mut self) -> usize {
+        self.next += 1;
+        self.next - 1
+    }
+
+    /// Record the failure of the comparison numbered `at` by [Self::reserve].
+    /// [Self::finish] reports it if nothing earlier in walk order failed.
+    // Only staged Mach-O images, on macOS, compare outside the queue.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn fail(&self, at: usize, error: io::Error) -> io::Error {
+        self.shared.fail(at, error);
+        io::Error::other("an existing file did not match")
     }
 
     /// Wait for every queued comparison, and report the first failure in
@@ -366,6 +430,54 @@ fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<Option<&'sta
     }
 }
 
+// A comparison made outside the queue, such as a staged Mach-O image's
+// after its group is signed, is reported in its place in walk order.
+#[cfg(test)]
+#[test]
+fn reserved_comparisons_keep_their_place_in_walk_order() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let labels = Arc::new(Labels::new());
+    let existing = Existing {
+        mount: checked_mount(dir.path(), &labels).unwrap(),
+        labels,
+    };
+    let queued = dir.path().join("queued");
+    fs::write(&queued, b"on disk").unwrap();
+    fs::set_permissions(&queued, fs::Permissions::from_mode(0o444)).unwrap();
+    let reserved = || io::Error::other("reserved");
+    // Reserved first, queued second: the reserved failure is first.
+    let mut checks = Checks::new();
+    let at = checks.reserve();
+    checks
+        .file(
+            existing.clone(),
+            &queued,
+            &queued,
+            0o444,
+            b"expected".to_vec(),
+        )
+        .unwrap();
+    let _ = checks.fail(at, reserved());
+    assert_eq!(checks.finish().unwrap_err().to_string(), "reserved");
+    // Queued first, reserved second: the queued mismatch is first.
+    let mut checks = Checks::new();
+    checks
+        .file(
+            existing.clone(),
+            &queued,
+            &queued,
+            0o444,
+            b"expected".to_vec(),
+        )
+        .unwrap();
+    let at = checks.reserve();
+    let _ = checks.fail(at, reserved());
+    let error = checks.finish().unwrap_err();
+    assert_ne!(error.to_string(), "reserved");
+    assert!(error.to_string().contains("queued"), "{error}");
+}
+
 // The slowest comparison comes first, and every later one fails at once.
 // The first in walk order is reported anyway.
 #[cfg(test)]
@@ -398,6 +510,54 @@ fn checks_report_the_first_failure_in_walk_order() {
     }
 }
 
+// Empty files cost no bytes, so only the job bound keeps a walk that
+// outruns the threads from queueing one for every file.
+#[cfg(test)]
+#[test]
+fn checks_bound_the_queued_jobs_as_well_as_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<_> = (0..1000)
+        .map(|i| {
+            let file = dir.path().join(format!("empty{i}"));
+            fs::write(&file, b"").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+            file
+        })
+        .collect();
+    let labels = Arc::new(Labels::new());
+    let existing = Existing {
+        mount: checked_mount(dir.path(), &labels).unwrap(),
+        labels,
+    };
+    let mut checks = Checks::new();
+    let shared = Arc::clone(&checks.shared);
+    let jobs = || lock(&shared.queued).jobs;
+    // No received job runs while this is held.
+    let held = shared.gate.write().unwrap();
+    let walk = thread::spawn(move || {
+        for file in &files {
+            checks
+                .file(existing.clone(), file, file, 0o444, Vec::new())
+                .unwrap();
+        }
+        checks
+    });
+    let start = Instant::now();
+    while jobs() < QUEUED_JOBS && start.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_millis(100));
+    let (queued, finished) = (jobs(), walk.is_finished());
+    // Release the threads before any assertion, so a failure cannot leave
+    // them waiting.
+    drop(held);
+    walk.join().unwrap().finish().unwrap();
+    assert_eq!(queued, QUEUED_JOBS);
+    assert!(!finished);
+    assert_eq!(jobs(), 0);
+}
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn distinguishes_platform_limits_from_unexpected_metadata() {

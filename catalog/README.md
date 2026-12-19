@@ -76,12 +76,15 @@ The [Nix index workflow](../.github/workflows/nix-index.yml) runs daily at
 06:23 UTC. It stages the changed objects in R2 and opens one PR for the new
 root. Uploading rows does not authorize installation. Each PR lists only the
 changed tools, each linked to its old and new object. Buildkite installs every
-approved package on each main commit, in temporary prefixes on Linux x64 and
-Apple Silicon, checks the relocated binaries and removes the prefixes. It
-never runs them. A pull request installs only the rows it adds or changes,
-plus a fixed sample of each system's rows, unless it touches the code that
-fetches, verifies, relocates or selects packages; then it installs every row.
-Review the source revision, version, output and store path before merging.
+approved Linux x64 package on each main commit in temporary prefixes, checks
+the relocated binaries and removes the prefixes. It never runs them. A pull
+request skips the catalog check unless it changes `catalog/review.json` (which
+checks the added/changed rows plus a fixed sample) or touches the code that
+fetches, verifies, relocates or selects packages (which installs every Linux
+row). Approved Apple Silicon outputs are verified in the `verify-macos` job of
+`nix-index.yml` before every publish (and new tools on both platforms in
+`nix-native.yml`). Review the source revision, version, output and store path
+before merging.
 The signing job verifies the rows against the digest on green `main`. Failed
 discovery leaves those approvals in place and does not prevent renewal.
 

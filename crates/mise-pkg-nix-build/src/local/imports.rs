@@ -113,7 +113,10 @@ impl LocalFlake {
     /// Like [Self::resolve_with_sources_trusted], fetching sources the
     /// evaluated code locks itself through `fetcher`, such as
     /// [crate::LockedFetches]. Plan the result with
-    /// [ShallowGitSources::plan_recorded_with_fetches] and the same fetcher.
+    /// [crate::LocalFlake::plan_recorded] for packages (or
+    /// [crate::LocalFlake::plan_dev_shell_recorded] for development shells)
+    /// using [crate::PlanOptions::with_shallow_git] and
+    /// [crate::PlanOptions::with_fetches] with the same fetcher.
     pub fn resolve_with_sources_trusted_with_fetches<R: Read>(
         &self,
         inputs: &FetchedSources,

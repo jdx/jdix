@@ -89,7 +89,7 @@ impl<'a> ShallowGitSources<'a> {
         self.snapshots.iter().map(Snapshot::tree).collect()
     }
 
-    /// Assemble source NARs for [crate::ClosurePlan::with_sources] from
+    /// Assemble source NARs for [crate::ClosureOptions::with_sources] from
     /// the same trusted local snapshot and unchanged closure evaluated with
     /// [Self::fetch_trees]. Include only referenced whole Git trees alongside
     /// the local root and generated sources. The planner rechecks every

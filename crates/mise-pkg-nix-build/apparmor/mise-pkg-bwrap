@@ -1,0 +1,21 @@
+# AppArmor profile that lets /usr/bin/bwrap create unprivileged user
+# namespaces on Ubuntu 24.04 and 24.10, where
+# kernel.apparmor_restrict_unprivileged_userns = 1 and the apparmor package
+# ships no profile for Bubblewrap. Ubuntu 25.04 and later ship their own
+# (bwrap-userns-restrict); do not install this one there.
+#
+# This lifts the restriction for everything started through /usr/bin/bwrap.
+# Read README.md in this directory before installing it.
+#
+# Part of mise-pkg (MIT). Written from the AppArmor policy syntax
+# documented in apparmor.d(5).
+
+abi <abi/4.0>,
+
+include <tunables/global>
+
+profile mise-pkg-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/mise-pkg-bwrap>
+}
