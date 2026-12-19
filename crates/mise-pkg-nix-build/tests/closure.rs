@@ -43,7 +43,8 @@ mod shallow;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
 use mise_pkg_nix_build::{
-    BuildCache, BuildError, BuildGraph, ClosurePlan, Fetcher, Origin, StoreInputs,
+    BuildCache, BuildDirs, BuildError, BuildGraph, ClosureOptions, ClosurePlan, Fetcher, Origin,
+    PlanOptions, StoreInputs,
 };
 use mise_pkg_nix_eval::verified::{ClosureDerivation, FlakeClosure};
 use mise_pkg_store::Client;
@@ -447,6 +448,10 @@ impl Dirs {
         }
     }
 
+    fn build_dirs(&self) -> BuildDirs<'_> {
+        BuildDirs::new(&self.store, &self.builds)
+    }
+
     fn plan(&self, cache: &FakeCache) -> Result<ClosurePlan, BuildError> {
         self.plan_closure(&closure(), cache)
     }
@@ -460,8 +465,8 @@ impl Dirs {
             closure,
             Some("out"),
             &cache.client(),
-            &self.store,
-            &self.builds,
+            self.build_dirs(),
+            ClosureOptions::new(),
             |key| cache.fetch(key),
         )
     }
@@ -737,8 +742,8 @@ fn dynamic_outputs_matter_only_for_local_builds() {
             &with_dynamic(),
             None,
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            ClosureOptions::new(),
             |key| cache.fetch(key),
         )
     };
@@ -770,8 +775,8 @@ fn cache_failures_fail_closed() {
         &closure(),
         None,
         &cache.client(),
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        ClosureOptions::new(),
         |key| match key.ends_with(".narinfo") {
             true => Err(io::Error::from(io::ErrorKind::TimedOut)),
             false => cache.fetch(key),
@@ -792,8 +797,8 @@ fn cache_failures_fail_closed() {
         &closure(),
         None,
         &cache.client(),
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        ClosureOptions::new(),
         |key| match key.ends_with(".narinfo") {
             true => Ok(Box::new(Broken) as Box<dyn io::Read>),
             false => Ok(Box::new(cache.fetch(key)?)),
@@ -810,8 +815,8 @@ fn cache_failures_fail_closed() {
         &closure(),
         Some("out"),
         &cache.client(),
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        ClosureOptions::new(),
         |key| match key == narinfo_key(src()) {
             true => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             false => cache.fetch(key),
@@ -841,8 +846,8 @@ fn cache_failures_fail_closed() {
         &closure(),
         None,
         &other.client(),
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        ClosureOptions::new(),
         |key| cache.fetch(key),
     )
     .err()
@@ -1044,13 +1049,13 @@ fn src_self_binds_the_verified_root_without_a_cache_request() {
     let (app, cache, path, nar) = local_app(b"not executed");
     let dirs = Dirs::new();
     let plan = |source: &str, bytes: &[u8]| {
-        ClosurePlan::with_sources(
+        let sources = BTreeMap::from([(source.to_owned(), bytes)]);
+        ClosurePlan::new(
             &app,
             None,
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
-            &BTreeMap::from([(source.to_owned(), bytes)]),
+            dirs.build_dirs(),
+            ClosureOptions::new().with_sources(&sources),
             |key| cache.fetch(key),
         )
     };
@@ -1144,13 +1149,13 @@ fn src_self_build_reads_snapshot_and_reports_its_origin() {
             cache.add(env["stdenv"].as_str().unwrap(), Node::Dir(vec![]), &[&path]);
         }
         let dirs = Dirs::new();
-        let plan = ClosurePlan::with_sources(
+        let sources = BTreeMap::from([(path.clone(), nar.as_slice())]);
+        let plan = ClosurePlan::new(
             &app,
             None,
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
-            &BTreeMap::from([(path.clone(), nar.as_slice())]),
+            dirs.build_dirs(),
+            ClosureOptions::new().with_sources(&sources),
             |key| cache.fetch(key),
         )
         .unwrap();
@@ -1181,13 +1186,12 @@ fn local_sources_never_replace_signed_cache_references_or_the_shell() {
     let dirs = Dirs::new();
     let sources = BTreeMap::from([(path.clone(), nar.as_slice())]);
     let plan = |app: &FlakeClosure, cache: &FakeCache| {
-        ClosurePlan::with_sources(
+        ClosurePlan::new(
             app,
             None,
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
-            &sources,
+            dirs.build_dirs(),
+            ClosureOptions::new().with_sources(&sources),
             |key| cache.fetch(key),
         )
     };

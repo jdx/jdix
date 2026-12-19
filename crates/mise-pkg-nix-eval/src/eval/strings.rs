@@ -262,7 +262,9 @@ impl<'a> Eval<'a> {
                 use std::io::ErrorKind;
                 self.charge(512 + literal.target_len())?;
                 let (tree, path) = literal.target();
-                let (source, root) = self.archive(tree)?;
+                // Only a copy of the complete tree uses the root's name, and
+                // that copy hashes, and so records, the whole tree.
+                let (source, root) = self.archive_unobserved(tree)?;
                 // A locked flake already resides at <hash>-source, and a
                 // filtered copy at <hash>-<name>. Copying either root keeps
                 // that complete basename, unlike the first import of a
