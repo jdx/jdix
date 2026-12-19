@@ -192,7 +192,28 @@ impl<'a> Eval<'a> {
     }
 
     /// The verified source and logical store path of an archive tree.
+    /// Returning the path exposes the identity of the whole tree, so a
+    /// traced root records it. See [Self::archive_source] and
+    /// [Self::archive_unobserved].
     pub(in crate::eval) fn archive(&self, tree: TreeId) -> Result<(&'a LargeSource<'a>, &'a str)> {
+        let (source, root) = self.archive_unobserved(tree)?;
+        source.record_identity();
+        Ok((source, root))
+    }
+
+    /// The verified source of an archive tree, for reads that the source
+    /// index records itself.
+    pub(in crate::eval) fn archive_source(&self, tree: TreeId) -> Result<&'a LargeSource<'a>> {
+        self.archive_unobserved(tree).map(|(source, _)| source)
+    }
+
+    /// Like [Self::archive], without recording that the tree's identity was
+    /// exposed. Only for callers whose use of the path is covered by the
+    /// reads they make, such as naming a copy of the complete tree.
+    pub(in crate::eval) fn archive_unobserved(
+        &self,
+        tree: TreeId,
+    ) -> Result<(&'a LargeSource<'a>, &'a str)> {
         self.imports
             .as_ref()
             .and_then(|imports| imports.bundle.archive(tree))
@@ -230,7 +251,7 @@ impl<'a> Eval<'a> {
         };
         self.charge(128 + literal.target_len())?;
         let (tree, path) = literal.target();
-        let (source, _) = self.archive(tree)?;
+        let source = self.archive_source(tree)?;
         // Only readDir follows the final link. pathExists and readFileType
         // inspect the entry itself, including a dangling symlink.
         let exists = matches!(op, Primitive::PathExists);
