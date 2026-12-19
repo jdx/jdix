@@ -152,8 +152,11 @@ and more than one failure, upstream ends with
 
 ## Store and paths
 
-jdix runs mise-pkg's rootless store by default: a private prefix under
-`$XDG_DATA_HOME/jdix` (or `~/.local/share/jdix`). Objects keep their logical
+jdix runs mise-pkg's rootless store by default: private prefixes under `~/.jdix`, or
+under `JDIX_ROOT` when it is set. The root is short on purpose: a relocated path must
+fit in the bytes of `/nix/store/<hash>-<name>`. Every directory above it must be
+private to the user (no group- or world-writable parent without the sticky bit);
+otherwise relocation refuses it. Objects keep their logical
 `/nix/store/<hash>-<name>` identity in metadata, locks and `.drv` paths. On disk they
 are relocated into the private prefix (`mise_pkg_relocate`), because there is no
 `/nix/store` to put them in.
@@ -310,7 +313,9 @@ jdix shell [installable...] [-c|--command cmd args...]
 - Exit: the command's status. A command that is not found is
   `error: unable to execute 'does-not-exist': No such file or directory`, exit 1.
 
-Mapping: as `run`, but with every output's `bin`.
+Mapping: `Installable::Package` for each installable, not `run`'s app-first order, so
+`.#tool` puts the package `tool` on `PATH` even when an app of that name exists. Then
+every selected output's `bin`.
 
 ### `print-dev-env`
 
@@ -321,10 +326,12 @@ jdix print-dev-env [installable] [--json] [--profile <path>]
 This is the command direnv's `use flake` runs, so its output is the most important
 contract in phase 1.
 
-- The installable selects `devShells.<system>.<name>`, then `devShell.<system>`, then
-  `packages.<system>.default`, then `defaultPackage.<system>`.
-  `Installable::DevShell` implements this order. A package also works and prints its
-  build environment.
+- `Installable::DevShell` selects the shell. With a fragment, `.#tool` tries
+  `devShells.<system>.tool`, then `packages.<system>.tool`, then
+  `legacyPackages.<system>.tool`, then the root attribute `tool`. Without one, it tries
+  `devShells.<system>.default`, then `devShell.<system>`, then
+  `packages.<system>.default`, then `defaultPackage.<system>`. A package also works and
+  prints its build environment.
 - Upstream builds a modified copy of the derivation (`<name>-env`, with a fixed
   environment-capture script as its builder), runs the stdenv setup, and records
   every Bash variable and function. jdix gets the same data by running the dev shell's
@@ -396,7 +403,8 @@ jdix develop [installable] [-c|--command cmd args...] [-i|--ignore-environment] 
 
 - Same selection and environment as `print-dev-env`.
 - With `-c`, jdix writes the `print-dev-env` script to a temporary file and runs
-  `bash --norc --noprofile -c 'source "$1"; shift; exec "$@"' <tmp> cmd args...` on the
+  `bash --noprofile --norc -c 'source "$0"; rm -f -- "$0"; exec "$@"' <tmp> cmd args...`
+  on the
   host with the caller's environment. The shell hook runs, as upstream: the recorded
   run printed `hook-ran` and saw `HOOKED=1`.
 - Exit: the command's status. Upstream runs the command with Bash's `exec`, so a missing
@@ -477,8 +485,9 @@ Mapping and gaps:
   It walks the search order, forces the value to the depth printing needs, and returns a
   tree that keeps what `Value` throws away: floats, paths, derivations (as `.drv` and
   `outPath`), functions with their position, and the shared-value marker for
-  `«repeated»`. The internal evaluator has floats (`eval.rs`). The public `Value` has
-  none, so `Value` gains `Float` and `Path`.
+  `«repeated»`. The internal evaluator has floats (`eval.rs`). That tree is a separate
+  `Printed` type. The public `Value` stays as it is: it derives `Eq`, which `f64`
+  cannot, and derivation arguments never take a float.
 - `--expr` and `-f` map to `evaluate` with `CompatibilityTarget::Nix2_36`, extended with
   an `impure_env` option for `--impure`.
 - Error frames: `Error::At` carries the innermost position. Upstream's `…` trace lines
@@ -760,29 +769,42 @@ Pass '--accept-flake-config' to trust it
 ```
 
 The second line has no `warning:` prefix. In the same run, `bash-prompt` produced no
-warning, so upstream treats some settings as safe and applies them without asking.
-jdix treats `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix` as safe, since
-they only change an interactive prompt.
+warning, so upstream applies prompt settings without asking. Bash expands parameters,
+commands and arithmetic in `PS1`, so a prompt value can run code as the user. jdix
+applies `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix` without asking only
+when the value has no `$` and no backquote outside the prompt escapes `\$` and `\\`,
+which Bash quotes itself. Any other prompt value needs the same decision as a cache
+setting.
 
-jdix's decision:
+jdix's decision, in order:
 
+- An explicit refusal, `--no-accept-flake-config` or
+  `--option accept-flake-config false`: ignore, with upstream's warning. A remembered
+  answer or a prompt cannot override it.
 - `--accept-flake-config` or `accept-flake-config = true`: apply.
+- A remembered `always` answer for this setting and value: apply.
 - Otherwise, when stdin and stderr are both terminals: ask once per setting and value,
   `allow flake setting '<name>' = '<value>'? [y/N/always]`. The prompt was not recorded
   (the recordings had no terminal), so the wording is jdix's own. An `always` answer
-  is stored in `$XDG_DATA_HOME/jdix/trusted-settings.json`, keyed by setting and
+  is stored in `$XDG_DATA_HOME/jdix/trusted-settings.json` (`~/.local/share/jdix` when
+  `XDG_DATA_HOME` is unset), keyed by setting and
   value. That is jdix's own file; jdix never reads or writes Nix's.
 - Otherwise: warn as upstream and ignore.
 
-Only the settings in the nix.conf table can be applied. Others warn
+Only `substituters`, `extra-substituters`, `trusted-public-keys`,
+`extra-trusted-public-keys` and the three prompt settings can be applied. Others warn
 `warning: jdix ignores the flake configuration setting '<name>'`. Applied substituter
-keys extend `trusted-public-keys` only for this command.
+keys extend `trusted-public-keys` only for this command. A flake key that does not parse
+trusts nothing and, as upstream, fails nothing.
+
+With the shared real `/nix/store`, a flake's cache settings are never applied, whatever
+the decision: admission to a shared store needs keys that the system `nix.conf`
+authorized, and a key scoped to one command cannot undo an object it admitted.
 
 Gap: `mise_pkg_nix_eval` accepts only a fixed set of `nixConfig` names and fails the
-evaluation on any other ("unsupported"). `ResolvedInstallable::ignored_nix_config` reports
-names only. jdix needs every root `nixConfig` entry with its value, and unknown names must
-not fail evaluation. The accessor reads the literal attribute set, as
-`requests_submodules` does, before any evaluation.
+evaluation on any other ("unsupported"). Phase 1 adds the settings above, as literals
+only, to that set. jdix reads their values from the literal `nixConfig` attribute set.
+Settings that could change evaluation still fail it.
 
 ## direnv `use flake`
 
@@ -823,15 +845,44 @@ documented unsupported case.
 - **CI (Buildkite, synthetic, offline).** A fixture flake, and a `file://` binary cache
   built at test time and signed with a test key listed in a test `nix.conf`. The tests
   run every phase-1 command end to end against the built `jdix` binary, invoked both as
-  `jdix` and through a `nix` symlink, with an isolated `HOME` and XDG directories. Builds
-  and dev shells need a shell inside the store. The cache fixture provides one when the
-  agent has a static shell (`MISE_PKG_TEST_STATIC_SH`, as the existing build tests use).
-  Without one, those cases are skipped with a printed reason, never silently passed.
-- **Differential (bamboo, not CI).** The recording harness above, run against upstream in
-  the container and against jdix on the host. Untrusted test runs use the `e2e` user.
+  `jdix` and through a `nix` symlink, with an isolated `HOME` and XDG directories. No
+  builder runs: every package is substituted from the signed cache, and the tests also
+  check that a bad signature, a tampered NAR and an offline cache miss fail closed. Dev
+  shells need a real stdenv, so CI covers them only through unit tests; the differential
+  suite and the direnv demo cover them end to end.
+- **Differential (bamboo, not CI).** `crates/mise-pkg-nix-cli/tests/differential/run.sh`
+  runs one case list twice, in two containers over identical `/work` fixtures: upstream
+  in `nixos/nix:2.36.1`, and jdix as `nix` in plain Ubuntu with no Nix. The upstream side
+  first publishes the synthetic packages to a signed `file://` cache that the jdix side
+  trusts. It compares stdout, stderr and exit status, rewriting only jdix's private
+  store paths, and fails on any difference that `expected.txt` does not explain.
 - **direnv demo.** A clean container or user with no Nix, `jdix` on `PATH` as `nix`, a
   nixpkgs `mkShell` flake and an `.envrc` with `use flake`. `direnv exec . hello` must
   run the dev shell's `hello`.
+
+## Known differences
+
+Measured with the differential suite and the recorded cases. Each one is listed in
+`tests/differential/expected.txt`, or covered by a regression test, or both.
+
+- Realised paths are private (`~/.jdix/<id>/r/<alias>`), as [Store and paths](#store-and-paths)
+  describes, so `--print-out-paths`, `result` targets and `PATH` differ by design.
+- `flake metadata` has no `Fingerprint` line and no `fingerprint` key (gap 12).
+- Evaluation errors lack upstream's `… while calling the 'throw' builtin` trace lines
+  and the source excerpt under `cannot convert a function to JSON` (gap 7).
+- `print-dev-env`: `LINENO` differs, `NIX_CFLAGS_COMPILE` keeps `-frandom-seed=out`
+  where upstream has the output hash prefix, `dontAddDisableDepTrack` is missing and
+  `noBrokenSymlinksHookInstalled` is extra. None of these changes the shell.
+- Dev shells are Linux-only in phase 1. On macOS, `print-dev-env` and `develop` report
+  an unsupported environment capture.
+- Local `git+file` and `path:` inputs of a flake are not fetched yet; only the flake
+  itself may be local. Remote inputs are fetched over HTTPS.
+- Substitution is quiet: jdix does not print upstream's `these N paths will be fetched
+  (...)` and `copying path '...' from '...'...` progress lines, in `build` or in
+  `path-info` of an output that is not realised.
+- In the differential suite, jdix's dev-shell cases run in a default Docker container,
+  where Bubblewrap cannot mount `/proc`. They are expected to differ there and are
+  checked on the host instead, through the direnv demo and the recorded cases.
 
 ## Gap summary
 
@@ -845,7 +896,7 @@ documented unsupported case.
 | 6 | Evaluate an attribute path with printable values (floats, paths, functions, derivations, `«repeated»`) | `mise-pkg-nix-eval` | eval, flake show |
 | 7 | Error frame trace | `mise-pkg-nix-eval` | eval errors |
 | 8 | Lock resolution and lock diff | `mise-pkg-nix-eval` or `mise-pkg-nix-build` | flake lock, update, prefetch |
-| 9 | `nixConfig` with values; unknown names must not fail | `mise-pkg-nix-eval` | nixConfig |
+| 9 | `nixConfig` cache and prompt settings as literals | `mise-pkg-nix-eval` | nixConfig |
 | 10 | Several outputs per installable (`^out,dev`, `^*`) | `mise-pkg-nix-build` | build |
 | 11 | `deriver`, `signatures` and `registrationTime` in store metadata | `mise-pkg-store` | path-info |
 | 12 | Upstream's flake fingerprint | none | flake metadata (unsupported) |
