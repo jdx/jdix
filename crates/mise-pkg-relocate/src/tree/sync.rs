@@ -1,145 +1,212 @@
-// Linux filesystems can combine journal commits for concurrent fsyncs.
-// Pass the open files themselves to at most four workers. A rendezvous
-// channel per worker keeps at most four extra file descriptors in flight.
-use std::collections::VecDeque;
+// A sync per file cost one journal commit each and dominated relocations,
+// even spread over workers. One syncfs once the copy is complete persists
+// every file, directory, link and sealed mode it wrote. It also writes back
+// other dirty data on the filesystem.
+//
+// Since Linux 5.8, syncfs reports any writeback error on the filesystem
+// since the descriptor it is given was opened. The output directory is
+// opened before the copy writes anything, and every tree of the copy is
+// created inside it, so an error from any write of the copy still fails
+// it. Only filesystems whose own superblock records those errors qualify:
+// a stacked one such as OverlayFS can lose an error on the filesystem
+// beneath it. Elsewhere, and on an older kernel, each file is synced as it
+// is written, which reports its errors, and the final syncfs still makes
+// the directories, links and sealed modes durable.
 use std::fs::File;
 use std::io;
-use std::sync::mpsc::{SyncSender, sync_channel};
-use std::thread::{self, JoinHandle};
-
-const WIDTH: usize = 4;
-
-struct Worker {
-    tx: SyncSender<File>,
-    task: JoinHandle<io::Result<()>>,
-}
-
-impl Worker {
-    fn start() -> io::Result<Self> {
-        let (tx, rx) = sync_channel::<File>(0);
-        let task = thread::Builder::new().spawn(move || {
-            for file in rx {
-                file.sync_all()?;
-            }
-            Ok(())
-        })?;
-        Ok(Self { tx, task })
-    }
-
-    fn finish(self) -> io::Result<()> {
-        drop(self.tx);
-        self.task
-            .join()
-            .map_err(|_| io::Error::other("sync worker panicked"))?
-    }
-}
+use std::path::Path;
+use std::sync::OnceLock;
 
 #[derive(Default)]
 pub(super) struct Writes {
-    count: usize,
-    workers: VecDeque<Worker>,
+    // The output directory, opened before the copy wrote anything.
+    output: Option<File>,
+    // Whether the final sync alone covers the files too.
+    batched: bool,
+    wrote: bool,
 }
 
 impl Writes {
-    fn start(&mut self, file: &File) {
-        // Probe once with the copy loop's own file still open. On a tight
-        // descriptor limit keep the serial path. Drop all probe handles
-        // before starting workers. Other threads can still open files.
-        if (0..WIDTH)
-            .map(|_| file.try_clone())
-            .collect::<io::Result<Vec<_>>>()
-            .is_err()
-        {
-            return;
-        }
-        for _ in 0..WIDTH {
-            let Ok(worker) = Worker::start() else {
-                break;
-            };
-            self.workers.push_back(worker);
-        }
+    /// Start a copy into `output` before anything is written to it. Without
+    /// this call each file is synced on its own and nothing else is.
+    pub(super) fn begin(&mut self, output: &Path) -> io::Result<()> {
+        let dir = File::open(output)?;
+        self.batched = batched(&dir)?;
+        self.output = Some(dir);
+        Ok(())
     }
 
+    /// A file the copy wrote and closes with this call.
     pub(super) fn sync(&mut self, file: File) -> io::Result<()> {
-        self.count = self.count.saturating_add(1);
-        // Avoid spawning workers for small closures. If thread creation
-        // fails, use the available workers or continue synchronously.
-        if self.count == WIDTH + 1 {
-            self.start(&file);
+        self.wrote = true;
+        if self.batched {
+            return Ok(());
         }
-        let Some(worker) = self.workers.pop_front() else {
-            return file.sync_all();
-        };
-        if worker.tx.send(file).is_err() {
-            worker.finish()?;
-            return Err(io::Error::other("sync worker stopped unexpectedly"));
-        }
-        self.workers.push_back(worker);
-        Ok(())
+        file.sync_all()
     }
 
-    pub(super) fn finish(mut self) -> io::Result<()> {
-        while let Some(worker) = self.workers.pop_front() {
-            worker.finish()?;
-        }
-        Ok(())
+    /// A directory, symbolic link or hard link the copy created.
+    pub(super) fn created(&mut self) {
+        self.wrote = true;
+    }
+
+    /// Persist everything written into the output. A copy that wrote
+    /// nothing, such as a check of an existing installation, syncs nothing.
+    pub(super) fn finish(self) -> io::Result<()> {
+        let Some(dir) = self.output.filter(|_| self.wrote) else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        SYNCS.with(|n| n.set(n.get() + 1));
+        Ok(rustix::io::retry_on_intr(|| rustix::fs::syncfs(&dir))?)
     }
 }
 
-impl Drop for Writes {
-    fn drop(&mut self) {
-        // Also join on an aborted copy before the caller removes the tree.
-        for worker in self.workers.drain(..) {
-            let _ = worker.finish();
-        }
+/// Whether one syncfs through `dir` reports every writeback error of what
+/// is written below it.
+fn batched(dir: &File) -> io::Result<bool> {
+    static KERNEL: OnceLock<bool> = OnceLock::new();
+    let kernel = *KERNEL
+        .get_or_init(|| reports_writeback_errors(rustix::system::uname().release().to_bytes()));
+    Ok(kernel && records_own_errors(rustix::fs::fstatfs(dir)?.f_type as u32))
+}
+
+/// Whether a kernel release such as `5.15.0-91-generic` is 5.8 or later.
+/// A release that does not parse counts as older.
+fn reports_writeback_errors(release: &[u8]) -> bool {
+    let mut parts = release.split(|&byte| byte == b'.').map(|part| {
+        let digits = part.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        std::str::from_utf8(&part[..digits])
+            .ok()?
+            .parse::<u32>()
+            .ok()
+    });
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (5, 8),
+        _ => false,
     }
+}
+
+/// Local filesystems whose writeback errors are recorded on their own
+/// superblock, by statfs magic: ext2, ext3 and ext4 share one; then XFS,
+/// Btrfs and tmpfs.
+fn records_own_errors(magic: u32) -> bool {
+    matches!(magic, 0xEF53 | 0x5846_5342 | 0x9123_683E | 0x0102_1994)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::CopyState;
 
-    #[test]
-    fn failed_sync_stops_reuse_or_report_publication() {
-        // Linux rejects fsync on /dev/null. A worker can encounter this
-        // error after the caller has moved on to the next file.
-        let bad = || File::open("/dev/null").unwrap();
-        let expected = bad().sync_all().unwrap_err().raw_os_error();
-        for index in [0, WIDTH, WIDTH * 2 - 1, WIDTH * 3] {
-            let mut state = CopyState::default();
-            let result = (0..=WIDTH * 3).try_for_each(|i| {
-                let file = if i == index {
-                    bad()
-                } else {
-                    tempfile::tempfile().unwrap()
-                };
-                state.writes.sync(file)
-            });
-            let error = result
-                .and_then(|_| state.finish(std::path::Path::new("/"), |_| Ok(())))
-                .unwrap_err();
-            assert_eq!(error.raw_os_error(), expected);
+    // A copy into `dir`, forced onto the batched path or the fallback.
+    fn writes(dir: &Path, batched: bool) -> Writes {
+        Writes {
+            output: Some(File::open(dir).unwrap()),
+            batched,
+            wrote: false,
         }
     }
 
     #[test]
-    fn bounded_workers_are_joined_on_abort() {
+    fn one_sync_covers_every_file() {
+        let dir = tempfile::tempdir().unwrap();
+        SYNCS.with(|n| n.set(0));
         let mut writes = Writes::default();
-        for i in 1..=WIDTH * 4 {
-            writes.sync(tempfile::tempfile().unwrap()).unwrap();
-            assert_eq!(writes.workers.len(), if i <= WIDTH { 0 } else { WIDTH });
+        writes.begin(dir.path()).unwrap();
+        for _ in 0..16 {
+            writes
+                .sync(tempfile::tempfile_in(dir.path()).unwrap())
+                .unwrap();
         }
-        // Observe shutdown after CopyState is dropped without finish().
-        let (tx, rx) = sync_channel::<File>(0);
-        let (done, signal) = std::sync::mpsc::channel();
-        let task = thread::spawn(move || {
-            assert!(rx.recv().is_err());
-            done.send(()).unwrap();
-            Ok(())
-        });
-        writes.workers.push_back(Worker { tx, task });
-        drop(writes);
-        signal.try_recv().unwrap();
+        writes.finish().unwrap();
+        assert_eq!(SYNCS.with(|n| n.get()), 1);
+    }
+
+    #[test]
+    fn only_a_copy_that_wrote_something_syncs() {
+        let dir = tempfile::tempdir().unwrap();
+        for batched in [true, false] {
+            SYNCS.with(|n| n.set(0));
+            writes(dir.path(), batched).finish().unwrap();
+            assert_eq!(SYNCS.with(|n| n.get()), 0);
+            // A copy of only directories and links.
+            let mut created = writes(dir.path(), batched);
+            created.created();
+            created.finish().unwrap();
+            assert_eq!(SYNCS.with(|n| n.get()), 1);
+        }
+    }
+
+    #[test]
+    fn the_fallback_syncs_each_file_then_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        // Linux rejects fsync on /dev/null: only the fallback syncs it.
+        let null = || File::open("/dev/null").unwrap();
+        assert!(writes(dir.path(), false).sync(null()).is_err());
+        writes(dir.path(), true).sync(null()).unwrap();
+        SYNCS.with(|n| n.set(0));
+        let mut fallback = writes(dir.path(), false);
+        fallback
+            .sync(tempfile::tempfile_in(dir.path()).unwrap())
+            .unwrap();
+        fallback.finish().unwrap();
+        assert_eq!(SYNCS.with(|n| n.get()), 1);
+    }
+
+    #[test]
+    fn without_begin_each_file_is_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        SYNCS.with(|n| n.set(0));
+        let mut writes = Writes::default();
+        writes
+            .sync(tempfile::tempfile_in(dir.path()).unwrap())
+            .unwrap();
+        writes.created();
+        writes.finish().unwrap();
+        assert_eq!(SYNCS.with(|n| n.get()), 0);
+        assert!(
+            Writes::default()
+                .sync(File::open("/dev/null").unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn only_kernels_that_report_writeback_errors_sync_once() {
+        for (release, batched) in [
+            ("5.8.0", true),
+            ("5.15.0-91-generic", true),
+            ("6.1.0+", true),
+            ("7.0.0-48-generic", true),
+            ("10.0", true),
+            ("5.7.19", false),
+            ("4.19.0-27-amd64", false),
+            ("3.10.0-1160.el7.x86_64", false),
+            ("5", false),
+            ("", false),
+            ("linux", false),
+        ] {
+            assert_eq!(
+                reports_writeback_errors(release.as_bytes()),
+                batched,
+                "{release}"
+            );
+        }
+    }
+
+    #[test]
+    fn stacked_and_remote_filesystems_sync_each_file() {
+        for magic in [0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994] {
+            assert!(records_own_errors(magic), "{magic:#x}");
+        }
+        // OverlayFS, FUSE, NFS, ZFS and SMB2.
+        for magic in [0x794C_7630, 0x6573_5546, 0x6969, 0x2FC1_2FC1, 0xFE53_4D42] {
+            assert!(!records_own_errors(magic), "{magic:#x}");
+        }
     }
 }
