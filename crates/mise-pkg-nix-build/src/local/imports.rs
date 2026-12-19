@@ -47,9 +47,35 @@ impl LocalFlake {
         system: &str,
         installable: Installable<'_>,
         trees: &[FetchTree<'_>],
+        realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
+    ) -> Result<ResolvedInstallable, BuildError> {
+        self.resolve_imports(inputs, system, installable, (trees, None), realize)
+    }
+
+    /// Like [Self::resolve_with_imports_trusted], fetching sources the
+    /// evaluated code locks itself through `fetcher`, such as
+    /// [crate::LockedFetches], as [Self::resolve_installable_with_fetches]
+    /// does. Unlocked fetches fail as in Nix's pure evaluation mode.
+    pub fn resolve_with_imports_trusted_with_fetches(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        (trees, fetcher): (&[FetchTree<'_>], &dyn LockedFetcher),
+        realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
+    ) -> Result<ResolvedInstallable, BuildError> {
+        self.resolve_imports(inputs, system, installable, (trees, Some(fetcher)), realize)
+    }
+
+    fn resolve_imports(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        (trees, fetcher): (&[FetchTree<'_>], Option<&dyn LockedFetcher>),
         mut realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
     ) -> Result<ResolvedInstallable, BuildError> {
-        self.with_planner(inputs, system, installable, None, |plan| {
+        self.with_planner(inputs, system, installable, fetcher, |plan| {
             retry(
                 installable,
                 GitDemands::default(),
@@ -82,8 +108,49 @@ impl LocalFlake {
             &ShallowGitSources<'_>,
         ) -> Result<(String, SourceSnapshot), BuildError>,
     ) -> Result<ShallowGitResolution, BuildError> {
+        self.resolve_sources(inputs, system, installable, (policy, None), send, realize)
+    }
+
+    /// Like [Self::resolve_with_sources_trusted], fetching sources the
+    /// evaluated code locks itself through `fetcher`, such as
+    /// [crate::LockedFetches]. Plan the result with
+    /// [ShallowGitSources::plan_recorded_with_fetches] and the same fetcher.
+    pub fn resolve_with_sources_trusted_with_fetches<R: Read>(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        (policy, fetcher): (ShallowGitPolicy<'_>, &dyn LockedFetcher),
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+        realize: impl FnMut(
+            &FlakeClosure,
+            &ShallowGitSources<'_>,
+        ) -> Result<(String, SourceSnapshot), BuildError>,
+    ) -> Result<ShallowGitResolution, BuildError> {
+        self.resolve_sources(
+            inputs,
+            system,
+            installable,
+            (policy, Some(fetcher)),
+            send,
+            realize,
+        )
+    }
+
+    fn resolve_sources<R: Read>(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        (policy, fetcher): (ShallowGitPolicy<'_>, Option<&dyn LockedFetcher>),
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+        realize: impl FnMut(
+            &FlakeClosure,
+            &ShallowGitSources<'_>,
+        ) -> Result<(String, SourceSnapshot), BuildError>,
+    ) -> Result<ShallowGitResolution, BuildError> {
         let git = GitDemands::new(self.nar_hash(), policy)?;
-        self.with_planner(inputs, system, installable, None, |plan| {
+        self.with_planner(inputs, system, installable, fetcher, |plan| {
             retry(installable, git, send, plan, realize)
         })
     }
