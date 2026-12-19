@@ -79,15 +79,21 @@ pub(super) fn verify(
     {
         return Ok(());
     }
+    // Without usable state nothing can be recorded: hash in full, without
+    // walking the object first.
+    if super::create_private(&directory)
+        .and_then(|_| open(&directory))
+        .is_err()
+    {
+        return full();
+    }
     let header = binding.len();
     let mut before = binding;
     let before = snapshot(path, &mut before).map(|()| before);
     // Before the full hash reads anything, so that every later change has a
     // newer change time than the snapshot records.
     let settled = match &before {
-        Ok(before) => super::create_private(&directory)
-            .and_then(|_| open(&directory))
-            .and_then(|_| settle(&directory, &before[header..])),
+        Ok(before) => settle(&directory, &before[header..]),
         Err(_) => Err(invalid("no snapshot")),
     };
     if let Err(error) = full() {
@@ -110,17 +116,34 @@ pub(super) fn verify(
 /// Remove every fingerprint in `store`, so that the next reuse of each
 /// verbatim object hashes it in full.
 pub(crate) fn forget_all(store: &Path) -> io::Result<()> {
-    // As the installs do: absolute, without trailing slashes or `/.`.
-    let store = std::path::absolute(store.components().as_path())?;
+    // Installs open the store without following a final symlink and record
+    // beside the directory itself, so every spelling of an existing store,
+    // one ending in `..` included, names the state they recorded in. One
+    // that does not exist keeps its spelling, without trailing slashes or
+    // `/.`, as the installs do.
+    let (store, lock) = match fs::canonicalize(store) {
+        Ok(store) => {
+            // Wait for the installs of this store, which hold it shared
+            // throughout, so that none records after this returns.
+            let lock = super::StoreLock::exclusive(File::open(&store)?)?;
+            (store, Some(lock))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            (std::path::absolute(store.components().as_path())?, None)
+        }
+        Err(error) => return Err(error),
+    };
     // A store without a state directory records nothing.
     let Ok(directory) = directory(&store) else {
         return Ok(());
     };
-    match open(&directory) {
+    let result = match open(&directory) {
         Ok(_) => fs::remove_dir_all(directory),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
-    }
+    };
+    drop(lock);
+    result
 }
 
 /// The directory of fingerprints for the objects in `store`. It may not
@@ -204,8 +227,9 @@ fn entry(
         .checked_sub(1)
         .ok_or_else(|| invalid("too many entries"))?;
     let directory = describe(path, relative, out)?;
-    // Larger than a manifest can be: it could never be read back.
-    if out.len() as u64 > LIMIT {
+    // Larger than a manifest can be, with its entry count: it could never
+    // be read back.
+    if out.len() as u64 + 8 > LIMIT {
         return Err(invalid("too many entries to record"));
     }
     if directory {
@@ -500,6 +524,9 @@ fn write(directory: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         .prefix(".tmp-")
         .tempfile_in(directory)?;
     temp.write_all(bytes)?;
+    // The umask may have left it unreadable.
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
     temp.persist(directory.join(name))?;
     Ok(())
 }
