@@ -967,7 +967,13 @@ impl Runner for FakeMac<'_> {
                 self.passphrase = None;
             }
             ("/bin/sh", ["-c", script]) => {
-                // Only ever a fixed pipe from the keychain to diskutil.
+                // Only ever a fixed pipe from the keychain to diskutil,
+                // after a check that the volume is locked when unlocking.
+                let unlock_guard = format!(
+                    "/usr/sbin/diskutil info -plist {UUID} | /usr/bin/plutil -extract Locked raw - \
+                     | /usr/bin/grep -qx true || exit 0; "
+                );
+                let script = script.strip_prefix(&unlock_guard).unwrap_or(script);
                 let (read, run) = script.split_once(" | ").unwrap();
                 assert_eq!(
                     read,

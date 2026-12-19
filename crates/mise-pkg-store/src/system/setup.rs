@@ -71,6 +71,8 @@ pub(super) const DAEMON_PLIST: &str = "/Library/LaunchDaemons/dev.jdx.mise-pkg.n
 const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 const SECURITY: &str = "/usr/bin/security";
 const SH: &str = "/bin/sh";
+const PLUTIL: &str = "/usr/bin/plutil";
+const GREP: &str = "/usr/bin/grep";
 /// Replaced, when a step runs, by the plan's passphrase, which is never shown.
 const PASSPHRASE: &str = "{passphrase}";
 /// Replaced, when a step runs, by the UUID of the [VOLUME] volume.
@@ -1427,11 +1429,17 @@ fn with_passphrase(tail: &str) -> String {
     )
 }
 
-/// The fixed command that unlocks the volume `uuid`.
+/// The fixed command that unlocks the volume `uuid` if it is locked, and
+/// does nothing otherwise. `unlockVolume` mounts it at its fstab mount
+/// point, `/nix`, by itself. The passphrase is read only when needed.
 fn unlock_command(uuid: &str) -> String {
-    with_passphrase(&format!(
-        "{DISKUTIL} apfs unlockVolume {uuid} -stdinpassphrase"
-    ))
+    format!(
+        "{DISKUTIL} info -plist {uuid} | {PLUTIL} -extract Locked raw - | {GREP} -qx true \
+         || exit 0; {}",
+        with_passphrase(&format!(
+            "{DISKUTIL} apfs unlockVolume {uuid} -stdinpassphrase"
+        ))
+    )
 }
 
 /// The unlock daemon's plist for the volume `uuid`: one fixed command, run
@@ -1462,7 +1470,15 @@ pub(super) fn daemon_plist(uuid: &str) -> String {
 
 /// What the unlock daemon runs or reads. Root alone must be able to change
 /// any of them, or the daemon would run what someone else wrote.
-const DAEMON_INPUTS: [&str; 5] = [DAEMON_PLIST, SH, SECURITY, DISKUTIL, SYSTEM_KEYCHAIN];
+const DAEMON_INPUTS: [&str; 7] = [
+    DAEMON_PLIST,
+    SH,
+    SECURITY,
+    DISKUTIL,
+    PLUTIL,
+    GREP,
+    SYSTEM_KEYCHAIN,
+];
 
 /// Refuse the unlock daemon if anyone but root could change what it runs.
 fn trusted_daemon(host: &Host) -> Result<(), Refusal> {
