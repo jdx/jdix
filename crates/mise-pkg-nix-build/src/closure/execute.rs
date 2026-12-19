@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
 
-pub(super) struct Realization {
+pub(crate) struct Realization {
     pub(super) closure: Vec<LocalObject>,
     pub(super) cached: Vec<CachedOutput>,
     pub(super) fetched: Vec<FetchedOutput>,
@@ -70,7 +70,7 @@ impl ClosurePlan {
         self.capture_source(&result.closure)
     }
 
-    fn require_package(&self) -> Result<(), BuildError> {
+    pub(super) fn require_package(&self) -> Result<(), BuildError> {
         match self.shell_inputs {
             Some(_) => Err(BuildError::Invalid(
                 "a development shell plan has no package output".into(),
@@ -204,6 +204,13 @@ impl ClosurePlan {
                 Some(roots) => self.shell_closure(roots, [])?,
                 None => self.runtime_closure()?,
             },
+        };
+        // In the system store, local outputs join the cached objects at
+        // their original paths.
+        let closure = if self.system {
+            super::system::publish(closure)?
+        } else {
+            closure
         };
         Ok(Realization {
             closure,

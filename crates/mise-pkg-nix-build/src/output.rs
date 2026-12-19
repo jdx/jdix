@@ -456,7 +456,7 @@ pub(super) fn canonicalize(path: &Path, depth: usize) -> Result<(), BuildError> 
 /// rather than audited for references. The root must be a regular file or
 /// directory. Links are hashed as data and never followed. As in Nix, a
 /// file is executable exactly when its owner can execute it.
-pub(super) fn nar_digest<D: Digest>(root: &Path) -> Result<sha2::digest::Output<D>, BuildError> {
+pub(crate) fn nar_digest<D: Digest>(root: &Path) -> Result<sha2::digest::Output<D>, BuildError> {
     let mut hash = D::new();
     nar_write(root, &mut DigestWriter(&mut hash))?;
     Ok(hash.finalize())
@@ -480,7 +480,7 @@ pub(crate) fn nar_size(root: &Path) -> Result<u64, BuildError> {
     Ok(counter.0)
 }
 
-fn nar_write<W: std::io::Write>(root: &Path, hash: &mut W) -> Result<(), BuildError> {
+pub(crate) fn nar_write<W: std::io::Write>(root: &Path, hash: &mut W) -> Result<(), BuildError> {
     fn string<W: std::io::Write>(hash: &mut W, bytes: &[u8]) -> std::io::Result<()> {
         hash.write_all(&(bytes.len() as u64).to_le_bytes())?;
         hash.write_all(bytes)?;

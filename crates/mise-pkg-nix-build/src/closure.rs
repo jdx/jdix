@@ -1,9 +1,10 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
-use crate::derivation::store::{private_dir, relocate_objects, store_name};
+use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
 use crate::derivation::{Download, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash};
 use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
+use execute::Realization;
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::{Client, InstalledSource, derivation::FixedHash, source::LargeSource};
 use serde::Serialize;
@@ -19,6 +20,7 @@ mod execute;
 mod program;
 mod receipt;
 mod replay;
+mod system;
 pub use develop::{DevShellInputs, dev_shell_inputs};
 #[cfg(target_os = "linux")]
 pub(crate) use program::GoVendorEnv;
@@ -63,6 +65,9 @@ pub struct ClosurePlan {
     /// outputs of its input derivations, its sources and the stdenv shell.
     /// `None` for a package.
     shell_inputs: Option<BTreeSet<String>>,
+    /// The store is the user's system store, see [mise_pkg_store::system].
+    /// Realization then publishes local outputs there too.
+    system: bool,
 }
 
 /// What a plan realizes: one package output, or a development shell's inputs.
@@ -158,6 +163,20 @@ pub enum Origin {
     LocalSource,
     /// Built locally by the recipe with this ID.
     Built { recipe_id: String },
+}
+
+/// The result of [ClosurePlan::execute_in_system_store_trusted]: the
+/// package in the user's system store, where nothing is relocated.
+#[derive(Debug)]
+pub struct SystemReport {
+    /// The package output and its runtime closure, the package output
+    /// first, each at its original store path.
+    pub objects: Vec<LocalObject>,
+    /// As in [ClosureReport].
+    pub origins: BTreeMap<String, Origin>,
+    pub cached: Vec<CachedOutput>,
+    pub fetched: Vec<FetchedOutput>,
+    pub built: Vec<LocalBuild>,
 }
 
 /// The result of [ClosurePlan::execute_trusted].
@@ -357,7 +376,7 @@ impl ClosurePlan {
             }
         }
         let (store, builds) = directories;
-        private_dir(store)?;
+        let system = store_dir(store)?;
         private_dir(builds)?;
         let output = match goal {
             Goal::Package(output) => {
@@ -546,6 +565,7 @@ impl ClosurePlan {
                 graph: None,
                 public_go_proxy: None,
                 shell_inputs,
+                system,
             });
         };
         debug_assert!(output.is_none() || first == root);
@@ -754,6 +774,7 @@ impl ClosurePlan {
             graph: Some(graph),
             public_go_proxy: public_go_proxy.cloned(),
             shell_inputs,
+            system,
         })
     }
 
@@ -792,6 +813,12 @@ impl ClosurePlan {
         self.objects.values()
     }
 
+    /// Whether the plan's store is the user's system store, where every
+    /// realized object ends up at its original path.
+    pub fn in_system_store(&self) -> bool {
+        self.system
+    }
+
     fn relocate(
         &self,
         closure: &[LocalObject],
@@ -802,7 +829,49 @@ impl ClosurePlan {
         prefix: &Path,
     ) -> Result<ClosureReport, BuildError> {
         let relocation = relocate_objects(closure, output, prefix)?;
-        let origins = closure
+        let origins = self.origins(closure, &fetched, &built);
+        Ok(ClosureReport {
+            relocation,
+            origins,
+            cached,
+            fetched,
+            built,
+        })
+    }
+
+    /// The report for a closure already at its original paths in the
+    /// system store, with nothing relocated.
+    pub(super) fn system_report(&self, result: Realization) -> Result<SystemReport, BuildError> {
+        if !self.system {
+            return Err(Invalid("the plan's store is not the system store".into()));
+        }
+        if let Some(object) = result
+            .closure
+            .iter()
+            .find(|object| object.path.as_os_str() != object.store_path.as_str())
+        {
+            return Err(Invalid(format!(
+                "{} is not at its store path",
+                object.store_path
+            )));
+        }
+        let origins = self.origins(&result.closure, &result.fetched, &result.built);
+        Ok(SystemReport {
+            objects: result.closure,
+            origins,
+            cached: result.cached,
+            fetched: result.fetched,
+            built: result.built,
+        })
+    }
+
+    fn origins(
+        &self,
+        closure: &[LocalObject],
+        fetched: &[FetchedOutput],
+        built: &[LocalBuild],
+    ) -> BTreeMap<String, Origin> {
+        closure
             .iter()
             .map(|object| {
                 let path = &object.store_path;
@@ -816,14 +885,7 @@ impl ClosurePlan {
                 };
                 (object.store_path.clone(), origin)
             })
-            .collect();
-        Ok(ClosureReport {
-            relocation,
-            origins,
-            cached,
-            fetched,
-            built,
-        })
+            .collect()
     }
 
     /// The cached package output first, then every object it reaches.
