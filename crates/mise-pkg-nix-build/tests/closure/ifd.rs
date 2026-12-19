@@ -213,6 +213,20 @@ fn evaluate_build_and_import_a_generated_expression_offline() {
     "#,
     );
     check(r#"echo '"answer"' > "$out""#);
+    // Like a patched nixpkgs: store paths without string context are text
+    // to Nix when their hashes name no input, however long their names.
+    // nixpkgs' wrapper tests mention one with 5000 bytes.
+    check(
+        r#"
+            ${boot}/bin/mkdir -p "$out"
+            echo 'import ./name.nix' > "$out/default.nix"
+            echo '"answer"' > "$out/name.nix"
+            o=o; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do o=$o$o; done
+            z=00000000000000000000000000000000
+            echo "PATH=/nix/store/$z-l$o$o:/bin" > "$out/wrapper.env"
+            echo "see /nix/store/zhl06xkpkjr8mwnzkgh5xlz0hjxcrwg6-hello-2.12.1" > "$out/README.md"
+    "#,
+    );
 }
 
 fn check(generator: &str) {

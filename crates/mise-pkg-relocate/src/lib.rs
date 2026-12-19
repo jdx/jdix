@@ -169,7 +169,9 @@ impl Report {
 /// plain text to Nix, which finds references by hash. Relocation points it
 /// at `prefix/_<digest>`, a path of the same length that depends only on the
 /// reference. Relocation never creates a name starting with `_` in the prefix,
-/// so the path never exists, and it lists each one in [Report::dangling]. A
+/// so the path never exists, and it lists each one in [Report::dangling]. Its
+/// name may be any length. One relocation rewrites at most 4096 distinct
+/// dangling paths of at most about 16 MiB in total, and fails past that. A
 /// path that shares an object's hash part, a symlink to a missing object, and
 /// any reference in [relocate_store] still fail.
 ///
