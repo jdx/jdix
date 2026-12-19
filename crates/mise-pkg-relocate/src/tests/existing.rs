@@ -236,21 +236,23 @@ fn reproduces_signed_images_without_changing_them() {
     fs::create_dir_all(root.join("bin")).unwrap();
     let main = source.path().join("main.c");
     fs::write(&main, "int main(void) { return 0; }").unwrap();
-    let tool = root.join("bin/tool");
-    let built = Command::new("/usr/bin/cc")
-        .arg(&main)
-        .arg("-o")
-        .arg(&tool)
-        .arg(format!("-Wl,-rpath,{}/lib", library.store_path))
-        .status()
-        .unwrap();
-    assert!(built.success());
+    // Two images, signed together.
+    for name in ["tool", "other"] {
+        let built = Command::new("/usr/bin/cc")
+            .arg(&main)
+            .arg("-o")
+            .arg(root.join("bin").join(name))
+            .arg(format!("-Wl,-rpath,{}/lib", library.store_path))
+            .status()
+            .unwrap();
+        assert!(built.success());
+    }
     fs::remove_file(main).unwrap();
     fs::write(input(source.path(), library), b"inert").unwrap();
 
     let prefix = output.path();
     let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
-    assert_eq!(report.macho_files_signed, 1);
+    assert_eq!(report.macho_files_signed, 2);
     let verify = || verify_relocated(source.path(), prefix, &objects);
     let file = report.objects[0].path.join("bin/tool");
     let before = (fs::read(&file).unwrap(), file.metadata().unwrap().ino());
