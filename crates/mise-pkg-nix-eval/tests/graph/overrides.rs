@@ -48,6 +48,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "github:sample/original?ref=pull/41/head",
         "github:sample/original/0123456789abcdef",
         "github:sample/original?ref=0123456789abcdef",
+        "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original?dir=flakes/library",
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
     ] {
@@ -148,6 +149,18 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "github:sample/original?dir=lib&host=other",
         ),
         consumer.replace("github:sample/original", "github:sample/original/abcdef"),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original?rev=0123456789abcdef",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567&dir=sub",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original?rev=0123456789ABCDEF0123456789abcdef01234567",
+        ),
         consumer.replace(
             "github:sample/original",
             "github:sample/original/pull/0/head",
