@@ -262,6 +262,9 @@ fn reproduces_signed_images_without_changing_them() {
     if !supports_reuse(prefix) {
         return;
     }
+    // codesign replaces the file through its directory.
+    let dir = file.parent().unwrap();
+    writable(dir, 0o555);
     writable(&file, 0o555);
     let signed = Command::new("/usr/bin/codesign")
         .args([
@@ -275,7 +278,10 @@ fn reproduces_signed_images_without_changing_them() {
         .status()
         .unwrap();
     assert!(signed.success());
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
+    for path in [&file, dir] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    assert_ne!(fs::read(&file).unwrap(), before.0);
     assert_eq!(
         verify().unwrap_err().kind(),
         std::io::ErrorKind::InvalidData
