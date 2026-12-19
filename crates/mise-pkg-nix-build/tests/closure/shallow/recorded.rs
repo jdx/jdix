@@ -3,8 +3,8 @@ use super::{
 };
 use flate2::{Compression, write::ZlibEncoder};
 use mise_pkg_nix_build::{
-    BuildError, FlakeClosure, LocalBuildReceipt, ShallowGitCache, ShallowGitPolicy,
-    ShallowGitResolution,
+    BuildError, FlakeClosure, LocalBuildReceipt, PlanOptions, RecordedPlan, ShallowGitCache,
+    ShallowGitPolicy, ShallowGitResolution,
 };
 use sha1::{Digest, Sha1};
 use std::{
@@ -182,16 +182,20 @@ fn bind_exact_demand_before_any_cache_query() {
     let graph = &answer.resolved.closure;
     let trees = answer.sources().unwrap();
     let dirs = Dirs::new();
-    let paths = (dirs.store.as_path(), dirs.builds.as_path());
+    let paths = dirs.build_dirs();
     let signed = signed(graph, b"unused".to_vec());
     let client = signed.client();
     let refuse = |trees: &ShallowGitSources<'_>, root: &LocalFlake, graph: &FlakeClosure| {
         assert!(
-            trees
-                .plan_recorded::<io::Empty>(root, (graph, "out"), &client, paths, |_| panic!(
-                    "cache before validation"
-                ))
-                .is_err()
+            root.plan_recorded::<io::Empty>(
+                graph,
+                "out",
+                &client,
+                paths,
+                PlanOptions::new().with_shallow_git(trees),
+                |_| panic!("cache before validation"),
+            )
+            .is_err()
         );
     };
     assert!(resolve(&root1, &[], &cache, None).is_err());
@@ -215,8 +219,15 @@ fn bind_exact_demand_before_any_cache_query() {
     let mut wrong = pin.clone();
     wrong.nar_hash = unused.nar_hash;
     assert!(resolve(&root1, &[wrong], &cache, None).is_err());
-    let plan = trees
-        .plan_recorded(&root1, (graph, "out"), &client, paths, |k| signed.fetch(k))
+    let plan = root1
+        .plan_recorded(
+            graph,
+            "out",
+            &client,
+            paths,
+            PlanOptions::new().with_shallow_git(&trees),
+            |k| signed.fetch(k),
+        )
         .unwrap();
     assert_eq!(plan.plan().builds(), [graph.drv_path.as_str()]);
     let path = graph.derivations[&graph.drv_path].json["env"]["src"]
@@ -246,16 +257,22 @@ fn build_from_verified_git_then_replay_without_a_builder() {
     let cold = resolve(&root, pins, &cache, Some(&pack)).unwrap();
     let graph = &cold.resolved.closure;
     let dirs = Dirs::new();
-    let paths = (dirs.store.as_path(), dirs.builds.as_path());
+    let paths = dirs.build_dirs();
     let dir = dirs.store.parent().unwrap();
     let file = dir.join("receipt");
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let signed = signed(graph, shell);
     let client = signed.client();
-    let plan = cold
-        .sources()
-        .unwrap()
-        .plan_recorded(&root, (graph, "out"), &client, paths, |k| signed.fetch(k))
+    let trees = cold.sources().unwrap();
+    let plan = root
+        .plan_recorded(
+            graph,
+            "out",
+            &client,
+            paths,
+            PlanOptions::new().with_shallow_git(&trees),
+            |k| signed.fetch(k),
+        )
         .unwrap();
     assert_eq!(plan.plan().builds(), [graph.drv_path.as_str()]);
     assert!(plan.plan().fetches().is_empty());
@@ -287,11 +304,12 @@ fn build_from_verified_git_then_replay_without_a_builder() {
     let to = (dest.as_path(), dest.as_path());
     assert!(
         receipt
-            .replay(&root, package, &client, &dirs.store, &dirs.builds, to)
+            .replay(&root, package, &client, paths, PlanOptions::new(), to)
             .is_err()
     );
-    let replay = trees
-        .replay(&receipt, &root, package, &client, paths, to)
+    let git_options = PlanOptions::new().with_shallow_git(&trees);
+    let replay = receipt
+        .replay(&root, package, &client, paths, git_options, to)
         .unwrap();
     assert_eq!(
         fs::read(&replay.relocation.objects[0].path).unwrap(),
@@ -304,8 +322,8 @@ fn build_from_verified_git_then_replay_without_a_builder() {
     let to = dir.join("wrong");
     fs::DirBuilder::new().mode(0o700).create(&to).unwrap();
     assert!(
-        trees
-            .replay(&receipt, &root, package, &client, paths, (&to, &to))
+        receipt
+            .replay(&root, package, &client, paths, git_options, (&to, &to))
             .is_err()
     );
     assert_eq!(to.read_dir().unwrap().count(), 0);

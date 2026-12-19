@@ -6,7 +6,9 @@
 //! builds add.
 use super::realize::{CACHE, Mirror, plan_json, private_dir};
 use super::{DirCache, git_snapshot, installable, offline, smoke_command, tail};
-use mise_pkg_nix_build::{BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches};
+use mise_pkg_nix_build::{
+    BuildDirs, BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches, PlanOptions,
+};
 use mise_pkg_store::Client;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -142,8 +144,10 @@ pub fn develop(args: &[String]) -> Value {
         (Ok(store), Ok(builds)) => (store, builds),
         (Err(err), _) | (_, Err(err)) => return super::error_json("directories", &err),
     };
+    let dirs = BuildDirs::new(&store, &builds);
+    let options = PlanOptions::new().with_fetches(&fetches);
     let start = Instant::now();
-    let planned = match root.plan_dev_shell_recorded_with_fetches(&closure, &client, (&store, &builds), &fetches, |key| {
+    let planned = match root.plan_dev_shell_recorded(&closure, &client, dirs, options, |key| {
         mirror.get("cache", key, &format!("{CACHE}{key}"))
     }) {
         Ok(planned) => planned,
@@ -179,7 +183,7 @@ pub fn develop(args: &[String]) -> Value {
     let cold_smoke = smoke_shell(&shell, work);
     let start = Instant::now();
     let warm = receipt
-        .restore_dev_shell_with_fetches(&root, &closure, &client, (&store, &builds), &fetches)
+        .restore_dev_shell(&root, &closure, &client, dirs, options)
         .map(|shell| (start.elapsed().as_secs_f64(), smoke_shell(&shell, work)));
     let warm = match warm {
         Ok((seconds, smoke)) => json!({"status": "ok", "seconds": seconds, "smoke": smoke}),
