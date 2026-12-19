@@ -176,27 +176,9 @@ impl StorePlan {
         let tmp = physical
             .parent()
             .ok_or_else(|| Invalid("private store directory at the root".into()))?;
-        let build = tmp.join(self.build_name()?);
-        let error = match fs::DirBuilder::new().mode(0o700).create(&build) {
-            Ok(()) => return Ok(build),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => e,
-            Err(e) => return Err(e.into()),
-        };
-        // The store directory shows this user.
-        let uid = fs::symlink_metadata(physical)?.uid();
-        let found = fs::symlink_metadata(&build).map_err(|_| error)?;
-        if !found.is_dir() || found.uid() != uid {
-            return Err(Invalid(format!(
-                "{} is not a build directory of this user. Another user or program \
-                 made it, and only they or an administrator can remove it.",
-                build.display()
-            )));
-        }
-        Err(Invalid(format!(
-            "{} already exists. A build that did not finish may have left it: make sure \
-             none of its processes still run, then remove it.",
-            build.display()
-        )))
+        let name = self.build_name()?;
+        create_private(tmp, &name, rustix::process::getuid().as_raw())?;
+        Ok(tmp.join(name))
     }
 
     /// See [BUILD].
@@ -367,6 +349,59 @@ impl StorePlan {
         result.push_str(&value[copied..]);
         Ok(result)
     }
+}
+
+/// Create `name` in `parent` as a new directory of `uid`, mode 0700, and
+/// never adopt one that is already there. The builder and the cleanup use
+/// its path, so check through descriptors that nobody else can replace it:
+/// `parent` must be a root-owned directory that only its owner can write or
+/// that is sticky, as `/private/tmp` is, so only `uid` and root can rename
+/// or remove entries `uid` owns there, and the new directory must be `uid`'s
+/// with no access for anyone else. Nothing below it can then be swapped
+/// either.
+fn create_private(parent: &Path, name: &str, uid: u32) -> Result<(), BuildError> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, mkdirat, openat, statat};
+    let path = parent.join(name);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = rustix::fs::open(parent, flags, Mode::empty()).map_err(io::Error::from)?;
+    let stat = fstat(&dir).map_err(io::Error::from)?;
+    let mode = stat.st_mode as u32;
+    if stat.st_uid != 0 || (mode & 0o022 != 0 && mode & 0o1000 == 0) {
+        return Err(Invalid(format!(
+            "{} must belong to root and be sticky or writable only by root",
+            parent.display()
+        )));
+    }
+    match mkdirat(&dir, name, Mode::from_raw_mode(0o700)) {
+        Ok(()) => (),
+        Err(rustix::io::Errno::EXIST) => {
+            // Name what is there, without following or touching it.
+            let found = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+            let kind = FileType::from_raw_mode(found.st_mode as _);
+            if kind != FileType::Directory || found.st_uid != uid {
+                return Err(Invalid(format!(
+                    "{} is not a build directory of this user. Another user or program \
+                     made it, and only they or an administrator can remove it.",
+                    path.display()
+                )));
+            }
+            return Err(Invalid(format!(
+                "{} already exists. A build that did not finish may have left it: make \
+                 sure none of its processes still run, then remove it.",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(io::Error::from(e).into()),
+    }
+    let created = openat(&dir, name, flags, Mode::empty()).map_err(io::Error::from)?;
+    let stat = fstat(&created).map_err(io::Error::from)?;
+    if stat.st_uid != uid || stat.st_mode as u32 & 0o077 != 0 {
+        return Err(Invalid(format!(
+            "{} is not a private directory of this user",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Sets its flag when dropped.

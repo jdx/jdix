@@ -555,3 +555,50 @@ fn processes_left_running_are_stopped_or_left_behind() {
     ));
     assert_eq!(build_multi(&second).unwrap(), "two");
 }
+
+/// The build directory is created, never adopted, and only where nobody
+/// else can replace it.
+#[test]
+fn build_directories_are_created_privately_or_refused() {
+    let uid = rustix::process::getuid().as_raw();
+    let invalid = |result: Result<(), BuildError>, text: &str| {
+        assert!(
+            matches!(&result, Err(BuildError::Invalid(message)) if message.contains(text)),
+            "{result:?}"
+        );
+    };
+    // A parent another user could write to and is not sticky.
+    let open = tempfile::tempdir().unwrap();
+    invalid(
+        super::create_private(open.path(), "build", uid),
+        "must belong to root",
+    );
+    assert!(!open.path().join("build").exists());
+
+    let tmp = Path::new("/tmp").canonicalize().unwrap();
+    let name = format!("mise-pkg-build-test-{}", std::process::id());
+    let path = tmp.join(&name);
+    super::create_private(&tmp, &name, uid).unwrap();
+    let meta = fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_dir());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    // Even this user's directory is never adopted.
+    fs::write(path.join("keep"), "x").unwrap();
+    invalid(super::create_private(&tmp, &name, uid), "already exists");
+    assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "x");
+    fs::remove_dir_all(&path).unwrap();
+    // A link is refused without following it.
+    let target = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(target.path(), &path).unwrap();
+    invalid(
+        super::create_private(&tmp, &name, uid),
+        "not a build directory of this user",
+    );
+    fs::remove_file(&path).unwrap();
+    assert_eq!(target.path().read_dir().unwrap().count(), 0);
+    // So is another user's directory: root's /usr.
+    invalid(
+        super::create_private(Path::new("/"), "usr", uid),
+        "not a build directory of this user",
+    );
+}
