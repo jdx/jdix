@@ -220,6 +220,12 @@ pub(crate) struct LexicalSlot {
 pub(crate) struct Lambda {
     pub param: Param,
     pub body: Expr,
+    /// Where the function starts, when its file records positions.
+    #[cfg(feature = "verified-sources")]
+    pub pos: Option<Position>,
+    /// The attribute or let binding that directly holds this function.
+    #[cfg(feature = "verified-sources")]
+    pub name: Option<Box<str>>,
 }
 
 pub(crate) enum Expr {
@@ -487,10 +493,24 @@ impl<'a> Parser<'a> {
             let no = self.expression(depth + 1)?;
             return Ok(Expr::If(Box::new(test), Box::new(yes), Box::new(no)));
         }
+        // Only take a position when a function may start here. The cursor
+        // moves forward only, and a pattern records its own positions.
+        #[cfg(feature = "verified-sources")]
+        let pos = if self.cursor.is_some()
+            && (self.peek(0) == "{" || matches!(self.peek(1), ":" | "@"))
+        {
+            self.position()
+        } else {
+            None
+        };
         if let Some(param) = self.parameter(depth)? {
             return Ok(Expr::Lambda(Box::new(Lambda {
                 param,
                 body: self.expression(depth + 1)?,
+                #[cfg(feature = "verified-sources")]
+                pos,
+                #[cfg(feature = "verified-sources")]
+                name: None,
             })));
         }
         self.chain(depth, "->", Self::disjunction, Expr::Imply)
@@ -912,6 +932,15 @@ impl Bindings {
         let named = self.named.building();
         match (named.get_mut(&name), binding) {
             (None, value) => {
+                // Nix names a function after the binding that defines it.
+                #[cfg(feature = "verified-sources")]
+                let value = match value {
+                    Binding::Value(Expr::Lambda(mut lambda)) => {
+                        lambda.name.get_or_insert_with(|| name.as_str().into());
+                        Binding::Value(Expr::Lambda(lambda))
+                    }
+                    other => other,
+                };
                 named.insert(name, (value, pos));
             }
             (

@@ -180,10 +180,16 @@ impl<'a> Eval<'a> {
             Primitive::GetEnv => {
                 // Pure Nix still forces and type-checks the name. Never
                 // consult the process environment, even for an empty name.
-                let Head::String(_) = self.force(arg, depth)? else {
+                let Head::String(name) = self.force(arg, depth)? else {
                     return Err(Error::Type("string argument to getEnv"));
                 };
-                Ok(Head::String("".into()))
+                // Only an explicitly impure caller supplies variables.
+                let value = self
+                    .environment
+                    .and_then(|vars| vars.get(name.as_ref()))
+                    .map_or("", String::as_str);
+                self.charge(value.len())?;
+                Ok(Head::String(value.into()))
             }
             Primitive::FromToml => self.decode_toml(arg, depth),
             Primitive::HashString(None) => Ok(Head::Primitive(Primitive::HashString(Some(arg)))),
