@@ -11,9 +11,10 @@ from catalog.discovery import summary
 class Summary(unittest.TestCase):
     def test_discovery_counts_outcomes_and_explains_holds(self):
         result = dict(source=dict(release="https://releases.nixos.org/nixpkgs/nixpkgs-27.05pre1.abc", evaluation=7),
-                      held=3, complete=False)
+                      held=3, complete=False, retry_jobs=["d.x86_64-linux"])
         outcomes = {"a.x86_64-linux": "signed_closure", "b.x86_64-linux": "closure_limit",
-                    "c.aarch64-darwin": "http_404", "d.x86_64-linux": "transport_failure_hydra.nixos.org"}
+                    "c.aarch64-darwin": "http_404", "d.x86_64-linux": "transport_failure_hydra.nixos.org",
+                    "e.x86_64-linux": "http_502"}
         text = summary.discovery(result, {"a.x86_64-linux"}, outcomes, {"a.x86_64-linux"}, set())
         self.assertIn("Signed jobs for native verification: **1** (1 offered now, 0 deferred)", text)
         self.assertIn("| `closure\\_limit` | 1 | held: closure has more than 48 objects |", text)
@@ -22,7 +23,9 @@ class Summary(unittest.TestCase):
             self.assertTrue(summary.describe(outcome).startswith("retry once"), outcome)
         self.assertTrue(summary.describe("request_budget_hydra.nixos.org").startswith("retry: request budget"))
         self.assertEqual(summary.describe("http_404"), "held: no Hydra job or cache entry")
-        self.assertIn("- c.aarch64-darwin: `http\\_404`", text)
+        self.assertIn("- c.aarch64-darwin: `http\\_404`\n", text)
+        self.assertIn("- d.x86\\_64-linux: `transport\\_failure\\_hydra.nixos.org` (retries on the next run)", text)
+        self.assertIn("- e.x86\\_64-linux: `http\\_502` (held after its retry)", text)
         self.assertNotIn("- a.x86_64-linux", text)
 
     def test_native_lists_failures_with_escaped_diagnostics(self):

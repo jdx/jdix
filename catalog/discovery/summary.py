@@ -49,7 +49,7 @@ def describe(outcome):
     if outcome.startswith("request_budget_"):
         return "retry: request budget reached, the next run continues"
     if outcome.startswith(RETRYABLE) or outcome in RETRY_ONCE:
-        return "retry once: transient network error or Hydra build failure, then held"
+        return "retry once: transient network error or Hydra build failure, then held; see each job"
     return OUTCOMES.get(outcome, "held")
 
 
@@ -78,7 +78,17 @@ def discovery(result, signed, outcomes, offered=(), deferred=()):
         held = sorted(job for job, outcome in outcomes.items() if outcome != "signed_closure")
         if held:
             lines += ["", "<details><summary>Jobs not collected</summary>", ""]
-            lines += [f"- {cell(job)}: `{cell(outcomes[job])}`" for job in held]
+            # The same transient outcome is either a first failure queued for
+            # the next run or a second one that is now held.
+            retries = set(result.get("retry_jobs", []))
+
+            def disposition(job):
+                outcome = outcomes[job]
+                if not (outcome.startswith(RETRYABLE) or outcome in RETRY_ONCE):
+                    return ""
+                return " (retries on the next run)" if job in retries else " (held after its retry)"
+
+            lines += [f"- {cell(job)}: `{cell(outcomes[job])}`{disposition(job)}" for job in held]
             lines += ["", "</details>"]
     return "\n".join(lines) + "\n"
 

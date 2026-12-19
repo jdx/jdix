@@ -176,6 +176,8 @@ def collect_pages(workspace, report, cli, started, *, prioritize=False, outcomes
         signed.update(job for job, outcome in result.get("attempted", {}).items() if outcome == "signed_closure")
         if outcomes is not None:
             outcomes.update(result.get("attempted", {}))
+            # A later job's dependency fetch can repair an earlier failure.
+            outcomes.update(dict.fromkeys(result.get("repaired", []), "signed_closure"))
         print(json.dumps(result, sort_keys=True), flush=True)
         if result.get("prepared") or result["complete"]:
             break

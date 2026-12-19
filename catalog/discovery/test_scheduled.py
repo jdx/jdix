@@ -25,6 +25,17 @@ class Checkpoints(unittest.TestCase):
     def responses(self):
         return [self.current, dict(total_count=1, workflow_runs=[self.run]), dict(total_count=1, artifacts=[self.item])]
 
+    def test_a_repaired_job_counts_as_collected(self):
+        workspace, report = self.root / "workspace", self.root / "report"
+        workspace.mkdir(parents=True)
+        result = dict(source=dict(release=scheduled.BASE + "nixpkgs-27.05pre1.0123456789ab"), complete=True,
+                      attempted={"a": "http_404", "b": "http_404"}, repaired=["a"], retry_jobs=[])
+        outcomes = {}
+        with patch.object(scheduled.daily_scan, "run", return_value=result):
+            _, signed = scheduled.collect_pages(workspace, report, "cli", None, outcomes=outcomes)
+        self.assertEqual(signed, {"a"})
+        self.assertEqual(outcomes, {"a": "signed_closure", "b": "http_404"})
+
     def test_identity(self):
         with patch.object(scheduled, "api", side_effect=self.responses()):
             self.assertEqual(scheduled.previous(22, 2), self.item)
@@ -212,7 +223,10 @@ class Checkpoints(unittest.TestCase):
                 self.assertEqual(scan.call_count, calls)
                 # The job page explains every page's outcomes, outside the checkpoint.
                 text = job_summary.read_text()
-                self.assertIn(f"| `{outcome.replace('_', chr(92) + '_')}` | {calls} |", text)
+                # The first page's repaired job also counts as collected.
+                collected = calls + (outcome == "signed_closure")
+                self.assertIn(f"| `{outcome.replace('_', chr(92) + '_')}` | {collected} |", text)
+                self.assertNotIn("- repaired:", text)
                 self.assertNotIn("summary", "".join(p.name for p in root.rglob("*")))
                 checkpoint = json.loads((root / "checkpoint.json").read_bytes())
                 expected = [f"job{i + 1}" for i in range(calls)] if outcome == "signed_closure" else []
