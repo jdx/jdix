@@ -177,3 +177,68 @@ fn oversized_export_is_rejected_before_launch_only_when_requested() {
         matches!(plan.run_trusted_with_hook(&["/bin/sh"]),Err(BuildError::Unsupported(m)) if m.contains("128 KiB"))
     );
 }
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn capture_keeps_setup_exports_as_data_and_never_runs_the_hook() {
+    let temp = tempfile::tempdir().unwrap();
+    let (closure, objects) = fixture(temp.path());
+    stage_bash(&objects[1]);
+    fs::write(
+        objects[0].path.join("setup"),
+        r#"
+export PATH="$nativeBuildInputs/bin"
+export FROM_SETUP="two words
+and a line"
+export NIX_CFLAGS_COMPILE="-isystem $nativeBuildInputs/include"
+export LEAKED="-L$NIX_BUILD_TOP/lib"
+export SSL_CERT_FILE=/no-cert-file.crt
+declare -a NOT_EXPORTED=(a b)
+LOCAL_ONLY=1
+phaseFunction() { echo "phase $1"; }
+set -eu -o pipefail
+echo setup-diagnostic
+"#,
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    let tool = closure
+        .derivations
+        .values()
+        .find(|drv| drv.json["name"] == "tool")
+        .unwrap()
+        .outputs["out"]
+        .clone();
+    let env = plan.capture_env().unwrap();
+    assert_eq!(env.variables["PATH"], format!("{tool}/bin"));
+    assert_eq!(env.variables["FROM_SETUP"], "two words\nand a line");
+    assert_eq!(
+        env.variables["NIX_CFLAGS_COMPILE"],
+        format!("-isystem {tool}/include")
+    );
+    assert_eq!(env.variables["MESSAGE"], "literal $(exit 77)");
+    // The shell's own output only exists in the sandbox.
+    for name in ["INSTALL_PREFIX", "BIN_DIR", "LEAKED"] {
+        assert!(env.dropped.iter().any(|dropped| dropped == name), "{name}");
+    }
+    for name in [
+        "LEAKED",
+        "SSL_CERT_FILE",
+        "HOME",
+        "out",
+        "IN_NIX_SHELL",
+        "PWD",
+    ] {
+        assert!(!env.variables.contains_key(name), "{name}");
+    }
+    for name in ["NOT_EXPORTED", "LOCAL_ONLY", "shellHook", "mise_dev_dir"] {
+        assert!(!env.variables.contains_key(name), "{name}");
+    }
+    assert!(
+        env.functions.contains("phaseFunction ()"),
+        "{}",
+        env.functions
+    );
+    assert_eq!(env.hook.as_deref(), Some(HOOK));
+    assert_eq!(plan.capture_env().unwrap(), env);
+}

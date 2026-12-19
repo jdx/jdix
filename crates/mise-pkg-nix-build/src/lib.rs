@@ -60,6 +60,8 @@
 //! scans cannot discover computed runtime references.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod activation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closure;
 mod derivation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -78,7 +80,7 @@ pub use closure::SubstitutionReceipt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use local::LocalFlake;
+pub use local::{LocalFlake, TracedResolution};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::ShallowGitSources;
 
@@ -97,8 +99,6 @@ pub use closure::{DevShellInputs, DevShellReceipt, dev_shell_inputs};
 pub use derivation::AppProgram;
 #[cfg(target_os = "linux")]
 pub use derivation::DevShellLibraries;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use derivation::DevShellPlan;
 pub use derivation::PublicGoProxy;
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
@@ -106,13 +106,15 @@ pub use derivation::{
     StoreOutputs, StorePlan,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use derivation::{DataVariables, DevShellEnv, DevShellPlan};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits};
 pub use mise_pkg_nix_eval::locked_inputs::{
     FetchPin, Location as FetchLocation, nixos_release_path,
 };
 pub use mise_pkg_nix_eval::verified::{
     ClosureProfile, EvaluationStep, FetchTree, FetchedArchive, FlakeClosure, ImportedOutput,
-    Installable, LockedFetch, LockedFetcher, ResolvedInstallable,
+    Installable, LocalGitRevision, LockedFetch, LockedFetcher, ResolvedInstallable,
 };
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{

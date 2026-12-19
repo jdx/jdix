@@ -519,3 +519,20 @@ A "both fail" row usually means nixpkgs refuses the package (unfree,
 broken, insecure, another platform, a removed alias) or the attribute is not
 a derivation. Nix reports the latter from the `--apply` probe as a missing
 `drvPath`, so those messages differ by construction.
+
+## Warm activation
+
+`activate` measures the activation cache (`mise_pkg_nix_build::activation`).
+It takes the arguments of `eval` without `<out.json>` and with an
+activation directory right after `<nars>`: `activate <nars> <dir> <system>
+<kind> <name> <project> <tracked> <rev> <lastModified>`. It looks up the
+selection in `<dir>`. On a miss, or when a hit's saved result is damaged,
+it snapshots, verifies the inputs offline from `<nars>`, evaluates with a
+read trace and without import from derivation and stores the result. It
+prints whether it hit, which source reads the evaluation made and the time
+of each step. On a hit, `check_us` covers comparing the traced files with
+the checkout and `decode_us` reading the saved derivation graph. Start
+with an empty `<dir>` and run it twice to compare a warm evaluation with a
+cache hit, then touch or edit tracked files to see what invalidates the
+entry. The second run hits only if the first printed `"stored": "Ok(Ok(()))"`;
+a skip such as `Ok(Err(Fetches))` leaves `<dir>` without an entry.

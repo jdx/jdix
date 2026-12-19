@@ -42,6 +42,28 @@ impl DevShellPlan {
         self.invoke_relocated(scratch, argv, None, None)
     }
 
+    /// Run stdenv setup once over the reused inputs in `inputs`, as
+    /// [Self::run_reused_trusted] would before a command, and capture the
+    /// environment it leaves as data instead. The variables name the inputs
+    /// in `inputs`, which stay in place for later use on the host. See
+    /// [Self::run_reused_trusted] for the requirements on both directories
+    /// and [super::DevShellEnv] for what is kept.
+    pub fn capture_env_reused(
+        &self,
+        inputs: &Path,
+        scratch: &Path,
+    ) -> Result<super::DevShellEnv, BuildError> {
+        let output = self.launch_relocated(
+            super::capture::CAPTURE,
+            scratch,
+            &[] as &[&OsStr],
+            None,
+            Inputs::Reused(inputs),
+        )?;
+        let private = physical(scratch)?;
+        super::DevShellEnv::parse(output, self.hook.as_deref(), private)
+    }
+
     /// Like [Self::run_relocated_trusted], with a disposable writable copy
     /// of the selected project. Supply the exact [LargeSource] safe to
     /// expose to setup and the command, for example [crate::LocalFlake::source].
@@ -70,10 +92,12 @@ impl DevShellPlan {
     /// An empty `inputs` receives a durable, read-only relocation. A
     /// populated one is verified against the inputs as
     /// [mise_pkg_relocate::verify_relocated_trees] does, and is never
-    /// changed. That reads every byte only when the directory changed since
-    /// its relocation or last full check, by the fingerprint kept beside it
-    /// as `.mise-pkg-fingerprint-<name>` (see [mise_pkg_relocate::Check]),
-    /// in the same private parent. Remove that file with the directory. Only the
+    /// changed. It skips reading every byte only when a usable fingerprint
+    /// kept beside it, as `.mise-pkg-fingerprint-<name>` in the same private
+    /// parent (see [mise_pkg_relocate::Check]), shows the directory unchanged
+    /// since its relocation or last full check. Without one, as when that
+    /// file is missing or the parent is not private, every byte is read.
+    /// Remove that file with the directory. Only the
     /// command's build directory is created under `scratch` and removed.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated
@@ -185,16 +209,28 @@ impl DevShellPlan {
         snapshot: Option<Snapshot<'_>>,
         source: Inputs<'_>,
     ) -> Result<Output, BuildError> {
-        let reuse = match source {
-            Inputs::Reused(inputs) => Some(inputs),
-            Inputs::Scratch | Inputs::System => None,
-        };
         if argv.first().is_none_or(|arg| {
             let program = arg.as_ref().as_encoded_bytes();
             program.is_empty() || program.starts_with(b"-") || program.contains(&b'/')
         }) {
             return Err(Invalid("expected a development command name".into()));
         }
+        self.launch_relocated(super::EXEC, scratch, argv, snapshot, source)
+    }
+
+    /// Run setup, then the fixed `tail` script, over relocated inputs.
+    fn launch_relocated(
+        &self,
+        tail: &str,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: Option<Snapshot<'_>>,
+        source: Inputs<'_>,
+    ) -> Result<Output, BuildError> {
+        let reuse = match source {
+            Inputs::Reused(inputs) => Some(inputs),
+            Inputs::Scratch | Inputs::System => None,
+        };
         private_dir(scratch)?;
         if let Some(inputs) = reuse {
             private_dir(inputs)?;
@@ -277,6 +313,8 @@ impl DevShellPlan {
         command
             .env_clear()
             .args(&plan.args)
+            .arg(format!("{}{tail}", super::SETUP))
+            .arg("mise-develop")
             .arg(cwd)
             .arg(workspace)
             .args(argv);
@@ -374,10 +412,10 @@ fn record_fingerprint(prefix: &Path, report: &mise_pkg_relocate::Report) {
 }
 
 /// Remove the fingerprint of `prefix`, which is being emptied or replaced,
-/// if it can.
+/// if it can. A file at that name that is not a fingerprint is left alone.
 fn forget_fingerprint(prefix: &Path) {
     if let Some(manifest) = fingerprint(prefix) {
-        let _ = fs::remove_file(manifest);
+        mise_pkg_relocate::forget_fingerprint(&manifest);
     }
 }
 

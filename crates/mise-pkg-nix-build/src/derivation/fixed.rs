@@ -142,6 +142,9 @@ struct Recipe {
     /// The bound mirrors list, needed for `mirror://` URLs.
     mirrors: Option<MirrorList>,
     kind: Kind,
+    /// Realize the output this way only when no sibling with the same
+    /// output has another ready recipe, see [Fixed::fallback].
+    fallback: bool,
 }
 
 /// A bound source that expands `mirror://` URLs.
@@ -275,6 +278,11 @@ impl Download {
     /// URLs are expanded with the mirrors list's contents `list`.
     pub(crate) fn has_url(&self, list: Option<&[u8]>) -> Result<bool, BuildError> {
         self.recipe.has_url(&self.drv, list)
+    }
+
+    /// See [Fixed::fallback].
+    pub(crate) fn fallback(&self) -> bool {
+        self.recipe.fallback
     }
 }
 
@@ -430,6 +438,7 @@ impl Fixed {
                     .map(Ok);
                 module
                     .or_else(|| zig_mirrors(&json, method, hash, &inputs))
+                    .or_else(|| pypi_download(&json, method, &inputs))
                     .or_else(|| unstructured_fetchurl(&json, method, hash, &inputs))
                     .unwrap_or_else(|| {
                         Err("unsupported fetcher without structured fetchurl attributes".into())
@@ -453,6 +462,12 @@ impl Fixed {
             .mirrors
             .as_ref()
             .map(|list| Input::Source(list.name.clone()))
+    }
+
+    /// Whether another ready recipe for the same output should be used
+    /// instead: this one tries a single URL that a script only predicts.
+    pub(super) fn fallback(&self) -> bool {
+        self.recipe.as_ref().is_ok_and(|recipe| recipe.fallback)
     }
 
     /// Whether it can be fetched with `inputs`: its fetcher is supported and
@@ -1159,6 +1174,7 @@ fn recipe(
         urls,
         mirrors,
         kind,
+        fallback: false,
     })
 }
 
@@ -1292,6 +1308,66 @@ fn zig_mirrors(
                 format: ListFormat::Lines,
             }),
             kind: Kind::File { executable: false },
+            fallback: false,
+        })
+    })())
+}
+
+/// The reviewed `fetchers/fetch-from-pypi.sh` of nix-community/poetry2nix,
+/// by its store base name, which fixes its contents.
+const PYPI_FETCH_SCRIPTS: &[&str] = &["6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh"];
+
+/// Recognize poetry2nix's PyPI download, which runs its script directly
+/// through bash. The script downloads `predictedURL` with `curlOpts`, and
+/// only if that fails asks PyPI's JSON API for the URL of `file`. Natively
+/// only `predictedURL` is tried, with certificates checked, which the
+/// script skips: the pinned hash makes the lookup redundant, and no request
+/// depends on a live index.
+fn pypi_download(
+    json: &Json,
+    method: Method,
+    inputs: &BTreeSet<Input>,
+) -> Option<Result<Recipe, String>> {
+    let [flag, script] = json.args.as_slice() else {
+        return None;
+    };
+    let script = script.strip_prefix(STORE)?;
+    let shell = json
+        .builder
+        .strip_prefix(STORE)?
+        .strip_suffix("/bin/bash")?;
+    if flag != "-e"
+        || !PYPI_FETCH_SCRIPTS.contains(&script)
+        || check_name(shell).is_err()
+        || !inputs.contains(&Input::Source(script.to_owned()))
+    {
+        return None;
+    }
+    let env = &json.env;
+    Some((|| {
+        if method != Method::Flat {
+            return Err("poetry2nix PyPI download without a flat hash".to_owned());
+        }
+        if env.get("outputHashMode").map(String::as_str) != Some("flat") {
+            return Err("outputHashMode disagrees with the output".into());
+        }
+        if env.get("passAsFile").is_some_and(|names| !names.is_empty()) {
+            return Err("passAsFile is unsupported".into());
+        }
+        if env.get("curlOpts").is_some_and(|opts| !opts.is_empty()) {
+            return Err("curl options are unsupported".into());
+        }
+        let url = env.get("predictedURL").map_or("", String::as_str);
+        if !downloadable(url) {
+            return Err("poetry2nix predictedURL must be a plain HTTPS URL".into());
+        }
+        // A sibling such as nixpkgs' fetchPypi for the same file can list
+        // more URLs, so prefer it.
+        Ok(Recipe {
+            urls: vec![url.to_owned()],
+            mirrors: None,
+            kind: Kind::File { executable: false },
+            fallback: true,
         })
     })())
 }

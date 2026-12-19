@@ -244,7 +244,7 @@ fn one_receipt_supports_both_sandboxed_and_relocated_runs() {
         CachedProgram::stage_recorded(OUT, exe, &dirs.store, &[&client], |_, key| cache.fetch(key))
             .unwrap()
             .unwrap();
-    let receipt = SubstitutionReceipt::try_from(program).unwrap();
+    let mut receipt = SubstitutionReceipt::try_from(program).unwrap();
     let report = receipt
         .replay(
             &closure(),
