@@ -52,9 +52,9 @@ jobs:
           python3 -B -m catalog.rows fetch "$CATALOG_CLI" >"$RUNNER_TEMP/approved.json"
           "$CATALOG_CLI" catalog discover --approved "$RUNNER_TEMP/approved.json" --output "$RUNNER_TEMP/proposed.json"
           "$CATALOG_CLI" catalog bundle-rows "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/proposed.json"
-          jq -S . "$RUNNER_TEMP/approved.json" >"$RUNNER_TEMP/before"
-          jq -S . "$RUNNER_TEMP/proposed.json" >"$RUNNER_TEMP/after"
-          diff -u "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" || test "$?" = 1
+          # Only changed tools: their objects, buckets and the root differ.
+          python3 -B -m catalog.rows changes "$RUNNER_TEMP/candidate" >"$RUNNER_TEMP/changes.md"
+          cat "$RUNNER_TEMP/changes.md" >>"$GITHUB_STEP_SUMMARY"
       - name: Require green main before exposing the bucket credential
         if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
         env:

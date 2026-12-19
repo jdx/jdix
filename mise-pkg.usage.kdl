@@ -30,15 +30,15 @@ cmd lookup help="Print the Nix store path for an exact output after verifying th
 }
 cmd catalog help="Stage, verify and publish signed package catalogs" subcommand_required=#true {
     flag "-h --help" help="Print help" action=help builtin=#true
-    cmd bundle-rows help="Prepare a content-addressed object and review descriptor from approved resolutions" effect=write {
+    cmd bundle-rows help="Prepare a content-addressed tree of per-tool objects and a review descriptor from approved resolutions" effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
-        arg <DEST> help="New bundle directory"
+        arg <DEST> help="New bundle directory, with review.json and rows/{roots,buckets,tools}/<sha256>.json"
         arg <APPROVED> help="JSON array of approved resolutions"
     }
-    cmd verify-rows help="Verify an approved row object against a review descriptor and print the canonical JSON array" effect=read {
+    cmd verify-rows help="Verify an approved row tree against a review descriptor and print the canonical JSON array" effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <REVIEW> help="Trusted review descriptor"
-        arg <OBJECT> help="Local file containing the immutable row object"
+        arg <OBJECTS> help="Directory holding rows/{roots,buckets,tools}/<sha256>.json for the whole tree"
     }
     cmd stage-install help="Stage and sign an install catalog from a cache capture, with a raw 32-byte seed on stdin" effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true

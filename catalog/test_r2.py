@@ -362,50 +362,182 @@ class RowsTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.bundle = Path(tmp.name)
-        self.review = self.bundle / "review.json"
-        self.data = b'[{"tool":"jq"}]'
-        self.digest = hashlib.sha256(self.data).hexdigest()
-        self.review.write_bytes(compact({"sha256": self.digest}))
-        self.key = f"rows/{self.digest}.json"
+        self.dir = Path(tmp.name)
         self.cli = Path("/bin/fixture")
+        self.tools = {f"tool-{i}": compact([{"tool": f"tool-{i}", "n": i}]) for i in range(6)}
+        self.base = self.review("base", self.tools)
+        self.served = dict(self.objects)
+        self.fetched = []
 
-    def test_public_rows_must_match_before_verification(self):
-        with patch.object(rows, "REVIEW", self.review), patch.object(
-            r2, "_public", return_value=b"wrong"
-        ) as fetch, patch.object(rows, "verify") as verify:
-            with self.assertRaisesRegex(ValueError, "reviewed digest"):
-                rows.approved(self.cli)
-            fetch.assert_called_once_with(self.key, r2.LIMIT)
+    def review(self, name, tools):
+        """Write a review descriptor for a tree of `tools` and keep its objects."""
+        buckets = [[] for _ in range(256)]
+        objects = {}
+        for tool, data in sorted(tools.items()):
+            digest = hashlib.sha256(data).hexdigest()
+            objects[f"rows/tools/{digest}.json"] = data
+            buckets[hashlib.sha256(tool.encode()).digest()[0]].append({"tool": tool, "sha256": digest})
+        digests = []
+        for entries in buckets:
+            data = compact(entries)
+            digests.append(hashlib.sha256(data).hexdigest())
+            objects[f"rows/buckets/{digests[-1]}.json"] = data
+        root = compact({"format": "mise-pkg-approved-rows-v3", "buckets": digests})
+        digest = hashlib.sha256(root).hexdigest()
+        objects[f"rows/roots/{digest}.json"] = root
+        self.objects = objects
+        path = self.dir / name / "review.json"
+        path.parent.mkdir()
+        path.write_bytes(compact({"schema": "mise-pkg-approved-rows-v3", "sha256": digest,
+                                  "rows_sha256": "0" * 64, "row_count": len(tools)}))
+        return path
+
+    def bundle(self, tools):
+        review = self.review("bundle", tools)
+        for key, data in self.objects.items():
+            (review.parent / key).parent.mkdir(parents=True, exist_ok=True)
+            (review.parent / key).write_bytes(data)
+        return review.parent
+
+    def public(self, key, limit):
+        self.fetched.append(key)
+        if key not in self.served:
+            raise RuntimeError(f"public read of {key} returned HTTP 404")
+        return self.served[key][:limit + 1]
+
+    def changed(self):
+        tools = dict(self.tools)
+        tools["tool-1"] = compact([{"tool": "tool-1", "n": 100}])
+        tools["tool-new"] = compact([{"tool": "tool-new"}])
+        del tools["tool-2"]
+        return tools
+
+    def test_fetch_checks_every_digest_before_rust_verification(self):
+        with patch.object(r2, "_public", side_effect=self.public), patch.object(rows, "verify") as verify:
+            verify.return_value = b"verified"
+            store = self.dir / "store"
+            self.assertEqual(rows.approved(self.cli, self.base, store), b"verified")
+            verify.assert_called_once_with(self.cli, self.base, store)
+            self.assertEqual({str(p.relative_to(store)) for p in store.rglob("*.json")}, set(self.served))
+            verify.reset_mock()
+            key = next(k for k in self.served if k.startswith("rows/tools/"))
+            self.served[key] = b"tampered"
+            with self.assertRaisesRegex(ValueError, "does not match its digest"):
+                rows.approved(self.cli, self.base)
             verify.assert_not_called()
-            fetch.reset_mock()
-            self.review.write_bytes(compact({"sha256": "../stable"}))
-            with self.assertRaises(ValueError):
-                rows.approved(self.cli)
+            # A damaged stored object is fetched again rather than trusted.
+            (store / key).write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "does not match its digest"):
+                rows.approved(self.cli, self.base, store)
+            verify.assert_not_called()
+
+    def test_invalid_review_digests_never_reach_the_origin(self):
+        for digest in ("../stable", "A" * 64, None):
+            self.base.write_bytes(compact({"sha256": digest}))
+            with patch.object(r2, "_public") as fetch, self.assertRaises(ValueError):
+                rows.approved(self.cli, self.base)
             fetch.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "unknown review object kind"):
+            r2.fetch_review_object("../v1", "a" * 64, 1)
 
     def test_fetch_requires_the_rust_verifier(self):
-        def reject(cli, descriptor, path):
-            self.assertEqual((cli, descriptor), (self.cli, self.review))
-            self.assertEqual(path.read_bytes(), self.data)
-            raise subprocess.CalledProcessError(1, "verify-rows")
-
-        with patch.object(rows, "REVIEW", self.review), patch.object(
-            r2, "_public", return_value=self.data
-        ), patch.object(rows, "verify", side_effect=reject):
+        reject = subprocess.CalledProcessError(1, "verify-rows")
+        with patch.object(r2, "_public", side_effect=self.public), patch.object(rows, "verify", side_effect=reject):
             with self.assertRaises(subprocess.CalledProcessError):
-                rows.approved(self.cli)
+                rows.approved(self.cli, self.base)
 
-    def test_stage_only_writes_verified_object_and_confirms_public_bytes(self):
-        with patch.object(rows, "verify") as verify, patch.object(
-            r2, "_R2"
-        ) as client, patch.object(r2, "_verify_public") as confirm:
-            verify.return_value = b"changed"
-            with self.assertRaisesRegex(ValueError, "unexpected digest"):
-                rows.stage(self.cli, self.bundle)
-            client.assert_not_called()
-            verify.return_value = self.data
-            rows.stage(self.cli, self.bundle)
-            verify.assert_called_with(self.cli, self.review, self.bundle / self.key)
-            client.return_value.put.assert_called_once_with(self.key, self.data)
-            confirm.assert_called_once_with(self.key, self.data)
+    def test_a_shared_store_downloads_only_objects_a_review_changes(self):
+        head = self.bundle(self.changed())
+        self.served.update(self.objects)
+        store = self.dir / "store"
+        with patch.object(r2, "_public", side_effect=self.public), patch.object(rows, "verify"):
+            rows.approved(self.cli, self.base, store)
+            self.fetched.clear()
+            rows.approved(self.cli, head / "review.json", store)
+        kinds = [key.split("/")[1] for key in self.fetched]
+        self.assertEqual(kinds.count("roots"), 1)
+        self.assertEqual(kinds.count("tools"), 2)
+        self.assertLessEqual(kinds.count("buckets"), 3)
+
+    def test_stage_uploads_only_changed_objects_and_the_root_last(self):
+        bundle = self.bundle(self.changed())
+        uploads = []
+        with patch.object(r2, "_public", side_effect=self.public), patch.object(rows, "verify") as verify, \
+                patch.object(r2, "upload_review_object", side_effect=lambda *a: uploads.append(a)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            verify.side_effect = subprocess.CalledProcessError(1, "verify-rows")
+            with self.assertRaises(subprocess.CalledProcessError):
+                rows.stage(self.cli, bundle, self.base)
+            self.assertEqual(uploads, [])
+            verify.side_effect = None
+            rows.stage(self.cli, bundle, self.base)
+        verify.assert_called_with(self.cli, bundle / "review.json", bundle)
+        new = self.changed()
+        expected_tools = {new["tool-1"], new["tool-new"]}
+        tools = [data for kind, data in uploads if kind == "tools"]
+        self.assertEqual(set(tools), expected_tools)
+        changed_slots = {hashlib.sha256(t.encode()).digest()[0] for t in ("tool-1", "tool-2", "tool-new")}
+        self.assertEqual(len([kind for kind, _ in uploads if kind == "buckets"]), len(changed_slots))
+        self.assertEqual(uploads[-1][0], "roots")
+        self.assertEqual([kind for kind, _ in uploads].count("roots"), 1)
+        # Every upload is the bundle's bytes under the digest it names.
+        for kind, data in uploads:
+            key = f"rows/{kind}/{hashlib.sha256(data).hexdigest()}.json"
+            self.assertEqual((bundle / key).read_bytes(), data)
+
+    def test_stage_uploads_everything_without_a_readable_base(self):
+        bundle = self.bundle(self.changed())
+        self.served = {}
+        uploads = []
+        with patch.object(r2, "_public", side_effect=self.public), patch.object(rows, "verify"), \
+                patch.object(r2, "upload_review_object", side_effect=lambda *a: uploads.append(a)), \
+                contextlib.redirect_stderr(io.StringIO()) as messages:
+            rows.stage(self.cli, bundle, self.base)
+        self.assertIn("cannot read the base rows", messages.getvalue())
+        self.assertEqual(len([k for k, _ in uploads if k == "tools"]), len(self.changed()))
+        self.assertEqual(len([k for k, _ in uploads if k == "buckets"]), len(self.changed()) + 1)
+        self.assertEqual(uploads[-1][0], "roots")
+
+    def test_stage_refuses_bundle_objects_altered_after_verification(self):
+        bundle = self.bundle(self.changed())
+        tool = self.changed()["tool-new"]
+        (bundle / f"rows/tools/{hashlib.sha256(tool).hexdigest()}.json").write_bytes(b"altered")
+        with patch.object(r2, "_public", side_effect=self.public), patch.object(rows, "verify"), \
+                patch.object(r2, "upload_review_object") as upload, self.assertRaisesRegex(ValueError, "altered"):
+            rows.stage(self.cli, bundle, self.base)
+        upload.assert_not_called()
+
+    def test_changes_link_each_changed_tool_before_and_after(self):
+        new = self.changed()
+        new["a|`*_tool"] = compact([{"tool": "x"}])
+        bundle = self.bundle(new)
+        with patch.object(r2, "_public", side_effect=self.public):
+            text = rows.describe(rows.diff(self.base, bundle, self.dir / "store"))
+        digest = {tool: hashlib.sha256(data).hexdigest() for tool, data in {**self.tools, **new}.items()}
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("**4 changed tools.**"))
+        link = "[rows](https://nix.jdx.dev/rows/tools/{}.json)".format
+        self.assertIn(f"| tool-1 | {link(digest_of(self.tools['tool-1']))} | "
+                      f"{link(digest['tool-1'])} |", lines)
+        self.assertIn(f"| tool-2 | {link(digest['tool-2'])} | — |", lines)
+        self.assertIn(f"| tool-new | — | {link(digest['tool-new'])} |", lines)
+        self.assertIn(f"| a\\|\\`\\*\\_tool | — | {link(digest['a|`*_tool'])} |", lines)
+        self.assertNotIn("tool-0", text)
+        with patch.object(rows, "LISTED", 1):
+            self.assertIn("…and 3 more", rows.describe(rows.diff(self.base, bundle, self.dir / "store")))
+        self.assertEqual(rows.describe([]), "No tools changed.\n")
+
+    def test_review_uploads_are_immutable_and_confirmed(self):
+        data = b"[]"
+        key = f"rows/buckets/{hashlib.sha256(data).hexdigest()}.json"
+        with patch.object(r2, "_R2") as client, patch.object(r2, "_verify_public") as confirm:
+            r2.upload_review_object("buckets", data)
+            client.return_value.put.assert_called_once_with(key, data)
+            confirm.assert_called_once_with(key, data)
+            for kind, invalid in (("buckets", b""), ("buckets", b" " * (r2.TOOL_LIMIT + 1)), ("../v1", data)):
+                with self.assertRaises(ValueError):
+                    r2.upload_review_object(kind, invalid)
+
+
+def digest_of(data):
+    return hashlib.sha256(data).hexdigest()

@@ -17,8 +17,8 @@ python3 -B -m catalog.discovery.candidates "$capture" "$candidates" \
 ```
 
 Obtain the approved bytes with `python3 -B -m catalog.rows fetch "$cli"` or
-from a previously verified capture. Use the digest from the reviewed Git
-descriptor. The replay checks that digest before comparing the approvals.
+from a previously verified capture. Use the `rows_sha256` digest from the
+reviewed Git descriptor. The replay checks that digest before comparing the approvals.
 
 ## Collect metadata for a release
 

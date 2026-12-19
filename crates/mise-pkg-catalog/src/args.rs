@@ -4,11 +4,11 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use usage_rs::{Args, Run};
 
-/// Prepare a content-addressed object and review descriptor from approved resolutions
+/// Prepare a content-addressed tree of per-tool objects and a review descriptor from approved resolutions
 #[derive(Args)]
 #[usage(effect = "write")]
 pub struct BundleRows {
-    /// New bundle directory
+    /// New bundle directory, with review.json and rows/{roots,buckets,tools}/<sha256>.json
     dest: PathBuf,
     /// JSON array of approved resolutions
     approved: PathBuf,
@@ -22,21 +22,21 @@ impl Run for BundleRows {
     }
 }
 
-/// Verify an approved row object against a review descriptor and print the canonical JSON array
+/// Verify an approved row tree against a review descriptor and print the canonical JSON array
 #[derive(Args)]
 #[usage(effect = "read")]
 pub struct VerifyRows {
     /// Trusted review descriptor
     review: PathBuf,
-    /// Local file containing the immutable row object
-    object: PathBuf,
+    /// Directory holding rows/{roots,buckets,tools}/<sha256>.json for the whole tree
+    objects: PathBuf,
 }
 
 impl Run for VerifyRows {
     type Output = Result<()>;
 
     fn run(self) -> Self::Output {
-        let bytes = rows::verify(&self.review, &self.object)?;
+        let bytes = rows::verify(&self.review, &self.objects)?;
         let mut output = io::stdout().lock();
         output.write_all(&bytes)?;
         output.flush()?;

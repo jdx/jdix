@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 def executable(messages, kind, name):
@@ -36,7 +37,13 @@ def check_rows(cli, base_review=None, shard=(0, 1)):
     """The approved rows to install: all of them, or a pull request's share."""
     from catalog import rows, select
 
-    head = [rows.resolution(row) for row in json.loads(rows.approved(cli))]
+    # Head and base share most objects, so one store downloads each once.
+    with tempfile.TemporaryDirectory() as store:
+        return _check_rows(rows, select, cli, base_review, shard, Path(store))
+
+
+def _check_rows(rows, select, cli, base_review, shard, store):
+    head = [rows.resolution(row) for row in json.loads(rows.approved(cli, store=store))]
     # A part of the rows may be empty on this host. The catalog may not.
     host = select.host_system()
     if host and not any(row["system"] == host for row in head):
@@ -44,7 +51,7 @@ def check_rows(cli, base_review=None, shard=(0, 1)):
     chosen = head
     if base_review is not None:
         try:
-            base = [rows.resolution(row) for row in json.loads(rows.approved(cli, base_review))]
+            base = [rows.resolution(row) for row in json.loads(rows.approved(cli, base_review, store))]
         except Exception as error:  # noqa: BLE001 - any failure falls back to all rows
             print(f"Checking every row: cannot read the base rows ({error})", file=sys.stderr)
         else:

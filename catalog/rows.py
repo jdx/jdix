@@ -1,16 +1,31 @@
-"""Fetch reviewed rows or stage an unsigned candidate for review."""
+"""Fetch reviewed rows, stage an unsigned candidate, or describe its changes.
+
+The approved rows are a content-addressed tree in R2: a root lists 256
+buckets, each bucket lists its tools, and each tool's rows are one object.
+`catalog/review.json` pins the root digest. Python only moves bytes whose
+digests it checks against their parent. Rust verifies the whole tree before
+any consumer sees a row.
+"""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from catalog import r2
 
 REVIEW = Path(__file__).with_name("review.json")
+LIMITS = {"roots": r2.ROOT_LIMIT, "buckets": r2.BUCKET_LIMIT, "tools": r2.TOOL_LIMIT}
+WORKERS = 8
+# Changed tools listed in a proposal body before summarizing the rest.
+LISTED = 200
 
 
 def resolution(row):
@@ -19,33 +34,162 @@ def resolution(row):
     return row
 
 
-def verify(executable: Path, review: Path, path: Path) -> bytes:
+def verify(executable: Path, review: Path, objects: Path) -> bytes:
     return subprocess.check_output(
-        [executable, "catalog", "verify-rows", review, path],
-        stdin=subprocess.DEVNULL, env={}, timeout=60,
+        [executable, "catalog", "verify-rows", review, objects],
+        stdin=subprocess.DEVNULL, env={}, timeout=300,
     )
 
 
-def approved(executable: Path, review: Path | None = None) -> bytes:
-    # Only the digest enters the fixed R2 URL. Rust checks the entire review
-    # descriptor and the canonical rows before any consumer gets the bytes.
+def _path(store: Path, kind: str, digest: str) -> Path:
+    return store / "rows" / kind / f"{r2._hex(digest)}.json"
+
+
+def _local(store: Path, kind: str, digest: str) -> bytes | None:
+    """The stored object, or None if it is absent or has other bytes."""
+    try:
+        data = r2._read(_path(store, kind, digest), LIMITS[kind])
+    except (FileNotFoundError, ValueError):
+        return None
+    return data if sha256(data).hexdigest() == digest else None
+
+
+def _object(store: Path, kind: str, digest: str) -> bytes:
+    """Read an object from the store, fetching and keeping it if missing."""
+    data = _local(store, kind, digest)
+    if data is not None:
+        return data
+    data = r2.fetch_review_object(kind, digest, LIMITS[kind])
+    path = _path(store, kind, digest)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        file.write(data)
+    os.replace(file.name, path)
+    return data
+
+
+def _children(kind: str, data: bytes) -> list[str]:
+    """Digests a root or bucket names, already checked against its digest."""
+    if kind == "roots":
+        return [r2._hex(digest) for digest in json.loads(data)["buckets"]]
+    return [r2._hex(entry["sha256"]) for entry in json.loads(data)]
+
+
+def _tools(bucket: bytes) -> dict[str, str]:
+    return {entry["tool"]: r2._hex(entry["sha256"]) for entry in json.loads(bucket)}
+
+
+def fetch(digest: str, store: Path) -> None:
+    """Fill `store` with the tree under a root digest. Objects already in
+    the store with the right bytes are not downloaded again."""
+    buckets = sorted(set(_children("roots", _object(store, "roots", digest))))
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        listed = pool.map(lambda d: _children("buckets", _object(store, "buckets", d)), buckets)
+        tools = sorted({tool for entries in listed for tool in entries})
+        list(pool.map(lambda d: _object(store, "tools", d), tools))
+
+
+def approved(executable: Path, review: Path | None = None, store: Path | None = None) -> bytes:
+    """The verified canonical array of every approved row. Pass the same
+    store for several reviews to download only the objects they differ in."""
+    # Only digests enter fixed R2 URLs. Rust checks the review descriptor,
+    # every object and the canonical rows before any consumer gets the bytes.
     review = REVIEW if review is None else review
     digest = r2.review_digest(review)
     with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "rows.json"
-        path.write_bytes(r2.fetch_rows(digest))
-        return verify(executable, review, path)
+        store = Path(tmp) if store is None else store
+        fetch(digest, store)
+        return verify(executable, review, store)
 
 
-def stage(executable: Path, bundle: Path) -> None:
+def diff(base: Path, bundle: Path, store: Path) -> list[tuple[str, list[tuple[str, str | None, str | None]]]]:
+    """Each bucket of the bundle that differs from the base review, with the
+    tools whose objects it adds, changes or removes.
+
+    The base is read through digests from its review descriptor. If it is
+    unreadable, for example in an older schema, every bucket counts as
+    changed and every tool as added.
+    """
+    root = r2.review_digest(bundle / "review.json")
+    new = _children("roots", _required(bundle, "roots", root))
+    try:
+        old = _children("roots", _object(store, "roots", r2.review_digest(base)))
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        print(f"Treating every tool as new: cannot read the base rows ({error})", file=sys.stderr)
+        old = [None] * len(new)
+    changed = []
+    for before, after in zip(old, new):
+        if before == after:
+            continue
+        old_tools = {} if before is None else _tools(_object(store, "buckets", before))
+        new_tools = _tools(_required(bundle, "buckets", after))
+        tools = [
+            (tool, old_tools.get(tool), new_tools.get(tool))
+            for tool in sorted(old_tools.keys() | new_tools.keys())
+            if old_tools.get(tool) != new_tools.get(tool)
+        ]
+        changed.append((after, tools))
+    return changed
+
+
+def _required(bundle: Path, kind: str, digest: str) -> bytes:
+    data = _local(bundle, kind, digest)
+    if data is None:
+        raise ValueError(f"bundle object {kind}/{digest} is missing or altered")
+    return data
+
+
+def stage(executable: Path, bundle: Path, base: Path | None = None) -> None:
+    """Upload only the objects that differ from the base review.
+
+    Rust verifies the entire bundle first. Each upload is the bundle's bytes
+    for a digest that verified tree names, and is confirmed through the
+    public origin. Children go first and the root last, so every staged
+    digest resolves.
+    """
     review = bundle / "review.json"
-    digest = r2.review_digest(review)
-    path = bundle / "rows" / f"{digest}.json"
-    # Upload only the exact bytes verified by Rust, never a second file read.
-    data = verify(executable, review, path)
-    if sha256(data).hexdigest() != digest:
-        raise ValueError("unexpected digest for verified rows")
-    r2.upload_rows(data)
+    verify(executable, review, bundle)
+    base = REVIEW if base is None else base
+    with TemporaryDirectory() as tmp:
+        changed = diff(base, bundle, Path(tmp))
+    tools = sorted({new for _, entries in changed for _, _, new in entries if new})
+    buckets = sorted({bucket for bucket, _ in changed})
+
+    # Read every object first, so a bundle altered after verification
+    # stages nothing.
+    tools = [_required(bundle, "tools", digest) for digest in tools]
+    buckets = [_required(bundle, "buckets", digest) for digest in buckets]
+    root = _required(bundle, "roots", r2.review_digest(review))
+    with ThreadPoolExecutor(max_workers=r2.SHARD_WORKERS) as pool:
+        list(pool.map(lambda data: r2.upload_review_object("tools", data), tools))
+        list(pool.map(lambda data: r2.upload_review_object("buckets", data), buckets))
+    r2.upload_review_object("roots", root)
+    print(f"Staged {len(tools)} tool objects in {len(buckets)} buckets", file=sys.stderr)
+
+
+def _cell(text: str) -> str:
+    return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", text)
+
+
+def _link(digest: str | None) -> str:
+    return f"[rows](https://{r2.ORIGIN}/rows/tools/{digest}.json)" if digest else "—"
+
+
+def describe(changed) -> str:
+    """A Markdown table of the changed tools for a proposal body."""
+    entries = sorted(entry for _, tools in changed for entry in tools)
+    if not entries:
+        return "No tools changed.\n"
+    lines = [
+        f"**{len(entries)} changed tools.** Each link is that tool's complete approved rows.",
+        "",
+        "| Tool | Before | After |",
+        "|---|---|---|",
+    ]
+    lines += [f"| {_cell(tool)} | {_link(old)} | {_link(new)} |" for tool, old, new in entries[:LISTED]]
+    if len(entries) > LISTED:
+        lines += ["", f"…and {len(entries) - LISTED} more tools."]
+    return "\n".join(lines) + "\n"
 
 
 if __name__ == "__main__":
@@ -53,5 +197,8 @@ if __name__ == "__main__":
         sys.stdout.buffer.write(approved(Path(sys.argv[2]).resolve()))
     elif len(sys.argv) == 4 and sys.argv[1] == "stage":
         stage(Path(sys.argv[2]).resolve(), Path(sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "changes":
+        with TemporaryDirectory() as tmp:
+            sys.stdout.write(describe(diff(REVIEW, Path(sys.argv[2]), Path(tmp))))
     else:
-        sys.exit("usage: python3 -m catalog.rows fetch CLI | stage CLI BUNDLE")
+        sys.exit("usage: python3 -m catalog.rows fetch CLI | stage CLI BUNDLE | changes BUNDLE")
