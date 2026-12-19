@@ -372,6 +372,19 @@ impl Inputs {
     }
 }
 
+/// The characters a private path may hold, the same set relocation accepts
+/// for a prefix: letters and numbers in any script, common combining
+/// accents, and `/._+-`. None of them is special in shell text.
+fn safe_path_chars(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_alphanumeric()
+            || matches!(
+                c,
+                '/' | '.' | '_' | '-' | '+' | '\u{0300}'..='\u{036f}' | '\u{3099}' | '\u{309a}'
+            )
+    })
+}
+
 fn physical(path: &Path) -> Result<&str, BuildError> {
     let text = path
         .to_str()
@@ -383,9 +396,7 @@ fn physical(path: &Path) -> Result<&str, BuildError> {
     if !path.is_absolute()
         || path.starts_with("/nix")
         || parent.canonicalize()?.join(name).as_os_str() != path.as_os_str()
-        || !text
-            .bytes()
-            .all(|b| b"/._+-".contains(&b) || b.is_ascii_alphanumeric())
+        || !safe_path_chars(text)
     {
         return Err(Invalid(format!(
             "expected a canonical private path: {text}"
@@ -606,4 +617,25 @@ fn darwin_host_dep(path: &str) -> bool {
             | "/dev/random"
             | "/dev/urandom"
     )
+}
+
+#[cfg(all(test, unix))]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn private_paths_accept_what_relocation_accepts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["jos\u{e9}", "\u{6f22}\u{5b57}", "a.b_c-d+e"] {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            assert!(physical(&dir).is_ok(), "{name}");
+        }
+        for name in ["a b", "a$b", "a;b", "a'b"] {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            assert!(physical(&dir).is_err(), "{name}");
+        }
+    }
 }
