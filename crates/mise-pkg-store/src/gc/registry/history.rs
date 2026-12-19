@@ -53,6 +53,9 @@ impl Registry {
     /// Verify an inventory and checkpoint grace periods in this registry.
     /// Pass `None` for each entry's timestamp. Unlike [Self::plan], this
     /// method persists local history, but it never removes store objects.
+    /// As in [Self::plan], only candidates have their full contents hashed:
+    /// see [Self::objects]. A successful plan says nothing about the
+    /// contents of retained trees.
     ///
     /// Use a trustworthy clock and the same registry for all writers and
     /// consumers. Every use between observations must acquire a registry
@@ -96,16 +99,22 @@ impl Registry {
                 "registry observation requires entries without history",
             ));
         }
-        self.observation()?.observe(inventory, now, grace)
+        let observation = self.observation()?;
+        observation.observe(inventory, now, grace, |plan| {
+            observation.verify_candidates(super::candidates(plan))
+        })
     }
 }
 
 impl Observation<'_> {
+    /// `verify` checks the plan's candidates before the checkpoint is saved,
+    /// so a failed check never advances grace history.
     pub(super) fn observe<'a>(
         &self,
         inventory: &Inventory<'a>,
         now: u64,
         grace: u64,
+        verify: impl FnOnce(&Plan<'_>) -> io::Result<()>,
     ) -> io::Result<Plan<'a>> {
         let (mut graph, roots) = self.snapshot(inventory, now)?;
         let registry = self.registry.store.join(super::DIRECTORY);
@@ -119,6 +128,7 @@ impl Observation<'_> {
         sync_directory(&store::open_private(&registry)?)?;
         let touched = restore(&history, &mut graph, now)?;
         let plan = decide(graph, &roots, now, grace).map_err(invalid)?;
+        verify(&plan)?;
         save(&history, &plan, now)?;
         // Never consume any marker before the new checkpoint is durable.
         // A crash can then only cause an extra reset on the next observation.

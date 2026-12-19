@@ -640,6 +640,12 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
     )
 }
 
+// The cheap part of [verify_inventory_object]: an owned, sealed root with
+// the canonical store timestamp. Contents are not read.
+pub(crate) fn check_inventory_root(store: &Path, object: &Object) -> io::Result<()> {
+    nar::check_root(&store.join(&object.store_path[PREFIX.len()..]))
+}
+
 fn verify_existing(
     path: &Path,
     links: &nar::Links,

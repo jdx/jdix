@@ -226,6 +226,22 @@ impl<R: Read> Sink<R> for Extraction<'_> {
     }
 }
 
+// Check only the root node as [encode] would: owner, sealed mode, store
+// timestamp and type. A store object root is never a link.
+pub(super) fn check_root(path: &Path) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    let mode = meta.mode() & 0o7777;
+    if meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mtime() != STORE_MTIME.tv_sec
+        || meta.mtime_nsec() != STORE_MTIME.tv_nsec
+        || !(meta.is_dir() && mode == 0o555
+            || meta.is_file() && matches!(mode, 0o444 | 0o555) && meta.nlink() == 1)
+    {
+        return Err(invalid("unexpected store object root"));
+    }
+    Ok(())
+}
+
 // Reproduce the canonical NAR stream for an existing object. A path, marker,
 // or matching file size alone does not authenticate the cached contents.
 pub(super) fn encode(path: &Path, out: &mut impl Write, links: &Links) -> io::Result<()> {
