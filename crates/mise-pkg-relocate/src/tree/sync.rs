@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 #[derive(Default)]
-pub(super) struct Writes {
+pub(crate) struct Writes {
     // The output directory, opened before the copy wrote anything.
     output: Option<File>,
     // Whether the final sync alone covers the files too.
@@ -29,7 +29,7 @@ pub(super) struct Writes {
 impl Writes {
     /// Start a copy into `output` before anything is written to it. Without
     /// this call each file is synced on its own and nothing else is.
-    pub(super) fn begin(&mut self, output: &Path) -> io::Result<()> {
+    pub(crate) fn begin(&mut self, output: &Path) -> io::Result<()> {
         let dir = File::open(output)?;
         self.batched = batched(&dir)?;
         self.output = Some(dir);
@@ -37,7 +37,7 @@ impl Writes {
     }
 
     /// A file the copy wrote and closes with this call.
-    pub(super) fn sync(&mut self, file: File) -> io::Result<()> {
+    pub(crate) fn sync(&mut self, file: File) -> io::Result<()> {
         self.wrote = true;
         if self.batched {
             return Ok(());
@@ -46,13 +46,13 @@ impl Writes {
     }
 
     /// A directory, symbolic link or hard link the copy created.
-    pub(super) fn created(&mut self) {
+    pub(crate) fn created(&mut self) {
         self.wrote = true;
     }
 
     /// Persist everything written into the output. A copy that wrote
     /// nothing, such as a check of an existing installation, syncs nothing.
-    pub(super) fn finish(self) -> io::Result<()> {
+    pub(crate) fn finish(self) -> io::Result<()> {
         let Some(dir) = self.output.filter(|_| self.wrote) else {
             return Ok(());
         };

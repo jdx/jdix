@@ -534,9 +534,13 @@ fn copy_all(
     {
         state.stage = output.to_owned();
     }
-    #[cfg(target_os = "linux")]
-    state.begin(output)?;
     let sealing = state.existing.is_none();
+    // Only a copy that writes probes how to sync. Checking an existing
+    // installation reads it and syncs nothing.
+    #[cfg(target_os = "linux")]
+    if sealing {
+        state.begin(output)?;
+    }
     // Nothing created in the private output inherits an ACL from it. Its
     // contents are cleared again when sealed.
     #[cfg(target_os = "macos")]

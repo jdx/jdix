@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 mod existing;
 pub(crate) use existing::Existing;
 #[cfg(target_os = "linux")]
-mod sync;
+pub(crate) mod sync;
 
 pub fn check_prefix(path: &Path) -> io::Result<()> {
     let uid = rustix::process::geteuid().as_raw();
