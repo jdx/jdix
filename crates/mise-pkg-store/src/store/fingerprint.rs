@@ -85,11 +85,14 @@ pub(super) fn verify(
     }
     // Without usable state nothing can be recorded: hash in full, without
     // walking the object first.
-    if super::create_private(&directory)
-        .and_then(|_| open(&directory))
-        .is_err()
-    {
-        return full();
+    if create(&directory).and_then(|_| open(&directory)).is_err() {
+        // A record from when it was usable must not approve the object
+        // again once it is, after a full hash that failed.
+        let result = full();
+        if result.is_err() {
+            discard(&directory, &manifest);
+        }
+        return result;
     }
     let header = binding.len();
     let mut before = binding;
@@ -233,7 +236,12 @@ pub(crate) fn forget_all(store: &Path) -> io::Result<()> {
         Ok(store) => {
             // Wait for the installs of this store, which hold it shared
             // throughout, so that none records after this returns.
-            let lock = super::StoreLock::exclusive(File::open(&store)?)?;
+            // A directory only: a FIFO there would block the open.
+            let flags = rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC;
+            let dir = rustix::fs::open(&store, flags, rustix::fs::Mode::empty())?;
+            let lock = super::StoreLock::exclusive(File::from(dir))?;
             (store, Some(lock))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -333,6 +341,36 @@ fn open(directory: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Create the fingerprint `directory` and its state directory, 0700, never
+/// through a symlink: each is opened without following one, and the
+/// fingerprint directory is made inside the state directory so opened.
+fn create(directory: &Path) -> io::Result<()> {
+    let state = directory.parent().unwrap();
+    match fs::DirBuilder::new().mode(0o700).create(state) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    let state = super::open_private(state)?;
+    match rustix::fs::mkdirat(&state, DIRECTORY, rustix::fs::Mode::from_raw_mode(0o700)) {
+        Err(rustix::io::Errno::EXIST) | Ok(()) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Remove the manifest at `manifest` when the fingerprint directory is not
+/// usable now, as when another user may read it, but this user owns it and
+/// its state directory and no one else can write either.
+fn discard(directory: &Path, manifest: &Path) {
+    let uid = rustix::process::geteuid().as_raw();
+    let owned = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0)
+    };
+    if owned(directory.parent().unwrap()) && owned(directory) {
+        let _ = fs::remove_file(manifest);
+    }
+}
+
 fn forget(directory: &Path, manifest: &Path) -> io::Result<()> {
     open(directory)?;
     match fs::remove_file(manifest) {
@@ -393,9 +431,14 @@ fn entry(
         return Err(invalid("too many entries to record"));
     }
     if directory {
-        let mut names = fs::read_dir(path)?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<io::Result<Vec<_>>>()?;
+        // No more names than the entries left, before any are sorted.
+        let mut names = Vec::new();
+        for entry in fs::read_dir(path)? {
+            if names.len() >= *remaining {
+                return Err(invalid("too many entries"));
+            }
+            names.push(entry?.file_name());
+        }
         names.sort_unstable();
         for name in names {
             let len = relative.len();
@@ -682,7 +725,7 @@ fn read(directory: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
 // in a crash only fails to match, which costs one full hash.
 fn write(directory: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
     // Creates the state directory too, both 0700.
-    super::create_private(directory)?;
+    create(directory)?;
     open(directory)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".tmp-")
