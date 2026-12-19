@@ -380,3 +380,33 @@ fn zsh_wordcode_refuses_overlapping_strings_and_reads_other_files_literally() {
     assert!(error.to_string().contains("strings overlap"), "{error}");
     assert_eq!(data, original);
 }
+
+/// The streamed scan finds a tokenized reference that overlaps an earlier
+/// mention of the store directory, wherever a read chunk ends.
+#[test]
+fn streamed_scan_finds_tokenized_references_after_overlapping_mentions() {
+    let hash = "1".repeat(32);
+    let reference = |dash: u8| {
+        let mut bytes = format!("/nix/store/nix/store/{hash}").into_bytes();
+        bytes.push(dash);
+        bytes.extend_from_slice(b"demo");
+        bytes
+    };
+    let boundary = 1 << 20;
+    let scan = |bytes: &[u8]| {
+        binary::zsh::tokenized_reference(bytes.len() as u64, |at, buffer| {
+            let at = at as usize;
+            buffer.copy_from_slice(&bytes[at..at + buffer.len()]);
+            Ok(())
+        })
+        .unwrap()
+    };
+    for at in (64..80).chain(boundary - 70..boundary + 5) {
+        for (dash, found) in [(0x9b, true), (b'-', false)] {
+            let mut bytes = vec![0; 2 * boundary];
+            let mention = reference(dash);
+            bytes[at..at + mention.len()].copy_from_slice(&mention);
+            assert_eq!(scan(&bytes), found, "{at} {dash:x}");
+        }
+    }
+}

@@ -982,7 +982,14 @@ fn store_relocation_refuses_streamed_zsh_wordcode_with_references() {
         .iter()
         .map(|&b| if b == b'-' { 0x9b } else { b })
         .collect();
-    for (mention, at) in [(literal, 64), (tokenized, (1 << 20) - 20)] {
+    // The same after a mention of the store directory it overlaps, with
+    // the mention in one read chunk and the reference in the next.
+    let overlapping = [b"/nix/store".as_slice(), &tokenized].concat();
+    for (mention, at) in [
+        (literal, 64),
+        (tokenized, (1 << 20) - 20),
+        (overlapping, (1 << 20) - 25),
+    ] {
         let mut dump = dump.clone();
         dump[at..at + mention.len()].copy_from_slice(&mention);
         fs::write(&path, &dump).unwrap();

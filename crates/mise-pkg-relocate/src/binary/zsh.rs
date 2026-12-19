@@ -398,6 +398,7 @@ pub(crate) fn tokenized_reference(
     const CHUNK: u64 = 1 << 20;
     // The store directory, the hash and the token after it.
     const SPAN: usize = STORE.len() + 33;
+    let dir = STORE.trim_end_matches('/').as_bytes();
     let mut buffer = Vec::new();
     let mut at = 0;
     while at < len {
@@ -406,10 +407,14 @@ pub(crate) fn tokenized_reference(
         buffer.resize(start + n as usize, 0);
         read_at(at, &mut buffer[start..])?;
         at += n;
-        for found in memchr::memmem::find_iter(&buffer, STORE.as_bytes()) {
-            if let Some(tail) = buffer.get(found + STORE.len()..found + SPAN)
-                && tail[..32].iter().all(|b| crate::paths::NIX32.contains(b))
-                && tail[32] == DASH
+        // The directory without its final slash, which can begin another
+        // mention, as in `/nix/store/nix/store/<hash>`, cannot overlap
+        // itself, so the search misses none.
+        for found in memchr::memmem::find_iter(&buffer, dir) {
+            if let Some(tail) = buffer.get(found + dir.len()..found + SPAN)
+                && tail[0] == b'/'
+                && tail[1..33].iter().all(|b| crate::paths::NIX32.contains(b))
+                && tail[33] == DASH
             {
                 return Ok(true);
             }
