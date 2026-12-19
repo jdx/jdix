@@ -103,6 +103,25 @@ pub struct HookExports {
     pub dropped: Vec<String>,
 }
 
+impl HookExports {
+    /// The names among [Self::variables] that carry code (see
+    /// [mise_pkg_core::is_code_bearing]).
+    pub fn code_bearing(&self) -> Vec<&str> {
+        self.variables
+            .keys()
+            .map(String::as_str)
+            .filter(|name| mise_pkg_core::is_code_bearing(name))
+            .collect()
+    }
+
+    /// What a later consumer may replay as data. A recorded hook export
+    /// that carries code is applied only by running the hook again,
+    /// explicitly, never from the record.
+    pub fn data_variables(&self, policy: mise_pkg_core::EnvPolicy<'_>) -> super::DataVariables {
+        super::DataVariables::split(&self.variables, policy)
+    }
+}
+
 impl DevShellLaunch<'_> {
     /// Build the command. Files it needs are written to [Self::runtime].
     pub fn command(&self, program: DevShellProgram<'_>) -> Result<Command, BuildError> {
@@ -314,7 +333,7 @@ mod tests {
         let hook = r#"
 echo hook-ran
 export FROM_HOOK="a b
-c" KEEP=same PATH="/hook/bin:$PATH"
+c" KEEP=same PATH="/hook/bin:$PATH" PROMPT_COMMAND="touch pwned"
 unset GONE
 false
 set -- replaced
@@ -340,8 +359,19 @@ set -- replaced
         let exports = session.recorded_exports().unwrap().unwrap();
         assert_eq!(
             exports.variables,
+            BTreeMap::from([
+                ("FROM_HOOK".to_owned(), "a b\nc".to_owned()),
+                ("PROMPT_COMMAND".to_owned(), "touch pwned".to_owned()),
+            ])
+        );
+        // Replayed as data, the prompt command is left out and reported.
+        assert_eq!(exports.code_bearing(), ["PROMPT_COMMAND"]);
+        let data = exports.data_variables(mise_pkg_core::EnvPolicy::Denylist);
+        assert_eq!(
+            data.variables,
             BTreeMap::from([("FROM_HOOK".to_owned(), "a b\nc".to_owned())])
         );
+        assert_eq!(data.dropped, ["PROMPT_COMMAND"]);
         assert_eq!(exports.path_prepend.as_deref(), Some("/hook/bin"));
         assert_eq!(exports.dropped, ["GONE"]);
         // Files stay private to the launcher, and are never reused.
