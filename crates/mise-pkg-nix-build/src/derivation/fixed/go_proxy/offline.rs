@@ -194,7 +194,6 @@ impl PublicGoProxy {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl crate::LocalFlake {
     /// Return the distinct module@version pairs in an independently reviewed
     /// root go.sum. Supply a trusted SHA-256 of the exact file bytes, never a
