@@ -32,9 +32,11 @@ impl ClosurePlan {
     /// plans a package: each output the shell uses comes from the signed
     /// cache when it has a narinfo, and the rest are fetched or built in the
     /// sandbox, with the same limits and errors. The shell derivation itself
-    /// is never built. Its sources and the stdenv shell, which runs both the
-    /// builds and the development command, must come from `sources` or the
-    /// cache. A shell that needs dynamic outputs is unsupported.
+    /// is never built. Its sources must come from `sources` or the cache, and
+    /// the stdenv shell, which runs both the builds and the development
+    /// command, from the cache. A shell that needs dynamic outputs, or that
+    /// [DevShellPlan::new] would reject for its own configuration, fails
+    /// here, before anything is fetched or built.
     ///
     /// [Self::output] and [Self::store_path] are empty for such a plan, and
     /// it cannot be relocated. Review [Self::builds] and [Self::fetches], then

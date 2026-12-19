@@ -519,7 +519,8 @@ fn no_upstream(_: &str) -> io::Result<io::Empty> {
 }
 
 impl LocalBuildReceipt {
-    /// Original, logical store path of the exact selected output.
+    /// Original, logical store path of the exact selected output. Empty for
+    /// a development shell, which selects no output of its own.
     pub fn store_path(&self) -> &str {
         &self.0.inputs.store_path
     }

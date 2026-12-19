@@ -383,8 +383,29 @@ fn a_shell_plan_rejects_what_it_cannot_build_before_anything_runs() {
         matches!(&error, BuildError::Unsupported(m) if m.contains(BUILDER) && m.contains("binary cache")),
         "{error}"
     );
-    // Dynamic outputs fail before any request.
+    // A configuration the shell command would refuse fails before any
+    // request, so nothing is built for a shell that can never run.
     let cache = FakeCache::new();
+    for (key, value, expected) in [
+        ("BASH_ENV", "/tmp/rc", "shell startup variable BASH_ENV"),
+        (
+            "BASH_FUNC_x%%",
+            "() { :; }",
+            "shell startup variable BASH_FUNC_x%%",
+        ),
+        ("passAsFile", "shellHook", "passAsFile for shellHook"),
+    ] {
+        let mut shell = closure();
+        let env = &mut shell.derivations.get_mut(ROOT_DRV).unwrap().json["env"];
+        env[key] = json!(value);
+        env["shellHook"] = json!("echo hook");
+        let error = plan_shell(&dirs, &cache, &shell).err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m == expected),
+            "{error}"
+        );
+    }
+    // Dynamic outputs fail before any request.
     let mut shell = closure();
     shell.derivations.get_mut(ROOT_DRV).unwrap().json["inputs"]["drvs"][base(TOOL_DRV)]["dynamicOutputs"] =
         json!({"out":{}});

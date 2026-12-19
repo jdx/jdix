@@ -267,8 +267,8 @@ fn smoke_shell(plan: &DevShellPlan) -> Value {
             json!({"status": "ok"})
         }
         Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail = &stderr[stderr.len().saturating_sub(600)..];
+            let stderr = &output.stderr[output.stderr.len().saturating_sub(600)..];
+            let tail = String::from_utf8_lossy(stderr);
             json!({"status": "error", "error": format!("{}: {tail}", output.status)})
         }
         Err(err) => json!({"status": "error", "error": err.to_string()}),

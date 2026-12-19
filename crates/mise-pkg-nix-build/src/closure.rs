@@ -377,7 +377,12 @@ impl ClosurePlan {
                 };
                 Some(output)
             }
-            Goal::DevShell => None,
+            Goal::DevShell => {
+                // Reject a shell that could never run before building
+                // anything for it.
+                crate::derivation::DevShellPlan::preflight(closure)?;
+                None
+            }
         };
         let root = closure.drv_path.as_str();
         let derivations = Derivations::new(closure)?;
