@@ -11,8 +11,9 @@
 //! name such code, or a directory whose files a program reads at startup and
 //! obeys as commands. `PYTHONPATH` is one of them: CPython imports
 //! `sitecustomize` from it whenever any Python starts. So are the module
-//! paths of Perl and Ruby, which every script loads `strict` or `rubygems`
-//! from.
+//! paths of Perl and Ruby: nearly every Perl program, host tools included,
+//! loads `strict` and `warnings` from `PERL5LIB` first, and Ruby loads
+//! `rubygems` from `RUBYLIB` at every start.
 //!
 //! The list is best-effort: programs keep adding variables like these, and
 //! no list names all of them. Data-only consumers that must not miss one use
@@ -112,6 +113,8 @@ pub const CODE_BEARING: &[&str] = &[
     "JDK_JAVA_OPTIONS",
     "DOTNET_STARTUP_HOOKS",
     "DOTNET_ROOT",
+    // The 32-bit runtime root on 64-bit Windows.
+    "DOTNET_ROOT(x86)",
     "LUA_INIT",
     "R_ENVIRON",
     "R_ENVIRON_USER",
@@ -268,6 +271,7 @@ mod tests {
             "QT_PLUGIN_PATH",
             "DOTNET_ROOT",
             "DOTNET_ROOT_X64",
+            "DOTNET_ROOT(x86)",
             "GIO_EXTRA_MODULES",
             "HGRCPATH",
             "RIPGREP_CONFIG_PATH",
