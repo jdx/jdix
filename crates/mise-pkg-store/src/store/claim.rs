@@ -58,12 +58,19 @@
 //! Store names are ASCII, and a store may fold case, so a claim covers every
 //! spelling of its name that differs only in ASCII case.
 //!
-//! The holder must make sure nothing writes at the name once the holder's
-//! own process is gone, since its lock goes with it and the next sweep then
-//! removes the name. A builder in another process must die with the holder,
-//! or hold the claim's lock itself: the marker's descriptor, from
-//! [Claim::as_fd], can be duplicated into it, which keeps the claim live
-//! until that process exits too.
+//! The holder must stop everything that writes at the name before it
+//! releases or drops the [Claim], including while a panic unwinds: both
+//! remove what is at the name, as soon as the store lock is free. The lock
+//! is on the marker's open file description, which every duplicate of
+//! [Claim::as_fd] shares, so releasing or dropping the claim unlocks it for
+//! a builder holding a duplicate too.
+//!
+//! A builder that might outlive the holder's process can hold a duplicate
+//! of [Claim::as_fd]. If the process exits without dropping the claim, or
+//! lets go with [Claim::abandon], the duplicate keeps the claim live until
+//! the builder exits too, and the next sweep then finishes it. Without one,
+//! the claim goes stale when the holder's process does, and the next sweep
+//! removes the name even if something still writes there.
 //!
 //! Removals go through the descriptor of the locked store directory, after
 //! checking that it is the store the claim was taken in, so a claim never
@@ -73,9 +80,13 @@
 //! release of mise-pkg does not, and could publish over a claimed name, so
 //! stop or upgrade every such writer before the first claim. Before going
 //! back to such a release, finish every claim: with no build running, take
-//! and release any claim, which sweeps the stale ones. Otherwise a stale
-//! claim over an empty name lets the older release publish there, and the
-//! next sweep after upgrading again removes what it published.
+//! and release any claim, which sweeps the stale ones, and then check that
+//! `<state>/claims-v1` is empty. A marker left there is one the sweep could
+//! not finish, and taking a claim on its name reports why. Resolve it, or
+//! remove the name and then the marker by hand, before the older release
+//! runs. Otherwise a stale claim over an empty name lets the older release
+//! publish there, and the next sweep after upgrading again removes what it
+//! published.
 //!
 //! Claims live only in a state directory that this user owns. Any other
 //! state path, missing, of another type or owner, or too long to name,
@@ -334,9 +345,9 @@ pub struct Claim {
     store_id: (u64, u64),
     name: String,
     claims: File,
-    // Unlocks explicitly when dropped, even if a spawned process holds a
-    // duplicate of the descriptor.
-    lock: Option<StoreLock>,
+    /// The locked marker. [Self::finish] unlocks it explicitly, which
+    /// unlocks every duplicate of it too. [Self::abandon] only closes it.
+    marker: Option<File>,
 }
 
 impl std::fmt::Debug for Claim {
@@ -396,8 +407,11 @@ pub(crate) fn take(
         }
         Err(error) => return Err(error),
     };
-    // Nothing else opens a new marker while the store lock is held.
-    let lock = StoreLock::try_exclusive(file)?;
+    // Nothing else opens a new marker while the store lock is held. No
+    // other process has a duplicate of it yet, so on an error below,
+    // closing it unlocks it.
+    file.try_lock()?;
+    let lock = file;
     // From here a crash leaves an unconfirmed marker, which a sweep removes
     // without touching the name.
     let mut written = false;
@@ -413,14 +427,14 @@ pub(crate) fn take(
             Err(error) => return Err(errno(error)),
         }
         written = true;
-        lock.0.write_all_at(CONFIRMED, 0)?;
-        lock.0.sync_all()?;
+        lock.write_all_at(CONFIRMED, 0)?;
+        lock.sync_all()?;
         claims.sync_all()
     };
     if let Err(error) = confirm() {
         // The marker may be confirmed already. Retire it so that no crash
         // can bring it back confirmed over something published later.
-        let _ = retire(&lock.0, &claims, &c, written);
+        let _ = retire(&lock, &claims, &c, written);
         return Err(error);
     }
     Ok(Claim {
@@ -428,7 +442,7 @@ pub(crate) fn take(
         store_id: identity(&store_lock.0)?,
         name: name.to_owned(),
         claims,
-        lock: Some(lock),
+        marker: Some(lock),
     })
 }
 
@@ -475,6 +489,26 @@ fn sweep_locked(store_dir: &File, claims: &File) -> io::Result<Vec<(Vec<u8>, io:
     Ok(stuck)
 }
 
+/// Make the directory at `name` this user's to search, read and write, as a
+/// build may have sealed it, even with mode `0000`. Only a directory found
+/// by a no-follow lookup is passed here, while nothing else writes in its
+/// tree.
+fn unseal(dir: &File, name: &CStr) -> io::Result<()> {
+    rustix::fs::chmodat(dir, name, Mode::RWXU, AtFlags::empty()).map_err(errno)
+}
+
+/// Unseal and open the directory at `name`, which `stat` found there,
+/// refusing anything else that is at the name by now.
+fn open_unsealed(dir: &File, name: &CStr, stat: &rustix::fs::Stat) -> io::Result<File> {
+    unseal(dir, name)?;
+    let opened = open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+    let now = rustix::fs::fstat(&opened).map_err(errno)?;
+    if (now.st_dev, now.st_ino) != (stat.st_dev, stat.st_ino) {
+        return Err(invalid("a claimed tree changed while it was removed"));
+    }
+    Ok(opened)
+}
+
 /// Remove whatever is at `name` in `dir`, making directories writable
 /// first, as a build may have sealed them. Links are removed, never
 /// followed, and every step is relative to a held directory. A subtree at
@@ -499,7 +533,9 @@ fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
         }
         if depth >= MAX_DEPTH {
             // Nothing else writes in the tree: its claim is being finished
-            // under the exclusive store lock.
+            // under the exclusive store lock. Moving a directory to another
+            // parent rewrites its `..`, which needs write access to it.
+            unseal(dir, name)?;
             loop {
                 let to = c_name(format!(".mise-pkg-deep-{moved}").as_bytes())?;
                 *moved += 1;
@@ -512,8 +548,7 @@ fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
                 }
             }
         }
-        let sub = open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
-        rustix::fs::fchmod(&sub, Mode::RWXU).map_err(errno)?;
+        let sub = open_unsealed(dir, name, &stat)?;
         for entry in names(&sub)? {
             remove(top, &sub, &c_name(&entry)?, depth + 1, moved)?;
         }
@@ -527,8 +562,7 @@ fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno);
     }
-    let top = open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
-    rustix::fs::fchmod(&top, Mode::RWXU).map_err(errno)?;
+    let top = open_unsealed(dir, name, &stat)?;
     // Each pass empties the top but for the subtrees it moved there, each
     // MAX_DEPTH levels shallower than it was.
     let mut moved = 0;
@@ -560,11 +594,24 @@ impl Claim {
         self.finish(true)
     }
 
+    /// Let go of the claim without finishing it: close this process's
+    /// descriptor of the marker without unlocking it, and leave the marker
+    /// and whatever is at the path. Use it when a builder that holds a
+    /// duplicate of [Claim::as_fd] may still be running and cannot be
+    /// stopped. The claim stays live until the last duplicate closes, and
+    /// then the next claim's sweep removes the path and the marker. With
+    /// no duplicate open, the claim is stale at once.
+    pub fn abandon(mut self) {
+        drop(self.marker.take());
+    }
+
     fn finish(&mut self, wait: bool) -> io::Result<()> {
-        // Dropping the marker's lock unlocks it on every path below.
-        let Some(marker) = self.lock.take() else {
+        // Dropping the marker's lock unlocks it on every path below, for
+        // every duplicate of its descriptor too.
+        let Some(marker) = self.marker.take() else {
             return Ok(());
         };
+        let marker = StoreLock(marker);
         let store_lock = exclusive(&self.store, || Ok(()), wait)?;
         let c = c_name(self.name.as_bytes())?;
         // Touch nothing unless the locked store is the one the claim was
@@ -601,18 +648,21 @@ impl Claim {
 
     #[cfg(test)]
     pub(crate) fn marker(&self) -> &File {
-        &self.lock.as_ref().unwrap().0
+        self.marker.as_ref().unwrap()
     }
 }
 
-/// The marker's descriptor, whose lock is the claim. A duplicate held by a
-/// builder keeps the claim live until that builder exits too.
+/// The marker's descriptor, whose lock is the claim. Every duplicate of it,
+/// such as one a builder inherits, shares one open file description and so
+/// one lock: releasing or dropping the [Claim] unlocks them all. A
+/// duplicate keeps the claim live only once this process lets go without
+/// unlocking: it exits without dropping the claim, or calls
+/// [Claim::abandon].
 impl AsFd for Claim {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.lock
+        self.marker
             .as_ref()
             .expect("a claim holds its marker until released")
-            .0
             .as_fd()
     }
 }

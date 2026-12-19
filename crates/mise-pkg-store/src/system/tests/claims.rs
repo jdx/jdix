@@ -330,9 +330,13 @@ fn a_stale_claim_over_a_very_deep_tree_is_finished() {
     let mut dir = File::open(store.path().join(name())).unwrap();
     for _ in 0..1030 {
         mkdirat(&dir, "a", Mode::RWXU).unwrap();
-        dir = File::from(
+        let next = File::from(
             openat(&dir, "a", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap(),
         );
+        // Sealed, as a build may leave it, so a subtree moved up cannot be
+        // moved as it is.
+        rustix::fs::fchmod(&dir, Mode::RUSR | Mode::XUSR).unwrap();
+        dir = next;
     }
     sweep(&store);
     assert!(store.path().join(name()).symlink_metadata().is_err());
@@ -505,4 +509,54 @@ fn a_release_never_touches_a_store_whose_claims_were_replaced() {
     import(&store).unwrap();
     claim.release().unwrap();
     intact(&store);
+}
+
+#[test]
+fn a_stale_claim_over_unreadable_directories_is_finished() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    sweep(&store);
+    for top in [false, true] {
+        fs::write(marker(root.path()), CONFIRMED).unwrap();
+        let out = store.path().join(name());
+        partial(&out);
+        // A build can leave directories with no access at all.
+        let sealed = if top { out.clone() } else { out.join("lib") };
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).unwrap();
+        sweep(&store);
+        assert!(out.symlink_metadata().is_err(), "top: {top}");
+        assert!(!marker(root.path()).exists());
+    }
+    let claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    fs::set_permissions(claim.path(), fs::Permissions::from_mode(0o000)).unwrap();
+    claim.release().unwrap();
+    import(&store).unwrap();
+}
+
+#[test]
+fn an_abandoned_claim_lasts_while_a_duplicate_holds_its_lock() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    let path = claim.path();
+    // A builder's inherited duplicate.
+    let builder = std::os::fd::AsFd::as_fd(&claim)
+        .try_clone_to_owned()
+        .unwrap();
+    claim.abandon();
+    assert!(marker(root.path()).exists());
+    sweep(&store);
+    assert!(path.join("lib/sealed/half").exists());
+    assert_eq!(
+        import(&store).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    // Once the builder exits the claim is stale, and a sweep finishes it.
+    drop(builder);
+    sweep(&store);
+    assert!(path.symlink_metadata().is_err());
+    assert!(!marker(root.path()).exists());
+    import(&store).unwrap();
 }
