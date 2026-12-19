@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import http.client
 import io
 import json
 from pathlib import Path
@@ -311,7 +312,9 @@ class PublisherTest(unittest.TestCase):
         self.prepare(extra=[unchanged])
         new_bucket, old_bucket = (f"{PREFIX}/{key}" for key in self.bucket_keys)
         self.previous_root([old_bucket.rsplit("/", 1)[1]])
+        self.bucket[old_bucket] = unchanged
         self.publish(self.previous)
+        self.assertIn(old_bucket, self.public_reads)
         keys = [key for key, *_ in self.puts]
         self.assertIn(new_bucket, keys)
         self.assertNotIn(old_bucket, keys)
@@ -329,6 +332,29 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(self.bucket[STABLE], self.previous)
         # It failed on the old bucket's shard, before any bucket or root.
         self.assertTrue(all("/shards/" in key for key, *_ in self.puts))
+
+    def test_a_lost_or_altered_previous_bucket_uploads_every_bucket(self):
+        unchanged = compact([{"sha256": "f" * 64}])
+        for served in (None, unchanged + b" "):
+            with self.subTest(served=served):
+                self.setUp()
+                self.prepare(extra=[unchanged])
+                old_bucket = self.bucket_keys[1]
+                self.previous_root([old_bucket.rsplit("/", 1)[1]])
+                if served is not None:
+                    self.bucket[f"{PREFIX}/{old_bucket}"] = served
+                # Uploading the unchanged bucket's shard fails: the mirror lacks it.
+                with self.assertRaises(FileNotFoundError):
+                    self.publish(self.previous)
+                self.assertEqual(self.bucket[STABLE], self.previous)
+
+    def test_a_failed_previous_root_transfer_uploads_every_bucket(self):
+        for failure in (TimeoutError("timed out"), ConnectionResetError("reset"),
+                        http.client.IncompleteRead(b"partial"), http.client.RemoteDisconnected("closed")):
+            with self.subTest(failure=failure), patch.object(r2, "_public", side_effect=failure), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(r2.published_buckets(PREFIX, self.previous), set())
+            self.assertIn("Uploading every bucket", output.getvalue())
 
     def test_journal_pointer_requires_exact_canonical_bytes(self):
         self.assertEqual(r2.parse_pointer(self.previous), (1, "b" * 64))

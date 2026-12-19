@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
 from itertools import islice
 import json
 import os
@@ -169,8 +169,10 @@ def published_buckets(prefix: str, previous: bytes | None) -> set[str]:
     """Buckets reachable from the trusted previous pointer.
 
     The previous publication verified each of these buckets and all of their
-    shards from the serving origin before it advanced the channel. Every read
-    here is checked against a digest from the trusted pointer. Any failure,
+    shards from the serving origin before it advanced the channel. Each bucket
+    is read again here, so every bucket the new root reuses still resolves.
+    Their shards rely on the bucket's immutable, never-deleted objects. Every
+    read is checked against a digest from the trusted pointer. Any failure,
     including an older snapshot format, means uploading every object again.
     """
     if previous is None:
@@ -184,9 +186,18 @@ def published_buckets(prefix: str, previous: bytes | None) -> set[str]:
         root = _public(f"{prefix}/roots/{root_id}", ROOT_LIMIT)
         if sha256(root).hexdigest() != root_id:
             raise ValueError("previous root digest mismatch")
-        return _buckets(root)
-    except (KeyError, RuntimeError, TypeError, ValueError) as error:
-        print(f"Uploading every bucket: cannot read the previous root ({error})", flush=True)
+        buckets = _buckets(root)
+
+        def confirm(digest: str) -> None:
+            if sha256(_public(f"{prefix}/buckets/{digest}", BUCKET_LIMIT)).hexdigest() != digest:
+                raise ValueError("previous bucket digest mismatch")
+
+        with ThreadPoolExecutor(max_workers=SHARD_WORKERS) as pool:
+            list(pool.map(confirm, sorted(buckets)))
+        return buckets
+    # OSError and HTTPException cover timeouts, resets and truncated responses.
+    except (HTTPException, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        print(f"Uploading every bucket: cannot confirm the previous publication ({error})", flush=True)
         return set()
 
 
