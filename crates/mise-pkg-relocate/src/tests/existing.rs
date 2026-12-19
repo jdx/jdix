@@ -185,6 +185,41 @@ fn rejects_additional_file_metadata() {
     );
 }
 
+#[test]
+fn compares_every_byte_before_a_host_label_stops_reuse() {
+    use std::io::ErrorKind;
+
+    let source = private();
+    let output = private();
+    let objects = objects();
+    for object in &objects {
+        fs::write(input(source.path(), object), b"inert").unwrap();
+    }
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    if !supports_reuse(prefix) {
+        return;
+    }
+    // As if the host had labeled every file: SELinux on Linux, provenance
+    // on macOS.
+    let verify = || {
+        tree::LABELED.set(true);
+        let verified = verify_relocated(source.path(), prefix, &objects);
+        tree::LABELED.set(false);
+        verified
+    };
+    // Unchanged, the label alone stops reuse.
+    assert_eq!(verify().unwrap_err().kind(), ErrorKind::Unsupported);
+    // Edited under the label, the difference is reported as an edit.
+    let file = &report.objects[0].path;
+    writable(file, 0o444);
+    fs::write(file, b"edit!").unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o444)).unwrap();
+    let err = verify().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("relocation mismatch"), "{err}");
+}
+
 #[cfg(target_os = "macos")]
 fn chflags(flag: &str, path: &Path) {
     let status = std::process::Command::new("/usr/bin/chflags")
