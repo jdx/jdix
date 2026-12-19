@@ -1,4 +1,4 @@
-use super::{BUSYBOX, BuildCache, Dirs, FakeCache, OUT, base, no_upstream, populate};
+use super::{BUSYBOX, BuildCache, Dirs, FakeCache, OUT, PlanOptions, base, no_upstream, populate};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -43,8 +43,8 @@ fn directory_replay_rechecks_cached_bytes_and_exact_selection() {
         &root,
         &producer,
         &client,
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        PlanOptions::new(),
         |key| cache.fetch(key),
     )
     .unwrap();
@@ -56,13 +56,26 @@ fn directory_replay_rechecks_cached_bytes_and_exact_selection() {
     let saved = LocalBuildReceipt::open(&path, pin).unwrap();
     assert_eq!(saved.store_path(), OUT);
     assert!(matches!(
-        saved.replay(&root, (&producer, "out"), &client, &dirs.store, &dirs.builds, (&dirs.prefix, &dirs.prefix)),
+        saved.replay(
+            &root,
+            (&producer, "out"),
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            (&dirs.prefix, &dirs.prefix),
+        ),
         Err(mise_pkg_nix_build::BuildError::Invalid(reason)) if reason.contains("selection mismatch")
     ));
     let replay = |root: &LocalFlake,
                   producer: &mise_pkg_nix_eval::verified::FlakeClosure,
                   client: &super::Client| {
-        saved.replay_source(root, producer, client, &dirs.store, &dirs.builds)
+        saved.replay_source(
+            root,
+            producer,
+            client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+        )
     };
     let verified = replay(&root, &producer, &client).unwrap();
     assert_eq!(verified.nar(), original.nar());
@@ -119,8 +132,8 @@ fn file_recording_requires_explicit_download_and_replays_offline() {
             &root,
             &producer,
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| cache.fetch(key),
         )
         .unwrap()
@@ -136,10 +149,11 @@ fn file_recording_requires_explicit_download_and_replays_offline() {
     ));
     let package = root
         .plan_recorded(
-            (&producer, "out"),
+            &producer,
+            "out",
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| cache.fetch(key),
         )
         .unwrap();
@@ -154,7 +168,13 @@ fn file_recording_requires_explicit_download_and_replays_offline() {
     let (original, receipt) = file.unwrap();
     assert_eq!(original.index().unwrap().file("").unwrap(), super::SRC_TEXT);
     let replay = receipt
-        .replay_source(&root, &producer, &cache.client(), &dirs.store, &dirs.builds)
+        .replay_source(
+            &root,
+            &producer,
+            &cache.client(),
+            dirs.build_dirs(),
+            PlanOptions::new(),
+        )
         .unwrap();
     assert_eq!(replay.nar(), original.nar());
     assert_eq!(dirs.prefix.read_dir().unwrap().count(), 0);

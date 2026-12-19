@@ -7,7 +7,7 @@ fn signed_generated_output_needs_its_git_binding_again_offline() {
     let cache = Cache::default();
     let pins = std::slice::from_ref(&pin);
     let dirs = Dirs::new();
-    let paths = (dirs.store.as_path(), dirs.builds.as_path());
+    let paths = dirs.build_dirs();
     let file = dirs.store.parent().unwrap().join("producer");
     let mut digest = None;
     let mut original = None;
@@ -26,8 +26,14 @@ fn signed_generated_output_needs_its_git_binding_again_offline() {
                     original = Some(producer.clone());
                     key = Some(trees.selection_key()?);
                     signed.add(output, Node::File(br#""grammar""#.to_vec(), false), &[]);
-                    let plan =
-                        trees.plan_source(&plain, producer, &client, paths, |k| signed.fetch(k))?;
+                    let plan = RecordedPlan::for_source(
+                        &plain,
+                        producer,
+                        &client,
+                        paths,
+                        PlanOptions::new().with_shallow_git(trees),
+                        |k| signed.fetch(k),
+                    )?;
                     assert!(plan.plan().builds().is_empty() && plan.plan().fetches().is_empty());
                     let (snapshot, receipt) = plan.execute_source_trusted()?;
                     digest = Some(receipt.publish(&file)?);
@@ -37,10 +43,16 @@ fn signed_generated_output_needs_its_git_binding_again_offline() {
                     let receipt = LocalBuildReceipt::open(&file, digest.unwrap())?;
                     assert!(
                         receipt
-                            .replay_source(&plain, producer, &client, &dirs.store, &dirs.builds)
+                            .replay_source(&plain, producer, &client, paths, PlanOptions::new())
                             .is_err()
                     );
-                    trees.replay_source(&receipt, &plain, producer, &client, paths)?
+                    receipt.replay_source(
+                        &plain,
+                        producer,
+                        &client,
+                        paths,
+                        PlanOptions::new().with_shallow_git(trees),
+                    )?
                 };
                 Ok((output.clone(), captured))
             },
@@ -64,12 +76,12 @@ fn signed_generated_output_needs_its_git_binding_again_offline() {
         assert_eq!(Some(producer), original.as_ref());
         assert_ne!(key, Some(trees.selection_key()?));
         let receipt = LocalBuildReceipt::open(&file, digest.unwrap())?;
-        let result = trees.replay_source(
-            &receipt,
+        let result = receipt.replay_source(
             &other,
             producer,
             &FakeCache::new().client(),
             paths,
+            PlanOptions::new().with_shallow_git(trees),
         );
         refused = matches!(&result,Err(BuildError::Invalid(reason)) if reason.contains("selection mismatch"));
         Ok((producer.outputs()["out"].clone(), result?))
@@ -88,17 +100,22 @@ fn cached_producer_skips_staging_budget_but_a_miss_counts_aliases() {
     let root = fixture_root(&pin, "import producer", attrs);
     let cache = Cache::default();
     let dirs = Dirs::new();
-    let paths = (dirs.store.as_path(), dirs.builds.as_path());
+    let paths = dirs.build_dirs();
     let mut exercised = false;
     with_import(&root, &[pin], &cache, Some(&pack), |producer, trees| {
         assert_eq!(producer.sources.len(), 256);
         let output = &producer.outputs()["out"];
         let mut signed = signed(producer, b"unused".to_vec());
         let client = signed.client();
-        let miss = trees.plan_source(&root, producer, &client, paths, |k| signed.fetch(k));
+        let options = PlanOptions::new().with_shallow_git(trees);
+        let miss = RecordedPlan::for_source(&root, producer, &client, paths, options, |k| {
+            signed.fetch(k)
+        });
         assert!(matches!(miss, Err(BuildError::Invalid(reason)) if reason.contains("shallow Git copies exceed")));
         signed.add(output, Node::File(br#""grammar""#.to_vec(), false), &[]);
-        let hit = trees.plan_source(&root, producer, &client, paths, |k| signed.fetch(k))?;
+        let hit = RecordedPlan::for_source(&root, producer, &client, paths, options, |k| {
+            signed.fetch(k)
+        })?;
         assert!(hit.plan().builds().is_empty());
         exercised = true;
         Ok((output.clone(), hit.execute_source_trusted()?.0))
@@ -113,7 +130,7 @@ fn build_generated_output_from_git_then_import_offline() {
     let root = root(&pin, "import producer");
     let cache = Cache::default();
     let dirs = Dirs::new();
-    let paths = (dirs.store.as_path(), dirs.builds.as_path());
+    let paths = dirs.build_dirs();
     let file = dirs.store.parent().unwrap().join("generated");
     let mut digest = None;
     for cold in [true, false] {
@@ -124,26 +141,31 @@ fn build_generated_output_from_git_then_import_offline() {
             &cache,
             cold.then_some(&pack),
             |producer, trees| {
+                let options = PlanOptions::new().with_shallow_git(trees);
                 let snapshot = if cold {
                     let shell =
                         fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
                     let signed = signed(producer, shell);
-                    let plan =
-                        trees.plan_source(&root, producer, &signed.client(), paths, |k| {
-                            signed.fetch(k)
-                        })?;
+                    let plan = RecordedPlan::for_source(
+                        &root,
+                        producer,
+                        &signed.client(),
+                        paths,
+                        options,
+                        |k| signed.fetch(k),
+                    )?;
                     assert_eq!(plan.plan().builds(), [producer.drv_path.as_str()]);
                     let (snapshot, receipt) = plan.execute_source_trusted()?;
                     digest = Some(receipt.publish(&file)?);
                     snapshot
                 } else {
                     let receipt = LocalBuildReceipt::open(&file, digest.unwrap())?;
-                    trees.replay_source(
-                        &receipt,
+                    receipt.replay_source(
                         &root,
                         producer,
                         &FakeCache::new().client(),
                         paths,
+                        options,
                     )?
                 };
                 exercised = true;

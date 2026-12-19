@@ -3,7 +3,7 @@
 //! work that must stage the link fails.
 
 use super::{Dirs, FakeCache, Node, encode, token};
-use mise_pkg_nix_build::{BuildError, ClosurePlan};
+use mise_pkg_nix_build::{BuildError, ClosureOptions, ClosurePlan};
 use mise_pkg_nix_eval::verified::{FlakeClosure, flake_closure};
 use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::json;
@@ -111,13 +111,12 @@ fn a_local_build_that_needs_the_link_fails_before_anything_runs() {
         .collect();
     let cache = FakeCache::new();
     let dirs = Dirs::new();
-    let error = ClosurePlan::with_sources(
+    let error = ClosurePlan::new(
         &closure,
         Some("out"),
         &cache.client(),
-        &dirs.store,
-        &dirs.builds,
-        &sources,
+        dirs.build_dirs(),
+        ClosureOptions::new().with_sources(&sources),
         |key| cache.fetch(key),
     )
     .err()
