@@ -664,3 +664,42 @@ fn a_move_out_never_takes_what_was_published_after_the_claims_were_replaced() {
     claim.release().unwrap();
     intact(&store);
 }
+
+#[test]
+fn a_sealed_output_moves_out_and_stays_sealed() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    fs::set_permissions(claim.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    let out = root.path().join("out");
+    claim.move_out(&out).unwrap();
+    let mode = fs::symlink_metadata(&out).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o555);
+    assert!(out.join("lib/sealed/half").exists());
+    assert!(!marker(root.path()).exists());
+}
+
+#[test]
+fn a_move_out_never_lands_in_the_store() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    partial(&claim.path());
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(store.path(), &alias).unwrap();
+    for to in [
+        store.path().join(&OTHER["/nix/store/".len()..]),
+        alias.join(&OTHER["/nix/store/".len()..]),
+    ] {
+        let error = claim.move_out(&to).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(!to.exists());
+    }
+    // The claim is kept, so the name stays refused until it is released.
+    assert_eq!(
+        import(&store).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    claim.release().unwrap();
+}

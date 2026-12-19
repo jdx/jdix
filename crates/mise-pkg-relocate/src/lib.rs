@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 mod binary;
+mod fingerprint;
 mod paths;
 mod restore;
 mod terminfo;
@@ -16,6 +17,7 @@ use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+pub use fingerprint::Check;
 pub use restore::{Restored, restore_store};
 
 /// Check only the character set of a prospective relocation prefix.
@@ -354,6 +356,33 @@ pub fn verify_relocated(
     Ok(report)
 }
 
+/// Like [verify_relocated], reading every byte only when `check` says to,
+/// or when the prefix changed since its fingerprint was recorded. See
+/// [Check::Fingerprint] for what that does not notice.
+pub fn verify_relocated_with(
+    extracted: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+    check: Check<'_>,
+) -> io::Result<Report> {
+    fingerprint::reuse(prefix, closure, check, || {
+        verify_relocated(extracted, prefix, closure)
+    })
+}
+
+/// Like [verify_relocated_trees], reading every byte only when `check` says
+/// to, as for [verify_relocated_with].
+pub fn verify_relocated_trees_with(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+    check: Check<'_>,
+) -> io::Result<Report> {
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    fingerprint::reuse(prefix, &closure, check, || {
+        verify_relocated_trees(objects, prefix)
+    })
+}
+
 /// Like [verify_relocated], reading each object from its own tree as for
 /// [relocate_trees]. Verifies a prefix that [relocate_trees] wrote.
 pub fn verify_relocated_trees(
@@ -426,6 +455,24 @@ pub fn relocate_trees(
     prefix: &Path,
 ) -> io::Result<Report> {
     copy_trees(objects, output, prefix, tree::CopyState::default())
+}
+
+/// Record the fingerprint of `prefix` at `manifest` for a later reuse
+/// with [Check::Fingerprint], as a passing full check does. Call it only
+/// with the report of the relocation that has just written and sealed
+/// `prefix` directly (`output` and `prefix` the same), before anything else
+/// may change it. The manifest's directory must be private to the owner,
+/// outside the prefix. When this fails, the next reuse reads every byte.
+pub fn record_fingerprint(prefix: &Path, report: &Report, manifest: &Path) -> io::Result<()> {
+    fingerprint::sealed(prefix, manifest, report)
+}
+
+/// Remove the fingerprint manifest at `manifest`, as when its prefix is
+/// emptied or replaced. A file there that is not a manifest, or one in a
+/// directory not private to its owner, is left alone. Best effort: a
+/// manifest left behind never matches a prefix made again.
+pub fn forget_fingerprint(manifest: &Path) {
+    fingerprint::forget(manifest);
 }
 
 /// Relocate for one macOS command in a fresh, exclusively held private

@@ -308,6 +308,12 @@ mod native {
         error: Option<String>,
     }
 
+    /// Keep batches at STORE_BATCH on large runs for store reuse, and shrink
+    /// them on small selections so every worker up to `rows.min(jobs)` gets work.
+    fn batch_size(rows: usize, jobs: usize) -> usize {
+        (rows / jobs.clamp(1, MAX_JOBS)).clamp(1, STORE_BATCH)
+    }
+
     /// Check `rows` on up to `jobs` workers, each taking whole store batches.
     /// `report` receives every checked row's outcome in input order, whatever
     /// order the workers finish in. A failed row does not stop the others.
@@ -328,13 +334,20 @@ mod native {
         use std::sync::mpsc;
         use std::thread;
 
-        let batches: Vec<_> = rows.chunks(STORE_BATCH).collect();
+        let stride = batch_size(rows.len(), jobs);
+        let batches: Vec<_> = rows.chunks(stride).collect();
         let jobs = jobs.clamp(1, MAX_JOBS).min(batches.len());
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
+        let queue = Queue {
+            work,
+            stride,
+            batches: &batches,
+            next: &next,
+            stop: &stop,
+        };
         let (send, receive) = mpsc::channel();
-        let (worker, batches) = (&worker, &batches);
-        let (next, stop) = (&next, &stop);
+        let (worker, queue) = (&worker, &queue);
         let errors = thread::scope(|scope| {
             let mut handles = Vec::new();
             let mut errors = Vec::new();
@@ -345,16 +358,16 @@ mod native {
                     .name(format!("check-{index}"))
                     .stack_size(8 << 20)
                     .spawn_scoped(scope, move || {
-                        let result = run_batches(work, index, batches, next, stop, worker(), send);
+                        let result = run_batches(queue, index, worker(), send);
                         if result.is_err() {
-                            stop.store(true, Ordering::SeqCst);
+                            queue.stop.store(true, Ordering::SeqCst);
                         }
                         result
                     });
                 match spawned {
                     Ok(handle) => handles.push(handle),
                     Err(error) => {
-                        stop.store(true, Ordering::SeqCst);
+                        queue.stop.store(true, Ordering::SeqCst);
                         errors.push(format!("cannot start check worker {index}: {error}"));
                         break;
                     }
@@ -389,12 +402,17 @@ mod native {
         }
     }
 
+    struct Queue<'a> {
+        work: &'a Path,
+        stride: usize,
+        batches: &'a [&'a [Resolution]],
+        next: &'a std::sync::atomic::AtomicUsize,
+        stop: &'a std::sync::atomic::AtomicBool,
+    }
+
     fn run_batches<V>(
-        work: &Path,
+        queue: &Queue<'_>,
         index: usize,
-        batches: &[&[Resolution]],
-        next: &std::sync::atomic::AtomicUsize,
-        stop: &std::sync::atomic::AtomicBool,
         mut verify: V,
         send: std::sync::mpsc::Sender<(usize, Outcome)>,
     ) -> std::result::Result<(), String>
@@ -403,14 +421,14 @@ mod native {
     {
         use std::sync::atomic::Ordering;
 
-        let store = work.join(format!("store{index}"));
-        let prefix = work.join(format!("p{index}"));
+        let store = queue.work.join(format!("store{index}"));
+        let prefix = queue.work.join(format!("p{index}"));
         let fatal = |error: io::Error| format!("check worker {index}: {error}");
         let mut private = fs::DirBuilder::new();
         private.mode(0o700);
-        while !stop.load(Ordering::SeqCst) {
-            let batch = next.fetch_add(1, Ordering::SeqCst);
-            let Some(rows) = batches.get(batch) else {
+        while !queue.stop.load(Ordering::SeqCst) {
+            let batch = queue.next.fetch_add(1, Ordering::SeqCst);
+            let Some(rows) = queue.batches.get(batch) else {
                 break;
             };
             // Never adopt or clean up an existing store or prefix. The caller
@@ -418,7 +436,7 @@ mod native {
             // here and let check-platform.sh's EXIT trap reclaim the remainder.
             private.create(&store).map_err(fatal)?;
             for (offset, row) in rows.iter().enumerate() {
-                if stop.load(Ordering::SeqCst) {
+                if queue.stop.load(Ordering::SeqCst) {
                     break;
                 }
                 private.create(&prefix).map_err(fatal)?;
@@ -435,7 +453,7 @@ mod native {
                 fs::symlink_metadata(&prefix).map_err(fatal)?;
                 mise_pkg_relocate::remove_tree(&prefix).map_err(fatal)?;
                 // The receiver only goes away once every worker has returned.
-                let _ = send.send((batch * STORE_BATCH + offset, Outcome { log, error }));
+                let _ = send.send((batch * queue.stride + offset, Outcome { log, error }));
             }
             remove_store(&store).map_err(fatal)?;
         }
@@ -496,7 +514,7 @@ mod native {
             return Ok(());
         }
         let rows = approvals(io::stdin().lock(), system)?;
-        let jobs = jobs()?.min(rows.len().div_ceil(STORE_BATCH));
+        let jobs = jobs()?.min(rows.len());
         let (work, cache) = (&work, &cache);
         // Each worker keeps its own client and downloads. Workers share no
         // store, prefix or cached response.
@@ -791,6 +809,37 @@ mod native {
                 .collect();
             assert_eq!(failures, expected);
             assert!(work.path().read_dir()?.next().is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn small_selections_still_fan_out_across_workers() -> Result<()> {
+            assert_eq!(batch_size(1, 8), 1);
+            assert_eq!(batch_size(3, 4), 1);
+            assert_eq!(batch_size(5, 4), 1);
+            assert_eq!(batch_size(12, 4), 3);
+            assert_eq!(batch_size(100, 4), STORE_BATCH);
+
+            let work = tempfile::tempdir()?;
+            let rows = numbered(3);
+            let barrier = std::sync::Barrier::new(3);
+            let mut order = Vec::new();
+            let worker = || {
+                let barrier = &barrier;
+                move |row: &Resolution, _: &Path, _: &Path, log: &mut String| -> Result<()> {
+                    use std::fmt::Write;
+                    // Every row must run concurrently on its own worker to pass the barrier.
+                    barrier.wait();
+                    writeln!(log, "row {}", row.version)?;
+                    Ok(())
+                }
+            };
+            check_rows(work.path(), &rows, 4, worker, |row, outcome| {
+                assert!(outcome.error.is_none());
+                assert_eq!(outcome.log, format!("row {}\n", row.version));
+                order.push(row.version.clone());
+            })?;
+            assert_eq!(order, vec!["0", "1", "2"]);
             Ok(())
         }
 

@@ -1,7 +1,7 @@
 use super::{ClosurePlan, Transport};
 use crate::BuildError;
 use mise_pkg_nix_eval::verified::FlakeClosure;
-use mise_pkg_relocate::{Report, StoreObject, relocate};
+use mise_pkg_relocate::{Check, Report, StoreObject, TRANSFORM_VERSION, relocate};
 use mise_pkg_store::{CacheSource, Client};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,6 +18,11 @@ use std::path::Path;
 pub struct SubstitutionReceipt {
     pub(super) root: String,
     pub(super) narinfos: BTreeMap<String, String>,
+    /// The [TRANSFORM_VERSION] of the last relocation this receipt made.
+    /// Zero for a receipt from before this field, or one that has not
+    /// relocated anything.
+    #[serde(default)]
+    pub(super) transform_version: u32,
 }
 
 impl ClosurePlan {
@@ -46,6 +51,7 @@ impl ClosurePlan {
         let receipt = SubstitutionReceipt {
             root: report.objects[0].source.store_path.clone(),
             narinfos: transport.into_narinfos()?,
+            transform_version: report.transform_version,
         };
         Ok(Some((report, receipt)))
     }
@@ -57,8 +63,12 @@ impl SubstitutionReceipt {
     /// requirements. Recheck the caller's selection, every signature and
     /// every stored tree. Missing or damaged objects are errors. Never use
     /// a previously relocated tree as the source of a new installation.
+    ///
+    /// Records this version's [TRANSFORM_VERSION] in the receipt, so that
+    /// [Self::verify_relocated] accepts the new prefix. Persist the receipt
+    /// again after a replay.
     pub fn replay(
-        &self,
+        &mut self,
         closure: &FlakeClosure,
         name: &str,
         client: &Client,
@@ -68,14 +78,18 @@ impl SubstitutionReceipt {
     ) -> Result<Report, BuildError> {
         let objects =
             self.verified_objects(closure, name, client, store, &[destination, prefix])?;
-        Ok(relocate(store, destination, prefix, &objects)?)
+        let report = relocate(store, destination, prefix, &objects)?;
+        self.transform_version = report.transform_version;
+        Ok(report)
     }
 
     /// On Linux and macOS, authenticate an existing signed substitution at its final private
     /// prefix without writing another copy. As in [Self::replay], supply the
     /// trusted selection and client independently. Revalidate all narinfos
     /// and verbatim objects, then compare the exact prefix contents against
-    /// their expected relocation. No saved relocation report is trusted.
+    /// their expected relocation, reading every byte. No saved relocation
+    /// report is trusted. See [Self::verify_relocated_with] to compare a
+    /// fingerprint first.
     ///
     /// Hold exclusive access to the private store and prefix, including
     /// stable ancestors and mounts. Keep the result immutable and available
@@ -85,6 +99,12 @@ impl SubstitutionReceipt {
     /// without mount IDs or extended attribute inspection, or with automatic
     /// SELinux labels or macOS provenance attributes. See
     /// [mise_pkg_relocate::verify_relocated] for limits.
+    ///
+    /// A prefix that another [TRANSFORM_VERSION] relocated, or one whose
+    /// receipt predates the version record, holds other bytes than this
+    /// version would write. That is also an `Unsupported` error, before any
+    /// comparison: replay into a fresh prefix, which records this version.
+    /// Bytes that differ at the same version are `InvalidData`.
     pub fn verify_relocated(
         &self,
         closure: &FlakeClosure,
@@ -93,9 +113,39 @@ impl SubstitutionReceipt {
         store: &Path,
         prefix: &Path,
     ) -> Result<Report, BuildError> {
+        self.verify_relocated_with(closure, name, client, store, prefix, Check::Full)
+    }
+
+    /// Like [Self::verify_relocated], comparing the prefix as `check` says.
+    /// [Check::Full] reads every byte and trusts no earlier result.
+    /// [Check::Fingerprint] names a manifest in a private directory outside
+    /// the prefix, which the first full comparison writes and later ones
+    /// compare before reading any bytes. Remove it with the prefix. The
+    /// signatures are checked either way. `check` covers only the prefix:
+    /// verbatim store objects are checked as the verbatim installs do, in
+    /// full or, once a full hash recorded it, by the store's fingerprint
+    /// of the object (see `forget_verbatim_fingerprints`).
+    pub fn verify_relocated_with(
+        &self,
+        closure: &FlakeClosure,
+        name: &str,
+        client: &Client,
+        store: &Path,
+        prefix: &Path,
+        check: Check<'_>,
+    ) -> Result<Report, BuildError> {
+        if self.transform_version != TRANSFORM_VERSION {
+            return Err(BuildError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "relocated by transform version {}, not {TRANSFORM_VERSION}: replay it",
+                    self.transform_version
+                ),
+            )));
+        }
         let objects = self.verified_objects(closure, name, client, store, &[prefix])?;
-        Ok(mise_pkg_relocate::verify_relocated(
-            store, prefix, &objects,
+        Ok(mise_pkg_relocate::verify_relocated_with(
+            store, prefix, &objects, check,
         )?)
     }
 

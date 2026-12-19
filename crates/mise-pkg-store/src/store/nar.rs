@@ -50,6 +50,8 @@ pub(super) struct Links<'a> {
     pub dependencies: HashSet<&'a str>,
     /// Keep every target exactly as signed, without checking or following it.
     pub verbatim: bool,
+    /// The object's fingerprint already matched ([super::fingerprint::matched]).
+    pub fingerprinted: bool,
 }
 
 impl Links<'_> {

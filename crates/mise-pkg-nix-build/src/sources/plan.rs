@@ -1,16 +1,13 @@
-use crate::{BuildError, LocalFlake};
-use mise_pkg_nix_eval::verified::FlakeClosure;
-use mise_pkg_store::identity;
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use {
-    crate::{ClosurePlan, FixedOutputNars, PublicGoProxy},
-    mise_pkg_store::Client,
-    std::{
-        io::{self, Read},
-        path::Path,
-    },
+use crate::closure::{Goal, LocalInputs};
+use crate::{
+    BuildDirs, BuildError, ClosureOptions, ClosurePlan, FixedOutputNars, LocalFlake, PlanOptions,
 };
+use mise_pkg_nix_eval::verified::FlakeClosure;
+use mise_pkg_store::{Client, identity};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::io::{self, Read};
 
 impl LocalFlake {
     /// Plan a Linux or macOS build from the unchanged [FlakeClosure] evaluated from
@@ -18,8 +15,9 @@ impl LocalFlake {
     ///
     /// Reuse the evaluator's filtered and copied subpath NARs and the whole
     /// snapshot for `src = self` or a copy of the whole root (`src = ./.`).
-    /// No source files are reopened.
-    /// [ClosurePlan::with_sources] verifies each needed archive against its
+    /// No source files are reopened. Pass [PlanOptions] for evaluation-fetched
+    /// trees, explicit public Go module approvals, or demand-verified shallow
+    /// Git trees. [ClosurePlan::new] verifies each needed archive against its
     /// declared store identity and handles cache lookups for the other inputs.
     /// Its directory and transport requirements apply. No builder runs here.
     pub fn plan<R: Read>(
@@ -27,78 +25,52 @@ impl LocalFlake {
         closure: &FlakeClosure,
         output: Option<&str>,
         client: &Client,
-        store: &Path,
-        builds: &Path,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<ClosurePlan, BuildError> {
-        let sources = self.plan_sources(closure)?;
-        ClosurePlan::with_sources(closure, output, client, store, builds, &sources, fetch)
-    }
-
-    /// Like [Self::plan], also supplying the trees `fetches` fetched while
-    /// evaluating `closure`, as [crate::LockedFetches::plan_sources] finds
-    /// them.
-    pub fn plan_with_fetches<R: Read, F, T: Read>(
-        &self,
-        closure: &FlakeClosure,
-        output: Option<&str>,
-        (client, store, builds): (&Client, &Path, &Path),
-        fetches: &crate::LockedFetches<'_, F>,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<ClosurePlan, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
+        if let Some(trees) = options.shallow_git {
+            trees.verify_selection(self, closure, false)?;
+        }
         let mut sources = self.plan_sources(closure)?;
-        for (path, nar) in fetches.plan_sources(closure)? {
+        for (path, nar) in options.plan_sources(closure)? {
             sources.entry(path).or_insert(nar);
         }
-        ClosurePlan::with_sources(closure, output, client, store, builds, &sources, fetch)
+        ClosurePlan::for_goal(
+            closure,
+            Goal::Package(output),
+            client,
+            dirs.as_tuple(),
+            LocalInputs {
+                sources: Cow::Owned(sources),
+                git: options.shallow_git,
+                fixed_nars: &FixedOutputNars::default(),
+                public_go_proxy: options.public_go_proxy,
+            },
+            fetch,
+        )
     }
 
     /// Like [Self::plan], including explicitly supplied NARs for recursive
-    /// fixed outputs after cache misses. Supply `directories` as the private
-    /// store and build directory. See [ClosurePlan::with_fixed_nars].
+    /// fixed outputs after cache misses. See [ClosureOptions::with_fixed_nars].
     pub fn plan_with_fixed_nars<R: Read>(
         &self,
         closure: &FlakeClosure,
         output: Option<&str>,
         client: &Client,
-        directories: (&Path, &Path),
+        dirs: BuildDirs<'_>,
         fixed_nars: &FixedOutputNars<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<ClosurePlan, BuildError> {
         let sources = self.plan_sources(closure)?;
-        ClosurePlan::with_fixed_nars(
+        ClosurePlan::new(
             closure,
             output,
             client,
-            directories,
-            &sources,
-            fixed_nars,
-            fetch,
-        )
-    }
-
-    /// Like [Self::plan], with downloads for explicitly approved public Go
-    /// modules enabled through [ClosurePlan::with_public_go_proxy].
-    pub fn plan_with_public_go_proxy<R: Read>(
-        &self,
-        closure: &FlakeClosure,
-        output: Option<&str>,
-        client: &Client,
-        directories: (&Path, &Path),
-        proxy: &PublicGoProxy,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<ClosurePlan, BuildError> {
-        let sources = self.plan_sources(closure)?;
-        ClosurePlan::with_public_go_proxy(
-            closure,
-            output,
-            client,
-            directories,
-            &sources,
-            proxy,
+            dirs,
+            ClosureOptions::new()
+                .with_sources(&sources)
+                .with_fixed_nars(fixed_nars),
             fetch,
         )
     }

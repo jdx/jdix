@@ -15,7 +15,7 @@ Without root there is no `/nix/store` on macOS, Seatbelt cannot mount anything, 
 
 Seatbelt denies the network, IPC and every host file except what a dynamically linked program needs to start (dyld and its shared cache) and the host `/bin/sh`, which Darwin's stdenv lists in `__impureHostDeps`. A derivation's `__sandboxProfile` never reaches the profile. The one non-empty value accepted is the rule nixpkgs' Python packages add on Darwin, `(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))`, as Python looks up proxy settings through that service: such a store-path build may also look up that one service. Any other profile is unsupported. `__darwinAllowLocalNetworking = "1"`, which nixpkgs sets for packages whose tests use local sockets, is unsupported too. Seatbelt's network filters name a host only as `*` or `localhost`, and `localhost` covers every address of the machine. On macOS 27 a profile that allows only `localhost` still lets the builder bind to `0.0.0.0` or the machine's LAN address and accept connections from other machines on the network. It also lets the builder connect to services the host itself listens on. Without a network namespace there is no loopback that belongs to the build alone. The builder can read and execute its closure, write only the build directory and its own output paths, and see the metadata of their ancestors. Its output goes through a pipe to stderr, as under Nix: LLVM tools fail when they cannot inspect their output stream, as with a log file outside the sandbox. If the build fails after starting the builder, as when recording its process group fails, the executor kills that group and waits for the builder before removing anything. When the builder exits, its process group is killed and its outputs move out of the profile's reach, so nothing left running can change them. A builder process that leaves its group with `setsid` survives, as no other process of the user can be told apart from it without a separate build user. Through descriptors it opened during the build, it could still change those outputs' files while they are restored, and it could write to the same outputs of a later build of the same derivation, or, should another derivation's store directory have the same five-character name, to that build's copy of one of its outputs. It can only change bytes its own build produced, but the later build would then consume bytes that differ from the verified object. A builder still running when its executor is killed keeps its directory, as macOS has no signal for a parent's death, and the next build at that path fails until it is stopped; then the next build recovers the directory. Recovery also refuses while any process of the user mentions either directory in its arguments, which catches the usual daemon a builder starts. Without root, a process that both leaves the group (`setsid`, `setpgid`) and replaces its standard input, as `nohup … </dev/null &` or a test suite starting a daemon does, and whose arguments do not name the directories, is not detected: it keeps Seatbelt's write access to those paths, as it does after a build that finished, and could write to the recovered build's outputs. A later build of another derivation whose store directory has the same name uses other output and build directory names, which the old profile does not cover. The NAR hash and audit always describe the restored copy, which it cannot reach. This is why plans must be trusted and builders must wait for their children. Afterwards `mise_pkg_relocate::restore_store` copies each output to its original path in the build directory, replacing the private directory with `/nix/store` in every file and link, as Nix rewrites hash parts, and signs changed Mach-O images again. It opens every entry through its parent directory without following links. The audit then runs as on Linux, and the private directory is removed. The derivations and their `.drv` paths stay exactly Nix's, and outputs carry the canonical store paths, so dependents, NAR hashes, receipts and relocation treat them like Linux builds. Anything a build records about its build directory stays as it is, as with Nix's own build directory, and is the same in every build of the derivation. A tool that resolves an input's path through `realpath`, as Zig finds its library directory and `python -m venv` its interpreter, sees the canonical spelling of the store directory too. Where an output records it followed by `/`, the hash part of an object of the closure or an output, and `-`, it is restored at the same length as eight slashes and `/nix/store`, such as `/////////nix/store/<hash>-zig/lib`, which resolves to the same place, and the audit and later relocation read the reference after the slashes. A program that compares such a path with another spelling as text sees them differ.
 
-Limits: an output that names the private directory by its canonical path (`/private/tmp/...`, from `realpath` or `pwd -P`) other than as the path of an object of the build fails, as such a reference cannot be restored without changing lengths. A build that hashes or compresses a store path it can see records the private directory. Such outputs are reproducible while the derivation's own private directory is free, but differ from Nix's own build, as do linked Mach-O images, whose UUIDs the linker derives from their contents. Inputs are byte-identical to the cache's objects except for the store directory, so a build that checks an input's digest fails. `sandbox_paths` other than `/bin/sh` are unsupported. Local sources (`ClosurePlan::with_sources`, `LocalFlake::plan`) and recorded receipts (`RecordedPlan`, `LocalBuildReceipt`) work as on Linux, for packages, generated sources, development shell inputs and approved shallow Git trees. Go vendoring and running a locally built app (`LocalPackage::sandboxed_app`) remain Linux only, as both run programs in the Linux program sandbox.
+Limits: an output that names the private directory by its canonical path (`/private/tmp/...`, from `realpath` or `pwd -P`) other than as the path of an object of the build fails, as such a reference cannot be restored without changing lengths. A build that hashes or compresses a store path it can see records the private directory. Such outputs are reproducible while the derivation's own private directory is free, but differ from Nix's own build, as do linked Mach-O images, whose UUIDs the linker derives from their contents. Inputs are byte-identical to the cache's objects except for the store directory, so a build that checks an input's digest fails. `sandbox_paths` other than `/bin/sh` are unsupported. Local sources (`ClosureOptions::with_sources`, `LocalFlake::plan`) and recorded receipts (`RecordedPlan`, `LocalBuildReceipt`) work as on Linux, for packages, generated sources, development shell inputs and approved shallow Git trees. Go vendoring and running a locally built app (`LocalPackage::sandboxed_app`) remain Linux only, as both run programs in the Linux program sandbox.
 
 ## Stream an explicit development command on Linux
 
@@ -106,7 +106,7 @@ let output = BuildGraph::from_json(&json, root, &builds, &inputs)?
     .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut fetcher)?;
 ```
 
-Fixed-output derivations with the same output path, such as one file fetched from different URLs, are realized once. The first by `.drv` path with a supported fetcher and an HTTPS URL to download is used, after expanding `mirror://` URLs with its bound mirrors list. A sibling that is unsupported, has no mirrors list bound, or whose list yields only plain HTTP URLs does not block the others. If none qualifies, one with all its inputs bound is used, which only a binary cache can then supply. Every derivation edge to them gets that output. Ordinary builds that share an output path are still rejected as ambiguous. Each fixed output is realized in its own directory under `builds`:
+Fixed-output derivations with the same output path, such as one file fetched from different URLs, are realized once. The first by `.drv` path with a supported fetcher and an HTTPS URL to download is used, after expanding `mirror://` URLs with its bound mirrors list. A poetry2nix PyPI download, which tries only a predicted URL, comes after every other usable sibling. A sibling that is unsupported, has no mirrors list bound, or whose list yields only plain HTTP URLs does not block the others. If none qualifies, one with all its inputs bound is used, which only a binary cache can then supply. Every derivation edge to them gets that output. Ordinary builds that share an output path are still rejected as ambiguous. Each fixed output is realized in its own directory under `builds`:
 
 1. With a binary cache, look up the output path first. A signed object is installed with `Client::install` and must match the pinned hash. It must have no references: a root whose narinfo lists any fails before another narinfo or any archive is requested. The cache transport must return `io::ErrorKind::NotFound` for a missing `.narinfo`. That is a miss. Any other cache failure stops the build.
 2. On a miss, realize a supported fetcher natively. The derivation's URLs go to the `Fetcher`'s transport in order. A transport error tries the next URL, as `fetchurl` does. Only `https://` URLs with a host, an optional decimal port (empty means the default) and no credentials are requested. Plain HTTP, FTP and URLs with credentials are skipped. Once a response is accepted, any failure is final.
@@ -118,6 +118,7 @@ Supported fetchers are recognized from the structured attributes of nixpkgs' `fe
 | --- | --- | --- |
 | `fetchurl` | `urls`, empty `postFetch`, `downloadToTemp = false` | The download as a file. `flat` with SHA-256 or SHA-512, or `recursive` with `executable` or `recursiveHash` |
 | `fetchzip`, `fetchFromGitHub` | `downloadToTemp = true` and fetchzip's own `postFetch` with `stripRoot = true` | The unpacked gzip, xz, plain tar or, on Linux and macOS, zstdball, which must have exactly one top-level entry. A lone directory is stripped. `recursive` with SHA-256 |
+| poetry2nix `fetchFromPypi` | bash running the reviewed `fetch-from-pypi.sh` (store name `6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh`), an HTTPS `predictedURL`, empty `curlOpts` | `predictedURL` as a file, `flat`. The script's fallback to PyPI's JSON API is not used, so no request depends on a live index |
 
 `mirror://<site>/<path>` URLs are resolved with the derivation's `mirrorsListFile`, which must be bound as a source like any other input. Its `declare -a _mirror_<site>=(...)` lines are read, unknown sites are skipped as in `fetchurl`, and the `NIX_MIRRORS_*` and hashed-mirror fallbacks are not used. Downloads are limited to 1 GiB for files and 256 MiB of unpacked NAR for archives. A fetched file over 256 MiB can be mounted as a build input at its store path, but `mise_pkg_relocate` refuses files that large, so it cannot be relocated as a root. An archive is held in memory, bounded by the unpacker's own budget: the NAR limit plus 4 KiB of tar overhead for each of up to 100,000 entries. Archives follow the unpacking rules of `FetchedSources`, and names are written as raw bytes.
 
@@ -147,15 +148,22 @@ Keep `TMPDIR` short. Relocation uses fixed-width paths, so the prefix must be sh
 `ClosurePlan` connects an evaluated closure to the binary cache, the [fixed-output fetcher](#fixed-output-derivations) and the store-path builder. For each derivation output the package needs, it installs the output from the cache when the cache has it, downloads an uncached fixed output, and builds the derivation otherwise, like Nix's substitution. It then relocates the package output and its runtime closure into a private prefix.
 
 ```rust
-use mise_pkg_nix_build::{BuildCache, ClosurePlan};
+use mise_pkg_nix_build::{BuildCache, BuildDirs, ClosureOptions, ClosurePlan};
 use mise_pkg_store::Client;
 
 // The host's system, such as "x86_64-linux" or "aarch64-darwin".
 let closure = fetched.closure(&root_nar, root_nar_hash, "aarch64-darwin", "default")?;
 // `None` relocates the package's `outputName`, usually `out`.
-let plan = ClosurePlan::new(&closure, None, &Client::default(), &store, &builds, |key| {
-    cache_get(key) // NotFound only for a definite miss, such as HTTP 404
-})?;
+let plan = ClosurePlan::new(
+    &closure,
+    None,
+    &Client::default(),
+    BuildDirs::new(&store, &builds),
+    ClosureOptions::new(),
+    |key| {
+        cache_get(key) // NotFound only for a definite miss, such as HTTP 404
+    },
+)?;
 plan.cached(); // derivation outputs installed from the cache
 plan.fetches(); // uncached fixed-output .drv paths to download
 plan.builds(); // .drv paths to build, dependencies first, the package last
@@ -178,8 +186,13 @@ use std::collections::BTreeMap;
 
 let root = LargeSource::verify(&root_nar, root_nar_hash)?;
 let sources = BTreeMap::from([(root.source_path()?, root_nar.as_slice())]);
-let plan = ClosurePlan::with_sources(
-    &closure, None, &Client::default(), &store, &builds, &sources, cache_get,
+let plan = ClosurePlan::new(
+    &closure,
+    None,
+    &Client::default(),
+    BuildDirs::new(&store, &builds),
+    ClosureOptions::new().with_sources(&sources),
+    cache_get,
 )?;
 ```
 
@@ -275,9 +288,11 @@ An input already in the store is checked by its NAR hash and used in place. Any 
 
 Seatbelt and Bubblewrap launches close inherited descriptors above stdin, stdout and stderr. Failure to mark the descriptors stops the launch. On macOS, avoid raising the process file descriptor limit concurrently with a launch. The guard computes its upper bound before spawning the child.
 
+mise-pkg always runs the host's `/usr/bin/bwrap`, never a `bwrap` on `PATH`. Distribution policy such as Ubuntu's AppArmor profile for Bubblewrap attaches to that path. Builds need nothing newer than Bubblewrap 0.4.0. Other sandboxes need newer options: sandboxed apps need `--clearenv` (0.5.0) and `--size` (0.7.0), Go vendoring needs `--disable-userns` (0.8.0), and development shells need `--perms` (0.5.0) to snapshot a checkout of up to 512 entries, `--ro-bind-fd` (0.10.0, backported to 0.6.3) to mount a checkout, and `--overlay-src` and `--tmp-overlay` (0.11.0) to snapshot a larger one. Before launching, mise-pkg checks every such option against `bwrap --help`, including those it passes through `--args`, which also lists backported options. If one is missing, it returns `SandboxError::Outdated`, naming the option and the release that added it, instead of letting Bubblewrap fail with "Unknown option". A large checkout is checked before it is staged, so a refusal leaves nothing behind. The help text is read again whenever `/usr/bin/bwrap` changes, so an upgrade needs no restart. For example, Ubuntu 24.04 ships 0.9.0 and Debian 12 ships 0.8.0, so a development shell over a large checkout needs a newer Bubblewrap there.
+
 On Linux, an enabled checkout mount gets one explicitly mapped descriptor for setup. This requires Linux 5.11 or later with `close_range` permitted by the host or container policy.
 
-Every isolated build first runs the host's `true` in the host sandbox. On macOS that is the Seatbelt profile every build starts from, plus permission to run `/usr/bin/true`. A failure that `sandbox-exec` reports itself (other than a failed `execvp` of the probe) refuses the build with `sandbox-exec`'s own message and no hint. On Linux it is a Bubblewrap sandbox with the isolation every build uses (namespaces including a new user namespace, uid 1000, gid 100, the host name `localhost`, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`. A success on either platform is remembered for the rest of the process. The check happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: user namespaces disabled by a sysctl, Docker, another container runtime, or AppArmor's restriction on unprivileged user namespaces. Hints come from marker files and sysctls, not from the control that actually denied the setup, so every hint recommends the binary cache first. The Docker hint names the options that relax its profiles only as a trade-off. A builder that fails is still reported as `BuildError::Failed`.
+Every isolated build first runs the host's `true` in the host sandbox. On macOS that is the Seatbelt profile every build starts from, plus permission to run `/usr/bin/true`. A failure that `sandbox-exec` reports itself (other than a failed `execvp` of the probe) refuses the build with `sandbox-exec`'s own message and no hint. On Linux it is a Bubblewrap sandbox with the isolation every build uses (namespaces including a new user namespace, uid 1000, gid 100, the host name `localhost`, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`. A success on either platform is remembered for the rest of the process. The check happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause (see [Linux sandbox requirements](#linux-sandbox-requirements)). A builder that fails is still reported as `BuildError::Failed`.
 
 Call `check_sandbox()` ahead of time to skip builds on a host that can't run them. An error means no build can run here, so go straight to a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when the check was inconclusive: it found no Bubblewrap setup failure but never saw the probe run. That happens when the host has no `/usr/bin/true` or `/bin/true`, it couldn't execute with only the system directories mounted, those binds were refused, the probe was killed, or it couldn't be started because of a temporary resource limit (for example, running out of file descriptors or memory). Any other failure to launch Bubblewrap, such as a missing, non-executable or corrupt binary, is an error. An unverified result is not evidence that the sandbox works.
 
@@ -295,17 +310,35 @@ if let Err(error) = check_sandbox() {
 }
 ```
 
+To check a host by hand (an unverified check fails this test):
+
+```sh
+cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture
+```
+
+## Linux sandbox requirements
+
+Installing from a binary cache never starts a sandbox: substituted packages and tools, cached flake outputs, and cached flake apps run without `--sandbox` need no user namespaces and no Bubblewrap. Local builds, development shells and sandboxed apps (`LocalPackage::sandboxed_app`) run in Bubblewrap, which needs an unprivileged user namespace. mise-pkg always runs `/usr/bin/bwrap`, never a `bwrap` found on `PATH`. A setuid Bubblewrap does not help, since every sandbox asks for a user namespace explicitly.
+
+When the sandbox can't start, `SandboxError::Setup` carries Bubblewrap's own message and a `SandboxHint`. The hint comes from Bubblewrap's message where that names the cause (a namespace limit), and otherwise from this process's AppArmor label, sysctls and container markers. Those say where the process runs, not which control denied the setup.
+
+| Hint | Where | Bubblewrap says | What lets the sandbox start |
+|---|---|---|---|
+| `AppArmor` | `kernel.apparmor_restrict_unprivileged_userns = 1`. Without root, mise-pkg can't tell whether `/usr/bin/bwrap` has a profile, so the hint covers both cases. Ubuntu 24.04 and 24.10 ship none. | `loopback: Failed RTM_NEWADDR: Operation not permitted` | An AppArmor profile for `/usr/bin/bwrap` that allows `userns`. Ubuntu 25.04 and later ship one (`bwrap-userns-restrict` in the `apparmor` package), and the sandbox works there with no change. |
+| `Nested` | Inside another Bubblewrap sandbox on Ubuntu (AppArmor label `bwrap//&unpriv_bwrap` or `unprivileged_userns`) | `No permissions to create a new namespace` | Run outside that sandbox. |
+| `UserNamespacesDisabled` | A namespace limit is reached: `user.max_user_namespaces = 0`, `kernel.unprivileged_userns_clone = 0` (Debian before 11), another `user.max_*_namespaces` limit at zero or used up (such as `max_net_namespaces`), the nesting depth, or a parent sandbox's limit (`bwrap --disable-userns`) | `Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)` | For a sysctl, an administrator raises it. For a parent sandbox, run outside it, or start it without `--disable-userns`. No container option changes either. |
+| `Docker` | A Docker container with the default profiles, as root or not | `No permissions to create a new namespace` (the default seccomp profile refuses it; Bubblewrap 0.9 says `create new namespace`) | Relaxing the container: see below. |
+| `Container` | Another container runtime, such as Podman | Depends on the runtime. Rootless Podman 5.7 with its default profile: `Can't set hostname to localhost: Operation not permitted` | The runtime's options for user namespaces, mounts and `/proc`. |
+
 Docker's default seccomp and AppArmor profiles, along with its masked `/proc` paths, block the sandbox. If you accept weaker isolation between the container and its host, and user namespaces aren't disabled on the host, a container needs all three of these options:
 
 ```sh
 docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined …
 ```
 
-`--privileged` also works. Each option weakens the container's isolation from its host. To check a host by hand (an unverified check fails this test):
+`--privileged` also works. Each option weakens the container's isolation from its host.
 
-```sh
-cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture
-```
+`tools/linux-sandbox-matrix.sh` records which operations work in each of these environments, with the error each failure prints, by running a mise build with mise-pkg on a fixture flake.
 
 ## Inspect external flake sources offline
 
@@ -473,7 +506,7 @@ The extracted objects alone lack their signed reference lists. To install the sa
 
 ```rust
 let client = Client::default();
-if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
+if let Some((first, mut receipt)) = ClosurePlan::substitute_recorded(
     &closure, "bin", &client, &store, &prefix, &prefix, cache_get,
 )? {
     // The same evaluated selection and store, with a fresh empty prefix.
@@ -489,7 +522,8 @@ if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
 Use this for a selected package output with a local build or native fixed-output download. A derivation can produce several outputs. Replay verifies all of them, including unused siblings and local copies that a signed cache entry superseded. The signed entry keeps its cache origin. Authenticate the snapshot and evaluated closure independently. Use the substitution receipt above for a fully cached package.
 
 ```rust,ignore
-let recorded = root.plan_recorded((&closure, "dev"), &client, &store, &builds, cache_get)?;
+let dirs = BuildDirs::new(&store, &builds);
+let recorded = root.plan_recorded(&closure, "dev", &client, dirs, PlanOptions::new(), cache_get)?;
 // Inspect recorded.plan().builds(), the recipes and all their inputs.
 // Continue only after the caller explicitly authorizes this build.
 let (report, receipt) = recorded.execute_trusted(&stage, &prefix)?;
@@ -499,7 +533,7 @@ let pin = receipt.publish(&receipt_path)?;
 // In another process, recover pin from that trusted state.
 let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
 let replayed = saved.replay(
-    &root, (&closure, "dev"), &client, &store, &builds, (&next_stage, &next_prefix),
+    &root, (&closure, "dev"), &client, dirs, PlanOptions::new(), (&next_stage, &next_prefix),
 )?;
 ```
 
@@ -517,8 +551,10 @@ Resolve and independently authorize the current app and its arguments. Use the o
 
 ```rust,ignore
 let app = AppProgram::new(&resolved)?;
-let selected = (&resolved.closure, app.output());
-let recorded = root.plan_recorded(selected, &client, &store, &builds, cache_get)?;
+let dirs = BuildDirs::new(&store, &builds);
+let recorded = root.plan_recorded(
+    &resolved.closure, app.output(), &client, dirs, PlanOptions::new(), cache_get,
+)?;
 // Inspect recorded.plan() and authorize its builders before execution.
 let (package, receipt) = recorded.realize_trusted()?;
 let program = package.sandboxed_app(&resolved)?;
@@ -527,7 +563,7 @@ let pin = receipt.publish(&receipt_path)?;
 let status = program.status_trusted(&args)?;
 ```
 
-For offline reuse, open the receipt with the trusted pin and call `receipt.restore_package(&root, selected, &client, (&store, &builds))?` before `sandboxed_app`. Reapply any required Go or shallow Git approvals through the matching restoration method. An invalid receipt, missing runtime object or sandbox failure must stop the run. Never retry on the host.
+For offline reuse, open the receipt with the trusted pin and call `receipt.restore_package(&root, &resolved.closure, app.output(), &client, dirs, options)?` before `sandboxed_app`. Reapply any required Go or shallow Git approvals through `PlanOptions`. An invalid receipt, missing runtime object or sandbox failure must stop the run. Never retry on the host.
 
 The runtime mounts only the verified reference closure read-only at its original logical paths, including any required interpreter, shared libraries and sibling outputs. No relocation occurs. A supervisor can use `spawn_trusted` for both local programs and signed programs converted with `CachedProgram::into_program`. Keep the launching thread alive until the Bubblewrap monitor is reaped. Retain collection blockers if shutdown cannot be confirmed.
 
@@ -537,17 +573,17 @@ When a flake needs Git trees, retain the result of `resolve_with_sources_trusted
 
 ```rust,ignore
 let trees = resolution.sources()?;
-let package = (&resolution.resolved.closure, "out");
-let dirs = (&store, &builds);
-let recorded = trees.plan_recorded(&root, package, &client, dirs, cache_get)?;
+let dirs = BuildDirs::new(&store, &builds);
+let options = PlanOptions::new().with_shallow_git(&trees);
+let recorded = root.plan_recorded(&resolution.resolved.closure, "out", &client, dirs, options, cache_get)?;
 // Review recorded.plan() and authorize any required builders.
 let (report, receipt) = recorded.execute_trusted(&stage, &prefix)?;
 let pin = receipt.publish(&receipt_path)?;
 ```
 
-Include `trees.selection_key()?` in the host lookup key so distinct Git approvals can coexist even when they produce the same output path. Keep the independent pin in private host state. To replay offline, resolve the selection again with the current approvals, cached packs and all network transport disabled. Pass the authenticated receipt to `trees.replay` on the new resolution. A changed root, graph or demanded pin fails verification. Never fall back to an ordinary plan after a Git policy error.
+Include `trees.selection_key()?` in the host lookup key so distinct Git approvals can coexist even when they produce the same output path. Keep the independent pin in private host state. To replay offline, resolve the selection again with the current approvals, cached packs and all network transport disabled. Pass the authenticated receipt to `receipt.replay` with `PlanOptions::new().with_shallow_git(&trees)` on the new resolution. A changed root, graph or demanded pin fails verification. Never fall back to an ordinary plan after a Git policy error.
 
-A generated input can be needed before evaluation has requested all the Git trees. In the approved producer callback, use `trees.plan_source` and `trees.replay_source` for the trees demanded so far. If `trees.is_empty()`, use the ordinary generated input methods below. The final package still requires the full set of demanded pins.
+A generated input can be needed before evaluation has requested all the Git trees. In the approved producer callback, pass `PlanOptions::new().with_shallow_git(&trees)` to `RecordedPlan::for_source` and `LocalBuildReceipt::replay_source` for the trees demanded so far. If `trees.is_empty()`, use `PlanOptions::new()`. The final package still requires the full set of demanded pins.
 
 ### Record a package with a pinned Go vendor input on Linux
 
@@ -581,7 +617,8 @@ Only definite package and vendor cache misses enable vendoring. Restrict the sep
 For an import such as a generated `doc` output containing `default.nix`, retain the producer's exact output name. The same trust and retention rules apply to these receipts. A producer served entirely by the signed cache can also use this path.
 
 ```rust,ignore
-let recorded = RecordedPlan::for_source(&root, &producer, &client, &store, &builds, cache_get)?;
+let dirs = BuildDirs::new(&store, &builds);
+let recorded = RecordedPlan::for_source(&root, &producer, &client, dirs, PlanOptions::new(), cache_get)?;
 // Review the selected path, recipes, builds and downloads before authorizing execution.
 let (snapshot, receipt) = recorded.execute_source_trusted()?;
 let pin = receipt.publish(&receipt_path)?;
@@ -589,7 +626,7 @@ let pin = receipt.publish(&receipt_path)?;
 
 // In a fresh offline process, authenticate the root and producer again.
 let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
-let original = saved.replay_source(&root, &producer, &client, &store, &builds)?;
+let original = saved.replay_source(&root, &producer, &client, dirs, PlanOptions::new())?;
 let source = original.index()?;
 ```
 
@@ -612,17 +649,18 @@ Replay checks the selected `.drv`, verifies cache signatures and rehashes instal
 When the signed cache lacks some of the shell's inputs, build them once and keep a local build receipt, as for packages above. The shell derivation itself is never built.
 
 ```rust,ignore
-let recorded = root.plan_dev_shell_recorded(&closure, &client, (&store, &builds), cache_get)?;
+let dirs = BuildDirs::new(&store, &builds);
+let recorded = root.plan_dev_shell_recorded(&closure, &client, dirs, PlanOptions::new(), cache_get)?;
 // Inspect recorded.plan().builds() and fetches(), then authorize them.
 let (plan, receipt) = recorded.realize_dev_shell_trusted_with_downloads(&closure, upstream)?;
 let pin = receipt.publish(&receipt_path)?;
 
 // Later, offline: no builder or download runs.
 let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
-let plan = saved.restore_dev_shell(&root, &closure, &client, (&store, &builds))?;
+let plan = saved.restore_dev_shell(&root, &closure, &client, dirs, PlanOptions::new())?;
 ```
 
-Use the `_with_fetches` variants with the same `LockedFetches` trees when evaluation fetched sources itself. This works on Linux and macOS.
+Pass `PlanOptions::new().with_fetches(&fetches)` with the same `LockedFetches` trees when evaluation fetched sources itself. This works on Linux and macOS.
 
 On Linux, an explicitly selected group of installed libraries can share the
 shell's original store namespace. Pass independently pinned output paths and

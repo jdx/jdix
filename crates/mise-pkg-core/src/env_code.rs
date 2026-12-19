@@ -215,16 +215,71 @@ pub fn is_code_bearing(name: &str) -> bool {
         || name.contains("%%")
 }
 
+/// What a [is_code_bearing] variable brings in, so that a trust flow can
+/// tell what to offer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodeClass {
+    /// A list of directories a runtime or the dynamic loader searches for
+    /// libraries, modules or plugins ([RUNTIME_PATHS]), plus `NODE_OPTIONS`.
+    /// Development shells set these routinely and developers usually want
+    /// them, so a trust flow may offer to accept them for a project.
+    RuntimePath,
+    /// Every other code-bearing variable: a command, a startup file, a
+    /// preloaded library, an exported function, or options naming code. A
+    /// trust flow never offers these; only an explicit grant accepts one.
+    Injection,
+}
+
+/// The [CodeClass::RuntimePath] names.
+pub const RUNTIME_PATHS: &[&str] = &[
+    "PYTHONPATH",
+    "RUBYLIB",
+    "PERL5LIB",
+    "PERLLIB",
+    "GEM_PATH",
+    "R_LIBS",
+    "R_LIBS_USER",
+    "R_LIBS_SITE",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "QT_PLUGIN_PATH",
+    "GIO_EXTRA_MODULES",
+    "NODE_OPTIONS",
+];
+
+/// Prefixes of further [CodeClass::RuntimePath] names, such as GStreamer's
+/// versioned `GST_PLUGIN_PATH_1_0`.
+pub const RUNTIME_PATH_PREFIXES: &[&str] = &["GST_PLUGIN_PATH", "GST_PLUGIN_SYSTEM_PATH"];
+
+/// The class of a code-bearing variable, or `None` when `name` is data.
+pub fn code_class(name: &str) -> Option<CodeClass> {
+    if !is_code_bearing(name) {
+        return None;
+    }
+    let name = name.to_ascii_uppercase();
+    let runtime_path = RUNTIME_PATHS.contains(&name.as_str())
+        || RUNTIME_PATH_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+    Some(if runtime_path {
+        CodeClass::RuntimePath
+    } else {
+        CodeClass::Injection
+    })
+}
+
 /// Which captured variables a data-only consumer applies.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum EnvPolicy<'a> {
     /// Every variable except the [is_code_bearing] ones.
     #[default]
     Denylist,
-    /// Every variable except the [is_code_bearing] ones the user did not
-    /// name here. This is for the user's own settings, such as a Python
-    /// developer accepting `PYTHONPATH`, never for a project's config: a
-    /// project must not grant itself code on the host.
+    /// Every variable except the [is_code_bearing] ones not named here.
+    /// The names are the user's grants for one project, such as a Python
+    /// developer accepting `PYTHONPATH`, read from the user's trust store
+    /// and never from a project's config: a project must not grant itself
+    /// code on the host.
     DenylistExcept(&'a [&'a str]),
     /// Only these names, and never a [is_code_bearing] one.
     Allowlist(&'a [&'a str]),
@@ -252,8 +307,39 @@ mod tests {
             .iter()
             .chain(CODE_BEARING_PREFIXES)
             .chain(DATA_EXCEPTIONS)
+            .chain(RUNTIME_PATHS)
+            .chain(RUNTIME_PATH_PREFIXES)
         {
             assert_eq!(*name, name.to_ascii_uppercase());
+        }
+    }
+
+    #[test]
+    fn runtime_paths_are_offered_and_injection_is_not() {
+        for name in RUNTIME_PATHS {
+            assert_eq!(code_class(name), Some(CodeClass::RuntimePath), "{name}");
+        }
+        for name in [
+            "gst_plugin_path_1_0",
+            "GST_PLUGIN_SYSTEM_PATH_1_0",
+            "pythonpath",
+        ] {
+            assert_eq!(code_class(name), Some(CodeClass::RuntimePath), "{name}");
+        }
+        for name in [
+            "BASH_ENV",
+            "PROMPT_COMMAND",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_FUNC_x%%",
+            "GIT_SSH_COMMAND",
+            "PYTHONSTARTUP",
+            "GST_PLUGIN_SCANNER",
+        ] {
+            assert_eq!(code_class(name), Some(CodeClass::Injection), "{name}");
+        }
+        for name in ["PATH", "PKG_CONFIG_PATH", "LD_DYLD_PATH"] {
+            assert_eq!(code_class(name), None, "{name}");
         }
     }
 
