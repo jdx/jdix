@@ -732,9 +732,13 @@ fn macho_load_paths_are_rewritten_and_require_signing() {
     assert!(binary::rewrite(&mut invalid, &paths, &mut report).is_err());
     #[cfg(not(target_os = "macos"))]
     assert_eq!(
-        binary::sign(Path::new("unused"), Path::new("unused"))
-            .unwrap_err()
-            .kind(),
+        binary::sign(
+            Path::new("unused"),
+            Path::new("unused"),
+            Path::new("unused")
+        )
+        .unwrap_err()
+        .kind(),
         ErrorKind::Unsupported
     );
 }
@@ -872,8 +876,17 @@ fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
         );
     }
     let output = private_prefix(50);
+    binary::SIGN_DIRS.with(|dirs| dirs.borrow_mut().clear());
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
     assert_eq!(report.macho_files_signed, 2);
+    // Each bundle executable was signed, then verified, on a copy in the
+    // private output, never in the shared temporary directory. None remain.
+    let dirs = binary::SIGN_DIRS.with(|dirs| dirs.take());
+    assert_eq!(dirs.len(), 4);
+    for dir in &dirs {
+        assert_eq!(dir.parent(), Some(output.path()));
+        assert!(!dir.exists());
+    }
     let scratch = private_prefix(50);
     let trees = [(objects[0].clone(), root)];
     let temporary = crate::relocate_scratch(&trees, scratch.path()).unwrap();
@@ -902,6 +915,46 @@ fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
             assert!(Command::new(&path).status().unwrap().success());
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn signing_copies_are_private_from_creation() {
+    // Run alone in a child process with an empty umask, which this test
+    // must not impose on others running concurrently. Modes then show what
+    // creation requested, with no later chmod to narrow them.
+    if std::env::var_os("MISE_TEST_UMASK_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("MISE_TEST_UMASK_CHILD", "1")
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    rustix::process::umask(rustix::fs::Mode::empty());
+    let stage = private();
+    let scratch = binary::SignScratch::new(stage.path()).unwrap();
+    scratch.write(OsStr::new("image"), b"bytes").unwrap();
+    let mode = |path: &Path| path.symlink_metadata().unwrap().permissions().mode() & 0o7777;
+    assert_eq!(scratch.path().parent(), Some(stage.path()));
+    assert_eq!(mode(scratch.path()), 0o700);
+    assert_eq!(mode(&scratch.path().join("image")), 0o700);
+    assert_eq!(scratch.read(OsStr::new("image")).unwrap(), b"bytes");
+    // Never replaces or follows an entry.
+    assert!(scratch.write(OsStr::new("image"), b"other").is_err());
+    symlink("image", scratch.path().join("link")).unwrap();
+    assert!(scratch.read(OsStr::new("link")).is_err());
+    fs::hard_link(scratch.path().join("image"), scratch.path().join("alias")).unwrap();
+    assert!(scratch.read(OsStr::new("image")).is_err());
+    let dir = scratch.path().to_owned();
+    drop(scratch);
+    assert!(!dir.exists());
 }
 
 #[cfg(target_os = "macos")]
@@ -1057,7 +1110,7 @@ fn scratch_signing_matches_individual_images_at_the_same_paths() {
     assert_eq!(serial.objects, batch);
     serial.verify_at(prefix).unwrap();
     // An individual signature must still verify on a partial final batch.
-    binary::verify(&[root.join("bin/34")]).unwrap();
+    binary::verify(&[root.join("bin/34")], prefix).unwrap();
 }
 
 #[test]
