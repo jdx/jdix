@@ -867,8 +867,10 @@ A prefix in use is never collected, root or not. Every jdix process holds a shar
 `flock` on each prefix it creates or uses until it exits. Before it execs a program
 (`run`, `shell`, `develop`), it starts a detached helper, outside the program's process
 tree and process group, that takes its own shared locks on the same prefixes and holds
-them until that pid exits. The program inherits no lock, so it cannot drop one by closing
-its descriptors. Creating a prefix holds a store-wide lock
+them until that pid exits. jdix keeps its own locks until the helper reports that it
+holds them, and only then execs; its lock descriptors are close-on-exec, so the program
+inherits no lock and cannot drop one by closing its descriptors. If the helper cannot
+start, the program still runs, without that protection. Creating a prefix holds a store-wide lock
 shared; collection holds it exclusively while it picks, and skips any prefix it cannot
 lock exclusively without waiting.
 
@@ -914,8 +916,10 @@ means a fixed path whose contents the caller cannot choose: `/etc/nix/nix.conf` 
 never `$NIX_CONF_DIR`, `$NIX_CONFIG`, `--option` or a user file. It and every file it
 includes must be owned by root and writable by no one else, along with each directory
 above them. A symlink anywhere on those paths (NixOS links `/etc/nix/nix.conf` into
-`/etc/static`) is followed and checked the same way: the link, its target, and every
-directory above the target. jdix walks each path one component at a time with
+`/etc/static`) is followed. The link itself must be owned by root, and the directory
+holding it is checked as above; its own mode bits mean nothing (Linux and macOS report
+`0777`) and are not checked. Its target, and every directory above the target, are then
+checked the same way. jdix walks each path one component at a time with
 `openat(O_NOFOLLOW)`, checks every directory and link it reaches, and reads the file
 from the descriptor it checked, so nothing can be swapped between the check and the
 read. Otherwise jdix substitutes nothing into the shared store and says which file
@@ -954,8 +958,9 @@ does, so flake text right after it must not start with `(`, `{` or `[`, which wo
 `$(`, `${` or `$[`. Nor may it start with an escape that inserts host text, such as `\u`
 (a user name), `\h` or `\W` (a directory's own name), which could start with one of
 those: only `\[`, `\]`, `\e`, `\a`, `\n` and `\r` may come first. It can end in a
-backslash too, so that text must not start with an octal digit: `x\4` then `4(id)` is
-`\44(id)`, which decodes to `$(id)`. A user prompt that leaves
+backslash or in an unfinished numeric escape, and Bash reads up to three octal digits,
+so that text must not start with an octal digit at all: `x\4` then `4(id)` is `\44(id)`,
+and `x\04` then `4(id)` is `\044(id)`; both decode to `$(id)`. A user prompt that leaves
 `$(` or a backquote open is already broken and is not guarded. A prompt is inert only if every backslash starts
 one of the display escapes `\u`, `\h`, `\H`, `\w`, `\W`, `\n`, `\r`, `\e`, `\a`, `\[`,
 `\]`, `\\`, `\t`, `\T`, `\@`, `\A`, `\d`, `\j`, `\l`, `\s`, `\v`, `\V`, `\!` and `\#`,
