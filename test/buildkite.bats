@@ -156,3 +156,24 @@ SH
     bash .buildkite/run.sh catalog:check
   [[ $output == *REACHED_BOOTSTRAP* ]]
 }
+
+@test "renaming a source file into docs does not skip test or catalog jobs" {
+  work=$(make_pr_repo)
+  git -C "$work" mv src/lib.rs docs/lib.md
+  git -C "$work" commit --quiet --no-gpg-sign -am 'refactor: move lib into docs'
+  cd "$work"
+
+  for task in test catalog:check; do
+    run -99 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
+      bash .buildkite/run.sh "$task"
+    [[ $output == *REACHED_BOOTSTRAP* ]]
+  done
+}
+
+@test "mbx fingerprint parses stats JSON without syntax errors" {
+  script=$(awk '/^mbx_fingerprint\(\)/,/^}/' "$BATS_TEST_DIRNAME/../.buildkite/run.sh")
+  run -0 bash -c "$script
+mbx() { printf '{\"objects\":12,\"action_results\":34,\"total_bytes\":5678}\n'; }
+mbx_fingerprint"
+  [ "$output" = "12:34:5678" ]
+}

@@ -138,11 +138,31 @@ install_stable() {
   rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
 }
 
-prev_rustc=
+# Pure-metadata fingerprint of files under a directory (no restored binaries
+# are executed). Used to detect whether rustup/stable changed during bootstrap.
+rustup_fingerprint() {
+  python3 -I -c '
+import os, sys
+count = 0
+total = 0
+for root in sys.argv[1:]:
+    if not os.path.isdir(root):
+        continue
+    for base, _, files in os.walk(root):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(base, name))
+            except OSError:
+                continue
+            count += 1
+            total += st.st_size
+print("{}:{}".format(count, total))
+' "$@" 2>/dev/null || echo "unknown"
+}
+
+rustup_before=unknown
 if rustup_verified; then
-  if "$rustup_bin/rustfmt" --version >/dev/null 2>&1 && "$rustup_bin/cargo-clippy" --version >/dev/null 2>&1; then
-    prev_rustc=$("$rustup_bin/rustc" -vV 2>/dev/null | sed -n 's/^commit-hash: //p' || true)
-  fi
+  rustup_before=$(rustup_fingerprint "$ci_dir/rustup")
 else
   [[ -e $rustup_bin/rustup ]] && echo "Cached rustup failed verification; reinstalling"
   install_rustup
@@ -152,7 +172,7 @@ export PATH="$rustup_bin:$PATH"
 # entry cannot fail every later build.
 if ! install_stable; then
   echo "Reinstalling Rust without the cached toolchain"
-  prev_rustc=
+  rustup_before=unknown
   install_rustup
   install_stable
 fi
@@ -165,7 +185,8 @@ for cmd in cargo rustc rustfmt cargo-clippy; do
 done
 CI_RUSTC_COMMIT=$(rustc -vV | sed -n 's/^commit-hash: //p')
 export CI_RUSTC_COMMIT
-if [[ -n $prev_rustc && $prev_rustc == "$CI_RUSTC_COMMIT" ]]; then
+rustup_after=$(rustup_fingerprint "$ci_dir/rustup")
+if [[ $rustup_before != unknown && $rustup_before == "$rustup_after" ]]; then
   CI_RUSTUP_CHANGED=0
 else
   CI_RUSTUP_CHANGED=1

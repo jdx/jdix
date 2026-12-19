@@ -37,7 +37,9 @@ ensure_pr_base() {
 pr_only_docs() {
   local allow_root_readme=${1:-0} changed file count=0
   ensure_pr_base || return 1
-  changed=$(git diff --name-only "$pr_merge_base" HEAD) || return 1
+  # Disable rename detection so moving code into docs/ or *.md still reports
+  # the removed source path and never skips tests or catalog checks.
+  changed=$(git diff --no-renames --name-only "$pr_merge_base" HEAD) || return 1
   while IFS= read -r file; do
     [[ -n $file ]] || continue
     count=$((count + 1))
@@ -119,7 +121,7 @@ mbx_fingerprint() {
   mbx cache stats --json 2>/dev/null | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
-print(f"{d[\"objects\"]}:{d[\"action_results\"]}:{d[\"total_bytes\"]}")
+print("{}:{}:{}".format(d["objects"], d["action_results"], d["total_bytes"]))
 ' 2>/dev/null || echo "unknown"
 }
 
@@ -220,9 +222,10 @@ case "$(uname -s):$task" in
 esac
 cargo_after=$(dir_fingerprint "$CARGO_HOME/registry/cache" "$CARGO_HOME/git/db")
 mise_after=$(dir_fingerprint "$MISE_DATA_DIR")
-mbx_after=$(mbx_fingerprint)
 
 mbx gc --max-size "$budget" || echo "mbx gc failed; saving the cache as it is"
+# Measure after GC so trimming an oversized restored cache still updates main.
+mbx_after=$(mbx_fingerprint)
 mbx cache stats || true
 
 # On main, force-replace only caches that actually changed during this job so
