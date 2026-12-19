@@ -1280,24 +1280,45 @@ def nix_smoke(store_nix, program, args):
     return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[-300:]}
 
 
-def store_executable(store_nix, path):
-    """Whether `path`, inside Nix's store mounted at `store_nix`, is an
-    executable file once its links are followed there: a link to another
-    `/nix/store` object names that store, not the host's /nix."""
+def in_store(store_nix, path):
+    """Where `path`, a `/nix/store/...` path as a program in the smoke
+    sandbox sees it, is on the host: every link along it followed inside
+    Nix's store mounted at `store_nix`, never the host's /nix. None if it
+    leaves the store or loops."""
     root = store_nix / "store"
-    for _ in range(40):
-        if not path.is_symlink():
-            return path.is_file() and os.access(path, os.X_OK)
-        target = os.readlink(path)
-        if target.startswith("/nix/store/"):
-            path = root / target[len("/nix/store/"):]
-        elif target.startswith("/"):
-            return False
-        else:
-            path = Path(os.path.normpath(path.parent / target))
-        if not path.is_relative_to(root):
-            return False
-    return False
+    if not path.startswith("/nix/store/"):
+        return None
+    pending, resolved, links = path[len("/nix/store/"):].split("/"), [], 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not resolved:
+                return None
+            resolved.pop()
+            continue
+        candidate = root.joinpath(*resolved, part)
+        if not candidate.is_symlink():
+            resolved.append(part)
+            continue
+        links += 1
+        if links > 40:
+            return None
+        target = os.readlink(candidate)
+        if target.startswith("/"):
+            if not target.startswith("/nix/store/"):
+                return None
+            resolved = []
+            target = target[len("/nix/store/"):]
+        pending = target.split("/") + pending
+    return root.joinpath(*resolved)
+
+
+def store_executable(store_nix, path):
+    """Whether `path` (`/nix/store/...`) is an executable file in the store."""
+    found = in_store(store_nix, path)
+    return found is not None and found.is_file() and os.access(found, os.X_OK)
 
 
 def main_program(store_nix, out_paths, row):
@@ -1307,11 +1328,12 @@ def main_program(store_nix, out_paths, row):
     before `out`, so the first path alone is not where the program is."""
     name = row.get("mainProgram")
     for out_path in out_paths:
-        bin_dir = store_nix / "store" / h.strip(out_path) / "bin"
+        bin_dir = in_store(store_nix, f"{out_path}/bin")
         try:
-            programs = sorted(p.name for p in bin_dir.iterdir() if store_executable(store_nix, p))
+            names = os.listdir(bin_dir) if bin_dir is not None else []
         except OSError:
             continue
+        programs = sorted(n for n in names if store_executable(store_nix, f"{out_path}/bin/{n}"))
         if name:
             if name in programs:
                 return f"{out_path}/bin/{name}"
