@@ -22,8 +22,9 @@ pub struct Globals {
     /// `--override-input input ref`, in order.
     pub overrides: Vec<(String, String)>,
     pub keep_going: bool,
-    pub max_jobs: Option<String>,
-    pub cores: Option<String>,
+    /// `--cores`, or `--option cores`. Builders see `NIX_BUILD_CORES=1`
+    /// whatever it says, so only a warning uses it.
+    pub cores: Option<u32>,
     pub help: bool,
     pub version: bool,
 }
@@ -142,7 +143,11 @@ pub fn split(argv: &[OsString]) -> Result<Split, Error> {
             "--option" => {
                 let name = next(&mut i, s)?;
                 let value = next(&mut i, s)?;
-                g.options.push((name, value));
+                match name.as_str() {
+                    "max-jobs" => max_jobs(&value)?,
+                    "cores" => g.cores = Some(cores(&value)?),
+                    _ => g.options.push((name, value)),
+                }
             }
             "--override-input" => {
                 let input = next(&mut i, s)?;
@@ -161,8 +166,8 @@ pub fn split(argv: &[OsString]) -> Result<Split, Error> {
             "--no-warn-dirty" => g.no_warn_dirty = true,
             "--keep-going" => g.keep_going = true,
             "--system" => g.system = Some(next(&mut i, s)?),
-            "-j" | "--max-jobs" => g.max_jobs = Some(next(&mut i, s)?),
-            "--cores" => g.cores = Some(next(&mut i, s)?),
+            "-j" | "--max-jobs" => max_jobs(&next(&mut i, s)?)?,
+            "--cores" => g.cores = Some(cores(&next(&mut i, s)?)?),
             "--help" => g.help = true,
             "--version" => g.version = true,
             // `-h` is help everywhere except path-info, where it means
@@ -198,6 +203,28 @@ pub fn split(argv: &[OsString]) -> Result<Split, Error> {
         i += 1;
     }
     Ok(out)
+}
+
+/// Check a `max-jobs` value. jdix builds one derivation at a time, which
+/// any limit of one or more allows. 0 would forbid local builds, and jdix
+/// has no remote builders to take them.
+fn max_jobs(value: &str) -> Result<(), Error> {
+    match value.parse::<u32>() {
+        Ok(0) => Err(Error::Unsupported(
+            "'max-jobs = 0': it forbids local builds, and jdix has no remote builders".into(),
+        )),
+        Ok(_) => Ok(()),
+        Err(_) if value == "auto" => Ok(()),
+        Err(_) => Err(Error::Usage(format!(
+            "invalid value '{value}' for 'max-jobs'"
+        ))),
+    }
+}
+
+fn cores(value: &str) -> Result<u32, Error> {
+    value
+        .parse()
+        .map_err(|_| Error::Usage(format!("invalid value '{value}' for 'cores'")))
 }
 
 /// A Nix-compatible command for flakes
@@ -537,6 +564,42 @@ mod tests {
         assert!(matches!(
             split(&words(&["build", "--store", "ssh://x"])),
             Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn max_jobs_must_allow_a_local_build() {
+        for argv in [
+            &["build", "-j", "0", "."][..],
+            &["--max-jobs", "0", "build"],
+            &["build", "--option", "max-jobs", "0"],
+        ] {
+            assert!(
+                matches!(split(&words(argv)), Err(Error::Unsupported(_))),
+                "{argv:?}"
+            );
+        }
+        assert!(matches!(
+            split(&words(&["build", "-j", "many"])),
+            Err(Error::Usage(_))
+        ));
+        for value in ["1", "8", "auto"] {
+            let parts = split(&words(&["build", "--max-jobs", value, "."])).unwrap();
+            assert_eq!(parts.words, words(&["build", "."]));
+            assert!(parts.globals.options.is_empty());
+        }
+    }
+
+    #[test]
+    fn cores_are_numbers() {
+        let parts = split(&words(&["build", "--cores", "8"])).unwrap();
+        assert_eq!(parts.globals.cores, Some(8));
+        let parts = split(&words(&["--option", "cores", "0", "build"])).unwrap();
+        assert_eq!(parts.globals.cores, Some(0));
+        assert!(parts.globals.options.is_empty());
+        assert!(matches!(
+            split(&words(&["build", "--cores", "all"])),
+            Err(Error::Usage(_))
         ));
     }
 
