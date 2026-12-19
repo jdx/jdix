@@ -259,19 +259,23 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     tree::remove(path)
 }
 
-/// On Linux, verify an existing private prefix against an independently verified,
-/// immutable verbatim store. Returns the same report as [relocate] without
-/// creating files, signing images or trusting a previously stored report.
+/// On Linux and macOS, verify an existing private prefix against an
+/// independently verified, immutable verbatim store. Returns the same report
+/// as [relocate] without creating or changing files in the prefix or
+/// trusting a previously stored report.
 ///
 /// Hold exclusive access to both trees and keep the result immutable while
 /// using it. The caller authenticates the complete ordered closure and its
 /// source trees, and ensures stable, trusted mounts. Checks every alias,
 /// directory entry, link target, file mode and byte against the transformation
-/// for this exact prefix. Requires Linux statx mount IDs and inspectable
+/// for this exact prefix. On macOS each image that relocation signs is signed
+/// again as a private copy, which ad hoc signing reproduces byte for byte.
+/// Requires Linux statx mount IDs or macOS device numbers, and inspectable
 /// extended attributes. Nested mounts, additional links to files, extended
-/// attributes and images requiring ad hoc signing are rejected. This includes
-/// automatically assigned SELinux labels, which a NAR cannot authenticate.
-/// Use fresh [relocate] into a separate empty prefix on unsupported hosts.
+/// attributes and macOS file flags are rejected. This includes automatically
+/// assigned SELinux labels and macOS provenance attributes, which a NAR
+/// cannot authenticate: those return [io::ErrorKind::Unsupported]. Use fresh
+/// [relocate] into a separate empty prefix on unsupported hosts.
 pub fn verify_relocated(
     extracted: &Path,
     prefix: &Path,

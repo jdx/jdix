@@ -5,12 +5,17 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 // Probe the clean fixture independently so an unexpected verification
 // failure on a supported host cannot turn a positive test into a skip.
 fn supports_reuse(prefix: &Path) -> bool {
-    use rustix::fs::{AtFlags, CWD, StatxFlags, llistxattr, statx};
-
-    let id = StatxFlags::MNT_ID;
-    statx(CWD, prefix, AtFlags::SYMLINK_NOFOLLOW, id)
-        .is_ok_and(|info| info.stx_mask & id.bits() != 0)
-        && llistxattr(prefix, &mut [0; 1][..]) == Ok(0)
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+        let id = StatxFlags::MNT_ID;
+        if !statx(CWD, prefix, AtFlags::SYMLINK_NOFOLLOW, id)
+            .is_ok_and(|info| info.stx_mask & id.bits() != 0)
+        {
+            return false;
+        }
+    }
+    rustix::fs::llistxattr(prefix, &mut [0; 1][..]) == Ok(0)
 }
 
 pub(super) fn check_reuse(prefix: &Path, verified: std::io::Result<Report>, expected: &Report) {
@@ -176,6 +181,103 @@ fn rejects_additional_file_metadata() {
         verify_relocated(source.path(), prefix, &objects)
             .unwrap_err()
             .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn chflags(flag: &str, path: &Path) {
+    let status = std::process::Command::new("/usr/bin/chflags")
+        .args(["-h", flag])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rejects_file_flags() {
+    let source = private();
+    let output = private();
+    let objects = objects();
+    for object in &objects {
+        fs::write(input(source.path(), object), b"inert").unwrap();
+    }
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    let verify = || verify_relocated(source.path(), prefix, &objects);
+    check_reuse(prefix, verify(), &report);
+    if !supports_reuse(prefix) {
+        return;
+    }
+    let file = &report.objects[0].path;
+    chflags("nodump", file);
+    assert_eq!(
+        verify().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    chflags("dump", file);
+    check_reuse(prefix, verify(), &report);
+}
+
+// Relocation signs every rewritten Mach-O image. Reuse signs a private copy
+// and compares, leaving the prefix as it was, and a different signature
+// over the same code is a mismatch.
+#[cfg(target_os = "macos")]
+#[test]
+fn reproduces_signed_images_without_changing_them() {
+    use std::process::Command;
+    let source = private();
+    let output = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let root = input(source.path(), program);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let main = source.path().join("main.c");
+    fs::write(&main, "int main(void) { return 0; }").unwrap();
+    let tool = root.join("bin/tool");
+    let built = Command::new("/usr/bin/cc")
+        .arg(&main)
+        .arg("-o")
+        .arg(&tool)
+        .arg(format!("-Wl,-rpath,{}/lib", library.store_path))
+        .status()
+        .unwrap();
+    assert!(built.success());
+    fs::remove_file(main).unwrap();
+    fs::write(input(source.path(), library), b"inert").unwrap();
+
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    assert_eq!(report.macho_files_signed, 1);
+    let verify = || verify_relocated(source.path(), prefix, &objects);
+    let file = report.objects[0].path.join("bin/tool");
+    let before = (fs::read(&file).unwrap(), file.metadata().unwrap().ino());
+    check_reuse(prefix, verify(), &report);
+    assert_eq!(
+        (fs::read(&file).unwrap(), file.metadata().unwrap().ino()),
+        before
+    );
+    if !supports_reuse(prefix) {
+        return;
+    }
+    writable(&file, 0o555);
+    let signed = Command::new("/usr/bin/codesign")
+        .args([
+            "--force",
+            "--sign",
+            "-",
+            "--identifier",
+            "org.example.other",
+        ])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(signed.success());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(
+        verify().unwrap_err().kind(),
         std::io::ErrorKind::InvalidData
     );
 }

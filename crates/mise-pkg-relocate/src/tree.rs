@@ -100,7 +100,11 @@ impl CopyState {
     ) -> io::Result<Copied> {
         if let Some(existing) = self.existing {
             if sign {
-                return Err(unsupported("cannot reproduce a signed Mach-O image"));
+                let name = output
+                    .file_name()
+                    .ok_or_else(|| invalid("expected a named Mach-O image"))?;
+                data = binary::signed_copy(input, name, &data)?;
+                self.report.macho_files_signed += 1;
             }
             existing.file(input, output, sealed_mode(executable), &data)?;
         } else {

@@ -2,7 +2,7 @@ mod archive;
 mod clone;
 mod compact;
 mod dangling;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod existing;
 mod fuzz;
 mod gnu_archive;
@@ -811,6 +811,8 @@ fn check_signed_rpath(arch_flags: &[&str]) {
     let original = entitlements(&binary);
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
     assert_eq!(report.macho_files_signed, 1);
+    let verified = crate::verify_relocated(source.path(), output.path(), &objects[..1]);
+    existing::check_reuse(output.path(), verified, &report);
     let scratch = private_prefix(50);
     let trees = [(objects[0].clone(), binary)];
     let temporary = crate::relocate_scratch(&trees, scratch.path()).unwrap();
@@ -874,6 +876,9 @@ fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
     let output = private_prefix(50);
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
     assert_eq!(report.macho_files_signed, 2);
+    // Reuse signs a private copy of each image and compares the bytes.
+    let verified = crate::verify_relocated(source.path(), output.path(), &objects[..1]);
+    existing::check_reuse(output.path(), verified, &report);
     let scratch = private_prefix(50);
     let trees = [(objects[0].clone(), root)];
     let temporary = crate::relocate_scratch(&trees, scratch.path()).unwrap();

@@ -536,18 +536,12 @@ pub(crate) fn bundle_executable(path: &Path) -> bool {
 fn codesign_alone(args: &[&str], path: &Path) -> io::Result<()> {
     use crate::tree::{FINAL_LIMIT, read_file};
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
 
     let name = path
         .file_name()
         .ok_or_else(|| invalid("expected a named Mach-O image"))?;
-    let dir = tempfile::Builder::new().prefix("mise-pkg-sign").tempdir()?;
-    let copy = dir.path().join(name);
     let before = read_file(path, FINAL_LIMIT)?;
-    let mut file = std::fs::File::create_new(&copy)?;
-    file.write_all(&before)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
-    drop(file);
+    let (_dir, copy) = private_copy(name, &before)?;
     run_codesign(args, &[&copy])?;
     let after = read_file(&copy, FINAL_LIMIT)?;
     if after != before {
@@ -558,6 +552,23 @@ fn codesign_alone(args: &[&str], path: &Path) -> io::Result<()> {
         file.write_all(&after)?;
     }
     Ok(())
+}
+
+// A copy of an image under the same name, alone in a new private directory.
+#[cfg(target_os = "macos")]
+fn private_copy(
+    name: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> io::Result<(tempfile::TempDir, std::path::PathBuf)> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::Builder::new().prefix("mise-pkg-sign").tempdir()?;
+    let copy = dir.path().join(name);
+    let mut file = std::fs::File::create_new(&copy)?;
+    file.write_all(bytes)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    Ok((dir, copy))
 }
 
 #[cfg(target_os = "macos")]
@@ -656,6 +667,21 @@ pub fn sign_from(original: &[u8], path: &Path) -> io::Result<Vec<u8>> {
     }
     codesign(&sign, &[path])?;
     checked_image(path, &before)
+}
+
+/// The bytes relocation wrote for a signed image named `name`, reproduced
+/// without touching the tree: sign a private copy of the rewritten `data`.
+/// An ad hoc signature depends only on the image and its file name, and
+/// [codesign] signs bundle executables alone in the same way.
+#[cfg(target_os = "macos")]
+pub fn signed_copy(input: &Path, name: &std::ffi::OsStr, data: &[u8]) -> io::Result<Vec<u8>> {
+    let (_dir, copy) = private_copy(name, data)?;
+    sign(input, &copy)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn signed_copy(_: &Path, _: &std::ffi::OsStr, _: &[u8]) -> io::Result<Vec<u8>> {
+    Err(unsupported("cannot reproduce a signed Mach-O image"))
 }
 
 #[cfg(not(target_os = "macos"))]
