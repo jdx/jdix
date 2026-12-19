@@ -191,6 +191,10 @@ fn export_ignore_attributes_and_submodules_fail_closed() {
             ("tree-sitter.json", json),
             (".gitattributes", "\"#docs\" export-ignore\n"),
         ],
+        [
+            ("tree-sitter.json", json),
+            (".gitattributes", "\x0c#docs export-ignore\n"),
+        ],
     ] {
         let fetcher = served(&files);
         for args in [
@@ -258,4 +262,24 @@ fn an_explicit_grant_serves_fetch_git_without_a_fetcher() {
         Error::MissingShallowGit(request)
             if &*request.url == URL && &*request.rev == REV && request.nar_hash.is_none()
     ));
+    // A grant serves only its own name, so another name is refused before
+    // the caller is asked to authorize anything.
+    let named =
+        format!(r#"builtins.fetchGit {{ url = "{URL}"; rev = "{REV}"; name = "grammars"; }}"#);
+    for trees in [vec![], vec![tree()]] {
+        let err = external::evaluate(&trees, &named).unwrap_err();
+        assert!(matches!(err.root(), Error::Unsupported(_)), "{err}");
+    }
+    // A conflicting hash fails against the grant under any name.
+    let wrong = format!("sha256-{}=", "A".repeat(43));
+    for name in ["source", "grammars"] {
+        let expr = format!(
+            r#"builtins.fetchGit {{ url = "{URL}"; rev = "{REV}"; name = "{name}"; narHash = "{wrong}"; }}"#
+        );
+        let err = external::evaluate(&[tree()], &expr).unwrap_err();
+        assert!(
+            err.to_string().contains("narHash mismatch"),
+            "{name}: {err}"
+        );
+    }
 }

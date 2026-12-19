@@ -82,17 +82,18 @@ impl<'a> Eval<'a> {
             .iter()
             .find(|t| t.url == url && t.rev == rev)
             .map(|t| (t.tree, t.modified, t.hash.clone()));
+        // A grant already knows the tree's hash, so a conflicting request
+        // fails here under any name, before a fetcher is asked.
+        if let Some((_, _, hash)) = &granted
+            && request
+                .nar_hash
+                .as_deref()
+                .is_some_and(|given| given != hash.as_str())
+        {
+            return Err(Error::Unsupported("builtins.fetchGit narHash mismatch"));
+        }
         let (tree, modified) = match granted {
-            Some((tree, modified, hash)) if name == "source" => {
-                if request
-                    .nar_hash
-                    .as_deref()
-                    .is_some_and(|given| given != hash)
-                {
-                    return Err(Error::Unsupported("builtins.fetchGit narHash mismatch"));
-                }
-                (tree, modified)
-            }
+            Some((tree, modified, _)) if name == "source" => (tree, modified),
             _ if self.fetched.fetcher.is_some() => {
                 let fetch = LockedFetch::Git {
                     url,
@@ -101,8 +102,10 @@ impl<'a> Eval<'a> {
                 };
                 self.locked_fetch(fetch, name)?
             }
-            // A granted tree has only its own name.
+            // A granted tree has only its own name, so a demand for a
+            // grant under another name could never be served.
             Some(_) => return Err(GIT),
+            None if name != "source" => return Err(GIT),
             None => {
                 return Err(Error::MissingShallowGit(Box::new(
                     crate::ShallowGitRequest {
@@ -202,7 +205,8 @@ impl<'a> Eval<'a> {
 // can touch its attributes.
 fn sets_export_ignore(bytes: &[u8]) -> bool {
     bytes.split(|b| *b == b'\n').any(|line| {
-        let start = line.iter().position(|b| !b.is_ascii_whitespace());
+        // Git skips only these blanks before a comment: `\f#` is a pattern.
+        let start = line.iter().position(|b| !matches!(b, b' ' | b'\t' | b'\r'));
         !start.is_some_and(|i| line[i] == b'#')
             && line
                 .split(|b| b.is_ascii_whitespace() || matches!(b, 0 | b'"'))
