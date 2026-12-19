@@ -436,6 +436,9 @@ impl DevShellLaunch<'_> {
                 .into_iter()
                 .map(|(name, value)| {
                     let name = std::str::from_utf8(name).map_err(|_| malformed())?;
+                    // Only the sandbox's capture reports a file it could not
+                    // read as a value.
+                    let value = value.ok_or_else(malformed)?;
                     Ok((name.to_owned(), OsString::from_vec(value.to_vec())))
                 })
                 .collect()
@@ -1106,12 +1109,11 @@ set -- replaced
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"echo \"X=$X\"\n")
-            .unwrap();
+        // The session can end before it reads the command at all.
+        match child.stdin.take().unwrap().write_all(b"echo \"X=$X\"\n") {
+            Err(err) if err.kind() != io::ErrorKind::BrokenPipe => panic!("{err}"),
+            _ => {}
+        }
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(125), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
