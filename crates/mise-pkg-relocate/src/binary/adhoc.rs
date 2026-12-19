@@ -244,10 +244,15 @@ fn code_directory(
         || code != limit.div_ceil(1 << page_shift)
         || special > LAST_SPECIAL_SLOT
         || ident_offset < header
-        || !directory[ident_offset.min(directory.len())..].contains(&0)
         || hash_offset < header + special * HASH_SIZE
         || hash_offset.checked_add(code.checked_mul(HASH_SIZE)?)? > directory.len()
     {
+        return None;
+    }
+    // The identifier, with its terminating NUL, comes before the hashes,
+    // as codesign lays it out, so hashing the code never overwrites it.
+    let hashes = hash_offset - special * HASH_SIZE;
+    if !directory.get(ident_offset..hashes)?.contains(&0) {
         return None;
     }
     for slot in 1..=special {
@@ -454,7 +459,7 @@ mod tests {
     fn refuses_signatures_it_cannot_make_again() {
         let code = PAGE;
         type Damage = fn(&mut Vec<u8>);
-        let cases: [(&str, Damage); 10] = [
+        let cases: [(&str, Damage); 11] = [
             ("not ad hoc", |b| b[D + 15] = 0),
             ("SHA-1", |b| b[D + 37] = 1),
             ("team identifier", |b| put(b, D + 48, 88)),
@@ -467,6 +472,10 @@ mod tests {
                 let directory = be32(b, D + 4).unwrap() as usize;
                 put(b, D + 20, directory as u32 - 1);
                 b[D + directory - 1] = 1;
+            }),
+            ("identifier among the hashes", |b| {
+                let directory = be32(b, D + 4).unwrap() as usize;
+                put(b, D + 20, directory as u32 - 1);
             }),
             ("truncated", |b| b.truncate(D + 40)),
         ];

@@ -25,8 +25,10 @@ fn build(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
     )
     .unwrap();
     let image = dir.join(name);
+    // ld64 signs arm64 images by default and x86_64 ones only when asked.
     let built = Command::new("/usr/bin/cc")
         .args(args)
+        .arg("-Wl,-adhoc_codesign")
         .arg(&source)
         .arg("-o")
         .arg(&image)
