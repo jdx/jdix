@@ -714,8 +714,10 @@ Where this goes in the code:
   composition has any of them, the launcher records the hook's exports and
   runs mise's internal `mise flake __compose --exports=<file>`. That
   recomposes layers 3–6 over layer 2 plus the recorded exports, as data,
-  and prints the changed variables NUL-separated. The launcher applies them
-  in the same Bash, as it applies `above` today. For a command it then
+  and prints the changed variables NUL-separated. Layer 2 there leaves out
+  the variables the hook unset (`HookExports::removed`), so a template does
+  not read the setup value back. The launcher applies the output in the same
+  Bash, as it applies `above` today. For a command it then
   `exec`s the command; for `--bash` the interactive shell stays, with
   stdenv's functions. The hook runs once. Whenever the hook runs live (develop,
   `--hook`), this step applies, even with a recorded capture: the live
@@ -798,7 +800,11 @@ when `[flake]` is set. Without `[flake]`, nothing changes.
   many write to it (git-hooks.nix installs `.git/hooks`). mise therefore
   runs hooks one at a time per checkout, under a lock in the runtime
   directory, so two tasks never run the same hook at once. The task commands
-  still run in parallel. A hook that writes a file a sibling task reads
+  still run in parallel. The lock covers independent tasks only: a hook or
+  command running under it that starts `mise run --hook` (or develop) for
+  the same checkout is part of the same invocation chain, and its hooks run
+  without waiting for the lock its ancestor holds. mise passes the chain's
+  identity to its children through the environment. A hook that writes a file a sibling task reads
   affects that task, as it would under `nix develop` in two terminals.
 
 - **Diff rules for a capture.** Changes are diffed against the env the hook
@@ -810,10 +816,14 @@ when `[flake]` is set. Without `[flake]`, nothing changes.
   stdenv's `/path-not-set` (and the bash entry) before prepending its own
   directories. A hook that appends or reorders `PATH`, or removes an
   inherited entry, is not replayed for `PATH`, and activation says so once.
+  A variable the hook unsets is recorded by name (`HookExports::removed`):
+  a replay leaves out the setup value for it, as `__compose` does. A replay
+  is a layer, so it cannot unset a value inherited from below; activation
+  says so once. Unsetting `PATH` is not replayed.
   Code-bearing exports are recorded but never replayed as data.
 - **What a capture records.** A capture runs on the live checkout, so it can
   record paths in the checkout, such as `PATH=$PWD/bin:$PATH`. It records only
-  exports: no functions, aliases or side effects. Side effects such as
+  exports and the names the hook unset: no functions, aliases or side effects. Side effects such as
   git-hooks.nix installing `.git/hooks` happen only when develop runs the hook.
 - **How a capture is keyed:** hook text SHA-256, captured setup env digest, and
   project root.
