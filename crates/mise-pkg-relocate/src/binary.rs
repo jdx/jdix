@@ -679,6 +679,30 @@ pub fn signed_copy(input: &Path, name: &std::ffi::OsStr, data: &[u8]) -> io::Res
     sign(input, &copy)
 }
 
+/// Like [signed_copy], for an image without entitlements, signed later
+/// in a batch with [Unsigned::sign]. Returns None for other images.
+#[cfg(target_os = "macos")]
+pub(crate) struct Staged {
+    _dir: tempfile::TempDir,
+    image: Unsigned,
+}
+
+#[cfg(target_os = "macos")]
+impl Staged {
+    pub fn prepare(input: &Path, name: &std::ffi::OsStr, data: &[u8]) -> io::Result<Option<Self>> {
+        let (dir, copy) = private_copy(name, data)?;
+        Ok(Unsigned::prepare(input, &copy)?.map(|image| Self { _dir: dir, image }))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.image.path
+    }
+
+    pub fn read_signed(&self) -> io::Result<Vec<u8>> {
+        self.image.read_signed()
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn signed_copy(_: &Path, _: &std::ffi::OsStr, _: &[u8]) -> io::Result<Vec<u8>> {
     Err(unsupported("cannot reproduce a signed Mach-O image"))
