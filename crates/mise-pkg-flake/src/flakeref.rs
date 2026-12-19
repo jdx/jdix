@@ -1,14 +1,19 @@
 //! Flake references and installables, as typed on the command line.
 use crate::{Error, Result};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Where a flake comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlakeRef {
     /// A local directory. `git` is None to detect a Git worktree, Some(false)
-    /// for `path:` and Some(true) for `git+file:`.
-    Local { path: PathBuf, git: Option<bool> },
+    /// for `path:` and Some(true) for `git+file:`. `params` is the query of
+    /// a `path:` or `git+file:` URL, such as `ref` and `rev`, as written.
+    Local {
+        path: PathBuf,
+        git: Option<bool>,
+        params: BTreeMap<String, String>,
+    },
     /// `github:owner/repo[/ref-or-rev]`.
     GitHub {
         owner: String,
@@ -44,18 +49,18 @@ pub enum Installable {
     StorePath(String),
 }
 
-pub fn parse_flake(text: &str) -> Result<FlakeRef> {
-    if let Some(rest) = text.strip_prefix("path:") {
-        return Ok(FlakeRef::Local {
-            path: PathBuf::from(strip_query(rest)),
-            git: Some(false),
-        });
-    }
-    if let Some(rest) = text.strip_prefix("git+file://") {
-        return Ok(FlakeRef::Local {
-            path: PathBuf::from(strip_query(rest)),
-            git: Some(true),
-        });
+/// Parse a flake reference. `~/` at the start of a path expands to `home`;
+/// without one, such a reference is an error. The environment is not read.
+pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
+    for (prefix, git) in [("path:", false), ("git+file://", true)] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+            return Ok(FlakeRef::Local {
+                path: PathBuf::from(path),
+                git: Some(git),
+                params: params(query),
+            });
+        }
     }
     if let Some(rest) = text.strip_prefix("github:") {
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -75,12 +80,31 @@ pub fn parse_flake(text: &str) -> Result<FlakeRef> {
         });
     }
     if text.starts_with('.') || text.starts_with('/') || text.starts_with('~') {
-        let path = if let Some(rest) = text.strip_prefix("~/") {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest)
-        } else {
-            PathBuf::from(text)
+        let path = match text.strip_prefix('~') {
+            Some(rest) => {
+                let rest = match rest.strip_prefix('/') {
+                    Some(rest) => rest,
+                    None if rest.is_empty() => "",
+                    None => {
+                        return Err(Error::msg(format!(
+                            "cannot expand '{text}': only '~/' names a home directory"
+                        )));
+                    }
+                };
+                let home = home.ok_or_else(|| {
+                    Error::msg(format!(
+                        "cannot expand '~' in '{text}': no home directory is known"
+                    ))
+                })?;
+                home.join(rest)
+            }
+            None => PathBuf::from(text),
         };
-        return Ok(FlakeRef::Local { path, git: None });
+        return Ok(FlakeRef::Local {
+            path,
+            git: None,
+            params: BTreeMap::new(),
+        });
     }
     if text.contains(':') {
         return Ok(FlakeRef::Other(text.to_owned()));
@@ -104,10 +128,6 @@ pub fn parse_flake(text: &str) -> Result<FlakeRef> {
     })
 }
 
-fn strip_query(text: &str) -> &str {
-    text.split_once('?').map_or(text, |(path, _)| path)
-}
-
 fn params(query: &str) -> BTreeMap<String, String> {
     query
         .split('&')
@@ -118,8 +138,9 @@ fn params(query: &str) -> BTreeMap<String, String> {
 }
 
 /// Parse `flake#attr^outputs` or a store path. A bare path or flake
-/// reference without `#` selects the default attribute.
-pub fn parse_installable(text: &str) -> Result<Installable> {
+/// reference without `#` selects the default attribute. `home` is as for
+/// [parse_flake].
+pub fn parse_installable(text: &str, home: Option<&Path>) -> Result<Installable> {
     if text.starts_with("/nix/store/") && !text.contains('#') {
         return Ok(Installable::StorePath(text.to_owned()));
     }
@@ -137,7 +158,7 @@ pub fn parse_installable(text: &str) -> Result<Installable> {
         None => (fragment, Outputs::Default),
     };
     Ok(Installable::Flake {
-        flake: parse_flake(flake)?,
+        flake: parse_flake(flake, home)?,
         attr: percent_decode(attr),
         outputs,
     })
@@ -171,27 +192,30 @@ mod tests {
     #[test]
     fn installables() {
         assert_eq!(
-            parse_installable(".#hello").unwrap(),
+            parse_installable(".#hello", None).unwrap(),
             Installable::Flake {
                 flake: FlakeRef::Local {
                     path: ".".into(),
-                    git: None
+                    git: None,
+                    params: BTreeMap::new(),
                 },
                 attr: "hello".into(),
                 outputs: Outputs::Default
             }
         );
-        let Installable::Flake { outputs, attr, .. } = parse_installable(".#multi^*").unwrap()
+        let Installable::Flake { outputs, attr, .. } =
+            parse_installable(".#multi^*", None).unwrap()
         else {
             panic!()
         };
         assert_eq!((attr.as_str(), outputs), ("multi", Outputs::All));
-        let Installable::Flake { outputs, .. } = parse_installable("#x^out,dev").unwrap() else {
+        let Installable::Flake { outputs, .. } = parse_installable("#x^out,dev", None).unwrap()
+        else {
             panic!()
         };
         assert_eq!(outputs, Outputs::Names(vec!["out".into(), "dev".into()]));
         assert_eq!(
-            parse_installable("/nix/store/abc-x").unwrap(),
+            parse_installable("/nix/store/abc-x", None).unwrap(),
             Installable::StorePath("/nix/store/abc-x".into())
         );
     }
@@ -199,23 +223,42 @@ mod tests {
     #[test]
     fn flake_refs() {
         assert_eq!(
-            parse_flake("nixpkgs").unwrap(),
+            parse_flake("nixpkgs", None).unwrap(),
             FlakeRef::Indirect {
                 id: "nixpkgs".into(),
                 reference: None
             }
         );
         assert!(matches!(
-            parse_flake("github:NixOS/nixpkgs/nixos-unstable").unwrap(),
+            parse_flake("github:NixOS/nixpkgs/nixos-unstable", None).unwrap(),
             FlakeRef::GitHub { reference: Some(r), .. } if r == "nixos-unstable"
         ));
+        let rev = "26a6c301df7e4765e0bc4fbf2124c8b63fe7addf";
+        assert_eq!(
+            parse_flake(&format!("git+file:///work/dep?ref=main&rev={rev}"), None).unwrap(),
+            FlakeRef::Local {
+                path: "/work/dep".into(),
+                git: Some(true),
+                params: [("ref".into(), "main".into()), ("rev".into(), rev.into())].into(),
+            }
+        );
         assert!(matches!(
-            parse_flake("git+file:///work/dep?ref=main").unwrap(),
-            FlakeRef::Local { git: Some(true), path } if path == *"/work/dep"
-        ));
-        assert!(matches!(
-            parse_flake("gitlab:a/b").unwrap(),
+            parse_flake("gitlab:a/b", None).unwrap(),
             FlakeRef::Other(_)
         ));
+    }
+
+    #[test]
+    fn home_is_given_not_read() {
+        let home = Path::new("/home/u");
+        for (text, path) in [("~/project", "/home/u/project"), ("~", "/home/u")] {
+            assert!(matches!(
+                parse_flake(text, Some(home)).unwrap(),
+                FlakeRef::Local { path: p, git: None, .. } if p == *path
+            ));
+            assert!(parse_flake(text, None).is_err(), "{text}");
+        }
+        assert!(parse_flake("~other/project", Some(home)).is_err());
+        assert!(parse_installable("~/project#hello", None).is_err());
     }
 }

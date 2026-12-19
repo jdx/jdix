@@ -83,7 +83,7 @@ impl Session {
         if let Some(logical) = crate::store::logical_for(&self.root, text) {
             return Ok(crate::flakeref::Installable::StorePath(logical));
         }
-        crate::flakeref::parse_installable(text)
+        crate::flakeref::parse_installable(text, self.settings.home.as_deref())
     }
 
     /// A transport for locked inputs and the sources evaluation fetches.

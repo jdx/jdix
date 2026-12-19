@@ -97,6 +97,8 @@ pub struct Settings {
     /// Tunnel downloads through this proxy. The crate reads no proxy
     /// variables itself.
     pub proxy: Option<http::Proxy>,
+    /// The directory `~/` in a flake reference names. `None` refuses `~/`.
+    pub home: Option<PathBuf>,
 }
 
 /// Where warnings and progress go. The default discards everything.

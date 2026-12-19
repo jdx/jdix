@@ -38,11 +38,17 @@ impl Flake {
         let dir = if self.flake_dir.is_empty() {
             String::new()
         } else {
-            format!("?dir={}", self.flake_dir)
+            format!("?dir={}", encode(&self.flake_dir))
         };
+        format!("{}{dir}", self.base_url())
+    }
+
+    // `git+file://` or `path:` and the encoded root.
+    fn base_url(&self) -> String {
+        let root = encode(&self.root.display().to_string());
         match &self.git {
-            Some(_) => format!("git+file://{}{dir}", self.root.display()),
-            None => format!("path:{}{dir}", self.root.display()),
+            Some(_) => format!("git+file://{root}"),
+            None => format!("path:{root}"),
         }
     }
 
@@ -50,25 +56,18 @@ impl Flake {
     /// `lastModified` and `narHash` for a path.
     pub fn locked_url(&self) -> String {
         let mut query = Vec::new();
+        if !self.flake_dir.is_empty() {
+            query.push(format!("dir={}", encode(&self.flake_dir)));
+        }
         match &self.git {
             Some(git) if !git.dirty => {
-                if !self.flake_dir.is_empty() {
-                    query.push(format!("dir={}", self.flake_dir));
-                }
                 if let Some(r) = &git.reference {
-                    query.push(format!("ref={r}"));
+                    query.push(format!("ref={}", encode(r)));
                 }
                 query.push(format!("rev={}", git.rev));
             }
-            Some(_) => {
-                if !self.flake_dir.is_empty() {
-                    query.push(format!("dir={}", self.flake_dir));
-                }
-            }
+            Some(_) => {}
             None => {
-                if !self.flake_dir.is_empty() {
-                    query.push(format!("dir={}", self.flake_dir));
-                }
                 query.push(format!("lastModified={}", self.last_modified));
                 query.push(format!(
                     "narHash={}",
@@ -76,10 +75,7 @@ impl Flake {
                 ));
             }
         }
-        let base = match &self.git {
-            Some(_) => format!("git+file://{}", self.root.display()),
-            None => format!("path:{}", self.root.display()),
-        };
+        let base = self.base_url();
         if query.is_empty() {
             base
         } else {
@@ -154,11 +150,33 @@ impl Flake {
     }
 }
 
-/// Find and snapshot a local flake.
+/// Percent-encode a path or query value for a flake URL, as upstream's
+/// messages show it, so `#`, `?` or `&` stay part of the value.
+fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/:@".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// Snapshot a local flake. `warn_dirty` reports a dirty Git tree.
 pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result<Flake> {
     let (path, git) = match flake {
-        FlakeRef::Local { path, git } => (path, *git),
+        // The worktree is read, so a selected ref or rev cannot be honored.
+        FlakeRef::Local { params, .. }
+            if params.contains_key("ref") || params.contains_key("rev") =>
+        {
+            return Err(Error::Unsupported(
+                "selecting a ref or rev of a local flake yet; check out that revision instead"
+                    .into(),
+            ));
+        }
+        FlakeRef::Local { path, git, .. } => (path, *git),
         FlakeRef::Indirect { id, .. } => {
             return Err(Error::Unsupported(format!(
                 "flake registry lookups yet: '{id}'"
@@ -296,6 +314,8 @@ fn open_git(report: &dyn Reporter, warn_dirty: bool, root: &Path, dir: &Path) ->
     }
     let mut tracked = BTreeSet::new();
     let mut gitlinks = BTreeSet::new();
+    // Each gitlink's staged commit, which the tree is compared with.
+    let mut links = BTreeMap::new();
     let mut replaced_gitlink = false;
     for entry in index.entries() {
         let bytes: &[u8] = entry.path(&index).as_ref();
@@ -311,6 +331,7 @@ fn open_git(report: &dyn Reporter, warn_dirty: bool, root: &Path, dir: &Path) ->
         let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
         if gitlink {
             gitlinks.insert(relative.to_owned());
+            links.insert(bytes.to_vec(), entry.id);
             replaced_gitlink |= kind.is_some_and(|k| !k.is_dir());
         }
         if kind.is_some_and(|k| gitlink || k.is_file() || k.is_symlink()) {
@@ -372,15 +393,6 @@ fn open_git(report: &dyn Reporter, warn_dirty: bool, root: &Path, dir: &Path) ->
         .seconds
         .try_into()
         .unwrap_or(0);
-    let mut links = BTreeMap::new();
-    if !gitlinks.is_empty() {
-        let tree = commit.tree().map_err(git)?;
-        for path in &gitlinks {
-            if let Some(oid) = head_gitlink(&tree, path)? {
-                links.insert(path.as_os_str().as_encoded_bytes().to_vec(), oid);
-            }
-        }
-    }
     let head_tree = commit
         .tree_id()
         .map_err(|e| Error::msg(e.to_string()))?
@@ -424,28 +436,6 @@ fn open_git(report: &dyn Reporter, warn_dirty: bool, root: &Path, dir: &Path) ->
 
 fn git(err: impl std::fmt::Display) -> Error {
     Error::msg(format!("reading the Git repository: {err}"))
-}
-
-// A staged change can turn a submodule into the parent of another gitlink.
-// Its commit lives in a separate object database, so descend through trees.
-fn head_gitlink(root: &gix::Tree<'_>, path: &Path) -> Result<Option<gix::ObjectId>> {
-    let mut parent = None;
-    let mut components = path.iter().peekable();
-    while let Some(name) = components.next() {
-        let tree = parent.as_ref().unwrap_or(root);
-        let Some(entry) = tree.lookup_entry_by_path(name).map_err(git)? else {
-            return Ok(None);
-        };
-        let kind = entry.mode().kind();
-        if components.peek().is_none() {
-            return Ok((kind == EntryKind::Commit).then(|| entry.object_id()));
-        }
-        if kind != EntryKind::Tree {
-            return Ok(None);
-        }
-        parent = Some(entry.object().map_err(git)?.try_into_tree().map_err(git)?);
-    }
-    Ok(None)
 }
 
 fn revision_count(repo: &gix::Repository, commit: &gix::Commit<'_>) -> Result<Option<u64>> {
@@ -527,4 +517,110 @@ fn hash_tree(mut tree: Tree, hash: gix::hash::Kind) -> Result<gix::ObjectId> {
         .map_err(|e| Error::msg(format!("hashing the Git tree: {e}")))?;
     compute_hash(hash, Kind::Tree, &bytes)
         .map_err(|e| Error::msg(format!("hashing the Git tree: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Quiet;
+    impl Reporter for Quiet {}
+
+    fn local(path: &Path) -> FlakeRef {
+        FlakeRef::Local {
+            path: path.to_owned(),
+            git: None,
+            params: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn local_urls_encode_their_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("proj#demo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("flake.nix"), b"{ outputs = _: { }; }\n").unwrap();
+        let flake = open(&Quiet, false, &local(&root)).unwrap();
+        let encoded = encode(&root.display().to_string());
+        assert!(encoded.ends_with("/proj%23demo"), "{encoded}");
+        assert_eq!(flake.url(), format!("path:{encoded}"));
+        assert!(
+            flake
+                .locked_url()
+                .starts_with(&format!("path:{encoded}?lastModified=")),
+            "{}",
+            flake.locked_url()
+        );
+        let path = root.display().to_string();
+        assert_eq!(flake.original_json()["path"], path);
+    }
+
+    #[test]
+    fn a_staged_gitlink_commit_makes_the_tree_dirty() {
+        use gix::objs::tree::Entry as TreeEntry;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        gix::init(&root).unwrap();
+        let repo = gix::open_opts(&root, gix::open::Options::isolated()).unwrap();
+        let contents: &[u8] = b"{ outputs = _: { }; }\n";
+        std::fs::write(root.join("flake.nix"), contents).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let blob = repo.write_blob(contents).unwrap().detach();
+        let tree_with = |link: &str| {
+            let mut entries = vec![
+                TreeEntry {
+                    mode: EntryKind::Blob.into(),
+                    filename: "flake.nix".into(),
+                    oid: blob,
+                },
+                TreeEntry {
+                    mode: EntryKind::Commit.into(),
+                    filename: "sub".into(),
+                    oid: gix::ObjectId::from_hex(link.as_bytes()).unwrap(),
+                },
+            ];
+            entries.sort();
+            repo.write_object(Tree { entries }).unwrap().detach()
+        };
+        let stage = |tree: &gix::ObjectId| {
+            repo.index_from_tree(tree)
+                .unwrap()
+                .write(Default::default())
+                .unwrap();
+        };
+        let tree = tree_with("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let signature = gix::actor::SignatureRef {
+            name: "T".into(),
+            email: "t@example.com".into(),
+            time: "1797707685 +0000",
+        };
+        repo.commit_as(
+            signature,
+            signature,
+            "HEAD",
+            "commit",
+            tree,
+            Vec::<gix::ObjectId>::new(),
+        )
+        .unwrap();
+        stage(&tree);
+        let flake = open(&Quiet, false, &local(&root)).unwrap();
+        assert!(!flake.git.unwrap().dirty);
+        stage(&tree_with("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        let flake = open(&Quiet, false, &local(&root)).unwrap();
+        assert!(flake.git.unwrap().dirty);
+    }
+
+    #[test]
+    fn a_local_ref_or_rev_is_refused_rather_than_ignored() {
+        let flake = FlakeRef::Local {
+            path: "/nonexistent".into(),
+            git: Some(true),
+            params: [("ref".into(), "release".into())].into(),
+        };
+        assert!(matches!(
+            open(&Quiet, false, &flake),
+            Err(Error::Unsupported(_))
+        ));
+    }
 }

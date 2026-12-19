@@ -13,11 +13,51 @@ const ARCHIVE_EXTENSIONS: [&str; 7] = [
 ];
 
 fn invalid(reference: &str, reason: &str) -> BuildError {
-    BuildError::Invalid(format!("flake reference '{reference}': {reason}"))
+    BuildError::Invalid(format!(
+        "flake reference '{}': {reason}",
+        redact_url(reference)
+    ))
 }
 
 fn unsupported(reference: &str, reason: &str) -> BuildError {
-    BuildError::Unsupported(format!("flake reference '{reference}': {reason}"))
+    BuildError::Unsupported(format!(
+        "flake reference '{}': {reason}",
+        redact_url(reference)
+    ))
+}
+
+/// `url` with its userinfo replaced by `***`, for messages. The userinfo is
+/// what precedes the last `@` of the authority. A password with an
+/// unescaped `/`, `?` or `#` ends the authority early, so when the text
+/// before such a character is not a plain `host[:port]`, everything up to
+/// the last `@` is replaced. Text without `://` has no userinfo.
+pub(in crate::sources::fetch) fn redact_url(url: &str) -> String {
+    let Some(start) = url.find("://").map(|i| i + 3) else {
+        return url.to_owned();
+    };
+    let rest = &url[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let at = match rest[..end].rfind('@') {
+        Some(at) => at,
+        None if !plain_authority(&rest[..end]) => match rest.rfind('@') {
+            Some(at) => at,
+            None => return url.to_owned(),
+        },
+        None => return url.to_owned(),
+    };
+    format!("{}***{}", &url[..start], &rest[at..])
+}
+
+fn plain_authority(text: &str) -> bool {
+    let host_end = if text.starts_with('[') {
+        text.find(']').map_or(text.len(), |i| i + 1)
+    } else {
+        text.find(':').unwrap_or(text.len())
+    };
+    match text[host_end..].strip_prefix(':') {
+        Some(port) => port.bytes().all(|b| b.is_ascii_digit()),
+        None => host_end == text.len(),
+    }
 }
 
 /// Parse a flake reference URL into its `original` attributes.
@@ -38,13 +78,16 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
         .iter()
         .find_map(|forge| Some((*forge, base.strip_prefix(forge)?.strip_prefix(':')?)))
     {
-        let parts: Vec<&str> = path.split('/').collect();
-        let (owner, repo, named) = match parts[..] {
-            [owner, repo] => (owner, repo, None),
-            [owner, repo, named] => (owner, repo, Some(named)),
-            _ => return Err(invalid(reference, "expected OWNER/REPO[/REF-OR-REV]")),
-        };
-        if owner.is_empty() || repo.is_empty() || named == Some("") {
+        // Path segments after the repository name one ref, as in
+        // `github:NixOS/nixpkgs/pull/357207/head`.
+        let mut parts = path.splitn(3, '/');
+        let owner = parts.next().unwrap_or_default();
+        let repo = parts.next().unwrap_or_default();
+        let named = parts.next();
+        if owner.is_empty()
+            || repo.is_empty()
+            || named.is_some_and(|named| named.split('/').any(str::is_empty))
+        {
             return Err(invalid(reference, "expected OWNER/REPO[/REF-OR-REV]"));
         }
         attrs.insert("type".into(), forge.into());
@@ -118,14 +161,14 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
                 return Err(unsupported(reference, "URL scheme"));
             }
             attrs.insert("type".into(), kind.into());
-            attrs.insert("url".into(), url.into());
+            pinned_url(reference, url, &mut attrs)?;
             return Ok(attrs);
         }
     }
     if reference.starts_with("https://") || reference.starts_with("http://") {
         let kind = if is_archive(base) { "tarball" } else { "file" };
         attrs.insert("type".into(), kind.into());
-        attrs.insert("url".into(), reference.into());
+        pinned_url(reference, reference, &mut attrs)?;
         return Ok(attrs);
     }
     let id = base.strip_prefix("flake:").unwrap_or(base);
@@ -163,6 +206,36 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
     Err(unsupported(reference, "unknown reference type"))
 }
 
+/// Store a tarball or file URL. Its `narHash` parameter is the pin, as
+/// [to_url] renders it; the other parameters stay in the URL.
+fn pinned_url(reference: &str, url: &str, attrs: &mut Attrs) -> Result<(), BuildError> {
+    let Some((base, query)) = url.split_once('?') else {
+        attrs.insert("url".into(), url.into());
+        return Ok(());
+    };
+    let mut kept = Vec::new();
+    for part in query.split('&') {
+        match part.split_once('=') {
+            Some(("narHash", value)) => {
+                insert_once(
+                    reference,
+                    attrs,
+                    "narHash".into(),
+                    decode(reference, value)?.into(),
+                )?;
+            }
+            _ => kept.push(part),
+        }
+    }
+    let url = if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    attrs.insert("url".into(), url.into());
+    Ok(())
+}
+
 /// Check the attribute-set form of an input declaration.
 pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
     let kind = attrs
@@ -180,8 +253,10 @@ pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
             )));
         }
     };
-    for key in required {
-        if !attrs.get(*key).is_some_and(Value::is_string) {
+    // A pin of another type would read as no pin at all.
+    let present = attrs.contains_key("narHash").then_some("narHash");
+    for key in required.iter().copied().chain(present) {
+        if !attrs.get(key).is_some_and(Value::is_string) {
             return Err(BuildError::Invalid(format!(
                 "input '{name}': '{key}' must be a string"
             )));
@@ -315,12 +390,13 @@ pub(super) fn to_url(attrs: &Attrs) -> String {
             (base, skip)
         }
         "git" => (
-            format!("git+{}", text("url")),
+            format!("git+{}", redact_url(text("url"))),
             &["type", "url", "lastModified", "narHash", "revCount"],
         ),
         "path" => (format!("path:{}", encode(text("path"))), &["type", "path"]),
         "tarball" | "file" => {
-            let url = text("url");
+            let url = redact_url(text("url"));
+            let url = url.as_str();
             let prefix = match (kind, is_archive(url.split('?').next().unwrap_or(url))) {
                 ("tarball", false) => "tarball+",
                 ("file", true) => "file+",
@@ -418,7 +494,9 @@ mod tests {
     fn rejects_malformed_references() {
         for url in [
             "github:o",
-            "github:o/r/a/b",
+            "github:/r",
+            "github:o/r/",
+            "github:o/r/a//b",
             "github:o/r/main?ref=x",
             "github:o/r?rev=abc",
             "git+ftp://x",
@@ -430,6 +508,66 @@ mod tests {
         ] {
             assert!(parse(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn github_refs_may_contain_slashes() {
+        let expected =
+            attrs(json!({"owner": "o", "ref": "release/1.0", "repo": "r", "type": "github"}));
+        assert_eq!(parse("github:o/r/release/1.0").unwrap(), expected);
+        assert_eq!(parse("github:o/r?ref=release/1.0").unwrap(), expected);
+        assert_eq!(to_url(&expected), "github:o/r/release/1.0");
+        assert!(parse("github:o/r/release/1.0?ref=x").is_err());
+    }
+
+    #[test]
+    fn a_url_nar_hash_pins_tarballs_and_files() {
+        let hash = "sha256-AAAA+A==";
+        for (url, expected) in [
+            (
+                "https://example.com/a.tar.gz?narHash=sha256-AAAA%2BA%3D%3D",
+                json!({"narHash": hash, "type": "tarball", "url": "https://example.com/a.tar.gz"}),
+            ),
+            (
+                "tarball+https://example.com/a?x=1&narHash=sha256-AAAA%2BA%3D%3D&y=2",
+                json!({"narHash": hash, "type": "tarball", "url": "https://example.com/a?x=1&y=2"}),
+            ),
+            (
+                "file+https://example.com/a.tar.gz?narHash=sha256-AAAA%2BA%3D%3D",
+                json!({"narHash": hash, "type": "file", "url": "https://example.com/a.tar.gz"}),
+            ),
+            (
+                "https://example.com/data.json?v=2&narHash=sha256-AAAA%2BA%3D%3D",
+                json!({"narHash": hash, "type": "file", "url": "https://example.com/data.json?v=2"}),
+            ),
+        ] {
+            let parsed = parse(url).unwrap();
+            assert_eq!(parsed, attrs(expected), "{url}");
+            assert_eq!(parse(&to_url(&parsed)).unwrap(), parsed, "{url}");
+        }
+        assert!(parse("https://example.com/a.tar.gz?narHash=x&narHash=y").is_err());
+    }
+
+    #[test]
+    fn messages_hide_url_credentials() {
+        for (url, expected) in [
+            ("https://example.com/a@b", "https://example.com/a@b"),
+            ("git+https://user:secret@h/r", "git+https://***@h/r"),
+            (
+                "git+https://tok@h:1/r?ref=a@b",
+                "git+https://***@h:1/r?ref=a@b",
+            ),
+            ("git+https://user:pass/secret@h/r", "git+https://***@h/r"),
+            ("github:o/r", "github:o/r"),
+        ] {
+            assert_eq!(redact_url(url), expected, "{url}");
+        }
+        let err = parse("git+https://user:secret@example.com/r?rev=abc").unwrap_err();
+        assert!(!err.to_string().contains("secret"), "{err}");
+        let locked = attrs(json!({"type": "git", "url": "https://user:secret@example.com/r"}));
+        assert_eq!(to_url(&locked), "git+https://***@example.com/r");
+        let locked = attrs(json!({"type": "tarball", "url": "https://user:secret@example.com/a"}));
+        assert_eq!(to_url(&locked), "tarball+https://***@example.com/a");
     }
 
     #[test]

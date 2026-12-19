@@ -79,7 +79,9 @@ fn attribute(
     environment: Option<&BTreeMap<String, String>>,
 ) -> Result<Printed> {
     let text = cmd.installable.as_deref().unwrap_or(".");
-    let Installable::Flake { flake, attr, .. } = flakeref::parse_installable(text)? else {
+    let Installable::Flake { flake, attr, .. } =
+        flakeref::parse_installable(text, super::flake::home().as_deref())?
+    else {
         return Err(Error::Unsupported(
             "store paths as 'eval' installables".into(),
         ));
