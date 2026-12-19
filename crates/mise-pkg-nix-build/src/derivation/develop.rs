@@ -108,6 +108,9 @@ pub struct DevShellPlan {
 struct Checked {
     shell: String,
     drv: Derivation,
+    /// The shell's output path, which Linux rewrites to /build/out here.
+    /// macOS rewrites it at execution, once the work directory is known.
+    #[cfg(target_os = "linux")]
     out: String,
     bindings: BTreeMap<Input, String>,
 }
@@ -127,6 +130,7 @@ impl DevShellPlan {
         let Checked {
             shell,
             drv,
+            #[cfg(target_os = "linux")]
             out,
             bindings,
         } = Self::checked(closure)?;
@@ -280,11 +284,11 @@ impl DevShellPlan {
         {
             return Err(Invalid("stdenv is not a direct input".into()));
         }
-        let out = out.to_string();
         Ok(Checked {
+            #[cfg(target_os = "linux")]
+            out: out.to_string(),
             shell,
             drv,
-            out,
             bindings,
         })
     }
