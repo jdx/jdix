@@ -327,14 +327,15 @@ fn appended_names_over_255_bytes_stay_lexical_as_in_nix_2_36() {
             && dirOf long == ./.
             && builtins.stringLength (toString (long + "/b")) - builtins.stringLength (toString ./.) == 303
             && toString (./lib + (/. + "/${l}")) == toString ./lib + "/" + l
-            && builtins.isPath (./lib + ("/x" + l))"#
+            && builtins.isPath (./lib + ("/x" + l))
+            && ./lib + "/${l}/../n" == ./lib/n
+            && toString (./lib + "/./${l}") == toString ./lib + "/" + l"#
         ),
         Ok(Value::Bool(true))
     );
-    // Non-canonical joins stay refused, even where .. removes the long name.
-    for refused in [r#"./lib + "/${l}/../n""#, r#"./lib + "/./${l}""#] {
-        assert_eq!(eval(refused), Err(Error::InvalidSourcePath), "{refused}");
-    }
+    // A parent component still never leaves the tree.
+    let refused = r#"./. + "/${l}/../..""#;
+    assert_eq!(eval(refused), Err(Error::InvalidSourcePath), "{refused}");
     // A short suffix can extend the base's own name past 255 bytes.
     assert_eq!(
         eval(
@@ -424,8 +425,19 @@ fn joins_remain_paths_inside_the_verified_tree() {
         eval(r#"builtins.readFile (./. + "/lib/version")"#),
         Ok(Value::String("test".into()))
     );
-    for suffix in ["/../secret", "/./n", "/dir//n", "/", "/escape", "/../lib/n"] {
-        assert!(eval(&format!(r#"import (./lib + "{suffix}")"#)).is_err());
+    // Nix 2.36 resolves `.`, `..` and empty components lexically.
+    for suffix in ["/./n", "/../lib/n", "//n", "/./../lib/./n"] {
+        assert_eq!(
+            eval(&format!(r#"import (./lib + "{suffix}")"#)),
+            Ok(Value::Int(42)),
+            "{suffix}"
+        );
+    }
+    for suffix in ["/../secret", "/../..", "/", "/escape", "/../../lib/n"] {
+        assert!(
+            eval(&format!(r#"import (./lib + "{suffix}")"#)).is_err(),
+            "{suffix}"
+        );
     }
     let long = "x".repeat(510);
     assert_eq!(

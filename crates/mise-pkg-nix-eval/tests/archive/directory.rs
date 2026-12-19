@@ -71,6 +71,7 @@ fn file_types_inspect_the_final_entry_in_verified_archives() {
           && inspect ./loop == "symlink"
           && inspect ./dangling == "symlink"
           && !builtins.hasContext (inspect "${root}/lib")
+          && inspect (builtins.unsafeDiscardStringContext "${root}/lib/version") == "regular"
     "#;
     assert_eq!(
         Nix2_36.evaluate_archive(expr, &source),
@@ -94,7 +95,6 @@ fn file_types_never_consult_the_host_or_reconstructed_contexts() {
     let source = LargeSource::verify(&nar, PIN).unwrap();
     for value in [
         r#""/etc/passwd""#,
-        "builtins.unsafeDiscardStringContext root",
         "builtins.appendContext (toString ./.) (builtins.getContext root)",
         r#""${root}/../other""#,
         r#"{ outPath = root; __toString = _: root; }"#,

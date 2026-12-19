@@ -22,8 +22,7 @@ fn interpolated_absolute_paths_require_a_verified_base() {
         r#"import /${"lib"}/n"#,
         r#"builtins.readFile /lib/${"version"}"#,
         r#"builtins.toString /${toString ./lib}/n"#,
-        r#"import /${./lib}/../lib/n"#,
-        r#"import /${./lib}/${"../lib/n"}"#,
+        r#"import /${./lib}/../../lib/n"#,
         r#"import /${./lib}/${./lib}"#,
         r#"import /${./lib}/${"${./lib}"}"#,
         r#"import /${./lib}n"#,
@@ -39,6 +38,13 @@ fn interpolated_absolute_paths_require_a_verified_base() {
         eval(r#"let p = { path = ./lib; }; name = "n"; in import /${p.path}/${name}"#),
         Ok(Value::Int(42))
     );
+    // Nix 2.36 resolves `..` lexically within the tree.
+    for expr in [
+        r#"import /${./lib}/../lib/n"#,
+        r#"import /${./lib}/${"../lib/n"}"#,
+    ] {
+        assert_eq!(eval(expr), Ok(Value::Int(42)), "{expr}");
+    }
     assert_eq!(
         eval(r#"builtins.readFile /${./.}/lib/${"ver"}sion"#),
         Ok(Value::String("test".into()))
@@ -93,8 +99,9 @@ fn relative_interpolation_stays_below_its_defining_directory() {
         eval(r#"builtins.readFile ./lib/v${"ers"}ion"#),
         Ok(Value::String("test".into()))
     );
+    assert_eq!(eval(r#"import ./lib/${"../lib"}/n"#), Ok(Value::Int(42)));
     for expr in [
-        r#"import ./lib/${"../lib"}/n"#,
+        r#"import ./lib/${"../.."}/lib/n"#,
         r#"import ./${"/etc"}/passwd"#,
         r#"import ./${"escape"}"#,
         r#"import ./lib/${./lib}"#,

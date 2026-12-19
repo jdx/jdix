@@ -38,7 +38,7 @@ impl<'a> Eval<'a> {
             return Err(Error::InvalidSourcePath);
         }
         self.charge(128 + base.target_len() + suffix.len())?;
-        Ok(Head::Path(Rc::new(base.append_archive_path(&suffix)?)))
+        Ok(Head::Path(Rc::new(base.join_lexical(&suffix)?)))
     }
 
     pub(super) fn append_string(

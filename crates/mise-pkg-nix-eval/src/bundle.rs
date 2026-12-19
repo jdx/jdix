@@ -220,6 +220,34 @@ fn store_name(path: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | "..") && part.len() <= 255)
 }
 
+/// Whether a relative path string has components that [lexical_join]
+/// resolves. The empty path names the root itself.
+#[cfg(feature = "verified-sources")]
+pub(crate) fn needs_lexical_join(path: &str) -> bool {
+    !path.is_empty() && path.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
+/// Append `path` to the archive path `base`, dropping `.` and empty
+/// components and letting `..` remove the previous one, as Nix 2.36 does
+/// for a path string. `None` if `..` would leave the tree.
+#[cfg(feature = "verified-sources")]
+pub(crate) fn lexical_join(mut base: String, path: &str) -> Option<String> {
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if base.is_empty() => return None,
+            ".." => base.truncate(base.rfind('/').unwrap_or(0)),
+            part => {
+                if !base.is_empty() {
+                    base.push('/');
+                }
+                base.push_str(part);
+            }
+        }
+    }
+    Some(base)
+}
+
 fn valid_name(path: &str) -> bool {
     path.split('/').all(|part| {
         !matches!(part, "" | "." | "..")
@@ -284,6 +312,31 @@ impl SourcePath {
             prefix_len,
             tail,
         }))
+    }
+
+    /// Like [Self::append_archive_path] for a child suffix, but resolves
+    /// `.`, `..` and empty components lexically, as Nix 2.36 does for a
+    /// path string, as in crane's `"${cargoToml}/../src"`. The result never
+    /// leaves the tree.
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn join_lexical(&self, suffix: &str) -> Result<Self> {
+        let rest = suffix.strip_prefix('/').ok_or(Error::InvalidSourcePath)?;
+        if !needs_lexical_join(rest) {
+            return self.append_archive_path(suffix);
+        }
+        let (_, tail) = self.target();
+        if tail.len() + rest.len() > 2 * MAX_PATH {
+            return Err(Error::InvalidSourcePath);
+        }
+        let tail = lexical_join(tail, rest).ok_or(Error::InvalidSourcePath)?;
+        if !tail.is_empty() && !store_name(&tail) {
+            return Err(Error::InvalidSourcePath);
+        }
+        Ok(Self {
+            importer: self.importer.clone(),
+            prefix_len: 0,
+            tail,
+        })
     }
 
     // Nix adds text to the final path component, so ./lib/v + "ersion"

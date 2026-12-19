@@ -312,7 +312,6 @@ fn copying_a_flake_root_keeps_its_store_basename_and_its_verified_contents() {
 fn a_copied_root_cannot_authorize_other_names_or_parent_components() {
     let lock = lock(json!({}), json!({}));
     for expr in [
-        r#"builtins.unsafeDiscardStringContext "${./.}/flake.nix""#,
         r#""${./.}/../flake.nix""#,
         r#""${./.}suffix/flake.nix""#,
         r#""${./.}${self.outPath}/flake.nix""#,

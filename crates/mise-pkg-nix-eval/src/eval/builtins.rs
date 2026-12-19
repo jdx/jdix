@@ -287,6 +287,44 @@ impl<'a> Eval<'a> {
             | Primitive::DiscardOutputDependency
             | Primitive::AddDrvOutputDependencies => {
                 let value = self.force(arg, depth)?;
+                // The text of a granted copy, or of an imported output this
+                // evaluation already read, still names the same verified
+                // tree, as in crane's `unsafeDiscardStringContext
+                // (toString src + "/${name}")` over a `builtins.path` copy
+                // or a generated source. Nix 2.36 refuses an output it has
+                // not realized yet, so that stays plain text.
+                let copied = match &value {
+                    Head::ContextString(_, context)
+                        if matches!(op, Primitive::DiscardStringContext)
+                            && context.len() == 1
+                            && context.first_key_value().is_some_and(|(drv, deps)| {
+                                if deps.path {
+                                    deps.archive_copy.is_some()
+                                } else {
+                                    !deps.all_outputs
+                                        && deps.outputs.len() == 1
+                                        && deps.outputs.first().is_some_and(|output| {
+                                            self.imports.as_ref().is_some_and(|imports| {
+                                                imports.bundle.output_was_read(drv, output)
+                                            })
+                                        })
+                                }
+                            }) =>
+                    {
+                        // The origin is the copy's root: a read resolves the
+                        // whole text against it again.
+                        match self.archive_string_path(value.clone(), depth) {
+                            Ok(origin) => origin.and_then(|path| {
+                                crate::bundle::SourcePath::archive_entry(path.target().0, "")
+                                    .ok()
+                                    .map(std::rc::Rc::new)
+                            }),
+                            Err(Error::Limit) => return Err(Error::Limit),
+                            Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                };
                 let mut text = StringBuffer::default();
                 self.stringify(
                     value,
@@ -295,12 +333,23 @@ impl<'a> Eval<'a> {
                     depth + 1,
                     Coercion::StringOnly,
                 )?;
+                if copied.is_some() {
+                    text.origin = copied;
+                }
                 match op {
                     Primitive::AddDrvOutputDependencies => {
                         self.identities.add_output_dependencies(&mut text.context)?
                     }
                     Primitive::DiscardOutputDependency => text.context.discard_output_dependency(),
-                    _ => return Ok(Head::String(text.text.into())),
+                    // A lexical path string keeps its origin: the text and
+                    // its verified tree are unchanged, as crane's
+                    // `findCargoFiles` relies on for `readDir`.
+                    _ => {
+                        return Ok(Head::String(super::Plain {
+                            text: text.text.into(),
+                            origin: text.origin,
+                        }));
+                    }
                 }
                 Ok(text.finish())
             }

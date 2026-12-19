@@ -53,7 +53,6 @@ fn copies_cannot_open_parent_files_or_transfer_authority_to_forged_context() {
     for expr in [
         r#"import (copy + "/../name.nix")"#,
         r#"import (copy + "suffix/name.nix")"#,
-        r#"import (builtins.unsafeDiscardStringContext copy + "/name.nix")"#,
         r#"import (builtins.appendContext (builtins.unsafeDiscardStringContext copy) (builtins.getContext copy) + "/name.nix")"#,
         r#"import ("/etc/passwd" + builtins.substring 0 0 copy)"#,
     ] {

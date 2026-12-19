@@ -128,6 +128,19 @@ impl<'a> Bundle<'a> {
         Some((archive.storage.source(), archive.root.as_str()))
     }
 
+    /// Whether this evaluation already read the imported output through
+    /// its context, which is what lets Nix read it as plain text later.
+    pub(crate) fn output_was_read(&self, drv: &str, name: &str) -> bool {
+        let Some(archives) = self.archive.as_ref() else {
+            return false;
+        };
+        archives
+            .imports
+            .get(&(drv, name))
+            .and_then(|&tree| archives.tree(tree).ok())
+            .is_some_and(|tree| archives.read_outputs.borrow().contains(&tree.root))
+    }
+
     // This lookup is reserved for context strings whose complete path and
     // output were checked against a freshly evaluated derivation.
     pub(crate) fn imported_output<'t>(
