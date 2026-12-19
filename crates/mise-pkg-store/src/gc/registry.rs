@@ -17,8 +17,10 @@ use std::path::{Path, PathBuf};
 mod history;
 mod install;
 mod inventory;
+mod links;
 mod reclaim;
 pub use install::LeasedInstall;
+pub(crate) use links::recorded as linked;
 #[cfg(test)]
 pub(crate) use reclaim::INTERRUPT;
 pub use reclaim::Reclaimed;
@@ -377,9 +379,14 @@ impl Registry {
     ) -> io::Result<T> {
         let observation = self.observation()?;
         let roots = external_roots()?;
-        observation.with_plan(client, now, grace, &roots, |plan| {
-            inspect(&plan, plan.candidate_order())
-        })
+        observation.with_plan(
+            client,
+            now,
+            grace,
+            &roots,
+            |plan| observation.verify_candidates(candidates(plan)),
+            |plan| inspect(&plan, plan.candidate_order()),
+        )
     }
 
     /// Dry run against caller-authenticated entries and all external roots.
@@ -396,7 +403,9 @@ impl Registry {
     ) -> io::Result<Plan<'a>> {
         let observation = self.observation()?;
         let (graph, roots) = observation.snapshot(inventory, now)?;
-        decide(graph, &roots, now, grace).map_err(invalid)
+        let plan = decide(graph, &roots, now, grace).map_err(invalid)?;
+        observation.verify_candidates(candidates(&plan))?;
+        Ok(plan)
     }
 }
 
@@ -439,12 +448,45 @@ impl Observation<'_> {
             });
             Ok(Some(object))
         })?;
+        // Signed proofs, not installed bytes, supply every reference, so a
+        // retained object's contents cannot make removing another object
+        // unsafe. Check each published root cheaply here and hash only the
+        // objects a caller may remove: see [Self::verify_candidates].
         let registry = self.registry.store.join(DIRECTORY);
         for entry in inventory.entries {
             inventory::check_identity(&registry, entry.object)?;
-            store::verify_inventory_object(&self.registry.store, entry.object)?;
+            store::check_inventory_root(&self.registry.store, entry.object)?;
+        }
+        // A recorded object that a prefix still links is in use, and
+        // removing it would free nothing. Only objects nothing else retains
+        // are walked, by metadata alone. An unrecorded extra link fails
+        // closed wherever a tree is checked.
+        let provisional = decide(graph.clone(), &roots, now, 0).map_err(invalid)?;
+        for decision in provisional.objects.iter().filter(|d| d.is_candidate()) {
+            let object = decision.object;
+            if links::recorded(&self.registry.store, object)?
+                && links::has_extra_links(&self.registry.store, object)?
+            {
+                roots.push(Root {
+                    kind: RootKind::Linked,
+                    store_path: &object.store_path,
+                    nar_hash: &object.nar_hash,
+                });
+            }
         }
         Ok((graph, roots))
+    }
+
+    // Rehash the installed trees of these objects against their signed NAR
+    // hashes before exposing or removing them. Damage fails closed.
+    fn verify_candidates<'a>(
+        &self,
+        objects: impl IntoIterator<Item = &'a Object>,
+    ) -> io::Result<()> {
+        for object in objects {
+            store::verify_inventory_object(&self.registry.store, object)?;
+        }
+        Ok(())
     }
 }
 
@@ -464,6 +506,8 @@ impl Registry {
             if name == history::DIRECTORY
                 || name == inventory::DIRECTORY
                 || name == reclaim::DIRECTORY
+                || name == links::DIRECTORY
+                || name == links::QUARANTINE
             {
                 store::open_private(&entry.path())?;
                 continue;
@@ -521,6 +565,13 @@ impl Registry {
 mod owner;
 pub use owner::{ApplicationLease, ClaimError};
 
+fn candidates<'a>(plan: &'a Plan<'_>) -> impl Iterator<Item = &'a Object> {
+    plan.objects
+        .iter()
+        .filter(|decision| decision.is_candidate())
+        .map(|decision| decision.object)
+}
+
 fn is_pending(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes()
         .strip_prefix(PENDING.as_bytes())
@@ -560,6 +611,7 @@ fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
     let tag = match kind {
         RootKind::Receipt => "receipt",
         RootKind::Pin => "pin",
+        RootKind::Linked => return Err(invalid("a linked object has no root record")),
         RootKind::Lease => "lease",
     };
     let record = format!(

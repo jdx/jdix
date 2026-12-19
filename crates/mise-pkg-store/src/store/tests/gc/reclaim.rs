@@ -179,3 +179,123 @@ fn bad_inputs_and_an_active_publisher_veto_the_entire_batch() -> io::Result<()> 
     assert!(!store.join(RECORD).try_exists()?);
     Ok(())
 }
+
+// References come from signed proofs, so a retained object's bytes cannot
+// make removing an unrelated object unsafe. Only selected objects are hashed.
+#[test]
+fn damage_inside_a_retained_object_never_blocks_unrelated_reclamation() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let kept = package();
+    let object = install(&registry, &kept);
+    registry.pin(&object)?;
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    drop(
+        registry
+            .install(&dep.client, DEP, |key| Ok(dep.fetch(key)))
+            .unwrap(),
+    );
+    // Edit a file below the pinned root, keeping every checked root field.
+    let root = store.join(NAME);
+    let inner = root.join("bin");
+    let link = inner.symlink_metadata()?.is_symlink();
+    let target = if link {
+        root.join("edited")
+    } else {
+        inner.clone()
+    };
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+    if link {
+        fs::write(&target, b"foreign")?;
+    } else {
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
+        fs::write(&target, b"foreign")?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o555))?;
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555))?;
+    let restamp = File::open(&root)?;
+    restamp.set_times(
+        fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+    )?;
+    drop(restamp);
+
+    let candidates = registry.with_candidates(
+        &kept.client,
+        1,
+        0,
+        || Ok(vec![]),
+        |plan, order| {
+            assert!(
+                !plan
+                    .objects
+                    .iter()
+                    .find(|d| d.object == &object)
+                    .unwrap()
+                    .is_candidate()
+            );
+            Ok(order
+                .ordered
+                .iter()
+                .map(|o| o.store_path.clone())
+                .collect::<Vec<_>>())
+        },
+    )?;
+    assert_eq!(candidates, [DEP]);
+    let reclaimed = registry.reclaim(&kept.client, 1, 0, 8, || Ok(vec![]))?;
+    assert_eq!(reclaimed.objects, 1);
+    assert!(!store.join(DEP.strip_prefix(PREFIX).unwrap()).try_exists()?);
+    assert_eq!(fs::read(&target)?, b"foreign");
+    // A new durable root still hashes the damaged tree and fails closed.
+    assert!(registry.pin(&object).is_err());
+    Ok(())
+}
+
+// The batch is hashed before the journal or any rename, so a damaged
+// selection leaves every object in place, including undamaged candidates.
+#[test]
+fn a_damaged_selection_stops_reclamation_before_any_removal() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let first = package();
+    install(&registry, &first);
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    drop(
+        registry
+            .install(&dep.client, DEP, |key| Ok(dep.fetch(key)))
+            .unwrap(),
+    );
+    let data = store.join(DEP.strip_prefix(PREFIX).unwrap());
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o600))?;
+    fs::write(&data, b"bad!")?;
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o444))?;
+    let restamp = File::open(&data)?;
+    restamp.set_times(
+        fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+    )?;
+    drop(restamp);
+    assert!(
+        registry
+            .reclaim(&first.client, 2, 0, 8, || Ok(vec![]))
+            .is_err()
+    );
+    assert_eq!(fs::read(&data)?, b"bad!");
+    assert!(store.join(NAME).try_exists()?);
+    assert!(!store.join(RECORD).parent().unwrap().try_exists()?);
+    assert!(!store.join(TRASH).try_exists()?);
+    // The dry run hashes every candidate and refuses too.
+    assert!(
+        registry
+            .with_candidates(&first.client, 3, 0, || Ok(vec![]), |_, _| Ok(()))
+            .is_err()
+    );
+    // A refused observation never advances grace history.
+    let checkpoint = store.join(".mise-pkg-roots-v1/grace-v1/checkpoint");
+    assert!(!checkpoint.try_exists()?);
+    Ok(())
+}
