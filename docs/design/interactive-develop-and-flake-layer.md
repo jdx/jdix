@@ -643,11 +643,15 @@ and evaluation needs trust.
   rule as live develop. CI can run setup-only shells with
   `--deny-net --deny-write --no-hook`. The `project` grant stays required,
   because setup and builders run regardless. The `hook` grant is not
-  needed when the hook runs with neither write access to the checkout and
-  home nor the network: `--deny-net` with `--deny-write`, `--deny-all`, or
-  `--snapshot`. The rule is the same on every command, so
+  needed when the sandbox the hook finally gets has no network and no
+  write access outside its own private temporary directory:
+  `--deny-net` with `--deny-write`, `--deny-all`, or `--snapshot`. The
+  check is on the resolved sandbox, not on the deny flags: any
+  `--allow-write` or `--allow-net`, on the command line or from settings,
+  brings the `hook` grant back, as does a single deny flag alone. The rule
+  is the same on every command, so
   `mise x --flake --hook --deny-net --deny-write -- make` needs no `hook`
-  grant either, and one deny flag alone still does.
+  grant either.
 - **Why this differs from `_.source`.** hook-env already runs a trusted
   config's `_.source` on every recompute. Flake hooks are deliberately
   stricter for two reasons. They routinely have side effects (git-hooks.nix
