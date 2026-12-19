@@ -61,28 +61,45 @@ pub fn dev_shell_layer<'a>(
     inherited: &BTreeMap<OsString, OsString>,
 ) -> io::Result<DevShellOverrides> {
     let allowed = |name: &str| layer.policy.is_none_or(|policy| policy.allows(name));
-    // On Windows, `Path` is `PATH`: one spelling, so that the hook's value
-    // still replaces setup's.
-    let canonical = |name: &'a str| -> &'a str {
-        PREPENDED
-            .into_iter()
-            .find(|prepended| same_name(OsStr::new(name), prepended))
-            .unwrap_or(name)
-    };
-    let mut values: BTreeMap<&str, &str> = layer
-        .variables
-        .iter()
-        .map(|(k, v)| (canonical(k), v.as_str()))
-        .collect();
-    if let Some(hook) = layer.hook_variables {
-        values.extend(hook.iter().map(|(k, v)| (canonical(k), v.as_str())));
-    }
     let invalid = |what: &str| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid development shell {what}"),
         )
     };
+    // Every input is checked before any of it is merged or removed.
+    let valid_name = |name: &str| !(name.is_empty() || name.contains('=') || name.contains('\0'));
+    let hook_variables = layer.hook_variables.into_iter().flatten();
+    for (name, value) in layer.variables.iter().chain(hook_variables) {
+        if !valid_name(name) || value.contains('\0') {
+            return Err(invalid(&format!("variable {name:?}")));
+        }
+    }
+    if let Some(name) = layer.hook_removed.iter().find(|name| !valid_name(name)) {
+        return Err(invalid(&format!("variable {name:?} unset by its hook")));
+    }
+    // On Windows names are one variable whatever their case: `Path` is
+    // `PATH`, and a hook's `MODE` replaces or unsets setup's `Mode`. The
+    // first spelling seen is kept.
+    let canonical = |values: &BTreeMap<&'a str, &'a str>, name: &'a str| -> &'a str {
+        if let Some(prepended) = PREPENDED
+            .into_iter()
+            .find(|prepended| same_name(OsStr::new(name), prepended))
+        {
+            return prepended;
+        }
+        values
+            .keys()
+            .copied()
+            .find(|key| same_name(OsStr::new(key), name))
+            .unwrap_or(name)
+    };
+    let mut values: BTreeMap<&str, &str> = BTreeMap::new();
+    let hook_variables = layer.hook_variables.into_iter().flatten();
+    for (name, value) in layer.variables.iter().chain(hook_variables) {
+        let name = canonical(&values, name);
+        values.insert(name, value);
+    }
     for value in [layer.hook_path_prepend, layer.hook_path_remove]
         .into_iter()
         .flatten()
@@ -99,16 +116,13 @@ pub fn dev_shell_layer<'a>(
         }
     };
     for name in layer.hook_removed {
-        let name = canonical(name);
+        let name = canonical(&values, name);
         values.remove(name);
         if inherited.keys().any(|key| same_name(key, name)) {
             report(name, &mut dropped);
         }
     }
     for (&name, &value) in &values {
-        if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0') {
-            return Err(invalid(&format!("variable {name:?}")));
-        }
         if !allowed(name) {
             report(name, &mut dropped);
             continue;
@@ -246,6 +260,34 @@ mod tests {
         assert_eq!(overrides.variables, os(&[("KEPT", "1")]));
         // The inherited value stays, and that is reported.
         assert_eq!(overrides.dropped, ["ALSO"]);
+    }
+
+    #[test]
+    fn invalid_input_is_refused_even_when_the_hook_unset_it() {
+        // Setup's variables, and the names the hook unset.
+        type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
+        let cases: [Case; 4] = [
+            (&[("A=B", "1")], &["A=B"]),
+            (&[("NUL", "a\0b")], &["NUL"]),
+            (&[], &[""]),
+            (&[], &["X\0Y"]),
+        ];
+        for (variables, removed) in cases {
+            let variables = map(variables);
+            let removed: Vec<String> = removed.iter().map(|name| name.to_string()).collect();
+            let layer = DevShellLayer {
+                variables: &variables,
+                hook_variables: None,
+                hook_path_prepend: None,
+                hook_path_remove: None,
+                hook_removed: &removed,
+                policy: None,
+            };
+            assert!(
+                dev_shell_layer(layer, &BTreeMap::new()).is_err(),
+                "{removed:?}"
+            );
+        }
     }
 
     #[test]
@@ -501,5 +543,27 @@ mod windows_tests {
             overrides.variables[OsStr::new("Path")],
             r"C:\hook;C:\Windows"
         );
+    }
+
+    #[test]
+    fn every_name_is_one_variable_whatever_its_case() {
+        let variables: BTreeMap<String, String> = [
+            ("GoRoot".to_owned(), "setup".to_owned()),
+            ("Mode".to_owned(), "setup".to_owned()),
+        ]
+        .into();
+        let hook: BTreeMap<String, String> = [("MODE".to_owned(), "hook".to_owned())].into();
+        let removed = ["GOROOT".to_owned()];
+        let layer = DevShellLayer {
+            variables: &variables,
+            hook_variables: Some(&hook),
+            hook_path_prepend: None,
+            hook_path_remove: None,
+            hook_removed: &removed,
+            policy: None,
+        };
+        let overrides = dev_shell_layer(layer, &BTreeMap::new()).unwrap();
+        assert_eq!(overrides.variables.len(), 1, "{overrides:?}");
+        assert_eq!(overrides.variables[OsStr::new("Mode")], "hook");
     }
 }
