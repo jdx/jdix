@@ -606,3 +606,19 @@ fn input_claims_stay_out_of_the_builder() {
 mkdir -p "$out""#;
     fixture.build_with(script, &input).unwrap();
 }
+
+#[test]
+fn a_different_object_in_the_store_fails_the_build_and_stays() {
+    let fixture = Fixture::new();
+    let input = private_input(&fixture);
+    // Something else is already at the input's store path: the build checks
+    // it in place, imports nothing, and leaves it alone.
+    let other = fixture.store.join(INPUT);
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("data"), "other").unwrap();
+    let error = fixture.build_with(r#"mkdir "$out""#, &input).unwrap_err();
+    assert!(error.to_string().contains("NAR hash"), "{error}");
+    assert_eq!(fs::read_to_string(other.join("data")).unwrap(), "other");
+    assert!(fixture.store.join(OUT).symlink_metadata().is_err());
+    assert_eq!(fixture.claims(), 0);
+}

@@ -318,31 +318,71 @@ fn claim_input(
     store: &HeldStore,
     object: &LocalObject,
 ) -> Result<Option<Claim>, BuildError> {
-    let claim = match system.claim(&object.store_path) {
-        Ok(claim) => claim,
-        // In the store already: the import checks it has this NAR hash and
-        // leaves it in place.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            crate::closure::publish_in_system_store(vec![object.clone()], system)?;
-            return Ok(None);
-        }
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!(
-                    "input {} is claimed by another build; retry once it finishes",
-                    object.store_path
-                ),
-            )
-            .into());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    // Write through the held store, the one the claim was taken in.
     let name = object
         .store_path
         .strip_prefix(STORE)
         .ok_or_else(|| Invalid(format!("not a store path: {}", object.store_path)))?;
+    // An object GC removes between the claim's refusal and the check below
+    // is claimed on the next pass, so the build never imports an input.
+    for _ in 0..3 {
+        match system.claim(&object.store_path) {
+            Ok(claim) => return copy_claimed(system, store, object, name, claim).map(Some),
+            // In the store already: used in place once its NAR hash matches.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if verify_present(store, object, name)? {
+                    return Ok(None);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "input {} is claimed by another build; retry once it finishes",
+                        object.store_path
+                    ),
+                )
+                .into());
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(io::Error::other(format!(
+        "input {} kept appearing and disappearing in the store; retry the build",
+        object.store_path
+    ))
+    .into())
+}
+
+/// Whether `object` is at `name` in the held store, failing if what is
+/// there doesn't have its NAR hash. Nothing is imported or registered.
+fn verify_present(store: &HeldStore, object: &LocalObject, name: &str) -> Result<bool, BuildError> {
+    if store.entry(name).is_none() {
+        return Ok(false);
+    }
+    let digest = crate::output::nar_digest::<sha2::Sha256>(&store.path(name))?;
+    if super::nix32(&digest.into()) != object.nar_hash {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} in the system store does not have the input's NAR hash {}",
+                object.store_path, object.nar_hash
+            ),
+        )
+        .into());
+    }
+    Ok(true)
+}
+
+/// Copy `object` to its claimed path in the held store and check its NAR
+/// hash, releasing the claim on failure.
+fn copy_claimed(
+    system: &SystemStore,
+    store: &HeldStore,
+    object: &LocalObject,
+    name: &str,
+    claim: Claim,
+) -> Result<Claim, BuildError> {
+    // Write through the held store, the one the claim was taken in.
     let path = store.path(name);
     let copied = store
         .check(system)
@@ -355,7 +395,7 @@ fn claim_input(
             }
         });
     match copied {
-        Ok(()) => Ok(Some(claim)),
+        Ok(()) => Ok(claim),
         Err(error) => {
             claim.release()?;
             Err(error)

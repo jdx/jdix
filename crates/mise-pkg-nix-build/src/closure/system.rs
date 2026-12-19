@@ -31,8 +31,9 @@ pub(crate) fn publish(closure: Vec<LocalObject>) -> Result<Vec<LocalObject>, Bui
     publish_with(closure, SystemStore::open)
 }
 
-/// [publish] into a store this process opened already.
-#[cfg(target_os = "linux")]
+/// [publish] into a store this process opened already, for tests that put
+/// an input in the store first.
+#[cfg(all(target_os = "linux", test))]
 pub(crate) fn publish_into(
     closure: Vec<LocalObject>,
     store: &SystemStore,

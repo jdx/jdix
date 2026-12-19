@@ -33,7 +33,7 @@ pub use receipt::SubstitutionReceipt;
 #[cfg(target_os = "linux")]
 pub use replay::GoVendorPackage;
 pub use replay::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 pub(crate) use system::publish_into as publish_in_system_store;
 
 fn local_object(entry: mise_pkg_store::Installed) -> LocalObject {
