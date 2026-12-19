@@ -213,10 +213,16 @@ struct Line {
     text: Vec<u8>,
 }
 
-/// Split as pkg-config reads lines: a backslash before a newline continues
-/// the line, `#` starts a comment and `\#` is a literal `#`. Any other
-/// backslash is kept along with the next byte.
+/// Split as pkg-config reads lines: CR, LF, CRLF and LFCR each end a line,
+/// a backslash before one continues it, `#` starts a comment and `\#` is a
+/// literal `#`. Any other backslash is kept along with the next byte.
 fn logical_lines(contents: &[u8]) -> Vec<Line> {
+    // Consume the second byte of a CRLF or LFCR pair at `i`.
+    let pair = |i: usize, end: u8| match contents.get(i) {
+        Some(b'\n') if end == b'\r' => i + 1,
+        Some(b'\r') if end == b'\n' => i + 1,
+        _ => i,
+    };
     let mut lines = Vec::new();
     let mut i = 0;
     while i < contents.len() {
@@ -230,7 +236,7 @@ fn logical_lines(contents: &[u8]) -> Vec<Line> {
                 quoted = false;
                 match byte {
                     b'#' => text.push(b'#'),
-                    b'\n' => {}
+                    b'\r' | b'\n' => i = pair(i, byte),
                     _ => text.extend_from_slice(&[b'\\', byte]),
                 }
                 continue;
@@ -238,7 +244,10 @@ fn logical_lines(contents: &[u8]) -> Vec<Line> {
             match byte {
                 b'#' => comment = true,
                 b'\\' if !comment => quoted = true,
-                b'\n' => break,
+                b'\r' | b'\n' => {
+                    i = pair(i, byte);
+                    break;
+                }
                 _ if !comment => text.push(byte),
                 _ => {}
             }
@@ -362,6 +371,22 @@ mod tests {
             "Libs: -L/a   -la  -Wl,-rpath,/a\nLibs.private: -L/s -ls\n",
         );
         check("Libs: -L/a -l\\#x\n", "Libs: -L/a -l\\#x -Wl,-rpath,/a\n");
+    }
+
+    #[test]
+    fn reads_crlf_cr_and_lfcr_line_ends() {
+        check(
+            "libdir=/a\r\nLibs: -L${libdir} \\\r\n -la\r\nCflags: -I/i\r\n",
+            "libdir=/a\r\nLibs: -L${libdir}  -la -Wl,-rpath,/a\nCflags: -I/i\r\n",
+        );
+        check(
+            "Libs: -L/a\rCflags: -I/i\r",
+            "Libs: -L/a -Wl,-rpath,/a\nCflags: -I/i\r",
+        );
+        check(
+            "Libs: -L/a \\\n\r-la\n\rName: x\n",
+            "Libs: -L/a -la -Wl,-rpath,/a\nName: x\n",
+        );
     }
 
     #[test]
