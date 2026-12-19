@@ -1449,10 +1449,12 @@ def native_metrics(native, eval_seconds):
         cold = runs[0].get("seconds") if runs else None
         warm = runs[1].get("seconds") if len(runs) > 1 else None
         plan = runs[0].get("plan", {}) if runs else {}
+        planning = runs[0].get("plan_seconds") if runs else None
     else:
         cold, warm, plan = off.get("seconds"), (off.get("warm") or {}).get("seconds"), off.get("plan", {})
+        planning = off.get("plan_seconds")
     add = (lambda s: round(s + (eval_seconds or 0), 2) if s is not None else None)
-    return {"cold": add(cold), "warm": add(warm), "peak": off.get("peak_rss_mib"),
+    return {"cold": add(cold), "warm": add(warm), "planning": planning, "peak": off.get("peak_rss_mib"),
             "disk": sum(v for v in off.get("disk_mib", {}).values() if isinstance(v, int)) or None,
             "cached": plan.get("cached"), "builds": plan.get("builds"), "fetches": plan.get("fetches")}
 
@@ -1539,7 +1541,8 @@ def stage_report(ctx, ids, output, title, record=False):
         totals.update(p)
         projects.append((pid, fields, p, nmet, xmet, stops))
     lines = [f"# {title}", ""]
-    lines += report_header(ctx, totals, checks, len(ids), buckets)
+    timed = [(nm, xm) for *_, nm, xm in selection_rows if nm.get("cold") and xm.get("cold")]
+    lines += report_header(ctx, totals, checks, len(ids), buckets, timed)
     lines += ["", "## Failure buckets", "",
               "Each selection stops at its first failure. Ranked by selections, then projects. "
               "The example error is exact, from the first project listed.", "",
@@ -1611,7 +1614,7 @@ def stage_report(ctx, ids, output, title, record=False):
         sys.exit("regressed: " + "; ".join(problems))
 
 
-def report_header(ctx, totals, checks, projects, buckets):
+def report_header(ctx, totals, checks, projects, buckets, timed=()):
     host = checks.get("host", {})
     project_checks = checks.get("projects", {})
     unchanged = sum(1 for r in project_checks.values() if r.get("status") == "ok")
@@ -1635,6 +1638,7 @@ def report_header(ctx, totals, checks, projects, buckets):
         + (f"{t['audit_ok']} of {t['audited']} audited | network blocked by namespace |" if not darwin else
            "not audited: no strace on macOS | – |"),
         f"| Runs that executed a host Nix binary | {t['nix_execs']} | – |",
+        *timing_rows(timed),
         f"| Checkouts unchanged after every stage | {unchanged} of {len(project_checks)} | – |",
         f"| Host has `/nix` or `nix` on PATH | {'yes' if host.get('nix_dir') or host.get('nix_on_path') else 'no'}"
         f" | – |",
@@ -1645,6 +1649,29 @@ def report_header(ctx, totals, checks, projects, buckets):
         by_stage[bucket.split(":", 1)[0]] += len(hits)
     lines += [f"- {stage}: {count}" for stage, count in by_stage.most_common()]
     return lines
+
+
+def timing_rows(timed):
+    """Medians over the selections both sides realized: cold and warm
+    seconds, and the share of native cold time spent in the plan step,
+    which probes the cache and installs every substitute (reads, verifies
+    and unpacks its NAR) before any build starts."""
+    if not timed:
+        return []
+    def median(values):
+        values = sorted(v for v in values if v is not None)
+        return values[len(values) // 2] if values else None
+    native, nix = [n for n, _ in timed], [x for _, x in timed]
+    shares = [n["planning"] / n["cold"] for n in native if n.get("planning") and n.get("cold")]
+    share = median(shares)
+    return [
+        f"| Median cold seconds, over the {len(timed)} selections both realized | "
+        f"{fmt(median(n['cold'] for n in native))} | {fmt(median(x['cold'] for x in nix))} |",
+        f"| Median warm seconds, same selections | {fmt(median(n.get('warm') for n in native))} | "
+        f"{fmt(median(x.get('warm') for x in nix))} |",
+        f"| Median share of native cold time spent substituting (the plan step) | "
+        f"{'–' if share is None else f'{round(100 * share)}%'} | – |",
+    ]
 
 
 def write_details(ctx, selection_rows, ranked):
