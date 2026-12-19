@@ -94,6 +94,11 @@ pub struct StorePlan {
     /// by base name, are never mounted.
     pub(crate) kept: BTreeSet<String>,
     pub(crate) kept_closure: BTreeMap<String, LocalObject>,
+    /// The derivation asks for the system configuration service, see
+    /// [crate::derivation::configd_profile]. Read from the derivation, not
+    /// the builder environment, which `passAsFile` can move it out of.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) configd: bool,
 }
 
 /// One output of a successful build, still at its original store path
@@ -559,6 +564,10 @@ impl StorePlan {
             sandbox_paths,
             kept: BTreeSet::new(),
             kept_closure: BTreeMap::new(),
+            configd: drv
+                .env
+                .get("__sandboxProfile")
+                .is_some_and(|profile| crate::derivation::configd_profile(profile)),
         })
     }
 

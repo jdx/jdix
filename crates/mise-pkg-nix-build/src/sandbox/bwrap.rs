@@ -584,6 +584,7 @@ mod tests {
             sandbox_paths: vec![("/bin/sh".into(), "/private/objects/tool/bin/sh".into())],
             kept: Default::default(),
             kept_closure: Default::default(),
+            configd: false,
         }
     }
 

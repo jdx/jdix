@@ -64,6 +64,7 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
              #include <string.h>\n\
              #include <unistd.h>\n\
              #include <sys/stat.h>\n\
+             #include <servers/bootstrap.h>\n\
              int main(int argc, char **argv) {{\n\
                struct stat out, err;\n\
                if (argc == 3 && !strcmp(argv[1], \"-sleep\")) return sleep(atoi(argv[2]));\n\
@@ -71,6 +72,11 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  if (fork()) return 0;\n\
                  setsid();\n\
                  return sleep(atoi(argv[2]));\n\
+               }}\n\
+               if (argc == 2 && !strcmp(argv[1], \"-configd\")) {{\n\
+                 mach_port_t port;\n\
+                 return puts(bootstrap_look_up(bootstrap_port, \"com.apple.SystemConfiguration.configd\", &port)\n\
+                   == KERN_SUCCESS ? \"granted\" : \"denied\") < 0;\n\
                }}\n\
                if (argc == 2 && !strcmp(argv[1], \"-cwd\")) {{\n\
                  char cwd[1024];\n\
@@ -361,6 +367,48 @@ fn outputs_naming_the_canonical_store_directory_fail() {
     );
     // Nothing is left of the failed build.
     assert_eq!(builds.read_dir().unwrap().count(), 0);
+}
+
+/// The one sandbox profile that nixpkgs' Python packages add on Darwin
+/// grants the system configuration service, which every other build is
+/// denied. Any other profile is refused.
+#[test]
+fn the_configd_profile_grants_only_that_service() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let configd = "(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n";
+    let build_as = |profile: Option<&str>, as_file: bool| {
+        let mut doc = document("");
+        doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+        let drv = &mut doc["derivations"][MULTI];
+        drv["args"][2] = json!(r#""$probe/bin/probe" -configd > "$out"; : > "$dev""#);
+        if let Some(profile) = profile {
+            drv["env"]["__sandboxProfile"] = json!(profile);
+        }
+        if as_file {
+            drv["env"]["passAsFile"] = json!("selfPath __sandboxProfile");
+        }
+        let json = serde_json::to_vec(&doc).unwrap();
+        let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs)?;
+        let outputs = graph.execute_trusted(&mut BuildCache::default())?;
+        Ok::<_, BuildError>(fs::read_to_string(&outputs["out"].object.path).unwrap())
+    };
+    let build = |profile| build_as(profile, false);
+    assert_eq!(build(None).unwrap(), "denied\n");
+    assert_eq!(build(Some(configd)).unwrap(), "granted\n");
+    // `passAsFile` moves the value out of the builder's environment.
+    assert_eq!(build_as(Some(configd), true).unwrap(), "granted\n");
+    for other in [
+        "(allow network*)",
+        "(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n(allow network*)",
+    ] {
+        assert!(
+            matches!(build(Some(other)), Err(BuildError::Unsupported(key)) if key == "__sandboxProfile"),
+            "{other}"
+        );
+    }
 }
 
 #[test]

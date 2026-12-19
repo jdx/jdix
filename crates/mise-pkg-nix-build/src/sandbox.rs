@@ -185,7 +185,7 @@ impl BuildPlan {
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use seatbelt::tests::{shell as test_shell, signed_copy};
 #[cfg(target_os = "macos")]
-pub(crate) use seatbelt::{isolate_command, isolate_store_command};
+pub(crate) use seatbelt::{StoreGrants, isolate_command, isolate_store_command};
 
 #[cfg(test)]
 mod tests {
