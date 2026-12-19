@@ -47,10 +47,11 @@ done
 # would then skip variables, or all of them, and report an empty list.
 # They are unset here directly: a check in a subshell with its own
 # redirection passes when no descriptor is left for it. `unset -n` clears a
-# nameref itself rather than the variable it names; Bash before 4.3 has
-# neither.
+# nameref itself rather than the variable it names, and leaves an ordinary
+# variable for `unset -v`; Bash before 4.3 has no namerefs.
 if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
-    builtin unset -n mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
+    builtin unset -n mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value &&
+        builtin unset -v mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
 else
     builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
 fi || {
@@ -67,7 +68,11 @@ for mise_dev_name in \
     "${!w@}" "${!x@}" "${!y@}" "${!z@}" "${!_@}"; do
     # Bash 4.4 reports attributes directly. Older Bash, such as macOS's
     # /bin/bash, needs one declare per variable.
+    # A nameref is not in the environment, only what it names, and
+    # `${!name@a}` reports the attributes of the variable it names. `test`,
+    # not `[[`, because Bash 3.2 rejects `-R` while parsing.
     if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then
+        ! builtin test -R "$mise_dev_name" || continue
         mise_dev_attrs=${!mise_dev_name@a}
     else
         mise_dev_attrs=$(builtin declare -p "$mise_dev_name" 2>/dev/null)
@@ -77,7 +82,7 @@ for mise_dev_name in \
         mise_dev_attrs=${mise_dev_attrs#declare -}
         mise_dev_attrs=${mise_dev_attrs%% *}
     fi
-    [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aA]* ]] || continue
+    [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aAn]* ]] || continue
     builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || builtin exit 125
 "#
     };
@@ -519,6 +524,17 @@ mod tests {
         let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
         assert_eq!(env.variables["PLAIN"], "original");
         assert_eq!(env.variables["text"], "text");
+        // Setup's own declarations of the script's names are cleared, not
+        // only namerefs: an integer `mise_dev_attrs` would hide every
+        // variable's attributes.
+        let setup = format!("export X=one\ndeclare -ix mise_dev_attrs=1\n{CAPTURE}");
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        assert_eq!(env.variables["X"], "one");
+        // A nameref is not an exported variable of its own.
+        let setup = format!("export X=one\ndeclare -n R=X 2>/dev/null\n{CAPTURE}");
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        assert_eq!(env.variables["X"], "one");
+        assert!(!env.variables.contains_key("R"), "{env:?}");
     }
 
     #[test]
