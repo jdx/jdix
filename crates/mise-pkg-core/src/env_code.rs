@@ -117,6 +117,14 @@ pub const CODE_BEARING: &[&str] = &[
     "R_ENVIRON_USER",
     "R_PROFILE",
     "R_PROFILE_USER",
+    // R attaches its default packages from these libraries at startup.
+    "R_DEFAULT_PACKAGES",
+    "R_LIBS",
+    "R_LIBS_SITE",
+    "R_LIBS_USER",
+    // Emacs loads `site-start` from its load path before the user's init.
+    "EMACSLOADPATH",
+    "MONO_ENV_OPTIONS",
     "PHPRC",
     "PHP_INI_SCAN_DIR",
     "ERL_FLAGS",
@@ -132,6 +140,11 @@ pub const CODE_BEARING: &[&str] = &[
     "OPENSSL_ENGINES",
     "OPENSSL_MODULES",
     "GIO_EXTRA_MODULES",
+    "GDK_PIXBUF_MODULE_FILE",
+    "GDK_PIXBUF_MODULEDIR",
+    "GTK_IM_MODULE",
+    "GTK_IM_MODULE_FILE",
+    "GTK_EXE_PREFIX",
     "GIO_MODULE_DIR",
     "QT_PLUGIN_PATH",
     "QT_QPA_PLATFORM_PLUGIN_PATH",
@@ -161,6 +174,9 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
     "DOTNET_PROFILER",
     // `DOTNET_ROOT_X64` and the other per-architecture runtime roots.
     "DOTNET_ROOT_",
+    // .NET Framework profilers: `COR_ENABLE_PROFILING`, `COR_PROFILER`,
+    // `COR_PROFILER_PATH` and its per-architecture forms.
+    "COR_",
     // Vulkan layers and drivers, loaded into every Vulkan program.
     "VK_",
     // GStreamer plugin directories.
@@ -259,6 +275,14 @@ mod tests {
             "VK_ADD_LAYER_PATH",
             "VK_INSTANCE_LAYERS",
             "GST_PLUGIN_PATH_1_0",
+            "GDK_PIXBUF_MODULE_FILE",
+            "GTK_IM_MODULE_FILE",
+            "EMACSLOADPATH",
+            "R_LIBS_USER",
+            "R_DEFAULT_PACKAGES",
+            "MONO_ENV_OPTIONS",
+            "COR_PROFILER_PATH",
+            "COR_ENABLE_PROFILING",
             "GIT_SSH_COMMAND",
             "GIT_SEQUENCE_EDITOR",
             "GIT_DIR",
