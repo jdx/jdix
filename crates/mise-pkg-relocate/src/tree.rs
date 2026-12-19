@@ -138,7 +138,7 @@ impl CopyState {
                     .ok_or_else(|| invalid("expected a named Mach-O image"))?;
                 self.report.macho_files_signed += 1;
                 #[cfg(target_os = "macos")]
-                if binary::sign_in_place(&mut data) {
+                if binary::sign_in_place(input, &mut data)? {
                     existing.file(input, output, sealed_mode(executable), &data)?;
                     return Ok(Copied::file(executable, &data));
                 }
@@ -160,7 +160,7 @@ impl CopyState {
             let mode = if executable { 0o755 } else { 0o644 };
             // An image signed in place is written once, already signed.
             #[cfg(target_os = "macos")]
-            let signed = sign && binary::sign_in_place(&mut data);
+            let signed = sign && binary::sign_in_place(input, &mut data)?;
             #[cfg(not(target_os = "macos"))]
             let signed = false;
             let codesign = sign && !signed;
