@@ -678,7 +678,19 @@ mod tests {
         assert_eq!(env.variables["a"], "one");
         assert_eq!(env.variables["b"], "two");
         assert_eq!(env.variables["arr"], "three");
-        assert_eq!(env.variables["bare"], "four");
+        // Bash 3.2 gives `declare -x bare` an empty value, so there it is
+        // setup's own export and wins over the file.
+        let bare_is_set = std::process::Command::new("/bin/bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                "declare -x bare; [[ ${bare+set} ]]",
+            ])
+            .status()
+            .unwrap()
+            .success();
+        assert_eq!(env.variables["bare"], if bare_is_set { "" } else { "four" });
         assert_eq!(env.variables["ref"], "five");
     }
 
