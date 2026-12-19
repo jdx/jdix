@@ -92,7 +92,7 @@
 //! state path, missing, of another type or owner, or too long to name,
 //! holds no claims, as beside a private store that never had any.
 use super::{StoreLock, invalid, open_private, state_directory};
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -105,8 +105,9 @@ const CLAIMS: &str = "claims-v1";
 /// The content of a confirmed marker.
 const CONFIRMED: &[u8] = b"mise-pkg claim v1\n";
 /// How deep a removal descends before it moves a subtree up. Each level
-/// holds a descriptor while its subtree is removed.
-const MAX_DEPTH: usize = 128;
+/// holds a descriptor while its subtree is removed, so this bounds the
+/// descriptors a removal needs, well below a low limit such as 64.
+const MAX_DEPTH: usize = 16;
 
 fn errno(error: rustix::io::Errno) -> io::Error {
     io::Error::from(error)
@@ -605,6 +606,92 @@ impl Claim {
         drop(self.marker.take());
     }
 
+    /// Move whatever is at the claimed path to `to`, then finish the claim,
+    /// as a build does with its output. Under the exclusive store lock it
+    /// first checks that the claim still covers the path: the store, its
+    /// claims directory and this claim's marker are the ones it was taken
+    /// in. Otherwise something else may be at the path, so nothing is
+    /// moved and this fails with InvalidData.
+    ///
+    /// `to` must not exist, and must be on the store's file system: across
+    /// file systems this fails with CrossesDevices. On any failure before
+    /// the move the claim is kept, so the caller can still copy the output
+    /// out and then release it. After success the claim is finished, and
+    /// dropping it does nothing. Make sure nothing still writes at the path
+    /// first. This waits for installations into the store to finish, so
+    /// never call it while this process holds a lock on the same store.
+    pub fn move_out(&mut self, to: &Path) -> io::Result<()> {
+        let marker = self
+            .marker
+            .as_ref()
+            .ok_or_else(|| invalid("the claim was finished already"))?;
+        let store_lock = exclusive(&self.store, || Ok(()), true)?;
+        let c = c_name(self.name.as_bytes())?;
+        if !self.covers(&store_lock.0, &c, marker)? {
+            return Err(invalid(
+                "the claim no longer covers its path, so nothing was moved",
+            ));
+        }
+        let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot move a claimed output to {}", to.display()),
+            ));
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let parent = File::from(rustix::fs::open(parent, flags, Mode::empty()).map_err(errno)?);
+        rustix::fs::renameat_with(&store_lock.0, &c, &parent, name, RenameFlags::NOREPLACE)
+            .map_err(|error| {
+                io::Error::new(
+                    io::Error::from(error).kind(),
+                    format!(
+                        "cannot move {} to {}: {error}",
+                        self.path().display(),
+                        to.display()
+                    ),
+                )
+            })?;
+        parent.sync_all()?;
+        store_lock.0.sync_all()?;
+        // Unlocked once retired, or on an error, which leaves the confirmed
+        // marker for a sweep, over a name that is empty now.
+        let marker = StoreLock(self.marker.take().expect("checked above"));
+        retire(&marker.0, &self.claims, &c, true)
+    }
+
+    /// Whether the claim still covers its name, under the store lock
+    /// `store`: the locked store is the one the claim was taken in, the
+    /// claims directory's path still names the directory it was taken in,
+    /// and this claim's marker is still the one in place. All hold unless
+    /// the store or its state was torn down and set up again.
+    fn covers(&self, store: &File, c: &CStr, marker: &File) -> io::Result<bool> {
+        if identity(store)? != self.store_id {
+            return Ok(false);
+        }
+        // Publications look for claims at the claims directory's path.
+        let current = match claims_directory(&self.store)? {
+            Some(claims) => match claims.symlink_metadata() {
+                Ok(meta) => (meta.dev(), meta.ino()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            },
+            None => return Ok(false),
+        };
+        if identity(&self.claims)? != current {
+            return Ok(false);
+        }
+        match same_at(&self.claims, c, marker) {
+            Ok(same) => Ok(same),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn finish(&mut self, wait: bool) -> io::Result<()> {
         // Dropping the marker's lock unlocks it on every path below, for
         // every duplicate of its descriptor too.
@@ -614,31 +701,9 @@ impl Claim {
         let marker = StoreLock(marker);
         let store_lock = exclusive(&self.store, || Ok(()), wait)?;
         let c = c_name(self.name.as_bytes())?;
-        // Touch nothing unless the locked store is the one the claim was
-        // taken in, and this claim's marker is still the one in place. Both
-        // hold unless the store was torn down and set up again.
-        if identity(&store_lock.0)? != self.store_id {
+        // Touch nothing unless the claim still covers its name.
+        if !self.covers(&store_lock.0, &c, &marker.0)? {
             return Ok(());
-        }
-        // Publications look for claims at the claims directory's path, so
-        // a marker counts only while that path still names the directory
-        // the claim was taken in.
-        let current = match claims_directory(&self.store)? {
-            Some(claims) => match claims.symlink_metadata() {
-                Ok(meta) => (meta.dev(), meta.ino()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(error),
-            },
-            None => return Ok(()),
-        };
-        if identity(&self.claims)? != current {
-            return Ok(());
-        }
-        match same_at(&self.claims, &c, &marker.0) {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
         }
         remove_tree_at(&store_lock.0, &c)?;
         store_lock.0.sync_all()?;
