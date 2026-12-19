@@ -64,9 +64,15 @@ image=${MATRIX_IMAGE:-ubuntu:26.04}
 system=$(uname -m)-linux
 results=$work/results.tsv
 # Every environment runs this copy as `mise`, whatever MISE_BIN is called.
+# Copy it out first: MISE_BIN may be a previous run's WORK/bin/mise.
+staged=$work/.mise-staged
+rm -f "$staged"
+cp "$mise_bin" "$staged" || die "can't copy $mise_bin"
 rm -rf "${work:?}/bin"
 mkdir -m 755 "$work/bin"
-cp "$mise_bin" "$work/bin/mise"
+mv "$staged" "$work/bin/mise"
+chmod 755 "$work/bin/mise"
+mise_bin=$work/bin/mise
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -147,10 +153,16 @@ image_tag=mise-pkg-matrix-run:$run_id
 built_images=""
 image_engines=""
 created_volumes=""
+# Setup containers, removed before their volumes, which they would keep.
+created_containers=""
 
-# Remove this run's volumes and images on any exit. The base image stays.
+# Remove this run's containers, volumes and images on any exit. The base
+# image stays.
 cleanup() {
 	local item
+	for item in $created_containers; do
+		"${item%%/*}" rm -f "${item#*/}" >/dev/null 2>&1
+	done
 	for item in $created_volumes; do
 		"${item%%/*}" volume rm -f "${item#*/}" >/dev/null 2>&1
 	done
@@ -289,6 +301,7 @@ fill_volume() {
 	"$engine" volume create "$vol" >/dev/null || return 1
 	created_volumes+=" $engine/$vol"
 	cid=$("$engine" create -v "$vol:/lsm" "$image_tag" true) || return 1
+	created_containers+=" $engine/$cid"
 	for d in flake pkgs empty home root; do
 		if ! "$engine" cp -a "$dir/$d" "$cid:/lsm/$d" >/dev/null; then
 			"$engine" rm "$cid" >/dev/null 2>&1
@@ -297,7 +310,9 @@ fill_volume() {
 	done
 	"$engine" rm "$cid" >/dev/null || return 1
 	if [[ $env == docker-root ]]; then
-		docker run --rm -v "$vol:/lsm" "$image_tag" chown -R 0:0 /lsm || return 1
+		local chown=$vol-chown
+		created_containers+=" docker/$chown"
+		docker run --rm --name "$chown" -v "$vol:/lsm" "$image_tag" chown -R 0:0 /lsm || return 1
 	fi
 }
 
