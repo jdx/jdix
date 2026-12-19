@@ -91,6 +91,11 @@ enum Delimiter {
 
 impl Fast {
     fn parse(pattern: &str) -> Option<Self> {
+        // The regular expression parser refuses NUL anywhere, brackets
+        // included, and so does this path.
+        if pattern.contains('\0') {
+            return None;
+        }
         let (body, captured) = match pattern.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
             Some(body) => (body, true),
             None => (pattern, false),
@@ -148,9 +153,8 @@ impl Fast {
 fn atom(body: &str) -> Option<Class> {
     match body.as_bytes() {
         [b'\\', byte] if META.contains(byte) => Some(Class::literal(*byte)),
-        [byte]
-            if byte.is_ascii() && *byte != 0 && !META.contains(byte) && !b"]}".contains(byte) =>
-        {
+        // Outside brackets `]` and `}` are ordinary bytes.
+        [byte] if byte.is_ascii() && *byte != 0 && !META.contains(byte) => {
             Some(Class::literal(*byte))
         }
         [b'[', ..] => {

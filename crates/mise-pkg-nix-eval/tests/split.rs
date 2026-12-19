@@ -76,7 +76,16 @@ fn literal_delimiters_need_no_pattern_limit_or_search_table() {
         )),
         Ok(Value::Bool(true))
     );
-    for delimiter in ["-+", "(-+)", "\\\\.+", "[A-Z]", "[A-Z]+", "([[:upper:]]+)"] {
+    for delimiter in [
+        "-+",
+        "(-+)",
+        "\\\\.+",
+        "[A-Z]",
+        "[A-Z]+",
+        "([[:upper:]]+)",
+        "]+",
+        "(}+)",
+    ] {
         assert_eq!(
             evaluate(&format!(
                 r#"builtins.length (builtins.split "{delimiter}" "{subject}")"#
@@ -89,6 +98,7 @@ fn literal_delimiters_need_no_pattern_limit_or_search_table() {
         r#"builtins.split "(-+)" "a--b-" == ["a" ["--"] "b" ["-"] ""]"#,
         r#"builtins.split "x+" "axxxbx" == ["a" [] "b" [] ""]"#,
         r#"builtins.split "[,;]" "a,;b" == ["a" [] "" [] "b"]"#,
+        r#"builtins.split "(]+)" "a]]b}" == ["a" ["]]"] "b}"]"#,
         r#"builtins.split "([A-Z]+)" "aBCdE" == ["a" ["BC"] "d" ["E"] ""]"#,
     ] {
         assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
