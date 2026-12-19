@@ -116,6 +116,9 @@ fn lexical_directory_queries_match_paths() {
           (import (builtins.unsafeDiscardStringContext "${root}/ok"))
           (builtins.readFile (root + "/sub//n"))
           (builtins.readDir (root + "/sub/"))
+          (builtins.readDir (builtins.dirOf (toString ./sub/n)))
+          (builtins.attrNames (builtins.readDir (builtins.dirOf (toString (./. + "/sub/")))))
+          (builtins.readDir (builtins.dirOf (builtins.dirOf (toString ./sub/n))) ? sub)
         ];"#;
     let flake = FLAKE.replace(
         &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
@@ -128,7 +131,8 @@ fn lexical_directory_queries_match_paths() {
         concat!(
             r#"[{"n":"regular"},["absolute","alias","bad","flake.lock","flake.nix","ok","outside","plain.nix","sub"],"#,
             r#"{"body.nix":"regular","default.nix":"symlink","number.nix":"regular"},"#,
-            r#""regular","directory","symlink","symlink",{"n":"regular"},"proof\n",true,42,"proof\n",{"n":"regular"}]"#
+            r#""regular","directory","symlink","symlink",{"n":"regular"},"proof\n",true,42,"proof\n",{"n":"regular"},"#,
+            r#"{"n":"regular"},["absolute","alias","bad","flake.lock","flake.nix","ok","outside","plain.nix","sub"],true]"#
         )
     );
     assert!(result.sources.is_empty());
@@ -137,6 +141,9 @@ fn lexical_directory_queries_match_paths() {
         r#"builtins.readDir file"#,
         r#"builtins.readDir (root + "/outside")"#,
         r#"builtins.readFileType "${root}/alias/n""#,
+        // Above the tree is the store directory itself.
+        r#"builtins.readDir (builtins.dirOf (toString ./.))"#,
+        r#"builtins.readDir (builtins.dirOf (builtins.dirOf (toString ./sub)))"#,
     ] {
         let broken = flake.replace(r#"(builtins.readDir "${root}/sub")"#, &format!("({expr})"));
         assert!(evaluate(&broken).is_err(), "{expr}");

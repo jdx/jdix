@@ -473,6 +473,26 @@ impl<'a> Eval<'a> {
                             self.charge(128 + path.len())?;
                             return Ok(Head::LexicalPath(dir_of(path).into(), origin.clone()));
                         }
+                        // As for a path, a string from `toString` keeps its
+                        // read access in the parent directory. nix-filter
+                        // lists the parent of each path it is given.
+                        Head::String(plain) if plain.origin.is_some() => {
+                            self.charge(128 + plain.len())?;
+                            let mut parent = super::Plain::from(dir_of(&plain.text));
+                            parent.origin = plain.origin.clone();
+                            // Ascend within the tree until the origin is an
+                            // ancestor of the result. Above the root, drop it.
+                            while let Some(origin) = parent.origin.clone() {
+                                match self.lexical_source_path(&parent) {
+                                    Ok(_) => break,
+                                    Err(Error::Limit) => return Err(Error::Limit),
+                                    Err(_) => {
+                                        parent.origin = origin.archive_parent().map(Into::into)
+                                    }
+                                }
+                            }
+                            return Ok(Head::String(parent));
+                        }
                         _ => {}
                     }
                 }
