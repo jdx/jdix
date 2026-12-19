@@ -46,7 +46,8 @@ fn committed_prefix_preserves_unrelated_ages_and_rechecks_consumers() -> io::Res
         run(12, 1)?,
         Reclaimed {
             objects: 1,
-            nar_bytes: output.nar_size
+            nar_bytes: output.nar_size,
+            foreign: vec![],
         }
     );
     assert_eq!(

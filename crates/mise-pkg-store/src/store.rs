@@ -661,7 +661,7 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
 
 // Name the repair for an object that prefixes may have edited through a link.
 fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
-    if !shared || error.kind() == io::ErrorKind::NotFound {
+    if !shared || error.kind() != io::ErrorKind::InvalidData {
         return error;
     }
     io::Error::new(
@@ -673,6 +673,13 @@ fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
             path.display()
         ),
     )
+}
+
+// Whether another user owns this installed object's root. GC keeps such an
+// object and its closure without checking it further, and reports it.
+pub(crate) fn foreign_root(store: &Path, object: &Object) -> io::Result<bool> {
+    let path = store.join(&object.store_path[PREFIX.len()..]);
+    Ok(path.symlink_metadata()?.uid() != rustix::process::geteuid().as_raw())
 }
 
 // The cheap part of [verify_inventory_object]: an owned, sealed root with

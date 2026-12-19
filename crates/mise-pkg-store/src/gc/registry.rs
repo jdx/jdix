@@ -455,6 +455,16 @@ impl Observation<'_> {
         let registry = self.registry.store.join(DIRECTORY);
         for entry in inventory.entries {
             inventory::check_identity(&registry, entry.object)?;
+            // Another user's tree cannot be trusted or removed by this one.
+            // Keep it and what it references, rather than fail every pass.
+            if store::foreign_root(&self.registry.store, entry.object)? {
+                roots.push(Root {
+                    kind: RootKind::Foreign,
+                    store_path: &entry.object.store_path,
+                    nar_hash: &entry.object.nar_hash,
+                });
+                continue;
+            }
             store::check_inventory_root(&self.registry.store, entry.object)?;
         }
         // A recorded object that a prefix still links is in use, and
@@ -611,7 +621,9 @@ fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
     let tag = match kind {
         RootKind::Receipt => "receipt",
         RootKind::Pin => "pin",
-        RootKind::Linked => return Err(invalid("a linked object has no root record")),
+        RootKind::Linked | RootKind::Foreign => {
+            return Err(invalid("a found root has no root record"));
+        }
         RootKind::Lease => "lease",
     };
     let record = format!(

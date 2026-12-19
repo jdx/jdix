@@ -1,7 +1,7 @@
 //! Explicit reclamation under one exclusive activity lock. The same-parent
 //! rename commits a single removal. Never replay a list of intended removals.
 use super::{Client, Registry, Root, history, invalid, inventory, metadata, store, sync_directory};
-use crate::gc::Plan;
+use crate::gc::{Plan, Reason, RootKind};
 use journal::Journal;
 use rustix::fs::{RenameFlags, renameat_with};
 use std::collections::HashSet;
@@ -26,6 +26,19 @@ thread_local! {
 pub struct Reclaimed {
     pub objects: usize,
     pub nar_bytes: u64,
+    /// Installed objects another user owns, kept unchecked with their
+    /// dependencies. See [crate::gc::RootKind::Foreign].
+    pub foreign: Vec<String>,
+}
+
+fn foreign(plan: &Plan<'_>) -> Vec<String> {
+    let found = plan.objects.iter().filter(|decision| {
+        decision.reasons.iter().any(|reason| {
+            matches!(reason, Reason::Root(root)
+                if root.kind == RootKind::Foreign && root.store_path == decision.object.store_path)
+        })
+    });
+    found.map(|d| d.object.store_path.clone()).collect()
 }
 
 fn check_directory(directory: &File, path: &Path) -> io::Result<()> {
@@ -45,7 +58,9 @@ impl Registry {
     /// every installed tree, as [Self::observe] does. It hashes the full
     /// contents of only the batch it selects, before saving grace history
     /// or removing anything. Success is no integrity check of retained
-    /// trees: see [Self::objects].
+    /// trees: see [Self::objects]. An object whose root another user owns
+    /// is kept unchecked with its dependencies and listed in
+    /// [Reclaimed::foreign].
     /// No saved plan or caller-selected paths are accepted. Multi-object cycles
     /// and their dependencies are deferred. Signed proofs survive reclamation.
     ///
@@ -130,7 +145,10 @@ impl Registry {
             observation.verify_candidates(batch)
         };
         observation.with_plan(client, now, grace, &roots, verify, |mut plan| {
-            let mut result = Reclaimed::default();
+            let mut result = Reclaimed {
+                foreign: foreign(&plan),
+                ..Reclaimed::default()
+            };
             let mut batch = plan.candidate_order().ordered;
             batch.truncate(limit);
             if batch.is_empty() {
