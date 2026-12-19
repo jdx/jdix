@@ -42,6 +42,28 @@ impl DevShellPlan {
         self.invoke_relocated(scratch, argv, None, None)
     }
 
+    /// Run stdenv setup once over the reused inputs in `inputs`, as
+    /// [Self::run_reused_trusted] would before a command, and capture the
+    /// environment it leaves as data instead. The variables name the inputs
+    /// in `inputs`, which stay in place for later use on the host. See
+    /// [Self::run_reused_trusted] for the requirements on both directories
+    /// and [super::DevShellEnv] for what is kept.
+    pub fn capture_env_reused(
+        &self,
+        inputs: &Path,
+        scratch: &Path,
+    ) -> Result<super::DevShellEnv, BuildError> {
+        let output = self.launch_relocated(
+            super::capture::CAPTURE,
+            scratch,
+            &[] as &[&OsStr],
+            None,
+            Some(inputs),
+        )?;
+        let private = physical(scratch)?;
+        super::DevShellEnv::parse(output, self.hook.as_deref(), private)
+    }
+
     /// Like [Self::run_relocated_trusted], with a disposable writable copy
     /// of the selected project. Supply the exact [LargeSource] safe to
     /// expose to setup and the command, for example [crate::LocalFlake::source].
@@ -195,6 +217,18 @@ impl DevShellPlan {
         }) {
             return Err(Invalid("expected a development command name".into()));
         }
+        self.launch_relocated(super::EXEC, scratch, argv, snapshot, reuse)
+    }
+
+    /// Run setup, then the fixed `tail` script, over relocated inputs.
+    fn launch_relocated(
+        &self,
+        tail: &str,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: Option<Snapshot<'_>>,
+        reuse: Option<&Path>,
+    ) -> Result<Output, BuildError> {
         private_dir(scratch)?;
         if let Some(inputs) = reuse {
             private_dir(inputs)?;
@@ -277,6 +311,8 @@ impl DevShellPlan {
         command
             .env_clear()
             .args(&plan.args)
+            .arg(format!("{}{tail}", super::SETUP))
+            .arg("mise-develop")
             .arg(cwd)
             .arg(workspace)
             .args(argv);
