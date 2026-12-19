@@ -409,6 +409,27 @@ impl StorePlan {
         context: &Context<'_>,
         bindings: &BTreeMap<Input, String>,
     ) -> Result<Self, BuildError> {
+        Self::prepare_with(drv, identity, context, bindings, true)
+    }
+
+    /// [Self::prepare] for a development shell's root, which is never built,
+    /// so its output checks are never parsed or kept.
+    pub(super) fn prepare_unbuilt(
+        drv: &Derivation,
+        identity: &[u8],
+        context: &Context<'_>,
+        bindings: &BTreeMap<Input, String>,
+    ) -> Result<Self, BuildError> {
+        Self::prepare_with(drv, identity, context, bindings, false)
+    }
+
+    fn prepare_with(
+        drv: &Derivation,
+        identity: &[u8],
+        context: &Context<'_>,
+        bindings: &BTreeMap<Input, String>,
+        built: bool,
+    ) -> Result<Self, BuildError> {
         let outputs: BTreeMap<&str, &str> = drv
             .outputs
             .iter()
@@ -502,7 +523,11 @@ impl StorePlan {
         // Structured attributes reach the builder only through the two files.
         let mut build_files = Vec::new();
         let mut build_paths = BTreeSet::new();
-        let checks = drv.output_checks(&outputs)?;
+        let checks = if built {
+            drv.output_checks(&outputs)?
+        } else {
+            BTreeMap::new()
+        };
         match &drv.structured_attrs {
             Some(attrs) => {
                 // Like Nix, render first and rewrite the text, so keys

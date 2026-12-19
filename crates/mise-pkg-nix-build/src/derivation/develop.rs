@@ -144,7 +144,7 @@ impl DevShellPlan {
             pool: &pool,
             sandbox_paths: &sandbox_paths,
         };
-        let mut plan = StorePlan::prepare(&drv, b"dev-shell", &context, &bindings)?;
+        let mut plan = StorePlan::prepare_unbuilt(&drv, b"dev-shell", &context, &bindings)?;
         // Never let passAsFile turn the withheld hook into a readable
         // shellHookPath, or replace a required setup binding by a file.
         for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {

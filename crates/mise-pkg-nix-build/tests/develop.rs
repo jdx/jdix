@@ -126,10 +126,13 @@ fn shell_roots_may_restrict_the_outputs_they_never_build() {
         "allowedReferences",
         "allowedRequisites",
     ] {
-        let mut changed = original.clone();
-        changed.insert(key.into(), json!(tool));
-        closure.derivations.get_mut(&root).unwrap().json["env"] = json!(changed);
-        DevShellPlan::new(&closure, &objects).unwrap_or_else(|e| panic!("{key}: {e}"));
+        // Not even read: an entry no build would accept does not matter.
+        for value in [tool.as_str(), "not-a-store-path"] {
+            let mut changed = original.clone();
+            changed.insert(key.into(), json!(value));
+            closure.derivations.get_mut(&root).unwrap().json["env"] = json!(changed);
+            DevShellPlan::new(&closure, &objects).unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
     }
     for (key, value) in [
         ("__noChroot", "1"),
