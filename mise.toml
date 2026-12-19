@@ -2,10 +2,10 @@ min_version = "2026.12.0"
 
 [tools]
 bats = "1.14.0"
-# arbitre lints workflow scripts with the shellcheck on PATH. Pinned here, and
-# put first on PATH by the lint task, so CI and local runs use this one, not
-# the host's or an unconfigured shim. Lazy, so tasks that never lint, such as
-# the docs build, don't install it.
+# arbitre lints workflow scripts with shellcheck. Pinned here, and passed to
+# arbitre by path in the lint task, so CI and local runs use this one, not the
+# host's or an unconfigured shim. Lazy, so tasks that never lint, such as the
+# docs build, don't install it.
 shellcheck = { version = "0.11.0", lazy = true }
 cargo-deny = { version = "latest", lazy = true }
 # Built from crates.io: the GitHub releases have no arm64 builds.
@@ -76,8 +76,11 @@ run = [
   "cargo fmt --manifest-path fuzz/Cargo.toml --check",
   "cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings",
   "mise x cargo-deny -- cargo-deny --manifest-path fuzz/Cargo.toml --config deny.toml --workspace --locked check -D warnings bans licenses sources",
-  # The pinned shellcheck, first on PATH, whatever the host has.
-  "mise x shellcheck -- arbitre",
+  # The pinned shellcheck, by path: a host one earlier on PATH than mise's
+  # shims would win a lookup. Without the path, fail rather than pass an empty
+  # one, which turns shellcheck off.
+  "mise install -q shellcheck",
+  "sc=$(mise which shellcheck) && arbitre --shellcheck \"$sc\"",
   # Catch release packaging failures on PRs rather than mid-release. Local
   # runs may have uncommitted changes; the release itself stays strict.
   # Skip the build: until release-plz raises the versions, Cargo builds each
