@@ -18,7 +18,7 @@ pub struct DevShellLayer<'a> {
     /// Variables stdenv setup left, already filtered of sandbox-only ones.
     pub variables: &'a BTreeMap<String, String>,
     /// Variables a recorded shell hook added or changed. They override
-    /// [Self::variables].
+    /// [Self::variables], including the [PREPENDED] ones.
     pub hook_variables: Option<&'a BTreeMap<String, String>>,
     /// Entries a recorded shell hook prepended to `PATH`.
     pub hook_path_prepend: Option<&'a str>,
@@ -65,17 +65,33 @@ pub fn dev_shell_layer(
     if let Some(hook) = layer.hook_variables {
         values.extend(hook.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
+    let invalid = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid development shell {what}"),
+        )
+    };
+    for value in [layer.hook_path_prepend, layer.hook_path_remove]
+        .into_iter()
+        .flatten()
+    {
+        if value.contains('\0') {
+            return Err(invalid("PATH from its hook"));
+        }
+    }
     let mut overrides = BTreeMap::new();
     let mut dropped = Vec::new();
-    for (name, value) in values {
+    let report = |name: &str, dropped: &mut Vec<String>| {
+        if !dropped.iter().any(|seen| seen == name) {
+            dropped.push(name.to_owned());
+        }
+    };
+    for (&name, &value) in &values {
         if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid development shell variable {name:?}"),
-            ));
+            return Err(invalid(&format!("variable {name:?}")));
         }
         if !allowed(name) {
-            dropped.push(name.to_owned());
+            report(name, &mut dropped);
             continue;
         }
         if PREPENDED.contains(&name) {
@@ -83,34 +99,38 @@ pub fn dev_shell_layer(
         }
         overrides.insert(OsString::from(name), OsString::from(value));
     }
+    let split = |value: Option<&str>| -> Vec<PathBuf> {
+        value
+            .map(|value| env::split_paths(OsStr::new(value)).collect())
+            .unwrap_or_default()
+    };
     for name in PREPENDED {
-        let hook = (name == "PATH")
-            .then_some(layer.hook_path_prepend)
-            .flatten();
-        let shell = layer.variables.get(name).map(String::as_str);
-        if (hook.is_none() && shell.is_none()) || !allowed(name) {
+        let is_path = name == "PATH";
+        let hook = split(is_path.then_some(layer.hook_path_prepend).flatten());
+        let removed = split(is_path.then_some(layer.hook_path_remove).flatten());
+        // A recorded hook's value of the variable itself replaces setup's.
+        let shell = values.get(name).copied();
+        // The inherited spelling, which Windows may write as `Path`.
+        let inherited_entry = inherited.iter().find(|(key, _)| same_name(key, name));
+        let theirs: Vec<PathBuf> = inherited_entry
+            .map(|(_, value)| env::split_paths(value).collect())
+            .unwrap_or_default();
+        // Removing an inherited entry is not replayed.
+        if removed.iter().any(|entry| theirs.contains(entry)) {
+            report(name, &mut dropped);
+        }
+        if hook.is_empty() && shell.is_none() {
             continue;
         }
-        let removed: Vec<PathBuf> = (name == "PATH")
-            .then_some(layer.hook_path_remove)
-            .flatten()
-            .map(|value| env::split_paths(OsStr::new(value)).collect())
-            .unwrap_or_default();
-        let shell: Vec<PathBuf> = shell
-            .map(|value| env::split_paths(OsStr::new(value)).collect())
-            .unwrap_or_default();
-        if removed.iter().any(|entry| !shell.contains(entry)) {
-            dropped.push(name.to_owned());
+        if !allowed(name) {
+            report(name, &mut dropped);
+            continue;
         }
-        let ours = hook
-            .map(|value| env::split_paths(OsStr::new(value)).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(shell.into_iter().filter(|entry| !removed.contains(entry)));
-        let theirs = inherited
-            .get(OsStr::new(name))
-            .into_iter()
-            .flat_map(|value| env::split_paths(value).collect::<Vec<_>>());
+        let ours = hook.into_iter().chain(
+            split(shell)
+                .into_iter()
+                .filter(|entry| !removed.contains(entry)),
+        );
         let mut seen = HashSet::new();
         let paths: Vec<PathBuf> = ours
             .chain(theirs)
@@ -118,12 +138,24 @@ pub fn dev_shell_layer(
             .collect();
         let value = env::join_paths(paths)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, format!("{name}: {err}")))?;
-        overrides.insert(OsString::from(name), value);
+        let key = inherited_entry.map_or_else(|| OsString::from(name), |(key, _)| key.clone());
+        overrides.insert(key, value);
     }
     Ok(DevShellOverrides {
         variables: overrides,
         dropped,
     })
+}
+
+/// Whether an environment key names `name`: exactly, or on Windows in any
+/// case, as Windows itself compares them.
+fn same_name(key: &OsStr, name: &str) -> bool {
+    if cfg!(windows) {
+        key.to_str()
+            .is_some_and(|key| key.eq_ignore_ascii_case(name))
+    } else {
+        key == name
+    }
 }
 
 // The expected values use Unix list separators.
@@ -253,6 +285,68 @@ mod tests {
             "/ds/bin:/s/bash/bin:/usr/bin:/bin"
         );
         assert_eq!(inherited_removal.dropped, ["PATH"]);
+    }
+
+    #[test]
+    fn a_hooks_own_search_path_value_replaces_setups() {
+        let variables = map(&[("XDG_DATA_DIRS", "/setup/share")]);
+        let hook = map(&[("XDG_DATA_DIRS", "/hook/share")]);
+        let layer = DevShellLayer {
+            variables: &variables,
+            hook_variables: Some(&hook),
+            hook_path_prepend: None,
+            hook_path_remove: None,
+            policy: None,
+        };
+        let overrides = dev_shell_layer(layer, &os(&[("XDG_DATA_DIRS", "/usr/share")])).unwrap();
+        assert_eq!(
+            overrides.variables[OsStr::new("XDG_DATA_DIRS")],
+            "/hook/share:/usr/share"
+        );
+    }
+
+    #[test]
+    fn hook_path_changes_are_checked_and_reported() {
+        let empty = BTreeMap::new();
+        let layer = |prepend, remove, policy| DevShellLayer {
+            variables: &empty,
+            hook_variables: None,
+            hook_path_prepend: prepend,
+            hook_path_remove: remove,
+            policy,
+        };
+        let inherited = os(&[("PATH", "/shared:/bin")]);
+        // NUL never reaches the result.
+        assert!(dev_shell_layer(layer(Some("/hook\0/bin"), None, None), &inherited).is_err());
+        assert!(dev_shell_layer(layer(None, Some("/a\0"), None), &inherited).is_err());
+        // A policy that refuses PATH reports a hook-only prepend.
+        let refused = dev_shell_layer(
+            layer(
+                Some("/hook/bin"),
+                None,
+                Some(mise_pkg_core::EnvPolicy::Allowlist(&[])),
+            ),
+            &inherited,
+        )
+        .unwrap();
+        assert!(refused.variables.is_empty());
+        assert_eq!(refused.dropped, ["PATH"]);
+        // Removing an inherited entry is reported even with nothing to
+        // prepend; removing an entry nobody has is not.
+        let removal = dev_shell_layer(layer(None, Some("/bin"), None), &inherited).unwrap();
+        assert!(removal.variables.is_empty());
+        assert_eq!(removal.dropped, ["PATH"]);
+        let absent = dev_shell_layer(layer(Some("/h"), Some("/absent"), None), &inherited).unwrap();
+        assert!(absent.dropped.is_empty());
+        // An entry both the shell and the inherited PATH have stays inherited.
+        let variables = map(&[("PATH", "/shared:/s/bin")]);
+        let shared = DevShellLayer {
+            variables: &variables,
+            ..layer(None, Some("/shared"), None)
+        };
+        let shared = dev_shell_layer(shared, &inherited).unwrap();
+        assert_eq!(shared.variables[OsStr::new("PATH")], "/s/bin:/shared:/bin");
+        assert_eq!(shared.dropped, ["PATH"]);
     }
 
     #[test]

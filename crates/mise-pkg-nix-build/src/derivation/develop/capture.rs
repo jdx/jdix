@@ -10,7 +10,13 @@ use std::process::Output;
 /// List every exported scalar variable on stdout as `E<name>\0<value>\0`
 /// records, using only Bash builtins. Bash values cannot contain NUL. Names
 /// start with a letter or underscore, so these 53 prefixes enumerate them
-/// all without `eval`.
+/// all without `eval`. Names starting with [RESERVED] are the scripts' own
+/// and are dropped when parsed.
+///
+/// A `passAsFile` attribute `name` reaches setup as `namePath`, a file in
+/// the private build directory. The list also has the file's contents as
+/// `name`, unless setup exported that name itself, and `namePath` is
+/// dropped like every other private path.
 macro_rules! list_exports {
     () => {
         r#"
@@ -33,8 +39,15 @@ for mise_dev_name in \
     fi
     [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aA]* ]] || continue
     builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || builtin exit 125
+    if [[ $mise_dev_name == ?*Path && -n ${NIX_BUILD_TOP-} &&
+        ${!mise_dev_name} == "$NIX_BUILD_TOP"/.attr-* && -f ${!mise_dev_name} ]]; then
+        mise_dev_attrs=${mise_dev_name%Path}
+        [[ -z ${!mise_dev_attrs+set} ]] || continue
+        IFS= builtin read -r -d '' mise_dev_value < "${!mise_dev_name}"
+        builtin printf 'E%s\0%s\0' "$mise_dev_attrs" "$mise_dev_value" || builtin exit 125
+    fi
 done
-builtin unset mise_dev_name mise_dev_attrs
+builtin unset mise_dev_name mise_dev_attrs mise_dev_value
 "#
     };
 }
@@ -79,6 +92,10 @@ pub(super) const SANDBOX_ONLY: [&str; 21] = [
     "outputs",
     "builder",
 ];
+
+/// The prefix of the capture and launcher scripts' own variables. A captured
+/// variable with this prefix may hold the script's value, so it is dropped.
+pub(super) const RESERVED: &str = "mise_dev_";
 
 /// stdenv points TLS at a file that does not exist, so a pure build cannot
 /// reach the network by accident. That must not leak into a host shell.
@@ -185,11 +202,14 @@ impl DevShellEnv {
         let mut dropped = Vec::new();
         for (name, value) in records {
             let sandbox_only = SANDBOX_ONLY.contains(&name.as_str())
+                || name.starts_with(RESERVED)
                 || (matches!(name.as_str(), "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE")
                     && value == NO_CERT_FILE)
                 || mentions(&value, private);
             if sandbox_only {
-                dropped.push(name);
+                if !dropped.contains(&name) {
+                    dropped.push(name);
+                }
             } else {
                 variables.insert(name, value);
             }
@@ -250,15 +270,17 @@ pub(super) fn records(stdout: &[u8]) -> Result<Records, BuildError> {
 }
 
 /// Whether a value names `private` as a path, alone or in a list. Tokens
-/// are split on list and flag separators, and a leading compiler flag such
-/// as `-I` before an absolute path is ignored.
+/// are split on list and flag separators, quotes around them are ignored,
+/// and so is a leading compiler flag such as `-I` before an absolute path.
 fn mentions(value: &str, private: &str) -> bool {
+    let unquote = |token: &str| token.trim_matches(['"', '\'']).to_owned();
     value
         .split([':', ';', ',', '=', ' ', '\t', '\n'])
         .map(|token| {
+            let token = unquote(token);
             let flag = token
                 .strip_prefix('-')
-                .map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_alphabetic()));
+                .map(|rest| unquote(rest.trim_start_matches(|c: char| c.is_ascii_alphabetic())));
             match flag {
                 Some(path) if path.starts_with('/') => path,
                 _ => token,
@@ -328,6 +350,8 @@ mod tests {
             "-L/build/lib",
             "-isystem /build/include",
             "--prefix=/build/out",
+            "--prefix=\"/build/out\"",
+            "'/build/x' -I'/build/include'",
         ] {
             assert!(mentions(value, "/build"), "{value}");
         }
@@ -337,6 +361,8 @@ mod tests {
             "/build-x",
             "relative/build",
             "-I/nix/store/x/build",
+            "--prefix=\"/builder\"",
+            "'/build-x'",
         ] {
             assert!(!mentions(value, "/build"), "{value}");
         }
@@ -344,6 +370,32 @@ mod tests {
             "/private/tmp/m/.dabcd/b/work/out",
             "/private/tmp/m/.dabcd"
         ));
+    }
+
+    #[test]
+    fn the_script_lists_pass_as_file_contents_and_drops_its_own_names() {
+        let top = tempfile::tempdir().unwrap();
+        let top_str = top.path().to_str().unwrap();
+        std::fs::write(top.path().join(".attr-0"), "a b\nc\n").unwrap();
+        std::fs::write(top.path().join(".attr-1"), "unused").unwrap();
+        let setup = format!(
+            "export NIX_BUILD_TOP={top_str} textPath={top_str}/.attr-0 \
+             keptPath={top_str}/.attr-1 kept=own mise_dev_name=theirs \
+             mise_dev_attrs=theirs PLAIN=1\n{CAPTURE}"
+        );
+        let output = std::process::Command::new("/bin/bash")
+            .args(["--noprofile", "--norc", "-c", &setup])
+            .env_clear()
+            .output()
+            .unwrap();
+        let env = DevShellEnv::parse(output, None, top_str).unwrap();
+        assert_eq!(env.variables["text"], "a b\nc\n");
+        assert_eq!(env.variables["kept"], "own");
+        assert_eq!(env.variables["PLAIN"], "1");
+        for name in ["textPath", "keptPath", "mise_dev_name", "mise_dev_attrs"] {
+            assert!(env.dropped.contains(&name.to_owned()), "{name}");
+            assert!(!env.variables.contains_key(name), "{name}");
+        }
     }
 
     #[test]
