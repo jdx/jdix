@@ -38,10 +38,19 @@ field() {
 if [[ $1 == pr && $2 == create ]]; then
   [[ ${FAIL_STEP:-} != pr ]] || exit 1
   shift 2
+  body=-
+  for ((i = 1; i < $#; i++)); do
+    if [[ ${!i} == --body-file ]]; then j=$((i + 1)); body=${!j}; fi
+  done
   while [[ $1 != --head ]]; do shift; done
   git show-ref --verify --quiet "refs/heads/$2"
-  cat > "$RUNNER_TEMP/body"
+  if [[ $body == - ]]; then cat > "$RUNNER_TEMP/body"; else cp "$body" "$RUNNER_TEMP/body"; fi
   printf '%s\n' "$2" > "$RUNNER_TEMP/open-pr"
+  echo https://github.com/jdx/mise-pkg/pull/2
+  exit 0
+fi
+if [[ $1 == pr && $2 == close ]]; then
+  printf '%s\n' "$3" > "$RUNNER_TEMP/closed"
   exit 0
 fi
 
@@ -56,7 +65,11 @@ endpoint=${1#repos/jdx/mise-pkg/}
 shift
 case "$method $endpoint" in
   'GET pulls')
-    [[ ! -f "$RUNNER_TEMP/open-pr" ]] || echo 1
+    # A racing proposal from the other workflow appears after this one is created.
+    if [[ -f "$RUNNER_TEMP/open-pr" ]]; then
+      [[ ! -f "$RUNNER_TEMP/racer" ]] || cat "$RUNNER_TEMP/racer"
+      echo 2
+    fi
     ;;
   'GET git/ref/heads/main') git rev-parse refs/heads/main ;;
   'POST git/trees')
@@ -108,7 +121,37 @@ proposal_ref() {
   [ "$(cat "$RUNNER_TEMP/commits")" = commit ]
 
   run -0 "${propose[@]}"
-  [ "$output" = 'An index refresh is already open.' ]
+  [ "$output" = 'A catalog proposal is already open: #2' ]
+
+  run -0 "${propose[@]}" --open
+  [ "$output" = 2 ]
+  [ ! -f "$RUNNER_TEMP/closed" ]
+}
+
+@test "a proposal that lost a race with the other workflow closes itself" {
+  echo 1 > "$RUNNER_TEMP/racer"
+  run -0 "${propose[@]}"
+  [ "$(cat "$RUNNER_TEMP/closed")" = 2 ]
+  [[ $output == *'Closed #2 in favor of #1.'* ]]
+
+  rm "$RUNNER_TEMP/closed" "$RUNNER_TEMP/open-pr"
+  echo 3 > "$RUNNER_TEMP/racer"
+  printf '{"sha256":"3333333333333333333333333333333333333333333333333333333333333333"}\n' > "$RUNNER_TEMP/candidate/review.json"
+  run -0 "${propose[@]}"
+  [ ! -f "$RUNNER_TEMP/closed" ]
+}
+
+@test "a new-tool proposal uses its own prefix, title and body" {
+  printf 'Adds **1 tools**\n' > "$RUNNER_TEMP/new-body.md"
+  run -0 env PROPOSAL_PREFIX=codex/nix-catalog-new PROPOSAL_TITLE='feat(catalog): new tools' \
+    PROPOSAL_BODY="$RUNNER_TEMP/new-body.md" "${propose[@]}"
+  branch=$(cat "$RUNNER_TEMP/open-pr")
+  [[ $branch == codex/nix-catalog-new-$GITHUB_SHA-* ]]
+  cmp "$RUNNER_TEMP/new-body.md" "$RUNNER_TEMP/body"
+  [ -z "$(proposal_ref)" ]
+
+  run -1 env PROPOSAL_PREFIX=feature/x "${propose[@]}"
+  [[ $output == *'unexpected proposal prefix'* ]]
 }
 
 @test "a changed candidate can be proposed after a failed PR request" {
