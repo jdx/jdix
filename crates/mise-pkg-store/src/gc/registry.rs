@@ -455,15 +455,38 @@ impl Observation<'_> {
         let registry = self.registry.store.join(DIRECTORY);
         for entry in inventory.entries {
             inventory::check_identity(&registry, entry.object)?;
-            store::check_inventory_root(&self.registry.store, entry.object)?;
+            // Ownership decides before damage. Another user's tree, or one
+            // that hides its contents, cannot be trusted or removed by this
+            // one. Keep it and what it references rather than fail every
+            // pass. Only a tree wholly this user's fails as damaged. A root
+            // that passes is not walked here: nothing retained is checked
+            // further, and every candidate is walked below.
+            if let Err(error) = store::check_inventory_root(&self.registry.store, entry.object) {
+                let kind = owner_root(&self.registry.store, entry.object)?.ok_or(error)?;
+                roots.push(Root {
+                    kind,
+                    store_path: &entry.object.store_path,
+                    nar_hash: &entry.object.nar_hash,
+                });
+            }
         }
         // A recorded object that a prefix still links is in use, and
         // removing it would free nothing. Only objects nothing else retains
         // are walked, by metadata alone. An unrecorded extra link fails
         // closed wherever a tree is checked.
+        // Likewise a candidate not wholly this user's is kept and reported
+        // rather than failing the pass when it is hashed.
         let provisional = decide(graph.clone(), &roots, now, 0).map_err(invalid)?;
         for decision in provisional.objects.iter().filter(|d| d.is_candidate()) {
             let object = decision.object;
+            if let Some(kind) = owner_root(&self.registry.store, object)? {
+                roots.push(Root {
+                    kind,
+                    store_path: &object.store_path,
+                    nar_hash: &object.nar_hash,
+                });
+                continue;
+            }
             if links::recorded(&self.registry.store, object)?
                 && links::has_extra_links(&self.registry.store, object)?
             {
@@ -611,7 +634,9 @@ fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
     let tag = match kind {
         RootKind::Receipt => "receipt",
         RootKind::Pin => "pin",
-        RootKind::Linked => return Err(invalid("a linked object has no root record")),
+        RootKind::Linked | RootKind::Foreign | RootKind::Unverifiable => {
+            return Err(invalid("a found root has no root record"));
+        }
         RootKind::Lease => "lease",
     };
     let record = format!(
@@ -661,4 +686,14 @@ fn read_private_record(path: &Path, limit: u64) -> io::Result<(File, String)> {
         return Err(invalid("oversized registry record"));
     }
     Ok((file, text))
+}
+
+// The root that keeps an installed object this user does not wholly own,
+// decided by the owner walk alone.
+fn owner_root(store: &Path, object: &Object) -> io::Result<Option<RootKind>> {
+    Ok(match store::ownership(store, object, false)? {
+        store::Ownership::Own => None,
+        store::Ownership::Foreign(_) => Some(RootKind::Foreign),
+        store::Ownership::Unverifiable(_) => Some(RootKind::Unverifiable),
+    })
 }
