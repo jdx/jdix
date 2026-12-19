@@ -235,7 +235,8 @@ as `--fetch` does instead of importing from derivations). Then copy
 `cohort.tsv`, `git/`, `nars/` and `scoreboard-aarch64-darwin/` to the Mac
 and run `compare --recorded-nix`, `native`, `check` and `report` there with
 `--system aarch64-darwin`. Shells use `develop` there, which stages from
-the cache only, and there is no Nix side or strace audit.
+the cache only, and there is no Nix side or strace audit. The Nix
+evaluation times in a Darwin report were measured on the Linux host.
 
 ## Other systems and macOS
 

@@ -1,0 +1,473 @@
+# What a developer would run in each cohort project, for scoreboard.py.
+# Drafted by `scoreboard.py select` from the outputs official Nix lists on
+# x86_64-linux, then reviewed. kind: package (nix build), shell (nix
+# develop) or app (nix run). fragment: the attribute after `#`, `-` for
+# none. smoke: a package's or app's program arguments, or a shell's
+# `bash -c` script (`-`: build only, or `echo dev-shell-ok` for a shell).
+# realize: y to build and run it on both sides, n to compare only.
+# id	kind	fragment	smoke	realize	note
+02	package	-	--version	y	packages
+02	shell	-	treefmt --version	y	devShells
+02	package	bats-assert	--version	n	
+02	package	bats-support	--version	n	
+02	package	direnv-stdlib	--version	n	
+03	package	-	--version	y	packages
+03	shell	-	cargo --version	y	packages
+03	package	coc-nil	--version	n	
+03	package	nil	--version	n	
+04	package	-	--version	y	packages
+04	shell	-	zig version	y	packages
+04	package	zls	--version	n	
+05	package	-	--version	y	packages
+05	shell	-	ghc --version	y	devShells
+05	package	cachix	--version	n	
+05	package	ci	--version	n	
+05	package	release	--version	n	
+07	package	-	--version	y	packages
+07	shell	-	cargo --version	y	devShells
+07	package	helix	--version	n	
+08	shell	-	uv --version	y	devShells
+08	shell	nix	uv --version	n	
+08	package	doc	--version	y	
+08	package	uv-bin	--version	n	
+09	package	-	--version	y	packages
+09	shell	-	-	y	devShells
+10	shell	-	-	y	devShells
+11	package	-	--version	y	packages
+11	shell	-	python3 --version	y	devShells
+11	shell	llvm	python3 --version	n	
+11	shell	nvim	nixfmt --version	n	
+11	shell	vscodium	nixfmt --version	n	
+11	package	nixd	--version	n	
+11	package	nixf	--version	n	
+11	package	nixt	--version	n	
+12	package	-	--version	y	packages
+12	shell	-	zig version	y	devShells
+12	shell	fuzz	zig version	n	
+12	package	deps	--version	n	
+12	package	ghostty	--version	n	
+12	package	ghostty-debug	--version	n	
+12	app	wayland-cinnamon	--version	n	
+12	app	wayland-gnome	--version	n	
+13	shell	-	-	y	devShells
+13	shell	ci	-	n	
+13	shell	deadnix	-	n	
+13	shell	zizmor	-	n	
+13	package	book	--version	y	
+13	package	crane-utils	--version	n	
+14	package	-	--version	y	packages
+14	shell	-	git --version	y	devShells
+14	package	action-validator	--version	n	
+14	package	actionlint	--version	n	
+14	package	air	--version	n	
+15	package	-	--version	y	packages
+15	app	-	--version	y	apps
+15	shell	-	python3 --version	y	devShells
+15	package	poetry2nix	--version	n	
+15	app	poetry	--version	n	
+15	app	poetry2nix	--version	n	
+16	package	-	--version	y	packages
+16	shell	-	cargo --version	y	devShells
+16	package	jujutsu	--version	n	
+17	package	-	--version	y	packages
+17	shell	-	ghc --version	y	devShells
+17	package	generateReplayFiles	--version	n	
+18	package	-	--version	y	packages
+18	shell	-	go version	y	devShells
+18	package	cross-build	--version	n	
+18	package	lint	--version	n	
+18	package	sops-import-keys-hook	--version	n	
+18	app	unit-tests	--version	n	
+18	app	update-dev-private-narHash	--version	n	
+19	package	-	--version	y	packages
+19	shell	-	-	y	devShells
+19	package	bench	--version	n	
+19	package	docs	--version	n	
+20	package	-	--version	y	packages
+20	shell	-	python3 --version	y	devShells
+20	package	hyprland	--version	n	
+20	package	hyprland-cross	--version	n	
+20	package	hyprland-debug	--version	n	
+21	package	-	--version	y	packages
+21	shell	-	ghc --version	y	devShells
+21	package	nixfmt	--version	n	
+21	package	nixfmt-static	--version	n	
+22	package	-	--version	y	packages
+22	shell	-	-	y	packages
+22	package	crate2nix	--version	n	
+22	package	devenv	--version	n	
+22	package	devenv-image	--version	n	
+23	shell	-	-	y	devShells
+23	package	docs	--version	y	
+23	package	generate-all-maintainers	--version	n	
+23	package	lib-docs	--version	n	
+23	app	docs	--version	n	
+24	package	-	--version	y	packages
+24	shell	-	gcc --version	y	packages
+24	package	rust	--version	n	
+24	package	rust-beta	--version	n	
+24	package	rust-beta_2025-01-04	--version	n	
+25	shell	-	ghc --version	y	devShells
+25	shell	debug-shell-ghc914	ghc --version	n	
+25	shell	shell-ghc910	ghc --version	n	
+25	shell	shell-ghc912	ghc --version	n	
+25	package	docs	--version	y	
+26	package	-	--version	y	packages
+26	shell	-	treefmt --version	y	devShells
+26	package	create-release	--version	n	
+26	package	disko	--version	n	
+26	package	disko-doc	--version	n	
+27	package	readme	--version	y	
+27	package	tests	--version	n	
+28	package	-	--version	y	packages
+28	shell	-	cargo --version	y	packages
+28	package	beta	--version	n	
+28	package	beta.cargo	--version	n	
+28	package	beta.clippy	--version	n	
+29	package	-	--version	y	packages
+29	shell	-	cargo --version	y	devShells
+29	shell	corgi	cargo --version	n	
+29	package	debug	--version	n	
+30	package	-	--version	y	packages
+30	shell	-	cargo --version	y	devShells
+30	package	yazi	--version	n	
+30	package	yazi-unwrapped	--version	n	
+31	package	-	--version	y	packages
+31	shell	-	just --version	y	devShells
+31	package	check	--version	n	
+31	package	clippy	--version	n	
+31	package	test	--version	n	
+32	package	-	--version	y	packages
+32	shell	-	-	y	devShells
+32	package	atuin	--version	n	
+33	package	-	--version	y	packages
+33	shell	-	cargo --version	y	devShells
+33	shell	full	cargo --version	n	
+33	shell	latest	cargo --version	n	
+33	package	dev	--version	n	
+33	package	full	--version	n	
+33	package	nu_plugin_formats	--version	n	
+34	package	-	--version	y	packages
+34	shell	-	cargo --version	y	devShells
+34	package	dioxus-cli	--version	n	
+35	package	-	--version	y	packages
+35	app	-	--version	y	apps
+35	shell	-	cargo --version	y	devShells
+35	shell	ci	cargo --version	n	
+36	package	-	--version	y	packages
+36	app	-	--version	y	apps
+36	shell	-	cargo --version	y	devShells
+36	package	benchmarks	--version	n	
+36	package	cargoArtifacts	--version	n	
+36	package	cargoArtifactsDeps	--version	n	
+37	package	-	--version	y	packages
+37	shell	-	cargo --version	y	devShells
+37	shell	debug-shell	cargo --version	n	
+37	shell	minimal	cargo --version	n	
+37	package	audit	--version	n	
+37	package	benchmark	--version	n	
+37	package	client-app	--version	n	
+38	package	-	--version	y	packages
+38	shell	-	cargo --version	y	devShell
+38	package	git-cliff	--version	n	
+38	package	git-cliff-debug	--version	n	
+39	package	-	--version	y	packages
+39	shell	-	cargo --version	y	devShells
+40	package	-	--version	y	packages
+40	shell	-	cargo --version	y	devShells
+40	package	niri	--version	n	
+40	package	niri-debug	--version	n	
+41	package	-	--version	y	packages
+41	app	-	--version	y	apps
+41	shell	-	cargo --version	y	devShells
+41	package	comma	--version	n	
+42	package	-	--version	y	packages
+42	shell	-	meson --version	y	devShells
+42	shell	crate2nix	meson --version	n	
+42	package	crate2nix-flox	--version	n	
+42	package	crate2nix-flox-activations	--version	n	
+42	package	crate2nix-nef-lock-catalog	--version	n	
+43	package	-	--version	y	packages
+43	shell	-	nixfmt --version	y	devShells
+43	package	flake-checker	--version	n	
+44	package	-	--version	y	packages
+44	app	-	--version	y	apps
+44	shell	-	cargo --version	y	devShells
+44	shell	minimal	-	n	
+44	app	nix-index	--version	n	
+44	app	nix-locate	--version	n	
+45	package	-	--version	y	packages
+45	shell	-	cargo --version	y	devShells
+45	package	nh	--version	n	
+46	package	-	--version	y	packages
+46	shell	-	git --version	y	devShells
+47	package	-	--version	y	packages
+47	app	-	--version	y	apps
+47	shell	-	cargo --version	y	devShells
+47	package	deploy-rs	--version	n	
+47	app	deploy-rs	--version	n	
+48	package	-	--version	y	packages
+48	shell	-	go version	y	devShells
+48	package	tailscale	--version	n	
+49	package	-	--version	y	packages
+49	shell	-	go version	y	devShells
+50	package	-	--version	y	packages
+50	shell	-	go version	y	devShells
+50	package	lazygit	--version	n	
+51	package	-	--version	y	packages
+51	shell	-	go version	y	packages
+52	package	-	--version	y	packages
+52	shell	-	go version	y	packages
+53	package	-	--version	y	packages
+53	shell	-	go version	y	devShells
+53	package	docs	--version	n	
+53	package	formatter	--version	n	
+53	package	treefmt	--version	n	
+54	package	-	--version	y	packages
+54	app	-	--version	y	apps
+54	shell	-	go version	y	devShells
+54	package	nix-search	--version	n	
+54	app	nix-search	--version	n	
+55	package	-	--version	y	packages
+55	shell	-	go version	y	devShell
+55	package	elvish	--version	n	
+56	package	-	--version	y	packages
+56	app	-	--version	y	apps
+56	shell	-	go version	y	devShells
+56	package	superfile	--version	n	
+56	app	superfile	--version	n	
+57	package	-	--version	y	packages
+57	shell	-	go version	y	devShell
+57	package	docker-image	--version	n	
+57	package	docs	--version	n	
+57	package	templ	--version	n	
+58	package	-	--version	y	packages
+58	shell	-	python3 --version	y	devShells
+58	package	nixpkgs-review	--version	n	
+58	package	nixpkgs-review-sandbox	--version	n	
+59	package	-	--version	y	packages
+59	shell	-	python3 --version	y	packages
+59	package	nix-fast-build	--version	n	
+60	package	-	--version	y	packages
+60	shell	-	-	y	devShells
+60	package	vulnix	--version	n	
+61	shell	-	python3 --version	y	devShells
+62	package	-	--version	y	packages
+62	app	-	--version	y	apps
+62	shell	-	uv --version	y	devShells
+62	shell	frictionless	python3 --version	n	
+62	package	api	--version	n	
+62	package	sdist	--version	n	
+62	package	wheel	--version	n	
+62	app	api	--version	n	
+63	package	-	--version	y	packages
+63	shell	-	uv --version	y	devShells
+63	package	sshuttle	--version	n	
+64	package	-	--version	y	packages
+64	shell	-	uv --version	y	devShells
+64	package	isd	--version	n	
+64	package	isd-tui	--version	n	
+64	package	my_asciinema	--version	n	
+65	package	-	--version	y	packages
+65	shell	-	python3 --version	y	devShells
+65	package	flameshow	--version	n	
+66	package	-	--version	y	packages
+66	app	-	--version	y	apps
+66	shell	-	python3 --version	y	packages
+67	shell	-	uv --version	y	devShells
+68	shell	-	cargo --version	y	devShells
+69	shell	-	cargo --version	y	devShells
+70	shell	-	-	y	devShells
+70	package	build	--version	y	
+70	package	install	--version	n	
+70	package	saveFromGC	--version	n	
+71	package	-	--version	y	packages
+71	shell	-	node --version	y	devShells
+71	package	agent-browser	--version	n	
+71	package	agent-deck	--version	n	
+71	package	agent-desktop	--version	n	
+72	shell	-	zig version	y	devShells
+73	package	-	--version	y	packages
+73	app	-	--version	y	apps
+73	shell	-	cargo --version	y	devShells
+73	package	cli	--version	n	
+73	package	cli-aarch64-linux	--version	n	
+73	package	cli-armv7l-linux	--version	n	
+73	app	cli	--version	n	
+73	app	docs	--version	n	
+74	package	-	--version	y	packages
+74	shell	-	node --version	y	devShells
+74	package	core	--version	n	
+74	package	demos	--version	n	
+74	package	manuals	--version	n	
+75	package	-	--version	y	packages
+75	shell	-	ghc --version	y	devShells
+75	package	pandoc	--version	n	
+75	package	pandoc-cli	--version	n	
+75	package	pandoc-lua-engine	--version	n	
+75	app	pandoc	--version	n	
+76	package	-	--version	y	packages
+76	app	-	--version	y	apps
+76	shell	-	ghc --version	y	devShells
+76	package	profiled	--version	n	
+76	package	static	--version	n	
+77	package	-	--version	y	packages
+77	shell	-	ghc --version	y	devShells
+77	shell	haskell-package	ghc --version	n	
+77	package	arion	--version	n	
+77	package	generated-antora-files	--version	n	
+77	package	generated-option-doc-arion	--version	n	
+77	app	haskell-package-arion	--version	n	
+78	package	-	--version	y	packages
+78	app	-	--version	y	apps
+78	shell	-	ghc --version	y	devShells
+78	shell	diagrams	-	n	
+78	package	docs	--version	n	
+78	package	emanote	--version	n	
+78	app	docs	--version	n	
+78	app	emanote	--version	n	
+79	package	-	--version	y	packages
+79	app	-	--version	y	apps
+79	shell	-	ghc --version	y	devShells
+79	package	haskell-template	--version	n	
+79	app	haskell-template	--version	n	
+80	package	-	--version	y	packages
+80	app	-	--version	y	apps
+80	shell	-	ghc --version	y	devShells
+80	shell	ormoluLive	-	n	
+80	package	pre-commit-check	--version	n	
+80	app	extract-hackage-info	--version	n	
+80	app	format	--version	n	
+81	shell	-	-	y	devShell
+81	package	aarch64-android:lib:simplex-chat	--version	y	
+81	package	aarch64-linux-static:exe:simplex-chat	--version	n	
+81	package	armv7a-android:lib:simplex-chat	--version	n	
+82	package	-	--version	y	packages
+82	shell	-	ghc --version	y	packages
+82	package	golden	--version	n	
+82	package	niv	--version	n	
+82	package	niv-sdist	--version	n	
+83	package	-	--version	y	defaultPackage
+83	shell	-	zig version	y	devShells
+83	package	libxev	--version	n	
+84	package	-	--version	y	packages
+84	app	-	--version	y	apps
+84	shell	-	-	y	devShells
+84	package	0.10.0	--version	n	
+84	package	0.10.1	--version	n	
+84	package	0.11.0	--version	n	
+84	app	zig	--version	n	
+85	shell	-	zig version	y	devShells
+86	shell	-	zig version	y	devShells
+87	app	-	--version	y	apps
+87	shell	-	zig version	y	devShells
+87	shell	0_10_0	zig version	n	
+87	shell	0_10_1	zig version	n	
+87	shell	0_11_0	zig version	n	
+87	package	zig-0_10_0	--version	y	
+87	package	zig-0_10_1	--version	n	
+87	package	zig-0_11_0	--version	n	
+87	app	0_10_0	--version	n	
+87	app	0_10_1	--version	n	
+88	package	-	--version	y	packages
+88	shell	-	python3 --version	y	devShells
+88	shell	cross-armv6l-unknown-linux-gnueabihf	python3 --version	n	
+88	shell	cross-armv7l-unknown-linux-gnueabihf	python3 --version	n	
+88	shell	cross-powerpc64-unknown-linux-gnuabielfv1	python3 --version	n	
+88	package	binaryTarball	--version	n	
+88	package	changelog-d	--version	n	
+88	package	dockerImage	--version	n	
+88	app	open-manual	--version	n	
+89	package	-	--version	y	packages
+89	shell	-	-	y	devShells
+89	shell	glibc	-	n	
+89	shell	musl	-	n	
+89	package	patchelf	--version	n	
+89	package	patchelf-cmake	--version	n	
+89	package	patchelf-meson	--version	n	
+90	package	-	--version	y	packages
+90	shell	-	meson --version	y	devShells
+90	package	waybar	--version	n	
+91	package	-	--version	y	packages
+91	shell	-	cmake --version	y	packages
+91	package	hyprlock	--version	n	
+92	package	-	--version	y	packages
+92	shell	-	cmake --version	y	packages
+92	package	hyprpaper	--version	n	
+92	package	hyprpaper-debug	--version	n	
+93	package	-	--version	y	packages
+93	shell	-	python3 --version	y	devShells
+93	shell	clang	python3 --version	n	
+93	package	clangStdenv-nix-eval-jobs	--version	n	
+93	package	nix-eval-jobs	--version	n	
+94	package	-	--version	y	packages
+94	shell	-	cc --version	y	packages
+94	package	nixGLDefault	--version	n	
+94	package	nixGLIntel	--version	n	
+94	package	nixGLNvidia	--version	n	
+95	package	-	--version	y	packages
+95	shell	-	node --version	y	devShells
+95	shell	bootstrap-check	ocaml -version	n	
+95	shell	bootstrap-check_4_14	-	n	
+95	shell	cinaps	ocaml -version	n	
+95	package	dune	--version	n	
+95	package	dune-static	--version	n	
+95	package	dune-trunk	--version	n	
+96	package	-	--version	y	packages
+96	shell	-	dune --version	y	devShells
+96	shell	check	dune --version	n	
+96	shell	fmt	dune --version	n	
+96	shell	release	-	n	
+96	package	jsonrpc	--version	n	
+96	package	lsp	--version	n	
+96	package	ocaml-lsp	--version	n	
+97	shell	-	cmake --version	y	devShells
+97	shell	oldGlibc	cmake --version	n	
+97	shell	oldGlibcAArch	cmake --version	n	
+98	shell	-	-	y	devShells
+98	package	babashka	--version	y	
+98	package	babashkaEnv	--version	n	
+98	package	bbTasksFromFile	--version	n	
+99	shell	application	-	y	
+99	shell	library	-	n	
+99	package	sbt1	--version	y	
+100	package	add-ons-addon-google-apis-google-10	--version	y	
+100	package	add-ons-addon-google-apis-google-11	--version	n	
+100	package	add-ons-addon-google-apis-google-12	--version	n	
+100	app	format	--version	n	
+101	package	-	--version	y	packages
+101	shell	-	cargo --version	y	devShells
+101	shell	ci	cargo --version	n	
+101	shell	devShell	cargo --version	n	
+101	package	codelldb	--version	n	
+101	package	docgen	--version	n	
+101	package	nvim-minimal-nightly	--version	n	
+102	package	-	--version	y	packages
+102	shell	-	cargo --version	y	devShells
+102	shell	cd	cargo --version	n	
+102	shell	lua51	cargo --version	n	
+102	shell	lua51-ci	cargo --version	n	
+102	package	lux-cli	--version	n	
+102	package	lux-lsp	--version	n	
+102	package	lux-lua51	--version	n	
+103	shell	-	-	y	devShells
+103	shell	dream2nix-shell	-	n	
+103	shell	fetch-pip-metadata	python3 --version	n	
+103	shell	website	python3 --version	n	
+103	package	__pythonEnv	--version	y	
+103	package	fetch-pip-metadata-package	--version	n	
+103	package	website	--version	n	
+104	package	docs	--version	y	
+104	package	formatter	--version	n	
+105	package	-	--version	y	packages
+105	shell	-	python3 --version	y	devShells
+105	package	doc	--version	n	
+105	package	nix-unit	--version	n	
+106	package	-	--version	y	packages
+106	shell	-	cargo --version	y	devShells
+106	shell	flake-info	cargo --version	n	
+106	shell	frontend	node --version	n	
+106	package	desktop-entries-index	--version	n	
+106	package	flake-info	--version	n	
+106	package	frontend	--version	n	
+106	app	opensearch-vm	--version	n	

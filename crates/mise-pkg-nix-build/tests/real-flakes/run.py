@@ -368,13 +368,18 @@ def interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
-def darwin_eval_profile(out):
+def darwin_eval_profile(out, nars=None):
     """Seatbelt for the native evaluator on macOS: our own code, reading
-    verified inputs. No network, and writes only to its output directory."""
+    verified inputs. Writes only to its output directory. With `nars`, it
+    may also download sources that evaluation locks itself into that NAR
+    cache (`--fetch`); otherwise it has no network."""
     return (
-        "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n"
+        "(version 1)\n(allow default)\n"
+        + ("" if nars else "(deny network*)\n")
+        + "(deny file-write*)\n"
         f"(allow file-write* (subpath {sbpl_string(out)}))\n"
-        '(allow file-write-data (literal "/dev/null"))\n'
+        + (f"(allow file-write* (subpath {sbpl_string(nars)}))\n" if nars else "")
+        + '(allow file-write-data (literal "/dev/null"))\n'
     )
 
 
@@ -764,7 +769,8 @@ def native_command(data, binary, pid, kind, name, out, system, online=False):
     project = data / "git" / pid
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
     if DARWIN:
-        return ["/usr/bin/sandbox-exec", "-p", darwin_eval_profile(out.parent)], [
+        profile = darwin_eval_profile(out.parent, data / "nars" if online else None)
+        return ["/usr/bin/sandbox-exec", "-p", profile], [
             str(binary), "eval", str(data / "nars"), system, kind, name, str(out),
             str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified,
         ]
@@ -788,6 +794,7 @@ def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, onlin
     a fresh directory for import from derivation."""
     native_out = out / f"{kind}.native.json"
     sandbox, inner = native_command(data, binary, pid, kind, name, native_out, system, online)
+    darwin_env = {"PATH": "/usr/bin:/bin", **({"REAL_FLAKES_FETCH": "1"} if online else {})}
     with open(out / f"{kind}.native.out", "wb") as so, open(out / f"{kind}.native.err", "wb") as se:
         if ifd is not None:
             try:
@@ -802,7 +809,7 @@ def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, onlin
             with tempfile.TemporaryDirectory() as report:
                 time_file = Path(report, "time")
                 rc = run_limited([*time_command(time_file), *sandbox, *inner], TIMEOUT, 5, stdout=so,
-                                 stderr=se, stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"})
+                                 stderr=se, stdin=subprocess.DEVNULL, env=darwin_env)
                 secs, rss = read_time(time_file)
         else:
             rc, secs, rss = measured(sandbox, inner, so, se, mounts=[])

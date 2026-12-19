@@ -153,6 +153,8 @@ class Context:
         self.results = self.data / name
         self.results.mkdir(parents=True, exist_ok=True)
         self.binary = self.data / "bin" / "real-flakes"
+        self.redo = getattr(args, "redo", False)
+        self.done = set()
         self.cohort = collections.OrderedDict()
         for line in (self.data / "cohort.tsv").read_text().splitlines():
             if line.strip():
@@ -519,11 +521,13 @@ def stage_select(ctx, ids, output):
 # --- Official Nix with cache.nixos.org and offline builds ---------------------
 
 CACHE = "https://cache.nixos.org"
-# The import Nix stopped at because builds are disabled.
-IMPORT_DRV = re.compile(r"Cannot build '(/nix/store/[0-9a-z]{32}-[^']+\.drv)'\.\s*\n\s*Reason: local builds are disabled")
+# The imports Nix stopped at because builds are disabled, and the imports
+# waiting on them.
+IMPORT_DRV = re.compile(r"Cannot build '(/nix/store/[0-9a-z]{32}-[^']+\.drv)'\.\s*\n\s*"
+                        r"Reason: (?:local builds are disabled|\d+ dependenc(?:y|ies) failed)")
 
 
-def obtain(ctx, dirs, project, targets, out, label, build=True):
+def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None):
     """Make targets valid in an import-from-derivation store as Nix with
     cache.nixos.org would, but with no project code run while there is a
     network: substitute what the cache has by store path (asked for the
@@ -570,13 +574,13 @@ def obtain(ctx, dirs, project, targets, out, label, build=True):
             summary["fetch_error"] = tail(out / f"{label}.fetch.err", 1500)
     if build and set(will_build) - fods:
         rc, *_ = offline.timed(dirs, project, ["build", "--no-link", "--keep-going", *targets],
-                               out / f"{label}.build.out", out / f"{label}.build.err", PHASE_TIMEOUT)
+                               out / f"{label}.build.out", out / f"{label}.build.err", timeout or PHASE_TIMEOUT)
         summary["build_exit"] = rc
     summary["fod_outputs"] = sorted(fod_outputs)
     return summary
 
 
-def resolve_imports(ctx, dirs, project, args, stdout, stderr, rounds=8):
+def resolve_imports(ctx, dirs, project, args, stdout, stderr, rounds=30):
     """Run a Nix evaluation that imports from derivations as a developer's
     Nix would: with the network and cache.nixos.org, and each import the
     cache lacks obtained as `obtain` does, until it succeeds or stops on
@@ -584,13 +588,21 @@ def resolve_imports(ctx, dirs, project, args, stdout, stderr, rounds=8):
     online = Nix(ctx.data, ctx.system, ifd=True, net=True, settings={
         "substituters": CACHE, "max-jobs": "0", "allow-import-from-derivation": "true"})
     obtained = []
+    deadline = time.monotonic() + PHASE_TIMEOUT
     for index in range(rounds):
         rc, *_ = online.timed(dirs, project, args, stdout, stderr, PHASE_TIMEOUT)
         imports = sorted(set(IMPORT_DRV.findall(tail(stderr, 10 ** 6))) - set(obtained))
         if rc == 0 or not imports:
             return rc, obtained
+        if time.monotonic() > deadline:
+            # Counts as Nix's own failure: building the imports took longer
+            # than a phase may.
+            with open(stderr, "a") as err:
+                err.write(f"\nerror: imports from derivation still unbuilt after {PHASE_TIMEOUT} s\n")
+            return rc, obtained
         obtained += imports
-        obtain(ctx, dirs, project, [d + "^*" for d in imports], stderr.parent, f"{stderr.stem}.import{index}")
+        obtain(ctx, dirs, project, [d + "^*" for d in imports], stderr.parent, f"{stderr.stem}.import{index}",
+               timeout=max(60, int(deadline - time.monotonic())))
     return rc, obtained
 
 
@@ -617,8 +629,9 @@ def compare_project(ctx, pid, recorded=None):
             for stale in ("diff", "program_mismatch"):
                 row.pop(stale, None)
             out = base / selection.tag
+            # Fetching what evaluation locks itself, as official Nix did.
             row["native"] = h.native_eval(ctx.data, ctx.binary, pid, selection.kind, selection.fragment, out,
-                                          ctx.system, nix_root_hash)
+                                          ctx.system, nix_root_hash, True)
             row["native_host"] = platform.system().lower() + "-" + platform.machine()
             row["verdict"] = "setup-error" if row["nix"].get("status") == "skipped" else h.verdict(
                 row, out, selection.kind)
@@ -672,12 +685,11 @@ def compare_project(ctx, pid, recorded=None):
             compare_selection(ctx, nix, online, dirs, pid, out, selection, attribute, nix_root_hash, row, ifd,
                               prepared)
             rows[selection.key] = row
-        if ifd:
-            # Each comparison leaves a private store and builds behind.
-            try:
-                h.clear(dirs.base)
-            except OSError:
-                pass
+        # Each comparison leaves a private store (and builds) behind.
+        try:
+            h.clear(dirs.base)
+        except OSError:
+            pass
     return rows
 
 
@@ -909,7 +921,8 @@ def realized(ctx, pid, compared, side):
         if identity in seen:
             continue
         seen.add(identity)
-        chosen.append((index, selection, row))
+        if selection.key not in ctx.done:
+            chosen.append((index, selection, row))
     return chosen
 
 
@@ -933,6 +946,9 @@ def native_project(ctx, pid, compared):
 
 def stage_native(ctx, ids):
     compared = load(ctx.results / "compare.json")
+    if not ctx.redo:
+        # Results already recorded stay, so a stopped run can resume.
+        ctx.done = set(load(ctx.results / "native.json"))
     for pid, results in pool_map(ctx.jobs, lambda p: native_project(ctx, p, compared), ids):
         for key, result in results.items():
             off = result.get("offline", {})
@@ -1195,6 +1211,8 @@ def stage_nix(ctx, ids):
         sys.exit("official Nix runs on Linux only")
     # The --ifd store mounts include this cache, which these phases replace.
     h.ifd_cache(ctx.data)
+    if not ctx.redo:
+        ctx.done = set(load(ctx.results / "nix.json"))
     compared = load(ctx.results / "compare.json")
     for pid, results in pool_map(ctx.jobs, lambda p: nix_project(ctx, p, compared), ids):
         for key, result in results.items():
@@ -1276,11 +1294,29 @@ NAMED = [
 ]
 
 
+# Wording that names where an error happened rather than what it is.
+CONTEXT = [
+    (re.compile(r"^(invalid build input: )?flake (package|dev shell|app): "), ""),
+    (re.compile(r" while evaluating .*$"), ""),
+    (re.compile(r'\b(node|input|attribute|source node|flake node) "[^"]*"'), r"\1 <name>"),
+    (re.compile(r"'[A-Za-z0-9_.-]+(\.[A-Za-z0-9_.-]+)+'"), "'<attribute>'"),
+]
+
+
 def normalize(text):
-    first = next((line.strip() for line in (text or "").splitlines()
-                  if line.strip() and not line.strip().startswith(("…", "at ", "|", "warning:"))), "")
+    """The cause of an error, without the parts that differ between
+    projects: Nix's last `error:` line (the innermost one of a trace), else
+    the first line that is not trace context."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    errors = [line for line in lines if line.startswith("error:") and line != "error:"
+              and not line.startswith("error: …") and "(ignored)" not in line]
+    if errors:
+        first = errors[-1]
+    else:
+        first = next((line for line in lines
+                      if not line.startswith(("…", "at ", "|", "warning:", "Pass '--accept-flake-config'"))), "")
     first = re.sub(r"^error:\s*", "", first)
-    for pattern, replacement in NOISE:
+    for pattern, replacement in CONTEXT + NOISE:
         first = pattern.sub(replacement, first)
     return first[:140]
 
@@ -1290,6 +1326,13 @@ def error_text(value):
     for key in ("error", "setup_error"):
         if value.get(key):
             return str(value[key])
+    for key in ("runs", "warm"):
+        nested = value.get(key)
+        for item in nested if isinstance(nested, list) else [nested] if isinstance(nested, dict) else []:
+            if item.get("error"):
+                return str(item["error"])
+            if item.get("exit"):
+                return f"exit status: {item['exit']}: {item.get('stderr') or item.get('stdout') or ''}"
     smoke = value.get("smoke") or {}
     return str(smoke.get("error") or smoke.get("output") or "")
 
@@ -1301,6 +1344,9 @@ def bucket_for(stage, text):
                 continue
             return f"{stage}: {name.split(': ', 1)[-1]}"
     return f"{stage}: {normalize(text) or 'no error text'}"
+
+
+BOTH_FAIL = ("both eval", "native smoke (Nix too)")
 
 
 def outcome(selection, compared, native, nix):
@@ -1324,6 +1370,8 @@ def outcome(selection, compared, native, nix):
     if verdict == "native-error":
         text = error_text(row["native"])
         stage = row["native"].get("stage") or "eval"
+        if str(row["native"].get("exit")) == "124":
+            return result, (f"native eval: timeout after {h.TIMEOUT // 60} min", text)
         return result, (bucket_for(f"native {stage}", text), text)
     if verdict == "mismatch":
         diff = row.get("diff", {})
@@ -1476,12 +1524,22 @@ def stage_report(ctx, ids, output, title, record=False):
               "The example error is exact, from the first project listed.", "",
               "| # | Bucket | Selections | Projects | Example | Exact error |", "|---|---|---|---|---|---|"]
     ranked = sorted(buckets.items(), key=lambda kv: (-len(kv[1]), -len({p for p, *_ in kv[1]}), kv[0]))
-    for rank, (bucket, hits) in enumerate(ranked, 1):
+    # Where official Nix fails too, the selection is not one a developer
+    # can use: listed apart, as they say nothing about mise-pkg.
+    both = [(b, hits) for b, hits in ranked if b.startswith(BOTH_FAIL)]
+    rank = 0
+    for bucket, hits in ranked:
+        if bucket.startswith(BOTH_FAIL):
+            continue
+        rank += 1
         pids = sorted({p for p, *_ in hits})
         pid, selection, text = hits[0]
         example = f"{ctx.slug(pid)} `{selection.command()}`"
         exact = md(one_line(text)[:240])
         lines.append(f"| {rank} | {md(bucket)} | {len(hits)} | {len(pids)} | {md(example)} | {exact} |")
+    if both:
+        lines += ["", f"Official Nix fails as well on {sum(len(h) for _, h in both)} selections, which are "
+                  "not counted above: " + "; ".join(f"{md(b.split(': ', 1)[1])} ({len(h)})" for b, h in both) + "."]
     cases, problems = regressions(ctx, compared, ids)
     if record:
         record_regressions(cases)
@@ -1635,6 +1693,8 @@ def main():
                         help="compare: native side only, against official rows already recorded")
     parser.add_argument("--output", type=Path, help="select: draft file; report: Markdown file")
     parser.add_argument("--title", default="Real-project scoreboard")
+    parser.add_argument("--redo", action="store_true",
+                        help="native, nix: realize selections that already have results again")
     parser.add_argument("--record", action="store_true",
                         help="report: write every mismatch to regressions.tsv")
     args = parser.parse_args()
