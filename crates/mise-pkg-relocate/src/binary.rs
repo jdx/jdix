@@ -715,6 +715,11 @@ impl Unsigned {
 #[cfg(target_os = "macos")]
 fn checked_image(path: &Path, before: &[Slice<'_>]) -> io::Result<Vec<u8>> {
     let signed = crate::tree::read_file(path, crate::tree::FINAL_LIMIT)?;
+    checked_bytes(signed, path, before)
+}
+
+#[cfg(target_os = "macos")]
+fn checked_bytes(signed: Vec<u8>, path: &Path, before: &[Slice<'_>]) -> io::Result<Vec<u8>> {
     if before != check_macho(&signed)? {
         return Err(invalid(format!(
             "codesign changed Mach-O slices or entitlements for {}",
@@ -775,6 +780,79 @@ fn sync_signed(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     SIGNED_SYNCS.with(|synced| synced.borrow_mut().push(path.to_owned()));
     Ok(())
+}
+
+/// The bytes relocation wrote for a signed image named `name`, reproduced
+/// without touching the tree: sign a private copy of the rewritten `data`.
+/// An ad hoc signature depends only on the image and its file name, and
+/// [codesign] signs bundle executables alone in the same way.
+///
+/// Reuse writes nothing near the prefix, whose entries other runs may be
+/// reading. The copy is made in the temporary directory instead, in a
+/// directory that is private (0700) from creation and held open, and only
+/// ever compared against: nothing from it is installed.
+#[cfg(target_os = "macos")]
+pub fn signed_copy(input: &Path, name: &std::ffi::OsStr, data: &[u8]) -> io::Result<Vec<u8>> {
+    use crate::tree::{INPUT_LIMIT, read_file};
+
+    let original = read_file(input, INPUT_LIMIT)?;
+    let before = check_macho(&original)?;
+    let mut sign = SIGN.to_vec();
+    if before
+        .iter()
+        .any(|s| s.entitlements != Entitlements::default())
+    {
+        sign.push("--preserve-metadata=entitlements");
+    }
+    let scratch = SignScratch::new(&std::env::temp_dir())?;
+    scratch.write(name, data)?;
+    let copy = scratch.path().join(name);
+    run_codesign(&sign, &[&copy])?;
+    checked_bytes(scratch.read(name)?, &copy, &before)
+}
+
+/// Like [signed_copy], for an image without entitlements, signed later
+/// in a batch with [Staged::sign]. Returns None for other images.
+#[cfg(target_os = "macos")]
+pub(crate) struct Staged {
+    scratch: SignScratch,
+    name: std::ffi::OsString,
+    slices: Vec<Slice<'static>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Staged {
+    pub fn prepare(input: &Path, name: &std::ffi::OsStr, data: &[u8]) -> io::Result<Option<Self>> {
+        let Some(image) = Unsigned::prepare(input, Path::new(name))? else {
+            return Ok(None);
+        };
+        let scratch = SignScratch::new(&std::env::temp_dir())?;
+        scratch.write(name, data)?;
+        Ok(Some(Self {
+            scratch,
+            name: name.to_owned(),
+            slices: image.slices,
+        }))
+    }
+
+    pub fn path(&self) -> std::path::PathBuf {
+        self.scratch.path().join(&self.name)
+    }
+
+    /// Sign the copies together. None is a bundle executable: each is
+    /// alone in its own directory.
+    pub fn sign(paths: &[&Path]) -> io::Result<()> {
+        run_codesign(SIGN, paths)
+    }
+
+    pub fn read_signed(&self) -> io::Result<Vec<u8>> {
+        checked_bytes(self.scratch.read(&self.name)?, &self.path(), &self.slices)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn signed_copy(_: &Path, _: &std::ffi::OsStr, _: &[u8]) -> io::Result<Vec<u8>> {
+    Err(unsupported("cannot reproduce a signed Mach-O image"))
 }
 
 #[cfg(not(target_os = "macos"))]

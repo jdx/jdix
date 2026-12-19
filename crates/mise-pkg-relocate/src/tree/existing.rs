@@ -180,7 +180,60 @@ fn distinguishes_platform_limits_from_unexpected_metadata() {
     );
 }
 
-#[cfg(not(target_os = "linux"))]
+// macOS has no bind mounts, so a mounted volume is its own device. NARs
+// have no file flags or extended attributes, and relocation sets none.
+#[cfg(target_os = "macos")]
+fn checked_mount(path: &Path) -> io::Result<u64> {
+    let info = rustix::fs::lstat(path)?;
+    if info.st_flags != 0 {
+        return Err(invalid("unexpected relocated file flags"));
+    }
+    let mut buf = [0; PROVENANCE.len()];
+    let names = rustix::fs::llistxattr(path, &mut buf[..]).map(|size| &buf[..size]);
+    check_attributes(names)?;
+    Ok(info.st_dev as u64)
+}
+
+// macOS 13 and later can label files written by a process that Gatekeeper
+// tracks. Like an SELinux label on Linux, an inherited label is
+// indistinguishable from a later edit, so this is a limit of reuse.
+#[cfg(target_os = "macos")]
+const PROVENANCE: &[u8] = b"com.apple.provenance\0";
+
+#[cfg(target_os = "macos")]
+fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<()> {
+    use rustix::io::Errno;
+    match names {
+        Ok([]) => Ok(()),
+        Ok(PROVENANCE) => Err(unsupported(
+            "cannot authenticate macOS provenance for reuse",
+        )),
+        Err(Errno::NOTSUP) => Err(unsupported("reuse requires extended attribute inspection")),
+        Ok(_) | Err(Errno::RANGE) => Err(invalid("unexpected relocated extended attributes")),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn distinguishes_platform_limits_from_unexpected_metadata() {
+    use rustix::io::Errno;
+    use std::io::ErrorKind;
+    for result in [Ok(PROVENANCE), Err(Errno::NOTSUP)] {
+        assert_eq!(
+            check_attributes(result).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+    for result in [Ok(b"com.apple.quarantine\0".as_slice()), Err(Errno::RANGE)] {
+        assert_eq!(
+            check_attributes(result).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn checked_mount(_: &Path) -> io::Result<u64> {
     Err(unsupported(
         "cannot verify relocated metadata on this platform",

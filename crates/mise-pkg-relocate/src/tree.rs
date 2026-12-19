@@ -103,7 +103,20 @@ impl CopyState {
     ) -> io::Result<Copied> {
         if let Some(existing) = self.existing {
             if sign {
-                return Err(unsupported("cannot reproduce a signed Mach-O image"));
+                let name = output
+                    .file_name()
+                    .ok_or_else(|| invalid("expected a named Mach-O image"))?;
+                self.report.macho_files_signed += 1;
+                #[cfg(target_os = "macos")]
+                if let Some(staged) = binary::Staged::prepare(input, name, &data)? {
+                    return Ok(Copied::Reused(Box::new(Reused {
+                        staged,
+                        input: input.to_owned(),
+                        output: output.to_owned(),
+                        executable,
+                    })));
+                }
+                data = binary::signed_copy(input, name, &data)?;
             }
             existing.file(input, output, sealed_mode(executable), &data)?;
         } else {
@@ -419,6 +432,18 @@ enum Copied {
     Ready([u8; 32]),
     #[cfg(target_os = "macos")]
     Image(binary::Unsigned, bool),
+    #[cfg(target_os = "macos")]
+    Reused(Box<Reused>),
+}
+
+/// An existing image to compare once a private copy of the expected bytes
+/// is signed.
+#[cfg(target_os = "macos")]
+struct Reused {
+    staged: binary::Staged,
+    input: std::path::PathBuf,
+    output: std::path::PathBuf,
+    executable: bool,
 }
 
 impl Copied {
@@ -435,7 +460,7 @@ impl Copied {
         match self {
             Self::Ready(hash) => Ok(hash),
             #[cfg(target_os = "macos")]
-            Self::Image(..) => Err(invalid("unsigned Mach-O in relocated tree")),
+            Self::Image(..) | Self::Reused(_) => Err(invalid("unsigned Mach-O in relocated tree")),
         }
     }
 }
@@ -444,22 +469,38 @@ impl Copied {
 // only paths and original slice identities, reading one signed file at a time.
 #[cfg(target_os = "macos")]
 fn sign_images(children: &mut [Copied], state: &mut CopyState) -> io::Result<()> {
-    let paths: Vec<_> = children
-        .iter()
-        .filter_map(|child| match child {
-            Copied::Image(image, _) => Some(image.path.as_path()),
-            Copied::Ready(_) => None,
-        })
-        .collect();
-    if paths.is_empty() {
-        return Ok(());
+    let mut images = Vec::new();
+    let mut staged = Vec::new();
+    for child in children.iter() {
+        match child {
+            Copied::Image(image, _) => images.push(image.path.as_path()),
+            Copied::Reused(reused) => staged.push(reused.staged.path()),
+            Copied::Ready(_) => {}
+        }
     }
-    binary::Unsigned::sign(&paths, &state.stage)?;
+    if !images.is_empty() {
+        binary::Unsigned::sign(&images, &state.stage)?;
+    }
+    if !staged.is_empty() {
+        binary::Staged::sign(&staged.iter().map(|p| p.as_path()).collect::<Vec<_>>())?;
+    }
     for child in children {
-        if let Copied::Image(image, executable) = child {
-            let bytes = image.read_signed()?;
-            state.queue_check(&image.path)?;
-            *child = Copied::file(*executable, &bytes);
+        match child {
+            Copied::Image(image, executable) => {
+                let bytes = image.read_signed()?;
+                state.queue_check(&image.path)?;
+                *child = Copied::file(*executable, &bytes);
+            }
+            Copied::Reused(reused) => {
+                let bytes = reused.staged.read_signed()?;
+                let existing = state
+                    .existing
+                    .ok_or_else(|| invalid("expected an existing relocation"))?;
+                let mode = sealed_mode(reused.executable);
+                existing.file(&reused.input, &reused.output, mode, &bytes)?;
+                *child = Copied::file(reused.executable, &bytes);
+            }
+            Copied::Ready(_) => {}
         }
     }
     Ok(())
@@ -1059,16 +1100,18 @@ fn copy_directory(
     let names = directory_names(input, state.existing.map(|_| output))?;
     let mut hash = DirectoryDigest::new();
     #[cfg(target_os = "macos")]
-    let group_size = if state.scratch && can_group(input, _depth, &names) {
-        VERIFY_BATCH
-    } else {
-        1
-    };
+    // Reuse signs each copy alone in its own private directory.
+    let group_size =
+        if state.existing.is_some() || state.scratch && can_group(input, _depth, &names) {
+            VERIFY_BATCH
+        } else {
+            1
+        };
     let mut rest = names.as_slice();
     while let Some((name, tail)) = rest.split_first() {
         let node = child(name, state)?;
         #[cfg(target_os = "macos")]
-        if matches!(node, Copied::Image(..)) {
+        if matches!(node, Copied::Image(..) | Copied::Reused(_)) {
             let (group, next) = rest.split_at(rest.len().min(group_size));
             let mut nodes = Vec::with_capacity(group.len());
             nodes.push(node);

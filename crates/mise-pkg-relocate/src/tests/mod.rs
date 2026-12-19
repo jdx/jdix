@@ -2,7 +2,7 @@ mod archive;
 mod clone;
 mod compact;
 mod dangling;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod existing;
 mod fuzz;
 mod gnu_archive;
@@ -815,6 +815,8 @@ fn check_signed_rpath(arch_flags: &[&str]) {
     let original = entitlements(&binary);
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
     assert_eq!(report.macho_files_signed, 1);
+    let verified = crate::verify_relocated(source.path(), output.path(), &objects[..1]);
+    existing::check_reuse(output.path(), verified, &report);
     let scratch = private_prefix(50);
     let trees = [(objects[0].clone(), binary)];
     let temporary = crate::relocate_scratch(&trees, scratch.path()).unwrap();
@@ -898,6 +900,14 @@ fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
     assert_eq!(dirs.len(), 3);
     for dir in &dirs {
         assert_eq!(dir.parent(), Some(output.path()));
+        assert!(!dir.exists());
+    }
+    // Reuse signs a private copy of each image and compares the bytes. It
+    // writes nothing in the prefix, and keeps no copy.
+    let verified = crate::verify_relocated(source.path(), output.path(), &objects[..1]);
+    existing::check_reuse(output.path(), verified, &report);
+    for dir in binary::SIGN_DIRS.with(|dirs| dirs.take()) {
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
         assert!(!dir.exists());
     }
     let scratch = private_prefix(50);
