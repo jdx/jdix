@@ -30,7 +30,8 @@ const MAX_FILE: u64 = 4 << 20;
 /// The lowercase hex SHA-256 of the project root's bytes: the `<id>` in
 /// `v1/projects/<id>.json`. The root must be absolute, UTF-8 and already
 /// canonical (no `.` or `..` components, repeated or trailing slashes);
-/// canonicalizing it is the caller's job.
+/// canonicalizing it is the caller's job. The file records the root as
+/// JSON text, so a project under a path that is not UTF-8 cannot be trusted.
 pub fn project_id(root: &Path) -> Result<String> {
     check_root(root)?;
     Ok(sha256_hex(root.as_os_str().as_bytes()))

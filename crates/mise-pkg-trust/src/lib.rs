@@ -20,6 +20,10 @@
 //! - [AllowRequest] and [Revoke] parse the `trust --allow` and `--revoke`
 //!   arguments.
 //! - [grants_digest] keys caches to the grants they were built under.
+//!
+//! The crate builds on Linux and macOS only. Windows support, at
+//! `%LOCALAPPDATA%\jdix\state\trust`, is <https://github.com/jdx/jdix/issues/529>;
+//! until it lands, mise keeps its own `trusted-configs` on Windows.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -117,7 +121,11 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Self::Malformed { path, reason } => {
-                write!(f, "invalid trust file {}: {reason}", path.display())
+                write!(
+                    f,
+                    "invalid trust file {}: {reason}; run trust --untrust to reset this project's grants",
+                    path.display()
+                )
             }
             Self::Invalid(text) => f.write_str(text),
             Self::PinMismatch { expected, actual } => write!(

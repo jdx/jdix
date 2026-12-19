@@ -247,6 +247,33 @@ fn malformed_files_fail_closed() {
 }
 
 #[test]
+fn a_known_kind_with_an_unknown_field_matches_nothing() {
+    let f = fixture();
+    let attr = "devShells.x86_64-linux.default";
+    f.allow(Grant::Project);
+    f.allow(Grant::hook(".", attr, A).unwrap());
+    let flake = f.load().entries()[1].raw()["flake"].clone();
+    assert!(f.load().hook(flake.as_str().unwrap(), attr, A).is_some());
+
+    // A later version narrows the hook grant with a field this one does not
+    // know. Read as a plain hook grant, it would allow more than was granted.
+    let mut raw = f.raw();
+    raw["grants"][1]["system"] = "aarch64-darwin".into();
+    let narrowed = raw["grants"][1].clone();
+    f.write_raw(&raw);
+    let loaded = f.load();
+    assert_eq!(loaded.entries()[1].kind(), "hook");
+    assert_eq!(loaded.entries()[1].grant(), None);
+    assert!(loaded.hook(flake.as_str().unwrap(), attr, A).is_none());
+    assert_eq!(loaded.grants().count(), 1);
+
+    // It is kept on rewrite, and the project grant still applies.
+    assert!(f.allow(Grant::env("PATH").unwrap()));
+    assert_eq!(f.raw()["grants"][1], narrowed);
+    assert!(f.load().project().is_some());
+}
+
+#[test]
 fn unknown_kind_is_preserved() {
     let f = fixture();
     let future = serde_json::json!({

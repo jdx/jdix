@@ -236,9 +236,25 @@ impl Grant {
         map
     }
 
-    /// Read a grant from a project file entry. `Ok(None)` is an unknown
-    /// kind; a known kind with missing or invalid pins is an error.
+    /// Read a grant from a project file entry. `Ok(None)` is an entry this
+    /// version does not understand: an unknown kind, or a known kind with a
+    /// field beyond its pins, which a later version may have added to narrow
+    /// it. Reading that as the wider grant would allow more than was granted.
+    /// A known kind with missing or invalid pins is an error.
     pub(super) fn from_json(kind: &str, map: &Map<String, Value>) -> Result<Option<Self>> {
+        let pins: &[&str] = match kind {
+            "project" => &[],
+            "hook" => &["flake", "attribute", "sha256"],
+            "nix-config" => &["substituters", "trusted_public_keys"],
+            "go-proxy" => &["go_sum_sha256", "module"],
+            "env" => &["name"],
+            _ => return Ok(None),
+        };
+        if map.keys().any(|key| {
+            !matches!(key.as_str(), "kind" | "granted" | "via") && !pins.contains(&key.as_str())
+        }) {
+            return Ok(None);
+        }
         let text = |key: &str| -> Result<String> {
             match map.get(key) {
                 Some(Value::String(v)) => Ok(v.clone()),
