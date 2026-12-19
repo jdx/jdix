@@ -32,9 +32,11 @@ fn inert_prompt(name: &str, value: &str) -> bool {
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
         match c {
-            '\\' => if let Some('$' | '\\') = chars.clone().next() {
-                chars.next();
-            },
+            '\\' => {
+                if let Some('$' | '\\') = chars.clone().next() {
+                    chars.next();
+                }
+            }
             '$' | '`' => return false,
             _ => {}
         }
