@@ -870,7 +870,7 @@ fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
     use std::process::Command;
     // What codesign does with a bundle's executable, which it signs when
     // the image's own signature is not plain ad hoc.
-    binary::NO_ADHOC.set(true);
+    let _codesign = binary::force_codesign();
     let plist = |name: &str| {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>

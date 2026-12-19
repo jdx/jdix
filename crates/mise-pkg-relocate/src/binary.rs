@@ -819,7 +819,12 @@ pub fn verify(paths: &[std::path::PathBuf], stage: &Path) -> io::Result<()> {
 /// A strict verification of [verify] running while relocation continues.
 /// [Self::wait] reports its result. Dropping it unwaited stops it.
 #[cfg(target_os = "macos")]
-pub(crate) struct Verifying(Option<std::process::Child>);
+pub(crate) struct Verifying {
+    child: Option<std::process::Child>,
+    /// The images the child verifies together.
+    together: Vec<std::path::PathBuf>,
+    stage: std::path::PathBuf,
+}
 
 #[cfg(target_os = "macos")]
 impl Verifying {
@@ -827,32 +832,44 @@ impl Verifying {
     /// returns. Bundle executables are verified alone and at once, as by
     /// [verify].
     pub fn start(paths: &[std::path::PathBuf], stage: &Path) -> io::Result<Self> {
-        let (alone, here): (Vec<&Path>, Vec<&Path>) = paths
+        let (alone, together): (Vec<_>, Vec<_>) = paths
             .iter()
-            .map(AsRef::as_ref)
+            .cloned()
             .partition(|path| bundle_executable(path));
-        let running = if here.is_empty() {
+        let child = if together.is_empty() {
             None
         } else {
-            let child = codesign_command(VERIFY, &here)
+            let child = codesign_command(VERIFY, &together)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
                 .spawn()?;
             Some(child)
         };
-        let verifying = Self(running);
+        let verifying = Self {
+            child,
+            together,
+            stage: stage.to_owned(),
+        };
         for path in alone {
-            codesign_alone(VERIFY, path, stage)
+            codesign_alone(VERIFY, &path, stage)
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         }
         Ok(verifying)
     }
 
+    /// The result. The copy goes on while codesign runs, and an `Info.plist`
+    /// it writes beside an image can make codesign take the image for a
+    /// bundle executable and verify the whole bundle. A failed batch is
+    /// verified again as [verify] does, which checks each image for a bundle
+    /// now and verifies those alone, so only a real failure fails.
     pub fn wait(mut self) -> io::Result<()> {
-        match self.0.take() {
-            Some(child) => codesign_result(child.wait_with_output()?),
-            None => Ok(()),
+        let Some(child) = self.child.take() else {
+            return Ok(());
+        };
+        match codesign_result(child.wait_with_output()?) {
+            Ok(()) => Ok(()),
+            Err(_) => verify(&self.together, &self.stage),
         }
     }
 }
@@ -860,7 +877,7 @@ impl Verifying {
 #[cfg(target_os = "macos")]
 impl Drop for Verifying {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -941,7 +958,24 @@ pub(crate) fn sign_in_place(data: &mut [u8]) -> bool {
 // Tests sign every image with codesign when set, per thread.
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
-    pub(crate) static NO_ADHOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NO_ADHOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sign every image with codesign on this thread until dropped.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct ForceCodesign(());
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn force_codesign() -> ForceCodesign {
+    NO_ADHOC.set(true);
+    ForceCodesign(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Drop for ForceCodesign {
+    fn drop(&mut self) {
+        NO_ADHOC.set(false);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1082,4 +1116,33 @@ pub fn sign(_: &Path, _: &Path, _: &Path) -> io::Result<Vec<u8>> {
 #[cfg(not(target_os = "macos"))]
 pub fn sign_from(_: &[u8], _: &Path, _: &Path) -> io::Result<Vec<u8>> {
     sign(Path::new(""), Path::new(""), Path::new(""))
+}
+
+// A batch whose overlapped verification failed is verified again, so a
+// spurious failure, such as a sibling Info.plist written while codesign
+// ran, passes, and a real one still fails.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn verifies_a_failed_batch_again() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("main.c");
+    std::fs::write(&source, "int main(void) { return 0; }").unwrap();
+    let image = dir.path().join("image");
+    let built = Command::new("/usr/bin/cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&image)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let failed = |together: Vec<std::path::PathBuf>| Verifying {
+        child: Some(Command::new("/usr/bin/false").spawn().unwrap()),
+        together,
+        stage: dir.path().to_owned(),
+    };
+    failed(vec![image.clone()]).wait().unwrap();
+    let damaged = dir.path().join("damaged");
+    std::fs::write(&damaged, b"truncated").unwrap();
+    assert!(failed(vec![image, damaged]).wait().is_err());
 }
