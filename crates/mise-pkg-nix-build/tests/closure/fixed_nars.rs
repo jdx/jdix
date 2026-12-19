@@ -37,13 +37,12 @@ fn plan(
     cache: &FakeCache,
     fixed_nars: &FixedOutputNars<'_>,
 ) -> Result<ClosurePlan, BuildError> {
-    ClosurePlan::with_fixed_nars(
+    ClosurePlan::new(
         closure,
         Some("out"),
         &cache.client(),
-        (&dirs.store, &dirs.builds),
-        &BTreeMap::new(),
-        fixed_nars,
+        dirs.build_dirs(),
+        ClosureOptions::new().with_fixed_nars(fixed_nars),
         |key| cache.fetch(key),
     )
 }

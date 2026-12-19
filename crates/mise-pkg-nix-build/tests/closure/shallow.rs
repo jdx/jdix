@@ -1,5 +1,5 @@
 use super::{Dirs, FakeCache, Node};
-use mise_pkg_nix_build::{ClosurePlan, Installable, LocalFlake, ShallowGitSources};
+use mise_pkg_nix_build::{ClosureOptions, ClosurePlan, Installable, LocalFlake, ShallowGitSources};
 use mise_pkg_nix_eval::locked_inputs::{FetchPin, Location};
 use mise_pkg_nix_eval::verified::{SourceOptions, resolve_installable_at_with_sources};
 use mise_pkg_store::source::{nar_from_files, nar_hash};
@@ -97,13 +97,12 @@ fn stage_only_requested_git_trees_alongside_local_and_generated_sources() {
     cache.add(shell, Node::Dir(vec![("bin", bin)]), &[]);
     cache.add(env["stdenv"].as_str().unwrap(), Node::Dir(vec![]), &[shell]);
     let dirs = Dirs::new();
-    let plan = ClosurePlan::with_sources(
+    let plan = ClosurePlan::new(
         &closure,
         None,
         &cache.client(),
-        &dirs.store,
-        &dirs.builds,
-        &sources,
+        dirs.build_dirs(),
+        ClosureOptions::new().with_sources(&sources),
         |key| cache.fetch(key),
     )
     .unwrap();

@@ -1,7 +1,9 @@
-use super::LocalInputs;
+use super::{
+    BuildDirs, CachedOutput, ClosureOptions, ClosurePlan, FetchedOutput, FixedOutputNars, Goal,
+    LocalBuild, LocalInputs, PlanOptions,
+};
 use super::{Cache, Derivations, STORE, Transport, base, object_name, store_dir};
-use super::{CachedOutput, ClosurePlan, FetchedOutput, FixedOutputNars, Goal, LocalBuild};
-use crate::{BuildCache, BuildError, LocalFlake, LocalObject, PublicGoProxy};
+use crate::{BuildCache, BuildError, LocalFlake, LocalObject};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::Client;
@@ -28,14 +30,14 @@ pub struct DevShellInputs {
 }
 
 impl ClosurePlan {
-    /// Plan the inputs of a selected development shell as [Self::with_sources]
+    /// Plan the inputs of a selected development shell as [Self::new]
     /// plans a package: each output the shell uses comes from the signed
     /// cache when it has a narinfo, and the rest are fetched or built in the
     /// sandbox, with the same limits and errors. The shell derivation itself
-    /// is never built. Its sources must come from `sources` or the cache, and
+    /// is never built. Its sources must come from `options` or the cache, and
     /// the stdenv shell, which runs both the builds and the development
     /// command, from the cache. A shell that needs dynamic outputs, or that
-    /// [DevShellPlan::new] would reject for its own configuration, fails
+    /// [crate::DevShellPlan::new] would reject for its own configuration, fails
     /// here, before anything is fetched or built. One check needs the staged
     /// objects and can still fail after the inputs are realized: the shell's
     /// builder must be in the runtime closure of its inputs.
@@ -53,49 +55,22 @@ impl ClosurePlan {
     pub fn for_dev_shell<R: Read>(
         closure: &FlakeClosure,
         client: &Client,
-        directories: (&Path, &Path),
-        sources: &BTreeMap<String, &[u8]>,
+        dirs: BuildDirs<'_>,
+        options: ClosureOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
+        let empty_sources = BTreeMap::new();
+        let empty_fixed = FixedOutputNars::default();
         Self::for_goal(
             closure,
             Goal::DevShell,
             client,
-            directories,
+            dirs.as_tuple(),
             LocalInputs {
-                sources: Cow::Borrowed(sources),
+                sources: Cow::Borrowed(options.sources.unwrap_or(&empty_sources)),
                 git: None,
-                fixed_nars: &FixedOutputNars::default(),
-                public_go_proxy: None,
-            },
-            fetch,
-        )
-    }
-
-    /// Like [Self::for_dev_shell], enabling the reviewed Go-module recipe
-    /// for the public module versions the host has explicitly approved, as
-    /// [Self::with_public_go_proxy] does for a package. On a signed-cache
-    /// miss, execution requests allowed module ZIPs from
-    /// `https://proxy.golang.org` through the caller's upstream transport,
-    /// which controls redirects and aggregate download budgets.
-    pub fn for_dev_shell_with_public_go_proxy<R: Read>(
-        closure: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        sources: &BTreeMap<String, &[u8]>,
-        proxy: &PublicGoProxy,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<Self, BuildError> {
-        Self::for_goal(
-            closure,
-            Goal::DevShell,
-            client,
-            directories,
-            LocalInputs {
-                sources: Cow::Borrowed(sources),
-                git: None,
-                fixed_nars: &FixedOutputNars::default(),
-                public_go_proxy: Some(proxy),
+                fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
+                public_go_proxy: options.public_go_proxy,
             },
             fetch,
         )
@@ -125,60 +100,38 @@ impl ClosurePlan {
 
 impl LocalFlake {
     /// Plan a development shell's inputs with [ClosurePlan::for_dev_shell],
-    /// supplying this snapshot's sources as [Self::plan] does. The caller
-    /// must authenticate the snapshot and closure. No builder runs here.
+    /// supplying this snapshot's sources as [Self::plan] does. Pass
+    /// [PlanOptions] for evaluation-fetched trees, approved public Go modules,
+    /// or demand-verified shallow Git trees. The caller must authenticate the
+    /// snapshot and closure. No builder runs here.
     pub fn plan_dev_shell<R: Read>(
         &self,
         closure: &FlakeClosure,
         client: &Client,
-        directories: (&Path, &Path),
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<ClosurePlan, BuildError> {
-        let sources = self.plan_sources(closure)?;
-        ClosurePlan::for_dev_shell(closure, client, directories, &sources, fetch)
-    }
-
-    /// Like [Self::plan_dev_shell], with downloads for explicitly approved
-    /// public Go modules enabled through
-    /// [ClosurePlan::for_dev_shell_with_public_go_proxy].
-    pub fn plan_dev_shell_with_public_go_proxy<R: Read>(
-        &self,
-        closure: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        proxy: &PublicGoProxy,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<ClosurePlan, BuildError> {
-        let sources = self.plan_sources(closure)?;
-        ClosurePlan::for_dev_shell_with_public_go_proxy(
-            closure,
-            client,
-            directories,
-            &sources,
-            proxy,
-            fetch,
-        )
-    }
-
-    /// Like [Self::plan_dev_shell], also supplying the trees `fetches`
-    /// fetched while evaluating `closure`, as [Self::plan_with_fetches] does
-    /// for a package.
-    pub fn plan_dev_shell_with_fetches<R: Read, F, T: Read>(
-        &self,
-        closure: &FlakeClosure,
-        client: &Client,
-        directories: (&Path, &Path),
-        fetches: &crate::LockedFetches<'_, F>,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<ClosurePlan, BuildError>
-    where
-        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
-    {
+        if let Some(trees) = options.shallow_git {
+            trees.verify_selection(self, closure, false)?;
+        }
         let mut sources = self.plan_sources(closure)?;
-        for (path, nar) in fetches.plan_sources(closure)? {
+        for (path, nar) in options.plan_sources(closure)? {
             sources.entry(path).or_insert(nar);
         }
-        ClosurePlan::for_dev_shell(closure, client, directories, &sources, fetch)
+        ClosurePlan::for_goal(
+            closure,
+            Goal::DevShell,
+            client,
+            dirs.as_tuple(),
+            LocalInputs {
+                sources: Cow::Owned(sources),
+                git: options.shallow_git,
+                fixed_nars: &FixedOutputNars::default(),
+                public_go_proxy: options.public_go_proxy,
+            },
+            fetch,
+        )
     }
 }
 
@@ -193,7 +146,7 @@ impl LocalFlake {
 /// without trying a local build. [ClosurePlan::for_dev_shell] builds what
 /// the cache lacks.
 ///
-/// As in [super::ClosurePlan::with_sources], `sources` maps original source
+/// As in [ClosureOptions::with_sources], `sources` maps original source
 /// store paths to complete, uncompressed NARs. Only direct source edges may
 /// use them. A failed identity check never falls back to the cache. Supply an
 /// empty map to require all sources from the cache. The transport returns
