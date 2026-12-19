@@ -48,6 +48,38 @@ fn split_checks_pattern_before_text_and_charges_per_match() {
 }
 
 #[test]
+fn literal_delimiters_need_no_pattern_limit_or_search_table() {
+    // Nix 2.36 accepts both. A literal is searched directly, so neither
+    // its length nor a long unmatched subject exhausts the budget.
+    let long = "a".repeat(1025);
+    assert_eq!(
+        evaluate(&format!(r#"builtins.split "{long}" "x" == ["x"]"#)),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        evaluate(&format!(
+            r#"builtins.split "{long}" "x{long}y" == ["x" [] "y"]"#
+        )),
+        Ok(Value::Bool(true))
+    );
+    let subject = "a".repeat(400_000);
+    assert_eq!(
+        evaluate(&format!(
+            r#"builtins.length (builtins.split "\\." "{subject}")"#
+        )),
+        Ok(Value::Int(1))
+    );
+    // Every match is still charged.
+    assert_eq!(
+        evaluate(&format!(
+            r#"builtins.length (builtins.split "a" "{}")"#,
+            "a".repeat(35000)
+        )),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
 fn single_ascii_classes_split_one_byte_at_a_time() {
     // Verified against Nix 2.36. nixvim converts camelCase option names
     // to snake_case with the first pattern.
