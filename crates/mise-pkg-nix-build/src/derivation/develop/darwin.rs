@@ -77,7 +77,8 @@ impl DevShellPlan {
     /// short enough to relocate into, as for `scratch`. Hold exclusive
     /// access while it may be empty, and keep it unchanged while any run
     /// uses it; runs that verify it only read it and can share it. A failed
-    /// relocation empties it again. A mismatch, such as an interrupted
+    /// relocation empties it again, or its error says that it could not. A
+    /// mismatch, such as an interrupted
     /// relocation or another closure, is an error, and the directory is
     /// left as found: remove it (for example with
     /// [mise_pkg_relocate::remove_tree]) under exclusive access to start
@@ -114,14 +115,7 @@ impl DevShellPlan {
         }
         match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
             Ok(report) => Ok(report.objects),
-            Err(err) => {
-                // Keep the relocation error. A remaining entry only makes
-                // the next run fail verification.
-                for entry in inputs.read_dir()?.flatten() {
-                    let _ = mise_pkg_relocate::remove_tree(&entry.path());
-                }
-                Err(err.into())
-            }
+            Err(err) => Err(rolled_back(inputs, err)),
         }
     }
 
@@ -256,6 +250,51 @@ fn an_abandoned_scratch_removes_its_sealed_trees() {
     }
     drop(Scratch(Some(directory.clone())));
     assert!(!directory.exists());
+}
+
+/// Empty `inputs` after a failed relocation into it. Report the relocation
+/// error, and also any failure to empty the directory: what remains fails
+/// the next run's verification until it is removed.
+fn rolled_back(inputs: &Path, err: std::io::Error) -> BuildError {
+    let empty = || -> std::io::Result<()> {
+        for entry in inputs.read_dir()? {
+            remove_tree(&entry?.path())?;
+        }
+        Ok(())
+    };
+    match empty() {
+        Ok(()) => err.into(),
+        Err(cleanup) => BuildError::Io(std::io::Error::new(
+            cleanup.kind(),
+            format!(
+                "relocating development inputs failed ({err}), and {} could not be \
+                 emptied again: {cleanup}",
+                inputs.display()
+            ),
+        )),
+    }
+}
+
+#[test]
+fn a_failed_relocation_empties_the_inputs_or_says_it_could_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inputs = tmp.path().join("inputs");
+    let object = inputs.join("object");
+    fs::create_dir_all(&object).unwrap();
+    fs::write(object.join("file"), b"sealed").unwrap();
+    for path in [object.join("file"), object.clone()] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let failed = || std::io::Error::other("relocation failed");
+    let error = rolled_back(&inputs, failed());
+    assert_eq!(error.to_string(), BuildError::from(failed()).to_string());
+    assert_eq!(inputs.read_dir().unwrap().count(), 0);
+    // A directory that cannot be listed keeps both errors.
+    let file = tmp.path().join("file");
+    fs::write(&file, b"").unwrap();
+    let message = rolled_back(&file, failed()).to_string();
+    assert!(message.contains("relocation failed"), "{message}");
+    assert!(message.contains("could not be emptied again"), "{message}");
 }
 
 fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output, BuildError> {

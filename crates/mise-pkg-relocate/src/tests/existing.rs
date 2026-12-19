@@ -221,6 +221,50 @@ fn rejects_file_flags() {
     check_reuse(prefix, verify(), &report);
 }
 
+// Reuse signs each image on a private copy, which holds a directory open
+// until its group is signed. A group ends before a subdirectory, so the
+// copies never pile up with depth.
+#[cfg(target_os = "macos")]
+#[test]
+fn signs_reused_copies_before_descending() {
+    use std::process::Command;
+    let source = private();
+    let output = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let image = source.path().join("image");
+    fs::write(source.path().join("main.c"), "int main(void) { return 0; }").unwrap();
+    let built = Command::new("/usr/bin/cc")
+        .arg(source.path().join("main.c"))
+        .arg("-o")
+        .arg(&image)
+        .arg(format!("-Wl,-rpath,{}/lib", library.store_path))
+        .status()
+        .unwrap();
+    assert!(built.success());
+    // Each level holds an image, then a directory with the next level.
+    let mut dir = input(source.path(), program);
+    for _ in 0..6 {
+        fs::create_dir_all(dir.join("b")).unwrap();
+        fs::copy(&image, dir.join("a")).unwrap();
+        dir = dir.join("b");
+    }
+    fs::remove_file(&image).unwrap();
+    fs::remove_file(source.path().join("main.c")).unwrap();
+    fs::write(input(source.path(), library), b"inert").unwrap();
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    assert_eq!(report.macho_files_signed, 6);
+    crate::binary::LIVE_SCRATCH.with(|(_, peak)| peak.set(0));
+    check_reuse(
+        prefix,
+        verify_relocated(source.path(), prefix, &objects),
+        &report,
+    );
+    let (live, peak) = crate::binary::LIVE_SCRATCH.with(|(live, peak)| (live.get(), peak.get()));
+    assert_eq!((live, peak), (0, 1));
+}
+
 // An ACL entry can let another user write to a prefix whose mode bits look
 // sealed. Any entry, on a file, a directory or a link, is a mismatch.
 #[cfg(target_os = "macos")]

@@ -1112,17 +1112,24 @@ fn copy_directory(
         let node = child(name, state)?;
         #[cfg(target_os = "macos")]
         if matches!(node, Copied::Image(..) | Copied::Reused(_)) {
-            let (group, next) = rest.split_at(rest.len().min(group_size));
+            let group = &rest[..rest.len().min(group_size)];
             let mut nodes = Vec::with_capacity(group.len());
             nodes.push(node);
+            // Sign the group before descending into a directory, so that
+            // pending copies, each holding a private directory open, never
+            // accumulate with depth.
             for name in &group[1..] {
+                if fs::symlink_metadata(input.join(name))?.is_dir() {
+                    break;
+                }
                 nodes.push(child(name, state)?);
             }
             sign_images(&mut nodes, state)?;
+            let taken = nodes.len();
             for (name, node) in group.iter().zip(nodes) {
                 hash.add(name, node.digest()?);
             }
-            rest = next;
+            rest = &rest[taken..];
             continue;
         }
         hash.add(name, node.digest()?);
