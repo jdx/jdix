@@ -24,7 +24,9 @@ use std::time::Duration;
 
 /// The build directory is this and a digest of the first output's name,
 /// the same in every build of a derivation, in the canonical temporary
-/// directory: `/private/tmp`, not `/tmp`. Programs that call `getcwd` or
+/// directory: `/private/tmp`, not `/tmp`. When something this user's
+/// executor did not make holds that name, it is this and 32 random hex
+/// digits instead, see [fallback_build_name]. Programs that call `getcwd` or
 /// `realpath` there, as cargo and compilers do, see the path the builder
 /// was given, so what they record matches `NIX_BUILD_TOP`. Inside the
 /// private store directory they would see its canonical spelling, which
@@ -33,6 +35,18 @@ use std::time::Duration;
 /// build of another derivation whose store directory has the same name
 /// cannot reach it.
 const BUILD: &str = "mise-pkg-build-";
+
+/// How many unpredictable names a build tries, once the derivation's own
+/// name for its store or build directory is taken, before it gives up.
+/// Another user cannot guess them, so only someone filling `/tmp` with
+/// directories can take them all.
+const FALLBACKS: usize = 64;
+
+/// The characters of a fallback private store directory's five, see
+/// [StorePlan::reserve]. Only lowercase, as the file system usually ignores
+/// case. At least one is a letter Nix's base-32 hashes never use, see
+/// [fallback_store_name].
+const STORE_CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 #[cfg(test)]
 mod tests;
@@ -129,12 +143,12 @@ pub(super) static FAIL_RECORD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mu
 impl StorePlan {
     pub(super) fn run(&self) -> Result<Built, BuildError> {
         let host_shell = self.host_shell()?;
-        let (store, lock) = self.reserve()?;
+        let (store, lock, build) = self.reserve()?;
         let physical = store.canonicalize()?;
         // Builders can leave read-only directories behind. Remove both
         // directories before unlocking, so that a waiting build of the same
         // derivation starts again in new ones.
-        let result = self.build_directory(&physical).and_then(|build| {
+        let result = self.build_directory(&physical, build).and_then(|build| {
             let result = self.run_in(&store, &physical, &build, host_shell);
             let cleanup = remove_tree(&build);
             let built = result?;
@@ -159,14 +173,27 @@ impl StorePlan {
     /// the lock is free was left by a build that did not finish, whose
     /// processes may still be able to write to it. When it proves that none
     /// of them can still run, see [stale], remove it and its build directory
-    /// and start again. Otherwise fail the build without touching them, as
-    /// for anything else at the path.
-    fn reserve(&self) -> Result<(PathBuf, fs::File), BuildError> {
+    /// and start again. Otherwise fail the build without touching them.
+    ///
+    /// Anything else at the path, such as a directory another user made to
+    /// block this derivation's builds, is never touched either. The build
+    /// then uses `/tmp/` and five random characters instead, which no other
+    /// user can predict, and a random build directory name, as the lock no
+    /// longer covers the derivation's own: see [fallback_build_name]. Its
+    /// paths keep their lengths, but outputs can differ from other builds
+    /// wherever they record those paths or bytes derived from them, such as
+    /// a hash. A fallback name is only ever used
+    /// fresh. Returns the store directory, its lock and the name of the
+    /// build directory to create, which it records.
+    fn reserve(&self) -> Result<(PathBuf, fs::File, String), BuildError> {
         let first = self.outputs.values().next();
         let name = first
             .and_then(|name| name.get(..5))
             .ok_or_else(|| Invalid("no outputs".into()))?;
-        let store = Path::new("/tmp").join(name);
+        let own = Path::new("/tmp").join(name);
+        let mut store = own.clone();
+        let mut build = self.build_name()?;
+        let mut fallbacks = 0;
         // The plan created the build's directory, so it shows this user.
         let uid = fs::metadata(&self.directory)?.uid();
         loop {
@@ -184,7 +211,7 @@ impl StorePlan {
             rustix::fs::setxattr(
                 fresh.path(),
                 BUILD_MARKER,
-                self.build_name()?.as_bytes(),
+                build.as_bytes(),
                 rustix::fs::XattrFlags::empty(),
             )
             .map_err(io::Error::from)?;
@@ -208,7 +235,7 @@ impl StorePlan {
                 Ok(()) => {
                     // Now at `store`: keep the guard from removing it.
                     let _ = fresh.keep();
-                    return Ok((store, lock));
+                    return Ok((store, lock, build));
                 }
                 Err(rustix::io::Errno::EXIST) => drop(lock),
                 Err(e) => return Err(io::Error::from(e).into()),
@@ -223,11 +250,20 @@ impl StorePlan {
                 Err(rustix::io::Errno::NOENT) => continue,
                 Err(_) => false,
             };
-            if !found.is_dir() || found.uid() != uid || found.mode() & 0o7777 != 0o700 || !marked {
-                return Err(Invalid(format!(
-                    "{} is not a private store directory of this user",
-                    store.display()
-                )));
+            let foreign =
+                !found.is_dir() || found.uid() != uid || found.mode() & 0o7777 != 0o700 || !marked;
+            if foreign || fallbacks > 0 {
+                fallbacks += 1;
+                if fallbacks > FALLBACKS {
+                    return Err(Invalid(format!(
+                        "{} is not a private store directory of this user, and {FALLBACKS} \
+                         random names in /tmp were taken too",
+                        own.display()
+                    )));
+                }
+                store = Path::new("/tmp").join(fallback_store_name()?);
+                build = fallback_build_name()?;
+                continue;
             }
             let other = match fs::File::open(&store) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -269,19 +305,44 @@ impl StorePlan {
         Ok(host_shell)
     }
 
-    /// Create the build directory, see [BUILD], next to the canonical
-    /// private store directory. The store directory's lock covers it, as
-    /// every build of the derivation takes that lock, so one already there
-    /// was left by a build that did not finish, or made by someone else:
-    /// fail without touching it. Like the store directory, the path is the
-    /// same for every user, so that outputs recording it are the same
-    /// everywhere, and another user can occupy it.
-    fn build_directory(&self, physical: &Path) -> Result<PathBuf, BuildError> {
+    /// Create the build directory `name`, see [BUILD], next to the
+    /// canonical private store directory, which records the name. The store
+    /// directory's lock covers it, as every build of the derivation takes
+    /// that lock, so a private directory of this user already there was left
+    /// by a build that did not finish: fail without touching it. Like the
+    /// store directory, the derivation's own name is the same for every
+    /// user, so that outputs recording it are the same everywhere, and so
+    /// another user can occupy it. Anything there that this user's executor
+    /// did not make, such as another user's directory, is never touched:
+    /// record and use a name nobody can predict instead.
+    fn build_directory(&self, physical: &Path, mut name: String) -> Result<PathBuf, BuildError> {
         let tmp = physical
             .parent()
             .ok_or_else(|| Invalid("private store directory at the root".into()))?;
-        let name = self.build_name()?;
-        let id = create_private(tmp, &name, rustix::process::getuid().as_raw())?;
+        let uid = rustix::process::getuid().as_raw();
+        let mut fallbacks = 0;
+        let id = loop {
+            if let Some(id) = create_private(tmp, &name, uid)? {
+                break id;
+            }
+            fallbacks += 1;
+            if fallbacks > FALLBACKS {
+                return Err(Invalid(format!(
+                    "{} is not a build directory of this user, and {FALLBACKS} random names \
+                     were taken too",
+                    tmp.join(&name).display()
+                )));
+            }
+            // Recorded before it exists, so that recovery never misses it.
+            name = fallback_build_name()?;
+            rustix::fs::setxattr(
+                physical,
+                BUILD_MARKER,
+                name.as_bytes(),
+                rustix::fs::XattrFlags::REPLACE,
+            )
+            .map_err(io::Error::from)?;
+        };
         let build = tmp.join(name);
         let id = id.to_string();
         if let Err(e) = rustix::fs::setxattr(
@@ -851,8 +912,11 @@ fn mentioned(paths: &[PathBuf], uid: u32) -> io::Result<bool> {
 /// that is sticky, as `/private/tmp` is, so only `uid` and root can rename
 /// or remove entries `uid` owns there, and the new directory must be `uid`'s
 /// with no access for anyone else. Nothing below it can then be swapped
-/// either. Returns its identity.
-fn create_private(parent: &Path, name: &str, uid: u32) -> Result<Identity, BuildError> {
+/// either. Returns its identity, or `None` when something this user's
+/// executor did not make holds the name: anything but a private directory
+/// of `uid`, such as another user's directory, a link or a directory others
+/// can enter. That is left untouched, for the caller to use another name.
+fn create_private(parent: &Path, name: &str, uid: u32) -> Result<Option<Identity>, BuildError> {
     use rustix::fs::{AtFlags, FileType, Mode, fstat, mkdirat, openat, statat};
     let path = parent.join(name);
     let dir = trusted_parent(parent)?;
@@ -860,14 +924,18 @@ fn create_private(parent: &Path, name: &str, uid: u32) -> Result<Identity, Build
         Ok(()) => (),
         Err(rustix::io::Errno::EXIST) => {
             // Name what is there, without following or touching it.
-            let found = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+            let found = match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(found) => found,
+                // Gone again: try another name all the same.
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(io::Error::from(e).into()),
+            };
             let kind = FileType::from_raw_mode(found.st_mode as _);
-            if kind != FileType::Directory || found.st_uid != uid {
-                return Err(Invalid(format!(
-                    "{} is not a build directory of this user. Another user or program \
-                     made it, and only they or an administrator can remove it.",
-                    path.display()
-                )));
+            if kind != FileType::Directory
+                || found.st_uid != uid
+                || found.st_mode as u32 & 0o077 != 0
+            {
+                return Ok(None);
             }
             return Err(Invalid(format!(
                 "{} already exists. A build that did not finish may have left it: make \
@@ -895,7 +963,46 @@ fn create_private(parent: &Path, name: &str, uid: u32) -> Result<Identity, Build
         // this user's.
         let _ = rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR);
     }
-    checked
+    checked.map(Some)
+}
+
+/// `len` characters of `chars`, from the kernel's random number generator,
+/// so that another user cannot guess them.
+fn random_name(chars: &[u8], len: usize) -> io::Result<String> {
+    // Drop bytes past the last whole multiple of the alphabet, so that
+    // every character is equally likely.
+    let limit = 256 - 256 % chars.len();
+    let mut random = fs::File::open("/dev/urandom")?;
+    let mut name = String::with_capacity(len);
+    let mut byte = [0];
+    while name.len() < len {
+        random.read_exact(&mut byte)?;
+        let byte = usize::from(byte[0]);
+        if byte < limit {
+            name.push(char::from(chars[byte % chars.len()]));
+        }
+    }
+    Ok(name)
+}
+
+/// Five characters of [STORE_CHARS] no other user can predict, with at
+/// least one of `e`, `o`, `t` and `u`, which Nix's base-32 hashes never
+/// contain. A fallback name is then never another derivation's own, so one
+/// that a build that did not finish leaves cannot block a derivation whose
+/// own name is free: 36^5 - 32^5, about 27 million names.
+fn fallback_store_name() -> io::Result<String> {
+    loop {
+        let name = random_name(STORE_CHARS, 5)?;
+        if name.bytes().any(|b| !super::NIX32.contains(&b)) {
+            return Ok(name);
+        }
+    }
+}
+
+/// A build directory name no other user can predict, as long as the
+/// derivation's own one, see [BUILD].
+fn fallback_build_name() -> io::Result<String> {
+    Ok(format!("{BUILD}{}", random_name(b"0123456789abcdef", 32)?))
 }
 
 /// Sets its flag when dropped.

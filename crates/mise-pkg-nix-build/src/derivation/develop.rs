@@ -149,7 +149,7 @@ impl DevShellPlan {
             pool: &pool,
             sandbox_paths: &sandbox_paths,
         };
-        let mut plan = StorePlan::prepare(&drv, b"dev-shell", &context, &bindings)?;
+        let mut plan = StorePlan::prepare_unbuilt(&drv, b"dev-shell", &context, &bindings)?;
         // Never let passAsFile turn the withheld hook into a readable
         // shellHookPath, or replace a required setup binding by a file.
         for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
@@ -232,13 +232,12 @@ impl DevShellPlan {
                 "structured development shell attributes".into(),
             ));
         }
+        // Never built, so lists that only check its outputs do not apply.
+        drv.validate_dev_root(name)?;
         #[cfg(target_os = "macos")]
-        let out = drv.validate_without_build_files(name)?;
+        let out = drv.without_build_files()?;
         #[cfg(target_os = "linux")]
-        let out = {
-            drv.validate(name)?;
-            drv.single_out()?
-        };
+        let out = drv.single_out()?;
         if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
             return Err(Invalid(format!("inconsistent shell output {out}")));
         }
