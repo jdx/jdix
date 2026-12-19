@@ -106,3 +106,21 @@ flag "--since <rev>" help="Install only rows added since this revision's review,
 flag "--shard <part>" help="Install part I/N of each system's rows, counting from 0"
 '''
 run = 'bash catalog/check-platform.sh ${usage_since:+--since "$usage_since"} ${usage_shard:+--shard "$usage_shard"}'
+
+[tasks.docs]
+description = "Start the documentation development server"
+tools = { aube = "latest", node = "24" }
+dir = "docs"
+run = "aube install && exec aube run docs:dev"
+
+[tasks."build:docs"]
+description = "Build and verify the documentation website"
+tools = { aube = "latest", node = "24" }
+dir = "docs"
+run = "aube install && exec aube run docs:build"
+
+[tasks."check:links"]
+description = "Check internal links and anchors in the built documentation"
+depends = ["build:docs"]
+tools = { lychee = "0.24.2" }
+run = "lychee --offline --include-fragments --root-dir \"$PWD/docs/.vitepress/dist\" --fallback-extensions html 'docs/.vitepress/dist/**/*.html'"

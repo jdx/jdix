@@ -5,14 +5,6 @@ use std::collections::BTreeSet;
 const CACHE: &str = "tests/fixtures/jq-1.8.2/cache";
 const LIBIDN2: &str = "q0lbdx5yv93a3md74kjhm0v2kljjii89.narinfo";
 
-// stage-install over the jq fixture with the same synthetic key as PUBLIC.
-const JQ_SIGNATURE: [u8; 64] = [
-    43, 59, 34, 85, 54, 192, 221, 23, 131, 165, 138, 136, 232, 61, 64, 160, 58, 212, 174, 150, 248,
-    71, 171, 148, 250, 39, 116, 151, 119, 15, 137, 172, 146, 0, 65, 96, 253, 208, 155, 120, 170, 9,
-    147, 4, 134, 108, 158, 199, 106, 108, 216, 198, 201, 5, 5, 56, 1, 18, 56, 133, 156, 199, 17,
-    11,
-];
-
 fn jq_shard() -> Shard {
     let resolution = fs::read("tests/fixtures/jq-1.8.2/resolution.json").unwrap();
     let bundle = generate_install(vec![InstallRecord {
@@ -21,10 +13,7 @@ fn jq_shard() -> Shard {
         max_prefix_bytes: 50,
     }])
     .unwrap();
-    let manifest = Manifest::verify(&bundle.manifest, &JQ_SIGNATURE, &PUBLIC).unwrap();
-    manifest
-        .open("jq", "x86_64-linux", bundle.shards.values().next().unwrap())
-        .unwrap()
+    bundle.shard("jq", "x86_64-linux").unwrap()
 }
 
 fn jq(shard: &Shard) -> Output<'_> {

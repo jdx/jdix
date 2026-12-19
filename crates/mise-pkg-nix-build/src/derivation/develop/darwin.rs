@@ -12,6 +12,7 @@ use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
 use mise_pkg_relocate::RelocatedObject;
 use mise_pkg_store::source::LargeSource;
+use mise_pkg_store::system;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -68,8 +69,11 @@ impl DevShellPlan {
     /// `inputs` for later runs instead of copying them for each command.
     /// An empty `inputs` receives a durable, read-only relocation. A
     /// populated one is verified against the inputs as
-    /// [mise_pkg_relocate::verify_relocated_trees] does, reading every byte
-    /// and trusting no earlier result, and is never changed. Only the
+    /// [mise_pkg_relocate::verify_relocated_trees] does, and is never
+    /// changed. That reads every byte only when the directory changed since
+    /// its relocation or last full check, by the fingerprint kept beside it
+    /// as `.mise-pkg-fingerprint-<name>` (see [mise_pkg_relocate::Check]),
+    /// in the same private parent. Remove that file with the directory. Only the
     /// command's build directory is created under `scratch` and removed.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated
@@ -106,17 +110,31 @@ impl DevShellPlan {
         self.invoke_relocated(scratch, argv, snapshot, Some(inputs))
     }
 
-    // Relocate the inputs durably into an empty directory, or verify an
-    // earlier relocation there.
-    fn reused_inputs(&self, inputs: &Path) -> Result<Vec<RelocatedObject>, BuildError> {
-        let trees = relocation_trees(self.plan.closure.values());
-        if inputs.read_dir()?.next().is_some() {
-            return Ok(mise_pkg_relocate::verify_relocated_trees(&trees, inputs)?.objects);
-        }
-        match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
-            Ok(report) => Ok(report.objects),
-            Err(err) => Err(rolled_back(inputs, err)),
-        }
+    /// Like [Self::run_relocated_trusted] for inputs in the user's system
+    /// store ([mise_pkg_store::system]), which the command uses in place, at
+    /// their original paths: nothing is copied, rewritten or signed again.
+    /// Every input must be at its store path. Only the command's build
+    /// directory is created under `scratch` and removed.
+    pub fn run_in_system_store_trusted(
+        &self,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+    ) -> Result<Output, BuildError> {
+        self.invoke(scratch, argv, None, Inputs::System)
+    }
+
+    /// Like [Self::run_in_system_store_trusted], with a disposable writable
+    /// copy of the selected project as in
+    /// [Self::run_relocated_trusted_in_snapshot].
+    pub fn run_in_system_store_trusted_in_snapshot(
+        &self,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: &LargeSource<'_>,
+        cwd: &Path,
+    ) -> Result<Output, BuildError> {
+        let snapshot = Some(Snapshot::new(snapshot, cwd)?);
+        self.invoke(scratch, argv, snapshot, Inputs::System)
     }
 
     fn invoke_relocated(
@@ -126,6 +144,51 @@ impl DevShellPlan {
         snapshot: Option<Snapshot<'_>>,
         reuse: Option<&Path>,
     ) -> Result<Output, BuildError> {
+        let inputs = match reuse {
+            Some(inputs) => Inputs::Reused(inputs),
+            None => Inputs::Scratch,
+        };
+        self.invoke(scratch, argv, snapshot, inputs)
+    }
+
+    // Relocate the inputs durably into an empty directory, or verify an
+    // earlier relocation there.
+    fn reused_inputs(&self, inputs: &Path) -> Result<Vec<RelocatedObject>, BuildError> {
+        let trees = relocation_trees(self.plan.closure.values());
+        if inputs.read_dir()?.next().is_some() {
+            let manifest = fingerprint(inputs);
+            let check = manifest.as_deref().map_or(
+                mise_pkg_relocate::Check::Full,
+                mise_pkg_relocate::Check::Fingerprint,
+            );
+            let report = mise_pkg_relocate::verify_relocated_trees_with(&trees, inputs, check)?;
+            return Ok(report.objects);
+        }
+        // Tidiness only: a fingerprint of an earlier relocation can never
+        // vouch for this one, whose entries all have new inodes or change
+        // times. So a manifest that cannot be removed, as in a parent
+        // another user can write to, does not stop the relocation.
+        forget_fingerprint(inputs);
+        match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
+            Ok(report) => {
+                record_fingerprint(inputs, &report);
+                Ok(report.objects)
+            }
+            Err(err) => Err(rolled_back(inputs, err)),
+        }
+    }
+
+    fn invoke(
+        &self,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: Option<Snapshot<'_>>,
+        source: Inputs<'_>,
+    ) -> Result<Output, BuildError> {
+        let reuse = match source {
+            Inputs::Reused(inputs) => Some(inputs),
+            Inputs::Scratch | Inputs::System => None,
+        };
         if argv.first().is_none_or(|arg| {
             let program = arg.as_ref().as_encoded_bytes();
             program.is_empty() || program.starts_with(b"-") || program.contains(&b'/')
@@ -152,13 +215,14 @@ impl DevShellPlan {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(scratch)?;
         let temp = Scratch(Some(temp.keep()));
-        let prefix = match reuse {
-            Some(inputs) => inputs.to_owned(),
-            None => temp.path().join("s"),
+        let prefix = match source {
+            Inputs::Reused(inputs) => inputs.to_owned(),
+            Inputs::Scratch => temp.path().join("s"),
+            Inputs::System => PathBuf::from(system::STORE),
         };
         let build = temp.path().join("b");
         let work = build.join("work");
-        if reuse.is_none() {
+        if let Inputs::Scratch = source {
             fs::DirBuilder::new().mode(0o700).create(&prefix)?;
         }
         fs::create_dir(&build)?;
@@ -170,15 +234,31 @@ impl DevShellPlan {
             None => work.clone(),
         };
 
-        let objects = match reuse {
-            Some(inputs) => self.reused_inputs(inputs)?,
-            None => {
+        let mut names = BTreeMap::new();
+        let mut inputs = Vec::new();
+        if let Inputs::System = source {
+            // Each input is already where the shell names it.
+            system::SystemStore::open().map_err(std::io::Error::from)?;
+            for object in plan.closure.values() {
+                if object.path.as_os_str() != object.store_path.as_str() {
+                    return Err(Invalid(format!(
+                        "{} is not in the system store",
+                        object.store_path
+                    )));
+                }
+                let name = store_name(&object.store_path)?;
+                names.insert(name, &object.store_path[..]);
+                inputs.push(object.path.clone());
+            }
+        }
+        let objects = match source {
+            Inputs::Reused(inputs) => self.reused_inputs(inputs)?,
+            Inputs::Scratch => {
                 let trees = relocation_trees(plan.closure.values());
                 mise_pkg_relocate::relocate_scratch(&trees, &prefix)?
             }
+            Inputs::System => Vec::new(),
         };
-        let mut names = BTreeMap::new();
-        let mut inputs = Vec::new();
         for object in &objects {
             names.insert(
                 store_name(&object.source.store_path)?,
@@ -214,6 +294,17 @@ impl DevShellPlan {
         // Use the build cleaner even when collecting the output failed.
         temp.finish(output)
     }
+}
+
+/// Where a command's inputs come from.
+#[derive(Clone, Copy)]
+enum Inputs<'a> {
+    /// A fresh relocation under the scratch directory.
+    Scratch,
+    /// A durable relocation in this directory.
+    Reused(&'a Path),
+    /// The system store, in place.
+    System,
 }
 
 /// A scratch directory that the build cleaner removes on every path.
@@ -255,6 +346,41 @@ fn an_abandoned_scratch_removes_its_sealed_trees() {
 /// Empty `inputs` after a failed relocation into it. Report the relocation
 /// error, and also any failure to empty the directory: what remains fails
 /// the next run's verification until it is removed.
+/// The reserved name of the fingerprint kept beside a prefix, which
+/// [mise_pkg_relocate::Check::Fingerprint] compares before reading every
+/// byte. Never a staging name (`@`, `.mise-pkg-install-`), and reserved
+/// against prefix names in the same way.
+const FINGERPRINT: &str = ".mise-pkg-fingerprint-";
+
+/// Where reuse keeps the fingerprint of `prefix`: beside it, as
+/// `.mise-pkg-fingerprint-<name>`, in the caller's directory. A parent that
+/// is not private to its owner leaves it unused, and every reuse reads every
+/// byte. A prefix removed and made again at the same path has new inodes
+/// and ctimes, so a manifest left behind never matches it, and could only
+/// ever vouch for the same relocation of the same closure at that path.
+fn fingerprint(prefix: &Path) -> Option<PathBuf> {
+    let mut name = std::ffi::OsString::from(FINGERPRINT);
+    name.push(prefix.file_name()?);
+    Some(prefix.with_file_name(name))
+}
+
+/// Record the fingerprint of a relocation that has just finished directly
+/// into `prefix` and sealed it. Failing to costs only the next reuse a full
+/// check.
+fn record_fingerprint(prefix: &Path, report: &mise_pkg_relocate::Report) {
+    if let Some(manifest) = fingerprint(prefix) {
+        let _ = mise_pkg_relocate::record_fingerprint(prefix, report, &manifest);
+    }
+}
+
+/// Remove the fingerprint of `prefix`, which is being emptied or replaced,
+/// if it can.
+fn forget_fingerprint(prefix: &Path) {
+    if let Some(manifest) = fingerprint(prefix) {
+        let _ = fs::remove_file(manifest);
+    }
+}
+
 fn rolled_back(inputs: &Path, err: std::io::Error) -> BuildError {
     let empty = || -> std::io::Result<()> {
         for entry in inputs.read_dir()? {

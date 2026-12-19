@@ -1,5 +1,5 @@
 use mise_pkg_catalog::{
-    BundleRows, PromoteInstall, Stage, StageInstall, Verify, VerifyInstall, VerifyRows,
+    BundleRows, PromoteInstall, StageInstall, Verify, VerifyInstall, VerifyRows,
 };
 use std::error::Error;
 use std::ffi::OsStr;
@@ -22,7 +22,6 @@ pub(super) struct Catalog {
 pub(super) enum CatalogCommand {
     BundleRows(BundleRows),
     VerifyRows(VerifyRows),
-    Stage(Stage),
     StageInstall(StageInstall),
     Verify(Verify),
     VerifyInstall(VerifyInstall),
