@@ -15,6 +15,7 @@ use super::{
     read_private_record, store, sync_directory,
 };
 use crate::Object;
+use crate::dirs::{self, reopen_parent};
 use crate::metadata::PREFIX;
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, fstat, openat, renameat_with, statat,
@@ -27,7 +28,6 @@ use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
-use std::sync::Arc;
 
 pub(super) const DIRECTORY: &str = "links-v1";
 pub(super) const QUARANTINE: &str = "quarantine-v1";
@@ -98,33 +98,50 @@ fn walk(
     found: impl Fn(&rustix::fs::Stat) -> bool,
 ) -> io::Result<bool> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root = Arc::new(store::open_private(store)?);
-    let mut pending = vec![(mount(&*root)?, root, OsString::from(name(object)?))];
+    // Depth first, holding only the directory whose entries are examined:
+    // each level keeps its identity, its mount and the entries still to
+    // examine.
+    let mut parent = store::open_private(store)?;
+    let mut levels = vec![(
+        dirs::identity(&fstat(&parent)?),
+        mount(&parent)?,
+        vec![OsString::from(name(object)?)],
+    )];
     let mut remaining = crate::nar::MAX_NODES;
-    while let Some((on, parent, entry)) = pending.pop() {
+    while let Some((_, on, pending)) = levels.last_mut() {
+        let on = *on;
+        let Some(entry) = pending.pop() else {
+            levels.pop();
+            if let Some((id, ..)) = levels.last() {
+                parent = reopen_parent(&parent, *id)?;
+            }
+            continue;
+        };
         remaining = remaining
             .checked_sub(1)
             .ok_or_else(|| invalid("stored tree exceeds limits"))?;
-        let stat = statat(&*parent, &entry, AtFlags::SYMLINK_NOFOLLOW)?;
+        let stat = statat(&parent, &entry, AtFlags::SYMLINK_NOFOLLOW)?;
         if found(&stat) {
             return Ok(true);
         }
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             continue;
         }
-        let child = Arc::new(File::from(openat(&*parent, &entry, flags, Mode::empty())?));
-        let mount = mount(&*child)?;
+        let child = File::from(openat(&parent, &entry, flags, Mode::empty())?);
+        let mount = mount(&child)?;
         if mount != on {
             return Err(invalid("mount inside a linked tree"));
         }
-        for name in Dir::read_from(&*child)? {
+        let mut names = Vec::new();
+        for name in Dir::read_from(&child)? {
             let name = name?;
             let name = name.file_name().to_bytes();
             if !matches!(name, b"." | b"..") {
-                let name = OsStr::from_bytes(name).to_owned();
-                pending.push((mount, child.clone(), name));
+                names.push(OsStr::from_bytes(name).to_owned());
             }
         }
+        levels.push((dirs::identity(&fstat(&child)?), mount, names));
+        parent = child;
     }
     Ok(false)
 }
@@ -397,4 +414,30 @@ fn leased() -> io::Error {
         io::ErrorKind::WouldBlock,
         "a lease is live in this store; retry repair after it is released",
     )
+}
+
+#[test]
+fn walks_deep_trees_with_few_descriptors() {
+    use std::os::unix::fs::PermissionsExt;
+    if !crate::dirs::with_descriptor_limit(64) {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    fs::set_permissions(store.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let name = "00000000000000000000000000000000-deep";
+    let object = Object {
+        store_path: format!("{PREFIX}{name}"),
+        nar_hash: String::new(),
+        nar_size: 0,
+        references: vec![],
+        url: String::new(),
+        compression: crate::Compression::None,
+        file_hash: String::new(),
+        file_size: 0,
+    };
+    let deepest = crate::dirs::nest(&store.path().join(name), 300);
+    assert!(!has_extra_links(store.path(), &object).unwrap());
+    // Found at the bottom, so the walk got there.
+    fs::hard_link(deepest.join("f"), deepest.join("g")).unwrap();
+    assert!(has_extra_links(store.path(), &object).unwrap());
 }

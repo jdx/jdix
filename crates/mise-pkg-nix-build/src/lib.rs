@@ -67,6 +67,8 @@ mod paths;
 mod runtime;
 mod sandbox;
 mod sources;
+#[cfg(test)]
+mod test_support;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::SubstitutionReceipt;
 #[cfg(target_os = "linux")]

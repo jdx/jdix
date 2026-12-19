@@ -781,99 +781,35 @@ pub(crate) fn relocation_trees<'a>(
 }
 
 /// Remove a tree even if the builder left read-only directories in it.
+/// However deep the builder nested it, the walk holds one directory open,
+/// and it never follows a link. A missing tree is not an error.
+#[cfg(unix)]
+pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
+    mise_pkg_relocate::remove_tree(path)
+}
+
+/// Remove a tree even if the builder left read-only directories in it.
+#[cfg(not(unix))]
 pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            make_writable(path)?;
+            let mut pending = vec![path.to_path_buf()];
+            while let Some(dir) = pending.pop() {
+                if !dir.symlink_metadata()?.is_dir() {
+                    continue;
+                }
+                let mut permissions = fs::metadata(&dir)?.permissions();
+                permissions.set_readonly(false);
+                fs::set_permissions(&dir, permissions)?;
+                for entry in fs::read_dir(&dir)? {
+                    pending.push(entry?.path());
+                }
+            }
             fs::remove_dir_all(path)
         }
         result => result,
     }
-}
-
-/// Let the owner remove every directory below `path`, however deep a builder
-/// nested it. Symlinks are never followed: each directory is changed and
-/// opened through its parent's descriptor, and checked against what was
-/// found, so a process the builder left running cannot redirect the walk.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn make_writable(path: &Path) -> io::Result<()> {
-    use rustix::fs::{self as rfs, Dir};
-
-    let Some(root) = writable_dir(rfs::CWD, path)? else {
-        return Ok(());
-    };
-    // Depth first, holding one descriptor for each directory on the current
-    // path, however wide the tree is, as `fs::remove_dir_all` does.
-    let mut open = vec![Dir::new(root)?];
-    while let Some(dir) = open.last_mut() {
-        let Some(entry) = dir.read() else {
-            open.pop();
-            continue;
-        };
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == c"." || name == c".." {
-            continue;
-        }
-        if let Some(child) = writable_dir(dir.fd()?, name)? {
-            open.push(Dir::new(child)?);
-        }
-    }
-    Ok(())
-}
-
-/// Give the owner full access to `name` in `dir` and open it, if it is a
-/// directory. Linux builds leave no process behind, as Bubblewrap's PID
-/// namespace ends with them, and Linux cannot change a mode without
-/// following a link.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn writable_dir<Fd: std::os::fd::AsFd, P: rustix::path::Arg + Copy>(
-    dir: Fd,
-    name: P,
-) -> io::Result<Option<std::os::fd::OwnedFd>> {
-    use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags};
-
-    let found = rfs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(found.st_mode as rfs::RawMode) != FileType::Directory {
-        return Ok(None);
-    }
-    #[cfg(target_os = "macos")]
-    let flags = AtFlags::SYMLINK_NOFOLLOW;
-    #[cfg(not(target_os = "macos"))]
-    let flags = AtFlags::empty();
-    rfs::chmodat(&dir, name, Mode::RWXU, flags)?;
-    let opened = rfs::openat(
-        &dir,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let now = rfs::fstat(&opened)?;
-    if (now.st_dev, now.st_ino) != (found.st_dev, found.st_ino) {
-        return Err(io::Error::other("directory changed during removal"));
-    }
-    Ok(Some(opened))
-}
-
-/// Let the owner remove every directory below `path`, however deep a builder
-/// nested it. Symlinks are never followed.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn make_writable(path: &Path) -> io::Result<()> {
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        if !dir.symlink_metadata()?.is_dir() {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        }
-        for entry in fs::read_dir(&dir)? {
-            pending.push(entry?.path());
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -900,10 +836,15 @@ mod tests {
         assert!(found("/nix/store/ /nix/store/eeeeeeee-x /nix/store/").is_empty());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn scratch_cleanup_removes_deep_read_only_directories() {
         use std::os::unix::fs::PermissionsExt;
+        // Deeper than the descriptors a process may hold: macOS shells
+        // start with a soft limit of 256.
+        if !crate::test_support::with_descriptor_limit(64) {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let top = tmp.path().join("build");
         let mut dirs = vec![top.clone()];
