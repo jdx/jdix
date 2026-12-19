@@ -881,10 +881,9 @@ def native_selection(ctx, selection, row, work_root):
     out = ctx.results / "native" / pid / selection.tag
     h.clear(out)
     out.mkdir(parents=True)
-    if selection.kind == "shell":
-        command = "develop" if h.DARWIN else "develop-local"
-    else:
-        command = "realize"
+    # Shells build what the cache lacks on both systems: Bubblewrap on
+    # Linux, Seatbelt on macOS.
+    command = "develop-local" if selection.kind == "shell" else "realize"
     result = {"id": pid, "tag": selection.tag, "kind": selection.kind, "command": command}
     # stage_native requires strace on Linux.
     linux_audit = not h.DARWIN
@@ -895,7 +894,7 @@ def native_selection(ctx, selection, row, work_root):
         work = work_root / f"{mode[:2]}"
         h.clear(work)
         work.mkdir(parents=True, mode=0o700)
-        selection_args = [selection.fragment] if command == "develop" else [selection.kind, selection.fragment]
+        selection_args = [selection.kind, selection.fragment]
         cmd = [str(ctx.binary), command, str(ctx.data / "nars"), str(ctx.data / "mirror"), mode, str(work),
                ctx.system, *selection_args, str(project), str(ctx.data / "git" / f"{pid}.tracked"), rev,
                last_modified]
