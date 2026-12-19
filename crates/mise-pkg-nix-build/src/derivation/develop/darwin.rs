@@ -8,7 +8,6 @@ use super::DevShellPlan;
 use crate::derivation::store::{private_dir, relocation_trees, remove_tree, store_name};
 use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
-use mise_pkg_relocate::RelocatedObject;
 use mise_pkg_store::source::LargeSource;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
