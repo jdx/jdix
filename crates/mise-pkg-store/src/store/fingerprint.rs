@@ -107,6 +107,86 @@ pub(super) fn verify(
     Ok(())
 }
 
+/// For each of `objects` in `store`, by name and signed NAR size and hash:
+/// whether a recorded fingerprint matches it unchanged, as the fast path
+/// of [verify] checks. An object that does not match is left to [verify].
+///
+/// Every entry of every object is checked on one set of threads, so many
+/// small objects take no longer than one large one with as many entries.
+pub(super) fn matched(store: &Path, objects: &[(&OsStr, u64, &str)]) -> Vec<bool> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let Ok(directory) = directory(store) else {
+        return vec![false; objects.len()];
+    };
+    let manifests: Vec<Option<Vec<u8>>> = objects
+        .iter()
+        .map(|&(name, nar_size, nar_hash)| {
+            let mut recorded = read(&directory, &directory.join(name)).ok()?;
+            let binding = binding(name, nar_size, nar_hash);
+            recorded.starts_with(&binding).then(|| {
+                recorded.drain(..binding.len());
+                recorded
+            })
+        })
+        .collect();
+    let parsed: Vec<Option<Vec<Recorded<'_>>>> = manifests
+        .iter()
+        .map(|manifest| recorded(manifest.as_deref()?))
+        .collect();
+    let failed: Vec<AtomicBool> = parsed
+        .iter()
+        .map(|entries| AtomicBool::new(entries.is_none()))
+        .collect();
+    // Up to this many entries of one object per job.
+    const CHUNK: usize = 512;
+    let jobs: Vec<(usize, &[Recorded<'_>])> = parsed
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entries)| Some((index, entries.as_deref()?)))
+        .flat_map(|(index, entries)| entries.chunks(CHUNK).map(move |chunk| (index, chunk)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        while let Some(&(index, entries)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if failed[index].load(Ordering::Relaxed) {
+                continue;
+            }
+            let root = store.join(objects[index].0);
+            let unchanged = entries.iter().all(|entry| {
+                out.clear();
+                let path = match entry.relative {
+                    [] => root.clone(),
+                    relative => root.join(OsStr::from_bytes(relative)),
+                };
+                describe(&path, entry.relative, &mut out).is_ok() && out == entry.bytes
+            });
+            if !unchanged {
+                failed[index].store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(CHECK_THREADS)
+        .min(jobs.len());
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        work();
+        // A helper that panicked leaves its jobs unchecked: match nothing.
+        if helpers.into_iter().any(|helper| helper.join().is_err()) {
+            for failed in &failed {
+                failed.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    failed
+        .iter()
+        .map(|failed| !failed.load(Ordering::Relaxed))
+        .collect()
+}
+
 /// Remove every fingerprint in `store`, so that the next reuse of each
 /// verbatim object hashes it in full.
 pub(crate) fn forget_all(store: &Path) -> io::Result<()> {

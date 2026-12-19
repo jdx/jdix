@@ -465,3 +465,58 @@ fn settling_waits_for_the_clock_and_refuses_what_it_cannot_order() {
         assert!(manifests::settle(temp.path(), &changed).is_err(), "{index}");
     }
 }
+
+// All objects are checked at once. Each answer is its own: a change in a
+// late chunk of a large object fails that object alone.
+#[test]
+fn objects_are_matched_together_and_each_on_its_own() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let names: Vec<String> = (0..20).map(|i| format!("{:032}-object{i}", i)).collect();
+    for (i, name) in names.iter().enumerate() {
+        let root = store.join(name);
+        fs::create_dir(&root).unwrap();
+        // The first object has many entries, so many jobs.
+        for file in 0..if i == 0 { 3000 } else { 3 } {
+            fs::write(root.join(format!("f{file:05}")), b"").unwrap();
+        }
+        let key = (1, "sha256:0");
+        manifests::verify(&store, &root, key, || Ok(())).unwrap();
+    }
+    Fixture::settle();
+    let keys = |hash: &'static str| -> Vec<(&OsStr, u64, &str)> {
+        names
+            .iter()
+            .map(|name| (OsStr::new(name), 1, hash))
+            .collect()
+    };
+    assert!(
+        manifests::matched(&store, &keys("sha256:0"))
+            .iter()
+            .all(|m| *m)
+    );
+    // Another signed hash matches nothing.
+    assert!(
+        !manifests::matched(&store, &keys("sha256:1"))
+            .iter()
+            .any(|m| *m)
+    );
+    // A change to the last file of the large object, and to a small one.
+    for (object, file) in [(0, "f02999"), (7, "f00002")] {
+        let path = store.join(&names[object]).join(file);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let matched = manifests::matched(&store, &keys("sha256:0"));
+    for (index, matched) in matched.into_iter().enumerate() {
+        assert_eq!(matched, index != 0 && index != 7, "{index}");
+    }
+    // An object without a manifest.
+    let mut missing = keys("sha256:0");
+    missing.push((
+        OsStr::new("00000000000000000000000000000099-none"),
+        1,
+        "sha256:0",
+    ));
+    assert!(!manifests::matched(&store, &missing)[20]);
+}

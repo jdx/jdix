@@ -8,6 +8,7 @@ use crate::{
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -110,6 +111,7 @@ fn install_recursive_nar(
         store,
         dependencies: HashSet::new(),
         verbatim: false,
+        fingerprinted: false,
     };
     let expected = (nar.len() as u64, nar_hash.as_str());
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
@@ -339,6 +341,31 @@ impl Client {
             .iter()
             .map(|record| (record.object.store_path.as_str(), record))
             .collect();
+        // Check every existing verbatim object's fingerprint at once, on
+        // shared threads, rather than each in turn below.
+        let fingerprinted: HashSet<&str> = if verbatim {
+            let existing: Vec<_> = objects
+                .iter()
+                .map(|record| &record.object)
+                .filter(|object| !missing.contains(&object.store_path[PREFIX.len()..]))
+                .collect();
+            let keys: Vec<_> = existing
+                .iter()
+                .map(|object| {
+                    let name = OsStr::new(&object.store_path[PREFIX.len()..]);
+                    (name, object.nar_size, object.nar_hash.as_str())
+                })
+                .collect();
+            let matched = fingerprint::matched(&store, &keys);
+            existing
+                .iter()
+                .zip(matched)
+                .filter(|(_, matched)| *matched)
+                .map(|(object, _)| object.store_path.as_str())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
         let mut transfer_budget = MAX_CLOSURE_SIZE;
@@ -365,6 +392,7 @@ impl Client {
                     .map(|r| &r[PREFIX.len()..])
                     .collect(),
                 verbatim,
+                fingerprinted: fingerprinted.contains(object.store_path.as_str()),
             };
             let local = |source| Error::Store {
                 path: object.store_path.clone(),
@@ -675,7 +703,9 @@ fn install_archive<R: Read>(
     let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
     match path.symlink_metadata() {
         // Prefixes never link a verbatim object, so its fingerprint covers
-        // every link to its files.
+        // every link to its files. One that matched before the walk is
+        // reused at once.
+        Ok(_) if links.verbatim && links.fingerprinted => return Ok(Publication::Reused),
         Ok(_) if links.verbatim => {
             return fingerprint::verify(links.store, path, (nar_size, nar_hash), || verify(path))
                 .map(|()| Publication::Reused);
@@ -869,6 +899,7 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
             .map(|p| &p[PREFIX.len()..])
             .collect(),
         verbatim: false,
+        fingerprinted: false,
     };
     let path = store.join(&object.store_path[PREFIX.len()..]);
     verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)
