@@ -943,7 +943,9 @@ each of the flake's values on its own as well. A piece the flake leaves to the u
 unknown text: it can complete an escape the flake starts, and the user's own prompt
 never makes the flake's untrusted. Unknown text can also end in `$` or `\$`, as `\w\$`
 does, so flake text right after it must not start with `(`, `{`, `[` or `\W` (a
-directory's own name), which would make `$(`, `${` or `$[`. A user prompt that leaves
+directory's own name), which would make `$(`, `${` or `$[`. It can end in a backslash
+too, so that text must not start with an octal digit: `x\4` then `4(id)` is `\44(id)`,
+which decodes to `$(id)`. A user prompt that leaves
 `$(` or a backquote open is already broken and is not guarded. A prompt is inert only if every backslash starts
 one of the display escapes `\u`, `\h`, `\H`, `\w`, `\W`, `\n`, `\r`, `\e`, `\a`, `\[`,
 `\]`, `\\`, `\t`, `\T`, `\@`, `\A`, `\d`, `\j`, `\l`, `\s`, `\v`, `\V`, `\!` and `\#`,
