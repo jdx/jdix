@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "macos")]
 mod clone;
 mod existing;
-pub(crate) use existing::Existing;
+pub(crate) use existing::{Checks, Existing};
 #[cfg(target_os = "linux")]
 pub(crate) mod sync;
 
@@ -59,6 +59,8 @@ const VERIFY_BATCH: usize = 32;
 pub struct CopyState {
     pub report: Report,
     pub(crate) existing: Option<Existing>,
+    /// Comparisons with an existing tree, run while the walk goes on.
+    pub(crate) checks: Option<Checks>,
     #[cfg(target_os = "linux")]
     writes: sync::Writes,
     #[cfg(target_os = "macos")]
@@ -123,6 +125,25 @@ impl CopyState {
         }
     }
 
+    /// Compare the existing file at `output` with `data`, on the threads of
+    /// [Self::checks] when there are any.
+    fn compare(
+        &mut self,
+        existing: Existing,
+        input: &Path,
+        output: &Path,
+        executable: bool,
+        data: Vec<u8>,
+    ) -> io::Result<Copied> {
+        let copied = Copied::file(executable, &data);
+        let mode = sealed_mode(executable);
+        match &mut self.checks {
+            Some(checks) => checks.file(existing, input, output, mode, data)?,
+            None => existing.file(input, output, mode, &data)?,
+        }
+        Ok(copied)
+    }
+
     fn finish_file(
         &mut self,
         input: &Path,
@@ -139,8 +160,7 @@ impl CopyState {
                 self.report.macho_files_signed += 1;
                 #[cfg(target_os = "macos")]
                 if binary::sign_in_place(&mut data) {
-                    existing.file(input, output, sealed_mode(executable), &data)?;
-                    return Ok(Copied::file(executable, &data));
+                    return self.compare(existing, input, output, executable, data);
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(staged) = binary::Staged::prepare(input, name, &data)? {
@@ -153,7 +173,7 @@ impl CopyState {
                 }
                 data = binary::signed_copy(input, name, &data)?;
             }
-            existing.file(input, output, sealed_mode(executable), &data)?;
+            return self.compare(existing, input, output, executable, data);
         } else {
             // Signing rewrites the file. [seal] removes write access once the
             // entire relocation has been checked.

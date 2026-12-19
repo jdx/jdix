@@ -566,7 +566,16 @@ fn copy_all(
             return Err(invalid(format!("reserved name for {}", source.store_path)));
         }
         let target = output.join(name);
-        let tree_sha256 = tree::copy(input, &target, paths, &source.store_path, &mut state)
+        // An existing tree's files are compared on other threads. The first
+        // mismatch in walk order is the one reported, as when comparing each
+        // in turn, before any error the walk met later.
+        if state.existing.is_some() {
+            state.checks = Some(tree::Checks::new());
+        }
+        let copied = tree::copy(input, &target, paths, &source.store_path, &mut state);
+        let checked = state.checks.take().map_or(Ok(()), tree::Checks::finish);
+        let tree_sha256 = checked
+            .and(copied)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.report.objects.push(RelocatedObject {
             source: (*source).clone(),
