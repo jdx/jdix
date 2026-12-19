@@ -99,7 +99,9 @@ pub fn path_info(ctx: &Context, cmd: PathInfo) -> Result<()> {
     let mut seen = BTreeSet::new();
     for (root, drv) in &roots {
         let found = closure_infos(&session, root)?;
-        let valid = found.is_some() || super::store::find_realised(&session.root, root)?.is_some();
+        // A receipt outlives the path it describes after `store gc`; only
+        // a realised path is valid.
+        let valid = super::store::find_realised(&session.root, root)?.is_some();
         // path-info never realises anything. Like upstream, it says what a
         // build would do, then fails.
         if !valid {

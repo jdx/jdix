@@ -504,7 +504,7 @@ fn dry_run_reports_what_would_be_built() {
         .output()
         .unwrap();
     assert_success(&out);
-    assert_eq!((stderr(&out).as_str(), stdout(&out)), ("", json));
+    assert_eq!((stderr(&out).as_str(), stdout(&out)), ("", json.clone()));
     // A dry run realises nothing.
     assert!(fx.prefixes().is_empty());
 
@@ -534,6 +534,183 @@ fn dry_run_reports_what_would_be_built() {
             "[{{\"drvPath\":\"\",\"outputs\":{{\"out\":\"{}\"}}}}]\n",
             path.display()
         )
+    );
+
+    // A build would reuse the realised output, or replay its receipt once
+    // collected, without the cache's narinfo.
+    for entry in fs::read_dir(&fx.cache).unwrap() {
+        let entry = entry.unwrap().path();
+        if entry.extension().is_some_and(|e| e == "narinfo") {
+            fs::remove_file(entry).unwrap();
+        }
+    }
+    let dry_run = || {
+        let out = fx
+            .shim()
+            .args(["build", ".#hello", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        assert_eq!((stderr(&out).as_str(), stdout(&out)), ("", json.clone()));
+    };
+    dry_run();
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert!(fx.prefixes().is_empty());
+    dry_run();
+}
+
+#[test]
+fn empty_key_and_substituter_lists() {
+    let fx = Fixture::cached();
+    let drv = fx.eval_raw(".#hello.drvPath");
+    // No trusted key: evaluation works, and every signature is refused.
+    let out = fx
+        .shim()
+        .args(["eval", "--raw", ".#greeting"])
+        .args(["--option", "trusted-public-keys", ""])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "hi");
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--no-link"])
+        .args(["--option", "trusted-public-keys", ""])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!(
+            "error: binary cache: {}: no valid trusted signature\n",
+            fx.out_path("hello")
+        ),
+    );
+    // No substituter: every narinfo is a miss, so the output is built.
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--no-link", "--offline"])
+        .args(["--option", "substituters", ""])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!("error: cannot build '{drv}' in offline mode\n"),
+    );
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--dry-run"])
+        .args(["--option", "substituters", ""])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        format!("this derivation will be built:\n  {drv}\n")
+    );
+    assert!(fx.prefixes().is_empty(), "{:?}", fx.prefixes());
+}
+
+#[test]
+fn a_failing_substituter_passes_to_the_next() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let fx = Fixture::cached();
+    // An unreadable cache fails with an error other than a miss.
+    let bad = fx.base.join("unreadable-cache");
+    fs::create_dir(&bad).unwrap();
+    fs::set_permissions(&bad, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let both = format!("file://{} file://{}", bad.display(), fx.cache.display());
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--no-link", "--print-out-paths"])
+        .args(["--option", "substituters", &both])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    // Alone, its failure is the error: never a miss that builds.
+    let only = format!("file://{}", bad.display());
+    let out = fx
+        .shim()
+        .args(["build", ".#fail", "--no-link", "--offline"])
+        .args(["--option", "substituters", &only])
+        .output()
+        .unwrap();
+    fs::set_permissions(&bad, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let text = stderr(&out);
+    assert!(text.contains("Permission denied"), "{text}");
+    assert!(!text.contains("offline mode"), "{text}");
+}
+
+/// Add `multi`, with outputs `out` and `dev`, and the fixed-output `src`
+/// to the fixture's flake.
+fn more_packages(fx: &Fixture) {
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text
+        .replacen(
+            "      fail = mk",
+            r#"      multi = mk "multi-${hello.name}" { outputs = [ "out" "dev" ]; };
+      src = derivation {
+        name = "src";
+        inherit system;
+        builder = "builtin:fetchurl";
+        url = "https://example.invalid/src";
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+      };
+      fail = mk"#,
+            1,
+        )
+        .replacen("inherit hello fail;", "inherit hello fail multi src;", 1);
+    assert!(text.contains("multi src;"), "{text}");
+    fs::write(&path, text).unwrap();
+}
+
+#[test]
+fn links_are_named_by_output() {
+    let fx = Fixture::new();
+    more_packages(&fx);
+    fx.publish("multi", &hello_tree(), &fx.trusted);
+    fx.publish("multi.dev", &fail_tree(), &fx.trusted);
+    let out_path = build_path(&fx, ".#multi^out");
+    let dev_path = build_path(&fx, ".#multi^dev");
+    let result = fx.flake.join("result");
+    let result_dev = fx.flake.join("result-dev");
+
+    // Only `out` goes without a suffix, whatever the outputs' order.
+    let out = fx.shim().args(["build", ".#multi^dev"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(fs::read_link(&result_dev).unwrap(), dev_path);
+    assert!(result.symlink_metadata().is_err());
+    fs::remove_file(&result_dev).unwrap();
+    let out = fx.shim().args(["build", ".#multi^*"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(fs::read_link(&result).unwrap(), out_path);
+    assert_eq!(fs::read_link(&result_dev).unwrap(), dev_path);
+}
+
+#[test]
+fn a_fixed_output_root_is_fetched_rather_than_substituted() {
+    let fx = Fixture::new();
+    more_packages(&fx);
+    let drv = fx.eval_raw(".#src.drvPath");
+    // Substitution refuses a fixed-output root, so this reaches the local
+    // path, which offline refuses in turn.
+    let out = fx
+        .shim()
+        .args(["build", ".#src", "--no-link", "--offline"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!("error: cannot build '{drv}' in offline mode\n"),
     );
 }
 
@@ -888,6 +1065,13 @@ fn path_info_reports_verified_metadata() {
         .unwrap();
     assert_success(&out);
     assert!(stderr(&out).starts_with("warning: '--json' without '--json-format' is deprecated"));
+
+    // Collected, the output is not valid, though its receipt remains.
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert!(fx.prefixes().is_empty());
+    let out = fx.shim().args(["path-info", ".#hello"]).output().unwrap();
+    assert_failure(&out, 1, &format!("error: path '{logical}' is not valid\n"));
 }
 
 // The native CLI: the same library code as the shim, with jdix's own output.

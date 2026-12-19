@@ -134,11 +134,15 @@ impl Session {
         LockedFetches::new(&self.cache, LockedFetchPolicy::default(), self.sender())
     }
 
-    /// Fetch a key from the configured substituters, in order. Only a
-    /// narinfo that every substituter reports missing is a miss. Offline,
-    /// a network substituter has nothing, so only local caches can hit.
+    /// Fetch a key from the configured substituters, in order. A
+    /// substituter that fails passes the key to the next. Only a narinfo
+    /// that every substituter reports missing is a miss, as is every
+    /// narinfo when none is configured; otherwise the first failure is the
+    /// error. Offline, a network substituter has nothing, so only local
+    /// caches can hit. Callers verify what comes back.
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
         let mut last = None;
+        let mut failed = None;
         for base in self.substituters.borrow().iter() {
             let base = base.trim_end_matches('/');
             let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://")
@@ -154,13 +158,16 @@ impl Session {
             match result {
                 Ok(body) => return Ok(body),
                 Err(err) if is_missing(&err) => last = Some(err),
-                Err(err) => return Err(cache_error(key, err)),
+                Err(err) => {
+                    self.report.debug(&format!("{base}/{key}: {err}"));
+                    failed.get_or_insert(err);
+                }
             }
         }
-        match last {
-            Some(err) => Err(cache_error(key, err)),
-            None => Err(io::Error::other("no substituters are configured")),
-        }
+        let err = failed
+            .or(last)
+            .unwrap_or_else(|| io::ErrorKind::NotFound.into());
+        Err(cache_error(key, err))
     }
 
     /// Say a missing attribute as upstream does, naming the flake.
@@ -348,9 +355,14 @@ impl Runtime {
     }
 
     fn publish_path(path: &Path, value: &impl Serialize) -> Result<()> {
+        // Never keep a record that reading would refuse.
+        let bytes = serde_json::to_vec(value)?;
+        if bytes.len() as u64 > MAX_RECEIPT {
+            return Err(Error::msg("jdix receipt is too large"));
+        }
         let parent = path.parent().expect("receipt has a parent");
         let temp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&temp, value)?;
+        temp.as_file().write_all(&bytes)?;
         temp.as_file().sync_all()?;
         temp.persist(path).map_err(|e| e.error)?;
         File::open(parent)?.sync_all()?;
@@ -535,7 +547,13 @@ impl Session {
                 }
             }
         }
-        if substituted.is_none() {
+        // A fixed output is never substituted as a root. The local planner
+        // fetches it by its pinned hash.
+        let fixed = closure
+            .derivations
+            .get(&closure.drv_path)
+            .is_some_and(|drv| drv.json["outputs"][name].get("hash").is_some());
+        if substituted.is_none() && !fixed {
             substituted = ClosurePlan::substitute_recorded(
                 closure,
                 name,
@@ -573,6 +591,17 @@ impl Session {
         Ok(Realised { path })
     }
 
+    /// Whether a build can use `logical` without a cache or a builder:
+    /// it is realised, or a recorded substitution can replay it. The
+    /// record is not verified here.
+    pub fn reusable(&self, logical: &str) -> Result<bool> {
+        if crate::store::find_realised(&self.root, logical)?.is_some() {
+            return Ok(true);
+        }
+        let runtime = Runtime::open(&self.root, &format!("output:{logical}"))?;
+        Ok(runtime.read::<Signed>()?.is_some())
+    }
+
     fn build_locally(
         &self,
         flake: &Flake,
@@ -608,7 +637,11 @@ impl Session {
             }
             Ok(report.relocation)
         };
-        if let Some(saved) = runtime.read::<Local>()? {
+        // A record that no longer restores vouches for nothing: build afresh.
+        let restored = runtime.read::<Local>().and_then(|saved| {
+            let Some(saved) = saved else {
+                return Ok(None);
+            };
             let mut pin = [0u8; 32];
             hex::decode_to_slice(&saved.pin, &mut pin)
                 .map_err(|_| Error::msg("invalid jdix receipt"))?;
@@ -621,7 +654,12 @@ impl Session {
                 mise_pkg_nix_build::BuildDirs::new(&store, &builds),
                 mise_pkg_nix_build::PlanOptions::new().with_fetches(fetches),
             )?;
-            return relocate(package);
+            Ok(Some(package))
+        });
+        match restored {
+            Ok(Some(package)) => return relocate(package),
+            Ok(None) => {}
+            Err(err) => self.report.debug(&format!("restoring {logical}: {err}")),
         }
         if self.settings.offline {
             return Err(Error::msg(format!(
@@ -728,4 +766,23 @@ pub fn select_outputs(
     names.sort_by(|a, b| all[a].cmp(&all[b]));
     names.dedup();
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_oversized_receipt_is_never_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = Runtime::open(&root, "output:x").unwrap();
+        runtime.publish(&"small").unwrap();
+        assert_eq!(runtime.read::<String>().unwrap().as_deref(), Some("small"));
+        // Serialized, this is two bytes over the limit.
+        let big = "a".repeat(MAX_RECEIPT as usize);
+        assert!(runtime.publish(&big).is_err());
+        assert_eq!(runtime.read::<String>().unwrap().as_deref(), Some("small"));
+    }
 }

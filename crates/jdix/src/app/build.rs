@@ -44,8 +44,8 @@ pub fn build(ctx: &Context, cmd: Build) -> Result<()> {
             .clone()
             .unwrap_or_else(|| PathBuf::from("result"));
         for (i, b) in built.iter().enumerate() {
-            for (j, (name, realised)) in b.outputs.iter().enumerate() {
-                let link = link_name(&base, i, if j == 0 { None } else { Some(name) });
+            for (name, realised) in &b.outputs {
+                let link = link_name(&base, i, name);
                 store::link_root(&session.root, &link, &realised.path)?;
             }
         }
@@ -68,14 +68,14 @@ pub fn build(ctx: &Context, cmd: Build) -> Result<()> {
     }
 }
 
-// `result`, `result-dev`, `result-1`, `result-1-dev`, as the Nix manual
-// describes for extra outputs and installables.
-fn link_name(base: &Path, index: usize, output: Option<&str>) -> PathBuf {
+// `result`, `result-dev`, `result-1`, `result-1-dev`: as the Nix manual
+// describes, every output but `out` adds its name, whatever its position.
+fn link_name(base: &Path, index: usize, output: &str) -> PathBuf {
     let mut name = base.as_os_str().to_owned();
     if index > 0 {
         name.push(format!("-{index}"));
     }
-    if let Some(output) = output {
+    if output != "out" {
         name.push(format!("-{output}"));
     }
     PathBuf::from(name)
@@ -152,7 +152,10 @@ fn dry_run(session: &Session, texts: &[String], as_json: bool) -> Result<()> {
         let mut cached = true;
         for name in &names {
             let logical = closure.outputs()[name].clone();
-            if let Some(key) = realise::narinfo_key(&logical) {
+            // A build reuses what it realised or can replay before it asks a cache.
+            if !session.reusable(&logical)?
+                && let Some(key) = realise::narinfo_key(&logical)
+            {
                 match session.substitute(&key) {
                     Ok(_) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => cached = false,
@@ -189,9 +192,9 @@ mod tests {
     #[test]
     fn link_names() {
         let base = Path::new("result");
-        assert_eq!(link_name(base, 0, None), Path::new("result"));
-        assert_eq!(link_name(base, 0, Some("dev")), Path::new("result-dev"));
-        assert_eq!(link_name(base, 1, None), Path::new("result-1"));
-        assert_eq!(link_name(base, 1, Some("dev")), Path::new("result-1-dev"));
+        assert_eq!(link_name(base, 0, "out"), Path::new("result"));
+        assert_eq!(link_name(base, 0, "dev"), Path::new("result-dev"));
+        assert_eq!(link_name(base, 1, "out"), Path::new("result-1"));
+        assert_eq!(link_name(base, 1, "dev"), Path::new("result-1-dev"));
     }
 }
