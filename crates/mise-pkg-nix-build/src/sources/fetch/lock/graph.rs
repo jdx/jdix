@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub(super) const ROOT: usize = 0;
 const MAX_LOCK_BYTES: usize = 4 << 20;
 const MAX_NODES: usize = 10_000;
+// Follows edges taken while resolving one path. More means a cycle.
+const MAX_FOLLOWS_HOPS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Edge {
@@ -58,9 +60,7 @@ impl Graph {
 
     /// Parse a version 5, 6 or 7 lock.
     pub(super) fn parse(text: &str) -> Result<Self, BuildError> {
-        if text.len() > MAX_LOCK_BYTES {
-            return Err(invalid("lock file exceeds 4 MiB"));
-        }
+        check_size(text)?;
         let value: Value = serde_json::from_str(text).map_err(invalid)?;
         let version = value["version"].as_u64();
         if !matches!(version, Some(5..=7)) {
@@ -213,13 +213,12 @@ impl Graph {
         let mut used = HashSet::new();
         labels[ROOT] = Some("root".to_owned());
         used.insert("root".to_owned());
-        let mut stack = vec![(ROOT, 0)];
-        while let Some((id, next)) = stack.last_mut() {
-            let Some((name, edge)) = self.nodes[*id].inputs.iter().nth(*next) else {
+        let mut stack = vec![self.nodes[ROOT].inputs.iter()];
+        while let Some(inputs) = stack.last_mut() {
+            let Some((name, edge)) = inputs.next() else {
                 stack.pop();
                 continue;
             };
-            *next += 1;
             let Edge::Node(child) = edge else { continue };
             if labels[*child].is_some() {
                 continue;
@@ -232,7 +231,7 @@ impl Graph {
             }
             used.insert(label.clone());
             labels[*child] = Some(label);
-            stack.push((*child, 0));
+            stack.push(self.nodes[*child].inputs.iter());
         }
         labels
     }
@@ -243,14 +242,13 @@ impl Graph {
         let mut out = BTreeMap::new();
         let mut seen = HashSet::from([ROOT]);
         let mut prefix: Vec<String> = Vec::new();
-        let mut stack = vec![(ROOT, 0)];
-        while let Some((id, next)) = stack.last_mut() {
-            let Some((name, edge)) = self.nodes[*id].inputs.iter().nth(*next) else {
+        let mut stack = vec![self.nodes[ROOT].inputs.iter()];
+        while let Some(inputs) = stack.last_mut() {
+            let Some((name, edge)) = inputs.next() else {
                 stack.pop();
                 prefix.pop();
                 continue;
             };
-            *next += 1;
             let mut path = prefix.clone();
             path.push(name.clone());
             match edge {
@@ -258,7 +256,7 @@ impl Graph {
                     out.insert(path, Flat::Locked(&self.nodes[*child].locked));
                     if seen.insert(*child) {
                         prefix.push(name.clone());
-                        stack.push((*child, 0));
+                        stack.push(self.nodes[*child].inputs.iter());
                     }
                 }
                 Edge::Follows(target) => {
@@ -268,6 +266,63 @@ impl Graph {
         }
         out
     }
+
+    /// The node an input path from the root reaches, following `follows`
+    /// edges. `None` when a name is missing or the edges loop.
+    pub(super) fn find(&self, path: &[String]) -> Option<usize> {
+        let mut hops = MAX_FOLLOWS_HOPS;
+        self.walk(path, &mut hops)
+    }
+
+    fn walk(&self, path: &[String], hops: &mut usize) -> Option<usize> {
+        let mut id = ROOT;
+        for name in path {
+            id = match self.nodes[id].inputs.get(name)? {
+                Edge::Node(child) => *child,
+                Edge::Follows(target) => {
+                    *hops = hops.checked_sub(1)?;
+                    self.walk(target, hops)?
+                }
+            };
+        }
+        Some(id)
+    }
+
+    /// Whether `path` names an input, through any of the paths that reach
+    /// a shared node.
+    pub(super) fn has_input(&self, path: &[String]) -> bool {
+        let Some((name, parent)) = path.split_last() else {
+            return false;
+        };
+        self.find(parent)
+            .is_some_and(|id| self.nodes[id].inputs.contains_key(name))
+    }
+
+    /// Check that every `follows` edge leads to an input, without a cycle,
+    /// as a reader of the lock requires. An empty path names the root.
+    pub(super) fn check_follows(&self) -> Result<(), BuildError> {
+        for (path, flat) in self.flatten() {
+            if let Flat::Follows(target) = flat
+                && self.find(target).is_none()
+            {
+                return Err(BuildError::Invalid(format!(
+                    "input '{}' follows '{}', which is not an input or is a cycle",
+                    path.join("/"),
+                    target.join("/")
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Check a lock's text against the size [Graph::parse] accepts, so a lock
+/// that is written can be read again.
+pub(super) fn check_size(text: &str) -> Result<(), BuildError> {
+    if text.len() > MAX_LOCK_BYTES {
+        return Err(invalid("lock file exceeds 4 MiB"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

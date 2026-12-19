@@ -202,6 +202,7 @@ pub(super) fn resolve<R: Read>(
     let objects = packfile(&response)
         .and_then(|pack| pack::parse(&pack, tree_fetch.limits))
         .map_err(fail)?;
+    drop(response);
     let (archive, _, last_modified) = verify_tree(&objects, rev, None, None, limits, label)?;
     let rev_count = if shallow {
         None
@@ -473,7 +474,7 @@ fn transfer<R: Read>(
     send(request)
         .and_then(|r| r.take(max as u64 + 1).read_to_end(&mut bytes))
         .map_err(|source| BuildError::Fetch {
-            url: request.url.to_owned(),
+            url: super::lock::reference::redact_url(request.url),
             source,
         })?;
     if bytes.len() > max {

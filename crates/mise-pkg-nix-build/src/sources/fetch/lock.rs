@@ -5,7 +5,7 @@
 
 mod declare;
 mod graph;
-mod reference;
+pub(super) mod reference;
 
 use super::{MAX_ENTRIES, MAX_NAR_BYTES, Request, git};
 use crate::BuildError;
@@ -15,9 +15,9 @@ use mise_pkg_store::source::{
     LargeSource, PinnedArchive, TarballLimits, nar_from_directory, nar_from_tarball,
     nar_from_unpinned_tarball,
 };
-use reference::Attrs;
+use reference::{Attrs, redact_url};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::io::{self, Read};
 use std::path::Path;
 use std::rc::Rc;
@@ -206,7 +206,8 @@ impl FlakeLocker {
                 entries: MAX_ENTRIES,
             },
         };
-        // The command line takes precedence over every declaration.
+        // The command line takes precedence over every declaration. A
+        // later override of a path wins, so an earlier one is never parsed.
         for (input, reference) in self.overrides.iter().rev() {
             let path = input_path(input);
             if path.is_empty() || path.iter().any(String::is_empty) {
@@ -214,11 +215,13 @@ impl FlakeLocker {
                     "invalid input path '{input}' for --override-input"
                 )));
             }
-            resolver.overrides.entry(path).or_insert(Override {
-                reference: Some(reference::parse(reference)?),
-                follows: None,
-                flake: None,
-            });
+            if let btree_map::Entry::Vacant(entry) = resolver.overrides.entry(path) {
+                entry.insert(Override {
+                    reference: Some(reference::parse(reference)?),
+                    follows: None,
+                    flake: None,
+                });
+            }
         }
         let root_old = match (&old, &self.update) {
             (Some(old), Update::None | Update::Inputs(_)) => {
@@ -234,12 +237,13 @@ impl FlakeLocker {
         let wants = resolver.declared(&[], declarations);
         resolver.compute(ROOT, wants, &[], root_old.as_slice(), true)?;
         let new = resolver.graph;
+        new.check_follows()?;
 
         let mut warnings = Vec::new();
         let flat = new.flatten();
         if let Update::Inputs(inputs) = &self.update {
             for input in inputs {
-                if !flat.contains_key(input) {
+                if !new.has_input(input) {
                     warnings.push(format!(
                         "'{}' does not match any input of this flake",
                         input.join("/")
@@ -248,6 +252,7 @@ impl FlakeLocker {
             }
         }
         let lock = new.serialize();
+        graph::check_size(&lock)?;
         let empty = Graph::empty();
         let before = old.as_ref().unwrap_or(&empty);
         let write = match &old {
@@ -611,7 +616,10 @@ where
         node: usize,
         parent_real: bool,
     ) -> Result<usize, BuildError> {
-        if let Some(id) = self.copied.get(&(lock, node)) {
+        // A node shared by several paths stays shared unless an update or
+        // override below this path may resolve it differently here.
+        let shared = !self.changes_below(path);
+        if shared && let Some(id) = self.copied.get(&(lock, node)) {
             return Ok(*id);
         }
         let old = self.olds[lock].graph.nodes[node].clone();
@@ -619,7 +627,9 @@ where
             inputs: BTreeMap::new(),
             ..old.clone()
         })?;
-        self.copied.insert((lock, node), id);
+        if shared {
+            self.copied.insert((lock, node), id);
+        }
         let prefix = self.olds[lock].prefix.clone();
         let mut wants = BTreeMap::new();
         let mut stale = false;
@@ -661,6 +671,16 @@ where
             self.compute(id, wants, path, &[(lock, node)], false)?;
         }
         Ok(id)
+    }
+
+    // Whether an update or override names an input below `path`.
+    fn changes_below(&self, path: &[String]) -> bool {
+        let below = |other: &Vec<String>| other.len() > path.len() && other.starts_with(path);
+        let updated = match self.update {
+            Update::Inputs(inputs) => inputs.iter().any(below),
+            _ => false,
+        };
+        updated || self.overrides.keys().any(below)
     }
 
     // Register a fetched flake's own lock, if it has one.
@@ -766,11 +786,12 @@ pub fn prefetch_flake<R: Read>(
         nar_bytes: LargeSource::MAX_NAR,
         entries: MAX_ARCHIVE_ENTRIES,
     };
-    let source = resolve_source(&mut send, &original, limits, reference)?;
+    let label = redact_url(reference);
+    let source = resolve_source(&mut send, &original, limits, &label)?;
     let store_path = source
         .archive
         .index()
-        .map_err(|err| BuildError::Invalid(format!("{reference}: {err}")))?
+        .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?
         .source_path()?;
     let mut locked = source.locked;
     locked.remove("narHash");
@@ -1064,7 +1085,8 @@ fn resolve_ref<R: Read>(
         };
         if found.id.is_empty() {
             return Err(BuildError::Invalid(format!(
-                "input '{label}': '{base}' has no commits"
+                "input '{label}': '{}' has no commits",
+                redact_url(base)
             )));
         }
         let rev = found.peeled.clone().unwrap_or_else(|| found.id.clone());
@@ -1076,8 +1098,9 @@ fn resolve_ref<R: Read>(
         return Ok((rev, full));
     }
     Err(BuildError::Invalid(format!(
-        "input '{label}': cannot find Git revision '{}' in '{base}'",
-        name.unwrap_or("HEAD")
+        "input '{label}': cannot find Git revision '{}' in '{}'",
+        name.unwrap_or("HEAD"),
+        redact_url(base)
     )))
 }
 
@@ -1156,7 +1179,8 @@ fn git_source<R: Read>(
         (resolved.archive, resolved.nar_hash)
     } else {
         return Err(BuildError::Unsupported(format!(
-            "input '{label}': Git URL '{url}'; only https and file URLs are supported"
+            "input '{label}': Git URL '{}'; only https and file URLs are supported",
+            redact_url(url)
         )));
     };
     if shallow {
@@ -1332,7 +1356,7 @@ fn download<R: Read>(
     })
     .and_then(|response| response.take(max as u64 + 1).read_to_end(&mut bytes))
     .map_err(|source| BuildError::Fetch {
-        url: url.to_owned(),
+        url: redact_url(url),
         source,
     })?;
     if bytes.len() > max {

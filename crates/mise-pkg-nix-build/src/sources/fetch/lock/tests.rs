@@ -827,3 +827,163 @@ fn locks_a_path_input() {
         serde_json::json!({"path": path.display().to_string(), "type": "path"})
     );
 }
+
+#[test]
+fn a_later_override_wins_before_an_earlier_one_is_parsed() {
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_A, &[("flake.nix", LEAF)]);
+    fake.github("o", "x", REV_B, &[("flake.nix", LEAF)]);
+    let flake = format!(r#"{{ inputs.x.url = "github:o/x/{REV_A}"; outputs = _: {{ }}; }}"#);
+    let outcome = FlakeLocker::new(&flake, None)
+        .override_input("x", "git+ftp://unsupported")
+        .override_input("x", &format!("github:o/x/{REV_B}"))
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    assert_eq!(lock["nodes"]["x"]["locked"]["rev"], REV_B);
+    let err = FlakeLocker::new(&flake, None)
+        .override_input("x", "git+ftp://unsupported")
+        .resolve(|request| fake.send(request))
+        .unwrap_err();
+    assert!(matches!(err, BuildError::Unsupported(_)), "{err}");
+}
+
+#[test]
+fn follows_must_lead_to_an_input() {
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_A, &[("flake.nix", LEAF)]);
+    let x = format!(r#"inputs.x.url = "github:o/x/{REV_A}";"#);
+    // A forward reference, a chain and the root itself are fine.
+    let flake = format!(
+        r#"{{ inputs.a.follows = "b"; inputs.b.follows = "x"; {x} inputs.self_.follows = ""; outputs = _: {{ }}; }}"#
+    );
+    let outcome = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    assert_eq!(lock["nodes"]["root"]["inputs"]["a"], json(r#"["b"]"#));
+    assert_eq!(lock["nodes"]["root"]["inputs"]["self_"], json("[]"));
+    for flake in [
+        format!(r#"{{ inputs.alias.follows = "missing"; {x} outputs = _: {{ }}; }}"#),
+        format!(r#"{{ inputs.alias.follows = "x/missing"; {x} outputs = _: {{ }}; }}"#),
+        r#"{ inputs.a.follows = "b"; inputs.b.follows = "a"; outputs = _: { }; }"#.to_owned(),
+    ] {
+        let err = FlakeLocker::new(&flake, None)
+            .resolve(|request| fake.send(request))
+            .unwrap_err();
+        assert!(err.to_string().contains("which is not an input"), "{err}");
+    }
+}
+
+#[test]
+fn never_returns_a_lock_too_large_to_read_again() {
+    let mut fake = Fake::default();
+    let url = format!("https://example.com/{}.json", "x".repeat(4000));
+    fake.bodies.insert(url.clone(), b"{}\n".to_vec());
+    let mut flake = format!("let u = \"{url}\"; in {{ inputs = {{\n");
+    for i in 0..600 {
+        flake += &format!("i{i} = {{ url = u; flake = false; }};\n");
+    }
+    flake += "}; outputs = _: { }; }\n";
+    let err = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds 4 MiB"), "{err}");
+    // The source was downloaded once and reused for every input.
+    assert_eq!(fake.take_log(), [url]);
+}
+
+#[test]
+fn updates_a_nested_input_through_only_the_named_path_of_a_shared_node() {
+    let mut fake = Fake::default();
+    fake.head("o", "c", REV_D);
+    fake.github("o", "c", REV_D, &[("flake.nix", LEAF)]);
+    let old = format!(
+        r#"{{"nodes": {{
+            "c": {{"locked": {{"lastModified": 1, "narHash": "sha256-c", "owner": "o", "repo": "c", "rev": "{REV_C}", "type": "github"}},
+                  "original": {{"owner": "o", "repo": "c", "type": "github"}}}},
+            "root": {{"inputs": {{"a": "s", "b": "s"}}}},
+            "s": {{"inputs": {{"child": "c"}},
+                  "locked": {{"lastModified": 1, "narHash": "sha256-s", "owner": "o", "repo": "s", "rev": "{REV_A}", "type": "github"}},
+                  "original": {{"owner": "o", "repo": "s", "rev": "{REV_A}", "type": "github"}}}}
+        }}, "root": "root", "version": 7}}"#
+    );
+    let flake = format!(
+        r#"{{ inputs.a.url = "github:o/s/{REV_A}"; inputs.b.url = "github:o/s/{REV_A}"; outputs = _: {{ }}; }}"#
+    );
+    // Without updates, the node stays shared.
+    let kept = FlakeLocker::new(&flake, Some(&old))
+        .resolve(offline)
+        .unwrap();
+    let lock: Value = serde_json::from_str(kept.lock()).unwrap();
+    assert_eq!(
+        lock["nodes"]["root"]["inputs"],
+        json(r#"{"a": "a", "b": "a"}"#)
+    );
+    // Updating b/child leaves a/child alone, in either visiting order.
+    for (named, other) in [("b", "a"), ("a", "b")] {
+        let updated = FlakeLocker::new(&flake, Some(&old))
+            .update_inputs([format!("{named}/child")])
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        assert!(updated.warnings().is_empty(), "{:?}", updated.warnings());
+        let lock: Value = serde_json::from_str(updated.lock()).unwrap();
+        let nodes = &lock["nodes"];
+        let child = |input: &str| {
+            let parent = nodes["root"]["inputs"][input].as_str().unwrap();
+            let child = nodes[parent]["inputs"]["child"].as_str().unwrap();
+            nodes[child]["locked"]["rev"].clone()
+        };
+        assert_eq!(child(named), REV_D, "{}", updated.lock());
+        assert_eq!(child(other), REV_C, "{}", updated.lock());
+    }
+}
+
+#[test]
+fn a_nar_hash_pin_must_be_a_string() {
+    for flake in [
+        format!(
+            r#"{{ inputs.x = {{ url = "github:o/x/{REV_A}"; narHash = true; }}; outputs = _: {{ }}; }}"#
+        ),
+        format!(
+            r#"{{ inputs.x = {{ type = "github"; owner = "o"; repo = "x"; rev = "{REV_A}"; narHash = 1; }}; outputs = _: {{ }}; }}"#
+        ),
+    ] {
+        let err = FlakeLocker::new(&flake, None).resolve(offline).unwrap_err();
+        assert!(
+            err.to_string().contains("'narHash' must be a string"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn a_url_nar_hash_pins_a_tarball() {
+    let mut fake = Fake::default();
+    fake.bodies.insert(
+        "https://example.com/a.tar.gz".into(),
+        github_tarball(REV_A, &[("data", b"x\n")], TIME),
+    );
+    let hash = sri(&flat_nar(&[("data", b"x\n")]));
+    let pinned = |hash: &str| {
+        let encoded = hash.replace('+', "%2B").replace('=', "%3D");
+        format!(
+            r#"{{ inputs.t = {{ url = "https://example.com/a.tar.gz?narHash={encoded}"; flake = false; }}; outputs = _: {{ }}; }}"#
+        )
+    };
+    let outcome = FlakeLocker::new(&pinned(&hash), None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    assert_eq!(lock["nodes"]["t"]["locked"]["narHash"], hash);
+    assert_eq!(lock["nodes"]["t"]["original"]["narHash"], hash);
+    assert_eq!(
+        lock["nodes"]["t"]["original"]["url"],
+        "https://example.com/a.tar.gz"
+    );
+    let other = sri(b"other");
+    let err = FlakeLocker::new(&pinned(&other), None)
+        .resolve(|request| fake.send(request))
+        .unwrap_err();
+    assert!(matches!(err, BuildError::Invalid(_)), "{err}");
+}
