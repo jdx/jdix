@@ -102,11 +102,18 @@ pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<P
 
 fn write_files(dest: &Path, files: &[(OsString, Vec<u8>)]) -> io::Result<()> {
     for (name, contents) in files {
-        let mut file = fs::OpenOptions::new()
+        // dest starts empty, so an existing name is a case or normalization
+        // collision on this volume. Keep the first in search order, which is
+        // the file pkg-config would find here.
+        let mut file = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o444)
-            .open(dest.join(name))?;
+            .open(dest.join(name))
+        {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
         file.write_all(contents)?;
         file.sync_all()?;
     }
@@ -149,12 +156,17 @@ fn read_pc(allowed: &[PathBuf], path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// Pin `${pcfiledir}` and add runtime paths to `Libs`. Lines that change
 /// are written back as one physical line; others are copied byte for byte.
 pub(crate) fn rewrite(contents: &[u8], pcfiledir: &Path) -> io::Result<Vec<u8>> {
-    let dir = pcfiledir_value(pcfiledir)?;
+    let mut dir = None;
     let mut vars: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     let mut kept = 0;
     let mut out = Vec::with_capacity(contents.len() + 64);
     for line in logical_lines(contents) {
-        let (text, pinned) = pin_pcfiledir(&line.text, &dir);
+        let (text, pinned) = pin_pcfiledir(&line.text, || {
+            if dir.is_none() {
+                dir = Some(pcfiledir_value(pcfiledir)?);
+            }
+            Ok(dir.clone().unwrap_or_default())
+        })?;
         let mut dirs = Vec::new();
         match field(&text) {
             Some((name, b'=', value)) => {
@@ -201,15 +213,20 @@ pub(crate) fn rewrite(contents: &[u8], pcfiledir: &Path) -> io::Result<Vec<u8>> 
 }
 
 /// The text that stands for `${pcfiledir}` in a parsed line. pkgconf
-/// escapes spaces in its own value, and `$` must not start a reference.
+/// escapes spaces in its own value, and a written `#` is escaped later.
+/// No spelling of `$` reads back the same in pkg-config and pkgconf, and a
+/// backslash before `#` can't be written at all, so those are refused, as
+/// are control characters.
 fn pcfiledir_value(dir: &Path) -> io::Result<Vec<u8>> {
     let mut value = Vec::new();
     for &byte in dir.as_os_str().as_bytes() {
         match byte {
             b' ' | b'\t' => value.extend_from_slice(&[b'\\', byte]),
-            b'$' => value.extend_from_slice(b"$$"),
+            b'$' | b'\\' => {
+                return Err(invalid(dir, "pkg-config directory can't be pinned"));
+            }
             _ if byte.is_ascii_control() => {
-                return Err(invalid(dir, "control character in pkg-config directory"));
+                return Err(invalid(dir, "pkg-config directory can't be pinned"));
             }
             _ => value.push(byte),
         }
@@ -217,8 +234,12 @@ fn pcfiledir_value(dir: &Path) -> io::Result<Vec<u8>> {
     Ok(value)
 }
 
-/// Replace `${pcfiledir}` in a parsed line, keeping `$$` escapes.
-fn pin_pcfiledir(text: &[u8], value: &[u8]) -> (Vec<u8>, bool) {
+/// Replace `${pcfiledir}` in a parsed line, keeping `$$` escapes. The
+/// directory's text is computed only when a line refers to it.
+fn pin_pcfiledir(
+    text: &[u8],
+    mut value: impl FnMut() -> io::Result<Vec<u8>>,
+) -> io::Result<(Vec<u8>, bool)> {
     const NAME: &[u8] = b"${pcfiledir}";
     let mut out = Vec::with_capacity(text.len());
     let mut pinned = false;
@@ -228,7 +249,7 @@ fn pin_pcfiledir(text: &[u8], value: &[u8]) -> (Vec<u8>, bool) {
             out.extend_from_slice(b"$$");
             i += 2;
         } else if text[i..].starts_with(NAME) {
-            out.extend_from_slice(value);
+            out.extend_from_slice(&value()?);
             pinned = true;
             i += NAME.len();
         } else {
@@ -236,7 +257,7 @@ fn pin_pcfiledir(text: &[u8], value: &[u8]) -> (Vec<u8>, bool) {
             i += 1;
         }
     }
-    (out, pinned)
+    Ok((out, pinned))
 }
 
 /// Whether bytes can appear unquoted in a field and as one linker argument.
@@ -349,38 +370,65 @@ fn expand(value: &[u8], vars: &HashMap<Vec<u8>, Vec<u8>>) -> Option<Vec<u8>> {
     (out.len() <= MAX_VALUE).then_some(out)
 }
 
-/// Absolute `-L` directories of a `Libs` value after expansion, in order
-/// and without duplicates. pkg-config splits the expanded value like a
-/// shell, so with quotes or backslashes this can't tell arguments apart
-/// and returns none. Skips directories that would need quoting.
+/// Runtime path arguments for the absolute `-L` directories of a `Libs`
+/// value, in order and without duplicates. A directory written in the
+/// value keeps its unexpanded text, e.g. `${libdir}`, so a variable
+/// override at build time moves the runtime path with the `-L` argument.
+/// One that comes from a flag-valued variable is written expanded.
+/// pkg-config splits the expanded value like a shell, so with quotes or
+/// backslashes this can't tell arguments apart and returns none. Skips
+/// directories that would need quoting.
 fn runtime_dirs(value: &[u8], vars: &HashMap<Vec<u8>, Vec<u8>>) -> Vec<Vec<u8>> {
-    let Some(value) = expand(value, vars) else {
+    let Some(expanded) = expand(value, vars) else {
         return Vec::new();
     };
-    if value.iter().any(|b| matches!(b, b'\'' | b'"' | b'\\')) {
+    if expanded.iter().any(|b| matches!(b, b'\'' | b'"' | b'\\')) {
         return Vec::new();
     }
-    let mut dirs: Vec<Vec<u8>> = Vec::new();
-    let mut tokens = value
-        .split(u8::is_ascii_whitespace)
-        .filter(|t| !t.is_empty());
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut dirs = Vec::new();
+    let mut add = |dir: Vec<u8>, text: &[u8]| {
+        if literal(&dir) && !seen.contains(&dir) {
+            seen.push(dir);
+            dirs.push(text.to_vec());
+        }
+    };
+    let mut tokens = words(value);
     while let Some(token) = tokens.next() {
-        let Some(dir) = token.strip_prefix(b"-L") else {
-            continue;
-        };
-        let dir = if dir.is_empty() {
-            match tokens.next() {
-                Some(next) => next,
-                None => break,
+        if let Some(dir) = token.strip_prefix(b"-L") {
+            let Some(dir) = (if dir.is_empty() {
+                tokens.next()
+            } else {
+                Some(dir)
+            }) else {
+                break;
+            };
+            if let Some(expanded) = expand(dir, vars) {
+                add(expanded, dir);
             }
-        } else {
-            dir
-        };
-        if literal(dir) && !dirs.iter().any(|d| d == dir) {
-            dirs.push(dir.to_vec());
+        } else if let Some(expanded) = expand(token, vars) {
+            let mut inner = words(&expanded);
+            while let Some(token) = inner.next() {
+                if let Some(dir) = token.strip_prefix(b"-L") {
+                    let Some(dir) = (if dir.is_empty() {
+                        inner.next()
+                    } else {
+                        Some(dir)
+                    }) else {
+                        break;
+                    };
+                    add(dir.to_vec(), dir);
+                }
+            }
         }
     }
     dirs
+}
+
+fn words(value: &[u8]) -> impl Iterator<Item = &[u8]> {
+    value
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty())
 }
 
 fn invalid(path: &Path, reason: &str) -> io::Error {
@@ -401,7 +449,7 @@ mod tests {
     fn adds_runtime_paths_for_expanded_library_directories() {
         check(
             "prefix=/p/out\nlibdir=${prefix}/lib\nName: z\nLibs: -L${libdir} -lz\n",
-            "prefix=/p/out\nlibdir=${prefix}/lib\nName: z\nLibs: -L${libdir} -lz -Wl,-rpath,/p/out/lib\n",
+            "prefix=/p/out\nlibdir=${prefix}/lib\nName: z\nLibs: -L${libdir} -lz -Wl,-rpath,${libdir}\n",
         );
         check(
             "Libs: -L /a -L/b -la -L/a\nCflags: -I/a\n",
@@ -413,7 +461,7 @@ mod tests {
     fn pins_the_original_file_directory() {
         check(
             "prefix=${pcfiledir}/../..\nlibs=$${pcfiledir}\nLibs: -L${prefix}/lib -lx",
-            "prefix=/p/out/lib/pkgconfig/../..\nlibs=$${pcfiledir}\nLibs: -L${prefix}/lib -lx -Wl,-rpath,/p/out/lib/pkgconfig/../../lib\n",
+            "prefix=/p/out/lib/pkgconfig/../..\nlibs=$${pcfiledir}\nLibs: -L${prefix}/lib -lx -Wl,-rpath,${prefix}/lib\n",
         );
     }
 
@@ -430,7 +478,7 @@ mod tests {
     fn reads_crlf_cr_and_lfcr_line_ends() {
         check(
             "libdir=/a\r\nLibs: -L${libdir} \\\r\n -la\r\nCflags: -I/i\r\n",
-            "libdir=/a\r\nLibs: -L${libdir}  -la -Wl,-rpath,/a\nCflags: -I/i\r\n",
+            "libdir=/a\r\nLibs: -L${libdir}  -la -Wl,-rpath,${libdir}\nCflags: -I/i\r\n",
         );
         check(
             "Libs: -L/a\rCflags: -I/i\r",
@@ -449,6 +497,7 @@ mod tests {
             "Libs: -L${undefined} -lx\n",
             "Libs: -Lrelative -lx\n",
             "dir=/a,b\nLibs: -L${dir}\n",
+            "dir=/a b\nLibs: -L${dir}\n",
             "Libs: -L$ORIGIN/lib\n",
             "Libs: -L/a \\",
             "# Libs: -L/a\n",
@@ -466,10 +515,10 @@ mod tests {
             "flags=-L/opt/lib -lx\nLibs: ${flags}\n",
             "flags=-L/opt/lib -lx\nLibs: ${flags} -Wl,-rpath,/opt/lib\n",
         );
-        // pkg-config splits an expanded space, so the link sees -L/a.
+        // A directory written in the value keeps its reference.
         check(
-            "dir=/a b\nLibs: -L${dir}\n",
-            "dir=/a b\nLibs: -L${dir} -Wl,-rpath,/a\n",
+            "libdir=/l\nLibs: -L${libdir} -lx\n",
+            "libdir=/l\nLibs: -L${libdir} -lx -Wl,-rpath,${libdir}\n",
         );
     }
 
@@ -501,7 +550,7 @@ mod tests {
         // Without the oversized reference the rest of the file still works.
         check(
             "a=/x\nb=${a}\nLibs: -L${b}\n",
-            "a=/x\nb=${a}\nLibs: -L${b} -Wl,-rpath,/x\n",
+            "a=/x\nb=${a}\nLibs: -L${b} -Wl,-rpath,${b}\n",
         );
     }
 
@@ -516,7 +565,14 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(pin("/a b#c"), "prefix=/a\\ b\\#c \n");
-        assert_eq!(pin("/a$b"), "prefix=/a$$b \n");
-        assert!(rewrite(b"prefix=${pcfiledir}\n", Path::new("/a\nb")).is_err());
+        // No spelling of these reads back the same everywhere.
+        for dir in ["/a$b", "/a\\#b", "/a\nb"] {
+            assert!(
+                rewrite(b"prefix=${pcfiledir}\n", Path::new(dir)).is_err(),
+                "{dir}"
+            );
+            // A file that never refers to the directory is still copied.
+            assert_eq!(rewrite(b"Name: x\n", Path::new(dir)).unwrap(), b"Name: x\n");
+        }
     }
 }

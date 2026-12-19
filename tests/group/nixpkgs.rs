@@ -231,7 +231,7 @@ fn discovers_selected_outputs_without_activating_transitive_dependencies() {
     assert_eq!(
         fs::read_to_string(overlay.join("demo.pc")).unwrap(),
         format!(
-            "libdir={0}\nLibs: -L${{libdir}} -ldemo -Wl,-rpath,{0}\n",
+            "libdir={}\nLibs: -L${{libdir}} -ldemo -Wl,-rpath,${{libdir}}\n",
             relocated.display()
         )
     );
