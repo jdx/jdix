@@ -245,7 +245,7 @@ impl CopyState {
     ) -> io::Result<Option<(File, bool)>> {
         // clonefile and copyfile carry the input's flags and extended
         // attributes, which a written file never has. Clone only a plain input.
-        if !plain_file(&File::open(input)?)? || !same_contents(input, data)? {
+        if !plain_file(&File::open(input)?) || !same_contents(input, data)? {
             return Ok(None);
         }
         // std::fs::copy tries fclonefileat first and copies otherwise. Either
@@ -258,8 +258,15 @@ impl CopyState {
         // The clone keeps the input's read-only mode. Changing the mode and
         // syncing need no write access.
         let file = File::open(output)?;
-        if file.metadata()?.len() != data.len() as u64 || !plain_file(&file)? {
+        if file.metadata()?.len() != data.len() as u64 {
             return Err(invalid("cloned file changed during relocation"));
+        }
+        // An output that carries metadata or cannot be inspected is written
+        // from the bytes instead.
+        if !plain_file(&file) {
+            drop(file);
+            fs::remove_file(output)?;
+            return Ok(None);
         }
         count_clone();
         Ok(Some((file, true)))
@@ -767,10 +774,13 @@ pub(super) fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 
 // No file flags and no extended attributes, as on a freshly written file.
+// A file whose metadata cannot be read, for example on a filesystem without
+// extended attributes or behind an ACL, is not eligible for cloning.
 #[cfg(target_os = "macos")]
-fn plain_file(file: &File) -> io::Result<bool> {
+fn plain_file(file: &File) -> bool {
     use std::os::macos::fs::MetadataExt as _;
-    Ok(file.metadata()?.st_flags() == 0 && rustix::fs::flistxattr_query(file)? == 0)
+    file.metadata().is_ok_and(|meta| meta.st_flags() == 0)
+        && matches!(rustix::fs::flistxattr_query(file), Ok(0))
 }
 
 // Tests count files that took the clone path, per thread. The copy runs on
