@@ -221,6 +221,112 @@ fn rejects_file_flags() {
     check_reuse(prefix, verify(), &report);
 }
 
+// Everything created under a directory with an inheritable ACL inherits its
+// entries. Relocation clears them, so its own prefixes stay reusable and
+// any ACL found later is still a mismatch.
+#[cfg(target_os = "macos")]
+#[test]
+fn clears_inherited_access_control_lists() {
+    use std::process::Command;
+    let source = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let root = input(source.path(), program);
+    fs::create_dir_all(root.join("share")).unwrap();
+    fs::write(root.join("share/data"), b"inert").unwrap();
+    symlink("share/data", root.join("link")).unwrap();
+    fs::write(input(source.path(), library), b"inert").unwrap();
+    let user = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    let user = String::from_utf8(user.stdout).unwrap();
+    let parent = private();
+    let entry = format!(
+        "user:{} allow list,add_file,file_inherit,directory_inherit",
+        user.trim()
+    );
+    let status = Command::new("/bin/chmod")
+        .args(["+a", &entry])
+        .arg(parent.path())
+        .status();
+    assert!(status.unwrap().success());
+    let prefix = parent.path().join("p");
+    fs::create_dir(&prefix).unwrap();
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+    let acl = |path: &Path| exacl::getfacl(path, exacl::AclOption::SYMLINK_ACL).unwrap();
+    // The prefix inherited the entry, as anything created there would.
+    assert!(!acl(&prefix).is_empty());
+    let report = relocate(source.path(), &prefix, &prefix, &objects).unwrap();
+    let mut pending = vec![prefix.clone()];
+    let mut seen = 0;
+    while let Some(path) = pending.pop() {
+        assert!(acl(&path).is_empty(), "{}", path.display());
+        seen += 1;
+        if path.symlink_metadata().unwrap().is_dir() {
+            for entry in fs::read_dir(&path).unwrap() {
+                pending.push(entry.unwrap().path());
+            }
+        }
+    }
+    // The prefix, both objects, the directory, the file and the link.
+    assert_eq!(seen, 6);
+    check_reuse(
+        &prefix,
+        verify_relocated(source.path(), &prefix, &objects),
+        &report,
+    );
+    crate::remove_tree(&prefix).unwrap();
+}
+
+// An ACL entry can let another user write to a prefix whose mode bits look
+// sealed. Any entry, on a file, a directory or a link, is a mismatch.
+#[cfg(target_os = "macos")]
+#[test]
+fn rejects_access_control_lists() {
+    use std::process::Command;
+    let source = private();
+    let output = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let root = input(source.path(), program);
+    fs::create_dir_all(root.join("share")).unwrap();
+    fs::write(root.join("share/data"), b"inert").unwrap();
+    symlink("share/data", root.join("link")).unwrap();
+    fs::write(input(source.path(), library), b"inert").unwrap();
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    let verify = || verify_relocated(source.path(), prefix, &objects);
+    check_reuse(prefix, verify(), &report);
+    if !supports_reuse(prefix) {
+        return;
+    }
+    let acl = |op: &str, path: &Path| {
+        let mut chmod = Command::new("/bin/chmod");
+        // -h acts on a link itself.
+        if path.is_symlink() {
+            chmod.arg("-h");
+        }
+        let status = chmod.arg(op).arg("everyone allow write").arg(path).status();
+        assert!(status.unwrap().success());
+    };
+    let root = &report.objects[0].path;
+    for path in [
+        root.clone(),
+        root.join("share"),
+        root.join("share/data"),
+        root.join("link"),
+        report.objects[1].path.clone(),
+    ] {
+        acl("+a", &path);
+        assert_eq!(
+            verify().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "{}",
+            path.display()
+        );
+        acl("-a", &path);
+        check_reuse(prefix, verify(), &report);
+    }
+}
+
 // Relocation signs every rewritten Mach-O image. Reuse signs a private copy
 // and compares, leaving the prefix as it was, and a different signature
 // over the same code is a mismatch.
@@ -288,4 +394,34 @@ fn reproduces_signed_images_without_changing_them() {
         verify().unwrap_err().kind(),
         std::io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn verifies_trees_relocated_from_separate_directories() {
+    use crate::{relocate_trees, verify_relocated_trees};
+    let sources = private();
+    let output = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let root = sources.path().join("program");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("config"), format!("{}/lib\n", library.store_path)).unwrap();
+    let file = sources.path().join("library");
+    fs::write(&file, b"inert").unwrap();
+    let trees = [(program.clone(), root), (library.clone(), file)];
+    let prefix = output.path();
+    let report = relocate_trees(&trees, prefix, prefix).unwrap();
+    let verify = || verify_relocated_trees(&trees, prefix);
+    check_reuse(prefix, verify(), &report);
+    // Each object is compared with its own tree.
+    let swapped = [
+        (program.clone(), trees[1].1.clone()),
+        (library.clone(), trees[0].1.clone()),
+    ];
+    assert!(verify_relocated_trees(&swapped, prefix).is_err());
+    let config = report.objects[0].path.join("config");
+    writable(&config, 0o444);
+    fs::write(&config, format!("{}/lib\n", library.store_path)).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(verify().is_err());
 }

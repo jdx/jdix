@@ -151,7 +151,10 @@ impl Report {
 ///
 /// Both directories must already exist, be empty, private (0700), user-owned
 /// and exclusively held by the caller. Use a short, stable absolute prefix
-/// such as `$HOME/.p`. No fallback to shared locations is attempted.
+/// such as `$HOME/.p`. No fallback to shared locations is attempted. On
+/// macOS, relocation removes any ACL from the output directory and from
+/// everything it creates there, which could otherwise inherit entries
+/// granting access its modes do not show.
 ///
 /// The prefix may contain the Unicode characters [has_safe_prefix_chars]
 /// accepts. Its bytes replace store references verbatim, including in text
@@ -272,7 +275,7 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 /// again as a private copy, which ad hoc signing reproduces byte for byte.
 /// Requires Linux statx mount IDs or macOS device numbers, and inspectable
 /// extended attributes. Nested mounts, additional links to files, extended
-/// attributes and macOS file flags are rejected. This includes automatically
+/// attributes, macOS ACLs and macOS file flags are rejected. This includes automatically
 /// assigned SELinux labels and macOS provenance attributes, which a NAR
 /// cannot authenticate: those return [io::ErrorKind::Unsupported]. Use fresh
 /// [relocate] into a separate empty prefix on unsupported hosts.
@@ -284,6 +287,29 @@ pub fn verify_relocated(
     let paths = paths::Paths::new(prefix, closure)?;
     let existing = tree::Existing::open(prefix, &paths)?;
     walk_store(extracted, prefix, prefix, &paths, closure, Some(existing))
+}
+
+/// Like [verify_relocated], reading each object from its own tree as for
+/// [relocate_trees]. Verifies a prefix that [relocate_trees] wrote.
+pub fn verify_relocated_trees(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+) -> io::Result<Report> {
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    let paths = paths::Paths::new(prefix, &closure)?;
+    let existing = tree::Existing::open(prefix, &paths)?;
+    let mut sources = Vec::with_capacity(objects.len());
+    for (source, tree) in objects {
+        let tree = tree.canonicalize()?;
+        check_overlap(&tree, prefix, prefix)?;
+        if tree.starts_with(prefix) {
+            return Err(invalid("relocation contains its source tree"));
+        }
+        sources.push((source, tree));
+    }
+    let mut state = tree::CopyState::default();
+    state.existing = Some(existing);
+    copy_all(&sources, &paths, prefix, state)
 }
 
 fn walk_store(
@@ -462,6 +488,12 @@ fn copy_all(
         state.stage = output.to_owned();
     }
     let sealing = state.existing.is_none();
+    // Nothing created in the private output inherits an ACL from it. Its
+    // contents are cleared again when sealed.
+    #[cfg(target_os = "macos")]
+    if sealing {
+        tree::clear_acl(output)?;
+    }
     for (source, input) in sources {
         #[cfg(target_os = "linux")]
         if let Some(linkable) = &state.linkable {
