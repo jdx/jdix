@@ -35,7 +35,9 @@ fn unchanged_files_are_clones_or_copies_with_their_own_inode() {
     fs::write(input(sources.path(), &objects[1]), b"file object").unwrap();
 
     let prefix = private();
+    crate::tree::CLONES.set(0);
     let report = relocate(sources.path(), prefix.path(), prefix.path(), &objects).unwrap();
+    let cloned = crate::tree::CLONES.get();
     report.verify_at(prefix.path()).unwrap();
     let output = &report.objects[0].path;
     assert_eq!(report.text_files_changed, 1);
@@ -58,12 +60,12 @@ fn unchanged_files_are_clones_or_copies_with_their_own_inode() {
         ),
     ];
     // Only filesystems that share blocks clone. Others get plain copies.
-    let expected = if cfg!(target_os = "macos") || report.cloned_files != 0 {
+    let expected = if cfg!(target_os = "macos") || cloned != 0 {
         unchanged.len()
     } else {
         0
     };
-    assert_eq!(report.cloned_files, expected);
+    assert_eq!(cloned, expected);
     for (source, copy, mode) in &unchanged {
         assert_eq!(fs::read(source).unwrap(), fs::read(copy).unwrap());
         let (source, copy) = (source.metadata().unwrap(), copy.metadata().unwrap());
@@ -103,4 +105,49 @@ fn an_input_without_relocated_bytes_is_never_cloned_after_it_changes() {
         fs::read(report.objects[0].path.join("data")).unwrap(),
         b"after!"
     );
+}
+
+// Cloning is a storage detail. Checking the published tree in place gives
+// the same report as the relocation that created it.
+#[cfg(target_os = "linux")]
+#[test]
+fn verification_reports_match_cloned_relocations() {
+    let objects = objects();
+    let sources = private();
+    let tree = input(sources.path(), &objects[0]);
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("data"), b"unchanged").unwrap();
+    fs::write(input(sources.path(), &objects[1]), b"file object").unwrap();
+    let prefix = private();
+    let report = relocate(sources.path(), prefix.path(), prefix.path(), &objects).unwrap();
+    let verified = crate::verify_relocated(sources.path(), prefix.path(), &objects).unwrap();
+    assert_eq!(verified, report);
+}
+
+// clonefile would carry flags and extended attributes that a written file
+// never has, so such an input is written instead.
+#[cfg(target_os = "macos")]
+#[test]
+fn inputs_with_extended_attributes_are_written_not_cloned() {
+    let objects = objects();
+    let sources = private();
+    let tree = input(sources.path(), &objects[0]);
+    fs::create_dir(&tree).unwrap();
+    let data = tree.join("data");
+    fs::write(&data, b"unchanged").unwrap();
+    rustix::fs::setxattr(
+        &data,
+        "com.example.test",
+        b"1",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+    fs::write(input(sources.path(), &objects[1]), b"file object").unwrap();
+    let prefix = private();
+    crate::tree::CLONES.set(0);
+    let report = relocate(sources.path(), prefix.path(), prefix.path(), &objects).unwrap();
+    assert_eq!(crate::tree::CLONES.get(), 1);
+    let copy = report.objects[0].path.join("data");
+    assert_eq!(fs::read(&copy).unwrap(), b"unchanged");
+    assert_eq!(rustix::fs::listxattr_query(&copy).unwrap(), 0);
 }

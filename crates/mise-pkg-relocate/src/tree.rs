@@ -151,15 +151,16 @@ impl CopyState {
         let file = File::create_new(output)?;
         match rustix::fs::ioctl_ficlone(&file, File::open(input)?) {
             Ok(()) => {
-                self.report.cloned_files += 1;
+                count_clone();
                 return Ok(Some((file, true)));
             }
-            // No reflinks here, or the input is on another filesystem.
-            Err(Errno::OPNOTSUPP | Errno::XDEV | Errno::NOTTY | Errno::NOSYS) => {
+            // The output filesystem has no reflinks.
+            Err(Errno::OPNOTSUPP | Errno::NOTTY | Errno::NOSYS) => {
                 self.no_clone = true;
             }
-            // This file only, such as one the filesystem cannot share.
-            Err(Errno::INVAL | Errno::PERM | Errno::ACCESS | Errno::TXTBSY) => {}
+            // This file only: an input on another filesystem, or one the
+            // filesystem cannot share.
+            Err(Errno::XDEV | Errno::INVAL | Errno::PERM | Errno::ACCESS | Errno::TXTBSY) => {}
             Err(e) => return Err(e.into()),
         }
         // A refused clone leaves the new file empty. Write it in full.
@@ -176,7 +177,9 @@ impl CopyState {
         output: &Path,
         data: &[u8],
     ) -> io::Result<Option<(File, bool)>> {
-        if !same_contents(input, data)? {
+        // clonefile and copyfile carry the input's flags and extended
+        // attributes, which a written file never has. Clone only a plain input.
+        if !plain_file(&File::open(input)?)? || !same_contents(input, data)? {
             return Ok(None);
         }
         // std::fs::copy tries fclonefileat first and copies otherwise. Either
@@ -189,10 +192,10 @@ impl CopyState {
         // The clone keeps the input's read-only mode. Changing the mode and
         // syncing need no write access.
         let file = File::open(output)?;
-        if file.metadata()?.len() != data.len() as u64 {
-            return Err(invalid("file size changed during relocation"));
+        if file.metadata()?.len() != data.len() as u64 || !plain_file(&file)? {
+            return Err(invalid("cloned file changed during relocation"));
         }
-        self.report.cloned_files += 1;
+        count_clone();
         Ok(Some((file, true)))
     }
 
@@ -679,6 +682,24 @@ pub(super) fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         return Err(invalid("file size changed during relocation"));
     }
     Ok(bytes)
+}
+
+// No file flags and no extended attributes, as on a freshly written file.
+#[cfg(target_os = "macos")]
+fn plain_file(file: &File) -> io::Result<bool> {
+    use std::os::macos::fs::MetadataExt as _;
+    Ok(file.metadata()?.st_flags() == 0 && rustix::fs::flistxattr_query(file)? == 0)
+}
+
+// Tests count clones per thread. The copy runs on the calling thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_clone() {
+    #[cfg(test)]
+    CLONES.with(|count| count.set(count.get() + 1));
 }
 
 // Whether the input still holds exactly these bytes, read in chunks.
