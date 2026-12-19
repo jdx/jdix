@@ -204,10 +204,18 @@ const RC_END: &str = concat!(
     restore!(),
     r#"
 builtin unset mise_dev_dir mise_dev_record
+# The hook's `nocasematch` would let a saved `E` match `*e*`, so the options
+# are compared without it, and it comes back after them, marked by `%`,
+# which `$-` never holds.
+if builtin shopt -q nocasematch; then
+    builtin shopt -u nocasematch
+    mise_dev_opts=$mise_dev_opts%
+fi
 [[ $mise_dev_opts != *e* ]] || builtin set -e
 [[ $mise_dev_opts != *u* ]] || builtin set -u
 [[ $mise_dev_opts != *a* ]] || builtin set -a
 [[ $mise_dev_opts != *C* ]] || builtin set -C
+[[ $mise_dev_opts != *%* ]] || builtin shopt -s nocasematch
 if [[ $mise_dev_opts == *x* ]]; then
     builtin unset mise_dev_opts
     builtin set -x
@@ -436,16 +444,7 @@ impl DevShellLaunch<'_> {
                 command
             }
         };
-        // A write that fails removes what this launch wrote, the failed file
-        // included, so the directory is empty again for a retry.
-        for (at, (name, bytes)) in files.iter().enumerate() {
-            if let Err(err) = write_private(&runtime.join(name), bytes) {
-                for (name, _) in &files[..=at] {
-                    let _ = fs::remove_file(runtime.join(name));
-                }
-                return Err(err.into());
-            }
-        }
+        write_files(runtime, &files)?;
         command.env_clear().envs(env);
         Ok(command)
     }
@@ -494,11 +493,10 @@ impl DevShellLaunch<'_> {
         let read = |file: &str| -> Result<Vec<(String, OsString)>, BuildError> {
             let malformed = || BuildError::Invalid("malformed shell hook record".into());
             let path = self.runtime.join(file);
-            // The hook's umask applies to a record written after it, so
-            // make the file readable again first.
-            if file == "exports" {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-            }
+            // The inherited umask applies to the baseline, and the hook's
+            // to the record written after it, so make the file readable
+            // first.
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             let bytes = fs::read(&path)?;
             let (records, functions) = raw_records(&bytes)?;
             if functions.is_some() {
@@ -522,7 +520,9 @@ impl DevShellLaunch<'_> {
             .collect();
         if !before.contains_key(OsStr::new("PATH")) && after.iter().any(|(name, _)| name == "PATH")
         {
-            let path0 = fs::read(self.runtime.join("path0"))?;
+            let path0 = self.runtime.join("path0");
+            fs::set_permissions(&path0, fs::Permissions::from_mode(0o600))?;
+            let path0 = fs::read(path0)?;
             before.insert("PATH".into(), OsString::from_vec(path0));
         }
         Ok(Some(diff(&before, after)))
@@ -689,14 +689,33 @@ fn check_runtime(dir: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.set_permissions(fs::Permissions::from_mode(0o400))
+/// Write each file in `dir`, each one created only if absent. A failure
+/// removes the files this call created, the one it failed to fill included,
+/// so the directory is as it was for a retry. A file it could not create
+/// belongs to someone else, such as a launch preparing the same directory
+/// at the same time, and is left alone.
+fn write_files(dir: &Path, files: &[(&str, Vec<u8>)]) -> io::Result<()> {
+    let mut created = Vec::new();
+    for (name, bytes) in files {
+        let path = dir.join(name);
+        let written = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut file| {
+                created.push(path);
+                file.write_all(bytes)?;
+                file.set_permissions(fs::Permissions::from_mode(0o400))
+            });
+        if let Err(err) = written {
+            for path in &created {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1380,6 +1399,66 @@ set -- replaced
             launcher.recorded_exports().unwrap().unwrap().variables["SEEN"],
             "1"
         );
+    }
+
+    #[test]
+    fn options_come_back_exactly_under_nocasematch() {
+        let fixture = fixture();
+        let mut child = launch(&fixture, Some("shopt -s nocasematch; set -E"), true)
+            .command(DevShellProgram::Bash)
+            .unwrap()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"shopt -oq errexit && echo errexit; shopt -q nocasematch && echo nocase\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.stdout, b"nocase\n", "{output:?}");
+    }
+
+    #[test]
+    fn a_failed_write_removes_only_the_files_it_created() {
+        let fixture = fixture();
+        let dir = &fixture.runtime;
+        // Another launch preparing the same directory created `b` first.
+        fs::write(dir.join("b"), "theirs").unwrap();
+        let files = [("a", b"ours".to_vec()), ("b", b"ours".to_vec())];
+        let err = write_files(dir, &files).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!dir.join("a").exists());
+        assert_eq!(fs::read(dir.join("b")).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn the_baseline_is_read_under_any_inherited_umask() {
+        let mut fixture = fixture();
+        // Without an exported `PATH` before the hook, its baseline is `path0`.
+        fixture.env.remove(OsStr::new("PATH"));
+        let args = argv(&["/bin/sh", "-c", ":"]);
+        let session = launch(&fixture, Some("export PATH=/hook:$PATH FROM_HOOK=1"), true);
+        let launcher = session.command(DevShellProgram::Command(&args)).unwrap();
+        // Start the launcher's command under the umask, with its environment.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#"umask 0477; exec "$0" "$@""#])
+            .arg(launcher.get_program())
+            .args(launcher.get_args())
+            .env_clear()
+            .envs(
+                launcher
+                    .get_envs()
+                    .filter_map(|(name, value)| Some((name, value?))),
+            );
+        assert!(command.status().unwrap().success());
+        let exports = session.recorded_exports().unwrap().unwrap();
+        assert_eq!(exports.variables["FROM_HOOK"], "1");
+        assert_eq!(exports.path_prepend.as_deref(), Some("/hook"));
     }
 
     #[test]
