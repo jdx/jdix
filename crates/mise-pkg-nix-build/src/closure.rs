@@ -34,7 +34,7 @@ pub use receipt::SubstitutionReceipt;
 pub use replay::GoVendorPackage;
 pub use replay::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
 #[cfg(target_os = "linux")]
-pub(crate) use system::publish as publish_in_system_store;
+pub(crate) use system::publish_into as publish_in_system_store;
 
 fn local_object(entry: mise_pkg_store::Installed) -> LocalObject {
     LocalObject {
@@ -847,11 +847,15 @@ impl ClosurePlan {
     /// `/nix/store`. It can change anything this user can, the whole system
     /// store included. Its environment is the derivation's alone, with
     /// `/build` replaced by a fresh private build directory. Every build
-    /// prints a warning to stderr. An output's store path must not exist
-    /// before its build. Until the audit passes and realization imports it by
-    /// its NAR hash, the output is held in the build directory, never at its
-    /// store path: a failed or interrupted build removes what it wrote there,
-    /// and the next unsandboxed build removes what a killed one left.
+    /// prints a warning to stderr. An output's store path must be empty
+    /// before its build, which claims it (see
+    /// [mise_pkg_store::system::SystemStore::claim]). The claim lasts as long as any
+    /// builder process, even if this one is killed. Until the audit passes
+    /// and realization imports it by its NAR hash, the output is held in the
+    /// build directory, never at its store path. A failed build removes what
+    /// it wrote there, and the next claim removes what a killed one left.
+    /// Unsandboxed builds have their own recipe IDs, so a sandboxed plan
+    /// never reuses their outputs.
     /// Development shells, sandboxed apps and Go vendoring still need the
     /// sandbox.
     pub fn without_sandbox(mut self) -> Result<Self, BuildError> {

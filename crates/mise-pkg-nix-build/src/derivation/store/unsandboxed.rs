@@ -5,19 +5,18 @@
 use super::{Built, STORE, StorePlan, remove_tree};
 use crate::{BuildError, LocalObject, SandboxError};
 use BuildError::{Invalid, Unsupported};
-use mise_pkg_store::system::SystemStore;
+use command_fds::{CommandFdExt, FdMapping};
+use mise_pkg_store::system::{Claim, SystemStore};
 use rustix::process::{Pid, Signal};
-use std::collections::BTreeMap;
-use std::fs::{self, File, TryLockError};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// Markers of outputs an unsandboxed build is creating in the system
-/// store, in the private builds directory, one locked file per output.
-const CLAIMS: &str = ".mise-pkg-unsandboxed";
+/// The first descriptor at which the builder receives the claims' locks.
+const CLAIM_FDS: i32 = 3;
 
 impl StorePlan {
     /// Run the builder on the host, without any sandbox, writing its outputs
@@ -28,57 +27,59 @@ impl StorePlan {
     /// fresh private build directory, as Nix does with `sandbox = false`.
     ///
     /// Every input is published in the system store first. Each output is
-    /// claimed before the builder starts: its store path must not exist, and
-    /// a locked marker in the builds directory records that this build may
-    /// create it. A failed or interrupted build removes what it created, and
-    /// the next unsandboxed build removes what a killed one left. After a
-    /// successful build, the outputs move to the private build directory and
-    /// the marker goes, so the store path stays absent until the audit has
-    /// passed and the realization imports the output by its NAR hash.
+    /// then claimed through [SystemStore::claim]: its store path must be
+    /// empty, and until the claim is released, every installation and import
+    /// refuses that path. The builder holds duplicates of the claims' locks
+    /// from descriptor 3 on, so if this process dies, the claims stay live
+    /// until every process the builder started has exited, and only then
+    /// does the next claim's sweep remove what it wrote. After a successful
+    /// build, each output moves to the private build directory and its claim
+    /// is released at once, so the store path stays empty until the audit
+    /// has passed and the realization imports the output by its NAR hash.
     pub(crate) fn execute_unsandboxed(self) -> Result<Built, BuildError> {
-        self.execute_unsandboxed_in(Path::new(STORE), &|| {
-            SystemStore::open().map(drop).map_err(io::Error::from)
-        })
+        self.execute_unsandboxed_in(&|| SystemStore::open().map_err(io::Error::from))
     }
 
+    /// [Self::execute_unsandboxed] in the store `open` returns, opened again
+    /// to check it after the build.
     pub(super) fn execute_unsandboxed_in(
         self,
-        store: &Path,
-        check: &dyn Fn() -> io::Result<()>,
+        open: &dyn Fn() -> io::Result<SystemStore>,
     ) -> Result<Built, BuildError> {
-        check()?;
+        let system = open()?;
         if !self.kept.is_empty() {
             return Err(Unsupported(
                 "an unsandboxed build cannot recreate an output that is already valid".into(),
             ));
         }
         warn(&self);
-        let builds = self
-            .directory
-            .parent()
-            .ok_or_else(|| Invalid("expected a private build directory".into()))?;
         let closure: Vec<LocalObject> = self.closure.values().cloned().collect();
-        crate::closure::publish_in_system_store(closure)?;
-        let claims = Claims::take(builds, store, &self.outputs)?;
+        // Publishing waits on the store lock, so it finishes before any claim.
+        crate::closure::publish_in_system_store(closure, &system)?;
+        // The build directory comes first: another build of this plan in the
+        // same builds directory stops here, before it can claim anything.
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(BuildError::Occupied(self.directory));
             }
             result => result?,
         }
-        let result = self.run_unsandboxed(store, check);
+        let result = self
+            .outputs
+            .values()
+            .map(|name| Ok((name.clone(), system.claim(&format!("{STORE}{name}"))?)))
+            .collect::<Result<Vec<_>, BuildError>>()
+            .and_then(|claims| self.run_unsandboxed(claims, open));
         if result.is_err() {
             let _ = remove_tree(&self.directory);
         }
-        // Remove whatever is still in the store, then the markers.
-        claims.release()?;
         result
     }
 
     fn run_unsandboxed(
         &self,
-        store: &Path,
-        check: &dyn Fn() -> io::Result<()>,
+        claims: Vec<(String, Claim)>,
+        open: &dyn Fn() -> io::Result<SystemStore>,
     ) -> Result<Built, BuildError> {
         let build = self.directory.join("build");
         fs::DirBuilder::new().mode(0o700).create(&build)?;
@@ -87,24 +88,39 @@ impl StorePlan {
             fs::write(&path, text)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         }
-        let mut command = self.host_command(&build)?;
+        let mut command = self.host_command(&build, &claims)?;
         let mut child = Reap(Some(command.spawn().map_err(SandboxError::Launch)?));
+        // Close this process's copies of the builder's descriptors.
         drop(command);
         let status = child.wait()?;
         if !status.success() {
+            release(claims)?;
             return Err(BuildError::Failed(status));
         }
         // The store must still be this user's system store before its
         // contents are trusted as this build's outputs.
-        check()?;
-        for name in self.outputs.values() {
-            let source = store.join(name);
-            let target = self.directory.join(name);
-            if source.symlink_metadata().is_err() {
-                return Err(BuildError::Output(source));
+        if let Err(error) = open() {
+            release(claims)?;
+            return Err(error.into());
+        }
+        let mut claims = claims.into_iter();
+        while let Some((name, claim)) = claims.next() {
+            let source = claim.path();
+            let moved = if source.symlink_metadata().is_err() {
+                Err(BuildError::Output(source))
+            } else {
+                move_tree(&source, &self.directory.join(&name)).map_err(BuildError::from)
+            };
+            // Release before anything slower, so a kill from here on leaves no
+            // claim that a later sweep could take for this build's.
+            claim.release()?;
+            if let Err(error) = moved {
+                release(claims.collect())?;
+                return Err(error);
             }
-            move_tree(&source, &target)?;
-            crate::output::canonicalize(&target, 0)?;
+        }
+        for name in self.outputs.values() {
+            crate::output::canonicalize(&self.directory.join(name), 0)?;
         }
         remove_tree(&build)?;
         self.audit()
@@ -112,7 +128,12 @@ impl StorePlan {
 
     /// The builder with the derivation's environment only, in its own
     /// process group, reading nothing and writing to the caller's stderr.
-    fn host_command(&self, build: &Path) -> Result<Command, BuildError> {
+    /// It receives the claims' locks from [CLAIM_FDS] on and nothing else.
+    fn host_command(
+        &self,
+        build: &Path,
+        claims: &[(String, Claim)],
+    ) -> Result<Command, BuildError> {
         let top = build
             .to_str()
             .ok_or_else(|| Invalid("non-UTF-8 build directory".into()))?;
@@ -132,8 +153,26 @@ impl StorePlan {
             .stderr(io::stderr())
             .process_group(0);
         agent_bridle_fdguard::deny_inherited_fds(&mut command);
+        let mappings = claims
+            .iter()
+            .zip(CLAIM_FDS..)
+            .map(|((_, claim), child_fd)| {
+                Ok(FdMapping {
+                    parent_fd: claim.lock_descriptor()?,
+                    child_fd,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        command.fd_mappings(mappings).map_err(io::Error::other)?;
         Ok(command)
     }
+}
+
+/// Release every claim, removing what the build left at each path.
+fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
+    claims
+        .into_iter()
+        .try_for_each(|(_, claim)| claim.release())
 }
 
 /// Say on every unsandboxed build what it gives up. A caller asked for it
@@ -182,125 +221,6 @@ impl Drop for Reap {
 
 fn kill_group(child: &std::process::Child) {
     let _ = rustix::process::kill_process_group(Pid::from_child(child), Signal::KILL);
-}
-
-/// The outputs one build may create in the store, each held through a
-/// locked marker. Created store paths are removed on [Claims::release] or
-/// drop, unless the build moved them out.
-pub(super) struct Claims {
-    store: PathBuf,
-    markers: PathBuf,
-    held: Vec<(String, File)>,
-}
-
-impl Claims {
-    /// Clear what killed builds left, then claim each output. A store path
-    /// that already exists, or that another live build claims, refuses the
-    /// build and leaves that path alone.
-    pub(super) fn take(
-        builds: &Path,
-        store: &Path,
-        outputs: &BTreeMap<String, String>,
-    ) -> Result<Self, BuildError> {
-        let markers = builds.join(CLAIMS);
-        match fs::DirBuilder::new().mode(0o700).create(&markers) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            result => result?,
-        }
-        sweep(&markers, store)?;
-        let mut claims = Self {
-            store: store.to_owned(),
-            markers,
-            held: Vec::new(),
-        };
-        for name in outputs.values() {
-            super::store_name(&format!("{STORE}{name}"))?;
-            let marker = claims.markers.join(name);
-            let file = match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&marker)
-            {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    return Err(Invalid(format!(
-                        "another unsandboxed build is creating {STORE}{name}"
-                    )));
-                }
-                result => result?,
-            };
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => {
-                    return Err(Invalid(format!(
-                        "another unsandboxed build is creating {STORE}{name}"
-                    )));
-                }
-                Err(TryLockError::Error(e)) => return Err(e.into()),
-            }
-            // A sweep may have taken the new marker for a dead build's
-            // between its creation and the lock, and removed it.
-            let (held, now) = (file.metadata()?, marker.symlink_metadata()?);
-            if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
-                return Err(Invalid(format!(
-                    "the claim on {STORE}{name} was removed while it was taken"
-                )));
-            }
-            if store.join(name).symlink_metadata().is_ok() {
-                // Not this build's: never remove it.
-                fs::remove_file(&marker)?;
-                return Err(Invalid(format!(
-                    "{STORE}{name} already exists; an unsandboxed build never replaces a \
-                     store object"
-                )));
-            }
-            claims.held.push((name.clone(), file));
-        }
-        Ok(claims)
-    }
-
-    /// Remove each claimed store path that is still there, then its marker.
-    pub(super) fn release(mut self) -> io::Result<()> {
-        self.release_all()
-    }
-
-    fn release_all(&mut self) -> io::Result<()> {
-        while let Some((name, file)) = self.held.pop() {
-            remove_tree(&self.store.join(&name))?;
-            fs::remove_file(self.markers.join(&name))?;
-            drop(file);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Claims {
-    fn drop(&mut self) {
-        let _ = self.release_all();
-    }
-}
-
-/// Remove the store paths of claims no live build holds, and their markers.
-/// A marker exists only while its store path was this tool's partial output.
-fn sweep(markers: &Path, store: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(markers)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if super::store_name(&format!("{STORE}{name}")).is_err() {
-            continue;
-        }
-        let file = File::open(entry.path())?;
-        match file.try_lock() {
-            Ok(()) => {
-                remove_tree(&store.join(name))?;
-                fs::remove_file(entry.path())?;
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(e)) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 /// Move an output out of the store: a rename, or a copy and removal when

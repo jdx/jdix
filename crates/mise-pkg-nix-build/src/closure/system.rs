@@ -31,6 +31,15 @@ pub(crate) fn publish(closure: Vec<LocalObject>) -> Result<Vec<LocalObject>, Bui
     publish_with(closure, SystemStore::open)
 }
 
+/// [publish] into a store this process opened already.
+#[cfg(target_os = "linux")]
+pub(crate) fn publish_into(
+    closure: Vec<LocalObject>,
+    store: &SystemStore,
+) -> Result<Vec<LocalObject>, BuildError> {
+    publish_with(closure, || Ok(store.clone()))
+}
+
 fn publish_with(
     closure: Vec<LocalObject>,
     open: impl Fn() -> Result<SystemStore, mise_pkg_store::system::Refusal>,

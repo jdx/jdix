@@ -143,6 +143,7 @@ impl DevShellPlan {
             builds: Path::new("/build"),
             pool: &pool,
             sandbox_paths: &sandbox_paths,
+            sandboxed: true,
         };
         let mut plan = StorePlan::prepare_unbuilt(&drv, b"dev-shell", &context, &bindings)?;
         // Never let passAsFile turn the withheld hook into a readable

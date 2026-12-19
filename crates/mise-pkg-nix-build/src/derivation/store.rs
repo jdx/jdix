@@ -395,6 +395,10 @@ pub(crate) struct Context<'a> {
     pub builds: &'a Path,
     pub pool: &'a Pool,
     pub sandbox_paths: &'a BTreeMap<String, String>,
+    /// False when the builder runs on the host without a sandbox. Its
+    /// outputs then get their own recipe ID and build directory, so a
+    /// sandboxed plan never reuses them.
+    pub sandboxed: bool,
 }
 
 impl StorePlan {
@@ -431,6 +435,7 @@ impl StorePlan {
             builds,
             pool: &pool,
             sandbox_paths: &inputs.sandbox_paths,
+            sandboxed: true,
         };
         Self::prepare(&drv, &json, &context, &inputs.bindings)
     }
@@ -510,6 +515,9 @@ impl StorePlan {
             context.sandbox_paths,
         ))?);
         hash.update(identity);
+        if !context.sandboxed {
+            hash.update(b"\0mise-pkg-nix-build-unsandboxed-v1");
+        }
         let id = hex::encode(hash.finalize());
         // The directory also names the private trees the builder sees. Two
         // copies of an object with the same NAR hash, such as a raw tree and

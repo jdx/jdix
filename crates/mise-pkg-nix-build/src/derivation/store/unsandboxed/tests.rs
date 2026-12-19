@@ -1,73 +1,117 @@
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const OUT: &str = "cccccccccccccccccccccccccccccccc-out";
+const OTHER: &str = "dddddddddddddddddddddddddddddddd-other";
 
-fn outputs() -> BTreeMap<String, String> {
-    [("out".to_owned(), OUT.to_owned())].into()
+/// A system store set up for this user under a temporary root, as
+/// `mise-pkg store system setup` lays it out, and a builds directory.
+struct Fixture {
+    _dir: Option<tempfile::TempDir>,
+    root: PathBuf,
+    builds: PathBuf,
+    store: PathBuf,
 }
 
-/// A plan whose builder is the host's `/bin/sh` running `script`, with
-/// `$out` in `store` instead of `/nix/store`, and nothing to mount.
-fn plan(builds: &Path, store: &Path, script: &str) -> StorePlan {
-    let env = [
-        ("out".to_owned(), store.join(OUT).display().to_string()),
-        ("NIX_BUILD_TOP".to_owned(), "/build".to_owned()),
-        ("TMPDIR".to_owned(), "/build/tmp".to_owned()),
-        ("HOME".to_owned(), "/homeless-shelter".to_owned()),
-        ("NOT_A_PATH".to_owned(), "/build".to_owned()),
-    ]
-    .into();
-    StorePlan {
-        id: "fixture".into(),
-        directory: builds.join("fixture"),
-        outputs: outputs(),
-        builder: "/bin/sh".into(),
-        args: vec!["-c".into(), script.into()],
-        env,
-        build_files: vec![("attrs".into(), "text".into())],
-        build_paths: BTreeSet::from(["NIX_BUILD_TOP".into(), "TMPDIR".into()]),
-        checks: Default::default(),
-        closure: Default::default(),
-        sandbox_paths: Vec::new(),
-        kept: Default::default(),
-        kept_closure: Default::default(),
-        configd: false,
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let nix = dir.path().join("nix");
+        fs::DirBuilder::new().mode(0o755).create(&nix).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let marker = nix.join(".mise-pkg-store");
+        fs::write(&marker, format!("mise-pkg-store v1\nuid {uid}\n")).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+        for dir in ["store", ".mise-pkg-state-store"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(nix.join(dir))
+                .unwrap();
+        }
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir.path().join("builds"))
+            .unwrap();
+        let mut fixture = Self::reopen(dir.path());
+        fixture._dir = Some(dir);
+        fixture
     }
-}
 
-fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let root = tempfile::tempdir().unwrap();
-    let builds = root.path().join("builds");
-    let store = root.path().join("store");
-    fs::create_dir(&builds).unwrap();
-    fs::create_dir(&store).unwrap();
-    (root, builds, store)
-}
+    /// The fixture another process set up at `root`.
+    fn reopen(root: &Path) -> Self {
+        Self {
+            _dir: None,
+            root: root.to_owned(),
+            builds: root.join("builds"),
+            store: root.join("nix/store"),
+        }
+    }
 
-fn ok() -> io::Result<()> {
-    Ok(())
+    fn open(&self) -> io::Result<SystemStore> {
+        SystemStore::open_in(&self.root).map_err(io::Error::from)
+    }
+
+    fn claims(&self) -> usize {
+        let claims = self.root.join("nix/.mise-pkg-state-store/claims-v1");
+        fs::read_dir(claims).map_or(0, Iterator::count)
+    }
+
+    fn claim(&self, name: &str) -> io::Result<Claim> {
+        self.open()?.claim(&format!("{STORE}{name}"))
+    }
+
+    /// A plan whose builder is the host's `/bin/sh` running `script`, with
+    /// `$out` in this store and nothing to mount.
+    fn plan(&self, script: &str) -> StorePlan {
+        let env = [
+            ("out".to_owned(), self.store.join(OUT).display().to_string()),
+            ("NIX_BUILD_TOP".to_owned(), "/build".to_owned()),
+            ("TMPDIR".to_owned(), "/build/tmp".to_owned()),
+            ("HOME".to_owned(), "/homeless-shelter".to_owned()),
+            ("NOT_A_PATH".to_owned(), "/build".to_owned()),
+        ]
+        .into();
+        StorePlan {
+            id: "fixture".into(),
+            directory: self.builds.join("fixture"),
+            outputs: BTreeMap::from([("out".to_owned(), OUT.to_owned())]),
+            builder: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env,
+            build_files: vec![("attrs".into(), "text".into())],
+            build_paths: BTreeSet::from(["NIX_BUILD_TOP".into(), "TMPDIR".into()]),
+            checks: Default::default(),
+            closure: Default::default(),
+            sandbox_paths: Vec::new(),
+            kept: Default::default(),
+            kept_closure: Default::default(),
+            configd: false,
+        }
+    }
+
+    fn build(&self, script: &str) -> Result<Built, BuildError> {
+        self.plan(script).execute_unsandboxed_in(&|| self.open())
+    }
 }
 
 #[test]
 fn builds_on_the_host_and_holds_the_output_out_of_the_store() {
-    let (_root, builds, store) = dirs();
-    let script =
-        r#"mkdir -p "$out" && env > "$out/env" && pwd > "$out/pwd" && cat attrs > "$out/attrs""#;
-    let built = plan(&builds, &store, script)
-        .execute_unsandboxed_in(&store, &ok)
-        .unwrap();
+    let fixture = Fixture::new();
+    let script = r#"mkdir -p "$out" && env > "$out/env" && pwd > "$out/pwd" && cat attrs > "$out/attrs" && ls /proc/self/fd > "$out/fds""#;
+    let built = fixture.build(script).unwrap();
     let output = &built.outputs["out"];
-    let path = builds.join("fixture").join(OUT);
+    let path = fixture.builds.join("fixture").join(OUT);
     assert_eq!(output.object.path, path);
     assert_eq!(built.nar_hashes["out"], output.object.nar_hash);
     // The store path stays absent until realization imports the output,
     // and no claim is left.
-    assert!(store.join(OUT).symlink_metadata().is_err());
-    assert_eq!(fs::read_dir(builds.join(CLAIMS)).unwrap().count(), 0);
+    assert!(fixture.store.join(OUT).symlink_metadata().is_err());
+    assert_eq!(fixture.claims(), 0);
     // Only the derivation's environment, with /build replaced where the
     // derivation said so, and the build files in the build directory.
-    let build = builds.join("fixture/build");
+    let build = fixture.builds.join("fixture/build");
     let env = fs::read_to_string(path.join("env")).unwrap();
     for line in [
         format!("NIX_BUILD_TOP={}", build.display()),
@@ -100,105 +144,192 @@ fn builds_on_the_host_and_holds_the_output_out_of_the_store() {
         build.display().to_string()
     );
     assert_eq!(fs::read_to_string(path.join("attrs")).unwrap(), "text");
+    // The builder gets its standard streams and the claim's lock, at 3. `ls`
+    // also lists the descriptor it reads /proc/self/fd through.
+    let fds: BTreeSet<u32> = fs::read_to_string(path.join("fds"))
+        .unwrap()
+        .lines()
+        .map(|fd| fd.parse().unwrap())
+        .collect();
+    assert!(fds.is_superset(&BTreeSet::from([0, 1, 2, 3])), "{fds:?}");
+    assert!(fds.len() <= 5, "{fds:?}");
     // The private build directory itself is gone.
     assert!(!build.exists());
 }
 
 #[test]
 fn a_failed_build_removes_what_it_wrote_to_the_store() {
-    let (_root, builds, store) = dirs();
-    let script = r#"mkdir -p "$out/partial" && exit 3"#;
-    let error = plan(&builds, &store, script)
-        .execute_unsandboxed_in(&store, &ok)
+    let fixture = Fixture::new();
+    let error = fixture
+        .build(r#"mkdir -p "$out/partial" && exit 3"#)
         .unwrap_err();
     assert!(matches!(error, BuildError::Failed(_)), "{error}");
-    assert!(store.join(OUT).symlink_metadata().is_err());
-    assert!(!builds.join("fixture").exists());
-    assert_eq!(fs::read_dir(builds.join(CLAIMS)).unwrap().count(), 0);
+    assert!(fixture.store.join(OUT).symlink_metadata().is_err());
+    assert!(!fixture.builds.join("fixture").exists());
+    assert_eq!(fixture.claims(), 0);
     // A builder that exits without its output fails as well.
-    let error = plan(&builds, &store, "true")
-        .execute_unsandboxed_in(&store, &ok)
-        .unwrap_err();
+    let error = fixture.build("true").unwrap_err();
     assert!(matches!(error, BuildError::Output(_)), "{error}");
+    assert_eq!(fixture.claims(), 0);
 }
 
 #[test]
 fn a_store_that_changed_during_the_build_is_not_trusted() {
-    let (_root, builds, store) = dirs();
-    let checks = std::cell::Cell::new(0);
-    let check = || {
-        checks.set(checks.get() + 1);
-        if checks.get() > 1 {
+    let fixture = Fixture::new();
+    let opened = std::cell::Cell::new(0);
+    let open = || {
+        opened.set(opened.get() + 1);
+        if opened.get() > 1 {
             Err(io::Error::other("no longer the system store"))
         } else {
-            Ok(())
+            fixture.open()
         }
     };
-    let script = r#"mkdir -p "$out""#;
-    assert!(
-        plan(&builds, &store, script)
-            .execute_unsandboxed_in(&store, &check)
-            .is_err()
-    );
-    assert!(store.join(OUT).symlink_metadata().is_err());
+    let result = fixture
+        .plan(r#"mkdir -p "$out""#)
+        .execute_unsandboxed_in(&open);
+    assert!(result.is_err());
+    assert!(fixture.store.join(OUT).symlink_metadata().is_err());
+    assert_eq!(fixture.claims(), 0);
 }
 
 #[test]
 fn existing_store_paths_and_live_claims_are_left_alone() {
-    let (_root, builds, store) = dirs();
+    let fixture = Fixture::new();
     // An object that is already there is never replaced or removed.
-    fs::create_dir(store.join(OUT)).unwrap();
-    fs::write(store.join(OUT).join("kept"), "valid").unwrap();
-    let error = Claims::take(&builds, &store, &outputs()).err().unwrap();
-    assert!(error.to_string().contains("already exists"), "{error}");
-    assert!(store.join(OUT).join("kept").exists());
-    assert_eq!(fs::read_dir(builds.join(CLAIMS)).unwrap().count(), 0);
-    fs::remove_dir_all(store.join(OUT)).unwrap();
-    // A second build of the same output waits for the first.
-    let first = Claims::take(&builds, &store, &outputs()).unwrap();
-    fs::create_dir(store.join(OUT)).unwrap();
-    let error = Claims::take(&builds, &store, &outputs()).err().unwrap();
+    fs::create_dir(fixture.store.join(OUT)).unwrap();
+    fs::write(fixture.store.join(OUT).join("kept"), "valid").unwrap();
+    let error = fixture.build(r#"rm -rf "$out""#).unwrap_err();
     assert!(
-        error.to_string().contains("another unsandboxed build"),
+        error.to_string().contains("in the store already"),
         "{error}"
     );
-    assert!(store.join(OUT).exists());
-    // Releasing removes what the claim's build wrote, then the claim.
-    first.release().unwrap();
-    assert!(store.join(OUT).symlink_metadata().is_err());
-    assert_eq!(fs::read_dir(builds.join(CLAIMS)).unwrap().count(), 0);
-}
-
-#[test]
-fn the_next_build_clears_what_a_killed_build_left() {
-    let (_root, builds, store) = dirs();
-    // A killed build leaves its marker unlocked and its partial output.
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(builds.join(CLAIMS))
-        .unwrap();
-    let left = "dddddddddddddddddddddddddddddddd-left";
-    fs::write(builds.join(CLAIMS).join(left), "").unwrap();
-    fs::create_dir_all(store.join(left).join("bin")).unwrap();
-    fs::set_permissions(store.join(left), fs::Permissions::from_mode(0o555)).unwrap();
-    // Names that are not store names are never taken for markers.
-    fs::write(builds.join(CLAIMS).join("not-a-store-name"), "").unwrap();
-    let claims = Claims::take(&builds, &store, &outputs()).unwrap();
-    assert!(store.join(left).symlink_metadata().is_err());
-    assert!(!builds.join(CLAIMS).join(left).exists());
-    assert!(builds.join(CLAIMS).join("not-a-store-name").exists());
-    drop(claims);
-    assert!(!builds.join(CLAIMS).join(OUT).exists());
+    assert!(fixture.store.join(OUT).join("kept").exists());
+    assert!(!fixture.builds.join("fixture").exists());
+    assert_eq!(fixture.claims(), 0);
+    fs::remove_dir_all(fixture.store.join(OUT)).unwrap();
+    // Another build that holds the claim keeps it, with what it wrote.
+    let held = fixture.claim(OUT).unwrap();
+    fs::create_dir(fixture.store.join(OUT)).unwrap();
+    let error = fixture.build(r#"rm -rf "$out""#).unwrap_err();
+    assert!(error.to_string().contains("is claimed"), "{error}");
+    assert!(fixture.store.join(OUT).exists());
+    held.release().unwrap();
+    assert!(fixture.store.join(OUT).symlink_metadata().is_err());
+    // So does another build of this plan in the same builds directory.
+    fs::create_dir(fixture.builds.join("fixture")).unwrap();
+    let error = fixture.build(r#"mkdir "$out""#).unwrap_err();
+    assert!(matches!(error, BuildError::Occupied(_)), "{error}");
+    assert!(fixture.builds.join("fixture").exists());
+    assert_eq!(fixture.claims(), 0);
 }
 
 #[test]
 fn outputs_that_are_already_valid_are_refused() {
-    let (_root, builds, store) = dirs();
-    let mut plan = plan(&builds, &store, "true");
+    let fixture = Fixture::new();
+    let mut plan = fixture.plan("true");
     plan.kept.insert("out".into());
-    let error = plan.execute_unsandboxed_in(&store, &ok).unwrap_err();
+    let error = plan.execute_unsandboxed_in(&|| fixture.open()).unwrap_err();
     assert!(matches!(error, Unsupported(_)), "{error}");
-    assert!(!builds.join("fixture").exists());
+    assert!(!fixture.builds.join("fixture").exists());
+    assert_eq!(fixture.claims(), 0);
+}
+
+/// Kills its process, or with a pid its process group, when dropped, so a
+/// failed assertion leaves nothing running.
+struct Kill(Option<std::process::Child>, Option<Pid>);
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(group) = self.1 {
+            let _ = rustix::process::kill_process_group(group, Signal::KILL);
+        }
+    }
+}
+
+/// Set in the copy of this test binary that plays mise, to the fixture's root.
+const KILLED_ROOT: &str = "MISE_PKG_TEST_UNSANDBOXED_ROOT";
+
+/// mise is killed mid-build. Its builder keeps running and keeps the claim
+/// live, so no sweep removes what it is writing and no second build claims
+/// the path. Once the builder is gone, the next claim's sweep removes it.
+#[test]
+fn a_killed_build_keeps_its_claim_while_the_builder_runs() {
+    let script = r#"mkdir -p "$out" && echo $$ > "$out/pid.tmp" && mv "$out/pid.tmp" "$out/pid"
+        while :; do date >> "$out/log"; sleep 0.05; done"#;
+    if let Some(root) = std::env::var_os(KILLED_ROOT) {
+        // The copy that plays mise: build until killed.
+        let result = Fixture::reopen(Path::new(&root)).build(script);
+        panic!("the build returned: {:?}", result.err());
+    }
+    let fixture = Fixture::new();
+    let test = module_path!().split_once("::").unwrap().1;
+    let mise = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            &format!("{test}::a_killed_build_keeps_its_claim_while_the_builder_runs"),
+            "--exact",
+            "--test-threads=1",
+        ])
+        .env(KILLED_ROOT, &fixture.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = Kill(Some(mise), None);
+    let pid_file = fixture.store.join(OUT).join("pid");
+    let started = Instant::now();
+    while !pid_file.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the builder never started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let builder = fs::read_to_string(&pid_file).unwrap();
+    let builder = Pid::from_raw(builder.trim().parse().unwrap()).unwrap();
+    guard.1 = Some(builder);
+    // Kill mise as the OOM killer would: no unwinding, no cleanup.
+    let mut mise = guard.0.take().unwrap();
+    mise.kill().unwrap();
+    mise.wait().unwrap();
+    assert!(rustix::process::test_kill_process(builder).is_ok());
+    // Another claim sweeps, but the builder's descriptor keeps this claim
+    // live: the partial output stays, and the path can't be claimed again.
+    let log = fixture.store.join(OUT).join("log");
+    fixture.claim(OTHER).unwrap().release().unwrap();
+    assert!(log.exists());
+    let error = fixture.claim(OUT).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    let before = fs::metadata(&log).unwrap().len();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        fs::metadata(&log).unwrap().len() > before,
+        "the builder stopped"
+    );
+    // Once every builder process is gone, the next sweep removes its work.
+    drop(guard);
+    let started = Instant::now();
+    let claim = loop {
+        match fixture.claim(OUT) {
+            Ok(claim) => break claim,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the builder's claim outlived it"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    assert!(fixture.store.join(OUT).symlink_metadata().is_err());
+    claim.release().unwrap();
+    assert_eq!(fixture.claims(), 0);
 }
 
 #[test]
