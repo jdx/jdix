@@ -5,7 +5,7 @@
 //! JSON form `print-dev-env --json` prints, beside the relocated inputs.
 //! Later calls reuse that record, so shell activation (direnv) never runs
 //! package code.
-use crate::flakeref::Installable;
+use crate::flakeref::{FlakeRef, Installable};
 use crate::realise::{MARKER, Marker, Prefix, Runtime, Session};
 use crate::{Error, Result, store};
 #[cfg(target_os = "linux")]
@@ -248,7 +248,8 @@ fn bare_function_name(name: &str) -> bool {
 
 /// Replace `from` with `to` in Bash code, so that it reads as the literal
 /// text `to` wherever it lands: unquoted, in single quotes, in double
-/// quotes or in `$'…'`. Here-documents are not tracked.
+/// quotes or in `$'…'`. A comment is copied unchanged, since a quote inside
+/// it opens nothing. Here-documents are not tracked.
 fn place(code: &str, from: &str, to: &str) -> String {
     #[derive(Clone, Copy)]
     enum Context {
@@ -274,6 +275,19 @@ fn place(code: &str, from: &str, to: &str) -> String {
     while let Some(c) = rest.chars().next() {
         let at = stack.len() - 1;
         let context = stack[at];
+        // `#` starting a word, unquoted, comments out the rest of the line.
+        if matches!(context, Context::Code(_))
+            && c == '#'
+            && out
+                .chars()
+                .next_back()
+                .is_none_or(|p| p.is_whitespace() || ";&|()<>".contains(p))
+        {
+            let end = rest.find('\n').unwrap_or(rest.len());
+            out += &rest[..end];
+            rest = &rest[end..];
+            continue;
+        }
         if !from.is_empty() && rest.starts_with(from) {
             out += &match context {
                 Context::Code(_) => quote(to),
@@ -338,9 +352,28 @@ pub fn capture(session: &Session, text: Option<&str>) -> Result<Captured> {
             "store paths as development shells".into(),
         ));
     };
-    let (flake, inputs) = session.open(&flake)?;
+    capture_flake(session, &flake, &attr)
+}
+
+/// [capture] of `attr` (empty for the default shell) in the flake in `dir`.
+/// `dir` is a path, never parsed as a reference, so a `#` or `?` in it stays
+/// part of the path.
+pub fn capture_dir(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
+    if cfg!(not(target_os = "linux")) {
+        return Err(unsupported());
+    }
+    let flake = FlakeRef::Local {
+        path: dir.to_owned(),
+        git: None,
+        params: BTreeMap::new(),
+    };
+    capture_flake(session, &flake, attr)
+}
+
+fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Captured> {
+    let (flake, inputs) = session.open(flake)?;
     let fetches = session.fetches();
-    let selected = (!attr.is_empty()).then_some(attr.as_str());
+    let selected = (!attr.is_empty()).then_some(attr);
     let resolved = session.resolve(&flake, &inputs, Select::DevShell(selected), &fetches)?;
     let closure = &resolved.closure;
     let origin = Origin {
@@ -765,6 +798,12 @@ eval \"${shellHook:-}\"
                 r#"echo "$(cd '/w d/it'\''s')" '/w d/it'\''s'"#,
             ),
             (r"echo \'/s", r"echo \''/w d/it'\''s'"),
+            // A quote in a comment opens nothing, and the comment is kept.
+            ("# it's /s\ncd /s", "# it's /s\ncd '/w d/it'\\''s'"),
+            ("x; # '\necho /s", "x; # '\necho '/w d/it'\\''s'"),
+            // `#` inside a word, `$#` and `${#x}` start no comment.
+            ("echo a#'/s'", r"echo a#'''/w d/it'\''s'''"),
+            ("echo $# ${#x} /s", r"echo $# ${#x} '/w d/it'\''s'"),
         ];
         for (code, expected) in cases {
             assert_eq!(place(code, "/s", to), expected, "{code}");

@@ -146,7 +146,8 @@ impl Fixture {
         self.command(link)
     }
 
-    fn command(&self, program: impl AsRef<OsStr>) -> Command {
+    /// `program` with the isolated environment `jdix` gets.
+    pub fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let public = base64(self.trusted.verifying_key().as_bytes());
         let mut command = Command::new(program);
         command

@@ -1451,6 +1451,66 @@ fn lock_update_and_prefetch_local_inputs() {
     );
 }
 
+/// A `#` in a project's path is part of the path, not an attribute: the hook
+/// shown is the project's own default shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hash_in_a_project_path_names_no_attribute() {
+    let fx = Fixture::new();
+    let shells = |name: &str, message: &str| {
+        let systems = ["x86_64-linux", "aarch64-linux"]
+            .map(|s| format!("{s}.{name} = throw \"{message}\";"))
+            .join(" ");
+        format!("{{ outputs = {{ self }}: {{ devShells = {{ {systems} }}; }}; }}\n")
+    };
+    let project = fx.base.join("p#q");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(fx.base.join("p")).unwrap();
+    fs::write(
+        project.join("flake.nix"),
+        shells("default", "the project's shell"),
+    )
+    .unwrap();
+    fs::write(
+        fx.base.join("p/flake.nix"),
+        shells("q", "another flake's shell"),
+    )
+    .unwrap();
+    let out = fx
+        .jdix()
+        .args(["trust", "--show", "hook"])
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(
+        stderr(&out).contains("the project's shell"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("another flake"), "{}", stderr(&out));
+}
+
+/// A new `flake.lock` gets the mode a plain write would: 0666 less the umask.
+#[test]
+fn a_new_lock_file_follows_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let dir = fx.base.join("umask");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("flake.nix"), "{ outputs = { self }: { }; }\n").unwrap();
+    let mut cmd = fx.command("/bin/sh");
+    cmd.current_dir(&dir)
+        .args(["-c", "umask 027 && exec \"$0\" lock"])
+        .arg(env!("CARGO_BIN_EXE_jdix"));
+    let out = cmd.output().unwrap();
+    assert_success(&out);
+    let mode = fs::metadata(dir.join("flake.lock"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o640);
+}
+
 #[test]
 fn lock_commands_warn_about_a_dirty_tree() {
     let fx = Fixture::new();

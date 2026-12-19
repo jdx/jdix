@@ -373,8 +373,7 @@ fn check_pin(ctx: &Context, root: &Path, grant: Grant) -> Result<Grant> {
             } else {
                 root.join(flake)
             };
-            let target = format!("{}#{attribute}", dir.display());
-            pinned_hook(current_hook(ctx, root, &target)?, sha256)
+            pinned_hook(current_hook(ctx, root, &dir, attribute)?, sha256)
                 .map_err(|err| Error::msg(format!("{flake}#{attribute}: {err}")))
         }
         Grant::GoProxySum { go_sum_sha256 } => {
@@ -421,7 +420,7 @@ fn current(
 ) -> Result<Vec<(String, Grant)>> {
     Ok(match kind {
         BareKind::Hook => {
-            let Some((grant, hook)) = current_hook(ctx, root, &start.display().to_string())? else {
+            let Some((grant, hook)) = current_hook(ctx, root, start, "")? else {
                 return Err(Error::msg(format!(
                     "the default dev shell of {} has no shellHook",
                     start.display()
@@ -453,9 +452,21 @@ fn current(
 /// The hook of the dev shell `target` names, captured once as `jdix dev`
 /// would, with the grant that pins that same text. A shell of another
 /// project is refused, since its grant would be recorded under `root`.
-fn current_hook(ctx: &Context, root: &Path, target: &str) -> Result<Option<(Grant, String)>> {
+/// The hook of `attribute` (empty for the default shell) in the flake in
+/// `dir`, which is passed as a path: a `#` in it is not an attribute.
+fn current_hook(
+    ctx: &Context,
+    root: &Path,
+    dir: &Path,
+    attribute: &str,
+) -> Result<Option<(Grant, String)>> {
     let session = ctx.session()?;
-    let captured = devenv::capture(&session, Some(target))?;
+    let captured = devenv::capture_dir(&session, dir, attribute)?;
+    let target = if attribute.is_empty() {
+        dir.display().to_string()
+    } else {
+        format!("{}#{attribute}", dir.display())
+    };
     let Some((origin, grant)) = hook_grant(&captured)? else {
         return Ok(None);
     };
