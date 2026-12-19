@@ -173,11 +173,12 @@ fn text(bytes: &[u8]) -> Result<String, BuildError> {
         .map_err(|_| BuildError::Unsupported("non-UTF-8 development shell environment".into()))
 }
 
+/// Exported variables in order, and the functions if the stream has them.
+pub(super) type Records = (Vec<(String, String)>, Option<String>);
+
 /// Parse `E` records up to the end, or up to an `F` and its
 /// NUL-terminated functions.
-pub(super) fn records(
-    stdout: &[u8],
-) -> Result<(Vec<(String, String)>, Option<String>), BuildError> {
+pub(super) fn records(stdout: &[u8]) -> Result<Records, BuildError> {
     let mut records = Vec::new();
     let mut rest = stdout;
     loop {
