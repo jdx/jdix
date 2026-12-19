@@ -280,6 +280,7 @@ pub(super) fn recipe(json: &Json, inputs: &BTreeSet<Input>) -> Option<Recipe> {
         urls: vec![module.url()],
         mirrors: None,
         kind: Kind::GoModule(module),
+        fallback: false,
     })
 }
 

@@ -553,8 +553,9 @@ impl ClosurePlan {
         let mut bindings = BTreeMap::new();
         let mut document = serde_json::Map::new();
         // Derivations with the same fixed output path are fetched once. Pick
-        // the first, by .drv path, with a supported fetcher and a URL it may
-        // download, after expanding mirror:// URLs with a cached mirrors list.
+        // the first, by .drv path and with fallbacks last, with a supported
+        // fetcher and a URL it may download, after expanding mirror:// URLs
+        // with a cached mirrors list.
         // BuildGraph is told the choice. Fail with the first reason if none.
         let mut by_out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for &drv in fixed.keys() {
@@ -566,7 +567,9 @@ impl ClosurePlan {
         // The chosen derivation per path, so a source bound for another build
         // cannot change BuildGraph's choice.
         let mut preferred = BTreeSet::new();
-        for siblings in by_out.into_values() {
+        for mut siblings in by_out.into_values() {
+            // A fallback recipe only if no other sibling works.
+            siblings.sort_by_key(|drv| matches!(&fixed[drv], Ok(d) if d.fallback()));
             let mut reason = None;
             let mut chosen = false;
             for drv in siblings {

@@ -142,6 +142,9 @@ struct Recipe {
     /// The bound mirrors list, needed for `mirror://` URLs.
     mirrors: Option<MirrorList>,
     kind: Kind,
+    /// Realize the output this way only when no sibling with the same
+    /// output has another ready recipe, see [Fixed::fallback].
+    fallback: bool,
 }
 
 /// A bound source that expands `mirror://` URLs.
@@ -275,6 +278,11 @@ impl Download {
     /// URLs are expanded with the mirrors list's contents `list`.
     pub(crate) fn has_url(&self, list: Option<&[u8]>) -> Result<bool, BuildError> {
         self.recipe.has_url(&self.drv, list)
+    }
+
+    /// See [Fixed::fallback].
+    pub(crate) fn fallback(&self) -> bool {
+        self.recipe.fallback
     }
 }
 
@@ -454,6 +462,12 @@ impl Fixed {
             .mirrors
             .as_ref()
             .map(|list| Input::Source(list.name.clone()))
+    }
+
+    /// Whether another ready recipe for the same output should be used
+    /// instead: this one tries a single URL that a script only predicts.
+    pub(super) fn fallback(&self) -> bool {
+        self.recipe.as_ref().is_ok_and(|recipe| recipe.fallback)
     }
 
     /// Whether it can be fetched with `inputs`: its fetcher is supported and
@@ -1160,6 +1174,7 @@ fn recipe(
         urls,
         mirrors,
         kind,
+        fallback: false,
     })
 }
 
@@ -1293,6 +1308,7 @@ fn zig_mirrors(
                 format: ListFormat::Lines,
             }),
             kind: Kind::File { executable: false },
+            fallback: false,
         })
     })())
 }
@@ -1345,10 +1361,13 @@ fn pypi_download(
         if !downloadable(url) {
             return Err("poetry2nix predictedURL must be a plain HTTPS URL".into());
         }
+        // A sibling such as nixpkgs' fetchPypi for the same file can list
+        // more URLs, so prefer it.
         Ok(Recipe {
             urls: vec![url.to_owned()],
             mirrors: None,
             kind: Kind::File { executable: false },
+            fallback: true,
         })
     })())
 }
