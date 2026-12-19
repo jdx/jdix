@@ -467,6 +467,10 @@ fn go_proxy_patterns() {
     assert!(module_matches(p, "github.com/acme-public/x/v2"));
     assert!(!module_matches(p, "github.com/acme-public"));
     assert!(!module_matches(p, "github.com/acme-public/"));
+    // Every further segment is non-empty.
+    assert!(!module_matches(p, "github.com/acme-public/x/"));
+    assert!(!module_matches(p, "github.com/acme-public//x"));
+    assert!(!module_matches(p, "github.com/acme-public/x//v2"));
     assert!(!module_matches(p, "github.com/acme-publicity/x"));
     assert!(!module_matches(p, "github.com/Acme-public/x"));
     assert!(module_matches("golang.org/x/mod", "golang.org/x/mod"));
