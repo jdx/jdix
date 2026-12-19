@@ -969,10 +969,19 @@ evaluates, fetches, builds, runs setup, or runs the hook.
     (stored in the payload) to the session's `watch_files`.
   - **Layer generation.** Every successful prepare (`mise install`, or a
     refreshing `mise x`/`mise run`/`mise nix dev`) rewrites
-    `$MISE_STATE_DIR/flake/<project key>/generation`. The session watches it
-    even when no layer is prepared yet, so after a "not prepared" prompt the
-    next prompt recomputes as soon as `mise install` finishes. hook-env's
-    existing `latest_update` comparison is what notices the new mtime.
+    `$MISE_STATE_DIR/flake/<project key>/generation` with a new value: a
+    counter one higher than the file held, written to a temporary file and
+    renamed into place under the project's prepare lock. The session stores
+    the value it last applied (a missing file counts as 0), and every
+    prompt reads the file and compares its value with the stored one. A
+    different value recomputes, even when no layer is prepared yet, so after
+    a "not prepared" prompt the next prompt picks up the layer as soon as
+    `mise install` finishes. This is a direct comparison, not hook-env's
+    mtime check: `latest_update` only notices a file whose mtime is newer
+    than the newest one it saw, so a watched file with a future timestamp,
+    or a rewrite within the same millisecond, could hide the change. The
+    read is one small file per prompt; a file that cannot be read or holds
+    no number recomputes too.
   - **Trace size.** The trace records every path evaluation read (#464 does
     not truncate it). The session watches all of them up to
     `flake.watch_limit` (default 256 files, about 0.3 ms of `stat`s). Beyond
