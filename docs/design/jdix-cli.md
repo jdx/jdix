@@ -869,8 +869,11 @@ A prefix in use is never collected, root or not. Every jdix process holds a shar
 tree and process group, that takes its own shared locks on the same prefixes and holds
 them until that pid exits. jdix keeps its own locks until the helper reports that it
 holds them, and only then execs; its lock descriptors are close-on-exec, so the program
-inherits no lock and cannot drop one by closing its descriptors. If the helper cannot
-start, the program still runs, without that protection. Creating a prefix holds a store-wide lock
+inherits no lock and cannot drop one by closing its descriptors. jdix waits for exactly
+one outcome: the helper's ready report, or the end of its output (it exited, or could not
+take a lock). Any outcome but the report, or a helper that cannot start, means the program
+runs anyway, without that protection, and jdix warns that `store gc` may remove what it
+uses. Creating a prefix holds a store-wide lock
 shared; collection holds it exclusively while it picks, and skips any prefix it cannot
 lock exclusively without waiting.
 
