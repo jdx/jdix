@@ -24,7 +24,7 @@ class Summary(unittest.TestCase):
         self.assertTrue(summary.describe("request_budget_hydra.nixos.org").startswith("retry: request budget"))
         self.assertEqual(summary.describe("http_404"), "held: no Hydra job or cache entry")
         self.assertIn("- c.aarch64-darwin: `http_404`\n", text)
-        self.assertIn("- d.x86\\_64-linux: `transport_failure_hydra.nixos.org` (retries on the next run)", text)
+        self.assertIn("- d.x86\\_64-linux: `transport_failure_hydra.nixos.org` (retry pending for the next collection pass)", text)
         self.assertIn("- e.x86\\_64-linux: `http_502` (held after its retry)", text)
         self.assertNotIn("- a.x86_64-linux", text)
 

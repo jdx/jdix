@@ -59,7 +59,7 @@ def code(text, limit=160):
 def describe(outcome):
     # Mirrors the page retry rules in daily_scan.
     if outcome.startswith("request_budget_"):
-        return "retry: request budget reached, the next run continues"
+        return "retry: request budget reached, the next collection pass continues"
     if outcome.startswith(RETRYABLE) or outcome in RETRY_ONCE:
         return "retry once: transient network error or Hydra build failure, then held; see each job"
     return OUTCOMES.get(outcome, "held")
@@ -103,7 +103,7 @@ def discovery(result, signed, outcomes, offered=(), deferred=()):
                 outcome = outcomes[job]
                 if not (outcome.startswith(RETRYABLE) or outcome in RETRY_ONCE):
                     return ""
-                return " (retries on the next run)" if job in retries else " (held after its retry)"
+                return " (retry pending for the next collection pass)" if job in retries else " (held after its retry)"
 
             lines += [f"- {cell(job)}: {code(outcomes[job])}{disposition(job)}" for job in held]
             lines += ["", "</details>"]
