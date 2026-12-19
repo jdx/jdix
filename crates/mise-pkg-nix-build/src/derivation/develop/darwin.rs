@@ -6,7 +6,8 @@ mod snapshot;
 use self::snapshot::Snapshot;
 use super::DevShellPlan;
 use crate::derivation::store::{
-    bound_name, private_dir, references, relocation_trees, remove_tree, store_name,
+    bound_name, fingerprint, private_dir, record_fingerprint, references, relocation_trees,
+    remove_tree, reuse_check, store_name,
 };
 use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
@@ -68,8 +69,10 @@ impl DevShellPlan {
     /// `inputs` for later runs instead of copying them for each command.
     /// An empty `inputs` receives a durable, read-only relocation. A
     /// populated one is verified against the inputs as
-    /// [mise_pkg_relocate::verify_relocated_trees] does, reading every byte
-    /// and trusting no earlier result, and is never changed. Only the
+    /// [mise_pkg_relocate::verify_relocated_trees] does, and is never
+    /// changed. That reads every byte only when the directory changed since
+    /// its relocation or last full check, by the fingerprint kept beside it
+    /// as `<inputs>.fingerprint` (see [mise_pkg_relocate::Check]). Only the
     /// command's build directory is created under `scratch` and removed.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated
@@ -110,11 +113,17 @@ impl DevShellPlan {
     // earlier relocation there.
     fn reused_inputs(&self, inputs: &Path) -> Result<Vec<RelocatedObject>, BuildError> {
         let trees = relocation_trees(self.plan.closure.values());
+        let manifest = fingerprint(inputs);
         if inputs.read_dir()?.next().is_some() {
-            return Ok(mise_pkg_relocate::verify_relocated_trees(&trees, inputs)?.objects);
+            let check = reuse_check(manifest.as_deref());
+            let report = mise_pkg_relocate::verify_relocated_trees_with(&trees, inputs, check)?;
+            return Ok(report.objects);
         }
         match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
-            Ok(report) => Ok(report.objects),
+            Ok(report) => {
+                record_fingerprint(inputs, inputs, &report);
+                Ok(report.objects)
+            }
             Err(err) => Err(rolled_back(inputs, err)),
         }
     }

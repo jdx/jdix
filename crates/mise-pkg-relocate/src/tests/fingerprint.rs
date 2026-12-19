@@ -4,7 +4,7 @@
 use super::existing::supports_reuse;
 use super::{Path, StoreObject, fs, input, private, symlink};
 use crate::fingerprint::FULL_CHECKS;
-use crate::{Check, Report, relocate_trees_with, verify_relocated_trees_with};
+use crate::{Check, Report, record_fingerprint, relocate_trees, verify_relocated_trees_with};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
@@ -42,13 +42,8 @@ impl Fixture {
         let prefix = private();
         let state = private();
         let manifest = state.path().join("manifest");
-        let report = relocate_trees_with(
-            &trees,
-            prefix.path(),
-            prefix.path(),
-            Check::Fingerprint(&manifest),
-        )
-        .unwrap();
+        let report = relocate_trees(&trees, prefix.path(), prefix.path()).unwrap();
+        record_fingerprint(prefix.path(), &report, &manifest).unwrap();
         if !supports_reuse(prefix.path()) {
             return None;
         }

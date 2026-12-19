@@ -86,14 +86,19 @@ thread_local! {
 }
 
 /// Record the fingerprint of `prefix`, which a relocation into it has just
-/// sealed and synced, as [reuse] would after a full check.
-pub(crate) fn sealed(prefix: &Path, check: Check<'_>, report: &Report) -> io::Result<()> {
-    let Check::Fingerprint(manifest) = check else {
-        return Ok(());
-    };
+/// written and sealed, as [reuse] does after a full check.
+pub(crate) fn sealed(prefix: &Path, manifest: &Path, report: &Report) -> io::Result<()> {
+    if report.transform_version != TRANSFORM_VERSION {
+        return Err(invalid("unexpected relocation version"));
+    }
+    crate::tree::check_prefix(prefix)?;
     let closure: Vec<StoreObject> = report.objects.iter().map(|o| o.source.clone()).collect();
-    let binding = binding(prefix, &closure);
-    write(manifest, &binding, report, &snapshot(prefix)?)
+    write(
+        manifest,
+        &binding(prefix, &closure),
+        report,
+        &snapshot(prefix)?,
+    )
 }
 
 /// What a manifest is bound to.

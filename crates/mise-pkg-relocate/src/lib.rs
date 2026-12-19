@@ -444,21 +444,14 @@ pub fn relocate_trees(
     copy_trees(objects, output, prefix, tree::CopyState::default())
 }
 
-/// Like [relocate_trees], then record the fingerprint `check` names for a
-/// later [verify_relocated_trees_with] when the relocation went directly
-/// into `prefix`. Failing to record it fails nothing: the next reuse reads
-/// every byte instead.
-pub fn relocate_trees_with(
-    objects: &[(StoreObject, PathBuf)],
-    output: &Path,
-    prefix: &Path,
-    check: Check<'_>,
-) -> io::Result<Report> {
-    let report = relocate_trees(objects, output, prefix)?;
-    if output == prefix {
-        let _ = fingerprint::sealed(prefix, check, &report);
-    }
-    Ok(report)
+/// Record the fingerprint of `prefix` at `manifest` for a later reuse
+/// with [Check::Fingerprint], as a passing full check does. Call it only
+/// with the report of the relocation that has just written and sealed
+/// `prefix` directly (`output` and `prefix` the same), before anything else
+/// may change it. The manifest's directory must be private to the owner,
+/// outside the prefix. When this fails, the next reuse reads every byte.
+pub fn record_fingerprint(prefix: &Path, report: &Report, manifest: &Path) -> io::Result<()> {
+    fingerprint::sealed(prefix, manifest, report)
 }
 
 /// Relocate for one macOS command in a fresh, exclusively held private

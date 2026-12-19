@@ -765,6 +765,40 @@ impl StoreOutput {
 
 /// Relocate verified objects from their own trees, in the given order.
 #[cfg(unix)]
+/// Where reuse keeps the fingerprint of a relocation directly into
+/// `prefix`: beside it, as `<name>.fingerprint`, in the caller's directory.
+/// A parent that is not private to its owner leaves it unused, and every
+/// reuse reads every byte.
+pub(crate) fn fingerprint(prefix: &Path) -> Option<PathBuf> {
+    let mut name = prefix.file_name()?.to_owned();
+    name.push(".fingerprint");
+    Some(prefix.with_file_name(name))
+}
+
+/// How to check an existing relocation at `prefix` with its fingerprint at
+/// `manifest`, which [fingerprint] names.
+pub(crate) fn reuse_check(manifest: Option<&Path>) -> mise_pkg_relocate::Check<'_> {
+    manifest.map_or(
+        mise_pkg_relocate::Check::Full,
+        mise_pkg_relocate::Check::Fingerprint,
+    )
+}
+
+/// Record the fingerprint of a relocation that has just finished, when it
+/// went directly into `prefix`. Failing to costs only the next reuse a
+/// full check.
+pub(crate) fn record_fingerprint(
+    destination: &Path,
+    prefix: &Path,
+    report: &mise_pkg_relocate::Report,
+) {
+    if destination == prefix
+        && let Some(manifest) = fingerprint(prefix)
+    {
+        let _ = mise_pkg_relocate::record_fingerprint(prefix, report, &manifest);
+    }
+}
+
 pub(crate) fn relocate_objects(
     objects: &[LocalObject],
     output: &Path,
