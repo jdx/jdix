@@ -57,10 +57,14 @@ impl StorePlan {
     /// killed and gone before any claim is released. A process counts only
     /// if its descriptor holds the lock, as `/proc/<pid>/fdinfo` shows, so
     /// a store operation that merely opens a claim's marker is left alone.
-    /// If `/proc` can't be read, or doesn't show locks, the build fails
-    /// before the builder runs, or keeps the claims locked until this
-    /// process exits. A process that left the group and closed the
-    /// descriptors is not tracked: with no sandbox, nothing contains it.
+    /// If `/proc` doesn't show locks, the build fails before the builder
+    /// runs. If something outlives SIGKILL for ten seconds and every such
+    /// process shares every lock, this process closes its descriptors
+    /// without unlocking them ([Claim::abandon]), so the locks last exactly
+    /// as long as those processes. Otherwise, or if `/proc` can't be read,
+    /// the claims and the build directory stay locked until this process
+    /// exits. A process that left the group and closed the descriptors is
+    /// not tracked: with no sandbox, nothing contains it.
     ///
     /// After a successful build, each output moves from the store directory
     /// the claims were taken in, held open since, to the private build
@@ -87,7 +91,7 @@ impl StorePlan {
         // The build directory comes first: another build of this plan in the
         // same builds directory stops here, before it can claim anything.
         let lock = reserve(&self.directory)?;
-        let mut keep = false;
+        let mut keep = Keep::No;
         let result = HeldStore::open(&system).and_then(|store| {
             let inputs = claim_inputs(&system, &store, self.closure.values())?;
             let outputs = self
@@ -110,12 +114,17 @@ impl StorePlan {
                 }
             }
         });
-        if keep {
+        match keep {
+            Keep::No if result.is_err() => {
+                let _ = remove_tree(&self.directory);
+            }
+            Keep::No => {}
+            // The survivors' duplicates keep the directory locked as long as
+            // they run; the next build of the plan removes it after that.
+            Keep::WhileHeld => drop(lock),
             // Processes the builder started may still write here: leave the
             // directory locked until this process exits too.
-            std::mem::forget(lock);
-        } else if result.is_err() {
-            let _ = remove_tree(&self.directory);
+            Keep::UntilExit => std::mem::forget(lock),
         }
         result
     }
@@ -126,7 +135,7 @@ impl StorePlan {
         lock: &fs::File,
         claims: Vec<(String, Claim)>,
         inputs: Vec<Claim>,
-        keep: &mut bool,
+        keep: &mut Keep,
         open: &dyn Fn() -> io::Result<SystemStore>,
     ) -> Result<Built, BuildError> {
         let build = self.directory.join("build");
@@ -164,6 +173,7 @@ impl StorePlan {
             child: Some(spawned),
             markers,
             settled: false,
+            survivors_hold_every_lock: false,
         };
         // Close this process's copies of the builder's descriptors.
         drop(command);
@@ -171,13 +181,28 @@ impl StorePlan {
             .wait()
             .map_err(|error| self.builder_error("wait for", error));
         // Nothing the builder started may write once a claim is released.
-        // If something outlives SIGKILL, or the processes can't be listed,
-        // keep the claims and the build directory locked until this process
-        // exits; then the next build and the next sweep remove what is left.
+        // If something outlives SIGKILL and holds every lock the builder
+        // received, close this process's descriptors without unlocking:
+        // the locks then last exactly as long as those processes. If one
+        // holds fewer, or the processes can't be listed, keep the claims and
+        // the build directory locked until this process exits. Either way,
+        // the next build and the next sweep remove what is left after that.
         if let Err(error) = child.settle() {
-            std::mem::forget(claims);
-            std::mem::forget(inputs);
-            *keep = true;
+            if child.survivors_hold_every_lock {
+                for (_, claim) in claims {
+                    claim.abandon();
+                }
+                // The builder never received these: they go stale at once,
+                // but nothing from this build is ever imported.
+                for claim in inputs {
+                    claim.abandon();
+                }
+                *keep = Keep::WhileHeld;
+            } else {
+                std::mem::forget(claims);
+                std::mem::forget(inputs);
+                *keep = Keep::UntilExit;
+            }
             return Err(error.into());
         }
         // Nothing reads the inputs any more: they leave the store.
@@ -472,6 +497,19 @@ struct Reap {
     markers: Vec<(u64, u64)>,
     /// Whether [Self::settle] found nothing left.
     settled: bool,
+    /// Whether every process [Self::settle] gave up on holds every lock in
+    /// [Self::markers], so that the locks last exactly as long as they do.
+    survivors_hold_every_lock: bool,
+}
+
+/// What a failed build leaves of its build directory and its lock.
+enum Keep {
+    /// Nothing: the directory is removed.
+    No,
+    /// The directory, locked by the surviving builder processes alone.
+    WhileHeld,
+    /// The directory, locked until this process exits.
+    UntilExit,
 }
 
 impl Reap {
@@ -500,7 +538,7 @@ impl Reap {
             let left = builder_processes(self.group, &self.markers)?;
             // Once the group has no live member, stop signalling it: its ID
             // could then be reused.
-            if !left.iter().any(|(_, member)| *member) {
+            if !left.iter().any(|found| found.member) {
                 self.group = None;
             }
             if left.is_empty() {
@@ -510,15 +548,16 @@ impl Reap {
             if let Some(group) = self.group {
                 let _ = rustix::process::kill_process_group(group, Signal::KILL);
             }
-            for (pid, _) in &left {
-                kill(*pid, self.group, &self.markers);
+            for found in &left {
+                kill(found.pid, self.group, &self.markers);
             }
             if Instant::now() > deadline {
+                self.survivors_hold_every_lock = left.iter().all(|found| found.holds_every_lock);
                 return Err(io::Error::other(format!(
                     "processes the builder started are still running after SIGKILL \
                      ({:?}); their outputs stay claimed until they exit",
                     left.iter()
-                        .map(|(pid, _)| pid.as_raw_nonzero())
+                        .map(|found| found.pid.as_raw_nonzero())
                         .collect::<Vec<_>>()
                 )));
             }
@@ -540,10 +579,19 @@ impl Drop for Reap {
     }
 }
 
+/// One of the builder's processes, found in /proc.
+struct Found {
+    pid: Pid,
+    /// Whether it is a live member of the builder's process group.
+    member: bool,
+    /// Whether its descriptors share every one of the build's locks.
+    holds_every_lock: bool,
+}
+
 /// This user's other processes that are live members of `group` or whose
-/// descriptor shares one of the locks in `markers`, each with whether it is
-/// a member. Fails if /proc can't be read, rather than find nothing.
-fn builder_processes(group: Option<Pid>, markers: &[(u64, u64)]) -> io::Result<Vec<(Pid, bool)>> {
+/// descriptor shares one of the locks in `markers`. Fails if /proc can't be
+/// read, rather than find nothing.
+fn builder_processes(group: Option<Pid>, markers: &[(u64, u64)]) -> io::Result<Vec<Found>> {
     let me = std::process::id();
     fs::read_dir("/proc/self/fd")?;
     let group = group.map(|group| group.as_raw_nonzero().to_string());
@@ -559,20 +607,25 @@ fn builder_processes(group: Option<Pid>, markers: &[(u64, u64)]) -> io::Result<V
         if pid == me {
             continue;
         }
-        if let Some(member) = classify(pid, group.as_deref(), markers)
+        if let Some((member, held)) = classify(pid, group.as_deref(), markers)
             && let Some(pid) = Pid::from_raw(pid as i32)
         {
-            found.push((pid, member));
+            found.push(Found {
+                pid,
+                member,
+                holds_every_lock: held == markers.len(),
+            });
         }
     }
     Ok(found)
 }
 
 /// Whether `pid` is one of the builder's processes, and if so whether it is
-/// a live member of `group`. A descriptor for a lock's file counts only if
-/// it shares the lock: another process that opens the file on its own,
-/// such as a store operation checking a claim, holds no lock through it.
-fn classify(pid: u32, group: Option<&str>, markers: &[(u64, u64)]) -> Option<bool> {
+/// a live member of `group` and how many of the locks in `markers` it
+/// shares. A descriptor for a lock's file counts only if it shares the
+/// lock: another process that opens the file on its own, such as a store
+/// operation checking a claim, holds no lock through it.
+fn classify(pid: u32, group: Option<&str>, markers: &[(u64, u64)]) -> Option<(bool, usize)> {
     let proc = Path::new("/proc").join(pid.to_string());
     // The state and process group follow the command's closing parenthesis.
     let member = fs::read_to_string(proc.join("stat")).is_ok_and(|stat| {
@@ -584,13 +637,23 @@ fn classify(pid: u32, group: Option<&str>, markers: &[(u64, u64)]) -> Option<boo
         let pgrp = fields.nth(1);
         !matches!(state, None | Some("Z" | "X")) && pgrp.is_some() && pgrp == group
     });
-    let holder = fs::read_dir(proc.join("fd")).is_ok_and(|fds| {
-        fds.flatten().any(|fd| {
-            fs::metadata(fd.path()).is_ok_and(|meta| markers.contains(&(meta.dev(), meta.ino())))
+    let mut held = vec![false; markers.len()];
+    if let Ok(fds) = fs::read_dir(proc.join("fd")) {
+        for fd in fds.flatten() {
+            let Ok(meta) = fs::metadata(fd.path()) else {
+                continue;
+            };
+            if let Some(index) = markers
+                .iter()
+                .position(|marker| *marker == (meta.dev(), meta.ino()))
                 && holds_lock(pid, &fd.file_name().to_string_lossy()).unwrap_or(false)
-        })
-    });
-    (member || holder).then_some(member)
+            {
+                held[index] = true;
+            }
+        }
+    }
+    let held = held.into_iter().filter(|held| *held).count();
+    (member || held > 0).then_some((member, held))
 }
 
 /// Whether descriptor `fd` of `pid` holds a flock, from its fdinfo, which

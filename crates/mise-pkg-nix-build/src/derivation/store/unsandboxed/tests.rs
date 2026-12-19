@@ -622,3 +622,50 @@ fn a_different_object_in_the_store_fails_the_build_and_stays() {
     assert!(fixture.store.join(OUT).symlink_metadata().is_err());
     assert_eq!(fixture.claims(), 0);
 }
+
+#[test]
+fn survivors_are_counted_by_the_locks_they_share() {
+    let flock = Path::new("/usr/bin/flock");
+    if !flock.exists() {
+        eprintln!("skipping: no {}", flock.display());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    fs::write(&a, "").unwrap();
+    fs::write(&b, "").unwrap();
+    let marker = |path: &Path| {
+        let meta = fs::metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    };
+    let markers = [marker(&a), marker(&b)];
+    let held = |script: &str| {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", script, "sh"])
+            .arg(&a)
+            .arg(&b)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The script says when its locks are taken.
+        let mut line = String::new();
+        io::BufRead::read_line(
+            &mut io::BufReader::new(child.stdout.as_mut().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let found = classify(child.id(), None, &markers);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        found
+    };
+    // Both files open, one locked: it shares one lock.
+    let one = r#"exec 3>"$1" 4>"$2"; /usr/bin/flock 3; echo ready; exec sleep 30"#;
+    assert_eq!(held(one), Some((false, 1)));
+    let both =
+        r#"exec 3>"$1" 4>"$2"; /usr/bin/flock 3; /usr/bin/flock 4; echo ready; exec sleep 30"#;
+    assert_eq!(held(both), Some((false, 2)));
+    // Open but unlocked: not the builder's.
+    let none = r#"exec 3>"$1" 4>"$2"; echo ready; exec sleep 30"#;
+    assert_eq!(held(none), None);
+}
