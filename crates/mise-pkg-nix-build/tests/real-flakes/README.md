@@ -172,9 +172,10 @@ wrapper flake whose only input is nixpkgs at `REV` in `nixpkgs.py`
 the selection `nix build nixpkgs#<attr>` makes. Each attribute runs in its
 own process on each side. Nix runs `nix eval --apply` for `drvPath`,
 `outPath` and `outputName`. An attribute **matches** when the native root
-`.drv` and the selected output path both equal Nix's. Since a `.drv` path
-hashes its whole closure, that covers every derivation below it. For a
-mismatch the driver also records `nix derivation show --recursive` and
+`.drv`, the selected output's name and its path all equal Nix's. The root
+`.drv` path covers every input-addressed derivation below it. For a
+fixed-output input it covers only the declared hash and output path, not
+the fetcher's recipe. For a mismatch the driver also records `nix derivation show --recursive` and
 compares it with the native closure, as `run.py` does.
 
 The fixed sample (`sample.tsv`, written by `sample`) has 4,800 attributes:

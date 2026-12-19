@@ -20,6 +20,7 @@ appended as attributes finish, so an interrupted run resumes where it stopped.
 import argparse
 import collections
 import concurrent.futures
+import hashlib
 import json
 import os
 import random
@@ -159,10 +160,13 @@ def sample(data, top_file, wide):
     rest = sorted(known - set(top))
     picked = rng.sample(rest, min(RANDOM_TOP_LEVEL, len(rest)))
     py = rng.sample(sorted(python), min(RANDOM_PYTHON, len(python)))
-    rows = [("x86_64-linux", "top", n) for n in top]
-    rows += [("x86_64-linux", "random", n) for n in sorted(picked)]
-    rows += [("x86_64-linux", "python", f"python3Packages.{n}") for n in sorted(py)]
-    rows += [("aarch64-darwin", "darwin", n) for n in top[:DARWIN_TOP]]
+    # An attribute path names one attribute per component: quote any name
+    # with a dot or other unusual character.
+    q = quoted_component
+    rows = [("x86_64-linux", "top", q(n)) for n in top]
+    rows += [("x86_64-linux", "random", q(n)) for n in sorted(picked)]
+    rows += [("x86_64-linux", "python", f"python3Packages.{q(n)}") for n in sorted(py)]
+    rows += [("aarch64-darwin", "darwin", q(n)) for n in top[:DARWIN_TOP]]
     out = data / PID / "sample.tsv"
     out.parent.mkdir(exist_ok=True)
     out.write_text("".join(f"{s}\t{k}\t{a}\n" for s, k, a in rows))
@@ -193,8 +197,8 @@ def sample_wide(data, nix, work):
     darwin = nix_json(nix, work, data, ["eval", "--json", f"{run.FLAKE}#legacyPackages.aarch64-darwin",
                                         "--apply", "builtins.attrNames"], "names-darwin")
     rng = random.Random(SEED + "-wide")
-    rows = [("x86_64-linux", "all", n) for n in sorted(names)]
-    rows += [("aarch64-darwin", "darwin-random", n)
+    rows = [("x86_64-linux", "all", quoted_component(n)) for n in sorted(names)]
+    rows += [("aarch64-darwin", "darwin-random", quoted_component(n))
              for n in sorted(rng.sample(sorted(darwin), min(WIDE_DARWIN, len(darwin))))]
     for name in NESTED:
         members = sorted(nested.get(name, []))
@@ -212,8 +216,11 @@ def quoted_component(name):
 
 
 def slug(system, attr):
+    """A log directory per attribute. The digest keeps distinct attributes
+    apart after unusual characters are replaced and long names cut."""
     safe = re.sub(r"[^A-Za-z0-9_.+-]", "_", attr)
-    return f"{system}/{safe[:150]}"
+    digest = hashlib.sha256(attr.encode()).hexdigest()[:12]
+    return f"{system}/{safe[:120]}-{digest}"
 
 
 def native(data, binary, system, attr, out):
@@ -262,7 +269,10 @@ def verdict(n, x):
         return "native-error"
     if x.get("status") != "ok":
         return "nix-error"
-    same = n.get("drv_path") == x["drv_path"] and n.get("outputs", {}).get(x["output_name"]) == x["out_path"]
+    # Both the derivation and the output each side selects, with its path.
+    selected = n.get("output_name")
+    same = (n.get("drv_path") == x["drv_path"] and selected == x["output_name"]
+            and selected is not None and n.get("outputs", {}).get(selected) == x["out_path"])
     return "match" if same else "mismatch"
 
 
@@ -291,10 +301,8 @@ def run_sweep(data, binary, args):
     results.mkdir(parents=True, exist_ok=True)
     rows_file = results / "rows.jsonl"
     done = set()
-    if rows_file.exists():
-        for line in rows_file.read_text().splitlines():
-            row = json.loads(line)
-            done.add((row["system"], row["attr"]))
+    for row in read_rows(rows_file, repair=True):
+        done.add((row["system"], row["attr"]))
     todo = []
     for line in (data / PID / args.sample).read_text().splitlines():
         system, kind, attr = line.split("\t")
@@ -342,12 +350,31 @@ def cell(text):
     return text.replace("|", "\\|")
 
 
+def read_rows(path, repair=False):
+    """The complete records in a rows.jsonl. An interrupted append can leave
+    a partial last line: it is skipped, and with `repair` cut off so that
+    later appends start on a fresh line. Any other bad line is an error."""
+    if not path.exists():
+        return []
+    data = path.read_bytes()
+    complete, _, tail = data.rpartition(b"\n")
+    if tail.strip():
+        try:
+            json.loads(tail)
+            complete = data
+            if repair:
+                with open(path, "ab") as f:
+                    f.write(b"\n")
+        except json.JSONDecodeError:
+            print(f"{path}: dropping an incomplete last record", file=sys.stderr)
+            if repair:
+                with open(path, "r+b") as f:
+                    f.truncate(len(complete) + (1 if complete else 0))
+    return [json.loads(line) for line in complete.decode().splitlines() if line.strip()]
+
+
 def load_rows(results):
-    rows = {}
-    for line in (results / "rows.jsonl").read_text().splitlines():
-        row = json.loads(line)
-        rows[(row["system"], row["attr"])] = row
-    return rows
+    return {(row["system"], row["attr"]): row for row in read_rows(results / "rows.jsonl")}
 
 
 def report(data, args):
