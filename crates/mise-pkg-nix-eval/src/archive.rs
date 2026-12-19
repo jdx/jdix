@@ -222,16 +222,16 @@ mod tests {
             ));
         }
     }
-}
 
-#[test]
-fn only_the_nixpkgs_closure_profile_reads_megabyte_toml_documents() {
-    for (limits, bytes) in [
-        (ArchiveProfile::Standard.limits(), eval::DEFAULT_TOML_BYTES),
-        (ArchiveProfile::Nixpkgs.limits(), 512 * 1024),
-        (ClosureProfile::Standard.limits(), 512 * 1024),
-        (ClosureProfile::Nixpkgs.limits(), 1 << 20),
-    ] {
-        assert_eq!(limits.toml_bytes, bytes);
+    #[test]
+    fn only_the_nixpkgs_closure_profile_reads_megabyte_toml_documents() {
+        for (limits, bytes) in [
+            (ArchiveProfile::Standard.limits(), eval::DEFAULT_TOML_BYTES),
+            (ArchiveProfile::Nixpkgs.limits(), 512 * 1024),
+            (ClosureProfile::Standard.limits(), 512 * 1024),
+            (ClosureProfile::Nixpkgs.limits(), 1 << 20),
+        ] {
+            assert_eq!(limits.toml_bytes, bytes);
+        }
     }
 }
