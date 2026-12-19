@@ -102,7 +102,10 @@ fn fixture_root(pin: &FetchPin, name: &str, attrs: &str) -> LocalFlake {
                           printf '"%s"' "$value" > "$out"'' ];
         };
         producer = mk "generator";
-      in { packages.SYSTEM.default = mk (NAME); };
+      in {
+        packages.SYSTEM.default = mk (NAME);
+        devShells.SYSTEM.default = mk (NAME);
+      };
     }"#
     .replace("REV", pin.shallow_git_tree().unwrap().1)
     .replace("SYSTEM", &system)
@@ -242,6 +245,97 @@ fn bind_exact_demand_before_any_cache_query() {
     assert!(!signed.requested(path));
     cache.0.borrow_mut().as_mut().unwrap()[10] ^= 1;
     assert!(resolve(&root1, pins, &cache, None).is_err());
+}
+
+#[test]
+fn dev_shell_stages_direct_shallow_git_sources_and_restores_offline() {
+    let (pin, pack) = fixture();
+    let root = root(&pin, r#""shell""#);
+    let cache = Cache::default();
+    let pins = std::slice::from_ref(&pin);
+    let inputs = root
+        .fetch::<io::Empty>(|_| panic!("no locked downloads"))
+        .unwrap();
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let resolve_shell = |remote: Option<&[u8]>| {
+        root.resolve_with_sources_trusted(
+            &inputs,
+            &system,
+            Installable::DevShell(Some("default")),
+            ShallowGitPolicy {
+                root_nar_hash: root.nar_hash(),
+                grants: pins,
+                cache: &cache,
+            },
+            |request| {
+                let pack = remote.expect("unexpected Git request");
+                let mut bytes = b"000eversion 2\n0012fetch=shallow\n0000".to_vec();
+                if request.body.is_some() {
+                    bytes = format!("000dpackfile\n{:04x}\x01", pack.len() + 5).into_bytes();
+                    bytes.extend(pack);
+                    bytes.extend(b"0000");
+                }
+                Ok(io::Cursor::new(bytes))
+            },
+            |_, _| panic!("unexpected import"),
+        )
+        .unwrap()
+    };
+    let cold = resolve_shell(Some(&pack));
+    let shell = &cold.resolved.closure;
+    let trees = cold.sources().unwrap();
+    let signed = signed(shell, b"unused".to_vec());
+    let client = signed.client();
+    let src = shell.derivations[&shell.drv_path].json["env"]["src"]
+        .as_str()
+        .unwrap();
+    let options = PlanOptions::new().with_shallow_git(&trees);
+
+    // Every dependency is cached, so the shell stages its direct Git source
+    // with no local builds.
+    let dirs = Dirs::new();
+    let direct = root
+        .plan_dev_shell(shell, &client, dirs.build_dirs(), options, |k| {
+            signed.fetch(k)
+        })
+        .unwrap();
+    assert!(direct.builds().is_empty() && direct.fetches().is_empty());
+    let obj = direct.objects().find(|o| o.store_path == src).unwrap();
+    assert_eq!(fs::read(obj.path.join("language")).unwrap(), b"grammar");
+    assert!(!signed.requested(src));
+
+    // Recorded planning and offline restoration bind the same Git trees.
+    let dirs = Dirs::new();
+    let planned = root
+        .plan_dev_shell_recorded(shell, &client, dirs.build_dirs(), options, |k| {
+            signed.fetch(k)
+        })
+        .unwrap();
+    assert!(planned.plan().builds().is_empty() && planned.plan().fetches().is_empty());
+    let (_, receipt) = planned
+        .realize_dev_shell_trusted_with_downloads(shell, |_| -> io::Result<io::Empty> {
+            panic!("unexpected download")
+        })
+        .unwrap();
+    let file = dirs.store.parent().unwrap().join("shell-receipt");
+    let pin = receipt.publish(&file).unwrap();
+    let saved = LocalBuildReceipt::open(&file, pin).unwrap();
+    assert!(
+        saved
+            .restore_dev_shell(&root, shell, &client, dirs.build_dirs(), PlanOptions::new())
+            .is_err()
+    );
+    let warm = resolve_shell(None);
+    let warm_trees = warm.sources().unwrap();
+    saved
+        .restore_dev_shell(
+            &root,
+            &warm.resolved.closure,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new().with_shallow_git(&warm_trees),
+        )
+        .unwrap();
 }
 
 #[path = "producer.rs"]

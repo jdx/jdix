@@ -425,6 +425,35 @@ impl ClosurePlan {
             Some(output) => derivations.output(root, output)?.to_owned(),
             None => String::new(),
         };
+        if output.is_none() {
+            for src in &derivations.edges[root].srcs {
+                let path = format!("{STORE}{src}");
+                if !closure.sources.contains(&path) {
+                    return Err(Invalid(format!("undeclared shell source {path}")));
+                }
+            }
+        }
+        // Only uncached, non-fixed builds and development shells stage their
+        // source edges. Count a shared Git path once, even if several builders
+        // or the shell need it.
+        if let Some(trees) = git {
+            let shell_srcs = output
+                .is_none()
+                .then_some(&derivations.edges[root].srcs)
+                .into_iter()
+                .flatten();
+            let paths: BTreeSet<String> = local
+                .iter()
+                .filter(|&&drv| !fixed.contains_key(drv))
+                .flat_map(|&drv| &derivations.edges[drv].srcs)
+                .chain(shell_srcs)
+                .map(|src| format!("{STORE}{src}"))
+                .filter(|path| !supplied.contains_key(path.as_str()))
+                .collect();
+            if !paths.is_empty() {
+                trees.add_copies(sources.to_mut(), &paths)?;
+            }
+        }
         let mut required_sources = BTreeSet::new();
         // A development shell also mounts its own sources and runs stdenv's
         // shell, even when nothing is built.
@@ -440,9 +469,6 @@ impl ClosurePlan {
                 }
                 for src in &edges.srcs {
                     let path = format!("{STORE}{src}");
-                    if !closure.sources.contains(&path) {
-                        return Err(Invalid(format!("undeclared shell source {path}")));
-                    }
                     cache.source(&path, root, &sources, &mut required_sources)?;
                     paths.insert(path);
                 }
@@ -570,18 +596,6 @@ impl ClosurePlan {
                     reason.expect("a fixed output has a derivation"),
                 ));
             }
-        }
-        // Only uncached, non-fixed builds stage their source edges. Count
-        // a shared Git path once, even if several builders need it.
-        if let Some(trees) = git {
-            let paths = local
-                .iter()
-                .filter(|&&drv| !fixed.contains_key(drv))
-                .flat_map(|&drv| &derivations.edges[drv].srcs)
-                .map(|src| format!("{STORE}{src}"))
-                .filter(|path| !supplied.contains_key(path.as_str()))
-                .collect();
-            trees.add_copies(sources.to_mut(), &paths)?;
         }
         let sources = sources.as_ref();
         for &drv in &local {
