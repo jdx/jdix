@@ -617,14 +617,17 @@ it fails with today's message when Bubblewrap is missing.
     precedence: the Git worktree that holds the selected flake, or the
     flake's own directory outside Git. It does not depend on which
     `flake.nix` is nearest, so `mise flake develop ./nix#ci` keeps its layer
-    anywhere in the worktree. `hook-env` and `mise x` keep the layer while
-    the cwd is under that anchor, not inside a nested Git worktree, and the
-    cached drv path still matches. A nested `flake.nix` ends it only when
+    anywhere in the worktree. The marker also records the directory develop
+    started in, which can lie outside the anchor (`mise flake develop
+    ./nix#ci` outside Git anchors at `./nix`). `hook-env` and `mise x` keep
+    the layer while the cwd is under the anchor or under that start
+    directory, not inside a nested Git worktree, and the cached drv path
+    still matches. A nested `flake.nix` ends it only when
     something selects it (a key, or `flake.activate` in a flake-only
     directory). That is an explicit selection, and so is `--no-flake`; both
     still win.
-  - Otherwise the marker is stale: after `cd` out of the marker's root or
-    into another project, a nested `mise x` for another project,
+  - Otherwise the marker is stale: after `cd` out of both of those
+    directories or into another project, a nested `mise x` for another project,
     `--flake=REF` naming another shell, or `--no-flake`. mise reverts `__MISE_FLAKE_DIFF` from the base, removes
     both markers for children, and composes the new selection (or none). The
     hook's live side effects stay, as they do after leaving a `nix develop`
