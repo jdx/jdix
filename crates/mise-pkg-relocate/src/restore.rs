@@ -6,7 +6,7 @@ use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, RawMode};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
@@ -53,7 +53,7 @@ pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<R
     let (Some(parent), Some(name)) = (source.parent(), source.file_name()) else {
         return Err(invalid("expected a named source"));
     };
-    let parent = rfs::open(
+    let mut parent = rfs::open(
         parent,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
@@ -64,7 +64,7 @@ pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<R
         ..State::default()
     };
     let node = Node {
-        dir: parent.as_fd(),
+        dir: &mut parent,
         name,
         path: source,
     };
@@ -110,7 +110,7 @@ struct State {
 /// through its parent's descriptor without following links, so a builder
 /// process that outlived the build cannot redirect the walk to host files.
 struct Node<'a> {
-    dir: BorrowedFd<'a>,
+    dir: &'a mut OwnedFd,
     name: &'a OsStr,
     /// For messages only.
     path: &'a Path,
@@ -119,7 +119,7 @@ struct Node<'a> {
 impl Node<'_> {
     fn open(&self, flags: OFlags, expected: &rfs::Stat) -> io::Result<OwnedFd> {
         let fd = rfs::openat(
-            self.dir,
+            &*self.dir,
             self.name,
             flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
@@ -145,34 +145,37 @@ fn restore_node(
     if depth > 256 {
         return Err(unsupported("tree is too deep"));
     }
-    let meta = rfs::statat(input.dir, input.name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let meta = rfs::statat(&*input.dir, input.name, AtFlags::SYMLINK_NOFOLLOW)?;
     let context = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", input.path.display()));
     match FileType::from_raw_mode(meta.st_mode as RawMode) {
         FileType::Directory => {
             let dir = input.open(OFlags::RDONLY | OFlags::DIRECTORY, &meta)?;
             fs::create_dir(output)?;
             fs::set_permissions(output, Permissions::from_mode(0o755))?;
-            let mut names = Vec::new();
-            for entry in Dir::read_from(&dir)? {
-                let name = entry?.file_name().to_bytes().to_vec();
-                if name != b"." && name != b".." {
-                    names.push(OsString::from_vec(name));
+            // Hold only this directory while restoring below it.
+            crate::tree::within(input.dir, dir, |dir| {
+                let mut names = Vec::new();
+                for entry in Dir::read_from(&*dir)? {
+                    let name = entry?.file_name().to_bytes().to_vec();
+                    if name != b"." && name != b".." {
+                        names.push(OsString::from_vec(name));
+                    }
                 }
-            }
-            names.sort();
-            for name in &names {
-                let path = input.path.join(name);
-                let node = Node {
-                    dir: dir.as_fd(),
-                    name,
-                    path: &path,
-                };
-                restore_node(node, &output.join(name), rewriter, state, depth + 1)?;
-            }
-            Ok(())
+                names.sort();
+                for name in &names {
+                    let path = input.path.join(name);
+                    let node = Node {
+                        dir,
+                        name,
+                        path: &path,
+                    };
+                    restore_node(node, &output.join(name), rewriter, state, depth + 1)?;
+                }
+                Ok(())
+            })
         }
         FileType::Symlink => {
-            let mut target = rfs::readlinkat(input.dir, input.name, Vec::new())?.into_bytes();
+            let mut target = rfs::readlinkat(&*input.dir, input.name, Vec::new())?.into_bytes();
             let changed = rewriter.rewrite(&mut target).map_err(context)?;
             symlink(OsStr::from_bytes(&target), output)?;
             state.restored.links_changed += usize::from(changed);

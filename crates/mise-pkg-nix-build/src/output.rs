@@ -430,8 +430,13 @@ pub(super) fn canonicalize(path: &Path, depth: usize) -> Result<(), BuildError> 
     }
     let meta = path.symlink_metadata()?;
     if meta.is_dir() {
-        for entry in fs::read_dir(path)? {
-            canonicalize(&entry?.path(), depth + 1)?;
+        // Keep only paths: an entry holds its listing open, and that at
+        // every level would cost one descriptor per level.
+        let paths = fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for path in paths {
+            canonicalize(&path, depth + 1)?;
         }
     }
     #[cfg(unix)]
@@ -623,6 +628,26 @@ mod tests {
         [A, SELF]
             .map(|p| (p.as_bytes()[11..43].try_into().unwrap(), p.to_owned()))
             .into()
+    }
+
+    // Outputs may nest 256 levels, more than a process may hold open.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn canonicalizes_deep_outputs_with_few_descriptors() {
+        if !crate::test_support::with_descriptor_limit(64) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir = tmp.path().join("out");
+        for _ in 0..200 {
+            dir.push("d");
+        }
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("tool"), "x").unwrap();
+        fs::set_permissions(dir.join("tool"), fs::Permissions::from_mode(0o744)).unwrap();
+        canonicalize(&tmp.path().join("out"), 0).unwrap();
+        let mode = fs::metadata(dir.join("tool")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o555);
     }
 
     #[test]
