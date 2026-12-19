@@ -110,7 +110,7 @@ fn install_recursive_nar(
         dependencies: HashSet::new(),
         verbatim: false,
     };
-    if let Publication::Reused = install_archive(
+    match install_archive(
         &path,
         &links,
         nar.len() as u64,
@@ -119,7 +119,12 @@ fn install_recursive_nar(
         || Ok(()),
         || Ok(nar),
     )? {
-        crate::gc::check_reuse(store, basename)?;
+        Publication::Reused => crate::gc::check_reuse(store, basename)?,
+        Publication::Published {
+            unsynced: Some(dir),
+            ..
+        } => sync_store(&dir)?,
+        Publication::Published { unsynced: None, .. } => {}
     }
     Ok(InstalledSource { path, nar_hash })
 }
@@ -292,6 +297,17 @@ impl Client {
             path: store.display().to_string(),
             source,
         })?;
+        // Opened before any rename below, so a syncfs through it reports
+        // their writeback errors.
+        let store_dir = File::open(&store).map_err(|source| Error::Store {
+            path: store.display().to_string(),
+            source,
+        })?;
+        // Objects whose rename is not durable yet, and any reported after
+        // them, in order. Verified means durable, so each waits for a sync
+        // that started after its rename: the next publication's, or the
+        // last one below.
+        let mut unsynced: Vec<&Object> = Vec::new();
         // Reverse breadth-first order can visit a shared dependency too late.
         // Walk references in postorder, skipping back edges. Absolute links
         // across a back edge fail closed even with a populated local cache.
@@ -339,19 +355,53 @@ impl Client {
                 || check(InstallEvent::Publishing(object)),
             )
             .map_err(local)?;
-            let lock = match publication {
+            let (lock, wait) = match publication {
                 Publication::Reused => {
                     if missing.contains(name) {
                         // A concurrent writer won since preflight. Matching bytes
                         // alone cannot distinguish a case-folded path alias.
                         crate::gc::check_reuse(&store, name).map_err(local)?;
                     }
-                    None
+                    (None, !unsynced.is_empty())
                 }
-                Publication::Published(lock) => lock,
+                Publication::Published {
+                    lock,
+                    unsynced: own,
+                } => {
+                    // Publishing synced the filesystem before its rename, or
+                    // the store directory after it. Either covers every
+                    // earlier rename into the store.
+                    for earlier in unsynced.drain(..) {
+                        check(InstallEvent::Verified(earlier, None)).map_err(|source| {
+                            Error::Store {
+                                path: earlier.store_path.clone(),
+                                source,
+                            }
+                        })?;
+                    }
+                    (lock, own.is_some())
+                }
             };
-            check(InstallEvent::Verified(object, lock.as_ref())).map_err(local)?;
+            if wait {
+                unsynced.push(object);
+            } else {
+                check(InstallEvent::Verified(object, lock.as_ref())).map_err(local)?;
+            }
+            // A dependent's own sync precedes its rename, so it can never
+            // be durable without this object.
             verified.insert(object.store_path.as_str());
+        }
+        if !unsynced.is_empty() {
+            sync_filesystem(&store_dir).map_err(|source| Error::Store {
+                path: store.display().to_string(),
+                source,
+            })?;
+            for object in unsynced {
+                check(InstallEvent::Verified(object, None)).map_err(|source| Error::Store {
+                    path: object.store_path.clone(),
+                    source,
+                })?;
+            }
         }
         let installed = objects
             .into_iter()
@@ -513,7 +563,12 @@ impl Stage {
 
 enum Publication {
     Reused,
-    Published(Option<StoreLock>),
+    /// With `unsynced`, the store directory, the rename is not durable yet:
+    /// sync before reporting the object as installed.
+    Published {
+        lock: Option<StoreLock>,
+        unsynced: Option<File>,
+    },
 }
 
 fn install_one<R: Read>(
@@ -638,8 +693,30 @@ fn install_archive<R: Read>(
         // A regular-file root leaves the empty staging directory behind.
         drop(stage);
     }
-    fsync(&store_dir)?;
-    Ok(Publication::Published(publication))
+    #[cfg(test)]
+    tests::SYNC_LOG.with(|log| log.borrow_mut().push(format!("rename {basename}")));
+    // A batched rename is left to the caller's next syncfs. A registry
+    // lock is held through the caller's report, so it cannot wait for the
+    // next object's publication: sync the rename now.
+    if batched && publication.is_none() {
+        return Ok(Publication::Published {
+            lock: None,
+            unsynced: Some(store_dir),
+        });
+    }
+    sync_store(&store_dir)?;
+    Ok(Publication::Published {
+        lock: publication,
+        unsynced: None,
+    })
+}
+
+/// Persist the entries of the store directory, renames included.
+fn sync_store(dir: &File) -> io::Result<()> {
+    fsync(dir)?;
+    #[cfg(test)]
+    tests::SYNC_LOG.with(|log| log.borrow_mut().push("sync".to_owned()));
+    Ok(())
 }
 
 /// With `batched`, one syncfs persists every file and directory of the
@@ -655,7 +732,23 @@ fn flush_device(dir: &File, batched: bool) -> io::Result<()> {
     }
     #[cfg(test)]
     tests::DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
-    Ok(rustix::io::retry_on_intr(|| rustix::fs::syncfs(dir))?)
+    sync_filesystem(dir)
+}
+
+/// Persist every write on `dir`'s filesystem, reporting any writeback
+/// error since `dir` was opened.
+#[cfg(target_os = "linux")]
+fn sync_filesystem(dir: &File) -> io::Result<()> {
+    rustix::io::retry_on_intr(|| rustix::fs::syncfs(dir))?;
+    #[cfg(test)]
+    tests::SYNC_LOG.with(|log| log.borrow_mut().push("sync".to_owned()));
+    Ok(())
+}
+
+// Only batched publication on Linux leaves a rename unsynced.
+#[cfg(not(target_os = "linux"))]
+fn sync_filesystem(dir: &File) -> io::Result<()> {
+    sync_store(dir)
 }
 
 /// Whether [flush_device] syncs the object staged in `dir` at once, instead

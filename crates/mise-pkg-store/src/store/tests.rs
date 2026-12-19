@@ -1014,6 +1014,78 @@ thread_local! {
     pub(super) static DEVICE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// Each rename into the store and each sync that covers renames, in order.
+    pub(super) static SYNC_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[test]
+fn verified_objects_are_durable() {
+    let dep_name = &DEP[PREFIX.len()..];
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let bytes = tree("bin", &format!("{DEP}/file"));
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let install = || {
+        SYNC_LOG.with(|log| log.borrow_mut().clear());
+        root.client
+            .install_roots(
+                &[ROOT],
+                &store,
+                |key| {
+                    if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                        Ok(dep.fetch(key))
+                    } else {
+                        Ok(root.fetch(key))
+                    }
+                },
+                false,
+                |event| {
+                    if let InstallEvent::Verified(object, _) = event {
+                        let name = &object.store_path[PREFIX.len()..];
+                        SYNC_LOG.with(|log| log.borrow_mut().push(format!("verified {name}")));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        SYNC_LOG.with(|log| log.take())
+    };
+    let log = install();
+    // Each object is reported once, dependency first, and only after a
+    // sync that followed its rename.
+    let at = |entry: &str| log.iter().position(|e| e == entry).unwrap();
+    for name in [dep_name, NAME] {
+        let (renamed, verified) = (
+            at(&format!("rename {name}")),
+            at(&format!("verified {name}")),
+        );
+        assert!(
+            log[renamed..verified].iter().any(|e| e == "sync"),
+            "{name}: {log:?}"
+        );
+    }
+    assert!(at(&format!("verified {dep_name}")) < at(&format!("verified {NAME}")));
+    // Batched, each object's staging sync covers the rename before it and
+    // one last sync covers the root: no sync per rename.
+    #[cfg(target_os = "linux")]
+    if super::batched_sync(&fs::File::open(&store).unwrap()).unwrap() {
+        let syncs = log.iter().filter(|e| *e == "sync").count();
+        assert_eq!(syncs, 3, "{log:?}");
+    }
+    // Reuse renames and syncs nothing.
+    let log = install();
+    assert_eq!(
+        log,
+        [format!("verified {dep_name}"), format!("verified {NAME}")]
+    );
+    for name in [NAME, dep_name] {
+        fs::set_permissions(store.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn one_device_flush_publishes_an_object_with_many_files() {
