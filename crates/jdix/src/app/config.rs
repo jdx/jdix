@@ -102,8 +102,9 @@ impl Config {
     /// The native CLI's configuration: caches and keys from nix.conf, then
     /// `$XDG_CONFIG_HOME/jdix/config.toml`, then the project's `jdix.toml`.
     /// A project file cannot add caches or keys by itself: those need a
-    /// `nix-config` grant, so they come back separately for the caller.
-    pub fn load_native(globals: &Globals) -> Result<(Self, Native)> {
+    /// `nix-config` grant, so the file comes back for the caller with the
+    /// path it was read from.
+    pub fn load_native(globals: &Globals) -> Result<(Self, Option<(PathBuf, Native)>)> {
         let nix = Self::load(&Globals::default())?;
         let mut config = Self {
             substituters: nix.substituters,
@@ -114,15 +115,12 @@ impl Config {
         if let Some(file) = user.as_deref().map(Native::read).transpose()?.flatten() {
             config.apply_native(&file, true);
         }
-        let mut project = Native::default();
-        if let Some(file) = project_file()?
-            .as_deref()
-            .map(Native::read)
-            .transpose()?
-            .flatten()
+        let mut project = None;
+        if let Some(path) = project_file()?
+            && let Some(file) = Native::read(&path)?
         {
             config.apply_native(&file, false);
-            project = file;
+            project = Some((path, file));
         }
         if globals.no_warn_dirty {
             config.warn_dirty = false;
