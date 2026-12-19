@@ -506,3 +506,53 @@ fn verifies_trees_relocated_from_separate_directories() {
     fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).unwrap();
     assert!(verify().is_err());
 }
+
+// Files are compared on several threads, but the failure reported is the
+// first in walk order, as when comparing each file in turn: here a changed
+// file before a missing one and an extra name.
+#[test]
+fn reports_the_first_mismatch_in_walk_order() {
+    let source = private();
+    let output = private();
+    let objects = objects();
+    let root = input(source.path(), &objects[0]);
+    for dir in ["a", "b", "c"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        for i in 0..40 {
+            fs::write(root.join(format!("{dir}/{i:02}")), [b'x'; 64]).unwrap();
+        }
+    }
+    fs::write(input(source.path(), &objects[1]), b"inert").unwrap();
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    let verify = || verify_relocated(source.path(), prefix, &objects);
+    check_reuse(prefix, verify(), &report);
+    if !supports_reuse(prefix) {
+        return;
+    }
+    let tree = &report.objects[0].path;
+    let first = tree.join("a/00");
+    writable(&first, 0o444);
+    let mut bytes = fs::read(&first).unwrap();
+    *bytes.last_mut().unwrap() = b'y';
+    fs::write(&first, bytes).unwrap();
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o444)).unwrap();
+    for dir in ["b", "c"] {
+        writable(&tree.join(dir), 0o555);
+    }
+    fs::remove_file(tree.join("b/39")).unwrap();
+    fs::write(tree.join("c/extra"), b"").unwrap();
+    for dir in ["b", "c"] {
+        fs::set_permissions(tree.join(dir), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    for _ in 0..10 {
+        let error = verify().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("relocation mismatch at {}", first.display())),
+            "{error}"
+        );
+    }
+}
