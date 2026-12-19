@@ -892,11 +892,11 @@ fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
         assert!(!dir.exists());
     }
     // Reuse signs a private copy of each image and compares the bytes. It
-    // writes nothing in or beside the prefix, and keeps no copy.
+    // writes nothing in the prefix, and keeps no copy.
     let verified = crate::verify_relocated(source.path(), output.path(), &objects[..1]);
     existing::check_reuse(output.path(), verified, &report);
     for dir in binary::SIGN_DIRS.with(|dirs| dirs.take()) {
-        assert!(!dir.starts_with(output.path().parent().unwrap()));
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
         assert!(!dir.exists());
     }
     let scratch = private_prefix(50);
