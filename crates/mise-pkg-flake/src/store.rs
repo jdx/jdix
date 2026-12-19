@@ -18,7 +18,7 @@ use std::sync::{Mutex, PoisonError};
 
 /// Shared locks on the prefixes this process uses, held until it exits.
 /// `store gc` deletes only a prefix it can lock exclusively.
-static HELD: Mutex<Vec<File>> = Mutex::new(Vec::new());
+static HELD: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
 
 /// Hold a shared lock on prefix `dir` for the rest of this process. This
 /// waits while `store gc` deletes it, so check the prefix again after.
@@ -27,15 +27,31 @@ pub(crate) fn hold(dir: &Path) -> io::Result<()> {
     rustix::fs::flock(&file, FlockOperation::LockShared)?;
     HELD.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push(file);
+        .push((dir.to_owned(), file));
     Ok(())
 }
 
-/// Pass this process's prefix locks to the program it is about to exec, so
-/// `store gc` leaves the prefixes it runs from until it exits.
-pub fn hold_prefixes_across_exec() -> io::Result<()> {
-    for file in HELD.lock().unwrap_or_else(PoisonError::into_inner).iter() {
-        rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())?;
+/// The prefixes this process holds. Before it execs a program, a CLI can
+/// pass them to a helper process that calls [hold_prefixes], so they stay
+/// held while the program runs. The locks are never handed to the program
+/// itself, which could close them.
+pub fn held_prefixes() -> Vec<PathBuf> {
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|(dir, _)| dir.clone())
+        .collect()
+}
+
+/// Hold shared locks on `dirs` for the rest of this process, as a helper
+/// does for a program its parent execs. A prefix that is gone is skipped.
+pub fn hold_prefixes(dirs: &[PathBuf]) -> io::Result<()> {
+    for dir in dirs {
+        match hold(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
     }
     Ok(())
 }

@@ -20,10 +20,10 @@ pub fn strerror(err: &std::io::Error) -> String {
     }
 }
 
-/// Replace this process with `program`, which keeps the prefixes this
-/// process used safe from `store gc`. Returns only on failure.
+/// Replace this process with `program`, keeping the prefixes this process
+/// used safe from `store gc` while it runs. Returns only on failure.
 fn exec(mut command: Command, shown: &OsStr) -> Result<()> {
-    mise_pkg_flake::store::hold_prefixes_across_exec()?;
+    super::hold::before_exec();
     let err = command.exec();
     Err(Error::msg(format!(
         "unable to execute '{}': {}",

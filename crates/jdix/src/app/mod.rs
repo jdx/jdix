@@ -13,6 +13,7 @@ mod doctor;
 mod eval;
 mod flake;
 mod gc;
+mod hold;
 mod native;
 mod nix_config;
 mod path_info;
@@ -217,6 +218,9 @@ pub fn main() -> ExitCode {
     let mut argv: Vec<OsString> = std::env::args_os().collect();
     if argv.is_empty() {
         argv.push("jdix".into());
+    }
+    if argv.get(1).is_some_and(|arg| arg == hold::ARG) {
+        return hold::main(&argv[2..]);
     }
     let program = match Program::from_argv0(&argv[0]) {
         Ok(program) => program,

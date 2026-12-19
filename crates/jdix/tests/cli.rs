@@ -331,6 +331,19 @@ fn gc_leaves_prefixes_in_use() {
     assert_success(&out);
     assert_eq!(stdout(&out), "0 store paths deleted, 0.0 KiB freed\n");
     assert_eq!(fx.prefixes().len(), 1);
+
+    // Its helper lets go once the program has exited.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let out = fx.shim().args(["store", "gc"]).output().unwrap();
+        assert_success(&out);
+        if stdout(&out).starts_with("1 store paths deleted, ") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{}", stdout(&out));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(fx.prefixes().is_empty());
 }
 
 #[test]
