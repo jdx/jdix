@@ -28,6 +28,8 @@ mod lists;
 mod matching;
 mod plain;
 mod position;
+#[cfg(feature = "verified-sources")]
+mod print;
 mod replace;
 mod sets;
 mod split;
@@ -40,7 +42,7 @@ mod xml;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
 use crate::parse::validate;
-use crate::parse::{Arithmetic, Expr, IdentifierOrder, Param};
+use crate::parse::{Arithmetic, Expr, IdentifierOrder};
 use crate::{Error, Result, Value};
 use builtins::Primitive;
 use context::{Context, StringBuffer};
@@ -169,7 +171,7 @@ enum Head<'a> {
     FlakeSelf(Rc<flakes::Flake<'a>>),
     Primitive(Primitive),
     Recipe(Id),
-    Closure(&'a Param, &'a Expr, Env<'a>),
+    Closure(&'a crate::parse::Lambda, Env<'a>),
 }
 
 struct Eval<'a> {
@@ -196,6 +198,9 @@ struct Eval<'a> {
     builtin_fields: Option<Rc<Fields<'a>>>,
     derivations: bool,
     target: Option<crate::CompatibilityTarget>,
+    // Variables `builtins.getEnv` may read. Only an impure caller supplies
+    // them. Pure evaluation never consults the process environment.
+    environment: Option<&'a BTreeMap<String, String>>,
     imports: Option<Imports<'a>>,
     // Open builtins.tryEval calls. While any is open, the undo log holds
     // the previous contents of each thunk marked Busy.
@@ -240,6 +245,39 @@ pub(crate) fn archive<'a>(
     let (mut eval, globals) = Eval::new_archive(expr, bundle, target, limits)?;
     let head = eval.evaluate(expr, &globals, 0)?;
     eval.materialize(head, &mut Vec::new())
+}
+
+/// Evaluate an expression string for display, optionally selecting a
+/// path of literal names and applying a function to the result.
+#[cfg(feature = "verified-sources")]
+pub(crate) struct Printing<'a> {
+    pub expression: &'a Expr,
+    pub attribute: &'a [&'a str],
+    pub apply: Option<&'a Expr>,
+    pub environment: Option<&'a BTreeMap<String, String>>,
+}
+
+#[cfg(feature = "verified-sources")]
+pub(crate) fn print<'a>(
+    root: &'a Expr,
+    bundle: &'a Bundle<'a>,
+    request: Printing<'a>,
+    target: crate::CompatibilityTarget,
+    limits: &crate::archive::Limits,
+) -> Result<crate::Printed> {
+    let (mut eval, _) = Eval::new_archive(root, bundle, target, limits)?;
+    eval.environment = request.environment;
+    let result = (|| {
+        let id = eval.extra_expression(request.expression)?;
+        let mut head = eval.force(id, 0)?;
+        for (i, name) in request.attribute.iter().enumerate() {
+            head = eval
+                .try_select(&head, name, 0)?
+                .ok_or_else(|| Error::MissingAttribute(vec![request.attribute[..=i].join(".")]))?;
+        }
+        eval.print_value(head, request.apply)
+    })();
+    result.map_err(|error| eval.located(error))
 }
 
 pub(crate) fn package<'a>(
@@ -322,6 +360,7 @@ impl<'a> Eval<'a> {
             builtin_fields: None,
             derivations,
             target: None,
+            environment: None,
             imports: None,
             catching: 0,
             unwind: Vec::new(),

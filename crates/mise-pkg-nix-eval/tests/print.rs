@@ -1,0 +1,501 @@
+#![cfg(feature = "verified-sources")]
+//! `nix eval` style evaluation and printing. Expected text was recorded
+//! from Nix 2.36.1 where noted.
+
+use mise_pkg_nix_eval::verified::{
+    Attribute, AttributeRequest, EvaluatedAttribute, SourceOptions, evaluate_attribute,
+};
+use mise_pkg_nix_eval::{CompatibilityTarget, Error, Expression, Printed};
+use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+const SYSTEM: &str = "x86_64-linux";
+const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+const ROOT_LOCK: &str = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+
+fn expr(source: &str) -> Result<Printed, Error> {
+    CompatibilityTarget::Nix2_36.evaluate_printed(&Expression::new(source))
+}
+
+fn show(source: &str) -> String {
+    expr(source).unwrap().to_string()
+}
+
+fn archive(files: &[(&str, &str)]) -> (Vec<u8>, String) {
+    let nar = nar_from_files(files.iter().map(|(p, t)| (*p, t.as_bytes(), false))).unwrap();
+    let hash = nar_hash(&nar);
+    (nar, hash)
+}
+
+fn flake_with(
+    flake: &str,
+    lock: &str,
+    inputs: &[(&str, &(Vec<u8>, String))],
+    request: AttributeRequest<'_>,
+) -> Result<EvaluatedAttribute, Error> {
+    let mut files = vec![("flake.nix", flake)];
+    if lock != ROOT_LOCK {
+        files.push(("flake.lock", lock));
+    }
+    let (nar, hash) = archive(&files);
+    let root = LargeSource::verify(&nar, &hash).unwrap();
+    let verified: Vec<(String, LargeSource<'_>)> = inputs
+        .iter()
+        .map(|(label, (nar, hash))| (label.to_string(), LargeSource::verify(nar, hash).unwrap()))
+        .collect();
+    let map = verified.iter().map(|(l, s)| (l.clone(), s)).collect();
+    evaluate_attribute(
+        lock,
+        &root,
+        "",
+        &map,
+        SYSTEM,
+        request,
+        SourceOptions::default(),
+    )
+}
+
+fn flake(outputs: &str, request: AttributeRequest<'_>) -> Result<EvaluatedAttribute, Error> {
+    let source = format!("{{ outputs = {{ self }}: {outputs}; }}");
+    flake_with(&source, ROOT_LOCK, &[], request)
+}
+
+fn fragment(outputs: &str, path: &str) -> Result<EvaluatedAttribute, Error> {
+    flake(outputs, AttributeRequest::new(Attribute::Fragment(path)))
+}
+
+#[test]
+fn print_plain_values_as_nix_2_36_does() {
+    for (source, printed) in [
+        ("42", "42"),
+        (r#""hi""#, r#""hi""#),
+        (
+            r#"{ a = 1; b = [ true null "x" ]; }"#,
+            r#"{ a = 1; b = [ true null "x" ]; }"#,
+        ),
+        ("{ }", "{ }"),
+        (r#"[ 1 "a" [ ] { } ]"#, r#"[ 1 "a" [ ] { } ]"#),
+        ("null", "null"),
+        ("true", "true"),
+        (
+            "{ a.b.c = 1; l = [ [ 1 ] ]; }",
+            "{ a = { b = { c = 1; }; }; l = [ [ 1 ] ]; }",
+        ),
+        ("/tmp/x", "/tmp/x"),
+        (
+            r#"{ "a.b" = 1; "if" = 2; x-y' = 3; }"#,
+            r#"{ "a.b" = 1; "if" = 2; x-y' = 3; }"#,
+        ),
+    ] {
+        assert_eq!(show(source), printed, "{source}");
+    }
+}
+
+#[test]
+fn escape_only_what_nix_escapes_in_strings() {
+    assert_eq!(show(r#""a\"b\\c\${x}""#), r#""a\"b\\c\${x}""#);
+    assert_eq!(show(r#""line1\nline2""#), r#""line1\nline2""#);
+    assert_eq!(
+        show(r#""cr\r$ $x tab\there é""#),
+        r#""cr\r$ $x tab\there é""#
+    );
+}
+
+#[test]
+fn print_floats_like_c_general_format() {
+    assert_eq!(show("1.0 / 3"), "0.333333");
+    assert_eq!(
+        show("[ 1.5 100000000.0 1.0e-7 2.0 ]"),
+        "[ 1.5 1e+08 1e-07 2 ]"
+    );
+    assert_eq!(
+        expr("[ 1.5 100000000.0 1.0e-7 2.0 0.1 ]")
+            .unwrap()
+            .to_json()
+            .unwrap(),
+        "[1.5,100000000.0,1e-07,2.0,0.1]"
+    );
+}
+
+#[test]
+fn mark_the_second_use_of_a_shared_value_as_repeated() {
+    let shared = "let x = { a = 1; }; in { y = x; z = x; }";
+    let value = expr(shared).unwrap();
+    assert_eq!(value.to_string(), "{ y = { a = 1; }; z = «repeated»; }");
+    assert_eq!(value.to_json().unwrap(), r#"{"y":{"a":1},"z":{"a":1}}"#);
+    // Equal values from separate expressions are not shared, nor are empty ones.
+    assert_eq!(
+        show("{ y = { a = 1; }; z = { a = 1; }; e = { }; f = { }; }"),
+        "{ e = { }; f = { }; y = { a = 1; }; z = { a = 1; }; }"
+    );
+    let list = "let l = [ 1 ]; in [ l { inherit l; } ]";
+    assert_eq!(show(list), "[ [ 1 ] { l = «repeated»; } ]");
+    assert_eq!(expr(list).unwrap().to_json().unwrap(), r#"[[1],{"l":[1]}]"#);
+    // A cycle prints, but has no JSON form.
+    let cycle = expr("let x = { a = 1; self = x; }; in x").unwrap();
+    assert_eq!(cycle.to_string(), "{ a = 1; self = «repeated»; }");
+    assert_eq!(
+        cycle.to_json().unwrap_err().to_string(),
+        "infinite recursion encountered"
+    );
+}
+
+#[test]
+fn describe_functions_by_binding_name_and_position() {
+    assert_eq!(show("x: x"), "«lambda @ «string»:1:1»");
+    let source = r#"{ a = 1; b = [ true null "x" ]; c = "hi"; f = x: x; g = { y }: y; }"#;
+    let column = source.find("x: x").unwrap() + 1;
+    let pattern = source.find("{ y }").unwrap() + 1;
+    assert_eq!(
+        show(source),
+        format!(
+            r#"{{ a = 1; b = [ true null "x" ]; c = "hi"; f = «lambda f @ «string»:1:{column}»; g = «lambda g @ «string»:1:{pattern}»; }}"#
+        )
+    );
+    assert_eq!(
+        show("let\n  id =\n    v: v;\nin id"),
+        "«lambda id @ «string»:3:5»"
+    );
+    // A function in a list or returned by a call keeps its own name, if any.
+    assert_eq!(
+        show("[ (a: a) ((f: f) (b: b)) ]"),
+        "[ «lambda @ «string»:1:4» «lambda @ «string»:1:19» ]"
+    );
+    assert_eq!(show("builtins.map"), "«primop»");
+    let mut request = Expression::new("x: x");
+    request.file = "/work/eval.nix";
+    let printed = CompatibilityTarget::Nix2_36
+        .evaluate_printed(&request)
+        .unwrap();
+    assert_eq!(
+        printed,
+        Printed::Lambda {
+            name: None,
+            position: Some("/work/eval.nix:1:1".into())
+        }
+    );
+    assert_eq!(
+        printed.to_json().unwrap_err().to_string(),
+        "cannot convert a function to JSON"
+    );
+}
+
+#[test]
+fn render_raw_output_only_for_strings_and_store_paths() {
+    assert_eq!(expr(r#""hi""#).unwrap().to_raw().unwrap(), "hi");
+    for (source, message) in [
+        ("42", "cannot coerce an integer to a string: 42"),
+        ("{ }", "cannot coerce a set to a string: { }"),
+        ("1.5", "cannot coerce a float to a string: 1.5"),
+        ("[ 1 ]", "cannot coerce a list to a string: [ 1 ]"),
+        ("true", "cannot coerce a Boolean to a string: true"),
+        ("null", "cannot coerce null to a string: null"),
+    ] {
+        assert_eq!(
+            expr(source).unwrap().to_raw().unwrap_err().to_string(),
+            message
+        );
+    }
+    assert_eq!(
+        expr(r#"{ outPath = "/nix/store/x"; }"#)
+            .unwrap()
+            .to_raw()
+            .unwrap(),
+        "/nix/store/x"
+    );
+}
+
+#[test]
+fn print_derivations_without_entering_them() {
+    let source = format!(
+        r#"let d = derivation {{ name = "hello-1.0"; system = "{SYSTEM}"; builder = "/bin/sh"; }};
+           in {{ inherit d; again = d; }}"#
+    );
+    let value = expr(&source).unwrap();
+    let Printed::Attrs(attrs) = &value else {
+        panic!("expected a set: {value}");
+    };
+    let Printed::Derivation {
+        drv_path: Some(drv),
+        out_path: Some(out),
+    } = &attrs["d"]
+    else {
+        panic!("expected a derivation: {value}");
+    };
+    assert!(drv.starts_with("/nix/store/") && drv.ends_with("-hello-1.0.drv"));
+    assert!(out.starts_with("/nix/store/") && out.ends_with("-hello-1.0"));
+    // A derivation is never tracked as a repeated value.
+    assert_eq!(
+        value.to_string(),
+        format!("{{ again = «derivation {drv}»; d = «derivation {drv}»; }}")
+    );
+    assert_eq!(
+        value.to_json().unwrap(),
+        json!({ "again": out, "d": out }).to_string()
+    );
+    assert_eq!(attrs["d"].to_raw().unwrap(), *out);
+}
+
+#[test]
+fn read_the_environment_only_when_impure() {
+    let source = r#"builtins.getEnv "JDIX_TEST""#;
+    assert_eq!(show(source), r#""""#);
+    let vars = BTreeMap::from([("JDIX_TEST".to_owned(), "set".to_owned())]);
+    let mut impure = Expression::new(source);
+    impure.environment = Some(&vars);
+    let value = CompatibilityTarget::Nix2_36
+        .evaluate_printed(&impure)
+        .unwrap();
+    assert_eq!(value, Printed::String("set".into()));
+    // An unset variable still reads as empty.
+    let mut other = Expression::new(r#"builtins.getEnv "OTHER""#);
+    other.environment = Some(&vars);
+    assert_eq!(
+        CompatibilityTarget::Nix2_36.evaluate_printed(&other),
+        Ok(Printed::String(String::new()))
+    );
+}
+
+#[test]
+fn select_and_apply_in_an_expression() {
+    let mut request = Expression::new(r#"{ a."b.c" = { d = 2; }; }"#);
+    request.attribute = r#"a."b.c".d"#;
+    request.apply = Some("x: x * 21");
+    assert_eq!(
+        CompatibilityTarget::Nix2_36.evaluate_printed(&request),
+        Ok(Printed::Int(42))
+    );
+    request.attribute = "a.missing.d";
+    assert_eq!(
+        CompatibilityTarget::Nix2_36.evaluate_printed(&request),
+        Err(Error::MissingAttribute(vec!["a.missing".into()]))
+    );
+}
+
+#[test]
+fn locate_errors_in_expression_bindings() {
+    let error = expr(r#"{ a = throw "boom"; }"#).unwrap_err();
+    assert_eq!(error.root(), &Error::Throw("boom".into()));
+    assert!(
+        matches!(&error, Error::At { file, line: 1, column: 3, .. } if file == "«string»"),
+        "{error:?}"
+    );
+    // Relative paths need a verified source tree.
+    assert!(expr("builtins.readFile ./x").is_err());
+}
+
+#[test]
+fn search_attributes_in_nix_eval_order() {
+    let outputs = r#"{
+        packages.x86_64-linux.default = 1;
+        defaultPackage.x86_64-linux = 2;
+        packages.x86_64-linux.both = 3;
+        legacyPackages.x86_64-linux.both = 4;
+        legacyPackages.x86_64-linux.legacy = 5;
+        legacy = 6;
+        top = 7;
+        packages.x86_64-linux.skip = throw "unselected";
+      }"#;
+    for (path, attribute, value) in [
+        ("", "packages.x86_64-linux.default", 1),
+        ("both", "packages.x86_64-linux.both", 3),
+        ("legacy", "legacyPackages.x86_64-linux.legacy", 5),
+        ("top", "top", 7),
+        (".legacy", "legacy", 6),
+    ] {
+        let found = fragment(outputs, path).unwrap();
+        assert_eq!(found.attribute.as_deref(), Some(attribute), "{path}");
+        assert_eq!(found.value, Printed::Int(value), "{path}");
+    }
+    let fallback = fragment("{ defaultPackage.x86_64-linux = [ 2 ]; }", "").unwrap();
+    assert_eq!(
+        fallback.attribute.as_deref(),
+        Some("defaultPackage.x86_64-linux")
+    );
+    assert_eq!(fallback.value.to_string(), "[ 2 ]");
+}
+
+#[test]
+fn report_every_path_tried_on_a_miss() {
+    let error = fragment("{ packages.x86_64-linux.a = 1; }", "nope").unwrap_err();
+    assert_eq!(
+        error,
+        Error::MissingAttribute(vec![
+            "packages.x86_64-linux.nope".into(),
+            "legacyPackages.x86_64-linux.nope".into(),
+            "nope".into(),
+        ])
+    );
+    assert_eq!(
+        error.to_string(),
+        "does not provide attribute 'packages.x86_64-linux.nope', \
+         'legacyPackages.x86_64-linux.nope' or 'nope'"
+    );
+    assert_eq!(
+        fragment("{ }", "").unwrap_err().to_string(),
+        "does not provide attribute 'packages.x86_64-linux.default' or \
+         'defaultPackage.x86_64-linux'"
+    );
+    // An error inside a matching path does not fall back.
+    assert_eq!(
+        fragment(r#"{ packages = throw "broken"; top = 1; }"#, "top")
+            .unwrap_err()
+            .root(),
+        &Error::Throw("broken".into())
+    );
+}
+
+#[test]
+fn print_a_flake_package_and_apply_a_function() {
+    let outputs = format!(
+        r#"{{
+        packages.{SYSTEM}.default = derivation {{
+          name = "hello-1.0"; system = "{SYSTEM}"; builder = "/bin/sh";
+        }};
+        lib = {{ f = x: x; n = 1.0 / 3; }};
+      }}"#
+    );
+    let package = fragment(&outputs, "").unwrap();
+    let Printed::Derivation {
+        drv_path: Some(drv),
+        ..
+    } = &package.value
+    else {
+        panic!("expected a derivation: {}", package.value);
+    };
+    assert!(drv.ends_with("-hello-1.0.drv"));
+    assert_eq!(package.value.to_string(), format!("«derivation {drv}»"));
+    // The same derivation as the closure planner computes.
+    let source = format!("{{ outputs = {{ self }}: {outputs}; }}");
+    let (nar, hash) = archive(&[("flake.nix", &source)]);
+    let root = LargeSource::verify(&nar, &hash).unwrap();
+    let closure =
+        mise_pkg_nix_eval::verified::flake_closure(ROOT_LOCK, &root, &BTreeMap::new(), SYSTEM, "")
+            .unwrap();
+    assert_eq!(&closure.drv_path, drv);
+
+    let mut request = AttributeRequest::new(Attribute::Fragment("default"));
+    request.apply = Some("p: p.name");
+    let name = flake(&outputs, request).unwrap();
+    assert_eq!(name.value, Printed::String("hello-1.0".into()));
+
+    let lib = fragment(&outputs, "lib").unwrap();
+    let offset = source.find("x: x").unwrap();
+    let line = source[..offset].matches('\n').count() + 1;
+    let column = offset - source[..offset].rfind('\n').unwrap();
+    let file = format!("{}/flake.nix", root.source_path().unwrap());
+    assert_eq!(
+        lib.value.to_string(),
+        format!("{{ f = «lambda f @ {file}:{line}:{column}»; n = 0.333333; }}")
+    );
+    let mut request = AttributeRequest::new(Attribute::Fragment("lib"));
+    request.apply = Some("lib: y: lib.n");
+    assert_eq!(
+        flake(&outputs, request).unwrap().value.to_string(),
+        "«lambda @ «string»:1:6»"
+    );
+}
+
+// The classifier a CLI can pass for `flake show`. It never forces a value
+// it skips, such as other systems or legacyPackages.
+const CLASSIFY: &str = r#"outputs: builtins.mapAttrs (group: value:
+    if group == "legacyPackages" then "omitted"
+    else if group == "packages" then builtins.mapAttrs (system: packages:
+      if system != "x86_64-linux" then builtins.attrNames packages
+      else builtins.mapAttrs (_: p: {
+        kind = p.type or null;
+        inherit (p) name;
+        description = p.meta.description or "";
+      }) packages) value
+    else if builtins.isFunction value then "function"
+    else if builtins.isAttrs value then "attrs"
+    else "unknown") outputs"#;
+
+#[test]
+fn apply_a_classifier_to_the_outputs_without_forcing_skipped_values() {
+    let outputs = format!(
+        r#"{{
+        packages.{SYSTEM}.a = derivation {{
+          name = "a-1"; system = "{SYSTEM}"; builder = "/bin/sh";
+        }} // {{ meta.description = "A"; }};
+        packages.aarch64-darwin.a = throw "other system";
+        legacyPackages = throw "legacy";
+        overlays.default = final: prev: {{ }};
+        nixosModules.default = {{ config, ... }}: {{ }};
+        other = 1;
+      }}"#
+    );
+    let mut request = AttributeRequest::new(Attribute::Outputs);
+    request.apply = Some(CLASSIFY);
+    let shown = flake(&outputs, request).unwrap();
+    assert_eq!(shown.attribute, None);
+    assert_eq!(
+        shown.value.to_string(),
+        "{ legacyPackages = \"omitted\"; nixosModules = \"attrs\"; other = \"unknown\"; \
+         overlays = \"attrs\"; packages = { aarch64-darwin = [ \"a\" ]; x86_64-linux = \
+         { a = { description = \"A\"; kind = \"derivation\"; name = \"a-1\"; }; }; }; }"
+    );
+    assert_eq!(
+        shown.value.to_json().unwrap(),
+        json!({
+            "legacyPackages": "omitted",
+            "nixosModules": "attrs",
+            "other": "unknown",
+            "overlays": "attrs",
+            "packages": {
+                "aarch64-darwin": ["a"],
+                "x86_64-linux": { "a": { "description": "A", "kind": "derivation", "name": "a-1" } }
+            }
+        })
+        .to_string()
+    );
+    // Printing the outputs themselves forces everything.
+    let all = flake(&outputs, AttributeRequest::new(Attribute::Outputs)).unwrap_err();
+    assert!(matches!(all.root(), Error::Throw(_)), "{all:?}");
+}
+
+#[test]
+fn evaluate_through_locked_inputs_and_environment() {
+    let dep = archive(&[(
+        "flake.nix",
+        r#"{ outputs = { self }: { lib.greeting = "hello"; }; }"#,
+    )]);
+    let lock = json!({
+        "version": 7,
+        "root": "root",
+        "nodes": {
+            "root": { "inputs": { "dep": "dep" } },
+            "dep": {
+                "locked": {
+                    "type": "github", "owner": "example", "repo": "dep", "rev": REV,
+                    "narHash": dep.1, "lastModified": 1_700_000_000
+                },
+                "original": { "type": "github", "owner": "example", "repo": "dep" }
+            }
+        }
+    })
+    .to_string();
+    let source = r#"{
+      inputs.dep.url = "github:example/dep";
+      outputs = { self, dep }: {
+        message = dep.lib.greeting + " " + builtins.getEnv "USER";
+        rev = dep.rev;
+      };
+    }"#;
+    let mut request = AttributeRequest::new(Attribute::Fragment("message"));
+    let pure = flake_with(source, &lock, &[("dep", &dep)], request).unwrap();
+    assert_eq!(pure.value, Printed::String("hello ".into()));
+    let vars = BTreeMap::from([("USER".to_owned(), "jdix".to_owned())]);
+    request.environment = Some(&vars);
+    let impure = flake_with(source, &lock, &[("dep", &dep)], request).unwrap();
+    assert_eq!(impure.value, Printed::String("hello jdix".into()));
+    let rev = flake_with(
+        source,
+        &lock,
+        &[("dep", &dep)],
+        AttributeRequest::new(Attribute::Fragment("rev")),
+    )
+    .unwrap();
+    assert_eq!(rev.value, Printed::String(REV.into()));
+}
