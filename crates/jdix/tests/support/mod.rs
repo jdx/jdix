@@ -128,6 +128,13 @@ impl Fixture {
         self.command(env!("CARGO_BIN_EXE_jdix"))
     }
 
+    /// The Nix shim without a symlink: `jdix nix ...`.
+    pub fn shim(&self) -> Command {
+        let mut command = self.jdix();
+        command.arg("nix");
+        command
+    }
+
     /// The binary through a `nix` symlink.
     pub fn nix(&self) -> Command {
         let bin = self.base.join("bin");

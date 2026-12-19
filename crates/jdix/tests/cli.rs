@@ -15,7 +15,7 @@ use support::{
 /// Build `attr` without a link and return the one realised path.
 fn build_path(fx: &Fixture, attr: &str) -> PathBuf {
     let out = fx
-        .jdix()
+        .shim()
         .args(["build", attr, "--no-link", "--print-out-paths"])
         .output()
         .unwrap();
@@ -45,19 +45,23 @@ fn version_names_the_program() {
         stdout(&out),
         format!("jdix {} (Nix 2.36 compatible)\n", env!("CARGO_PKG_VERSION"))
     );
-    let out = fx.nix().arg("--version").output().unwrap();
-    assert_success(&out);
-    assert_eq!(stdout(&out), "nix (Nix) 2.36.1\n");
+    for out in [
+        fx.nix().arg("--version").output().unwrap(),
+        fx.shim().arg("--version").output().unwrap(),
+    ] {
+        assert_success(&out);
+        assert_eq!(stdout(&out), "nix (Nix) 2.36.1\n");
+    }
 }
 
 #[test]
 fn usage_errors() {
     let fx = Fixture::new();
-    let out = fx.jdix().args(["build", "--frobnicate"]).output().unwrap();
+    let out = fx.shim().args(["build", "--frobnicate"]).output().unwrap();
     assert_failure(
         &out,
         1,
-        "error: unrecognised flag '--frobnicate'\nTry 'jdix --help' for more information.\n",
+        "error: unrecognised flag '--frobnicate'\nTry 'nix --help' for more information.\n",
     );
     let out = fx.nix().args(["build", "--frobnicate"]).output().unwrap();
     assert_failure(
@@ -65,11 +69,11 @@ fn usage_errors() {
         1,
         "error: unrecognised flag '--frobnicate'\nTry 'nix --help' for more information.\n",
     );
-    let out = fx.jdix().arg("frobnicate").output().unwrap();
+    let out = fx.shim().arg("frobnicate").output().unwrap();
     assert_failure(
         &out,
         1,
-        "error: 'frobnicate' is not a recognised command\nTry 'jdix --help' for more information.\n",
+        "error: 'frobnicate' is not a recognised command\nTry 'nix --help' for more information.\n",
     );
 }
 
@@ -77,7 +81,7 @@ fn usage_errors() {
 fn eval_values() {
     let fx = Fixture::new();
     let eval = |args: &[&str]| {
-        let out = fx.jdix().arg("eval").args(args).output().unwrap();
+        let out = fx.shim().arg("eval").args(args).output().unwrap();
         assert_success(&out);
         assert_eq!(stderr(&out), "");
         stdout(&out)
@@ -102,7 +106,7 @@ fn build_and_run_name_missing_attributes() {
     let fx = Fixture::new();
     let sys = system();
     let url = fx.flake_url();
-    let out = fx.jdix().args(["build", ".#nope"]).output().unwrap();
+    let out = fx.shim().args(["build", ".#nope"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         stderr(&out),
@@ -111,7 +115,7 @@ fn build_and_run_name_missing_attributes() {
              'legacyPackages.{sys}.nope' or 'nope'\n"
         )
     );
-    let out = fx.jdix().args(["run", ".#nope"]).output().unwrap();
+    let out = fx.shim().args(["run", ".#nope"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         stderr(&out),
@@ -125,7 +129,7 @@ fn build_and_run_name_missing_attributes() {
 #[test]
 fn eval_missing_attribute() {
     let fx = Fixture::new();
-    let out = fx.jdix().args(["eval", ".#nope"]).output().unwrap();
+    let out = fx.shim().args(["eval", ".#nope"]).output().unwrap();
     let sys = system();
     assert_failure(
         &out,
@@ -161,7 +165,7 @@ fn build_substitutes_and_reuses_the_realised_path() {
 #[test]
 fn build_links_result_and_prints_json() {
     let fx = Fixture::cached();
-    let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
+    let out = fx.shim().args(["build", ".#hello"]).output().unwrap();
     assert_success(&out);
     assert_eq!(stdout(&out), "");
     let link = fx.flake.join("result");
@@ -174,7 +178,7 @@ fn build_links_result_and_prints_json() {
     assert_eq!(run_hello(&link, &[]), format!("{HELLO}\n"));
 
     let out = fx
-        .jdix()
+        .shim()
         .args(["build", ".#hello", "--json", "--no-link"])
         .output()
         .unwrap();
@@ -191,7 +195,7 @@ fn build_links_result_and_prints_json() {
     // An out link elsewhere points at the same path.
     let other = fx.base.join("elsewhere");
     let out = fx
-        .jdix()
+        .shim()
         .args(["build", ".#hello", "--out-link"])
         .arg(&other)
         .output()
@@ -204,7 +208,7 @@ fn build_links_result_and_prints_json() {
 fn run_passes_arguments_and_exit_status() {
     let fx = Fixture::cached();
     let out = fx
-        .jdix()
+        .shim()
         .args(["run", ".#hello", "--", "arg", "--flag"])
         .output()
         .unwrap();
@@ -212,7 +216,7 @@ fn run_passes_arguments_and_exit_status() {
     assert_eq!(stdout(&out), format!("{HELLO} arg --flag\n"));
 
     // `fail` has no app: its program is `bin/<pname>`.
-    let out = fx.jdix().args(["run", ".#fail"]).output().unwrap();
+    let out = fx.shim().args(["run", ".#fail"]).output().unwrap();
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(stderr(&out), "failing\n");
 }
@@ -221,7 +225,7 @@ fn run_passes_arguments_and_exit_status() {
 fn shell_puts_packages_on_path() {
     let fx = Fixture::cached();
     let out = fx
-        .jdix()
+        .shim()
         .args(["shell", ".#hello", "-c", "hello", "x"])
         .output()
         .unwrap();
@@ -229,14 +233,14 @@ fn shell_puts_packages_on_path() {
     assert_eq!(stdout(&out), format!("{HELLO} x\n"));
 
     let out = fx
-        .jdix()
+        .shim()
         .args(["shell", ".#hello", ".#fail", "-c", "fail"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
 
     let out = fx
-        .jdix()
+        .shim()
         .args(["shell", ".#hello", "-c", "does-not-exist"])
         .output()
         .unwrap();
@@ -250,21 +254,21 @@ fn shell_puts_packages_on_path() {
 #[test]
 fn gc_keeps_linked_outputs_and_deletes_the_rest() {
     let fx = Fixture::cached();
-    let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
+    let out = fx.shim().args(["build", ".#hello"]).output().unwrap();
     assert_success(&out);
     let link = fx.flake.join("result");
     let target = fs::read_link(&link).unwrap();
     let prefixes = fx.prefixes();
     assert_eq!(prefixes.len(), 1);
 
-    let out = fx.jdix().args(["store", "gc"]).output().unwrap();
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
     assert_success(&out);
     assert_eq!(stdout(&out), "0 store paths deleted, 0.0 KiB freed\n");
     assert_eq!(fx.prefixes(), prefixes);
     assert_eq!(run_hello(&link, &[]), format!("{HELLO}\n"));
 
     fs::remove_file(&link).unwrap();
-    let out = fx.jdix().args(["store", "gc"]).output().unwrap();
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
     assert_success(&out);
     let text = stdout(&out);
     assert!(
@@ -289,7 +293,7 @@ fn wipe_history_needs_the_profile_lock() {
     let fx = Fixture::new();
     let profile = fx.base.join("missing-profile");
     let out = fx
-        .jdix()
+        .shim()
         .args(["profile", "wipe-history", "--profile"])
         .arg(&profile)
         .output()
@@ -309,7 +313,7 @@ fn offline_cache_miss_fails_closed() {
     let fx = Fixture::new();
     let drv = fx.eval_raw(".#hello.drvPath");
     let out = fx
-        .jdix()
+        .shim()
         .args(["build", ".#hello", "--offline", "--no-link"])
         .output()
         .unwrap();
@@ -323,7 +327,7 @@ fn offline_cache_miss_fails_closed() {
     // A substituter directory that does not exist is a miss too.
     fs::remove_dir(&fx.cache).unwrap();
     let out = fx
-        .jdix()
+        .shim()
         .args(["build", ".#hello", "--offline", "--no-link"])
         .output()
         .unwrap();
@@ -340,7 +344,7 @@ fn untrusted_signature_fails_closed() {
     let untrusted = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
     fx.publish("hello", &hello_tree(), &untrusted);
     let out = fx
-        .jdix()
+        .shim()
         .args(["build", ".#hello", "--no-link", "--print-out-paths"])
         .output()
         .unwrap();
@@ -373,7 +377,7 @@ fn tampered_nar_fails_closed() {
     bytes[at + 5] = b'0';
     fs::write(&nar, bytes).unwrap();
     let out = fx
-        .jdix()
+        .shim()
         .args(["build", ".#fail", "--no-link"])
         .output()
         .unwrap();
@@ -394,7 +398,7 @@ fn dry_run_reports_what_would_be_built() {
     let drv = fx.eval_raw(".#hello.drvPath");
     let logical = fx.out_path("hello");
     let out = fx
-        .jdix()
+        .shim()
         .args(["build", ".#hello", "--dry-run", "--json"])
         .output()
         .unwrap();
@@ -408,7 +412,7 @@ fn dry_run_reports_what_would_be_built() {
 
     fx.publish("hello", &hello_tree(), &fx.trusted);
     let out = fx
-        .jdix()
+        .shim()
         .args(["build", ".#hello", "--dry-run", "--json"])
         .output()
         .unwrap();
@@ -441,7 +445,7 @@ fn flake_cache_settings_need_trust() {
     fs::write(&flake, text).unwrap();
 
     let out = fx
-        .jdix()
+        .shim()
         .args(["build", ".#hello", "--no-link", "--offline"])
         .output()
         .unwrap();
@@ -460,7 +464,7 @@ fn flake_cache_settings_need_trust() {
     assert!(fx.prefixes().is_empty());
 
     let out = fx
-        .jdix()
+        .shim()
         .args([
             "build",
             ".#hello",
@@ -483,7 +487,7 @@ fn flake_cache_settings_need_trust() {
 fn flake_metadata_and_show() {
     let fx = Fixture::new();
     let out = fx
-        .jdix()
+        .shim()
         .args(["flake", "metadata", "--json"])
         .output()
         .unwrap();
@@ -497,7 +501,7 @@ fn flake_metadata_and_show() {
     );
     assert_eq!(meta["locks"]["root"], "root");
 
-    let out = fx.jdix().args(["flake", "metadata"]).output().unwrap();
+    let out = fx.shim().args(["flake", "metadata"]).output().unwrap();
     assert_success(&out);
     let text = stdout(&out);
     assert!(
@@ -508,7 +512,7 @@ fn flake_metadata_and_show() {
 
     let sys = system();
     let out = fx
-        .jdix()
+        .shim()
         .args(["flake", "show", "--json"])
         .output()
         .unwrap();
@@ -521,7 +525,7 @@ fn flake_metadata_and_show() {
     );
     assert_eq!(show["number"], serde_json::json!({"type": "unknown"}));
 
-    let out = fx.jdix().args(["flake", "show"]).output().unwrap();
+    let out = fx.shim().args(["flake", "show"]).output().unwrap();
     assert_success(&out);
     let text = stdout(&out);
     assert!(text.contains("├───apps\n│   └───"), "{text}");
@@ -533,13 +537,13 @@ fn path_info_reports_verified_metadata() {
     let fx = Fixture::cached();
     let logical = fx.out_path("hello");
     // path-info realises nothing. Not realised yet, the output is not valid.
-    let out = fx.jdix().args(["path-info", ".#hello"]).output().unwrap();
+    let out = fx.shim().args(["path-info", ".#hello"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         stderr(&out),
         format!("error: path '{logical}' is not valid\n")
     );
-    let out = fx.jdix().args(["path-info", &logical]).output().unwrap();
+    let out = fx.shim().args(["path-info", &logical]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         stderr(&out),
@@ -549,19 +553,19 @@ fn path_info_reports_verified_metadata() {
     );
 
     let realised = build_path(&fx, ".#hello");
-    let out = fx.jdix().args(["path-info", ".#hello"]).output().unwrap();
+    let out = fx.shim().args(["path-info", ".#hello"]).output().unwrap();
     assert_success(&out);
     assert_eq!(stdout(&out), format!("{logical}\n"));
     // jdix's own printed path names the same output.
     let out = fx
-        .jdix()
+        .shim()
         .args(["path-info", realised.to_str().unwrap()])
         .output()
         .unwrap();
     assert_success(&out);
     assert_eq!(stdout(&out), format!("{logical}\n"));
     let out = fx
-        .jdix()
+        .shim()
         .args(["path-info", "--json", "--json-format", "2", ".#hello"])
         .output()
         .unwrap();
@@ -581,7 +585,7 @@ fn path_info_reports_verified_metadata() {
     );
 
     let out = fx
-        .jdix()
+        .shim()
         .args(["path-info", "-rsS", &logical])
         .output()
         .unwrap();
@@ -590,10 +594,150 @@ fn path_info_reports_verified_metadata() {
     assert_eq!(stdout(&out), format!("{logical}\t{size:>11}\t{size:>11}\n"));
 
     let out = fx
-        .jdix()
+        .shim()
         .args(["path-info", "--json", ".#hello"])
         .output()
         .unwrap();
     assert_success(&out);
     assert!(stderr(&out).starts_with("warning: '--json' without '--json-format' is deprecated"));
+}
+
+// The native CLI: the same library code as the shim, with jdix's own output.
+
+#[test]
+fn native_build_prints_paths_and_links_only_on_request() {
+    let fx = Fixture::cached();
+    let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
+    assert_success(&out);
+    let path = PathBuf::from(stdout(&out).trim_end());
+    assert_eq!(run_hello(&path, &["n"]), format!("{HELLO} n\n"));
+    assert!(!fx.flake.join("result").exists(), "no link without -o");
+
+    let link = fx.base.join("hello-link");
+    let out = fx
+        .jdix()
+        .args(["build", ".#hello", "-o"])
+        .arg(&link)
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(fs::read_link(&link).unwrap(), path);
+
+    let out = fx
+        .jdix()
+        .args(["build", ".#hello", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(json[0]["outputs"]["out"], path.display().to_string());
+}
+
+#[test]
+fn native_run_and_x() {
+    let fx = Fixture::cached();
+    let out = fx
+        .jdix()
+        .args(["run", ".#hello", "--", "a", "--b"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{HELLO} a --b\n"));
+
+    for verb in ["x", "exec"] {
+        let out = fx
+            .jdix()
+            .args([verb, ".#hello", "--", "hello", "y"])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        assert_eq!(stdout(&out), format!("{HELLO} y\n"));
+    }
+
+    let out = fx.jdix().args(["x", ".#hello"]).output().unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: jdix x needs a command after '--'\nTry 'jdix --help' for more information.\n",
+    );
+}
+
+#[test]
+fn native_deny_flags_refuse_to_run_unrestricted() {
+    let fx = Fixture::cached();
+    for (verb, flag) in [
+        ("run", "--deny-net"),
+        ("x", "--deny-all"),
+        ("dev", "--deny-write"),
+    ] {
+        let mut command = fx.jdix();
+        command.args([verb, flag, ".#hello", "--", "hello"]);
+        let out = command.output().unwrap();
+        assert_failure(
+            &out,
+            1,
+            &format!(
+                "error: jdix does not support {flag} yet: jdix has no sandbox for the commands it starts, and will not run one unrestricted\n"
+            ),
+        );
+    }
+}
+
+#[test]
+fn native_eval_info_ls_and_store() {
+    let fx = Fixture::cached();
+    let out = fx.jdix().args(["eval", ".#number"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "42\n");
+
+    let out = fx.jdix().args(["info", "--json"]).output().unwrap();
+    assert_success(&out);
+    let info: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(info["locked"].is_object(), "{info}");
+
+    let out = fx.jdix().args(["ls", "--json"]).output().unwrap();
+    assert_success(&out);
+    let ls: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(ls["packages"][system()]["hello"].is_object(), "{ls}");
+
+    assert_success(&fx.jdix().args(["build", ".#hello"]).output().unwrap());
+    // Metadata names identities, so the path is the logical one.
+    let out = fx
+        .jdix()
+        .args(["store", "info", ".#hello"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{}\n", fx.out_path("hello")));
+
+    // Nothing links the output, so it is garbage.
+    let out = fx
+        .jdix()
+        .args(["store", "gc", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stdout(&out),
+        format!("{}\n1 store paths would be deleted\n", fx.out_path("hello"))
+    );
+}
+
+#[test]
+fn native_config_files() {
+    let fx = Fixture::cached();
+    fs::write(fx.flake.join("jdix.toml"), "offline = true\nbogus = 1\n").unwrap();
+    let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("unknown field `bogus`"),
+        "{}",
+        stderr(&out)
+    );
+
+    // jdix.toml's offline applies: the cache is a file:// one, so the build
+    // still succeeds, but a missing object cannot be fetched.
+    fs::write(fx.flake.join("jdix.toml"), "offline = true\n").unwrap();
+    let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
+    assert_success(&out);
 }

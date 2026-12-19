@@ -26,6 +26,8 @@ pub struct Config {
     pub bash_prompt_prefix: Option<String>,
     pub bash_prompt_suffix: Option<String>,
     pub connect_timeout: u64,
+    /// `offline = true` in jdix's own configuration.
+    pub offline: bool,
     /// Settings jdix read but does not use, for `-v`.
     pub ignored: BTreeSet<String>,
 }
@@ -43,6 +45,7 @@ impl Default for Config {
             bash_prompt_prefix: None,
             bash_prompt_suffix: None,
             connect_timeout: 10,
+            offline: false,
             ignored: BTreeSet::new(),
         }
     }
@@ -94,6 +97,67 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    /// The native CLI's configuration: caches and keys from nix.conf, then
+    /// `$XDG_CONFIG_HOME/jdix/config.toml`, then the project's `jdix.toml`.
+    /// A project file cannot add caches or keys by itself: those need a
+    /// `nix-config` grant, so they come back separately for the caller.
+    pub fn load_native(globals: &Globals) -> Result<(Self, Native)> {
+        let nix = Self::load(&Globals::default())?;
+        let mut config = Self {
+            substituters: nix.substituters,
+            trusted_public_keys: nix.trusted_public_keys,
+            ..Self::default()
+        };
+        let user = xdg_config().map(|dir| dir.join("jdix").join("config.toml"));
+        if let Some(file) = user.as_deref().map(Native::read).transpose()?.flatten() {
+            config.apply_native(&file, true);
+        }
+        let mut project = Native::default();
+        if let Some(file) = project_file()?
+            .as_deref()
+            .map(Native::read)
+            .transpose()?
+            .flatten()
+        {
+            config.apply_native(&file, false);
+            project = file;
+        }
+        if globals.no_warn_dirty {
+            config.warn_dirty = false;
+        }
+        if let Some(system) = &globals.system {
+            config.system = Some(system.clone());
+        }
+        Ok((config, project))
+    }
+
+    fn apply_native(&mut self, file: &Native, caches: bool) {
+        if caches {
+            if let Some(list) = &file.substituters {
+                self.substituters = list.clone();
+            }
+            self.substituters
+                .extend(file.extra_substituters.iter().cloned());
+            if let Some(list) = &file.trusted_public_keys {
+                self.trusted_public_keys = list.clone();
+            }
+            self.trusted_public_keys
+                .extend(file.extra_trusted_public_keys.iter().cloned());
+        }
+        if let Some(system) = &file.system {
+            self.system = Some(system.clone());
+        }
+        if let Some(seconds) = file.connect_timeout {
+            self.connect_timeout = seconds;
+        }
+        if let Some(warn) = file.warn_dirty {
+            self.warn_dirty = warn;
+        }
+        if let Some(offline) = file.offline {
+            self.offline = offline;
+        }
     }
 
     fn read_file(&mut self, path: &Path, optional: bool, depth: u32) -> Result<()> {
@@ -203,6 +267,62 @@ fn files() -> Vec<PathBuf> {
         files.push(home.join("nix/nix.conf"));
     }
     files
+}
+
+/// `config.toml` and `jdix.toml`. Unknown keys are errors, so a typo is
+/// not silently ignored.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Native {
+    pub substituters: Option<Vec<String>>,
+    #[serde(default)]
+    pub extra_substituters: Vec<String>,
+    pub trusted_public_keys: Option<Vec<String>>,
+    #[serde(default)]
+    pub extra_trusted_public_keys: Vec<String>,
+    pub offline: Option<bool>,
+    pub system: Option<String>,
+    pub connect_timeout: Option<u64>,
+    pub warn_dirty: Option<bool>,
+}
+
+impl Native {
+    fn read(path: &Path) -> Result<Option<Self>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text)
+                .map(Some)
+                .map_err(|err| Error::msg(format!("{}: {err}", path.display()))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(Error::msg(format!("reading {}: {err}", path.display()))),
+        }
+    }
+
+    /// Caches and keys the project asks for, which need a grant.
+    pub fn caches(&self) -> (Vec<String>, Vec<String>) {
+        let mut substituters = self.substituters.clone().unwrap_or_default();
+        substituters.extend(self.extra_substituters.iter().cloned());
+        let mut keys = self.trusted_public_keys.clone().unwrap_or_default();
+        keys.extend(self.extra_trusted_public_keys.iter().cloned());
+        (substituters, keys)
+    }
+}
+
+fn xdg_config() -> Option<PathBuf> {
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) if Path::new(&dir).is_absolute() => Some(PathBuf::from(dir)),
+        _ => std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join(".config")),
+    }
+}
+
+/// The nearest `jdix.toml` at or above the current directory.
+pub fn project_file() -> Result<Option<PathBuf>> {
+    let cwd = std::env::current_dir()?;
+    Ok(cwd
+        .ancestors()
+        .map(|dir| dir.join("jdix.toml"))
+        .find(|file| file.is_file()))
 }
 
 #[cfg(test)]

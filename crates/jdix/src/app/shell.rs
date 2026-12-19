@@ -103,13 +103,57 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Resu
 }
 
 pub fn develop(ctx: &Context, cmd: Develop, trailing: Option<Vec<OsString>>) -> Result<()> {
+    let enter = Enter {
+        installable: cmd.installable,
+        hook: Hook::Run,
+        shell: DevShell::Bash,
+        ignore_environment: cmd.ignore_environment,
+        keep: cmd.keep,
+        profile: cmd.profile,
+    };
+    self::enter(ctx, enter, trailing)
+}
+
+/// Whether the dev shell's `shellHook` runs.
+pub enum Hook {
+    Run,
+    Skip,
+}
+
+/// The interactive shell `enter` starts when no command is given.
+#[derive(Clone, Copy, PartialEq)]
+pub enum DevShell {
+    /// Bash with the environment as its rc file: functions and prompt work.
+    Bash,
+    /// The user's `$SHELL`, started from Bash after loading the environment.
+    /// Bash's functions do not carry over.
+    User,
+}
+
+/// What `develop`, `jdix dev` and `jdix x` share.
+pub struct Enter {
+    pub installable: Option<String>,
+    pub hook: Hook,
+    pub shell: DevShell,
+    pub ignore_environment: bool,
+    pub keep: Vec<String>,
+    pub profile: Option<PathBuf>,
+}
+
+/// Capture a dev shell's environment and run `argv` in it, or an
+/// interactive shell without one.
+pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result<()> {
     let session = ctx.session()?;
-    let captured = devenv::capture(&session, cmd.installable.as_deref())?;
-    if let Some(profile) = &cmd.profile {
+    let captured = devenv::capture(&session, enter.installable.as_deref())?;
+    if let Some(profile) = &enter.profile {
         devenv::write_profile(&session.root, profile, &captured)?;
     }
+    let hook = match enter.hook {
+        Hook::Run => true,
+        Hook::Skip => false,
+    };
     let cwd = std::env::current_dir()?;
-    let mut script = captured.script(&cwd);
+    let mut script = captured.script_with(&cwd, hook);
     script += &format!(
         "export NIX_GCROOT={}\n",
         devenv::quote(&captured.dir(&session.root).display().to_string())
@@ -129,20 +173,29 @@ pub fn develop(ctx: &Context, cmd: Develop, trailing: Option<Vec<OsString>>) -> 
     let (_, rcfile) = rcfile.keep().map_err(|e| Error::from(e.error))?;
     let bash = captured.bash().unwrap_or_else(|| PathBuf::from("bash"));
     let mut command = Command::new(&bash);
-    if cmd.ignore_environment {
-        let kept: Vec<(String, OsString)> = cmd
+    if enter.ignore_environment {
+        let kept: Vec<(String, OsString)> = enter
             .keep
             .iter()
             .filter_map(|name| std::env::var_os(name).map(|v| (name.clone(), v)))
             .collect();
         command.env_clear().envs(kept);
     }
-    match trailing {
-        Some(argv) if !argv.is_empty() => {
+    let user_shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .filter(|shell| std::path::Path::new(shell).file_name() != Some(OsStr::new("bash")));
+    match (argv, enter.shell, user_shell) {
+        (Some(argv), _, _) if !argv.is_empty() => {
             // Save the command first: the shell hook may run `set --`.
             command.args(["--noprofile", "--norc", "-c"]);
             command.arg("jdix_command=(\"$@\"); source \"$0\"; exec \"${jdix_command[@]}\"");
             command.arg(&rcfile).args(&argv);
+        }
+        (_, DevShell::User, Some(shell)) => {
+            // stdenv sets SHELL to its own Bash, so keep the user's first.
+            command.args(["--noprofile", "--norc", "-c"]);
+            command.arg("jdix_shell=$1; source \"$0\"; exec \"$jdix_shell\"");
+            command.arg(&rcfile).arg(shell);
         }
         _ => {
             command.arg("--rcfile").arg(&rcfile);
@@ -184,4 +237,50 @@ fn prompt(ctx: &Context, applied: &mise_pkg_flake::nix_config::Applied) -> Strin
         out += &format!("PS1=\"$PS1\"{}\n", devenv::quote(&suffix));
     }
     out
+}
+
+/// `jdix env`: the dev shell's environment for Bash, zsh, fish or as JSON.
+pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
+    let chosen = [cmd.bash, cmd.zsh, cmd.fish, cmd.json];
+    if chosen.iter().filter(|c| **c).count() > 1 {
+        return Err(Error::Usage(
+            "choose one of --bash, --zsh, --fish and --json".into(),
+        ));
+    }
+    if cmd.hook && (cmd.zsh || cmd.fish || cmd.json) {
+        return Err(Error::Usage(
+            "--hook needs Bash: the shellHook is Bash code".into(),
+        ));
+    }
+    let session = ctx.session()?;
+    let captured = devenv::capture(&session, cmd.flake.as_deref())?;
+    let cwd = std::env::current_dir()?;
+    let mut out = std::io::stdout().lock();
+    if cmd.json {
+        writeln!(out, "{}", captured.json())?;
+    } else if cmd.zsh || cmd.fish {
+        for (name, value) in captured.exported(&cwd) {
+            let line = match (cmd.fish, name.as_str()) {
+                (false, "PATH" | "XDG_DATA_DIRS") => format!(
+                    "export {name}={}\"${{{name}:+:${name}}}\"",
+                    devenv::quote(&value)
+                ),
+                (false, _) => format!("export {name}={}", devenv::quote(&value)),
+                (true, "PATH" | "XDG_DATA_DIRS") => {
+                    let parts: Vec<String> = value.split(':').map(fish_quote).collect();
+                    format!("set -gx {name} {} ${name}", parts.join(" "))
+                }
+                (true, _) => format!("set -gx {name} {}", fish_quote(&value)),
+            };
+            writeln!(out, "{line}")?;
+        }
+    } else {
+        write!(out, "{}", captured.script_with(&cwd, cmd.hook))?;
+    }
+    Ok(())
+}
+
+/// fish single quoting: only `\` and `'` are special inside.
+fn fish_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }

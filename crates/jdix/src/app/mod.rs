@@ -9,9 +9,11 @@ mod args;
 mod build;
 mod config;
 mod dirs;
+mod doctor;
 mod eval;
 mod flake;
 mod gc;
+mod native;
 mod nix_config;
 mod path_info;
 mod profile;
@@ -204,12 +206,23 @@ pub fn main() -> ExitCode {
         Ok(program) => program,
         Err(name) => {
             eprintln!(
-                "error: jdix does not implement '{name}'; see https://github.com/jdx/mise-pkg/blob/main/docs/design/jdix-cli.md"
+                "error: jdix does not implement '{name}'; see https://github.com/jdx/jdix/blob/main/docs/design/jdix-cli.md"
             );
             return ExitCode::FAILURE;
         }
     };
-    match run(program, &argv[1..]) {
+    // One binary, two faces: `nix` (or `jdix nix ...`) is the shim, and
+    // `jdix` is the native CLI.
+    let (program, result) = match (program, argv.get(1).and_then(|a| a.to_str())) {
+        (Program::Nix, _) => (Program::Nix, run(Program::Nix, &argv[1..])),
+        (Program::Jdix, Some("nix")) => (Program::Nix, run(Program::Nix, &argv[2..])),
+        (Program::Jdix, Some("--version" | "-V")) if argv.len() == 2 => {
+            println!("{}", version_line(Program::Jdix));
+            (Program::Jdix, Ok(()))
+        }
+        (Program::Jdix, _) => (Program::Jdix, native::run(&argv[1..])),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Exit(code)) => ExitCode::from(code),
         Err(err) => {

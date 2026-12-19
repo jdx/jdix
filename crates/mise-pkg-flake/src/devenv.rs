@@ -67,28 +67,18 @@ impl Captured {
         self.env.to_string()
     }
 
-    /// The Bash script, with outputs under `$PWD/outputs`.
+    /// The Bash script, with outputs under `$PWD/outputs`. It ends by
+    /// running the shell hook, as upstream's does.
     pub fn script(&self, cwd: &Path) -> String {
+        self.script_with(cwd, true)
+    }
+
+    /// The Bash script, running the shell hook only when `hook` is set.
+    pub fn script_with(&self, cwd: &Path, hook: bool) -> String {
         let mut out = String::from(
             "unset shellHook\nPATH=${PATH:-}\nnix_saved_PATH=\"$PATH\"\nXDG_DATA_DIRS=${XDG_DATA_DIRS:-}\nnix_saved_XDG_DATA_DIRS=\"$XDG_DATA_DIRS\"\n",
         );
-        let outputs: Vec<(String, String)> = self
-            .outputs
-            .iter()
-            .map(|(name, logical)| {
-                (
-                    logical.clone(),
-                    cwd.join("outputs").join(name).display().to_string(),
-                )
-            })
-            .collect();
-        let local = |text: &str| {
-            let mut text = text.to_owned();
-            for (logical, host) in &outputs {
-                text = text.replace(logical.as_str(), host);
-            }
-            text
-        };
+        let local = |text: &str| self.local(cwd, text);
         if let Some(vars) = self.env["variables"].as_object() {
             for (name, var) in vars {
                 if NOT_IN_SCRIPT.contains(&name.as_str()) {
@@ -135,8 +125,45 @@ impl Captured {
         for name in ["TMP", "TMPDIR", "TEMP", "TEMPDIR"] {
             out += &format!("export {name}=\"$NIX_BUILD_TOP\"\n");
         }
-        out += "eval \"${shellHook:-}\"\n";
+        if hook {
+            out += "eval \"${shellHook:-}\"\n";
+        } else {
+            out += "unset shellHook\n";
+        }
         out
+    }
+
+    /// The shell's own outputs under `$PWD/outputs`, as the script has them.
+    fn local(&self, cwd: &Path, text: &str) -> String {
+        let mut text = text.to_owned();
+        for (name, logical) in &self.outputs {
+            let host = cwd.join("outputs").join(name);
+            text = text.replace(logical.as_str(), &host.display().to_string());
+        }
+        text
+    }
+
+    /// Exported variables the script sets, in name order, for shells other
+    /// than Bash. `PATH` and `XDG_DATA_DIRS` hold only the shell's entries;
+    /// the caller appends the current value.
+    pub fn exported(&self, cwd: &Path) -> Vec<(String, String)> {
+        let Some(vars) = self.env["variables"].as_object() else {
+            return Vec::new();
+        };
+        vars.iter()
+            .filter(|(name, _)| !NOT_IN_SCRIPT.contains(&name.as_str()))
+            .filter_map(|(name, var)| match (var["type"].as_str(), &var["value"]) {
+                (Some("exported"), Value::String(v)) => Some((name.clone(), self.local(cwd, v))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `shellHook` text, when the shell has one.
+    pub fn shell_hook(&self) -> Option<&str> {
+        self.env["variables"]["shellHook"]["value"]
+            .as_str()
+            .filter(|hook| !hook.is_empty())
     }
 
     /// The host path of the shell's Bash, for `develop`.
