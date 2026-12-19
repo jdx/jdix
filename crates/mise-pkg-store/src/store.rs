@@ -114,6 +114,7 @@ fn install_recursive_nar(
         &links,
         nar.len() as u64,
         &nar_hash,
+        false,
         || Ok(()),
         || Ok(nar),
     )? {
@@ -556,7 +557,17 @@ fn install_one<R: Read>(
         };
         Ok(BufReader::new(archive))
     };
-    install_archive(path, links, object.nar_size, &object.nar_hash, admit, open)
+    // Only a regular store records objects that managed prefixes link.
+    let shared = !links.verbatim && crate::gc::linked(links.store, object)?;
+    install_archive(
+        path,
+        links,
+        object.nar_size,
+        &object.nar_hash,
+        shared,
+        admit,
+        open,
+    )
 }
 
 fn install_archive<R: Read>(
@@ -564,6 +575,7 @@ fn install_archive<R: Read>(
     links: &nar::Links,
     nar_size: u64,
     nar_hash: &str,
+    shared: bool,
     admit: impl FnOnce() -> io::Result<()>,
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<Publication> {
@@ -571,9 +583,13 @@ fn install_archive<R: Read>(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
-    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash);
+    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
     match path.symlink_metadata() {
-        Ok(_) => return verify(path).map(|()| Publication::Reused),
+        Ok(_) => {
+            return verify(path)
+                .map(|()| Publication::Reused)
+                .map_err(|e| damaged(path, shared, e));
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -632,18 +648,40 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
             .collect(),
         verbatim: false,
     };
-    verify_existing(
-        &store.join(&object.store_path[PREFIX.len()..]),
-        &links,
-        object.nar_size,
-        &object.nar_hash,
+    let shared = crate::gc::linked(store, object)?;
+    let path = store.join(&object.store_path[PREFIX.len()..]);
+    verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)
+        .map_err(|e| damaged(&path, shared, e))
+}
+
+// Name the repair for an object that prefixes may have edited through a link.
+fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
+    if !shared || error.kind() == io::ErrorKind::NotFound {
+        return error;
+    }
+    io::Error::new(
+        error.kind(),
+        format!(
+            "{} no longer matches its signed hash ({error}). Prefixes hard-link its \
+             files, so one of them may have been edited. Repair it with \
+             Registry::repair, then reinstall it and the prefixes that link it",
+            path.display()
+        ),
     )
 }
 
 // The cheap part of [verify_inventory_object]: an owned, sealed root with
 // the canonical store timestamp. Contents are not read.
 pub(crate) fn check_inventory_root(store: &Path, object: &Object) -> io::Result<()> {
-    nar::check_root(&store.join(&object.store_path[PREFIX.len()..]))
+    let path = store.join(&object.store_path[PREFIX.len()..]);
+    nar::check_root(&path, false).or_else(|error| {
+        // Only a recorded object may have a linked file root.
+        if crate::gc::linked(store, object)? {
+            nar::check_root(&path, true)
+        } else {
+            Err(error)
+        }
+    })
 }
 
 fn verify_existing(
@@ -651,9 +689,10 @@ fn verify_existing(
     links: &nar::Links,
     nar_size: u64,
     nar_hash: &str,
+    shared: bool,
 ) -> io::Result<()> {
     let mut hash = CheckedWriter::new(io::sink(), nar_size);
-    nar::encode(path, &mut hash, links)?;
+    nar::encode(path, &mut hash, links, shared)?;
     hash.finish(nar_hash)
 }
 

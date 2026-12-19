@@ -1,0 +1,351 @@
+//! Prefixes that hard-link store files. A recorded object with extra links
+//! is retained, an unrecorded one still fails closed, and a file edited
+//! through a prefix is detected and can be repaired.
+use super::*;
+use crate::gc::INTERRUPT;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// A directory object with an executable file and a symlink.
+fn package() -> Cache {
+    let bytes = tree("bin", "bin");
+    Cache::new(&bytes, &bytes)
+}
+
+fn install(registry: &Registry, cache: &Cache) -> Object {
+    registry
+        .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+        .unwrap()
+        .root()
+        .clone()
+}
+
+fn reclaim(registry: &Registry, cache: &Cache, now: u64) -> io::Result<usize> {
+    Ok(registry
+        .reclaim(&cache.client, now, 0, 10, || Ok(vec![]))?
+        .objects)
+}
+
+// A managed prefix that links the object's only regular file.
+fn link(store: &Path, prefix: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(prefix)?;
+    let linked = prefix.join("bin");
+    fs::hard_link(store.join(NAME).join("bin"), &linked)?;
+    Ok(linked)
+}
+
+fn reasons(registry: &Registry, cache: &Cache, object: &Object, now: u64) -> Vec<RootKind> {
+    registry
+        .with_candidates(
+            &cache.client,
+            now,
+            0,
+            || Ok(vec![]),
+            |plan, _| {
+                let decision = plan.objects.iter().find(|d| d.object == object).unwrap();
+                Ok(decision
+                    .reasons
+                    .iter()
+                    .filter_map(|reason| match reason {
+                        Reason::Root(root) => Some(root.kind),
+                        _ => None,
+                    })
+                    .collect())
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_recorded_linked_object_is_retained_until_its_prefix_is_removed() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    // Opting in is explicit, and a record requires it.
+    assert!(!registry.links_enabled()?);
+    assert!(registry.record_links(&[&object]).is_err());
+    registry.enable_links()?;
+    registry.enable_links()?;
+    assert!(registry.links_enabled()?);
+    registry.record_links(&[&object])?;
+    registry.record_links(&[&object])?;
+    let prefix = tmp.path().join("prefix");
+    let linked = link(&store, &prefix)?;
+
+    assert_eq!(reasons(&registry, &cache, &object, 1), [RootKind::Linked]);
+    assert_eq!(reclaim(&registry, &cache, 2)?, 0);
+    // Warm reuse still hashes the linked contents.
+    install(&registry, &cache);
+    assert_eq!(reasons(&registry, &cache, &object, 3), [RootKind::Linked]);
+
+    // Removing the prefix removes its links, and the object is collected.
+    fs::remove_file(&linked)?;
+    assert!(reasons(&registry, &cache, &object, 4).is_empty());
+    assert_eq!(reclaim(&registry, &cache, 5)?, 1);
+    assert!(!store.join(NAME).try_exists()?);
+    // The record outlives the object and still matches a reinstall.
+    install(&registry, &cache);
+    registry.record_links(&[&object])?;
+    link(&store, &prefix)?;
+    assert_eq!(reclaim(&registry, &cache, 6)?, 0);
+    Ok(())
+}
+
+#[test]
+fn an_unrecorded_extra_link_still_fails_closed() -> io::Result<()> {
+    for enabled in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let registry = Registry::initialize(&store)?;
+        if enabled {
+            registry.enable_links()?;
+        }
+        let cache = package();
+        let object = install(&registry, &cache);
+        link(&store, &tmp.path().join("prefix"))?;
+        assert!(reclaim(&registry, &cache, 1).is_err());
+        assert!(
+            registry
+                .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+                .is_err()
+        );
+        assert!(registry.pin(&object).is_err());
+        assert!(store.join(NAME).join("bin").try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_conflicting_link_record_is_an_error() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    let record = store.join(".mise-pkg-roots-v1/links-v1").join(NAME);
+    fs::write(&record, format!("{}\n", "0".repeat(64)))?;
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
+    assert!(registry.record_links(&[&object]).is_err());
+    link(&store, &tmp.path().join("prefix"))?;
+    assert!(reclaim(&registry, &cache, 1).is_err());
+    assert!(store.join(NAME).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn an_edit_through_a_linked_prefix_is_detected_and_repaired() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    registry.record_links(&[&object])?;
+    let linked = link(&store, &tmp.path().join("prefix"))?;
+    // An intact object needs no repair.
+    assert!(!registry.repair(&object)?);
+
+    // Making the prefix file writable already changes the shared inode.
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o755))?;
+    let warm = || registry.install(&cache.client, ROOT, |key| Ok(cache.fetch(key)));
+    let error = warm().err().unwrap().to_string();
+    assert!(error.contains("Registry::repair"), "{error}");
+    // Even with its mode and timestamp restored, edited bytes are found.
+    fs::write(&linked, b"edit")?;
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o555))?;
+    File::open(&linked)?.set_times(
+        fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+    )?;
+    let error = warm().err().unwrap().to_string();
+    assert!(error.contains("Registry::repair"), "{error}");
+    assert!(registry.pin(&object).is_err());
+    assert_eq!(fs::read(store.join(NAME).join("bin"))?, b"edit");
+
+    // Repair moves the damaged tree aside, and a reinstall fetches it again.
+    assert!(registry.repair(&object)?);
+    assert!(!store.join(NAME).try_exists()?);
+    let quarantine = store.join(".mise-pkg-roots-v1/quarantine-v1");
+    assert_eq!(fs::read_dir(&quarantine)?.count(), 1);
+    install(&registry, &cache);
+    assert_eq!(fs::read(store.join(NAME).join("bin"))?, b"data");
+    assert!(!registry.repair(&object)?);
+    // The old prefix keeps the damaged inode until it is republished.
+    assert_eq!(fs::read(&linked)?, b"edit");
+    fs::remove_file(&linked)?;
+    let relinked = link(&store, &tmp.path().join("prefix"))?;
+    assert_eq!(fs::read(&relinked)?, b"data");
+    assert_eq!(reclaim(&registry, &cache, 1)?, 0);
+    // The quarantine is never read as a store object or root.
+    assert_eq!(fs::read_dir(&quarantine)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn repair_waits_for_active_installs_and_requires_the_object() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = package();
+    let object = identity(&cache);
+    assert_eq!(
+        registry.repair(&object).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    install(&registry, &cache);
+    // Hold the store's shared activity lock, as a publishing installer does.
+    let held = File::open(&store)?;
+    held.lock_shared()?;
+    assert_eq!(
+        registry.repair(&object).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(held);
+    assert!(!registry.repair(&object)?);
+    Ok(())
+}
+
+#[test]
+fn a_record_without_links_retains_nothing() -> io::Result<()> {
+    // An installer that crashed after recording but before linking.
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    registry.record_links(&[&object])?;
+    assert_eq!(reclaim(&registry, &cache, 1)?, 1);
+    install(&registry, &cache);
+    Ok(())
+}
+
+#[test]
+fn interrupted_linked_reclamation_child() -> io::Result<()> {
+    if std::env::var_os("TEST_STORE_LINKED_PHASE").is_none() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir_in(".")?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    registry.record_links(&[&object])?;
+    // One prefix still links the object, which is kept. A removed one did.
+    let prefix = tmp.path().join("prefix");
+    fs::remove_file(link(&store, &prefix)?)?;
+    INTERRUPT.set(|phase| {
+        if std::env::var("TEST_STORE_LINKED_PHASE").unwrap() == phase {
+            std::process::exit(42);
+        }
+        Ok(())
+    });
+    reclaim(&registry, &cache, 1)?;
+    panic!("missed requested interruption point")
+}
+
+#[test]
+fn interrupted_reclamation_of_a_recorded_object_recovers() -> io::Result<()> {
+    let cache = package();
+    for phase in ["staged", "prepared", "renamed", "unlinked", "purged"] {
+        let tmp = tempfile::tempdir()?;
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "store::tests::gc::links::interrupted_linked_reclamation_child",
+            ])
+            .current_dir(tmp.path())
+            .env_clear()
+            .env("TEST_STORE_LINKED_PHASE", phase)
+            .stdout(Stdio::null())
+            .stdin(Stdio::null())
+            .status()?;
+        assert_eq!(status.code(), Some(42), "{phase}");
+        let paths: Vec<_> = fs::read_dir(tmp.path())?.collect::<io::Result<_>>()?;
+        let root = paths[0].path();
+        let store = root.join("store");
+        let registry = Registry::open(&store)?;
+        assert!(registry.links_enabled()?);
+        // Recovery finishes or rolls back, and later passes agree.
+        reclaim(&registry, &cache, 2)?;
+        assert_eq!(reclaim(&registry, &cache, 3)?, 0);
+        assert!(!store.join(".mise-pkg-reclaim-v1").try_exists()?);
+        // Reinstall and relink. The record still matches.
+        let object = install(&registry, &cache);
+        registry.record_links(&[&object])?;
+        link(&store, &root.join("prefix"))?;
+        assert_eq!(reclaim(&registry, &cache, 4)?, 0);
+        assert_eq!(fs::read(root.join("prefix/bin"))?, b"data");
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = package();
+    let done = AtomicBool::new(false);
+    let prefixes = tmp.path().join("prefixes");
+    fs::create_dir(&prefixes)?;
+    std::thread::scope(|scope| -> io::Result<()> {
+        let installer = scope.spawn(|| -> io::Result<()> {
+            let registry = Registry::open(&store)?;
+            for round in 0..40 {
+                // As nix::install: lease, record, link, publish, release.
+                let guard = match registry.install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+                {
+                    Ok(guard) => guard,
+                    Err(e) => return Err(io::Error::other(e.to_string())),
+                };
+                registry.record_links(&[guard.root()])?;
+                let prefix = prefixes.join(round.to_string());
+                link(&store, &prefix)?;
+                drop(guard);
+                // Every other prefix is removed again, freeing its links.
+                if round % 2 == 0 {
+                    fs::remove_dir_all(&prefix)?;
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        let collector = scope.spawn(|| -> io::Result<usize> {
+            let registry = Registry::open(&store)?;
+            let mut now = 1;
+            let mut passes = 0;
+            while !done.load(Ordering::SeqCst) {
+                now += 1;
+                match reclaim(&registry, &cache, now) {
+                    Ok(_) => passes += 1,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(passes)
+        });
+        installer.join().unwrap()?;
+        // Collection ran between installs, not only before or after them.
+        assert!(collector.join().unwrap()? > 0);
+        Ok(())
+    })?;
+    // The linked prefixes still read the store's bytes through its inode.
+    for round in (1..40).step_by(2) {
+        let linked = prefixes.join(round.to_string()).join("bin");
+        assert_eq!(fs::read(&linked)?, b"data");
+        assert_eq!(
+            linked.metadata()?.ino(),
+            store.join(NAME).join("bin").metadata()?.ino()
+        );
+    }
+    assert_eq!(reclaim(&registry, &cache, 1000)?, 0);
+    fs::remove_dir_all(&prefixes)?;
+    assert_eq!(reclaim(&registry, &cache, 1001)?, 1);
+    Ok(())
+}

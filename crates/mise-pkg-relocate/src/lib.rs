@@ -216,6 +216,32 @@ pub fn relocate(
     walk_store(extracted, output, prefix, &paths, closure, None)
 }
 
+/// Like [relocate], but on Linux hard-link each unchanged file that the
+/// filesystem cannot clone instead of copying it. Linked files share their
+/// inode, mode and timestamps with the input, so an edit through `output`
+/// changes `extracted` too. Use only for a private store that records the
+/// link and checks its contents, with prefixes that stay read-only and are
+/// removed whole. Only regular inputs this user owns, already read-only in
+/// their final mode and byte-identical to the relocated result, are
+/// linked. Files relocation changed, signed images and anything on another
+/// filesystem are written. Other platforms copy as [relocate] does.
+pub fn relocate_linked(
+    extracted: &Path,
+    output: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+) -> io::Result<Report> {
+    let paths = paths::Paths::new(prefix, closure)?;
+    check_targets(output, prefix)?;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut state = tree::CopyState::default();
+    #[cfg(target_os = "linux")]
+    {
+        state.link = true;
+    }
+    walk_store_with(extracted, output, prefix, &paths, closure, state)
+}
+
 /// Remove a relocated tree, a prefix or partial output, including read-only
 /// directories. Never follows links inside the tree, and a final link in
 /// `path` is removed itself. Restores owner access only to `path` and the
@@ -258,9 +284,22 @@ fn walk_store(
     closure: &[StoreObject],
     existing: Option<tree::Existing>,
 ) -> io::Result<Report> {
+    let mut state = tree::CopyState::default();
+    state.existing = existing;
+    walk_store_with(extracted, output, prefix, paths, closure, state)
+}
+
+fn walk_store_with(
+    extracted: &Path,
+    output: &Path,
+    prefix: &Path,
+    paths: &paths::Paths,
+    closure: &[StoreObject],
+    state: tree::CopyState,
+) -> io::Result<Report> {
     let extracted = extracted.canonicalize()?;
     check_overlap(&extracted, output, prefix)?;
-    if existing.is_some() && extracted.starts_with(prefix) {
+    if state.existing.is_some() && extracted.starts_with(prefix) {
         return Err(invalid("relocation contains its source tree"));
     }
     let sources = closure
@@ -270,8 +309,6 @@ fn walk_store(
             (source, input)
         })
         .collect::<Vec<_>>();
-    let mut state = tree::CopyState::default();
-    state.existing = existing;
     copy_all(&sources, paths, output, state)
 }
 

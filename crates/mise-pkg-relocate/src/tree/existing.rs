@@ -30,11 +30,17 @@ impl Existing {
     }
 
     fn metadata(self, path: &Path) -> io::Result<fs::Metadata> {
+        let meta = self.linked_metadata(path)?;
+        if !meta.is_dir() && meta.nlink() != 1 {
+            return Err(mismatch(path));
+        }
+        Ok(meta)
+    }
+
+    // Like [Self::metadata], with any number of links.
+    fn linked_metadata(self, path: &Path) -> io::Result<fs::Metadata> {
         let meta = path.symlink_metadata()?;
-        if meta.uid() != rustix::process::geteuid().as_raw()
-            || checked_mount(path)? != self.mount
-            || (!meta.is_dir() && meta.nlink() != 1)
-        {
+        if meta.uid() != rustix::process::geteuid().as_raw() || checked_mount(path)? != self.mount {
             return Err(mismatch(path));
         }
         Ok(meta)
@@ -62,8 +68,23 @@ impl Existing {
         Ok(())
     }
 
-    pub(super) fn file(self, path: &Path, mode: u32, expected: &[u8]) -> io::Result<()> {
-        let meta = self.metadata(path)?;
+    /// A file of a published object. It has one link, or is the same
+    /// inode as its input: an unchanged store file a prefix hard-linked.
+    /// Its bytes are compared either way.
+    pub(super) fn file(
+        self,
+        input: &Path,
+        path: &Path,
+        mode: u32,
+        expected: &[u8],
+    ) -> io::Result<()> {
+        let meta = self.linked_metadata(path)?;
+        if meta.nlink() != 1 {
+            let source = input.symlink_metadata()?;
+            if !source.is_file() || (source.dev(), source.ino()) != (meta.dev(), meta.ino()) {
+                return Err(mismatch(path));
+            }
+        }
         if !meta.is_file() || meta.mode() & 0o7777 != mode || meta.len() != expected.len() as u64 {
             return Err(mismatch(path));
         }
