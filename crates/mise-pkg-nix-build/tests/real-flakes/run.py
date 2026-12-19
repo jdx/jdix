@@ -1264,7 +1264,8 @@ def smoke(offline, row, args=("--version",)):
     if not program and package and (package / "bin").is_dir():
         programs = sorted(p for p in (package / "bin").iterdir() if os.access(p, os.X_OK))
         name = row.get("mainProgram")
-        chosen = [p for p in programs if p.name == name] or (programs if len(programs) == 1 else [])
+        # As `nix run`: a declared program or nothing, else a lone executable.
+        chosen = [p for p in programs if p.name == name] if name else (programs if len(programs) == 1 else [])
         program = str(chosen[0]) if chosen else None
     if not program:
         return {"status": "no-program"}

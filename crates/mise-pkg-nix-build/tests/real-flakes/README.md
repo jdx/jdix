@@ -68,7 +68,9 @@ closure, so this step works under `~/.cache/rf` (override with
 A download counts only if curl exits successfully.
 
 If the package has a main program (the app's `program`, `meta.mainProgram`
-or a single executable in `bin`), the harness runs it once with `--version`.
+or, when it declares none, a single executable in `bin`), the harness runs
+it once with `--version`. A declared program no output has is a smoke
+failure, as `nix run` fails on it.
 That run uses Bubblewrap with no network, an empty home, a read-only prefix
 and a 30-second limit. Each run also records the tool's peak RSS (including
 the builders it waited for) and the disk use of its store and prefixes.
@@ -227,9 +229,10 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    first. The cold run is `nix build` (or `nix develop --command` with the
    smoke script, which runs the shell hook as Nix does), then a **warm**
    repeat in the same store, both without network. A package's program
-   (the first output with `bin/<mainProgram>`, else a single executable)
-   runs from the store, read-only, in Bubblewrap with no network and an
-   empty home.
+   (the first output with `bin/<mainProgram>`, else, with none declared,
+   a single executable) runs from the store, read-only, in Bubblewrap with
+   no network and an empty home; links in it are followed inside that
+   store. One `nix` stage runs at a time on a results directory.
 5. **check**: each checkout is still the recorded commit with no changed,
    extra or ignored files and the same index, with no Git hooks, and the
    host has no Nix binary: none on `PATH` or in a Nix profile. `/nix` alone is not one, as mise-pkg's opt-in system store lives there; the report notes it. A Git command that fails is

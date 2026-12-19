@@ -960,6 +960,9 @@ def native_selection(ctx, selection, row, work_root):
         if mode == "offline" and value.get("status") == "ok" and command == "realize":
             args = selection.smoke_args()
             result["smoke"] = h.smoke(value, row, args) if args is not None else {"status": "skipped"}
+            declared = row.get("mainProgram") if selection.kind != "app" else None
+            if result["smoke"]["status"] == "no-program" and declared:
+                result["smoke"] = missing_program(declared)
         h.clear(work)
         if value.get("status") != "ok":
             break
@@ -1183,7 +1186,8 @@ def nix_prime(ctx, pid, chosen, out):
     targets = sorted(targets)
     summary = {"status": "ok", **obtain(ctx, dirs, project, targets, out, "prime", build=False)}
     if summary.get("deps_exit"):
-        summary.update(status="error", stage="prime")
+        # The exit status too, so a prime that ran out of time is listed.
+        summary.update(status="error", stage="prime", exit=summary["deps_exit"])
     summary["seconds"] = round(time.monotonic() - start, 2)
     return dirs, summary
 
@@ -1268,6 +1272,13 @@ def cold_cache(ctx, pid, prime_dirs, out):
     except OSError as error:
         result = None, None, dict(summary, status="error", stage="cache", error=f"removing the prime key: {error}")
     return result
+
+
+def missing_program(name):
+    """A smoke command that could not run because the package declares a
+    program (`meta.mainProgram`) none of its outputs has, as `nix run`
+    fails: a failure, unlike a package that declares none."""
+    return {"status": "error", "error": f"declared mainProgram {name!r} is not an executable in any output's bin"}
 
 
 def nix_smoke(store_nix, program, args):
@@ -1434,6 +1445,9 @@ def nix_selection(ctx, selection, row, prime_dirs, prime, out, cache=None):
             program = row["nix"].get("program") if selection.kind == "app" else (
                 main_program(dirs.nix, paths, row))
             result["smoke"] = nix_smoke(dirs.nix, program, selection.smoke_args())
+            declared = row.get("mainProgram") if selection.kind != "app" else None
+            if result["smoke"]["status"] == "no-program" and declared:
+                result["smoke"] = missing_program(declared)
     h.clear(base)
     return result
 
@@ -1469,7 +1483,11 @@ def nix_project(ctx, pid, compared):
         result["comparison"] = comparison_id(selection, row, "nix")
         results[selection.key] = result
     h.clear(prime_dirs.base)
-    h.clear(prime_dirs.base.parent / "k")
+    try:
+        h.clear(prime_dirs.base.parent / "k")
+    except OSError as error:
+        # Public NARs only (the key went with cold_cache): keep the results.
+        print(f"{pid}: could not remove the cold cache: {error}", file=sys.stderr, flush=True)
     return results
 
 
@@ -1478,6 +1496,14 @@ def stage_nix(ctx, ids):
         sys.exit("official Nix runs on Linux only")
     # The --ifd store mounts include this cache, which these phases replace.
     h.ifd_cache(ctx.data)
+    # Primes, cold caches and stores share one work tree per results
+    # directory, which a second `nix` stage would clear under this one.
+    ctx.results.mkdir(parents=True, exist_ok=True)
+    lock = open(ctx.results / "nix.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"another nix stage is running on {ctx.results}")
     compared = load(ctx.results / "compare.json")
     if not ctx.redo:
         ctx.done = set(current(ctx, load(ctx.results / "nix.json"), compared, "nix"))
@@ -1803,9 +1829,16 @@ def ok_seconds(run):
 
 
 def native_metrics(native, eval_seconds):
-    if not native or native.get("offline", {}).get("status") != "ok":
+    """Times of the cold run and, if it succeeded too, the warm one. A
+    shell's offline status also covers its warm run and smoke commands, so
+    a failed warm run leaves its cold time."""
+    if not native:
         return {}
-    off = native["offline"]
+    off = native.get("offline") or {}
+    if off.get("status") != "ok" and not (
+            native.get("command") != "realize" and off.get("stage") == "develop-local"
+            and (off.get("smoke") or {}).get("status") == "ok"):
+        return {}
     if native["command"] == "realize":
         runs = off.get("runs", [])
         cold = runs[0].get("seconds") if runs else None
@@ -2008,6 +2041,7 @@ def stage_report(ctx, ids, output, title, record=False):
 
 def rerun_section(ctx, ids):
     run = 'python3 -I $tool/scoreboard.py "$data" "$bin"'
+    cold = "" if ctx.nix_cold == COLD_MODES[0] else f" --nix-cold {ctx.nix_cold}"
     if not ctx.system.endswith("darwin"):
         x86 = ctx.system == "x86_64-linux"
         flags = "" if x86 else f" --system {ctx.system}"
@@ -2021,9 +2055,9 @@ def rerun_section(ctx, ids):
                 f"{run} compare{flags} --jobs 8",
                 "# --redo: realizations from another build of the tool are not kept.",
                 f"{run} native --redo{flags} --jobs 8",
-                f"{run} nix{flags} --jobs 8",
+                f"{run} nix{flags}{cold} --jobs 8",
                 f"{run} check{flags}",
-                f"{run} report{flags} --record --revision $(git rev-parse --short HEAD) --output $tool/{output}",
+                f"{run} report{flags}{cold} --record --revision $(git rev-parse --short HEAD) --output $tool/{output}",
                 "```", ""]
     only = " ".join(ids)
     flags = f"--system {ctx.system} --only {only}"
