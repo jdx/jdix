@@ -1,4 +1,4 @@
-use super::setup::{Host, MacHost, Volume, plan_for, status_for};
+use super::setup::{FSTAB_LINE, FSTAB_NOTE, Host, MacHost, Volume, plan_for, status_for};
 use super::*;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
@@ -168,6 +168,7 @@ fn mac_as(root: &Path, uid: u32, mac: MacHost) -> Host {
 fn clean_mac() -> MacHost {
     MacHost {
         container: "disk3".into(),
+        filevault: Some(false),
         ..MacHost::default()
     }
 }
@@ -227,8 +228,15 @@ impl Runner for FakeRoot {
             ),
             ("/usr/bin/tee", [path]) => fs::write(at(path), command.stdin.as_deref().unwrap()),
             ("/bin/rm", ["-rf", "--one-file-system", path]) => fs::remove_dir_all(at(path)),
-            ("/bin/rm", ["-f", path]) => fs::remove_file(at(path)),
-            ("/bin/rmdir", [path]) => fs::remove_dir(at(path)),
+            ("/bin/rm", ["-f", "-d", paths @ ..]) => paths.iter().try_for_each(|path| {
+                let path = at(path);
+                match path.symlink_metadata() {
+                    Ok(meta) if meta.is_dir() => fs::remove_dir(path),
+                    Ok(_) => fs::remove_file(path),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                }
+            }),
             _ => panic!("unexpected command {text}"),
         };
         if fail_after {
@@ -340,8 +348,7 @@ fn teardown_reverses_setup() {
         pending(&teardown),
         [
             "/bin/rm -rf --one-file-system /nix/store",
-            "/bin/rm -f /nix/.mise-pkg-store",
-            "/bin/rmdir /nix",
+            "/bin/rm -f -d /nix/.mise-pkg-store /nix",
         ]
     );
     teardown
@@ -419,7 +426,7 @@ fn plans_a_macos_setup_on_its_own_volume() {
     assert_eq!(
         commands(&plan),
         [
-            "/usr/bin/tee -a /etc/fstab <<< 'LABEL=mise-pkg-nix /nix apfs rw,nobrowse'",
+            "/usr/bin/tee -a /etc/fstab <<< $'# mise-pkg added nix to /etc/synthetic.conf\\nLABEL=mise-pkg-nix /nix apfs rw,nobrowse'",
             "/usr/bin/tee -a /etc/synthetic.conf <<< $'\\nnix'",
             "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util -t",
             "/usr/sbin/diskutil apfs addVolume disk3 'Case-sensitive APFS' mise-pkg-nix -mountpoint /nix",
@@ -510,7 +517,7 @@ fn setup_refuses_what_it_did_not_create() {
             mac(
                 root.path(),
                 MacHost {
-                    filevault: true,
+                    filevault: Some(true),
                     ..clean_mac()
                 },
             ),
@@ -536,12 +543,26 @@ fn setup_refuses_what_it_did_not_create() {
             ),
             "fstab",
         ),
-        (Host::at_root(root.path(), 0, 0, None), "regular user"),
+        (
+            // Another entry for /nix beside setup's own.
+            mac(
+                root.path(),
+                MacHost {
+                    fstab: Some(format!("{FSTAB_LINE}\nUUID=1234 /nix apfs rw\n")),
+                    ..clean_mac()
+                },
+            ),
+            "fstab",
+        ),
     ] {
         let error = plan_for(Action::Setup, &host).unwrap_err().to_string();
         assert!(error.contains(expected), "{error}");
         assert!(matches!(status_for(&host), Status::Refused(_)));
     }
+    // Root, whom only the real host's entry point refuses, so that these
+    // tests do not depend on who runs them.
+    let error = super::setup::regular_user(&Host::at_root(root.path(), 0, 0, None)).unwrap_err();
+    assert!(error.to_string().contains("regular user"), "{error}");
     // An existing /nix holding other files, which mise-pkg never takes over.
     fs::create_dir_all(root.path().join("nix/opt")).unwrap();
     let error = plan_for(Action::Setup, &linux(root.path())).unwrap_err();
@@ -614,22 +635,33 @@ fn plans_a_macos_teardown_that_keeps_other_entries() {
         uid(),
         MacHost {
             synthetic: Some("opt\tUsers/me/opt\nnix\n".into()),
-            fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
+            fstab: Some(format!("{FSTAB_NOTE}\n{FSTAB_LINE}\n")),
             volume: Some(volume),
             at_nix: Some(VOLUME.into()),
             ..clean_mac()
         },
     );
     let plan = plan_for(Action::Teardown, &host).unwrap();
+    let fstab = "/usr/bin/sed -i '' -e '/^LABEL=mise-pkg-nix \\/nix apfs rw,nobrowse$/d' \
+                 -e '/^# mise-pkg added nix to \\/etc\\/synthetic\\.conf$/d' /etc/fstab";
     assert_eq!(
         pending(&plan),
         [
             "/usr/sbin/diskutil apfs deleteVolume mise-pkg-nix",
             "/usr/bin/sed -i '' -e '/^nix[[:space:]]*$/d' /etc/synthetic.conf",
-            "/usr/bin/sed -i '' -e '/^LABEL=mise-pkg-nix \\/nix apfs rw,nobrowse$/d' /etc/fstab",
+            fstab,
         ]
     );
     assert!(plan.notes.iter().any(|note| note.contains("reboot")));
+    // A nix line that was there before setup stays.
+    let mut kept = host.clone();
+    kept.macos.as_mut().unwrap().fstab = Some(format!("{FSTAB_LINE}\n"));
+    let plan = plan_for(Action::Teardown, &kept).unwrap();
+    assert_eq!(
+        pending(&plan),
+        ["/usr/sbin/diskutil apfs deleteVolume mise-pkg-nix", fstab]
+    );
+    assert!(plan.notes.iter().any(|note| note.contains("stays")));
     // Another volume at /nix is never deleted.
     let foreign = mac_as(
         root.path(),
@@ -795,8 +827,14 @@ fn installers_refuse_a_nix_store_before_fetching() {
         };
         assert!(result.is_err(), "{store}");
     }
-    assert!(crate::gc::Registry::initialize(Path::new("/nix/var")).is_err());
-    assert!(!Path::new("/nix/var/.mise-pkg-roots-v1").exists());
+    let roots = Path::new("/nix/var/.mise-pkg-roots-v1");
+    let before = roots.symlink_metadata().ok().map(|m| (m.ino(), m.mtime()));
+    let Err(refusal) = crate::gc::Registry::initialize(Path::new("/nix/var")) else {
+        panic!("a registry at /nix/var");
+    };
+    assert!(refusal.to_string().contains("/nix"), "{refusal}");
+    let after = roots.symlink_metadata().ok().map(|m| (m.ino(), m.mtime()));
+    assert_eq!(before, after);
     let source = crate::install_source(Path::new("/nix/var"), root, b"");
     assert!(source.is_err());
 }
@@ -891,11 +929,11 @@ impl Runner for FakeMac<'_> {
                         .collect(),
                 );
             }
-            ("/usr/bin/sed", ["-i", "", "-e", _, "/etc/fstab"]) => {
+            ("/usr/bin/sed", ["-i", "", "-e", _, "-e", _, "/etc/fstab"]) => {
                 let text = mac.fstab.take().unwrap_or_default();
                 mac.fstab = Some(
                     text.lines()
-                        .filter(|line| !line.starts_with("LABEL=mise-pkg-nix "))
+                        .filter(|line| *line != FSTAB_LINE && *line != FSTAB_NOTE)
                         .map(|line| format!("{line}\n"))
                         .collect(),
                 );
@@ -1077,7 +1115,7 @@ fn filevault_only_blocks_creating_a_volume() {
         root.path(),
         uid(),
         MacHost {
-            filevault: true,
+            filevault: Some(true),
             synthetic: Some("nix\n".into()),
             fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
             volume: Some(Volume {
@@ -1095,7 +1133,7 @@ fn filevault_only_blocks_creating_a_volume() {
     let fresh = mac(
         clean.path(),
         MacHost {
-            filevault: true,
+            filevault: Some(true),
             ..clean_mac()
         },
     );
@@ -1140,4 +1178,122 @@ fn steps_after_a_pending_mount_are_pending() {
         panic!();
     };
     assert!(pending.iter().any(|step| step == "give /nix to root"));
+}
+
+#[test]
+fn a_config_file_changed_since_approval_stops_the_run() {
+    let root = tempfile::tempdir().unwrap();
+    let approved = mac(
+        root.path(),
+        MacHost {
+            fstab: Some("UUID=1 /Volumes/data apfs rw\n".into()),
+            ..clean_mac()
+        },
+    );
+    let plan = plan_for(Action::Setup, &approved).unwrap();
+    // Someone removed the final newline, so the approved append would now
+    // join the last line.
+    let mut now = approved.clone();
+    now.macos.as_mut().unwrap().fstab = Some("UUID=1 /Volumes/data apfs rw".into());
+    let mut runner = NoEffect(Vec::new());
+    let error = plan.run_with(&mut runner, || Ok(now.clone())).unwrap_err();
+    assert_eq!(error.number, 1);
+    assert!(error.reason.contains("the command is now"), "{error}");
+    assert!(runner.0.is_empty());
+}
+
+/// Runs the Linux commands, and after `after` also runs `undo`, as if
+/// someone else changed the host in between.
+struct Meddler<'a> {
+    inner: FakeRoot,
+    after: &'static str,
+    undo: &'a dyn Fn(),
+}
+
+impl Runner for Meddler<'_> {
+    fn run(&mut self, command: &RootCommand) -> io::Result<()> {
+        let result = self.inner.run(command);
+        if command.to_string().starts_with(self.after) {
+            (self.undo)();
+        }
+        result
+    }
+}
+
+#[test]
+fn an_earlier_step_undone_during_the_run_stops_it() {
+    let root = tempfile::tempdir().unwrap();
+    let host = linux(root.path());
+    let plan = plan_for(Action::Setup, &host).unwrap();
+    let nix = root.path().join("nix");
+    let undo = || fs::set_permissions(&nix, fs::Permissions::from_mode(0o777)).unwrap();
+    let mut runner = Meddler {
+        inner: FakeRoot::new(root.path()),
+        after: "/usr/bin/tee",
+        undo: &undo,
+    };
+    let error = plan.run_with(&mut runner, || Ok(host.clone())).unwrap_err();
+    assert_eq!(error.number, 5);
+    assert!(error.reason.contains("make /nix read-only"), "{error}");
+    assert!(!runner.inner.ran.iter().any(|c| c.contains("0644")));
+}
+
+#[test]
+fn teardown_removes_a_marker_whose_mode_setup_did_not_fix_yet() {
+    let root = store_root();
+    let marker = root.path().join("nix/.mise-pkg-store");
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o664)).unwrap();
+    let host = linux(root.path());
+    let plan = plan_for(Action::Teardown, &host).unwrap();
+    plan.run_with(&mut FakeRoot::new(root.path()), || Ok(host.clone()))
+        .unwrap();
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_volume_left_behind_is_a_partial_setup() {
+    let root = tempfile::tempdir().unwrap();
+    let host = mac(
+        root.path(),
+        MacHost {
+            volume: Some(Volume {
+                device: "disk3s7".into(),
+                ..Volume::default()
+            }),
+            ..clean_mac()
+        },
+    );
+    assert!(matches!(status_for(&host), Status::Partial { .. }));
+}
+
+#[test]
+fn an_unknown_filevault_state_blocks_only_creating_a_volume() {
+    let root = tempfile::tempdir().unwrap();
+    let unknown = MacHost {
+        filevault: None,
+        ..clean_mac()
+    };
+    let error = plan_for(Action::Setup, &mac(root.path(), unknown.clone())).unwrap_err();
+    assert!(error.to_string().contains("cannot tell"), "{error}");
+    let existing = MacHost {
+        fstab: Some(format!("{FSTAB_LINE}\n")),
+        volume: Some(Volume {
+            device: "disk3s7".into(),
+            ..Volume::default()
+        }),
+        ..unknown
+    };
+    assert!(plan_for(Action::Setup, &mac(root.path(), existing)).is_ok());
+}
+
+#[test]
+fn setup_refuses_a_store_it_cannot_inspect() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("nix/store");
+    fs::create_dir_all(store.join("object")).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o000)).unwrap();
+    // Unreadable for a regular user; root reads it and finds an object.
+    let error = plan_for(Action::Setup, &linux(root.path())).unwrap_err();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(error, Refusal::NotOurs { .. }), "{error:?}");
 }

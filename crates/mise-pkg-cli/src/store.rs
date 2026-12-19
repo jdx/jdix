@@ -150,7 +150,15 @@ fn print_plan(plan: &Plan, what: &str) {
 
 fn finish(action: Action) -> Result<()> {
     match action {
-        Action::Setup => report(system::status()),
+        // Setup succeeds only once the store is usable. Anything else,
+        // such as an fstab entry removed while it ran, is a failure.
+        Action::Setup => match system::status() {
+            status @ Status::Healthy => {
+                println!("{status}");
+                Ok(())
+            }
+            status => Err(format!("{status}. Run setup again to finish").into()),
+        },
         Action::Teardown => {
             // On macOS the empty /nix mount point stays until a reboot.
             if system::plan(Action::Teardown)?.is_done() {

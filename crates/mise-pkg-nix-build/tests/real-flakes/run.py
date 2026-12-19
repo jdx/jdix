@@ -1118,10 +1118,22 @@ def disk_mib(work):
     return usage
 
 
+def store_is_empty():
+    """Whether the user's /nix/store holds no objects. Never empties it."""
+    try:
+        return not any(Path("/nix/store").iterdir())
+    except OSError:
+        return None
+
+
 def realize_locked(data, binary, row, project, rev, last_modified, out, result, system, command):
     pid = row["id"]
     tag = command
+    # In the opt-in system store mode, objects go to the shared /nix/store,
+    # so the offline run finds what the online run installed.
+    system_store = "REAL_FLAKES_SYSTEM_STORE" in os.environ
     for mode in ("online", "offline"):
+        cold = store_is_empty() if system_store else True
         # Relocation needs a private prefix shorter than every store path
         # in the closure, so realize under a short root.
         work = SHORT_ROOT / f"{pid}{SUFFIX[command]}{mode[:2]}"
@@ -1141,7 +1153,7 @@ def realize_locked(data, binary, row, project, rev, last_modified, out, result, 
                 # short enough for relocated prefixes on macOS too.
                 env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
                 # The opt-in system store mode, see develop_local.rs.
-                if "REAL_FLAKES_SYSTEM_STORE" in os.environ:
+                if system_store:
                     env["REAL_FLAKES_SYSTEM_STORE"] = os.environ["REAL_FLAKES_SYSTEM_STORE"]
                 rc = run_limited([*time_command(time_file), *cmd], REALIZE_TIMEOUT, 10, stdout=so, stderr=se,
                                  env=env)
@@ -1156,6 +1168,11 @@ def realize_locked(data, binary, row, project, rev, last_modified, out, result, 
         # Peak RSS of the tool or of any builder it waited for.
         value["peak_rss_mib"] = peak
         value["disk_mib"] = disk_mib(work)
+        # Whether it started from an empty store. In system store mode the
+        # store is outside `work`, so disk_mib does not count it.
+        value["cold_store"] = cold
+        if system_store:
+            value["disk_mib"]["/nix/store"] = None
         # Build only what the comparison qualified.
         matched = row["native"].get("drv_path")
         if value.get("status") == "ok" and value.get("drv_path") != matched:

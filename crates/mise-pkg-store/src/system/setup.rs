@@ -44,7 +44,10 @@ pub const VOLUME: &str = "mise-pkg-nix";
 const SYNTHETIC: &str = "/etc/synthetic.conf";
 const FSTAB: &str = "/etc/fstab";
 /// The volume is mounted by name, so the entry survives a new UUID.
-const FSTAB_LINE: &str = "LABEL=mise-pkg-nix /nix apfs rw,nobrowse";
+pub(super) const FSTAB_LINE: &str = "LABEL=mise-pkg-nix /nix apfs rw,nobrowse";
+/// Written with [FSTAB_LINE] when setup adds `nix` to synthetic.conf, so
+/// teardown removes only a line that setup added.
+pub(super) const FSTAB_NOTE: &str = "# mise-pkg added nix to /etc/synthetic.conf";
 const APFS_UTIL: &str = "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util";
 const DISKUTIL: &str = "/usr/sbin/diskutil";
 const NEVER_INDEX: &str = "/nix/.metadata_never_index";
@@ -163,10 +166,14 @@ impl Check {
                     .is_some_and(names_nix)
                     == want
             }
+            // Removed means its note is gone too.
             Check::FstabLine(want) => {
-                mac.and_then(|m| m.fstab.as_deref())
-                    .is_some_and(has_fstab_line)
-                    == want
+                let fstab = mac.and_then(|m| m.fstab.as_deref());
+                if want {
+                    fstab.is_some_and(has_fstab_line)
+                } else {
+                    !fstab.is_some_and(|text| has_fstab_line(text) || has_fstab_note(text))
+                }
             }
             Check::VolumeExists(want) => mac.is_some_and(|m| m.volume.is_some()) == want,
             Check::VolumeAtNix => mac
@@ -293,10 +300,15 @@ impl Plan {
 
     /// Run every step that is not done, in order, with `runner`, after the
     /// user agreed to this plan. Before each step the host is inspected
-    /// again, and a step that is already done is skipped. After each one,
-    /// its result must be there. Stops at the first failure.
+    /// and planned again: a step that is already done is skipped, and the
+    /// run stops if an earlier step is undone or the step's command is no
+    /// longer the one the user agreed to, as when someone edited a config
+    /// file since. After each step, its result must be there. Stops at the
+    /// first failure.
     pub fn run(&self, runner: &mut dyn Runner) -> Result<(), StepFailed> {
-        self.run_with(runner, Host::current)
+        self.run_with(runner, || {
+            current().map_err(|refusal| io::Error::other(refusal.to_string()))
+        })
     }
 
     #[doc(hidden)]
@@ -314,9 +326,33 @@ impl Plan {
             let host = probe().map_err(|e| failed(format!("cannot inspect the host: {e}")))?;
             // Plan again to refuse anything that changed or became visible
             // since, such as another user's marker on a volume just mounted.
-            plan_for(self.action, &host).map_err(|refusal| failed(refusal.to_string()))?;
+            let fresh =
+                plan_for(self.action, &host).map_err(|refusal| failed(refusal.to_string()))?;
             if step.check.holds(&host) {
                 continue;
+            }
+            let changed = |what: String| {
+                failed(format!(
+                    "{what} since you agreed to the plan. Nothing more was run. Run the \
+                     command again to see the new plan"
+                ))
+            };
+            let Some(position) = fresh.steps.iter().position(|s| s.check == step.check) else {
+                return Err(changed(
+                    "the host changed and the step is no longer planned".into(),
+                ));
+            };
+            if let Some(undone) = fresh.steps[..position].iter().find(|s| !s.done) {
+                return Err(changed(format!(
+                    "an earlier step ({}) is undone",
+                    undone.summary
+                )));
+            }
+            if fresh.steps[position].command != step.command {
+                return Err(changed(format!(
+                    "the command is now `{}`",
+                    fresh.steps[position].command
+                )));
             }
             let ran = runner.run(&step.command);
             let host = probe().map_err(|e| failed(format!("cannot inspect the host: {e}")))?;
@@ -416,7 +452,8 @@ pub struct Host {
 pub struct MacHost {
     /// The APFS container of the boot volume, such as `disk3`.
     pub container: String,
-    pub filevault: bool,
+    /// Whether FileVault is on, or `None` if `fdesetup` gave no answer.
+    pub filevault: Option<bool>,
     pub synthetic: Option<String>,
     pub fstab: Option<String>,
     /// The [VOLUME] volume, if any.
@@ -518,20 +555,17 @@ impl MacHost {
             _ => None,
         };
         // Only a definite answer counts: an unknown state is not "off".
-        let output = Command::new("/usr/bin/fdesetup")
+        let filevault = Command::new("/usr/bin/fdesetup")
             .arg("isactive")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .output()?;
-        let filevault = match output.stdout.trim_ascii() {
-            b"true" => true,
-            b"false" => false,
-            _ => {
-                return Err(io::Error::other(
-                    "cannot tell whether FileVault is on: `fdesetup isactive` gave no answer",
-                ));
-            }
-        };
+            .output()
+            .ok()
+            .and_then(|output| match output.stdout.trim_ascii() {
+                b"true" => Some(true),
+                b"false" => Some(false),
+                _ => None,
+            });
         Ok(Self {
             container,
             filevault,
@@ -596,10 +630,24 @@ pub fn status() -> Status {
 }
 
 fn current() -> Result<Host, Refusal> {
-    Host::current().map_err(|source| Refusal::Io {
+    let host = Host::current().map_err(|source| Refusal::Io {
         path: "/".into(),
         source,
-    })
+    })?;
+    regular_user(&host)?;
+    Ok(host)
+}
+
+/// The store is for a regular user. Root would own it and every object.
+#[doc(hidden)]
+pub fn regular_user(host: &Host) -> Result<(), Refusal> {
+    if host.uid == 0 {
+        return Err(Refusal::Unsafe {
+            path: STORE.into(),
+            reason: "set it up for a regular user, not root".into(),
+        });
+    }
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -638,7 +686,10 @@ pub fn status_for(host: &Host) -> Status {
             Err(refusal) => Status::Broken(refusal),
         };
     }
-    if done == 0 {
+    // A volume left behind, as by an interrupted teardown, is part of a
+    // setup even when nothing else is.
+    let volume = host.macos.as_ref().is_some_and(|mac| mac.volume.is_some());
+    if done == 0 && !volume {
         return Status::Absent;
     }
     let reboot = host
@@ -652,12 +703,6 @@ pub fn status_for(host: &Host) -> Status {
 }
 
 fn setup(host: &Host) -> Result<Plan, Refusal> {
-    if host.uid == 0 {
-        return Err(Refusal::Unsafe {
-            path: STORE.into(),
-            reason: "set it up for a regular user, not root".into(),
-        });
-    }
     real_nix(host)?;
     // Root runs tee, chown and chmod on these, which would follow a link.
     for (path, dir) in [(STORE, true), (MARKER, false), (NEVER_INDEX, false)] {
@@ -674,22 +719,25 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
         }
     }
     // Never adopt someone else's marker or store.
-    if host.exists(MARKER) {
-        match check_marker(&host.at(MARKER), host.uid) {
-            Ok(()) => {}
-            // Our own marker with the wrong mode, which its step fixes.
-            Err(Refusal::Unsafe { .. })
-                if host.at(MARKER).symlink_metadata().is_ok_and(|meta| {
-                    meta.is_file() && (meta.uid() == host.superuser || meta.uid() == host.uid)
-                }) && fs::read_to_string(host.at(MARKER))
-                    .is_ok_and(|text| text == marker_text(host.uid)) => {}
-            Err(refusal) => return Err(refusal),
+    if !own_marker(host)? {
+        match fs::read_dir(host.at(STORE)) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Err(Refusal::NotOurs {
+                        path: STORE.into(),
+                        reason: "it already holds objects".into(),
+                    });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // An unreadable store may well be someone else's.
+            Err(e) => {
+                return Err(Refusal::NotOurs {
+                    path: STORE.into(),
+                    reason: format!("it exists and cannot be inspected: {e}"),
+                });
+            }
         }
-    } else if fs::read_dir(host.at(STORE)).is_ok_and(|mut entries| entries.next().is_some()) {
-        return Err(Refusal::NotOurs {
-            path: STORE.into(),
-            reason: "it already holds objects".into(),
-        });
     }
     let mut plan = Plan {
         action: Action::Setup,
@@ -771,15 +819,30 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
 }
 
 fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
-    // A volume that exists already is repaired, not created.
-    if mac.filevault && mac.volume.is_none() {
-        return Err(Refusal::Unsafe {
-            path: "/nix".into(),
-            reason: "FileVault is on. An unencrypted store volume would sit outside \
-                     its protection, and mise-pkg cannot yet unlock an encrypted one \
-                     at boot"
-                .into(),
-        });
+    // Only creating a volume needs FileVault to be off. A volume that
+    // exists already is repaired.
+    if mac.volume.is_none() {
+        match mac.filevault {
+            Some(false) => {}
+            Some(true) => {
+                return Err(Refusal::Unsafe {
+                    path: "/nix".into(),
+                    reason: "FileVault is on. An unencrypted store volume would sit \
+                             outside its protection, and mise-pkg cannot yet unlock an \
+                             encrypted one at boot"
+                        .into(),
+                });
+            }
+            None => {
+                return Err(Refusal::Unsafe {
+                    path: "/nix".into(),
+                    reason: "cannot tell whether FileVault is on (`fdesetup isactive` \
+                             gave no answer), so mise-pkg will not create an unencrypted \
+                             store volume"
+                        .into(),
+                });
+            }
+        }
     }
     if let Some(name) = mac.at_nix.as_deref().filter(|name| *name != VOLUME) {
         return Err(Refusal::NotOurs {
@@ -787,11 +850,7 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
             reason: format!("the volume {name} is mounted there"),
         });
     }
-    if mac
-        .fstab
-        .as_deref()
-        .is_some_and(|text| mounts_nix(text) && !has_fstab_line(text))
-    {
+    if mac.fstab.as_deref().is_some_and(other_nix_mount) {
         return Err(Refusal::NotOurs {
             path: FSTAB.into(),
             reason: "another entry mounts a volume at /nix".into(),
@@ -807,9 +866,15 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
         Some(text) if !text.is_empty() && !text.ends_with('\n') => "\nnix\n",
         _ => "nix\n",
     };
+    // A nix line that is there already is someone else's to keep.
+    let entry = if mac.synthetic.as_deref().is_some_and(names_nix) {
+        format!("{FSTAB_LINE}\n")
+    } else {
+        format!("{FSTAB_NOTE}\n{FSTAB_LINE}\n")
+    };
     let fstab = match mac.fstab.as_deref() {
-        Some(text) if !text.is_empty() && !text.ends_with('\n') => format!("\n{FSTAB_LINE}\n"),
-        _ => format!("{FSTAB_LINE}\n"),
+        Some(text) if !text.is_empty() && !text.ends_with('\n') => format!("\n{entry}"),
+        _ => entry,
     };
     let mut stitch = Step::new(
         "create the /nix mount point now instead of at the next boot",
@@ -903,12 +968,9 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
 fn teardown(host: &Host) -> Result<Plan, Refusal> {
     real_nix(host)?;
     // Teardown deletes only what setup's evidence attributes to mise-pkg:
-    // a valid marker for this user, or on macOS the fstab entry, which
-    // setup writes before anything else and teardown removes last.
-    let marked = host.exists(MARKER);
-    if marked {
-        check_marker(&host.at(MARKER), host.uid)?;
-    }
+    // this user's marker, or on macOS the fstab entry, which setup writes
+    // before anything else and teardown removes last.
+    let marked = own_marker(host)?;
     let mut plan = Plan {
         action: Action::Teardown,
         steps: Vec::new(),
@@ -944,17 +1006,25 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                 RootCommand::new(DISKUTIL, &["apfs", "deleteVolume", VOLUME]),
                 Check::VolumeExists(false),
             ));
-            if attributable && mac.synthetic.as_deref().is_some_and(names_nix) {
-                plan.steps.push(Step::new(
-                    format!("remove nix from {SYNTHETIC}"),
-                    RootCommand::new(
-                        "/usr/bin/sed",
-                        &["-i", "", "-e", "/^nix[[:space:]]*$/d", SYNTHETIC],
-                    ),
-                    Check::SyntheticNamesNix(false),
-                ));
-                plan.notes
-                    .push("The empty /nix mount point disappears at the next reboot.".into());
+            let added_nix = mac.fstab.as_deref().is_some_and(has_fstab_note);
+            if mac.synthetic.as_deref().is_some_and(names_nix) {
+                if added_nix {
+                    plan.steps.push(Step::new(
+                        format!("remove nix from {SYNTHETIC}"),
+                        RootCommand::new(
+                            "/usr/bin/sed",
+                            &["-i", "", "-e", "/^nix[[:space:]]*$/d", SYNTHETIC],
+                        ),
+                        Check::SyntheticNamesNix(false),
+                    ));
+                    plan.notes
+                        .push("The empty /nix mount point disappears at the next reboot.".into());
+                } else {
+                    plan.notes.push(format!(
+                        "{SYNTHETIC} named nix before setup added its fstab entry, so its nix \
+                         line stays. Remove it yourself if nothing else needs /nix."
+                    ));
+                }
             }
             plan.steps.push(Step::new(
                 format!("remove the {VOLUME} entry from {FSTAB}"),
@@ -965,6 +1035,8 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                         "",
                         "-e",
                         r"/^LABEL=mise-pkg-nix \/nix apfs rw,nobrowse$/d",
+                        "-e",
+                        r"/^# mise-pkg added nix to \/etc\/synthetic\.conf$/d",
                         FSTAB,
                     ],
                 ),
@@ -982,27 +1054,44 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                 // Nothing here is attributable to mise-pkg.
                 return Ok(plan);
             }
-            plan.steps.extend([
-                Step::new(
-                    "delete /nix/store and every object in it",
-                    RootCommand::new("/bin/rm", &["-rf", "--one-file-system", STORE]),
-                    Check::Absent(STORE),
-                ),
-                Step::new(
-                    "remove the marker",
-                    RootCommand::new("/bin/rm", &["-f", MARKER]),
-                    Check::Absent(MARKER),
-                ),
-                // Fails, leaving /nix, if anything else is in it.
-                Step::new(
-                    "remove /nix if empty",
-                    RootCommand::new("/bin/rmdir", &["/nix"]),
-                    Check::Absent("/nix"),
-                ),
-            ]);
+            plan.steps.extend([Step::new(
+                "delete /nix/store and every object in it",
+                RootCommand::new("/bin/rm", &["-rf", "--one-file-system", STORE]),
+                Check::Absent(STORE),
+            )]);
+            // One command, so that no retry finds /nix without the marker
+            // that attributes it. `rm -d` leaves a /nix holding anything else.
+            let mut last = Step::new(
+                "remove the marker, then /nix if nothing else is in it",
+                RootCommand::new("/bin/rm", &["-f", "-d", MARKER, "/nix"]),
+                Check::Absent("/nix"),
+            );
+            last.advice = Some("/nix holds files mise-pkg did not create, so it stays");
+            plan.steps.push(last);
         }
     }
     Ok(plan)
+}
+
+/// Whether the marker exists and says setup ran for this user. A marker
+/// whose only fault is its mode, as when setup stopped before the step that
+/// fixes it, still counts. Any other marker is refused.
+fn own_marker(host: &Host) -> Result<bool, Refusal> {
+    if !host.exists(MARKER) {
+        return Ok(false);
+    }
+    match check_marker(&host.at(MARKER), host.uid) {
+        Ok(()) => Ok(true),
+        Err(Refusal::Unsafe { .. })
+            if host.at(MARKER).symlink_metadata().is_ok_and(|meta| {
+                meta.is_file() && (meta.uid() == host.superuser || meta.uid() == host.uid)
+            }) && fs::read_to_string(host.at(MARKER))
+                .is_ok_and(|text| text == marker_text(host.uid)) =>
+        {
+            Ok(true)
+        }
+        Err(refusal) => Err(refusal),
+    }
 }
 
 /// Whether synthetic.conf creates `/nix` as an empty directory.
@@ -1031,9 +1120,13 @@ fn has_fstab_line(text: &str) -> bool {
     text.lines().any(|line| line == FSTAB_LINE)
 }
 
-/// Whether an fstab entry mounts something at `/nix`.
-fn mounts_nix(text: &str) -> bool {
+fn has_fstab_note(text: &str) -> bool {
+    text.lines().any(|line| line == FSTAB_NOTE)
+}
+
+/// Whether an fstab entry other than setup's mounts something at `/nix`.
+fn other_nix_mount(text: &str) -> bool {
     text.lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| !line.trim_start().starts_with('#') && *line != FSTAB_LINE)
         .any(|line| line.split_whitespace().nth(1) == Some("/nix"))
 }

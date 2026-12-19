@@ -124,11 +124,21 @@ owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
 
 Teardown deletes only what that entry or the marker attributes to mise-pkg:
 the `mise-pkg-nix` volume, the `nix` line in `/etc/synthetic.conf` and then
-the fstab entry, leaving other entries alone. The
-empty `/nix` mount point disappears at the next reboot. With FileVault on,
-setup refuses: an unencrypted volume would sit outside FileVault's
+the fstab entry, leaving other entries alone. Setup writes a comment beside
+its fstab entry when it adds the `nix` line, and teardown removes that line
+only if the comment is there, so a `nix` line that was there before setup
+stays. The empty `/nix` mount point disappears at the next reboot.
+
+With FileVault on, or when `fdesetup isactive` gives no answer, setup will
+not create the volume: an unencrypted volume would sit outside FileVault's
 protection, and an encrypted one needs an unlock at every boot that
-mise-pkg does not install yet.
+mise-pkg does not install yet. A volume that exists already is still
+checked and repaired.
+
+Before each step, running a plan inspects the host and plans again. It stops
+without running anything more if an earlier step was undone or the step's
+command is no longer the one shown, as when someone edited `/etc/fstab`
+since. Run the command again to review the new plan.
 
 To derive just the cache metadata key for an output, use `narinfo_path`.
 
