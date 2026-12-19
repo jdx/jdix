@@ -27,6 +27,10 @@ pub struct DevShellLayer<'a> {
     /// that numtide's devshell removes. Removing an inherited entry is not
     /// replayed, and `PATH` is then reported in [DevShellOverrides::dropped].
     pub hook_path_remove: Option<&'a str>,
+    /// Variables a recorded shell hook unset. The layer leaves out the
+    /// shell's value for them. It cannot unset a value inherited from
+    /// below, so such a name is reported in [DevShellOverrides::dropped].
+    pub hook_removed: &'a [String],
     /// For a consumer that applies the shell as data only (activation,
     /// `mise shell`, `mise env`, a command without the hook): which
     /// variables it may apply. Code-bearing ones are always left out (see
@@ -94,6 +98,13 @@ pub fn dev_shell_layer<'a>(
             dropped.push(name.to_owned());
         }
     };
+    for name in layer.hook_removed {
+        let name = canonical(name);
+        values.remove(name);
+        if inherited.keys().any(|key| same_name(key, name)) {
+            report(name, &mut dropped);
+        }
+    }
     for (&name, &value) in &values {
         if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0') {
             return Err(invalid(&format!("variable {name:?}")));
@@ -204,6 +215,7 @@ mod tests {
             hook_variables: None,
             hook_path_prepend: None,
             hook_path_remove: None,
+            hook_removed: &[],
             policy: None,
         };
         let overrides = dev_shell_layer(layer, &inherited).unwrap().variables;
@@ -219,6 +231,24 @@ mod tests {
     }
 
     #[test]
+    fn variables_the_hook_unset_are_left_out() {
+        let variables = map(&[("GONE", "setup"), ("ALSO", "setup"), ("KEPT", "1")]);
+        let removed = ["GONE".to_owned(), "ALSO".to_owned()];
+        let layer = DevShellLayer {
+            variables: &variables,
+            hook_variables: None,
+            hook_path_prepend: None,
+            hook_path_remove: None,
+            hook_removed: &removed,
+            policy: None,
+        };
+        let overrides = dev_shell_layer(layer, &os(&[("ALSO", "inherited")])).unwrap();
+        assert_eq!(overrides.variables, os(&[("KEPT", "1")]));
+        // The inherited value stays, and that is reported.
+        assert_eq!(overrides.dropped, ["ALSO"]);
+    }
+
+    #[test]
     fn hook_exports_override_and_prepend_ahead_of_the_shell() {
         let variables = map(&[("PATH", "/s/bin"), ("MODE", "setup")]);
         let hook = map(&[("MODE", "hook"), ("FROM_HOOK", "1")]);
@@ -227,6 +257,7 @@ mod tests {
             hook_variables: Some(&hook),
             hook_path_prepend: Some("/proj/bin"),
             hook_path_remove: None,
+            hook_removed: &[],
             policy: None,
         };
         let overrides = dev_shell_layer(layer, &os(&[("PATH", "/bin")]))
@@ -242,6 +273,7 @@ mod tests {
             hook_variables: None,
             hook_path_prepend: Some("/proj/bin"),
             hook_path_remove: None,
+            hook_removed: &[],
             policy: None,
         };
         let overrides = dev_shell_layer(layer, &os(&[("PATH", "/bin")]))
@@ -258,6 +290,7 @@ mod tests {
             hook_variables: None,
             hook_path_prepend: None,
             hook_path_remove: None,
+            hook_removed: &[],
             policy: None,
         };
         let mut env = os(&[("PATH", "/bin")]);
@@ -281,6 +314,7 @@ mod tests {
             hook_variables: None,
             hook_path_prepend: Some("/ds/bin"),
             hook_path_remove: Some(remove),
+            hook_removed: &[],
             policy: None,
         };
         let inherited = os(&[("PATH", "/usr/bin:/bin")]);
@@ -308,6 +342,7 @@ mod tests {
             hook_variables: Some(&hook),
             hook_path_prepend: None,
             hook_path_remove: None,
+            hook_removed: &[],
             policy: None,
         };
         let overrides = dev_shell_layer(layer, &os(&[("XDG_DATA_DIRS", "/usr/share")])).unwrap();
@@ -325,6 +360,7 @@ mod tests {
             hook_variables: None,
             hook_path_prepend: None,
             hook_path_remove: Some("/path-not-set"),
+            hook_removed: &[],
             policy: None,
         };
         let overrides = dev_shell_layer(layer, &BTreeMap::new()).unwrap();
@@ -339,6 +375,7 @@ mod tests {
             hook_variables: None,
             hook_path_prepend: prepend,
             hook_path_remove: remove,
+            hook_removed: &[],
             policy,
         };
         let inherited = os(&[("PATH", "/shared:/bin")]);
@@ -389,6 +426,7 @@ mod tests {
             hook_variables: Some(&hook),
             hook_path_prepend: None,
             hook_path_remove: None,
+            hook_removed: &[],
             policy,
         };
         let inherited = os(&[("PATH", "/bin")]);
@@ -426,6 +464,7 @@ mod tests {
                 hook_variables: None,
                 hook_path_prepend: None,
                 hook_path_remove: None,
+                hook_removed: &[],
                 policy: None,
             };
             assert!(
@@ -453,6 +492,7 @@ mod windows_tests {
             hook_variables: Some(&hook),
             hook_path_prepend: None,
             hook_path_remove: None,
+            hook_removed: &[],
             policy: None,
         };
         let overrides = dev_shell_layer(layer, &inherited).unwrap();
