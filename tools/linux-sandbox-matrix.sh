@@ -174,12 +174,14 @@ in_env() {
 first_error() {
 	local plain line
 	plain=$(sed -e 's/\x1b\[[0-9;]*m//g' "$1")
-	line=$(grep -m1 -E '^ *0: ' <<<"$plain" ||
-		grep -m1 -E 'bwrap:|Bubblewrap|sandbox|[Ee]rror' <<<"$plain" ||
+	# mise prints its context as "0: …" and the underlying cause last.
+	line=$(grep -E '^ *[0-9]+: ' <<<"$plain" | sed -E 's/^ *[0-9]+: //' | paste -sd'|' |
+		sed 's/|/: /g')
+	[[ -n $line ]] || line=$(grep -m1 -E 'bwrap:|Bubblewrap|sandbox|[Ee]rror' <<<"$plain" ||
 		tail -n1 <<<"$plain")
 	# Mask the per-run directory and collapse whitespace for the table.
-	echo "$line" | sed -e "s#$work#WORK#g" -e 's/^ *0: //' -e 's/|/\\|/g' |
-		tr -s ' \t' ' ' | cut -c1-600
+	echo "$line" | sed -e "s#$work#WORK#g" -e 's/|/\\|/g' |
+		tr -s ' \t' ' ' | cut -c1-900
 }
 
 # op ENV DIR NAME CWD EXPECT COMMAND...: run, then require EXPECT in stdout.
@@ -212,13 +214,27 @@ op() {
 	printf '%s\t%s\t%s\t%s\n' "$env" "$name" "$result" "$detail" | tee -a "$results"
 }
 
+# as_root ARGS...: run a command as root in the matrix image, with WORK
+# mounted. The docker-root row's files belong to root.
+as_root() {
+	docker run --rm -v "$work:$work" "$(container_image docker)" "$@"
+}
+
 run_env() {
 	local env=$1 dir=$work/$1
+	if [[ $env == docker-root && -d $dir ]]; then
+		as_root rm -rf "$dir"
+	fi
 	[[ ! -d $dir ]] || chmod -R u+w "$dir"
 	rm -rf "$dir"
 	mkdir -p "$dir/logs" "$dir/home" "$dir/root"
 	chmod 700 "$dir/home" "$dir/root"
 	fixture "$dir"
+	# mise refuses a store whose parents another user owns, so root's store
+	# must belong to root. The logs stay with the user running the matrix.
+	if [[ $env == docker-root ]]; then
+		as_root chown -R 0:0 "$dir/home" "$dir/root" "$dir/flake" "$dir/pkgs" "$dir/empty"
+	fi
 	local flake=$dir/flake pkgs=$dir/pkgs
 	op "$env" "$dir" a1-install-tool "$dir/empty" "jq-1.8" \
 		sh -c 'mise install nix:jq@1.8.2 && mise x nix:jq@1.8.2 -- jq --version'
