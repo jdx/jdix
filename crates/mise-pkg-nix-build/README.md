@@ -266,7 +266,7 @@ Seatbelt and Bubblewrap launches close inherited descriptors above stdin, stdout
 
 On Linux, an enabled checkout mount gets one explicitly mapped descriptor for setup. This requires Linux 5.11 or later with `close_range` permitted by the host or container policy.
 
-Every isolated build first runs the host's `true` in the host sandbox. On macOS that is the Seatbelt profile every build starts from, plus permission to run `/usr/bin/true`. A failure that `sandbox-exec` reports itself (other than a failed `execvp` of the probe) refuses the build with `sandbox-exec`'s own message and no hint. On Linux it is a Bubblewrap sandbox with the isolation every build uses (namespaces including a new user namespace, uid 1000, gid 100, the host name `localhost`, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`. A success on either platform is remembered for the rest of the process. The check happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: user namespaces disabled by a sysctl, Docker, another container runtime, or AppArmor's restriction on unprivileged user namespaces. Hints come from marker files and sysctls, not from the control that actually denied the setup, so every hint recommends the binary cache first. The Docker hint names the options that relax its profiles only as a trade-off. A builder that fails is still reported as `BuildError::Failed`.
+Every isolated build first runs the host's `true` in the host sandbox. On macOS that is the Seatbelt profile every build starts from, plus permission to run `/usr/bin/true`. A failure that `sandbox-exec` reports itself (other than a failed `execvp` of the probe) refuses the build with `sandbox-exec`'s own message and no hint. On Linux it is a Bubblewrap sandbox with the isolation every build uses (namespaces including a new user namespace, uid 1000, gid 100, the host name `localhost`, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`. A success on either platform is remembered for the rest of the process. The check happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause (see [Linux sandbox requirements](#linux-sandbox-requirements)). A builder that fails is still reported as `BuildError::Failed`.
 
 Call `check_sandbox()` ahead of time to skip builds on a host that can't run them. An error means no build can run here, so go straight to a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when the check was inconclusive: it found no Bubblewrap setup failure but never saw the probe run. That happens when the host has no `/usr/bin/true` or `/bin/true`, it couldn't execute with only the system directories mounted, those binds were refused, the probe was killed, or it couldn't be started because of a temporary resource limit (for example, running out of file descriptors or memory). Any other failure to launch Bubblewrap, such as a missing, non-executable or corrupt binary, is an error. An unverified result is not evidence that the sandbox works.
 
@@ -284,17 +284,35 @@ if let Err(error) = check_sandbox() {
 }
 ```
 
+To check a host by hand (an unverified check fails this test):
+
+```sh
+cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture
+```
+
+## Linux sandbox requirements
+
+Installing from a binary cache never starts a sandbox: substituted packages and tools, cached flake outputs, and cached flake apps run without `--sandbox` need no user namespaces and no Bubblewrap. Local builds, development shells and sandboxed apps (`LocalPackage::sandboxed_app`) run in Bubblewrap, which needs an unprivileged user namespace. mise-pkg always runs `/usr/bin/bwrap`, never a `bwrap` found on `PATH`. A setuid Bubblewrap does not help, since every sandbox asks for a user namespace explicitly.
+
+When the sandbox can't start, `SandboxError::Setup` carries Bubblewrap's own message and a `SandboxHint`. The hint comes from Bubblewrap's message where that names the cause (a namespace limit), and otherwise from this process's AppArmor label, sysctls and container markers. Those say where the process runs, not which control denied the setup.
+
+| Hint | Where | Bubblewrap says | What lets the sandbox start |
+|---|---|---|---|
+| `AppArmor` | `kernel.apparmor_restrict_unprivileged_userns = 1`. Without root, mise-pkg can't tell whether `/usr/bin/bwrap` has a profile, so the hint covers both cases. Ubuntu 24.04 and 24.10 ship none. | `loopback: Failed RTM_NEWADDR: Operation not permitted` | An AppArmor profile for `/usr/bin/bwrap` that allows `userns`. Ubuntu 25.04 and later ship one (`bwrap-userns-restrict` in the `apparmor` package), and the sandbox works there with no change. |
+| `Nested` | Inside another Bubblewrap sandbox on Ubuntu (AppArmor label `bwrap//&unpriv_bwrap` or `unprivileged_userns`) | `No permissions to create a new namespace` | Run outside that sandbox. |
+| `UserNamespacesDisabled` | A namespace limit is reached: `user.max_user_namespaces = 0`, `kernel.unprivileged_userns_clone = 0` (Debian before 11), another `user.max_*_namespaces` limit at zero or used up (such as `max_net_namespaces`), the nesting depth, or a parent sandbox's limit (`bwrap --disable-userns`) | `Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)` | For a sysctl, an administrator raises it. For a parent sandbox, run outside it, or start it without `--disable-userns`. No container option changes either. |
+| `Docker` | A Docker container with the default profiles, as root or not | `No permissions to create a new namespace` (the default seccomp profile refuses it; Bubblewrap 0.9 says `create new namespace`) | Relaxing the container: see below. |
+| `Container` | Another container runtime, such as Podman | Depends on the runtime. Rootless Podman 5.7 with its default profile: `Can't set hostname to localhost: Operation not permitted` | The runtime's options for user namespaces, mounts and `/proc`. |
+
 Docker's default seccomp and AppArmor profiles, along with its masked `/proc` paths, block the sandbox. If you accept weaker isolation between the container and its host, and user namespaces aren't disabled on the host, a container needs all three of these options:
 
 ```sh
 docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined …
 ```
 
-`--privileged` also works. Each option weakens the container's isolation from its host. To check a host by hand (an unverified check fails this test):
+`--privileged` also works. Each option weakens the container's isolation from its host.
 
-```sh
-cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture
-```
+`tools/linux-sandbox-matrix.sh` records which operations work in each of these environments, with the error each failure prints, by running a mise build with mise-pkg on a fixture flake.
 
 ## Inspect external flake sources offline
 
