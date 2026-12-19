@@ -60,7 +60,7 @@ impl SourceSnapshot {
     /// already enforced the large archive byte limit and hashed these bytes.
     pub fn index(&self) -> io::Result<LargeSource<'_>> {
         VerifiedSource::index(&self.nar, self.digest, MAX_LINK_BYTES, RootPolicy::Output)
-            .map(LargeSource)
+            .map(LargeSource::untraced)
     }
 }
 

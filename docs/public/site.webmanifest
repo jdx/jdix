@@ -1,0 +1,16 @@
+{
+  "name": "jdix",
+  "short_name": "jdix",
+  "description": "A ground-up, clean-room MIT reimplementation of Nix in Rust — evaluator, store, and builder. No daemon, no /nix, no Nix required.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f131a",
+  "theme_color": "#58b4ff",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

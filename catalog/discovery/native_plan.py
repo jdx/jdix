@@ -12,7 +12,7 @@ from catalog.discovery.capture import decode, digest, read
 from catalog.discovery.discover import STORE, require
 from catalog.discovery.release import BASE, RELEASE
 from catalog.discovery.native_worker import BUDGET, costs
-from catalog.r2 import review_digest
+from catalog.r2 import approval_digest
 
 
 def fetch(run_id, destination):
@@ -50,7 +50,7 @@ def prepare(root, output, page, *, all_rows=False, retry_job=""):
     if selected == set():
         require(not retry_job, "no candidates selected for retry")
         return []
-    approval = review_digest(rows.REVIEW)
+    approval = approval_digest(rows.REVIEW)
     require(result["approval_sha256"] == approval, "discovery approval baseline has changed")
     workspace = root / "workspace"
     release = result["source"]["release"].removeprefix(BASE)

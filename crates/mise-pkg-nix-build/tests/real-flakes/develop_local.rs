@@ -6,7 +6,9 @@
 //! builds add.
 use super::realize::{CACHE, Mirror, plan_json, private_dir};
 use super::{DirCache, git_snapshot, installable, offline, smoke_command, tail};
-use mise_pkg_nix_build::{BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches};
+use mise_pkg_nix_build::{
+    BuildDirs, BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches, PlanOptions,
+};
 use mise_pkg_store::Client;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -22,11 +24,25 @@ fn run(plan: &DevShellPlan, _work: &Path) -> Result<std::process::Output, BuildE
 }
 
 /// macOS runs a command name from the shell's PATH in a relocated copy of
-/// the inputs. `sh` is stdenv's Bash, on PATH in every stdenv shell.
+/// the inputs, or in place in the system store. `sh` is stdenv's Bash, on
+/// PATH in every stdenv shell.
 #[cfg(target_os = "macos")]
 fn run(plan: &DevShellPlan, work: &Path) -> Result<std::process::Output, BuildError> {
     let scratch = private_dir(&work.join("x"))?;
-    plan.run_relocated_trusted(&scratch, &smoke_command("sh", &["sh", "-c", "echo dev-shell-ok"]))
+    let argv = smoke_command("sh", &["sh", "-c", "echo dev-shell-ok"]);
+    if system_store() {
+        plan.run_in_system_store_trusted(&scratch, &argv)
+    } else {
+        plan.run_relocated_trusted(&scratch, &argv)
+    }
+}
+
+/// With `REAL_FLAKES_SYSTEM_STORE` set, the store is the user's
+/// `/nix/store` (`mise-pkg store system setup`) instead of a private
+/// directory under the work directory, and nothing is relocated. Empty it
+/// before a cold run.
+fn system_store() -> bool {
+    std::env::var_os("REAL_FLAKES_SYSTEM_STORE").is_some_and(|s| !s.is_empty())
 }
 
 /// The smoke result, with its `seconds`: `nix develop --command` times the
@@ -104,7 +120,9 @@ pub fn develop(args: &[String]) -> Value {
     let dir = |name: &str| private_dir(&work.join(name));
 
     let start = Instant::now();
-    let before = match dir("s0").map_err(BuildError::from).and_then(|store| {
+    let before = if system_store() {
+        json!({"status": "skipped"})
+    } else { match dir("s0").map_err(BuildError::from).and_then(|store| {
         root.dev_shell_recorded(&closure, &client, &store, |key| {
             mirror.get("cache", key, &format!("{CACHE}{key}"))
         })
@@ -115,14 +133,21 @@ pub fn develop(args: &[String]) -> Value {
             "error": err.to_string(),
             "seconds": start.elapsed().as_secs_f64(),
         }),
-    };
+    } };
 
-    let (store, builds) = match (dir("s"), dir("b")) {
+    let store = if system_store() {
+        Ok(std::path::PathBuf::from("/nix/store"))
+    } else {
+        dir("s")
+    };
+    let (store, builds) = match (store, dir("b")) {
         (Ok(store), Ok(builds)) => (store, builds),
         (Err(err), _) | (_, Err(err)) => return super::error_json("directories", &err),
     };
+    let dirs = BuildDirs::new(&store, &builds);
+    let options = PlanOptions::new().with_fetches(&fetches);
     let start = Instant::now();
-    let planned = match root.plan_dev_shell_recorded_with_fetches(&closure, &client, (&store, &builds), &fetches, |key| {
+    let planned = match root.plan_dev_shell_recorded(&closure, &client, dirs, options, |key| {
         mirror.get("cache", key, &format!("{CACHE}{key}"))
     }) {
         Ok(planned) => planned,
@@ -158,7 +183,7 @@ pub fn develop(args: &[String]) -> Value {
     let cold_smoke = smoke_shell(&shell, work);
     let start = Instant::now();
     let warm = receipt
-        .restore_dev_shell_with_fetches(&root, &closure, &client, (&store, &builds), &fetches)
+        .restore_dev_shell(&root, &closure, &client, dirs, options)
         .map(|shell| (start.elapsed().as_secs_f64(), smoke_shell(&shell, work)));
     let warm = match warm {
         Ok((seconds, smoke)) => json!({"status": "ok", "seconds": seconds, "smoke": smoke}),
@@ -177,6 +202,7 @@ pub fn develop(args: &[String]) -> Value {
         // The shell hook never runs here; this only records that one exists.
         "hook": shell.shell_hook().is_some(),
         "warm": warm,
+        "system_store": system_store(),
         "mirror_requests": mirror.requests,
         "mirror_downloads": mirror.downloads,
     })

@@ -321,8 +321,8 @@ def body(report, before, after):
     verification = ", ".join(f"[{run}]({repo}/actions/runs/{run})" for run in report["verification_runs"])
     lines = [
         f"Adds **{len(report['added'])} tools** on Linux x64 and Apple Silicon. "
-        f"The [current rows](https://nix.jdx.dev/rows/{before}.json) ({report['approved_rows']}) stay unchanged in the "
-        f"[proposed rows](https://nix.jdx.dev/rows/{after}.json) ({report['proposed_rows']}).",
+        f"The [current rows](https://nix.jdx.dev/rows/roots/{before}.json) ({report['approved_rows']}) stay unchanged in the "
+        f"[proposed rows](https://nix.jdx.dev/rows/roots/{after}.json) ({report['proposed_rows']}).",
         "",
         f"Selected from verification runs {verification}. Each tool passed the hosted install check on both "
         "platforms. Those receipts are unauthenticated and only chose the candidates.",

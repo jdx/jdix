@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   fuzz:
-    if: github.repository == 'jdx/mise-pkg'
+    if: github.repository == 'jdx/jdix'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:

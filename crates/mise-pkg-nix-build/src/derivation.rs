@@ -128,11 +128,17 @@ impl Derivation {
     }
 
     fn validate(&self, name: &str) -> Result<(), BuildError> {
-        self.validate_build(name, false)
+        self.validate_build(name, Purpose::Build)
     }
 
     fn validate_store_build(&self, name: &str) -> Result<(), BuildError> {
-        self.validate_build(name, true)
+        self.validate_build(name, Purpose::StoreBuild)
+    }
+
+    /// A development shell's root, whose environment a command runs in but
+    /// whose outputs are never built.
+    fn validate_dev_root(&self, name: &str) -> Result<(), BuildError> {
+        self.validate_build(name, Purpose::DevRoot)
     }
 
     fn output_checks(
@@ -145,7 +151,7 @@ impl Derivation {
         }
     }
 
-    fn validate_build(&self, name: &str, audits_legacy_denylists: bool) -> Result<(), BuildError> {
+    fn validate_build(&self, name: &str, purpose: Purpose) -> Result<(), BuildError> {
         check_name(name)?;
         if !name.ends_with(".drv") || self.version != 4 {
             return Err(Unsupported("expected v4 .drv".into()));
@@ -205,7 +211,9 @@ impl Derivation {
                 | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
-                "disallowedReferences" | "disallowedRequisites" if audits_legacy_denylists => {}
+                "disallowedReferences" | "disallowedRequisites" if purpose != Purpose::Build => {}
+                // These only constrain outputs, which a shell never builds.
+                "allowedReferences" | "allowedRequisites" if purpose == Purpose::DevRoot => {}
                 // Ordinary Darwin stdenv declares these system files even for
                 // a pure build. No additional host paths or profiles.
                 "__impureHostDeps"
@@ -215,7 +223,7 @@ impl Derivation {
                 // service on Darwin. Store-path builds, which audit the
                 // legacy lists too, grant that one rule.
                 "__sandboxProfile"
-                    if audits_legacy_denylists
+                    if purpose == Purpose::StoreBuild
                         && self.system.ends_with("-darwin")
                         && configd_profile(value) => {}
                 "requiredSystemFeatures"
@@ -251,7 +259,7 @@ impl Derivation {
                 return Err(Invalid(format!("{name} does not match its output path")));
             }
         }
-        if audits_legacy_denylists {
+        if purpose == Purpose::StoreBuild {
             self.output_checks(&outputs)?;
         }
         Ok(())
@@ -294,10 +302,16 @@ impl Derivation {
             .ok_or_else(|| Unsupported("expected one output named out".into()))
     }
 
-    /// Relocated builds and macOS development commands do not stage
-    /// attribute files, and build only the single output `out`.
+    /// Relocated builds do not stage attribute files, and build only the
+    /// single output `out`.
     fn validate_without_build_files(&self, name: &str) -> Result<&str, BuildError> {
         self.validate(name)?;
+        self.without_build_files()
+    }
+
+    /// The single output `out`, for a derivation whose attribute files are
+    /// never staged: relocated builds and macOS development commands.
+    fn without_build_files(&self) -> Result<&str, BuildError> {
         let out = self.single_out()?;
         if self.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
             return Err(Unsupported("passAsFile".into()));
@@ -506,8 +520,10 @@ impl BuildPlan {
     /// Prepare a native, single-output plan from official v4 derivation JSON.
     /// The store must be an existing canonical private directory. Bind exactly
     /// the direct inputs, in any order. No builder runs during preparation.
-    /// Prefixes and staged paths must use ASCII letters, digits, slash, dot,
-    /// underscore, plus and hyphen to allow literal substitution in scripts.
+    /// Prefixes and staged paths must be canonical and use only letters and
+    /// digits in any script, common combining accents, slash, dot,
+    /// underscore, plus and hyphen, none of them special in shell text, to
+    /// allow literal substitution in scripts.
     pub fn from_json(
         json: &[u8],
         store: &Path,
@@ -596,6 +612,19 @@ impl BuildPlan {
             inputs,
         })
     }
+}
+
+/// What a derivation is validated for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// A build in the Linux program sandbox, which does not audit the
+    /// legacy reference lists.
+    Build,
+    /// A store-path build, which audits `disallowedReferences` and
+    /// `disallowedRequisites` and may grant the configd profile.
+    StoreBuild,
+    /// A development shell's root, which is never built.
+    DevRoot,
 }
 
 /// A system file that ordinary Darwin stdenv declares in `__impureHostDeps`

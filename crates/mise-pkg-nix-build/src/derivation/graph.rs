@@ -177,7 +177,8 @@ impl BuildGraph {
         // Fixed outputs with the same name and hash have the same store path,
         // whatever their URLs. Realize each path once and let the other
         // derivations alias that node. Prefer a supported fetcher whose
-        // mirrors list, if any, is bound, then any supported fetcher.
+        // mirrors list, if any, is bound, other than a fallback, then any
+        // supported fetcher.
         let mut by_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, recipe) in &drvs {
             if let Recipe::Fixed(fixed) = recipe {
@@ -197,9 +198,11 @@ impl BuildGraph {
                 matches!(&drvs[name], Recipe::Fixed(f)
                     if f.mirrors().is_none_or(|m| inputs.bindings.contains_key(&m)))
             };
+            let fallback = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.fallback());
             let canonical = names
                 .iter()
                 .find(|n| preferred.contains(*n))
+                .or_else(|| names.iter().find(|n| ready(n) && !fallback(n)))
                 .or_else(|| names.iter().find(|n| ready(n)))
                 .or_else(|| names.iter().find(|n| bound(n)))
                 .unwrap_or(&names[0])

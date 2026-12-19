@@ -221,7 +221,7 @@ impl<'a> Eval<'a> {
                     nar_hash: hash.or(pinned),
                 };
                 let (tree, modified) = self.locked_fetch(request, "source")?;
-                let (source, _) = self.archive(tree)?;
+                let source = self.archive_source(tree)?;
                 let mut info = crate::verified::revision_fields(&rev, source.nar_hash());
                 info.extend(crate::verified::modified_fields(modified));
                 self.source_info(tree, &info)?
@@ -370,7 +370,7 @@ impl<'a> Eval<'a> {
                     nar_hash: hash,
                 };
                 let (tree, modified) = self.locked_fetch(request, "source")?;
-                let (source, _) = self.archive(tree)?;
+                let source = self.archive_source(tree)?;
                 let mut info = crate::verified::revision_fields(&rev, source.nar_hash());
                 info.push(("submodules", Meta::Bool(false)));
                 info.extend(crate::verified::modified_fields(modified));

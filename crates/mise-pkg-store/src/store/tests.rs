@@ -8,6 +8,7 @@ use std::os::unix::fs::symlink;
 use std::sync::Barrier;
 
 mod compression;
+mod fingerprint;
 
 const NAME: &str = "00000000000000000000000000000000-example";
 const ROOT: &str = "/nix/store/00000000000000000000000000000000-example";
@@ -1200,4 +1201,21 @@ fn stacked_and_remote_filesystems_sync_each_node() {
     for magic in [0x794C_7630, 0x6573_5546, 0x6969, 0x2FC1_2FC1, 0xFE53_4D42] {
         assert!(!super::records_own_errors(magic), "{magic:#x}");
     }
+}
+
+#[test]
+fn a_refused_store_keeps_its_stages_and_is_never_created() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let refuse = || Err(io::Error::other("refused"));
+    assert!(super::locked_existing(&store, || Ok(())).is_err());
+    assert!(!store.exists());
+    private_dir(&store).unwrap();
+    let stage = store.join(format!("{STAGE_PREFIX}{}", "x".repeat(32)));
+    fs::create_dir(&stage).unwrap();
+    let error = super::locked_existing(&store, refuse).err().unwrap();
+    assert_eq!(error.to_string(), "refused");
+    assert!(stage.exists());
+    drop(super::locked_existing(&store, || Ok(())).unwrap());
+    assert!(!stage.exists());
 }

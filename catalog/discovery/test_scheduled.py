@@ -158,7 +158,7 @@ class Checkpoints(unittest.TestCase):
         self.item.update(size_in_bytes=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
 
         def download(command, *, stdout, check):
-            self.assertEqual(command[-1], "repos/jdx/mise-pkg/actions/artifacts/4/zip")
+            self.assertEqual(command[-1], "repos/jdx/jdix/actions/artifacts/4/zip")
             stdout.write(data)
 
         with patch.object(scheduled, "api", side_effect=self.responses() * 2):
