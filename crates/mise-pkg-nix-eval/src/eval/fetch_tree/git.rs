@@ -117,7 +117,7 @@ impl<'a> Eval<'a> {
             }
         };
         self.check_git_tree(tree, export_ignore, request.submodules)?;
-        let (source, _) = self.archive(tree)?;
+        let source = self.archive_source(tree)?;
         let mut info = crate::verified::revision_fields(&rev, source.nar_hash());
         info.push(("submodules", Meta::Bool(request.submodules)));
         info.extend(crate::verified::modified_fields(modified));
@@ -175,7 +175,7 @@ impl<'a> Eval<'a> {
         export_ignore: bool,
         submodules: bool,
     ) -> Result<()> {
-        let (source, _) = self.archive(tree)?;
+        let source = self.archive_source(tree)?;
         for (path, entry) in source.entries() {
             self.charge(64 + path.len())?;
             if submodules && path == b".gitmodules" {

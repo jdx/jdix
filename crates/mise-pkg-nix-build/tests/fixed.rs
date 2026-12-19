@@ -1084,6 +1084,120 @@ fn zig_flake_downloads_try_each_bound_mirror() {
     }
 }
 
+const PYPI_SCRIPT: &str = "/nix/store/6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh";
+const PYPI_FILE: &str = "pynixutil-0.5.0.tar.gz";
+const PYPI_URL: &str =
+    "https://files.pythonhosted.org/packages/source/p/pynixutil/pynixutil-0.5.0.tar.gz";
+
+/// A PyPI download as nix-community/poetry2nix's `fetchFromPypi` writes it,
+/// with a synthetic hash.
+fn pypi(hash: FixedHash) -> (Value, String) {
+    let (mut doc, _) = unstructured(&[], hash);
+    let node = doc["derivations"][HELLO_DRV].as_object_mut().unwrap();
+    node["name"] = json!(PYPI_FILE);
+    node["args"] = json!(["-e", PYPI_SCRIPT]);
+    node["inputs"]["srcs"] = json!([&PYPI_SCRIPT[11..]]);
+    node["env"] = json!({
+        "builder": node["builder"].clone(),
+        "curlOpts": "",
+        "file": PYPI_FILE,
+        "impureEnvVars": "http_proxy https_proxy NIX_SSL_CERT_FILE NIX_CURL_FLAGS",
+        "isWheel": "",
+        "name": PYPI_FILE,
+        "outputHashMode": "flat",
+        "pname": "pynixutil",
+        "predictedURL": PYPI_URL,
+        "preferLocalBuild": "1",
+        "version": "0.5.0",
+    });
+    let path = pin(&mut doc, HELLO_DRV, hash);
+    doc["derivations"][HELLO_DRV]
+        .as_object_mut()
+        .unwrap()
+        .remove("structuredAttrs");
+    (doc, path)
+}
+
+#[test]
+fn poetry2nix_pypi_downloads_use_only_the_predicted_url() {
+    let data = b"synthetic sdist";
+    let hash = FixedHash::Flat(sha256(data));
+    let (doc, path) = pypi(hash);
+    let s = scratch();
+    let server = Server::new(&[(PYPI_URL, data)]);
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(server.requests(), [PYPI_URL]);
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
+    // Other bytes fail closed. PyPI's JSON API is never asked instead.
+    let s = scratch();
+    let server = Server::new(&[(PYPI_URL, b"tampered")]);
+    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("mismatch")),
+        "{error}"
+    );
+    assert_eq!(server.requests(), [PYPI_URL]);
+    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+
+    // Only the reviewed script, run directly, and only a plain flat
+    // download without curl options.
+    let never = |_: &str| -> io::Result<&'static [u8]> { panic!("no request expected") };
+    let edits: [fn(&mut Value); 7] = [
+        |node| {
+            node["args"][1] =
+                json!("/nix/store/00000000000000000000000000000000-fetch-from-pypi.sh");
+            node["inputs"]["srcs"][0] =
+                json!("00000000000000000000000000000000-fetch-from-pypi.sh");
+        },
+        |node| node["args"] = json!(["-e", STDENV_WRAPPER, PYPI_SCRIPT]),
+        |node| node["env"]["curlOpts"] = json!("--insecure"),
+        |node| node["env"]["predictedURL"] = json!(PYPI_URL.replace("https", "http")),
+        |node| node["env"]["predictedURL"] = json!(format!("{PYPI_URL} https://a.invalid/x")),
+        |node| node["env"]["passAsFile"] = json!("predictedURL"),
+        |node| node["env"]["outputHashMode"] = json!("recursive"),
+    ];
+    let mut cases: Vec<Value> = edits
+        .iter()
+        .map(|edit| {
+            let mut doc = pypi(hash).0;
+            edit(&mut doc["derivations"][HELLO_DRV]);
+            doc
+        })
+        .collect();
+    cases.push(pypi(FixedHash::Nar(sha256(data))).0);
+    for doc in cases {
+        let s = scratch();
+        let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .and_then(|plan| {
+                plan.execute_trusted_with_fetcher(
+                    &mut BuildCache::default(),
+                    &mut Fetcher::new(never),
+                )
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains(HELLO_DRV)),
+            "{error}"
+        );
+    }
+}
+
 /// A binary cache signed with a test key, serving uncompressed NARs.
 struct Cache {
     client: Client,

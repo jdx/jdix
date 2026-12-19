@@ -182,7 +182,10 @@ impl<'a> Eval<'a> {
         pin: Option<TreePin<'_>>,
         metadata: &[(&'static str, Meta)],
     ) -> Result<BTreeMap<FieldName<'a>, Id>> {
-        let (_, store_path) = self.archive(tree)?;
+        // The overlay is built for every node before evaluation. Defer
+        // recording a traced tree's identity until code forces a field.
+        let (source, store_path) = self.archive_unobserved(tree)?;
+        let traced = source.is_traced();
         self.charge(1024 + 2 * store_path.len() + dir.len())?;
         let context = |path: &str| {
             Context::from([(
@@ -194,15 +197,30 @@ impl<'a> Eval<'a> {
                 },
             )])
         };
-        let source_path = self.push(Thunk::Done(contextual(
-            store_path.into(),
-            context(store_path),
-        )));
+        // The store path and narHash depend on every node. Git metadata
+        // depends on the caller's revision, not on the bytes.
+        let observed = |eval: &mut Self, value: Head<'a>, metadata: bool| {
+            let value = eval.push(Thunk::Done(value));
+            if traced {
+                eval.push(Thunk::Observed {
+                    tree,
+                    value,
+                    metadata,
+                })
+            } else {
+                value
+            }
+        };
+        let source_path = observed(
+            self,
+            contextual(store_path.into(), context(store_path)),
+            false,
+        );
         let out_path = if dir.is_empty() {
             source_path
         } else {
             let path = format!("{store_path}/{}", dir);
-            self.push(Thunk::Done(contextual(path.into(), context(store_path))))
+            observed(self, contextual(path.into(), context(store_path)), false)
         };
         let mut info = BTreeMap::from([(FieldName::from("outPath"), source_path)]);
         for (key, value) in metadata {
@@ -214,7 +232,10 @@ impl<'a> Eval<'a> {
                     Head::String(text.as_str().into())
                 }
             };
-            info.insert(FieldName::from(*key), self.push(Thunk::Done(value)));
+            info.insert(
+                FieldName::from(*key),
+                observed(self, value, *key != "narHash"),
+            );
         }
         let source_info: Fields<'a> = info.clone().into_iter().collect();
         let source_info = self.push(Thunk::Done(Head::Set(Rc::new(source_info))));
@@ -374,7 +395,7 @@ impl<'a> Eval<'a> {
             }
             // Repeat the filter's decisions. Only a directory's descendants
             // are ever offered, and a regular root needs none.
-            let (archive, _) = self.archive(copy.tree)?;
+            let archive = self.archive_source(copy.tree)?;
             let (copied, nar) = archive
                 .filtered_path(&copy.path, &name, |child, _, _| {
                     Ok(copy.kept.contains(child))
@@ -444,7 +465,7 @@ impl<'a> Eval<'a> {
 
     // Serialize a copy of `relative` in `tree`, metered by the budget.
     fn copied_nar(&mut self, tree: TreeId, relative: &str) -> Result<Option<Vec<u8>>> {
-        let (archive, _) = self.archive(tree)?;
+        let archive = self.archive_source(tree)?;
         archive
             .copied_nar_metered(relative, |bytes| {
                 self.charge(bytes + 32)

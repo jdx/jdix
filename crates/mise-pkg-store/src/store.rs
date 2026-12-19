@@ -13,6 +13,7 @@ use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+mod fingerprint;
 mod nar;
 mod owner;
 mod replay;
@@ -127,6 +128,25 @@ fn install_recursive_nar(
     Ok(InstalledSource { path, nar_hash })
 }
 
+/// Make the next reuse of every object in a verbatim `store` hash its
+/// contents in full, as on the first reuse after installation.
+///
+/// [Client::install_verbatim] and the other verbatim installs hash an
+/// existing object in full once, then record its file metadata in the
+/// store's private state directory, `.mise-pkg-state-<store name>` beside
+/// the store. Later installs
+/// reuse it by that metadata alone while nothing about it changed, change
+/// times included, and hash it in full otherwise. This removes those
+/// records. Use it to check for corruption the metadata cannot show, such
+/// as bit rot on the device.
+///
+/// It waits for the installs into `store` that are running, so that none
+/// records a fingerprint after it returns. Do not call it from an install's
+/// callback: that install waits for the callback.
+pub fn forget_verbatim_fingerprints(store: &Path) -> io::Result<()> {
+    fingerprint::forget_all(store)
+}
+
 /// Publish a local object, such as a build output, verbatim at
 /// `<store>/<name>` from its uncompressed NAR, which must hash to
 /// `(nar_size, nar_hash)`. An existing object must match the same hash.
@@ -210,6 +230,13 @@ impl Client {
     /// mounted read-only at `/nix/store` in a sandbox. The store layouts
     /// differ, so never share a directory with [Self::install]. An object in
     /// the other layout fails verification.
+    ///
+    /// An existing object is hashed in full on its first reuse, which then
+    /// records its file metadata in the store's private state directory,
+    /// `.mise-pkg-state-<store name>` beside the store, never in the store
+    /// itself. Later reuses skip the hash
+    /// while that metadata, change times included, is unchanged. See
+    /// [forget_verbatim_fingerprints].
     pub fn install_verbatim<R: Read>(
         &self,
         root: &str,
@@ -740,6 +767,12 @@ fn install_archive<R: Read>(
         .ok_or_else(|| invalid("invalid store name"))?;
     let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
     match path.symlink_metadata() {
+        // Prefixes never link a verbatim object, so its fingerprint covers
+        // every link to its files.
+        Ok(_) if links.verbatim => {
+            return fingerprint::verify(links.store, path, (nar_size, nar_hash), || verify(path))
+                .map(|()| Publication::Reused);
+        }
         Ok(_) => {
             return verify(path)
                 .map(|()| Publication::Reused)
