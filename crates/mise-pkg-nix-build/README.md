@@ -462,7 +462,7 @@ The extracted objects alone lack their signed reference lists. To install the sa
 
 ```rust
 let client = Client::default();
-if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
+if let Some((first, mut receipt)) = ClosurePlan::substitute_recorded(
     &closure, "bin", &client, &store, &prefix, &prefix, cache_get,
 )? {
     // The same evaluated selection and store, with a fresh empty prefix.
