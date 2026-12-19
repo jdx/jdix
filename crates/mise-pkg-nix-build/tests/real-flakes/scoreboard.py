@@ -1296,7 +1296,7 @@ NOISE = [
     (re.compile(r"sha256-[A-Za-z0-9+/=]{20,}"), "<hash>"),
     (re.compile(r"\b[0-9a-f]{40,64}\b"), "<hash>"),
     (re.compile(r"\b[0-9a-z]{32}\b"), "<hash>"),
-    (re.compile(r"/home/[^\s'\"`:]+|/tmp/[^\s'\"`:]+"), "<path>"),
+    (re.compile(r"(?:/home|/Users|/tmp|/private)/[^\s'\"`:]+"), "<path>"),
     (re.compile(r"\x1b\[[0-9;]*m"), ""),
     (re.compile(r"\b\d+(\.\d+)?\b"), "N"),
 ]
@@ -1719,8 +1719,13 @@ def regressions(ctx, compared, ids):
     return rows, problems
 
 
+HOME_DIR = re.compile(r"(?:/home|/Users)/[^/\s'\"`:]+")
+
+
 def one_line(text):
-    return " ".join((text or "").split())
+    """One line, with any home directory written as `~` so a committed
+    report names no account."""
+    return HOME_DIR.sub("~", " ".join((text or "").split()))
 
 
 def md(text):
