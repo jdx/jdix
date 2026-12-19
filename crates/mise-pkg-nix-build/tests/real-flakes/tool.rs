@@ -13,13 +13,11 @@
 //! and runs one command in it. Each takes the system to evaluate for, such
 //! as `aarch64-darwin`.
 use mise_pkg_nix_build::{
-    BuildError, ClosureProfile, DerivationImports, FetchedSources, Installable, LocalFlake,
-    LockedFetchPolicy, LockedFetcher, LockedFetches, Request, ResolvedInstallable, SourceCache,
+    BuildError, ClosureProfile, Installable, LocalFlake, LockedFetchPolicy, LockedFetcher,
+    LockedFetches, Request, SourceCache,
 };
-use mise_pkg_store::Client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -28,6 +26,8 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
 mod develop;
+#[cfg(target_os = "linux")]
+mod ifd;
 mod realize;
 
 /// Verified input NARs, keyed by the SHA-256 of the SRI string.
@@ -299,9 +299,11 @@ fn eval(args: &[String]) -> Value {
         }
     };
     let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut imports = Value::Null;
     let resolved = match std::env::var_os("REAL_FLAKES_IFD") {
-        Some(work) => resolve_with_imports(
+        #[cfg(target_os = "linux")]
+        Some(work) => ifd::resolve(
             &root,
             &inputs,
             system,
@@ -310,6 +312,9 @@ fn eval(args: &[String]) -> Value {
             (Path::new(&work), online),
             &mut imports,
         ),
+        // `DerivationImports` builds in Bubblewrap, on Linux only.
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => return error_json("eval", &"import from derivation needs Linux"),
         None => root.resolve_installable_with_fetches(
             &inputs,
             system,
@@ -359,67 +364,6 @@ fn eval(args: &[String]) -> Value {
 
 /// Resolve with import from derivation, as Nix does by default, then
 /// resolve again offline from the receipts in the same directories.
-fn resolve_with_imports<F, R>(
-    root: &LocalFlake,
-    inputs: &FetchedSources,
-    system: &str,
-    selected: Installable<'_>,
-    fetches: &LockedFetches<'_, F>,
-    (work, online): (&Path, bool),
-    report: &mut Value,
-) -> Result<ResolvedInstallable, BuildError>
-where
-    F: FnMut(&Request<'_>) -> io::Result<R> + Send,
-    R: Read,
-{
-    let mirror = std::env::var_os("REAL_FLAKES_MIRROR").expect("REAL_FLAKES_MIRROR");
-    let mirror = RefCell::new(realize::Mirror::new(mirror.into(), online));
-    let client = Client::default();
-    let store = realize::private_dir(&work.join("s"))?;
-    let builds = realize::private_dir(&work.join("b"))?;
-    let directories = (store.as_path(), builds.as_path());
-    let start = Instant::now();
-    let mut imports = DerivationImports::realize(
-        &client,
-        directories,
-        |key| {
-            let url = format!("{}{key}", realize::CACHE);
-            mirror.borrow_mut().get("cache", key, &url)
-        },
-        |url| mirror.borrow_mut().get("upstream", url, url),
-    )
-    .with_fetches(fetches);
-    let resolved =
-        root.resolve_with_derivation_imports(inputs, system, selected, &mut imports);
-    let receipts = imports.into_receipts();
-    *report = json!({
-        "realize_ms": start.elapsed().as_millis(),
-        "outputs": receipts.iter().map(|r| json!({
-            "drv": r.drv_path(),
-            "output": r.output(),
-            "store_path": r.store_path(),
-            "built": r.built().iter().map(|b| &b.drv).collect::<BTreeSet<_>>(),
-            "fetched": r.fetched().len(),
-        })).collect::<Vec<_>>(),
-    });
-    let resolved = resolved?;
-    if receipts.is_empty() {
-        return Ok(resolved);
-    }
-    // Offline: no cache request, download or builder, only the receipts.
-    let start = Instant::now();
-    let mut replay =
-        DerivationImports::replay(&client, directories, &receipts).with_fetches(fetches);
-    report["replay"] =
-        match root.resolve_with_derivation_imports(inputs, system, selected, &mut replay) {
-            Ok(again) if again.closure.to_json() == resolved.closure.to_json() => json!("ok"),
-            Ok(again) => json!(format!("replay selected {}", again.closure.drv_path)),
-            Err(err) => json!(err.to_string()),
-        };
-    report["replay_ms"] = json!(start.elapsed().as_millis());
-    Ok(resolved)
-}
-
 fn fetch(args: &[String]) -> Value {
     let [cache, git @ ..] = args else {
         panic!("fetch <cache> <project> <tracked> <rev> <lastModified>")

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-pub(crate) const CACHE: &str = "https://cache.nixos.org/";
+const CACHE: &str = "https://cache.nixos.org/";
 
 pub(crate) struct Mirror {
     pub(crate) dir: PathBuf,
@@ -26,15 +26,6 @@ pub(crate) struct Mirror {
 }
 
 impl Mirror {
-    pub(crate) fn new(dir: PathBuf, online: bool) -> Self {
-        Self {
-            dir,
-            online,
-            requests: 0,
-            downloads: 0,
-        }
-    }
-
     /// A narinfo or NAR from the mirror of cache.nixos.org.
     pub(crate) fn cache(&mut self, key: &str) -> io::Result<Cursor<Vec<u8>>> {
         self.get("cache", key, &format!("{CACHE}{key}"))

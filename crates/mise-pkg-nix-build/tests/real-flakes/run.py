@@ -149,7 +149,7 @@ def read_time(report):
             return seconds, round(rss / (1 << 20))
         fields = text.split()
         return float(fields[-2]), round(int(fields[-1]) / 1024)
-    except (OSError, AttributeError, IndexError, ValueError, UnicodeDecodeError):
+    except (OSError, AttributeError, IndexError, ValueError, OverflowError, UnicodeDecodeError):
         return None, None
 
 
@@ -540,7 +540,7 @@ TRACE = "build-trace-v2"
 
 def publish_text(path, text):
     """Write a file other projects' Nix may be reading, atomically."""
-    tmp = path.with_name(f".{path.name}.{threading.get_ident()}")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
     tmp.write_text(text)
     os.replace(tmp, path)
 
@@ -549,8 +549,11 @@ def ifd_cache(data):
     """A file:// binary cache of the signed cache.nixos.org objects in the
     mirror: every narinfo by its hash part, every NAR by its URL. Keys the
     mirror lacks or recorded as 404 are absent here too. Workers refresh it
-    one at a time, and each file appears whole, after its NAR."""
-    with IFD_CACHE_LOCK:
+    one at a time, across invocations too, and each file appears whole,
+    after its NAR."""
+    (data / "ifd-cache").mkdir(exist_ok=True)
+    with IFD_CACHE_LOCK, open(data / "ifd-cache.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
         refresh_ifd_cache(data)
 
 
@@ -834,7 +837,9 @@ def run_project(data, results, binary, nix, pid, slug, kinds, system):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return setup_error(pid, slug, kinds, "another invocation is comparing it with --ifd")
+            # The owner publishes this project's rows.
+            return [dict(row, busy=True) for row in
+                    setup_error(pid, slug, kinds, "another invocation is comparing it with --ifd")]
         return compare_project(data, results, binary, nix, pid, slug, kinds, system)
 
 
@@ -842,10 +847,13 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
     dirs = Dirs(data, pid, nix.ifd)
     out = results / pid
     out.mkdir(parents=True, exist_ok=True)
-    if nix.ifd:
-        dirs.reset()
-    else:
-        dirs.make()
+    try:
+        if nix.ifd:
+            dirs.reset()
+        else:
+            dirs.make()
+    except OSError as error:
+        return setup_error(pid, slug, kinds, f"preparing {dirs.work.parent}: {error}")
     rows = []
     error = seed(nix, data, pid, dirs)
     if error:
@@ -932,6 +940,11 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
                 if not rc:
                     row["mainProgram"] = json.loads((out / f"{kind}.nix.main.json").read_text())
         row["nix"] = nix_row
+        if nix.ifd:
+            # The official side may have run a build since the last check.
+            row["ifd"] = True
+            if not native.get("seed_error") and not intact(nix, project, dirs):
+                native["seed_error"] = "an import-from-derivation build changed a seeded input"
         row["verdict"] = verdict(row, out, kind)
         rows.append(row)
     return rows
@@ -939,9 +952,11 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
 
 def clear(path):
     """Remove a tree whose objects may be read-only, such as a private store.
-    With `--ifd`, Nix's builds may plant anything in it: symlinks are
-    unlinked, never followed, as are FIFOs and sockets, and each directory
-    is made accessible before it is listed."""
+    With `--ifd`, Nix's builds may plant anything in it. A symlink, FIFO or
+    socket at the top is unlinked, never followed. Below it, GNU chmod and
+    rm walk relative to each directory, so no depth or path length stops
+    them, they follow no symlink, and chmod opens each directory up before
+    rm lists it. Raises OSError if anything is left."""
     try:
         mode = os.lstat(path).st_mode
     except FileNotFoundError:
@@ -949,12 +964,10 @@ def clear(path):
     if not stat.S_ISDIR(mode):
         os.unlink(path)
         return
-    os.chmod(path, 0o700)
-    with os.scandir(path) as entries:
-        children = [Path(entry.path) for entry in entries]
-    for child in children:
-        clear(child)
-    os.rmdir(path)
+    subprocess.run(["chmod", "-R", "u+rwx", "--", str(path)], stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["rm", "-rf", "--", str(path)], stderr=subprocess.DEVNULL, check=False)
+    if os.path.lexists(path):
+        raise OSError(f"could not remove {path}")
 
 
 def verdict(row, out, kind):
@@ -1158,12 +1171,14 @@ def publish(path, result):
 
 
 def chosen_rows(compared, ids, kinds):
-    """The first matching row per project, trying `kinds` in order."""
+    """The first matching row per project, trying `kinds` in order. Not one
+    compared with `--ifd`: realizing evaluates without import from
+    derivation."""
     chosen = {}
     for kind in kinds:
         for row in compared:
             if row["id"] in ids and row["id"] not in chosen and row["kind"] == kind \
-                    and row.get("verdict") == "match":
+                    and row.get("verdict") == "match" and not row.get("ifd"):
                 chosen[row["id"]] = row
     return chosen
 
@@ -1260,7 +1275,8 @@ def main():
                                    args.system) for row in cohort]
         for future in concurrent.futures.as_completed(futures):
             for row in future.result():
-                previous[(row["id"], row["kind"])] = row
+                if not row.get("busy"):
+                    previous[(row["id"], row["kind"])] = row
                 n, x = row.get("native", {}), row.get("nix", {})
                 print(f"{row['id']} {row['project']:36} {row['kind']:7} {row['verdict']}"
                       f" native={n.get('seconds')}s/{n.get('rss_mib')}MiB nix={x.get('seconds')}s/{x.get('rss_mib')}MiB",
