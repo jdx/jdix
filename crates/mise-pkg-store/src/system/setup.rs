@@ -83,7 +83,8 @@ impl RootCommand {
 }
 
 /// The command line, quoted for a POSIX shell, then any standard input as
-/// a here-string that Bash and zsh read.
+/// a Bash or zsh here-string. Every plan's standard input ends in the one
+/// newline that a here-string adds.
 impl fmt::Display for RootCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let quote = |word: &str| {
@@ -229,18 +230,17 @@ impl Runner for Sudo {
             })
             .stdout(Stdio::null())
             .spawn()?;
-        if let Some(text) = &command.stdin {
-            child
-                .stdin
-                .take()
-                .expect("piped stdin")
-                .write_all(text.as_bytes())?;
-        }
+        // Close standard input, then always wait, so a failed write
+        // leaves no child running.
+        let written = match (&command.stdin, child.stdin.take()) {
+            (Some(text), Some(mut stdin)) => stdin.write_all(text.as_bytes()),
+            _ => Ok(()),
+        };
         let status = child.wait()?;
         if !status.success() {
             return Err(io::Error::other(format!("exited with {status}")));
         }
-        Ok(())
+        written
     }
 }
 
@@ -768,7 +768,8 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
                     "apfs",
                     "addVolume",
                     &mac.container,
-                    "APFS",
+                    // Store names are case-sensitive.
+                    "Case-sensitive APFS",
                     VOLUME,
                     "-mountpoint",
                     "/nix",

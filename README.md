@@ -106,8 +106,8 @@ owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
    again afterwards finishes;
 2. adds `LABEL=mise-pkg-nix /nix apfs rw,nobrowse` to `/etc/fstab`, so the
    volume mounts at `/nix` at boot and stays hidden from the Finder;
-3. adds the APFS volume `mise-pkg-nix` to the boot volume's container,
-   mounts it at `/nix`, and enables ownership on it;
+3. adds the case-sensitive APFS volume `mise-pkg-nix` to the boot volume's
+   container, mounts it at `/nix`, and enables ownership on it;
 4. turns off Spotlight indexing with `mdutil -i off` and
    `/nix/.metadata_never_index`;
 5. makes `/nix` root's, writes the marker and creates `/nix/store` for the
