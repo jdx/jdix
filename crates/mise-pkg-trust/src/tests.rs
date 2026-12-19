@@ -649,7 +649,43 @@ fn revoke_grammar() {
         parse("env:path"),
         Revoke::Grant(Grant::env("path").unwrap())
     );
-    for bad in ["", "hook:", "hook:attr", "env:", "go-proxy:module=*", "all"] {
+    // `=sha256:` inside a quoted attribute is part of the attribute.
+    let quoted = r#"devShells.x."ci=sha256:notes""#;
+    assert_eq!(
+        parse(&format!("hook:.#{quoted}")),
+        Revoke::Hook {
+            flake: ".".into(),
+            attribute: quoted.into(),
+            sha256: None,
+        }
+    );
+    assert_eq!(
+        parse(&format!("hook:.#{quoted}=sha256:{A}")),
+        Revoke::Hook {
+            flake: ".".into(),
+            attribute: quoted.into(),
+            sha256: Some(A.into()),
+        }
+    );
+    let escaped = r#"devShells.x."a\"=sha256:b""#;
+    assert_eq!(
+        parse(&format!("hook:.#{escaped}")),
+        Revoke::Hook {
+            flake: ".".into(),
+            attribute: escaped.into(),
+            sha256: None,
+        }
+    );
+    for bad in [
+        "",
+        "hook:",
+        "hook:attr",
+        &format!("hook:.=sha256:{A}"),
+        &format!("hook:.#{quoted}=sha256:notes"),
+        "env:",
+        "go-proxy:module=*",
+        "all",
+    ] {
         assert!(Revoke::parse(bad).is_err(), "{bad:?}");
     }
 }
