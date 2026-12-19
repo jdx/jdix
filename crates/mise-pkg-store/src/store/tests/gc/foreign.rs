@@ -1,8 +1,8 @@
 //! An installed object another user owns, as after a restore by another
 //! account. GC keeps and reports it without failing, and installs refuse
-//! it with the fix. Another user's tree is made by bind-mounting a
-//! root-owned file over an installed file object in a private mount
-//! namespace, which needs bwrap and user namespaces.
+//! it with the fix. Root makes another user's tree with chown. Other
+//! users bind-mount a root-owned file over an installed file object in a
+//! private mount namespace, which needs bwrap and user namespaces.
 use super::*;
 use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
@@ -14,8 +14,12 @@ const STORE: &str = "MISE_PKG_TEST_FOREIGN_STORE";
 #[test]
 #[ignore = "run by an_object_another_user_owns_is_kept_reported_and_refused"]
 fn foreign_child() -> io::Result<()> {
-    let store = PathBuf::from(std::env::var_os(STORE).unwrap());
-    let registry = Registry::open(&store)?;
+    check(&PathBuf::from(std::env::var_os(STORE).unwrap()))
+}
+
+// Checks a store whose installed object another user owns.
+fn check(store: &Path) -> io::Result<()> {
+    let registry = Registry::open(store)?;
     let cache = fixture();
     let object = identity(&cache);
     // The pass succeeds, removes nothing and names the object.
@@ -52,11 +56,6 @@ fn foreign_child() -> io::Result<()> {
 
 #[test]
 fn an_object_another_user_owns_is_kept_reported_and_refused() -> io::Result<()> {
-    let foreign = Path::new("/etc/passwd");
-    if foreign.metadata()?.uid() == rustix::process::geteuid().as_raw() {
-        eprintln!("skipped: no file owned by another user");
-        return Ok(());
-    }
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
@@ -67,6 +66,20 @@ fn an_object_another_user_owns_is_kept_reported_and_refused() -> io::Result<()> 
             .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
             .unwrap(),
     );
+    let object = store.join(NAME);
+    if rustix::process::geteuid().is_root() {
+        // Give the object to nobody, as a restore by that account would.
+        std::os::unix::fs::lchown(&object, Some(65534), None)?;
+        let checked = check(&store);
+        std::os::unix::fs::lchown(&object, Some(0), None)?;
+        checked?;
+        return given_back(&registry, &cache);
+    }
+    let foreign = Path::new("/etc/passwd");
+    if foreign.metadata()?.uid() == rustix::process::geteuid().as_raw() {
+        eprintln!("skipped: no file owned by another user");
+        return Ok(());
+    }
     let bwrap = |args: &[&OsStr]| {
         Command::new("bwrap")
             .args(["--dev-bind", "/", "/"])
@@ -80,7 +93,6 @@ fn an_object_another_user_owns_is_kept_reported_and_refused() -> io::Result<()> 
     }
     let test = module_path!().split_once("::").unwrap().1;
     let exe = std::env::current_exe()?;
-    let object = store.join(NAME);
     let status = bwrap(&[
         "--ro-bind".as_ref(),
         foreign.as_os_str(),
@@ -93,7 +105,11 @@ fn an_object_another_user_owns_is_kept_reported_and_refused() -> io::Result<()> 
         "--quiet".as_ref(),
     ])?;
     assert!(status.success());
-    // Given back to this user, the object is an ordinary candidate again.
+    given_back(&registry, &cache)
+}
+
+// Given back to this user, the object is an ordinary candidate again.
+fn given_back(registry: &Registry, cache: &Cache) -> io::Result<()> {
     let result = registry.reclaim(&cache.client, 2000, 0, 10, || Ok(vec![]))?;
     assert_eq!((result.objects, result.foreign.len()), (1, 0));
     Ok(())
