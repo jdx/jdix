@@ -90,6 +90,25 @@ export shellHook || exit 125
 builtin eval -- "$shellHook"
 "#;
 
+/// For a capture: like `nix print-dev-env`, setup sees the hook as an
+/// exported `shellHook`, and the capture records what setup left. Nothing
+/// runs it.
+#[cfg(target_os = "linux")]
+const SETUP_HOOK: &str = r#"
+IFS= builtin read -r -d '' shellHook < /mise-shell-hook || exit 125
+export shellHook || exit 125
+"#;
+
+/// How a launch uses the prepared shell hook.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum Hook<'a> {
+    /// Run it after setup, before the command.
+    Run(&'a str),
+    /// Export it to setup as data, for a capture.
+    Setup(&'a str),
+}
+
 const EXEC: &str = r#"
 exec -- "${mise_dev_argv[@]}"
 "#;
@@ -327,18 +346,6 @@ impl DevShellPlan {
     }
 }
 
-/// Add the derivation's hook to a captured environment as Nix records it,
-/// an exported `shellHook`, unless setup defined one itself. The hook text
-/// is data here: it never ran.
-fn record_hook(environment: &mut DevEnvironment, hook: Option<String>) {
-    if let Some(hook) = hook {
-        environment
-            .variables
-            .entry("shellHook".into())
-            .or_insert(ShellVariable::Exported(hook));
-    }
-}
-
 #[cfg(target_os = "linux")]
 impl DevShellPlan {
     /// Run one explicit argv with null stdin and captured stdout and stderr.
@@ -419,8 +426,9 @@ impl DevShellPlan {
 
     /// Run setup with null stdin and inherited stderr in a fresh private
     /// /build, then record the variables and functions it defined, as
-    /// `nix print-dev-env` does. The shell hook does not run: it is recorded
-    /// as the exported variable `shellHook`, unless setup set that itself.
+    /// `nix print-dev-env` does. Setup sees the prepared hook as the exported
+    /// variable `shellHook`, and what setup leaves there is recorded. The
+    /// hook itself never runs.
     /// See [DevEnvironment] for what is recorded. Values name store objects
     /// at their logical `/nix/store` paths, which exist only inside the
     /// sandbox. Use [Self::relocate_inputs] and [DevEnvironment::relocate]
@@ -436,7 +444,7 @@ impl DevShellPlan {
     pub fn environment_trusted(&self) -> Result<DevEnvironment, BuildError> {
         let output = self.launch(
             None,
-            None,
+            self.command_hook.as_deref().map(Hook::Setup),
             (environment::KEEP_STDOUT, environment::CAPTURE),
             &[] as &[&str],
             |command| command.stderr(std::process::Stdio::inherit()).output(),
@@ -452,7 +460,6 @@ impl DevShellPlan {
                 path: "/build/out".into(),
             },
         );
-        record_hook(&mut environment, self.command_hook.clone());
         Ok(environment)
     }
 
@@ -559,7 +566,7 @@ impl DevShellPlan {
         }) {
             return Err(Invalid("expected a development command".into()));
         }
-        self.launch(checkout, hook, ("", EXEC), argv, run)
+        self.launch(checkout, hook.map(Hook::Run), ("", EXEC), argv, run)
     }
 
     /// Run the fixed `head` fragment, setup and then the fixed `tail`
@@ -568,7 +575,7 @@ impl DevShellPlan {
     fn launch<T: CommandOutcome>(
         &self,
         checkout: Option<Checkout<'_>>,
-        hook: Option<&str>,
+        hook: Option<Hook<'_>>,
         (head, tail): (&str, &str),
         argv: &[impl AsRef<OsStr>],
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
@@ -577,7 +584,8 @@ impl DevShellPlan {
         // page bound even on larger-page hosts, before any setup or hook
         // side effects. Use the prepared text after placeholder expansion.
         const MAX_HOOK_BYTES: usize = 128 * 1024 - b"shellHook=\0".len();
-        if hook.is_some_and(|text| text.len() > MAX_HOOK_BYTES) {
+        let text = hook.map(|(Hook::Run(text) | Hook::Setup(text))| text);
+        if text.is_some_and(|text| text.len() > MAX_HOOK_BYTES) {
             return Err(Unsupported(
                 "shellHook environment entry exceeds 128 KiB".into(),
             ));
@@ -590,12 +598,13 @@ impl DevShellPlan {
             None => (None, PathBuf::from("/build"), None),
         };
         // Keep the private lower tree alive until the child has exited.
-        let (mut command, lower) = self.plan.dev_command(etc.path(), root, hook, libraries)?;
+        let (mut command, lower) = self.plan.dev_command(etc.path(), root, text, libraries)?;
         // Only fixed script fragments belong in Bash source. Neither hook
         // text nor user arguments are interpolated into it.
         let (before, extra) = match (libraries, hook) {
             (Some(_), _) => (READ_LIBRARIES, EXPORT_LIBRARIES),
-            (_, Some(_)) => ("", HOOK),
+            (_, Some(Hook::Run(_))) => ("", HOOK),
+            (_, Some(Hook::Setup(_))) => (SETUP_HOOK, ""),
             _ => ("", ""),
         };
         command

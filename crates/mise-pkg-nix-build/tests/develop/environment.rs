@@ -73,7 +73,9 @@ fn captures_the_environment_setup_left_without_running_the_hook() {
     fs::write(
         objects[0].path.join("setup"),
         r#"
-[[ ! -v shellHook && $mise_dev_hook == "from derivation" ]]
+# Setup sees the hook, as with nix print-dev-env, and may extend it.
+[[ $shellHook == "echo should-not-run; exit 42" && $mise_dev_hook == "from derivation" ]]
+shellHook+="; echo from-setup"
 export PATH="$nativeBuildInputs/bin"
 export QUOTED='it'\''s "$(exit 7)" `x` $HOME'
 plain=$'two\nlines \\ $PATH'
@@ -92,7 +94,10 @@ echo setup-diagnostic
         let variables = &environment.variables;
         let exported = |value: &str| ShellVariable::Exported(value.into());
         let text = |value: &str| value.to_owned();
-        assert_eq!(variables["shellHook"], exported(HOOK));
+        assert_eq!(
+            variables["shellHook"],
+            exported(&format!("{HOOK}; echo from-setup"))
+        );
         assert_eq!(variables["IN_NIX_SHELL"], exported("pure"));
         assert_eq!(variables["INSTALL_PREFIX"], exported("/build/out"));
         assert_eq!(variables["BIN_DIR"], exported("/build/out/bin"));

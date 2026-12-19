@@ -5,7 +5,7 @@ mod snapshot;
 
 use self::snapshot::Snapshot;
 use super::environment::{self, DevEnvironment, DevShellOutput};
-use super::{DevShellPlan, SETUP, environment_value, record_hook};
+use super::{DevShellPlan, SETUP, environment_value};
 use crate::derivation::store::{private_dir, relocation_trees, remove_tree, store_name};
 use crate::derivation::{physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
@@ -148,8 +148,9 @@ impl DevShellPlan {
     /// shell for as long as `inputs` stays in place and unchanged: do not
     /// apply [DevEnvironment::relocate]. The shell's output is a path in the
     /// removed build directory, as [DevEnvironment::outputs] reports, and so
-    /// are `HOME`, `TMPDIR` and the like. The hook is recorded with the
-    /// same paths and never runs.
+    /// are `HOME`, `TMPDIR` and the like. Setup sees the hook, with the
+    /// same paths, as `shellHook`, which is recorded as setup left it. The
+    /// hook never runs.
     pub fn environment_reused_trusted(
         &self,
         inputs: &Path,
@@ -168,7 +169,6 @@ impl DevShellPlan {
                 path: relocated.out,
             },
         );
-        record_hook(&mut environment, relocated.hook);
         Ok(environment)
     }
 
@@ -385,6 +385,10 @@ impl DevShellPlan {
             .args(argv);
         for (key, value) in &plan.env {
             command.env(key, environment_value(value, &names)?);
+        }
+        // A capture shows setup the hook, as `nix print-dev-env` does.
+        if inherit_stderr && let Some(hook) = &relocated.hook {
+            command.env("shellHook", hook);
         }
         command.env("NIX_STORE", &prefix);
         for name in ["PWD", "NIX_BUILD_TOP", "TMP", "TEMP", "TMPDIR", "TEMPDIR"] {
