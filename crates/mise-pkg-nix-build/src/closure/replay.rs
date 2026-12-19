@@ -266,6 +266,59 @@ impl LocalFlake {
         )
     }
 
+    /// Like [Self::plan_dev_shell_recorded], with the host's explicit public
+    /// Go module approvals, as [Self::plan_recorded_with_public_go_proxy]
+    /// takes them for a package. The callback only accesses the signed
+    /// cache. Inspect [ClosurePlan::fetches] before supplying a separately
+    /// constrained upstream to
+    /// [RecordedPlan::realize_dev_shell_trusted_with_downloads]. Restore the
+    /// receipt with [LocalBuildReceipt::restore_dev_shell_with_public_go_proxy].
+    pub fn plan_dev_shell_recorded_with_public_go_proxy<R: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        proxy: &PublicGoProxy,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<RecordedPlan, BuildError> {
+        RecordedPlan::prepare(
+            self,
+            closure,
+            Target::DevShell,
+            client,
+            directories,
+            Some(Extra::Go(proxy)),
+            fetch,
+        )
+    }
+
+    /// Like [Self::plan_dev_shell_recorded_with_public_go_proxy], also
+    /// supplying the trees `fetches` fetched while evaluating `closure`.
+    /// Restore with
+    /// [LocalBuildReceipt::restore_dev_shell_with_public_go_proxy_and_fetches].
+    pub fn plan_dev_shell_recorded_with_public_go_proxy_and_fetches<R: Read, F, T: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        (proxy, fetches): (&PublicGoProxy, &crate::LockedFetches<'_, F>),
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<RecordedPlan, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(closure)?;
+        RecordedPlan::prepare_with(
+            self,
+            closure,
+            Target::DevShell,
+            client,
+            directories,
+            (Some(Extra::Go(proxy)), &fetched),
+            fetch,
+        )
+    }
+
     /// Like [Self::plan_recorded], with the host's explicit public Go module
     /// approvals. The callback only accesses the signed cache. Inspect
     /// [ClosurePlan::fetches] before supplying a separately constrained
@@ -464,15 +517,29 @@ impl RecordedPlan {
                     fetch,
                 )?
             }
-            Some(Extra::Go(proxy)) if !fetched.is_empty() => ClosurePlan::with_public_go_proxy(
-                closure,
-                Some(output),
-                client,
-                directories,
-                &with_fetched(root.plan_sources(closure)?, fetched),
-                proxy,
-                fetch,
-            )?,
+            Some(Extra::Go(proxy)) => {
+                let sources = with_fetched(root.plan_sources(closure)?, fetched);
+                if target == Target::DevShell {
+                    ClosurePlan::for_dev_shell_with_public_go_proxy(
+                        closure,
+                        client,
+                        directories,
+                        &sources,
+                        proxy,
+                        fetch,
+                    )?
+                } else {
+                    ClosurePlan::with_public_go_proxy(
+                        closure,
+                        Some(output),
+                        client,
+                        directories,
+                        &sources,
+                        proxy,
+                        fetch,
+                    )?
+                }
+            }
             None if !fetched.is_empty() => {
                 if matches!(target, Target::GoVendor { .. }) {
                     return Err(Unsupported(
@@ -494,14 +561,6 @@ impl RecordedPlan {
                     )?
                 }
             }
-            Some(Extra::Go(proxy)) => root.plan_with_public_go_proxy(
-                closure,
-                Some(output),
-                client,
-                directories,
-                proxy,
-                fetch,
-            )?,
             None if target == Target::DevShell => {
                 root.plan_dev_shell(closure, client, directories, fetch)?
             }
@@ -960,6 +1019,60 @@ impl LocalBuildReceipt {
             client,
             directories,
             (None, &fetched),
+        )?;
+        DevShellPlan::new(closure, &result.closure)
+    }
+
+    /// Like [Self::restore_dev_shell], for a shell recorded by
+    /// [LocalFlake::plan_dev_shell_recorded_with_public_go_proxy], rechecking
+    /// the current public module approvals as
+    /// [Self::replay_with_public_go_proxy] does. The receipt grants no
+    /// approvals. Missing or revoked permissions fail offline without
+    /// calling a builder or an upstream transport.
+    pub fn restore_dev_shell_with_public_go_proxy(
+        &self,
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        proxy: &PublicGoProxy,
+    ) -> Result<DevShellPlan, BuildError> {
+        let selected = proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()));
+        let (_, result) = self.restore(
+            root,
+            closure,
+            Target::DevShell,
+            client,
+            directories,
+            Some(Extra::Go(&selected)),
+        )?;
+        DevShellPlan::new(closure, &result.closure)
+    }
+
+    /// Like [Self::restore_dev_shell_with_public_go_proxy], for a shell
+    /// recorded by
+    /// [LocalFlake::plan_dev_shell_recorded_with_public_go_proxy_and_fetches].
+    /// Supply the same fetched trees.
+    pub fn restore_dev_shell_with_public_go_proxy_and_fetches<F, T: Read>(
+        &self,
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        (proxy, fetches): (&PublicGoProxy, &crate::LockedFetches<'_, F>),
+    ) -> Result<DevShellPlan, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let selected = proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()));
+        let fetched = fetches.plan_sources(closure)?;
+        let (_, result) = self.restore_with(
+            root,
+            closure,
+            Target::DevShell,
+            client,
+            directories,
+            (Some(Extra::Go(&selected)), &fetched),
         )?;
         DevShellPlan::new(closure, &result.closure)
     }

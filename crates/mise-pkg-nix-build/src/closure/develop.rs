@@ -1,7 +1,7 @@
 use super::LocalInputs;
 use super::{Cache, Derivations, STORE, Transport, base, object_name, private_dir};
 use super::{CachedOutput, ClosurePlan, FetchedOutput, FixedOutputNars, Goal, LocalBuild};
-use crate::{BuildCache, BuildError, LocalFlake, LocalObject};
+use crate::{BuildCache, BuildError, LocalFlake, LocalObject, PublicGoProxy};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::Client;
@@ -72,6 +72,35 @@ impl ClosurePlan {
         )
     }
 
+    /// Like [Self::for_dev_shell], enabling the reviewed Go-module recipe
+    /// for the public module versions the host has explicitly approved, as
+    /// [Self::with_public_go_proxy] does for a package. On a signed-cache
+    /// miss, execution requests allowed module ZIPs from
+    /// `https://proxy.golang.org` through the caller's upstream transport,
+    /// which controls redirects and aggregate download budgets.
+    pub fn for_dev_shell_with_public_go_proxy<R: Read>(
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        sources: &BTreeMap<String, &[u8]>,
+        proxy: &PublicGoProxy,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        Self::for_goal(
+            closure,
+            Goal::DevShell,
+            client,
+            directories,
+            LocalInputs {
+                sources: Cow::Borrowed(sources),
+                git: None,
+                fixed_nars: &FixedOutputNars::default(),
+                public_go_proxy: Some(proxy),
+            },
+            fetch,
+        )
+    }
+
     /// Fetch and build what a [Self::for_dev_shell] plan needs, as
     /// [Self::execute_trusted] does, and return the objects for
     /// [crate::DevShellPlan::new] instead of relocating anything. The same
@@ -107,6 +136,28 @@ impl LocalFlake {
     ) -> Result<ClosurePlan, BuildError> {
         let sources = self.plan_sources(closure)?;
         ClosurePlan::for_dev_shell(closure, client, directories, &sources, fetch)
+    }
+
+    /// Like [Self::plan_dev_shell], with downloads for explicitly approved
+    /// public Go modules enabled through
+    /// [ClosurePlan::for_dev_shell_with_public_go_proxy].
+    pub fn plan_dev_shell_with_public_go_proxy<R: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        proxy: &PublicGoProxy,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<ClosurePlan, BuildError> {
+        let sources = self.plan_sources(closure)?;
+        ClosurePlan::for_dev_shell_with_public_go_proxy(
+            closure,
+            client,
+            directories,
+            &sources,
+            proxy,
+            fetch,
+        )
     }
 
     /// Like [Self::plan_dev_shell], also supplying the trees `fetches`
