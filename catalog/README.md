@@ -86,7 +86,10 @@ the publisher on green main can turn reviewed pins into a signed snapshot.
 ## Publish or pause
 
 A manual dispatch defaults to a rehearsal. It signs with a disposable key,
-compares two cache captures and prepares the full mirror locally. Set the
+compares two cache captures and prepares the full mirror locally. Dispatch
+from any branch to rehearse its code end to end without the real key, for
+example `gh workflow run nix-index.yml --ref <branch>`. Only main can
+discover, stage or publish. Set the
 repository variable `NIX_INDEX_ENABLED` to `true` for scheduled proposals
 and publication. With that variable enabled, select `publish` on a dispatch
 to renew early. The separate `propose` input requests an update PR.
@@ -110,6 +113,19 @@ Each snapshot lasts seven days. The publisher reserves a sequence on the
 before uploading, checks immutable objects through HTTPS, then conditionally
 replaces the channel pointer and confirms the write. The journal stores only
 public checkpoints.
+
+The signed snapshot names one index root. The root lists 256 buckets keyed
+by a hash of the tool name, and each bucket names the shard for each of its
+tools and systems, all by SHA-256. A client reads the root, one bucket and
+one shard, and keeps unchanged buckets cached across snapshots. The
+publisher uploads children before parents: new shards, new buckets, the
+root, then the snapshot. It skips buckets the previous root already lists,
+after reading each one again from the serving origin. That publication
+verified their shards from the origin, and published objects are immutable
+and never deleted. The publisher reaches that root only through digests from
+the journal's pointer, and uploads every bucket if any read fails. To repair
+a lost shard, restore its exact bytes; its digest names them. See the
+[index format](../crates/mise-pkg-index/README.md).
 
 If public delivery of the reviewed object fails, restore the exact bytes at
 its digest before renewing. A missing or corrupt object blocks native checks

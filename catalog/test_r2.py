@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import http.client
 import io
 import json
 from pathlib import Path
@@ -31,22 +32,29 @@ def etag(bytes_):
 
 
 class PublisherTest(unittest.TestCase):
-    def prepare(self, count=1):
+    def prepare(self, count=1, extra=()):
         shards = {}
         for i in range(count):
             data = compact([i])
             shards[f"shards/{hashlib.sha256(data).hexdigest()}"] = data
         self.shard = next(iter(shards))
-        manifest = compact({"shards": [{"sha256": name.split("/")[1]} for name in shards]})
-        manifest_id = hashlib.sha256(manifest).hexdigest()
-        snapshot = compact({"sequence": 2, "manifest_sha256": manifest_id, "expires": EXPIRES})
+        # One bucket lists the shards. Any extra buckets are empty lists of
+        # distinct, published content, standing in for unchanged buckets.
+        bucket = compact([{"sha256": name.split("/")[1]} for name in shards])
+        buckets = {f"buckets/{hashlib.sha256(bucket).hexdigest()}": bucket}
+        for data in extra:
+            buckets[f"buckets/{hashlib.sha256(data).hexdigest()}"] = data
+        self.bucket_keys = list(buckets)
+        root = compact({"buckets": [name.split("/")[1] for name in buckets]})
+        root_id = hashlib.sha256(root).hexdigest()
+        snapshot = compact({"sequence": 2, "root_sha256": root_id, "expires": EXPIRES})
         snapshot_id = hashlib.sha256(snapshot).hexdigest()
         self.candidate = pointer(2, snapshot_id)
         self.previous = pointer(1, "b" * 64)
         self.immutable = {
             **shards,
-            f"manifests/{manifest_id}/manifest.json": manifest,
-            f"manifests/{manifest_id}/manifest.sig": b"m" * 64,
+            **buckets,
+            f"roots/{root_id}": root,
             f"snapshots/{snapshot_id}/snapshot.json": snapshot,
             f"snapshots/{snapshot_id}/snapshot.sig": b"s" * 64,
         }
@@ -67,7 +75,7 @@ class PublisherTest(unittest.TestCase):
         self.public_reads = []
         self.before_put = lambda key: None
         self.after_put = lambda key: None
-        self.public_response = lambda key: (200, self.bucket[key])
+        self.public_response = self.serve
         self.now = stack.enter_context(patch.object(r2.time, "time", return_value=100))
         stack.enter_context(patch.dict(r2.os.environ, {
             "PATH": "/usr/bin",
@@ -131,6 +139,9 @@ class PublisherTest(unittest.TestCase):
         self.bucket[key] = data
         self.after_put(key)
         return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    def serve(self, key):
+        return (200, self.bucket[key]) if key in self.bucket else (404, b"")
 
     def connect(self, host, *, timeout):
         self.assertEqual(host, "nix.jdx.dev")
@@ -283,6 +294,67 @@ class PublisherTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "differs from the trusted previous"):
             self.publish()
         self.assertEqual(self.puts, [])
+
+    def previous_root(self, buckets, tamper=False):
+        root = compact({"buckets": buckets})
+        root_id = hashlib.sha256(root).hexdigest()
+        snapshot = compact({"sequence": 1, "root_sha256": root_id, "expires": EXPIRES})
+        snapshot_id = hashlib.sha256(snapshot).hexdigest()
+        self.previous = pointer(1, snapshot_id)
+        self.bucket[STABLE] = self.previous
+        self.bucket[f"{PREFIX}/snapshots/{snapshot_id}/snapshot.json"] = snapshot
+        self.bucket[f"{PREFIX}/roots/{root_id}"] = root + (b" " if tamper else b"")
+
+    def test_unchanged_buckets_are_not_uploaded_again_and_children_go_first(self):
+        # The unchanged bucket lists a shard this mirror does not have, so
+        # publication fails unless it skips that bucket entirely.
+        unchanged = compact([{"sha256": "f" * 64}])
+        self.prepare(extra=[unchanged])
+        new_bucket, old_bucket = (f"{PREFIX}/{key}" for key in self.bucket_keys)
+        self.previous_root([old_bucket.rsplit("/", 1)[1]])
+        self.bucket[old_bucket] = unchanged
+        self.publish(self.previous)
+        self.assertIn(old_bucket, self.public_reads)
+        keys = [key for key, *_ in self.puts]
+        self.assertIn(new_bucket, keys)
+        self.assertNotIn(old_bucket, keys)
+        kinds = [key.removeprefix(f"{PREFIX}/").split("/")[0] for key in keys]
+        self.assertEqual(kinds, ["shards", "buckets", "roots", "snapshots", "snapshots", "stable.json"])
+        self.assertEqual(self.bucket[STABLE], self.candidate)
+
+    def test_an_unverifiable_previous_root_uploads_every_bucket(self):
+        unchanged = compact([{"sha256": "f" * 64}])
+        self.prepare(extra=[unchanged])
+        old_bucket = self.bucket_keys[1].rsplit("/", 1)[1]
+        self.previous_root([old_bucket], tamper=True)
+        with self.assertRaises(FileNotFoundError):
+            self.publish(self.previous)
+        self.assertEqual(self.bucket[STABLE], self.previous)
+        # It failed on the old bucket's shard, before any bucket or root.
+        self.assertTrue(all("/shards/" in key for key, *_ in self.puts))
+
+    def test_a_lost_or_altered_previous_bucket_uploads_every_bucket(self):
+        unchanged = compact([{"sha256": "f" * 64}])
+        for served in (None, unchanged + b" "):
+            with self.subTest(served=served):
+                self.setUp()
+                self.prepare(extra=[unchanged])
+                old_bucket = self.bucket_keys[1]
+                self.previous_root([old_bucket.rsplit("/", 1)[1]])
+                if served is not None:
+                    self.bucket[f"{PREFIX}/{old_bucket}"] = served
+                # Uploading the unchanged bucket's shard fails: the mirror lacks it.
+                with self.assertRaises(FileNotFoundError):
+                    self.publish(self.previous)
+                self.assertEqual(self.bucket[STABLE], self.previous)
+
+    def test_a_failed_previous_root_transfer_uploads_every_bucket(self):
+        for failure in (TimeoutError("timed out"), ConnectionResetError("reset"),
+                        http.client.IncompleteRead(b"partial"), http.client.RemoteDisconnected("closed")):
+            with self.subTest(failure=failure), patch.object(r2, "_public", side_effect=failure), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(r2.published_buckets(PREFIX, self.previous), set())
+            self.assertIn("Uploading every bucket", output.getvalue())
 
     def test_journal_pointer_requires_exact_canonical_bytes(self):
         self.assertEqual(r2.parse_pointer(self.previous), (1, "b" * 64))

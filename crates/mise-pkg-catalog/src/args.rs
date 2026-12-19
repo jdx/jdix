@@ -56,33 +56,6 @@ struct SnapshotArgs {
     expires: u64,
 }
 
-/// Stage and sign a catalog from resolution rows, with a raw 32-byte seed on stdin
-#[derive(Args)]
-#[usage(effect = "write")]
-pub struct Stage {
-    #[usage(flatten)]
-    snapshot: SnapshotArgs,
-    /// JSON resolution files
-    #[usage(required)]
-    rows: Vec<PathBuf>,
-}
-
-impl Run for Stage {
-    type Output = Result<()>;
-
-    fn run(self) -> Self::Output {
-        let SnapshotArgs {
-            dest,
-            sequence,
-            issued,
-            expires,
-        } = self.snapshot;
-        let checkpoint = stage(&dest, sequence, issued, expires, None, &self.rows)?;
-        println!("{checkpoint}");
-        Ok(())
-    }
-}
-
 /// Stage and sign an install catalog from a cache capture, with a raw 32-byte seed on stdin
 #[derive(Args)]
 #[usage(effect = "write")]
@@ -106,14 +79,7 @@ impl Run for StageInstall {
             issued,
             expires,
         } = self.snapshot;
-        let checkpoint = stage(
-            &dest,
-            sequence,
-            issued,
-            expires,
-            Some(&self.cache),
-            &self.rows,
-        )?;
+        let checkpoint = stage(&dest, sequence, issued, expires, &self.cache, &self.rows)?;
         println!("{checkpoint}");
         Ok(())
     }

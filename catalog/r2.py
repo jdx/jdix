@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
 from itertools import islice
 import json
 import os
@@ -20,6 +20,11 @@ BUCKET = "mise-nix-index"
 ORIGIN = "nix.jdx.dev"
 LIMIT = 16 * 1024 * 1024
 POINTER_LIMIT = 256
+SNAPSHOT_LIMIT = 4096
+# Match the client's per-level limits in mise-pkg-index.
+ROOT_LIMIT = 32 * 1024
+BUCKET_LIMIT = 1024 * 1024
+SHARD_LIMIT = 4 * 1024 * 1024
 SHARD_WORKERS = 4
 HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -136,43 +141,95 @@ def parse_pointer(data: bytes) -> tuple[int, str]:
     return sequence, digest
 
 
-def _hashed(path: Path, digest: str) -> bytes:
-    data = _read(path, LIMIT)
+def _hashed(path: Path, digest: str, limit: int = LIMIT) -> bytes:
+    data = _read(path, limit)
     if sha256(data).hexdigest() != digest:
         raise ValueError(f"object digest mismatch: {path}")
     return data
 
 
+def _upload(r2: _R2, prefix: str, feed: Path, kind: str, digests: set[str], limit: int) -> None:
+    def upload(digest: str) -> None:
+        name = f"{kind}/{digest}"
+        _immutable(r2, f"{prefix}/{name}", _hashed(feed / name, digest, limit))
+
+    # Bound both queued work and resident bodies. Join even on failure
+    # before advancing to another batch or to the next level.
+    pending = iter(sorted(digests))
+    with ThreadPoolExecutor(max_workers=SHARD_WORKERS) as pool:
+        while batch := list(islice(pending, SHARD_WORKERS)):
+            list(pool.map(upload, batch))
+
+
+def _buckets(root: bytes) -> set[str]:
+    return {_hex(digest) for digest in json.loads(root)["buckets"]}
+
+
+def published_buckets(prefix: str, previous: bytes | None) -> set[str]:
+    """Buckets reachable from the trusted previous pointer.
+
+    The previous publication verified each of these buckets and all of their
+    shards from the serving origin before it advanced the channel. Each bucket
+    is read again here, so every bucket the new root reuses still resolves.
+    Their shards rely on the bucket's immutable, never-deleted objects. Every
+    read is checked against a digest from the trusted pointer. Any failure,
+    including an older snapshot format, means uploading every object again.
+    """
+    if previous is None:
+        return set()
+    try:
+        snapshot_id = parse_pointer(previous)[1]
+        snapshot = _public(f"{prefix}/snapshots/{snapshot_id}/snapshot.json", SNAPSHOT_LIMIT)
+        if sha256(snapshot).hexdigest() != snapshot_id:
+            raise ValueError("previous snapshot digest mismatch")
+        root_id = _hex(json.loads(snapshot)["root_sha256"])
+        root = _public(f"{prefix}/roots/{root_id}", ROOT_LIMIT)
+        if sha256(root).hexdigest() != root_id:
+            raise ValueError("previous root digest mismatch")
+        buckets = _buckets(root)
+
+        def confirm(digest: str) -> None:
+            if sha256(_public(f"{prefix}/buckets/{digest}", BUCKET_LIMIT)).hexdigest() != digest:
+                raise ValueError("previous bucket digest mismatch")
+
+        with ThreadPoolExecutor(max_workers=SHARD_WORKERS) as pool:
+            list(pool.map(confirm, sorted(buckets)))
+        return buckets
+    # OSError and HTTPException cover timeouts, resets and truncated responses.
+    except (HTTPException, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        print(f"Uploading every bucket: cannot confirm the previous publication ({error})", flush=True)
+        return set()
+
+
 def _publish_objects(
-    r2: _R2, prefix: str, feed: Path, sequence: int, snapshot_id: str, expires: int
+    r2: _R2, prefix: str, feed: Path, sequence: int, snapshot_id: str, expires: int,
+    published: set[str],
 ) -> None:
     snapshot = f"snapshots/{snapshot_id}/snapshot"
-    snapshot_bytes = _hashed(feed / f"{snapshot}.json", snapshot_id)
+    snapshot_bytes = _hashed(feed / f"{snapshot}.json", snapshot_id, SNAPSHOT_LIMIT)
     metadata = json.loads(snapshot_bytes)
     if metadata["sequence"] != sequence or metadata["expires"] != expires:
         raise ValueError("snapshot does not match candidate sequence and expiration")
-    manifest_id = _hex(metadata["manifest_sha256"])
-    manifest = f"manifests/{manifest_id}/manifest"
-    manifest_bytes = _hashed(feed / f"{manifest}.json", manifest_id)
-    shards = {_hex(shard["sha256"]) for shard in json.loads(manifest_bytes)["shards"]}
+    root_id = _hex(metadata["root_sha256"])
+    root = f"roots/{root_id}"
+    root_bytes = _hashed(feed / root, root_id, ROOT_LIMIT)
+    # An unchanged bucket keeps its digest, and so do all of its shards.
+    # Only buckets missing from the previous root and their shards are new.
+    buckets = _buckets(root_bytes) - published
+    shards = set()
+    for digest in sorted(buckets):
+        data = _hashed(feed / "buckets" / digest, digest, BUCKET_LIMIT)
+        shards.update(_hex(entry["sha256"]) for entry in json.loads(data))
 
-    def upload_shard(digest: str) -> None:
-        name = f"shards/{digest}"
-        _immutable(r2, f"{prefix}/{name}", _hashed(feed / name, digest))
-
-    # Bound both queued work and resident shard bodies. Join even on failure
-    # before advancing to another batch or publishing either signed document.
-    pending = iter(sorted(shards))
-    with ThreadPoolExecutor(max_workers=SHARD_WORKERS) as pool:
-        while batch := list(islice(pending, SHARD_WORKERS)):
-            list(pool.map(upload_shard, batch))
-
-    for name, data in ((manifest, manifest_bytes), (snapshot, snapshot_bytes)):
-        signature = _read(feed / f"{name}.sig", 64)
-        if len(signature) != 64:
-            raise ValueError(f"invalid signature length: {name}.sig")
-        _immutable(r2, f"{prefix}/{name}.json", data)
-        _immutable(r2, f"{prefix}/{name}.sig", signature)
+    # Children before parents, so every published digest resolves.
+    _upload(r2, prefix, feed, "shards", shards, SHARD_LIMIT)
+    _upload(r2, prefix, feed, "buckets", buckets, BUCKET_LIMIT)
+    _immutable(r2, f"{prefix}/{root}", root_bytes)
+    signature = _read(feed / f"{snapshot}.sig", 64)
+    if len(signature) != 64:
+        raise ValueError(f"invalid signature length: {snapshot}.sig")
+    _immutable(r2, f"{prefix}/{snapshot}.json", snapshot_bytes)
+    _immutable(r2, f"{prefix}/{snapshot}.sig", signature)
 
 
 def _public(key: str, limit: int) -> bytes:
@@ -249,7 +306,8 @@ def publish(mirror: Path, key_id: str, previous: bytes | None, expires: int) -> 
     if current_bytes not in (previous, candidate):
         raise RuntimeError("R2 stable pointer differs from the trusted previous pointer")
 
-    _publish_objects(r2, prefix, feed, sequence, snapshot_id, expires)
+    published = published_buckets(prefix, previous)
+    _publish_objects(r2, prefix, feed, sequence, snapshot_id, expires, published)
 
     if time.time() >= expires:
         raise RuntimeError("catalog candidate expired before the channel write")
