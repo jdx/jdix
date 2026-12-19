@@ -26,27 +26,38 @@ The last command prints `/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bi
 ## Prepare reviewed rows for immutable storage
 
 `bundle-rows` prepares a new local directory from a JSON array of approved
-resolutions. It writes one object to `rows/<sha256>.json` and a small
-`review.json` descriptor containing `schema` (`mise-pkg-approved-rows-v1`),
-`sha256` and `row_count`. Keep the descriptor with the approval in Git. The
-object key is the SHA-256 of its exact compact JSON bytes. Rows are sorted by
-tool, system, attribute, version and output using byte order. The sort keeps
-the object deterministic even when the input array is reordered.
+resolutions. It sorts the rows by tool, system, attribute, version and output
+in byte order, so any order of the same rows gives identical bytes. Each
+tool's rows become one compact JSON object at `rows/tools/<sha256>.json`.
+Each of 256 buckets, chosen by the first byte of the SHA-256 of the tool
+name, lists its tools and their object digests at `rows/buckets/<sha256>.json`.
+A root at `rows/roots/<sha256>.json` lists every bucket digest. Each key is
+the SHA-256 of the object's exact bytes, so an approval changes only the
+objects of the tools it touches, their buckets and the root.
+
+`review.json` holds `schema` (`mise-pkg-approved-rows-v3`), the root digest in
+`sha256`, the digest of the full canonical array in `rows_sha256` and
+`row_count`. Keep the descriptor with the approval in Git.
 
 ```sh
 work=$(mktemp -d)
 cli=$(python3 -B -m catalog.build)
 python3 -B -m catalog.rows fetch "$cli" >"$work/approved.json"
 "$cli" catalog bundle-rows "$work/bundle" "$work/approved.json"
-"$cli" catalog verify-rows "$work/bundle/review.json" \
-  "$work/bundle/rows/"*.json > "$work/verified-rows.json"
+"$cli" catalog verify-rows "$work/bundle/review.json" "$work/bundle" \
+  > "$work/verified-rows.json"
 ```
 
-Supply `verify-rows` with the descriptor from an independently trusted review.
-It checks the digest, schema, row count, resolution validity and canonical
-encoding before writing the exact verified array to stdout. The commands read
-local files and require neither a signing seed nor network access. Approval
-arrays and row objects are limited to 16 MiB and descriptors to 4 KiB.
+Supply `verify-rows` with the descriptor from an independently trusted review
+and a directory holding the objects under `rows/`. It checks the root, every
+bucket and every tool object against the digests that name them, then the
+schema, row count, resolution validity, preferences and canonical encoding
+before writing the exact verified array to stdout. The array must match
+`rows_sha256`. The commands read local files and require neither a signing
+seed nor network access. Descriptors are limited to 4 KiB, roots to 32 KiB,
+buckets and tool objects to 1 MiB, bundling inputs to 256 MiB and the
+canonical approved array to 16 MiB,
+the size discovery reads.
 
 ## Installer metadata
 

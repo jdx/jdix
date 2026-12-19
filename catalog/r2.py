@@ -25,6 +25,8 @@ SNAPSHOT_LIMIT = 4096
 ROOT_LIMIT = 32 * 1024
 BUCKET_LIMIT = 1024 * 1024
 SHARD_LIMIT = 4 * 1024 * 1024
+# The largest approved-row object: one tool's rows. No review object exceeds it.
+TOOL_LIMIT = 1024 * 1024
 SHARD_WORKERS = 4
 HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -33,6 +35,10 @@ class _AwsError(RuntimeError):
     def __init__(self, operation: str, key: str, code: str):
         self.code = code
         super().__init__(f"AWS {operation} failed for {key}: {code}")
+
+
+class Missing(RuntimeError):
+    """The public origin has no object at this key (HTTP 404)."""
 
 
 class _R2:
@@ -239,7 +245,8 @@ def _public(key: str, limit: int) -> bytes:
         )
         with connection.getresponse() as response:
             if response.status != 200:
-                raise RuntimeError(f"public read of {key} returned HTTP {response.status}")
+                error = Missing if response.status == 404 else RuntimeError
+                raise error(f"public read of {key} returned HTTP {response.status}")
             data = response.read(limit + 1)
             if len(data) > limit:
                 raise RuntimeError(f"public bytes differ for {key}: oversized object")
@@ -263,22 +270,52 @@ def _immutable(r2: _R2, key: str, data: bytes) -> None:
     _verify_public(key, data)
 
 
+def _review(path: Path) -> dict:
+    return json.loads(_read(path, 4096))
+
+
 def review_digest(path: Path) -> str:
-    return _hex(json.loads(_read(path, 4096))["sha256"])
+    """The root of the approved row tree a review descriptor pins."""
+    return _hex(_review(path)["sha256"])
 
 
-def fetch_rows(digest: str) -> bytes:
-    data = _public(f"rows/{_hex(digest)}.json", LIMIT)
+def approval_digest(path: Path) -> str:
+    """The digest of the canonical approved array a review descriptor pins.
+    Rust checks it against the tree; discovery keys its baselines by it."""
+    return _hex(_review(path)["rows_sha256"])
+
+
+REVIEW_KINDS = {"roots", "buckets", "tools"}
+
+
+def _review_key(kind: str, digest: str) -> str:
+    if kind not in REVIEW_KINDS:
+        raise ValueError(f"unknown review object kind {kind!r}")
+    return f"rows/{kind}/{_hex(digest)}.json"
+
+
+def fetch_review_object(kind: str, digest: str, limit: int) -> bytes:
+    """A public review object, only if its bytes have the expected digest."""
+    data = _public(_review_key(kind, digest), limit)
     if sha256(data).hexdigest() != digest:
-        raise ValueError("catalog rows do not match the reviewed digest")
+        raise ValueError(f"review object {kind}/{digest} does not match its digest")
     return data
 
 
-def upload_rows(data: bytes) -> None:
+def fetch_rows_array(digest: str) -> bytes:
+    """The published canonical array of approved rows with this digest. Only
+    rows approved before the per-tool tree have one."""
+    data = _public(f"rows/{_hex(digest)}.json", LIMIT)
+    if sha256(data).hexdigest() != digest:
+        raise ValueError("published rows do not match the reviewed array digest")
+    return data
+
+
+def upload_review_object(kind: str, data: bytes) -> None:
     """Stage a public object for review. This never updates the signed feed."""
-    if not 0 < len(data) <= LIMIT:
-        raise ValueError("invalid row object size")
-    _immutable(_R2(), f"rows/{sha256(data).hexdigest()}.json", data)
+    if not 0 < len(data) <= TOOL_LIMIT:
+        raise ValueError("invalid review object size")
+    _immutable(_R2(), _review_key(kind, sha256(data).hexdigest()), data)
 
 
 def get_pointer(key_id: str) -> bytes | None:

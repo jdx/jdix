@@ -15,7 +15,8 @@ cli=$(python3 -B -m catalog.build)
 work=$(mktemp -d)
 python3 -B -m catalog.rows fetch "$cli" >"$work/approved.json"
 "$cli" catalog discover --approved "$work/approved.json" --output "$work/proposed.json"
-diff -u <(jq -S . "$work/approved.json") <(jq -S . "$work/proposed.json")
+"$cli" catalog bundle-rows "$work/candidate" "$work/proposed.json"
+python3 -B -m catalog.rows changes "$work/candidate"
 "$cli" catalog rehearse
 ```
 
@@ -37,24 +38,44 @@ If an old closure becomes unavailable or the catalog exceeds publication
 limits, renewal fails. Review the affected locks before explicitly removing
 a version and rehearsing the revised set. Additional tools, outputs and historical
 pins stay in the proposed array for review. A new build of the same version
-needs manual review. [The review descriptor](review.json) pins the exact canonical
-array of approved rows by SHA-256 and count. A fetch reads that immutable
-object from `https://nix.jdx.dev/rows/<sha256>.json` and checks its digest,
-schema, count and contents before returning any rows.
+needs manual review. Approved rows live in R2 as a content-addressed tree:
+one object per tool under `https://nix.jdx.dev/rows/tools/`, 256 buckets
+keyed by a hash of the tool name under `rows/buckets/`, and a root under
+`rows/roots/`. [The review descriptor](review.json) pins the root, the
+SHA-256 of the full canonical array and the row count. A fetch downloads each
+object by the digest its parent names and checks it before reading further.
+The Rust verifier then checks the whole tree, schema, count and contents
+before returning any rows. Fetches can share an object store, so a second
+review downloads only the objects it changes.
+
+If R2 does not serve the root a review names (HTTP 404), and only then, a
+fetch rebuilds the tree from the published canonical array at
+`rows/<rows_sha256>.json`. It checks that array's digest, bundles it with the
+Rust CLI and requires the rebuilt `review.json` to match the reviewed one
+byte for byte before verifying. Approvals from before the per-tool tree have
+such an array, so pull requests and main verify them without credentials.
+A missing or damaged object below a served root still fails closed. Each
+`nix-index` run on main checks whether the reviewed root is served. If not,
+after main passes Buildkite, it rebuilds the tree the same way and stages
+it, root last (`python3 -B -m catalog.rows ensure "$cli"`). A manual
+dispatch without `publish` does the same, and so does a new-tool proposal
+before it links the current root. Staging a candidate reads every bucket of
+the current root again from the public origin and uploads the whole tree if
+any is missing or altered. Tool objects below unchanged buckets are reused:
+published objects are immutable and never deleted. If one is lost, every
+fetch of that tree fails closed until its exact bytes are restored.
 For a tool and system with several approved resolutions, wrap exactly one
 as `{"preferred": <resolution>}`. The publisher signs the reviewed choice as
 the default while exact historical versions stay available. Native checks
-still verify every resolution in the group. A reviewed array with any
-preference marker uses `mise-pkg-approved-rows-v2`. Arrays with only plain
-resolutions use `mise-pkg-approved-rows-v1`.
+still verify every resolution in the group.
 Adding a tool requires review of its upstream identity and a native executable
 check. Enroll it in daily release proposals by adding a release mapping to
 `catalog/discovery/discover.py`.
 
 The [Nix index workflow](../.github/workflows/nix-index.yml) runs daily at
-06:23 UTC. It stages new candidate rows in R2 and opens one PR for the new
-digest. Uploading rows does not authorize installation. Each PR links the
-old and proposed objects and the workflow diff. Buildkite installs every
+06:23 UTC. It stages the changed objects in R2 and opens one PR for the new
+root. Uploading rows does not authorize installation. Each PR lists only the
+changed tools, each linked to its old and new object. Buildkite installs every
 approved package on each main commit, in temporary prefixes on Linux x64 and
 Apple Silicon, checks the relocated binaries and removes the prefixes. It
 never runs them. A pull request installs only the rows it adds or changes,
@@ -66,8 +87,10 @@ discovery leaves those approvals in place and does not prevent renewal.
 
 ## Stage a manual pin change
 
-For a same-version rebuild, prepare the full proposed array and compare it
-with the approved rows above. A maintainer with bucket write access checks
+The daily workflow stages the trees it proposes. A change made by hand has
+no published array to rebuild from, so its tree must be staged before review.
+For a same-version rebuild, prepare the full proposed array, bundle it and
+list its changes as above. A maintainer with bucket write access checks
 the proposed revision and output, then stages the bytes from a trusted main
 checkout before opening the digest PR. Build the CLI before supplying any
 storage credentials. Keep credentials out of PR jobs and unreviewed code.
@@ -78,9 +101,12 @@ storage credentials. Keep credentials out of PR jobs and unreviewed code.
 python3 -B -m catalog.rows stage "$cli" "$work/bundle"
 ```
 
-After staging verifies public delivery, copy `$work/bundle/review.json` to
-`catalog/review.json` for review. Include the row diff and both digest URLs
-in the PR. Buildkite fetches the proposed object without credentials. Only
+Staging verifies the whole bundle, then uploads only the tool objects and
+buckets that differ from the root in `catalog/review.json`, and the root
+last. If it cannot read that root it uploads every object. Each upload is
+confirmed through the public origin. Then copy `$work/bundle/review.json` to
+`catalog/review.json` for review, and include the `changes` output in the PR.
+Buildkite fetches the proposed tree without credentials. Only
 the publisher on green main can turn reviewed pins into a signed snapshot.
 
 ## Publish or pause
@@ -127,7 +153,7 @@ the journal's pointer, and uploads every bucket if any read fails. To repair
 a lost shard, restore its exact bytes; its digest names them. See the
 [index format](../crates/mise-pkg-index/README.md).
 
-If public delivery of the reviewed object fails, restore the exact bytes at
+If public delivery of a reviewed object fails, restore the exact bytes at
 its digest before renewing. A missing or corrupt object blocks native checks
 and renewal. The current pointer remains valid only until its signed expiry.
 If rehearsal is blocked, an operator in a trusted main checkout can run
