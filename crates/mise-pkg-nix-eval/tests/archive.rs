@@ -433,7 +433,9 @@ fn joins_remain_paths_inside_the_verified_tree() {
             "{suffix}"
         );
     }
-    for suffix in ["/../secret", "/../..", "/", "/escape", "/../../lib/n"] {
+    // A trailing slash is dropped, so this is ./lib itself.
+    assert_eq!(eval(r#"import (./lib + "/")"#), eval("import ./lib"));
+    for suffix in ["/../secret", "/../..", "/escape", "/../../lib/n"] {
         assert!(
             eval(&format!(r#"import (./lib + "{suffix}")"#)).is_err(),
             "{suffix}"

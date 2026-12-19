@@ -350,3 +350,27 @@ fn a_set_plus_an_absolute_literal_names_a_file_in_its_source() {
     let broken = flake.replace("(import (self + /plain.nix))", "(import (self + /outside))");
     assert!(evaluate(&broken).is_err());
 }
+
+// Stock Nix 2.36.0 drops a trailing slash, even after a file name.
+#[test]
+fn a_trailing_slash_names_the_path_itself() {
+    let values = r#"value = builtins.toJSON [
+          (builtins.baseNameOf (./sub + "/"))
+          (builtins.readDir (./sub + "/"))
+          (builtins.baseNameOf (./sub + "/" + "n"))
+          (builtins.readDir ./sub/${""})
+          (builtins.readDir ((toString ./sub) + "/"))
+          (builtins.readFile ((toString ./sub) + "/n/"))
+          (builtins.readDir (./. + "/") ? sub)
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(
+        env["value"],
+        r#"["sub",{"n":"regular"},"subn",{"n":"regular"},{"n":"regular"},"proof\n",true]"#
+    );
+}

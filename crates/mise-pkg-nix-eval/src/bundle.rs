@@ -321,7 +321,8 @@ impl SourcePath {
     #[cfg(feature = "verified-sources")]
     pub(crate) fn join_lexical(&self, suffix: &str) -> Result<Self> {
         let rest = suffix.strip_prefix('/').ok_or(Error::InvalidSourcePath)?;
-        if !needs_lexical_join(rest) {
+        // A bare "/" names the path itself, as Nix drops a trailing slash.
+        if !rest.is_empty() && !needs_lexical_join(rest) {
             return self.append_archive_path(suffix);
         }
         let (_, tail) = self.target();
