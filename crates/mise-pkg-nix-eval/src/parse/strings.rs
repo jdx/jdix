@@ -96,6 +96,7 @@ fn dedent(mut text: String, first: bool, indent: usize) -> String {
 
 // Nix canonicalizes an absolute literal as it parses it: `.` and empty
 // components vanish and `..` removes the previous one, never above /.
+#[cfg(feature = "verified-sources")]
 fn canonical_absolute(text: &str) -> String {
     let mut components = Vec::new();
     for part in text.split('/') {
@@ -123,7 +124,10 @@ impl Parser<'_> {
             return if first == "/." {
                 Ok(Expr::FilesystemRoot)
             } else if first.starts_with('/') {
-                Ok(Expr::AbsolutePath(canonical_absolute(first).into()))
+                #[cfg(feature = "verified-sources")]
+                return Ok(Expr::AbsolutePath(canonical_absolute(first).into()));
+                #[cfg(not(feature = "verified-sources"))]
+                Ok(Expr::BlockedPath)
             } else {
                 relative(first)
             };

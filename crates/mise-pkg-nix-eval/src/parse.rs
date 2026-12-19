@@ -235,6 +235,7 @@ pub(crate) enum Expr {
     FilesystemRoot,
     // An absolute path literal other than /., canonical as Nix stores it.
     // Inert: it names no source tree and grants no filesystem access.
+    #[cfg(feature = "verified-sources")]
     AbsolutePath(Rc<str>),
     BlockedPath,
     InterpolatedPath(Vec<Expr>),

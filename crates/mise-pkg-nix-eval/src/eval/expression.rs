@@ -75,8 +75,9 @@ impl<'a> Eval<'a> {
                 Expr::AbsolutePath(path) if self.archive_mode() => {
                     Ok(Head::LexicalPath(path.clone(), None))
                 }
+                #[cfg(feature = "verified-sources")]
+                Expr::AbsolutePath(_) => Err(Error::InvalidSourcePath),
                 Expr::FilesystemRoot
-                | Expr::AbsolutePath(_)
                 | Expr::BlockedPath
                 | Expr::InterpolatedPath(_)
                 | Expr::FetchUrlPath => Err(Error::InvalidSourcePath),
