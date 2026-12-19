@@ -33,6 +33,7 @@ fn change(action: Action, yes: bool) -> Result<()> {
     let plan = system::plan(action).map_err(|refusal| Error::msg(refusal.to_string()))?;
     if plan.is_done() {
         println!("nothing to do: {}", system::status());
+        notes(&mut std::io::stderr().lock(), &plan.notes)?;
         return Ok(());
     }
     let pending: Vec<_> = plan.pending().collect();
@@ -45,6 +46,7 @@ fn change(action: Action, yes: bool) -> Result<()> {
         eprintln!("  {}. {}", n + 1, step.summary);
         eprintln!("     {}", step.command);
     }
+    notes(&mut std::io::stderr().lock(), &plan.notes)?;
     if !yes && !agree()? {
         return Err(Error::msg(format!(
             "nothing changed; run 'jdix store {}' in a terminal and answer y, or pass --yes",
@@ -57,6 +59,16 @@ fn change(action: Action, yes: bool) -> Result<()> {
     plan.run(&mut Sudo)
         .map_err(|failed| Error::msg(failed.to_string()))?;
     println!("{}", system::status());
+    Ok(())
+}
+
+/// What the plan says the user should know, such as who can unlock an
+/// encrypted volume. Shown with the commands, also with `--yes`, and when
+/// nothing is left to run.
+fn notes(out: &mut impl Write, notes: &[String]) -> std::io::Result<()> {
+    for note in notes {
+        writeln!(out, "note: {note}")?;
+    }
     Ok(())
 }
 
