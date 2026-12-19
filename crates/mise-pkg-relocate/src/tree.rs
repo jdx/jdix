@@ -361,6 +361,14 @@ impl CopyState {
             if let Some(kind) = archive {
                 return Err(binary::stale_archive(kind));
             }
+            // A dump's strings and instructions need the whole-file walk,
+            // which reads zsh's tokens back as text and keeps instructions.
+            if binary::zsh::is_wordcode(&magic) {
+                return Err(unsupported(format!(
+                    "zsh wordcode with store references exceeds the {} MiB file limit",
+                    INPUT_LIMIT >> 20
+                )));
+            }
             binary::count_renamed(&renamed.head, || renamed.text, &mut self.report)?;
         }
         file.set_permissions(Permissions::from_mode(if executable {

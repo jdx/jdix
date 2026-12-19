@@ -956,6 +956,32 @@ fn store_relocation_refuses_unchecked_mach_o_images() {
     }
 }
 
+/// A streamed file with zsh wordcode magic is renamed only if nothing in it
+/// changes: its strings and instructions need the whole-file walk.
+#[test]
+fn store_relocation_refuses_streamed_zsh_wordcode_it_would_change() {
+    let mut dump = 0x0405_0607_u32.to_le_bytes().to_vec();
+    dump.resize(crate::tree::INPUT_LIMIT as usize + 1, 0);
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let path = trees[1].1.join("big.zwc");
+    fs::write(&path, &dump).unwrap();
+    let store = store_dir();
+    relocate_store(&trees, store.path()).unwrap();
+    let copy = store
+        .path()
+        .join(&LIB["/nix/store/".len()..])
+        .join("big.zwc");
+    assert!(fs::read(copy).unwrap() == dump);
+
+    let mention = format!("{TOOL}/bin/sh");
+    dump[64..64 + mention.len()].copy_from_slice(mention.as_bytes());
+    fs::write(&path, &dump).unwrap();
+    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(error.to_string().contains("zsh wordcode"), "{error}");
+}
+
 /// The archive check reads the original bytes. A store directory can write
 /// `ustar` where a tar header has its magic, or a damaged header's bytes,
 /// and neither makes another file an archive.
