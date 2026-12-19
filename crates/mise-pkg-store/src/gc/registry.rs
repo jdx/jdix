@@ -17,8 +17,10 @@ use std::path::{Path, PathBuf};
 mod history;
 mod install;
 mod inventory;
+mod links;
 mod reclaim;
 pub use install::LeasedInstall;
+pub(crate) use links::recorded as linked;
 #[cfg(test)]
 pub(crate) use reclaim::INTERRUPT;
 pub use reclaim::Reclaimed;
@@ -455,6 +457,23 @@ impl Observation<'_> {
             inventory::check_identity(&registry, entry.object)?;
             store::check_inventory_root(&self.registry.store, entry.object)?;
         }
+        // A recorded object that a prefix still links is in use, and
+        // removing it would free nothing. Only objects nothing else retains
+        // are walked, by metadata alone. An unrecorded extra link fails
+        // closed wherever a tree is checked.
+        let provisional = decide(graph.clone(), &roots, now, 0).map_err(invalid)?;
+        for decision in provisional.objects.iter().filter(|d| d.is_candidate()) {
+            let object = decision.object;
+            if links::recorded(&self.registry.store, object)?
+                && links::has_extra_links(&self.registry.store, object)?
+            {
+                roots.push(Root {
+                    kind: RootKind::Linked,
+                    store_path: &object.store_path,
+                    nar_hash: &object.nar_hash,
+                });
+            }
+        }
         Ok((graph, roots))
     }
 
@@ -487,6 +506,8 @@ impl Registry {
             if name == history::DIRECTORY
                 || name == inventory::DIRECTORY
                 || name == reclaim::DIRECTORY
+                || name == links::DIRECTORY
+                || name == links::QUARANTINE
             {
                 store::open_private(&entry.path())?;
                 continue;
@@ -590,6 +611,7 @@ fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
     let tag = match kind {
         RootKind::Receipt => "receipt",
         RootKind::Pin => "pin",
+        RootKind::Linked => return Err(invalid("a linked object has no root record")),
         RootKind::Lease => "lease",
     };
     let record = format!(

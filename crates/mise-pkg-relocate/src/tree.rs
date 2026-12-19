@@ -67,6 +67,12 @@ pub struct CopyState {
     // compared against their input again.
     #[cfg(target_os = "linux")]
     no_clone: bool,
+    // Hard-link unchanged read-only inputs that cannot be cloned.
+    #[cfg(target_os = "linux")]
+    pub(crate) link: bool,
+    // The store paths whose files may be linked, if any may.
+    #[cfg(target_os = "linux")]
+    pub(crate) linkable: Option<std::collections::HashSet<String>>,
 }
 
 impl CopyState {
@@ -93,7 +99,7 @@ impl CopyState {
             if sign {
                 return Err(unsupported("cannot reproduce a signed Mach-O image"));
             }
-            existing.file(output, sealed_mode(executable), &data)?;
+            existing.file(input, output, sealed_mode(executable), &data)?;
         } else {
             // Signing rewrites the file. [seal] removes write access once the
             // entire relocation has been checked.
@@ -101,6 +107,26 @@ impl CopyState {
             let cloned = match sign {
                 false => self.clone_unchanged(input, output, &data)?,
                 true => None,
+            };
+            #[cfg(target_os = "linux")]
+            let cloned = match cloned {
+                // A refused clone: remove the empty file it left.
+                Some((file, false)) if self.link => {
+                    drop(file);
+                    fs::remove_file(output)?;
+                    if self.link_unchanged(input, output, &data, executable)? {
+                        return Ok(Copied::file(executable, &data));
+                    }
+                    None
+                }
+                // Without reflinks the contents were not compared yet.
+                None if !sign && self.link && self.no_clone => {
+                    if self.link_unchanged(input, output, &data, executable)? {
+                        return Ok(Copied::file(executable, &data));
+                    }
+                    None
+                }
+                cloned => cloned,
             };
             let (mut file, filled) = match cloned {
                 Some(created) => created,
@@ -168,6 +194,49 @@ impl CopyState {
             file.set_len(0)?;
         }
         Ok(Some((file, false)))
+    }
+
+    /// Hard-link an unchanged input instead of copying it, for a caller
+    /// that owns the input store and the prefix and has opted in. Only a
+    /// regular input this user owns, already in its final read-only mode
+    /// and holding exactly `data`, is linked. Any refusal, such as another
+    /// filesystem or too many links, leaves `output` absent for a copy.
+    /// An input replaced between the check and the link is an error.
+    /// Returns whether `output` is now a link.
+    #[cfg(target_os = "linux")]
+    fn link_unchanged(
+        &mut self,
+        input: &Path,
+        output: &Path,
+        data: &[u8],
+        executable: bool,
+    ) -> io::Result<bool> {
+        use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, linkat, open};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let Ok(fd) = open(input, flags, Mode::empty()) else {
+            return Ok(false);
+        };
+        let stat = fstat(&fd)?;
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+            || stat.st_uid != rustix::process::geteuid().as_raw()
+            || stat.st_mode & 0o7777 != sealed_mode(executable)
+        {
+            return Ok(false);
+        }
+        let mut file = File::from(fd);
+        if !same_file_contents(&mut file, data)? {
+            return Ok(false);
+        }
+        if linkat(CWD, input, CWD, output, AtFlags::empty()).is_err() {
+            return Ok(false);
+        }
+        let linked = output.symlink_metadata()?;
+        if (linked.dev(), linked.ino()) != (stat.st_dev, stat.st_ino) {
+            fs::remove_file(output)?;
+            return Err(invalid("linked input changed during relocation"));
+        }
+        count_link();
+        Ok(true)
     }
 
     #[cfg(target_os = "macos")]
@@ -375,6 +444,11 @@ pub(crate) fn seal(path: &Path) -> io::Result<()> {
     } else {
         return Ok(());
     };
+    // A hard-linked file already has its sealed mode, and its inode is
+    // shared with the store.
+    if meta.mode() & 0o7777 == mode {
+        return Ok(());
+    }
     fs::set_permissions(path, Permissions::from_mode(mode))
 }
 
@@ -736,22 +810,36 @@ fn count_clone() {
     CLONES.with(|count| count.set(count.get() + 1));
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LINKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "linux")]
+fn count_link() {
+    #[cfg(test)]
+    LINKS.with(|count| count.set(count.get() + 1));
+}
+
 // Whether the input still holds exactly these bytes, read in chunks.
 fn same_contents(path: &Path, data: &[u8]) -> io::Result<bool> {
-    let mut file = File::open(path)?;
+    same_file_contents(&mut File::open(path)?, data)
+}
+
+fn same_file_contents(file: &mut File, data: &[u8]) -> io::Result<bool> {
     if file.metadata()?.len() != data.len() as u64 {
         return Ok(false);
     }
     let mut buffer = vec![0; CHUNK.min(data.len().max(1))];
     let mut rest = data;
     while !rest.is_empty() {
-        let read = fill(&mut file, &mut buffer[..CHUNK.min(rest.len())])?;
+        let read = fill(file, &mut buffer[..CHUNK.min(rest.len())])?;
         if read == 0 || buffer[..read] != rest[..read] {
             return Ok(false);
         }
         rest = &rest[read..];
     }
-    Ok(fill(&mut file, &mut buffer[..1])? == 0)
+    Ok(fill(file, &mut buffer[..1])? == 0)
 }
 
 // Renaming the store directory decides each reference within its first

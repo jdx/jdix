@@ -228,14 +228,14 @@ impl<R: Read> Sink<R> for Extraction<'_> {
 
 // Check only the root node as [encode] would: owner, sealed mode, store
 // timestamp and type. A store object root is never a link.
-pub(super) fn check_root(path: &Path) -> io::Result<()> {
+pub(super) fn check_root(path: &Path, shared: bool) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
     let mode = meta.mode() & 0o7777;
     if meta.uid() != rustix::process::geteuid().as_raw()
         || meta.mtime() != STORE_MTIME.tv_sec
         || meta.mtime_nsec() != STORE_MTIME.tv_nsec
         || !(meta.is_dir() && mode == 0o555
-            || meta.is_file() && matches!(mode, 0o444 | 0o555) && meta.nlink() == 1)
+            || meta.is_file() && matches!(mode, 0o444 | 0o555) && (shared || meta.nlink() == 1))
     {
         return Err(invalid("unexpected store object root"));
     }
@@ -244,10 +244,17 @@ pub(super) fn check_root(path: &Path) -> io::Result<()> {
 
 // Reproduce the canonical NAR stream for an existing object. A path, marker,
 // or matching file size alone does not authenticate the cached contents.
-pub(super) fn encode(path: &Path, out: &mut impl Write, links: &Links) -> io::Result<()> {
+// Files of a `shared` object, one recorded before a managed prefix linked
+// it, may have extra links. Their contents are hashed all the same.
+pub(super) fn encode(
+    path: &Path,
+    out: &mut impl Write,
+    links: &Links,
+    shared: bool,
+) -> io::Result<()> {
     string(out, MAGIC)?;
     let mut remaining = MAX_NODES - 1;
-    encode_node(path, out, 0, &mut remaining, links)
+    encode_node(path, out, 0, &mut remaining, links, shared)
 }
 
 fn encode_node(
@@ -256,6 +263,7 @@ fn encode_node(
     depth: usize,
     remaining: &mut usize,
     links: &Links,
+    shared: bool,
 ) -> io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(invalid("stored tree exceeds depth limit"));
@@ -283,10 +291,10 @@ fn encode_node(
             string(out, b"name")?;
             string(out, name.as_bytes())?;
             string(out, b"node")?;
-            encode_node(&path.join(name), out, depth + 1, remaining, links)?;
+            encode_node(&path.join(name), out, depth + 1, remaining, links, shared)?;
             string(out, b")")?;
         }
-    } else if meta.is_file() && matches!(mode, 0o444 | 0o555) && meta.nlink() == 1 {
+    } else if meta.is_file() && matches!(mode, 0o444 | 0o555) && (shared || meta.nlink() == 1) {
         string(out, b"regular")?;
         if mode == 0o555 {
             string(out, b"executable")?;
