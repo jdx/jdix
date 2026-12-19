@@ -1,0 +1,64 @@
+---
+title: Why jdix?
+description: Why we built a clean-room MIT Rust reimplementation of Nix designed for developer machines, rootless stores, and deep mise integration.
+---
+
+# Why jdix?
+
+Nix solved a genuinely hard problem: reproducible, declarative developer environments and binary caches backed by nixpkgs — the largest, freshest software repository in the world.
+
+What holds Nix back for most teams is not the model, it is the **operational footprint**:
+
+- Installing Nix requires root access, a system-wide `/nix` mount (and APFS volume plumbing on macOS), dedicated `_nixbld*` users, and a persistent `nix-daemon`.
+- Uninstalling or repairing a broken macOS upgrade is notoriously painful.
+- Embedding Nix inside another tool (like [mise](https://mise.jdx.dev)) is blocked both operationally (requiring a host Nix install) and legally (upstream Nix is LGPL-2.1 C++).
+
+`jdix` exists to deliver the upside of Nix — **flakes, nixpkgs, exact derivations, and `cache.nixos.org`** — as a portable, single-user Rust tool and embeddable MIT library.
+
+## Core design bets
+
+### 1. Rootless by default, `/nix/store` by choice
+
+Most developers just want to clone a repo and run its tools. Requiring `sudo` before the first command kills adoption.
+
+`jdix` defaults to a private store under `$HOME`, relocating binaries into fixed-width aliases with hard-link/reflink deduplication and in-place Mach-O ad-hoc signing on macOS. When you want zero-relocation performance on huge closures, `jdix store setup` creates a clean, single-user `/nix/store` (including FileVault-encrypted APFS volumes on macOS) without a daemon and without ever touching an existing Nix installation.
+
+### 2. No daemon, no build users
+
+Developer laptops are single-user machines. Dropping `nix-daemon` and multi-user build pools removes an entire class of installation, upgrade, and cross-platform failure modes. Builds run as your user inside a strict sandbox (Bubblewrap on Linux, Seatbelt on macOS), with atomic publication and live-root garbage collection.
+
+### 3. Clean-room MIT Rust with zero `unsafe`
+
+Every layer of `jdix` — lexer, parser, lazy evaluator, NAR/narinfo codec, binary relocator, Mach-O ad-hoc signer, store, sandbox runner, and signed catalog — is written from scratch in safe Rust (`unsafe_code = "forbid"`).
+
+- **Permissive licensing:** MIT throughout, verified on every commit with `cargo-deny`. No GPL or LGPL code or dependencies, so `mise` and other Rust tools can embed it directly.
+- **Black-box compatibility:** Behavior is pinned against official Nix 2.36 via differential tests and a 106-project real-flake scoreboard rather than copying upstream internals.
+
+### 4. First-class integration with `mise`
+
+Developers rarely live in a 100% Nix world. Teams adopt Nix flakes alongside `mise.toml` tasks, Node/Python/Rust version pins, and project-scoped C/C++ libraries.
+
+Because `jdix` shares its core libraries with `mise`, you get three seamless workflows:
+
+1. **Flake-only projects** — zero `mise.toml`, zero checkout edits, zero lockfile drift.
+2. **`mise` projects** — `nix:` tools and `[packages]` libraries locked reproducibly in `mise.lock` alongside Conda and Homebrew.
+3. **Mixed projects** — compose a flake's dev shell as a layer underneath `mise.toml` tools, tasks, and environment variables with predictable precedence.
+
+### 5. Fast warm paths & fail-closed security
+
+- **Warm shells in milliseconds:** Trace-based evaluation caching skips re-evaluating unchanged flake inputs, and file-fingerprint reuse avoids re-hashing gigabytes of store objects on every command.
+- **Fail closed everywhere:** Bad signatures, corrupted NARs, network errors, lock mismatches, or missing sandboxes stop immediately rather than silently degrading trust.
+- **No surprise execution:** Entering a directory never runs `shellHook` or code-bearing environment variables (`BASH_ENV`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) without explicit trust.
+
+## How jdix differs from Nix, Lix, Tvix, and Snix
+
+| Project | Implementation | License | Daemon / `/nix` | Primary focus |
+|---|---|---|---|---|
+| **Nix** | C++ | LGPL-2.1 | Required | Upstream reference implementation & NixOS |
+| **Lix** | C++ (Nix fork) | LGPL-2.1 | Required | Community fork focused on Nix correctness & UX |
+| **Tvix / Snix** | Rust | MIT / Apache-2.0 | Custom stores / daemons | Modular Nix evaluator & build infrastructure |
+| **jdix** | Clean-room Rust | MIT | Rootless default; opt-in single-user `/nix/store` | Practical Nix replacement for developer workflows & `mise` |
+
+## What jdix is *not*
+
+`jdix` is built for **developer workflows and CI**, not operating-system administration. NixOS system configuration (`nixos-rebuild`), multi-user shared build daemons, and legacy `nix-env` profiles are explicitly out of scope.

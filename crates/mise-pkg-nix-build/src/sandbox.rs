@@ -30,6 +30,19 @@ pub(crate) enum Workspace<'a> {
 pub enum SandboxError {
     #[error("could not launch {LAUNCHER} for isolated build{LAUNCH_ADVICE}: {0}")]
     Launch(#[source] io::Error),
+    /// The host's sandbox tool is too old for an option this sandbox needs.
+    /// Only Linux reports it.
+    #[error(
+        "{LAUNCHER} is {version}, which lacks {option} (added in Bubblewrap {since}). \
+         Install Bubblewrap {since} or later as {LAUNCHER}. Installs from a binary \
+         cache need no sandbox"
+    )]
+    Outdated {
+        /// `bwrap --version` output, such as `bubblewrap 0.9.0`.
+        version: String,
+        option: &'static str,
+        since: &'static str,
+    },
     #[error("{NAME} could not create the build sandbox: {message}{hint}")]
     Setup {
         /// The sandbox tool's own diagnostic, or its exit status if it
@@ -39,13 +52,18 @@ pub enum SandboxError {
     },
 }
 
-/// A likely cause of a failed sandbox setup, detected from the host.
+/// Where the Linux sandbox requirements and their fixes are documented.
+const LINUX_DOCS: &str = "https://github.com/jdx/mise-pkg/tree/main/crates/mise-pkg-nix-build#linux-sandbox-requirements";
+
+/// A likely cause of a failed sandbox setup.
 ///
-/// Detection reads marker files and sysctls; it does not establish which
-/// control denied the setup. Each hint therefore leads with the binary cache,
-/// and presents any change to host or container policy as a trade-off.
-/// Every hint describes a Linux host. On macOS the hint is always
-/// [SandboxHint::Unknown].
+/// Detection reads Bubblewrap's own message, this process's AppArmor label,
+/// sysctls and container markers. Only a namespace limit shows up in
+/// Bubblewrap's message; the other hints say where the process runs, not
+/// which control denied the setup. Each hint therefore says that binary cache
+/// installs need no sandbox, names the change that lets the sandbox start, and
+/// presents any change to host or container policy as a trade-off. Every hint describes a
+/// Linux host. On macOS the hint is always [SandboxHint::Unknown].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SandboxHint {
@@ -54,9 +72,19 @@ pub enum SandboxHint {
     Docker,
     /// Another container runtime, such as Podman.
     Container,
-    /// `kernel.apparmor_restrict_unprivileged_userns` is enabled.
+    /// `kernel.apparmor_restrict_unprivileged_userns` is enabled, so
+    /// `/usr/bin/bwrap` needs an AppArmor profile that allows user namespaces.
+    /// Ubuntu 24.04 ships none. Whether a profile is loaded can't be read
+    /// without root, so the hint names both cases.
     AppArmor,
-    /// Unprivileged user namespaces are disabled by a sysctl.
+    /// This process already runs in a user namespace that AppArmor restricts,
+    /// such as inside another Bubblewrap sandbox on Ubuntu, which cannot
+    /// create another.
+    Nested,
+    /// Creating a namespace hit a limit: unprivileged user namespaces are
+    /// disabled by a sysctl, a `user.max_*_namespaces` limit is zero or used
+    /// up, the nesting depth is reached, or a parent sandbox
+    /// (`bwrap --disable-userns`) allows no more.
     UserNamespacesDisabled,
     Unknown,
 }
@@ -65,32 +93,46 @@ impl fmt::Display for SandboxHint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             Self::Docker => {
-                "Install from a binary cache instead of building. This is a Docker \
-                 container, and Docker's default seccomp and AppArmor profiles and \
-                 masked /proc paths block Bubblewrap. Relaxing them with \
-                 --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
-                 --security-opt systempaths=unconfined weakens the isolation between \
-                 the container and its host"
+                "This is a Docker container, and Docker's default seccomp and \
+                 AppArmor profiles and masked /proc paths block Bubblewrap. \
+                 Relaxing them with --security-opt seccomp=unconfined --security-opt \
+                 apparmor=unconfined --security-opt systempaths=unconfined weakens the \
+                 isolation between the container and its host"
             }
             Self::Container => {
-                "Install from a binary cache instead of building. This is a container, \
-                 and its runtime may block the user namespaces, mounts or new /proc \
-                 that Bubblewrap needs"
+                "This is a container, and its runtime may block the user namespaces, \
+                 mounts or new /proc that Bubblewrap needs"
             }
             Self::AppArmor => {
-                "Install from a binary cache instead of building. This kernel restricts \
-                 unprivileged user namespaces through AppArmor \
-                 (kernel.apparmor_restrict_unprivileged_userns = 1). An AppArmor profile \
-                 for /usr/bin/bwrap can allow them"
+                "This kernel restricts unprivileged user namespaces through AppArmor \
+                 (kernel.apparmor_restrict_unprivileged_userns = 1), so \
+                 /usr/bin/bwrap needs an AppArmor profile that allows them. Ubuntu 25.04 \
+                 and later ship one (bwrap-userns-restrict); on Ubuntu 24.04 an \
+                 administrator can install an equivalent profile. If such a profile \
+                 is loaded, the message above names another cause"
+            }
+            Self::Nested => {
+                "This process already runs in a user namespace that AppArmor \
+                 restricts, such as inside another Bubblewrap sandbox, and cannot \
+                 create another. Run outside that sandbox"
             }
             Self::UserNamespacesDisabled => {
-                "Install from a binary cache instead of building. Unprivileged user \
-                 namespaces are disabled (kernel.unprivileged_userns_clone or \
-                 user.max_user_namespaces), and no container setting changes that"
+                "Creating a namespace hit a limit here. Unprivileged user namespaces \
+                 may be disabled (kernel.unprivileged_userns_clone = 0 or \
+                 user.max_user_namespaces = 0), a user.max_*_namespaces limit such as \
+                 max_net_namespaces may be zero or used up, or a parent sandbox \
+                 (bwrap --disable-userns) or the nesting depth may allow no more. An \
+                 administrator can raise a sysctl; for a parent sandbox, run outside \
+                 it or start it without --disable-userns. No container setting \
+                 changes that"
             }
             Self::Unknown => return Ok(()),
         };
-        write!(f, ". {text}")
+        write!(
+            f,
+            ". Installs from a binary cache need no sandbox, but local builds, \
+             development shells and sandboxed apps do. {text}. See {LINUX_DOCS}"
+        )
     }
 }
 

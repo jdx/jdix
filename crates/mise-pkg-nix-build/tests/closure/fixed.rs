@@ -314,6 +314,36 @@ fn fixed_outputs_with_one_path_are_fetched_once() {
     assert_eq!(output["out"].object.store_path, src());
     assert_eq!(upstream.requested(), [SRC2_URL]);
 
+    // A poetry2nix PyPI download tries only a predicted URL, so a ready
+    // sibling that lists its own URLs is used instead, even for the root.
+    let mut pypi = closure.derivations[SRC_DRV].json.clone();
+    as_pypi(&mut pypi);
+    let document = json!({
+        "version": 4,
+        "derivations": {
+            base(SRC_DRV): pypi,
+            base(SRC2_DRV): closure.derivations[SRC2_DRV].json,
+        },
+    });
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &dirs.builds,
+        &StoreInputs::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
+    // Alone, it is used.
+    let document = json!({"version": 4, "derivations": { base(SRC_DRV): document["derivations"][base(SRC_DRV)] }});
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &dirs.builds,
+        &StoreInputs::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC_DRV)]);
+
     // Ordinary builds sharing an output are still ambiguous.
     let tool = &closure.derivations[TOOL_DRV].json;
     let mut twin = tool.clone();
@@ -334,6 +364,26 @@ fn fixed_outputs_with_one_path_are_fetched_once() {
         matches!(&error, BuildError::Invalid(m) if m.contains("ambiguous")),
         "{error}"
     );
+}
+
+const PYPI_SCRIPT: &str = "6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh";
+
+/// Turn a fixed output into a poetry2nix PyPI download of the same file.
+fn as_pypi(drv: &mut Value) {
+    drv.as_object_mut().unwrap().remove("structuredAttrs");
+    drv["builder"] = json!("/nix/store/00000000000000000000000000000000-bash/bin/bash");
+    drv["args"] = json!(["-e", format!("/nix/store/{PYPI_SCRIPT}")]);
+    drv["inputs"] = json!({"srcs": [PYPI_SCRIPT], "drvs": {}});
+    let out = drv["env"]["out"].clone();
+    drv["env"] = json!({
+        "out": out,
+        "builder": drv["builder"],
+        "name": drv["name"],
+        "system": drv["system"],
+        "curlOpts": "",
+        "outputHashMode": "flat",
+        "predictedURL": "https://files.pythonhosted.invalid/src.txt",
+    });
 }
 
 #[test]
@@ -367,7 +417,17 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
     let bad_ip: fn(&mut Value) = |drv| {
         drv["structuredAttrs"]["urls"] = json!(["https://[::::]/src.txt"]);
     };
-    for edit in [unsupported, uncached_mirrors, http_only, bad_port, bad_ip] {
+    // A poetry2nix PyPI download only tries a predicted URL, so it is
+    // used only when no sibling works.
+    let pypi: fn(&mut Value) = as_pypi;
+    for edit in [
+        unsupported,
+        uncached_mirrors,
+        http_only,
+        bad_port,
+        bad_ip,
+        pypi,
+    ] {
         let dirs = Dirs::new();
         let plan = dirs.plan_closure(&with_first(edit), &cache).unwrap();
         assert_eq!(plan.fetches(), [SRC2_DRV]);
@@ -532,13 +592,13 @@ fn a_local_mirrors_list_is_staged_with_the_sources() {
     let mut cache = FakeCache::new();
     populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
     let plan_with = |nar: &[u8], dirs: &Dirs| {
-        ClosurePlan::with_sources(
+        let sources = BTreeMap::from([(list.clone(), nar)]);
+        ClosurePlan::new(
             &closure,
             Some("out"),
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
-            &BTreeMap::from([(list.clone(), nar)]),
+            dirs.build_dirs(),
+            ClosureOptions::new().with_sources(&sources),
             |key| cache.fetch(key),
         )
     };
@@ -594,13 +654,13 @@ fn a_local_mirrors_list_is_staged_with_the_sources() {
     first["structuredAttrs"]["mirrorsListFile"] = json!(list_x);
     closure_x.sources.insert(list_x.clone());
     let dirs = Dirs::new();
-    let plan = ClosurePlan::with_sources(
+    let sources = BTreeMap::from([(list_x.clone(), executable.as_slice())]);
+    let plan = ClosurePlan::new(
         &closure_x,
         Some("out"),
         &cache.client(),
-        &dirs.store,
-        &dirs.builds,
-        &BTreeMap::from([(list_x.clone(), executable.as_slice())]),
+        dirs.build_dirs(),
+        ClosureOptions::new().with_sources(&sources),
         |key| cache.fetch(key),
     )
     .unwrap();

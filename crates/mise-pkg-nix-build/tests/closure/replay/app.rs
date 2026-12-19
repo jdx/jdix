@@ -132,11 +132,15 @@ fn sandboxed_local_app_uses_only_its_original_runtime_closure() {
     cache.add(env["stdenv"].as_str().unwrap(), Node::Dir(vec![]), &[boot]);
     let client = cache.client();
     let dirs = Dirs::new();
-    let selection = (closure, app.output());
     let plan = root
-        .plan_recorded(selection, &client, &dirs.store, &dirs.builds, |k| {
-            cache.fetch(k)
-        })
+        .plan_recorded(
+            closure,
+            app.output(),
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |k| cache.fetch(k),
+        )
         .unwrap();
     assert_eq!(plan.plan().builds(), [closure.drv_path.as_str()]);
     let (package, receipt) = plan.realize_trusted().unwrap();
@@ -148,7 +152,16 @@ fn sandboxed_local_app_uses_only_its_original_runtime_closure() {
     let pin = receipt.publish(&path).unwrap();
     assert!(LocalBuildReceipt::open(&path, [0; 32]).is_err());
     let receipt = LocalBuildReceipt::open(&path, pin).unwrap();
-    let replay = || receipt.restore_package(&root, selection, &client, (&dirs.store, &dirs.builds));
+    let replay = || {
+        receipt.restore_package(
+            &root,
+            closure,
+            app.output(),
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+        )
+    };
     let mut wrong = resolved.clone();
     wrong.program = Some(out.to_owned());
     assert!(

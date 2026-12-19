@@ -5,6 +5,8 @@ mod dangling;
 mod deep;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod existing;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fingerprint;
 mod fuzz;
 mod gnu_archive;
 #[cfg(target_os = "linux")]

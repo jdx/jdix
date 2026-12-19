@@ -18,10 +18,18 @@ local linters = new Mapping<String, Step> {
 }
 
 hooks {
+    // Workspace clippy is too slow to run at every commit in parallel sessions;
+    // CI's lint task runs it. `hk check` and `hk fix` still include it.
     ["pre-commit"] {
         fix = true
         stash = "git"
-        steps = linters
+        steps = new Mapping<String, Step> {
+            for (name, step in linters) {
+                when (name != "cargo-clippy") {
+                    [name] = step
+                }
+            }
+        }
     }
     ["fix"] {
         fix = true

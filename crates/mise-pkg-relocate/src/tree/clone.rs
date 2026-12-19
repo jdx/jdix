@@ -24,8 +24,8 @@
 //! through the per-file copy, which reports any error itself.
 
 use super::{
-    DirectoryDigest, INPUT_LIMIT, Identity, Paths, cache_source, check_linked_python_cache,
-    directory_names, file_digest, link_digest, read_file, sealed_mode,
+    DirectoryDigest, Identity, Paths, cache_source, check_linked_python_cache, directory_names,
+    file_digest, input_limit, link_digest, read_file, sealed_mode,
 };
 use crate::{Report, binary};
 use sha2::Digest as _;
@@ -126,14 +126,15 @@ fn node(
         });
     }
     let executable = meta.mode() & 0o111 != 0;
+    let limit = input_limit();
     if !meta.is_file()
         || !stored
         || meta.mode() & 0o7777 != sealed_mode(executable)
-        || meta.len() > INPUT_LIMIT
+        || meta.len() > limit
     {
         return None;
     }
-    let data = read_file(input, INPUT_LIMIT).ok()?;
+    let data = read_file(input, limit).ok()?;
     if !executable && depth == 4 && crate::terminfo::candidate(input, &data) {
         return None;
     }
@@ -141,7 +142,7 @@ fn node(
     let mut report = Report::default();
     let sign = binary::rewrite_file(&mut rewritten, paths, &mut report, || {
         cache_source(input, depth, paths)?
-            .map(|py| read_file(&py, INPUT_LIMIT))
+            .map(|py| read_file(&py, limit))
             .transpose()
     })
     .ok()?;

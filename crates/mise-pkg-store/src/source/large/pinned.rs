@@ -172,7 +172,7 @@ impl PinnedArchive {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Data::File(file) => Backing::File(file),
         };
-        Ok(LargeSource(VerifiedSource::from_parts(
+        Ok(LargeSource::untraced(VerifiedSource::from_parts(
             self.digest,
             self.nar_size,
             Cow::Borrowed(&self.index),

@@ -141,6 +141,15 @@ enum Thunk<'a> {
     // A forced variable alias points directly at the memoized target. Nested
     // equality distinguishes a shared value from two equivalent expressions.
     Alias(Id),
+    // The identity of a traced tree, such as a root flake's outPath or
+    // narHash, or its Git metadata when `metadata` is set. Forcing it
+    // records that it was exposed, then aliases the value.
+    #[cfg(feature = "verified-sources")]
+    Observed {
+        tree: TreeId,
+        value: Id,
+        metadata: bool,
+    },
     Unsupported(&'static str),
     Busy,
     Done(Head<'a>),
@@ -624,6 +633,21 @@ impl<'a> Eval<'a> {
             Thunk::JsonRecord(record) => self.json_record(record)?,
             Thunk::Unsupported(feature) => return Err(Error::Unsupported(feature)),
             Thunk::Alias(target) => return self.force(target, depth),
+            #[cfg(feature = "verified-sources")]
+            Thunk::Observed {
+                tree,
+                value,
+                metadata,
+            } => {
+                let source = self.archive_source(tree)?;
+                if metadata {
+                    source.record_metadata();
+                } else {
+                    source.record_identity();
+                }
+                self.heap[id] = Thunk::Alias(self.identity(value));
+                return self.force(value, depth);
+            }
             Thunk::Busy => return Err(Error::Recursion),
             Thunk::Done(value) => return Ok(value),
             Thunk::Pending(Expr::Var(name, slot), env) => {

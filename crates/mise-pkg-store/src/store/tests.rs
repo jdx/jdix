@@ -8,6 +8,7 @@ use std::os::unix::fs::symlink;
 use std::sync::Barrier;
 
 mod compression;
+mod fingerprint;
 
 const NAME: &str = "00000000000000000000000000000000-example";
 const ROOT: &str = "/nix/store/00000000000000000000000000000000-example";
@@ -442,6 +443,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
         store,
         dependencies: HashSet::new(),
         verbatim: true,
+        fingerprinted: false,
     };
     let size = cache.file.len() as u64;
     let mut fetch = |key: &str| Ok(cache.fetch(key));
@@ -637,6 +639,7 @@ fn file_and_directory_stages_match_the_final_path_length() {
                     store: store.path(),
                     dependencies: HashSet::new(),
                     verbatim: false,
+                    fingerprinted: false,
                 },
                 len,
                 &mut vec![],

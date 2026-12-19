@@ -88,7 +88,5 @@ if __name__ == "__main__":
         args.check.write_text(json.dumps(check_rows(cli, args.since, args.shard)) + "\n")
         print(checker)
     else:
-        # Each signing and verification pass checks every row's full closure
-        # within 60 seconds. Optimize the signature arithmetic in the dev CLI.
-        artifacts = build("--config", "profile.dev.package.curve25519-dalek.opt-level=3")
+        artifacts = build()
         print(executable(artifacts, "bin", "mise-pkg"))

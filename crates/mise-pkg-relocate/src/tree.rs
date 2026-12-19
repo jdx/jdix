@@ -16,7 +16,7 @@ mod clone;
 mod existing;
 #[cfg(test)]
 pub(crate) use existing::LABELED;
-pub(crate) use existing::{Checks, Existing};
+pub(crate) use existing::{Checks, Existing, check_host};
 #[cfg(target_os = "linux")]
 pub(crate) mod sync;
 
@@ -167,11 +167,15 @@ impl CopyState {
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(staged) = binary::Staged::prepare(input, name, &data)? {
+                    // Compared after the group is signed, in this place in
+                    // walk order.
+                    let at = self.checks.as_mut().map(Checks::reserve);
                     return Ok(Copied::Reused(Box::new(Reused {
                         staged,
                         input: input.to_owned(),
                         output: output.to_owned(),
                         executable,
+                        at,
                     })));
                 }
                 data = binary::signed_copy(input, name, &data)?;
@@ -431,7 +435,7 @@ impl CopyState {
         if let Some(kind) = kind {
             return Err(unsupported(format!(
                 "{kind} exceeds the {} MiB file limit",
-                INPUT_LIMIT >> 20
+                input_limit() >> 20
             )));
         }
         // A dump's strings and instructions need the whole-file walk, which
@@ -441,7 +445,7 @@ impl CopyState {
         let too_large = || {
             unsupported(format!(
                 "zsh wordcode with store references exceeds the {} MiB file limit",
-                INPUT_LIMIT >> 20
+                input_limit() >> 20
             ))
         };
         if wordcode
@@ -582,6 +586,8 @@ struct Reused {
     input: std::path::PathBuf,
     output: std::path::PathBuf,
     executable: bool,
+    /// Its number in walk order among the comparisons of [CopyState::checks].
+    at: Option<usize>,
 }
 
 impl Copied {
@@ -636,7 +642,14 @@ fn sign_images(children: &mut [Copied], state: &mut CopyState) -> io::Result<()>
                     .as_ref()
                     .ok_or_else(|| invalid("expected an existing relocation"))?;
                 let mode = sealed_mode(reused.executable);
-                existing.file(&reused.input, &reused.output, mode, &bytes)?;
+                let compared = existing.file(&reused.input, &reused.output, mode, &bytes);
+                if let Err(error) = compared {
+                    // Report it in walk order with the queued comparisons.
+                    return Err(match (reused.at, &state.checks) {
+                        (Some(at), Some(checks)) => checks.fail(at, error),
+                        _ => error,
+                    });
+                }
                 *child = Copied::file(reused.executable, &bytes);
             }
             Copied::Ready(_) => {}
@@ -993,14 +1006,15 @@ fn copy_node(
             return Ok(copied);
         }
         let executable = meta.mode() & 0o111 != 0;
-        if paths.renames_store() && state.existing.is_none() && meta.len() > INPUT_LIMIT {
+        let limit = input_limit();
+        if paths.renames_store() && state.existing.is_none() && meta.len() > limit {
             return state
                 .stream_store_file(input, output, paths, executable)
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())));
         }
         // Scanning and validating the embedded binary tables needs the whole
         // file. Avoid unbounded allocations for unexpectedly large artifacts.
-        let mut data = read_file(input, INPUT_LIMIT)?;
+        let mut data = read_file(input, limit)?;
         let terminfo = !executable && depth == 4 && crate::terminfo::candidate(input, &data);
         let sign = if terminfo && paths.renames_store() {
             // Renaming the store directory keeps every length, so terminfo
@@ -1022,7 +1036,7 @@ fn copy_node(
         } else {
             binary::rewrite_file(&mut data, paths, &mut state.report, || {
                 cache_source(input, depth, paths)?
-                    .map(|py| read_file(&py, INPUT_LIMIT))
+                    .map(|py| read_file(&py, limit))
                     .transpose()
             })
         }
@@ -1048,7 +1062,7 @@ fn check_linked_python_cache(link: &Path, depth: usize, paths: &Paths) -> io::Re
         return Err(unsupported("linked __pycache__ directory"));
     }
     if let Some(source) = python_source(link, depth)?
-        && paths.rewrite(&mut read_file(&source, INPUT_LIMIT)?)?
+        && paths.rewrite(&mut read_file(&source, input_limit())?)?
     {
         return Err(unsupported(
             "linked CPython cache whose source is relocated",
@@ -1066,7 +1080,9 @@ fn cache_source(pyc: &Path, depth: usize, paths: &Paths) -> io::Result<Option<Pa
         Err(error) if paths.renames_store() && error.kind() == io::ErrorKind::Unsupported => {
             Ok(None)
         }
-        Ok(Some(source)) if paths.renames_store() && fs::metadata(&source)?.len() > INPUT_LIMIT => {
+        Ok(Some(source))
+            if paths.renames_store() && fs::metadata(&source)?.len() > input_limit() =>
+        {
             Ok(None)
         }
         found => found,
@@ -1164,6 +1180,35 @@ pub(super) const INPUT_LIMIT: u64 = 256 << 20;
 // The verifier has no pre-signing size, so use the same absolute bound
 // here and when reading the signed image for entitlement checks.
 pub(super) const FINAL_LIMIT: u64 = INPUT_LIMIT + (16 << 20);
+
+#[cfg(not(test))]
+#[inline]
+pub(super) fn input_limit() -> u64 {
+    INPUT_LIMIT
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INPUT_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(INPUT_LIMIT) };
+}
+
+#[cfg(test)]
+pub(super) fn input_limit() -> u64 {
+    TEST_INPUT_LIMIT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn with_input_limit<T>(limit: u64, f: impl FnOnce() -> T) -> T {
+    struct Reset(u64);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_INPUT_LIMIT.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_INPUT_LIMIT.with(|cell| cell.replace(limit));
+    let _reset = Reset(prev);
+    f()
+}
 
 fn open_file(path: &Path, limit: u64) -> io::Result<(io::Take<File>, u64)> {
     let file = File::open(path)?;
@@ -1445,10 +1490,24 @@ fn copy_directory(
             // pending copies, each holding a private directory open, never
             // accumulate with depth.
             for name in &group[1..] {
-                if fs::symlink_metadata(input.join(name))?.is_dir() {
-                    break;
+                let next =
+                    fs::symlink_metadata(input.join(name)).and_then(|meta| match meta.is_dir() {
+                        true => Ok(None),
+                        false => child(name, state).map(Some),
+                    });
+                match next {
+                    Ok(Some(node)) => nodes.push(node),
+                    Ok(None) => break,
+                    Err(error) => {
+                        // Compare the staged copies before this one first,
+                        // so that a mismatch among them, earlier in walk
+                        // order, is the one reported.
+                        if state.existing.is_some() {
+                            let _ = sign_images(&mut nodes, state);
+                        }
+                        return Err(error);
+                    }
                 }
-                nodes.push(child(name, state)?);
             }
             sign_images(&mut nodes, state)?;
             let taken = nodes.len();

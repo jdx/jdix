@@ -16,12 +16,14 @@ use std::path::Path;
 
 mod develop;
 mod execute;
+mod options;
 #[cfg(target_os = "linux")]
 mod program;
 mod receipt;
 mod replay;
 mod system;
 pub use develop::{DevShellInputs, dev_shell_inputs};
+pub use options::{BuildDirs, ClosureOptions, PlanOptions};
 #[cfg(target_os = "linux")]
 pub(crate) use program::GoVendorEnv;
 #[cfg(target_os = "linux")]
@@ -84,11 +86,11 @@ pub(crate) enum Goal<'a> {
 #[derive(Default)]
 pub struct FixedOutputNars<'a>(BTreeMap<String, &'a [u8]>);
 
-struct LocalInputs<'a> {
-    sources: Cow<'a, BTreeMap<String, &'a [u8]>>,
-    git: Option<&'a crate::ShallowGitSources<'a>>,
-    fixed_nars: &'a FixedOutputNars<'a>,
-    public_go_proxy: Option<&'a PublicGoProxy>,
+pub(crate) struct LocalInputs<'a> {
+    pub(crate) sources: Cow<'a, BTreeMap<String, &'a [u8]>>,
+    pub(crate) git: Option<&'a crate::ShallowGitSources<'a>>,
+    pub(crate) fixed_nars: &'a FixedOutputNars<'a>,
+    pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -207,7 +209,7 @@ impl ClosurePlan {
     /// one builds all of its outputs. As in Nix, outputs the cache has are
     /// installed even then, and the build keeps them in place of its own
     /// copies once it has checked that both have the same store path. Their
-    /// sources must be in the cache unless supplied to [Self::with_sources].
+    /// sources must be in the cache unless supplied via [ClosureOptions::with_sources].
     /// An uncached fixed output joins the graph to be downloaded by
     /// [crate::Fetcher] at execution. Its builder never runs, so its inputs
     /// are never looked up, apart from a `mirror://` URL's mirrors list, which
@@ -226,6 +228,9 @@ impl ClosurePlan {
     /// failure, a missing reference of a cached object, or a failed
     /// verification stops planning.
     ///
+    /// Pass [ClosureOptions] to supply caller-authenticated source NARs,
+    /// recursive fixed-output NARs, or explicit public Go module approvals.
+    ///
     /// An uncached fixed output that no derivation with its output path can
     /// fetch, because none has a supported `fetchurl` or `fetchzip` (with any
     /// mirrors list cached), uncached sources, content-addressed and dynamic
@@ -235,128 +240,28 @@ impl ClosurePlan {
         closure: &FlakeClosure,
         output: Option<&str>,
         client: &Client,
-        store: &Path,
-        builds: &Path,
+        dirs: BuildDirs<'_>,
+        options: ClosureOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        Self::with_sources(
-            closure,
-            output,
-            client,
-            store,
-            builds,
-            &BTreeMap::new(),
-            fetch,
-        )
-    }
-
-    /// Like [Self::new], with caller-authenticated source NARs for Linux builds.
-    ///
-    /// Key each complete, uncompressed NAR by its full original store path in
-    /// `closure.sources`. Only direct source edges of uncached builds use this
-    /// map. For each such match, [mise_pkg_store::install_source] checks the
-    /// recursive SHA-256 store identity (no references), including on reuse.
-    /// Failures never fall back to a cache lookup. Other sources, derivation
-    /// outputs and the sandbox shell retain their normal cache requirements.
-    /// Keep the private store immutable through execution.
-    pub fn with_sources<R: Read>(
-        closure: &FlakeClosure,
-        output: Option<&str>,
-        client: &Client,
-        store: &Path,
-        builds: &Path,
-        sources: &BTreeMap<String, &[u8]>,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<Self, BuildError> {
-        Self::with_fixed_nars(
-            closure,
-            output,
-            client,
-            (store, builds),
-            sources,
-            &FixedOutputNars::default(),
-            fetch,
-        )
-    }
-
-    /// Like [Self::with_sources], with caller-supplied recursive fixed-output
-    /// NARs for the authenticated closure. Each archive must name a declared
-    /// fixed output. A definite cache miss permits the supplied NAR to replace
-    /// its build-time dependencies. An invalid NAR stops planning.
-    /// Supply `directories` as the private store and build directory.
-    pub fn with_fixed_nars<R: Read>(
-        closure: &FlakeClosure,
-        output: Option<&str>,
-        client: &Client,
-        directories: (&Path, &Path),
-        sources: &BTreeMap<String, &[u8]>,
-        fixed_nars: &FixedOutputNars<'_>,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<Self, BuildError> {
-        Self::with_local_inputs(
-            closure,
-            output,
-            client,
-            directories,
-            LocalInputs {
-                sources: Cow::Borrowed(sources),
-                git: None,
-                fixed_nars,
-                public_go_proxy: None,
-            },
-            fetch,
-        )
-    }
-
-    /// Like [Self::with_sources], enabling the reviewed Go-module recipe
-    /// for the public module versions the host has explicitly approved.
-    /// Supply `directories` as the private store and build directory.
-    /// On a signed-cache miss, execution requests allowed module ZIPs from
-    /// `https://proxy.golang.org` through the caller's upstream transport.
-    /// The transport controls redirects and aggregate download budgets.
-    pub fn with_public_go_proxy<R: Read>(
-        closure: &FlakeClosure,
-        output: Option<&str>,
-        client: &Client,
-        directories: (&Path, &Path),
-        sources: &BTreeMap<String, &[u8]>,
-        proxy: &PublicGoProxy,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<Self, BuildError> {
-        Self::with_local_inputs(
-            closure,
-            output,
-            client,
-            directories,
-            LocalInputs {
-                sources: Cow::Borrowed(sources),
-                git: None,
-                fixed_nars: &FixedOutputNars::default(),
-                public_go_proxy: Some(proxy),
-            },
-            fetch,
-        )
-    }
-
-    fn with_local_inputs<R: Read>(
-        closure: &FlakeClosure,
-        output: Option<&str>,
-        client: &Client,
-        directories: (&Path, &Path),
-        inputs: LocalInputs<'_>,
-        fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<Self, BuildError> {
+        let empty_sources = BTreeMap::new();
+        let empty_fixed = FixedOutputNars::default();
         Self::for_goal(
             closure,
             Goal::Package(output),
             client,
-            directories,
-            inputs,
+            dirs.as_tuple(),
+            LocalInputs {
+                sources: Cow::Borrowed(options.sources.unwrap_or(&empty_sources)),
+                git: None,
+                fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
+                public_go_proxy: options.public_go_proxy,
+            },
             fetch,
         )
     }
 
-    fn for_goal<R: Read>(
+    pub(crate) fn for_goal<R: Read>(
         closure: &FlakeClosure,
         goal: Goal<'_>,
         client: &Client,
@@ -520,6 +425,35 @@ impl ClosurePlan {
             Some(output) => derivations.output(root, output)?.to_owned(),
             None => String::new(),
         };
+        if output.is_none() {
+            for src in &derivations.edges[root].srcs {
+                let path = format!("{STORE}{src}");
+                if !closure.sources.contains(&path) {
+                    return Err(Invalid(format!("undeclared shell source {path}")));
+                }
+            }
+        }
+        // Only uncached, non-fixed builds and development shells stage their
+        // source edges. Count a shared Git path once, even if several builders
+        // or the shell need it.
+        if let Some(trees) = git {
+            let shell_srcs = output
+                .is_none()
+                .then_some(&derivations.edges[root].srcs)
+                .into_iter()
+                .flatten();
+            let paths: BTreeSet<String> = local
+                .iter()
+                .filter(|&&drv| !fixed.contains_key(drv))
+                .flat_map(|&drv| &derivations.edges[drv].srcs)
+                .chain(shell_srcs)
+                .map(|src| format!("{STORE}{src}"))
+                .filter(|path| !supplied.contains_key(path.as_str()))
+                .collect();
+            if !paths.is_empty() {
+                trees.add_copies(sources.to_mut(), &paths)?;
+            }
+        }
         let mut required_sources = BTreeSet::new();
         // A development shell also mounts its own sources and runs stdenv's
         // shell, even when nothing is built.
@@ -535,9 +469,6 @@ impl ClosurePlan {
                 }
                 for src in &edges.srcs {
                     let path = format!("{STORE}{src}");
-                    if !closure.sources.contains(&path) {
-                        return Err(Invalid(format!("undeclared shell source {path}")));
-                    }
                     cache.source(&path, root, &sources, &mut required_sources)?;
                     paths.insert(path);
                 }
@@ -573,8 +504,9 @@ impl ClosurePlan {
         let mut bindings = BTreeMap::new();
         let mut document = serde_json::Map::new();
         // Derivations with the same fixed output path are fetched once. Pick
-        // the first, by .drv path, with a supported fetcher and a URL it may
-        // download, after expanding mirror:// URLs with a cached mirrors list.
+        // the first, by .drv path and with fallbacks last, with a supported
+        // fetcher and a URL it may download, after expanding mirror:// URLs
+        // with a cached mirrors list.
         // BuildGraph is told the choice. Fail with the first reason if none.
         let mut by_out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for &drv in fixed.keys() {
@@ -586,7 +518,9 @@ impl ClosurePlan {
         // The chosen derivation per path, so a source bound for another build
         // cannot change BuildGraph's choice.
         let mut preferred = BTreeSet::new();
-        for siblings in by_out.into_values() {
+        for mut siblings in by_out.into_values() {
+            // A fallback recipe only if no other sibling works.
+            siblings.sort_by_key(|drv| matches!(&fixed[drv], Ok(d) if d.fallback()));
             let mut reason = None;
             let mut chosen = false;
             for drv in siblings {
@@ -665,18 +599,6 @@ impl ClosurePlan {
                     reason.expect("a fixed output has a derivation"),
                 ));
             }
-        }
-        // Only uncached, non-fixed builds stage their source edges. Count
-        // a shared Git path once, even if several builders need it.
-        if let Some(trees) = git {
-            let paths = local
-                .iter()
-                .filter(|&&drv| !fixed.contains_key(drv))
-                .flat_map(|&drv| &derivations.edges[drv].srcs)
-                .map(|src| format!("{STORE}{src}"))
-                .filter(|path| !supplied.contains_key(path.as_str()))
-                .collect();
-            trees.add_copies(sources.to_mut(), &paths)?;
         }
         let sources = sources.as_ref();
         for &drv in &local {
