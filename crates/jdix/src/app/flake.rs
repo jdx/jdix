@@ -442,6 +442,15 @@ fn relock(
 ) -> Result<()> {
     let session = ctx.session_for_lock()?;
     let dir = local_dir(text)?;
+    // Opening the source warns about a dirty Git tree, as upstream does.
+    source::open(
+        &ctx.report(),
+        ctx.config.warn_dirty,
+        &flakeref::FlakeRef::Local {
+            path: dir.clone(),
+            git: None,
+        },
+    )?;
     let flake_nix = std::fs::read_to_string(dir.join("flake.nix"))
         .map_err(|err| Error::msg(format!("{}: {err}", dir.join("flake.nix").display())))?;
     let lock_path = dir.join("flake.lock");

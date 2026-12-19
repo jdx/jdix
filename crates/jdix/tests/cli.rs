@@ -976,3 +976,52 @@ fn lock_update_and_prefetch_local_inputs() {
         "{prefetched}"
     );
 }
+
+#[test]
+fn lock_commands_warn_about_a_dirty_tree() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("dirty");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("flake.nix"), "{ outputs = { self }: { }; }\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+    let out = fx.jdix().current_dir(&dir).arg("lock").output().unwrap();
+    assert_success(&out);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "lock"]);
+    fs::write(
+        dir.join("flake.nix"),
+        "{ outputs = { self }: { x = 1; }; }\n",
+    )
+    .unwrap();
+
+    let out = fx
+        .shim()
+        .current_dir(&dir)
+        .args(["flake", "update", "nope"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "warning: Git tree '{}' is dirty\nwarning: 'nope' does not match any input of this flake\n",
+            dir.display()
+        )
+    );
+}
