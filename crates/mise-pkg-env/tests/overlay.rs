@@ -164,7 +164,7 @@ fn links_may_point_into_another_pkg_config_directory_of_the_group() {
 }
 
 #[test]
-fn links_outside_the_group_and_relative_paths_are_refused() {
+fn links_outside_the_group_keep_the_original_directories() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let pc = root.join("out/lib/pkgconfig");
@@ -176,8 +176,19 @@ fn links_outside_the_group_and_relative_paths_are_refused() {
         pkg_config_dirs: vec![pc],
         ..Default::default()
     };
-    assert!(pkg_config_overlay(&env, &root.join("overlay")).is_err());
+    // ok.pc is written first; the partial overlay is removed again, and
+    // nothing from outside the group is copied.
+    assert_eq!(
+        pkg_config_overlay(&env, &root.join("overlay")).unwrap(),
+        env
+    );
     assert!(!root.join("overlay").exists());
+}
+
+#[test]
+fn relative_paths_and_a_pkgconfig_name_are_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
     assert!(pkg_config_overlay(&PackageEnvironment::default(), Path::new("relative")).is_err());
     assert!(pkg_config_overlay(&PackageEnvironment::default(), &root.join("pkgconfig")).is_err());
     assert!(!root.join("pkgconfig").exists());

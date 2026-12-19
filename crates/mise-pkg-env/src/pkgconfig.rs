@@ -52,11 +52,12 @@ const MAX_VARS: usize = 1 << 20;
 /// and its files are read-only, and the result has `dest` as its only
 /// pkg-config directory. Otherwise `env` is returned unchanged and builds
 /// see the original files without runtime paths: when there is no `.pc`
-/// file, one is larger than 1 MiB, or `${pcfiledir}` is used in a directory
+/// file, one is larger than 1 MiB, one is a symbolic link that resolves
+/// outside `env.pkg_config_dirs`, or `${pcfiledir}` is used in a directory
 /// whose path contains `$`, a backslash or a control character, which no
-/// pkg-config implementation reads back the same. A symbolic link to a
-/// `.pc` file must resolve into one of `env.pkg_config_dirs`, or this
-/// fails. On error `dest` is removed.
+/// pkg-config implementation reads back the same. The overlay never copies
+/// content from outside the group's pkg-config directories. On error
+/// `dest` is removed.
 pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<PackageEnvironment> {
     let dirs = crate::directories(std::slice::from_ref(env), |p| &p.pkg_config_dirs)?;
     if !dest.is_absolute() {
@@ -115,7 +116,7 @@ fn write_overlay(
             let contents = match read_pc(allowed, &dir.join(&name))? {
                 Contents::File(contents) => contents,
                 Contents::NotAFile => continue,
-                Contents::TooLarge => return Ok(false),
+                Contents::TooLarge | Contents::Outside => return Ok(false),
             };
             let Some(contents) = rewrite(&contents, dir) else {
                 return Ok(false);
@@ -144,6 +145,8 @@ enum Contents {
     File(Vec<u8>),
     NotAFile,
     TooLarge,
+    /// A link that resolves outside the group's pkg-config directories.
+    Outside,
 }
 
 /// Read a `.pc` file, following a link only into the group's pkg-config
@@ -156,10 +159,7 @@ fn read_pc(allowed: &[PathBuf], path: &Path) -> io::Result<Contents> {
             result => result?,
         };
         if !allowed.iter().any(|dir| target.starts_with(dir)) {
-            return Err(invalid(
-                path,
-                "pkg-config file link leaves the group's pkg-config directories",
-            ));
+            return Ok(Contents::Outside);
         }
         if !fs::metadata(&target)?.is_file() {
             return Ok(Contents::NotAFile);
@@ -422,6 +422,10 @@ fn runtime_dirs(value: &[u8], vars: &HashMap<Vec<u8>, Vec<u8>>) -> Vec<Vec<u8>> 
             continue;
         };
         let args: Vec<&[u8]> = words(&expanded).collect();
+        // An empty expansion adds no argument, so a pending -L still waits.
+        if args.is_empty() {
+            continue;
+        }
         if let [arg] = args[..] {
             if pending {
                 pending = false;
@@ -558,6 +562,10 @@ mod tests {
         check(
             "flag=-L\nLibs: ${flag} /opt/lib -lx\n",
             "flag=-L\nLibs: ${flag} /opt/lib -lx -Wl,-rpath,/opt/lib\n",
+        );
+        check(
+            "empty=\nLibs: -L ${empty} /a\n",
+            "empty=\nLibs: -L ${empty} /a -Wl,-rpath,/a\n",
         );
         check(
             "f=-lx -L\nlibdir=/l\nLibs: ${f} ${libdir}\n",
