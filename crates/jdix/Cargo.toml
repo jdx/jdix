@@ -20,6 +20,7 @@ mise-pkg-nix-build = { version = "=0.0.3", path = "../mise-pkg-nix-build" }
 mise-pkg-nix-eval = { version = "=0.0.3", path = "../mise-pkg-nix-eval", features = ["verified-sources"] }
 mise-pkg-relocate = { version = "=0.0.3", path = "../mise-pkg-relocate" }
 mise-pkg-store = { version = "=0.0.3", path = "../mise-pkg-store" }
+mise-pkg-trust = { version = "=0.0.3", path = "../mise-pkg-trust" }
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json = "1"

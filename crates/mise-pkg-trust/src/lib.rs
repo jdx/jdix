@@ -5,13 +5,13 @@
 //! one JSON file, `v1/projects/<id>.json` under the trust directory, where
 //! `<id>` is the lowercase SHA-256 of the canonical project root.
 //!
-//! This module holds the file format, matching, locking and revocation. It
-//! prompts for nothing, prints nothing, and depends on nothing else in this
-//! crate, so it can move into its own crate by moving its files. Each CLI
-//! owns its prompts, its `trust` command, and the check of a pin against the
-//! current artifact.
+//! This crate holds the file format, matching, locking and revocation. It
+//! prompts for nothing and prints nothing. Each CLI owns its prompts, its
+//! `trust` command, and the check of a pin against the current artifact.
+//! [trust_dir_from_env] is the one function that reads the environment, so
+//! mise and jdix find the same store.
 //!
-//! Anything this module cannot read safely is an error, and callers treat an
+//! Anything this crate cannot read safely is an error, and callers treat an
 //! error as "no grant applies".
 //!
 //! - [trust_dir] and [trust_dir_from_env] resolve the directory.
@@ -20,6 +20,8 @@
 //! - [AllowRequest] and [Revoke] parse the `trust --allow` and `--revoke`
 //!   arguments.
 //! - [grants_digest] keys caches to the grants they were built under.
+
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod file;
 mod grant;

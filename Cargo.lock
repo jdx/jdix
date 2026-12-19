@@ -1952,6 +1952,7 @@ dependencies = [
  "mise-pkg-nix-eval",
  "mise-pkg-relocate",
  "mise-pkg-store",
+ "mise-pkg-trust",
  "rustix",
  "serde",
  "serde_json",
@@ -2466,6 +2467,16 @@ dependencies = [
  "tempfile",
  "thiserror",
  "zstd",
+]
+
+[[package]]
+name = "mise-pkg-trust"
+version = "0.0.3"
+dependencies = [
+ "rustix",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

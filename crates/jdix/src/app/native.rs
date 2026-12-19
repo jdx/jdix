@@ -542,7 +542,7 @@ fn project_caches(ctx: &mut Context, project: &config::Native) -> Result<()> {
             file.display(),
             super::trust::allow_command(
                 &root,
-                &mise_pkg_flake::trust::Grant::NixConfig(requested),
+                &mise_pkg_trust::Grant::NixConfig(requested),
                 grants.project().is_some()
             )
         ));

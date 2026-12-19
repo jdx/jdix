@@ -8,10 +8,6 @@
 //! own, prompts for nothing and prints nothing. Callers pass [Settings], a
 //! [Reporter] for warnings and progress, and a [TrustPolicy] for a flake's
 //! `nixConfig`. Calls are blocking.
-//!
-//! [trust] is the trust and grant store mise and jdix share. It is
-//! self-contained, and its [trust::trust_dir_from_env] is the one function
-//! here that reads the environment, so both tools find the same store.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 pub mod cache;
@@ -24,7 +20,6 @@ pub mod nix_config;
 pub mod realise;
 pub mod source;
 pub mod store;
-pub mod trust;
 
 use std::fmt;
 use std::io;
