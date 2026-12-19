@@ -622,6 +622,7 @@ fn file_and_directory_stages_match_the_final_path_length() {
                 },
                 len,
                 &mut vec![],
+                false,
             )
             .unwrap();
             assert_eq!(
@@ -1008,12 +1009,12 @@ fn verbatim_roots_share_the_path_limit_before_fetching() {
     assert!(matches!(result, Err(Error::Limit)));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 thread_local! {
     pub(super) static DEVICE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn one_device_flush_publishes_an_object_with_many_files() {
     let temp = tempfile::tempdir().unwrap();
@@ -1033,9 +1034,50 @@ fn one_device_flush_publishes_an_object_with_many_files() {
     for name in names {
         assert_eq!(fs::read(installed[0].path.join(name)).unwrap(), b"data");
     }
-    // Not one per file: each file is only handed to the device.
-    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+    // Not one per file: a file is at most handed to the device. Linux
+    // syncs each node instead before 5.8 or on a stacked filesystem.
+    #[cfg(target_os = "linux")]
+    let flushes = usize::from(super::batched_sync(&fs::File::open(&store).unwrap()).unwrap());
+    #[cfg(target_os = "macos")]
+    let flushes = 1;
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), flushes);
     // Reusing the published object writes and flushes nothing.
     Cache::new(&bytes, &bytes).install(&store).unwrap();
-    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), flushes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_kernels_that_report_writeback_errors_sync_once() {
+    for (release, batched) in [
+        ("5.8.0", true),
+        ("5.15.0-91-generic", true),
+        ("6.1.0+", true),
+        ("7.0.0-48-generic", true),
+        ("10.0", true),
+        ("5.7.19", false),
+        ("4.19.0-27-amd64", false),
+        ("3.10.0-1160.el7.x86_64", false),
+        ("5", false),
+        ("", false),
+        ("linux", false),
+    ] {
+        assert_eq!(
+            super::reports_writeback_errors(release.as_bytes()),
+            batched,
+            "{release}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stacked_and_remote_filesystems_sync_each_node() {
+    for magic in [0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994] {
+        assert!(super::records_own_errors(magic), "{magic:#x}");
+    }
+    // OverlayFS, FUSE, NFS, ZFS and SMB2.
+    for magic in [0x794C_7630, 0x6573_5546, 0x6969, 0x2FC1_2FC1, 0xFE53_4D42] {
+        assert!(!super::records_own_errors(magic), "{magic:#x}");
+    }
 }

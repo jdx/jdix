@@ -154,6 +154,7 @@ pub(super) fn extract(
     links: &Links,
     basename_len: usize,
     directories: &mut Vec<PathBuf>,
+    batched: bool,
 ) -> io::Result<(Stage, PathBuf)> {
     let extracted = nar::decode(input, |root| {
         // Match final path lengths even while staging. Directory roots fill
@@ -172,6 +173,7 @@ pub(super) fn extract(
             tree,
             directories,
             links,
+            batched,
         })
     })?;
     Ok((extracted.stage, extracted.tree))
@@ -182,6 +184,8 @@ struct Extraction<'a> {
     stage: Stage,
     tree: PathBuf,
     directories: &'a mut Vec<PathBuf>,
+    // The publisher syncs the whole object at once.
+    batched: bool,
 }
 
 impl Extraction<'_> {
@@ -215,6 +219,9 @@ impl<R: Read> Sink<R> for Extraction<'_> {
         let mode = if executable { 0o555 } else { 0o444 };
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         normalize_mtime(&path)?;
+        if self.batched {
+            return Ok(());
+        }
         sync_file(&file)
     }
 
