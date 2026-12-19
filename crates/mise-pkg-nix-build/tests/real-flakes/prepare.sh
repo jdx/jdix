@@ -25,7 +25,7 @@ trap 'rm -rf -- "$home"' EXIT
 git=(env -i "PATH=$PATH" "HOME=$home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
      GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c protocol.version=2
      -c advice.detachedHead=false -c credential.helper= -c init.defaultBranch=main)
-while IFS=$'\t' read -r id slug commit; do
+while IFS=$'\t' read -r id slug commit _; do
     if (($#)) && [[ " $* " != *" $id "* ]]; then
         continue
     fi

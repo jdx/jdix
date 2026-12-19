@@ -368,13 +368,18 @@ def interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
-def darwin_eval_profile(out):
+def darwin_eval_profile(out, nars=None):
     """Seatbelt for the native evaluator on macOS: our own code, reading
-    verified inputs. No network, and writes only to its output directory."""
+    verified inputs. Writes only to its output directory. With `nars`, it
+    may also download sources that evaluation locks itself into that NAR
+    cache (`--fetch`); otherwise it has no network."""
     return (
-        "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n"
+        "(version 1)\n(allow default)\n"
+        + ("" if nars else "(deny network*)\n")
+        + "(deny file-write*)\n"
         f"(allow file-write* (subpath {sbpl_string(out)}))\n"
-        '(allow file-write-data (literal "/dev/null"))\n'
+        + (f"(allow file-write* (subpath {sbpl_string(nars)}))\n" if nars else "")
+        + '(allow file-write-data (literal "/dev/null"))\n'
     )
 
 
@@ -629,17 +634,18 @@ def intact(nix, project, dirs):
         return False
 
 
-def seed(nix, data, pid, dirs, extra=()):
+def seed(nix, data, pid, dirs, extra=(), missing_ok=False):
     """Seed the private store; see `seed_inputs`. Returns an error message,
-    or None."""
+    or None. With `missing_ok`, an input the verified cache lacks is left
+    for a networked Nix to fetch itself."""
     try:
-        return seed_inputs(nix, data, pid, dirs, extra)
+        return seed_inputs(nix, data, pid, dirs, extra, missing_ok)
     except OSError as error:
         # A reset or cleanup that cannot remove what a build left.
         return f"seeding failed: {error}"
 
 
-def seed_inputs(nix, data, pid, dirs, extra):
+def seed_inputs(nix, data, pid, dirs, extra, missing_ok=False):
     """Restore each verified input NAR and add it to the private store under
     the name every fetcher here uses, `source`. `extra` lists the trees the
     native side fetched during evaluation, for Nix without network.
@@ -663,6 +669,8 @@ def seed_inputs(nix, data, pid, dirs, extra):
             continue
         nar = data / "nars" / f"{key}.nar"
         if not nar.exists():
+            if missing_ok:
+                continue
             return f"input {sri} is not in the verified cache"
         # An interrupted earlier restore can leave its destination behind.
         clear(dirs.seed / key)
@@ -761,7 +769,8 @@ def native_command(data, binary, pid, kind, name, out, system, online=False):
     project = data / "git" / pid
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
     if DARWIN:
-        return ["/usr/bin/sandbox-exec", "-p", darwin_eval_profile(out.parent)], [
+        profile = darwin_eval_profile(out.parent, data / "nars" if online else None)
+        return ["/usr/bin/sandbox-exec", "-p", profile], [
             str(binary), "eval", str(data / "nars"), system, kind, name, str(out),
             str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified,
         ]
@@ -785,6 +794,7 @@ def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, onlin
     a fresh directory for import from derivation."""
     native_out = out / f"{kind}.native.json"
     sandbox, inner = native_command(data, binary, pid, kind, name, native_out, system, online)
+    darwin_env = {"PATH": "/usr/bin:/bin", **({"REAL_FLAKES_FETCH": "1"} if online else {})}
     with open(out / f"{kind}.native.out", "wb") as so, open(out / f"{kind}.native.err", "wb") as se:
         if ifd is not None:
             try:
@@ -799,7 +809,7 @@ def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, onlin
             with tempfile.TemporaryDirectory() as report:
                 time_file = Path(report, "time")
                 rc = run_limited([*time_command(time_file), *sandbox, *inner], TIMEOUT, 5, stdout=so,
-                                 stderr=se, stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"})
+                                 stderr=se, stdin=subprocess.DEVNULL, env=darwin_env)
                 secs, rss = read_time(time_file)
         else:
             rc, secs, rss = measured(sandbox, inner, so, se, mounts=[])
@@ -917,80 +927,98 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
         row = {"project": slug, "id": pid, "kind": kind, "names": names.get(CATEGORY[kind]),
                "enumerate_error": enumerate_error}
         attribute, name = nix_attribute(names, kind, system)
-        row["nix_attribute"] = attribute
         row["name"] = name
-        native = native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, nix.online,
-                             dirs.own / f"native-{kind}" if nix.ifd else None)
-        row["native"] = native
-        if nix.ifd:
-            ifd_cache(data)
-            # Before `seed` repairs it: a change from the previous kind's
-            # official side still makes this row a setup error.
-            if not native.get("setup_error") and not intact(nix, project, dirs):
-                native["setup_error"] = "an import-from-derivation build changed a seeded input"
-            error = seed(nix, data, pid, dirs, native.get("timing", {}).get("fetched_nar_hashes", []))
-            if error:
-                native["setup_error"] = error
-        # Official.
-        nix_row = {}
-        if native.get("setup_error"):
-            nix_row = {"status": "skipped"}
-        elif attribute is None:
-            nix_row = {"status": "absent"}
-        elif attribute == "unknown":
-            nix_row = {"status": "error", "error": "enumerating outputs: " + " | ".join(
-                f"{k}: {v[-600:]}" for k, v in enumerate_errors.items())}
-        else:
-            target = attribute
-            # A timeout or a failed sandbox start can leave no time report.
-            timed, seconds, peak = True, 0.0, 0
-            if attribute.startswith(("apps.", "defaultApp.")):
-                rc, secs, rss = nix.run(dirs, project, ["eval", "--json", f"{FLAKE}#{attribute}",
-                                                        "--apply", APP_PROGRAM],
-                                        out / f"{kind}.nix.app.json", out / f"{kind}.nix.err")
-                timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
-                if rc:
-                    nix_row = {"status": "error", "error": (out / f"{kind}.nix.err").read_text()[-3000:]}
-                else:
-                    app = json.loads((out / f"{kind}.nix.app.json").read_text())
-                    nix_row["program"] = app["program"]
-                    drvs = [d for d in app["drvs"] if d.endswith(".drv")]
-                    if len(drvs) != 1:
-                        nix_row = {"status": "error", "error": f"app context {app['drvs']}"}
-                    else:
-                        target = drvs[0] + "^*"
-            if not nix_row.get("status"):
-                installable = target if target.startswith("/nix/store/") else f"{FLAKE}#{target}"
-                rc, secs, rss = nix.run(dirs, project, ["derivation", "show", "--recursive", installable],
-                                        out / f"{kind}.nix.json", out / f"{kind}.nix.err")
-                timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
-                if rc:
-                    nix_row.update(status="error", error=(out / f"{kind}.nix.err").read_text()[-3000:])
-                else:
-                    document = json.loads((out / f"{kind}.nix.json").read_text())
-                    derivations, roots = graph(document)
-                    nix_row.update(status="ok", derivations=len(derivations), roots=roots)
-                    if len(roots) == 1:
-                        nix_row["drv_path"] = "/nix/store/" + roots[0]
-                        nix_row["outputs"] = {
-                            k: v.get("path") for k, v in derivations[roots[0]].get("outputs", {}).items()
-                        }
-            nix_row.update(seconds=round(seconds, 3) if timed else None, rss_mib=peak if timed else None)
-            # The program `nix run` would choose; not part of the timing.
-            if kind == "package" and nix_row.get("status") == "ok":
-                rc, *_ = nix.run(dirs, project, ["eval", "--json", f"{FLAKE}#{attribute}", "--apply", MAIN_PROGRAM],
-                                 out / f"{kind}.nix.main.json", out / f"{kind}.nix.main.err")
-                if not rc:
-                    row["mainProgram"] = json.loads((out / f"{kind}.nix.main.json").read_text())
-        row["nix"] = nix_row
-        if nix.ifd:
-            # The official side may have run a build since the last check.
-            if not native.get("setup_error") and not intact(nix, project, dirs):
-                native["setup_error"] = "an import-from-derivation build changed a seeded input"
-        row["verdict"] = verdict(row, out, kind)
+        if attribute == "unknown":
+            attribute = "unknown: " + " | ".join(f"{k}: {v[-600:]}" for k, v in enumerate_errors.items())
+        compare_selection(data, binary, nix, dirs, pid, out, kind, name, attribute, system, nix_root_hash, row,
+                          dirs.own / f"native-{kind}" if nix.ifd else None)
         row["started"] = started
         rows.append(row)
     return rows
+
+
+def compare_selection(data, binary, nix, dirs, pid, out, kind, name, attribute, system, nix_root_hash, row,
+                      ifd_dir=None):
+    """Evaluate one selection on both sides and fill `row` with "native",
+    "nix", "nix_attribute" and "verdict". `name` is the fragment the native
+    side resolves as the CLI does. `attribute` is the attribute path official
+    Nix shows: None when the output is absent, or "unknown: <why>" when it
+    could not be found. Files go to `out`, one directory per selection."""
+    project = data / "git" / pid
+    row["nix_attribute"] = "unknown" if attribute and attribute.startswith("unknown") else attribute
+    native = native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, nix.online, ifd_dir)
+    row["native"] = native
+    if nix.ifd:
+        ifd_cache(data)
+        # Before `seed` repairs it: a change from the previous selection's
+        # official side still makes this row a setup error.
+        if not native.get("setup_error") and not intact(nix, project, dirs):
+            native["setup_error"] = "an import-from-derivation build changed a seeded input"
+        error = seed(nix, data, pid, dirs, native.get("timing", {}).get("fetched_nar_hashes", []))
+        if error:
+            native["setup_error"] = error
+    if native.get("setup_error"):
+        nix_row = {"status": "skipped"}
+    elif attribute is None:
+        nix_row = {"status": "absent"}
+    elif attribute.startswith("unknown"):
+        nix_row = {"status": "error", "error": "enumerating outputs: " + attribute[len("unknown: "):]}
+    else:
+        nix_row = official(nix, dirs, project, out, kind, attribute, row)
+    row["nix"] = nix_row
+    if nix.ifd:
+        # The official side may have run a build since the last check.
+        if not native.get("setup_error") and not intact(nix, project, dirs):
+            native["setup_error"] = "an import-from-derivation build changed a seeded input"
+    row["verdict"] = verdict(row, out, kind)
+    return row
+
+
+def official(nix, dirs, project, out, kind, attribute, row):
+    """`nix derivation show --recursive` of one attribute, through the app's
+    program context for an app. Sets row["mainProgram"] for a package."""
+    nix_row = {}
+    target = attribute
+    # A timeout or a failed sandbox start can leave no time report.
+    timed, seconds, peak = True, 0.0, 0
+    if attribute.startswith(("apps.", "defaultApp.")):
+        rc, secs, rss = nix.run(dirs, project, ["eval", "--json", f"{FLAKE}#{attribute}", "--apply", APP_PROGRAM],
+                                out / f"{kind}.nix.app.json", out / f"{kind}.nix.err")
+        timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
+        if rc:
+            nix_row = {"status": "error", "error": (out / f"{kind}.nix.err").read_text()[-3000:]}
+        else:
+            app = json.loads((out / f"{kind}.nix.app.json").read_text())
+            nix_row["program"] = app["program"]
+            drvs = [d for d in app["drvs"] if d.endswith(".drv")]
+            if len(drvs) != 1:
+                nix_row = {"status": "error", "error": f"app context {app['drvs']}"}
+            else:
+                target = drvs[0] + "^*"
+    if not nix_row.get("status"):
+        installable = target if target.startswith("/nix/store/") else f"{FLAKE}#{target}"
+        rc, secs, rss = nix.run(dirs, project, ["derivation", "show", "--recursive", installable],
+                                out / f"{kind}.nix.json", out / f"{kind}.nix.err")
+        timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
+        if rc:
+            nix_row.update(status="error", error=(out / f"{kind}.nix.err").read_text()[-3000:])
+        else:
+            document = json.loads((out / f"{kind}.nix.json").read_text())
+            derivations, roots = graph(document)
+            nix_row.update(status="ok", derivations=len(derivations), roots=roots)
+            if len(roots) == 1:
+                nix_row["drv_path"] = "/nix/store/" + roots[0]
+                nix_row["outputs"] = {
+                    k: v.get("path") for k, v in derivations[roots[0]].get("outputs", {}).items()
+                }
+    nix_row.update(seconds=round(seconds, 3) if timed else None, rss_mib=peak if timed else None)
+    # The program `nix run` would choose; not part of the timing.
+    if kind == "package" and nix_row.get("status") == "ok":
+        rc, *_ = nix.run(dirs, project, ["eval", "--json", f"{FLAKE}#{attribute}", "--apply", MAIN_PROGRAM],
+                         out / f"{kind}.nix.main.json", out / f"{kind}.nix.main.err")
+        if not rc:
+            row["mainProgram"] = json.loads((out / f"{kind}.nix.main.json").read_text())
+    return nix_row
 
 
 def clear(path):
@@ -1160,9 +1188,9 @@ def darwin_smoke_profile(prefix, home, program):
     return "\n".join(rules) + "\n"
 
 
-def smoke(offline, row):
-    """Run the main program with --version: no network, empty home, read-only
-    prefix, no credentials, 30 seconds."""
+def smoke(offline, row, args=("--version",)):
+    """Run the main program with `args` (--version): no network, empty home,
+    read-only prefix, no credentials, 30 seconds."""
     runs = offline.get("runs", [])
     package = Path(runs[-1]["package_path"]) if runs else None
     program = offline.get("program") or row["nix"].get("program")
@@ -1183,7 +1211,7 @@ def smoke(offline, row):
             home = Path(home).resolve()
             profile = darwin_smoke_profile(prefix.resolve(), home, program)
             # An absolute launcher: the environment's PATH is the package's.
-            cmd = ["/usr/bin/sandbox-exec", "-p", profile, "--", program, "--version"]
+            cmd = ["/usr/bin/sandbox-exec", "-p", profile, "--", program, *args]
             try:
                 rc = run_limited(cmd, 30, 5, stdout=output, stderr=output, cwd=home, stdin=subprocess.DEVNULL,
                                  env={"HOME": str(home), "PATH": str(package / "bin"), "TMPDIR": str(home)})
@@ -1194,7 +1222,7 @@ def smoke(offline, row):
         return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[:300]}
     cmd = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
            "--ro-bind", str(prefix), str(prefix), "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-           "--setenv", "HOME", "/tmp", "--setenv", "PATH", str(package / "bin"), "--", program, "--version"]
+           "--setenv", "HOME", "/tmp", "--setenv", "PATH", str(package / "bin"), "--", program, *args]
     with tempfile.TemporaryFile() as output:
         rc = run_limited(cmd, 30, 5, stdout=output, stderr=output, stdin=subprocess.DEVNULL)
         output.seek(0)

@@ -268,6 +268,70 @@ pub(crate) fn installable<'a>(kind: &str, name: &'a str) -> Installable<'a> {
     }
 }
 
+/// Evaluate `selected` as `eval` does: with `REAL_FLAKES_IFD=<dir>`, import
+/// from derivations, realizing what evaluation reads from `mirror` (fetching
+/// into it when `online`) and local builds, then replaying offline; without
+/// it, plainly. `realize` and `develop-local` use this too, so a selection
+/// that matched with import from derivation is realized the same way.
+/// `report` receives the imports. The outer error is a setup failure,
+/// before evaluation started.
+pub(crate) fn resolve_selection<F, R>(
+    root: &LocalFlake,
+    inputs: &mise_pkg_nix_build::FetchedSources,
+    system: &str,
+    selected: Installable<'_>,
+    fetches: &LockedFetches<'_, F>,
+    (mirror, online): (Option<&Path>, bool),
+    report: &mut Value,
+) -> io::Result<Result<mise_pkg_nix_build::ResolvedInstallable, BuildError>>
+where
+    F: FnMut(&Request<'_>) -> io::Result<R> + Send,
+    R: Read,
+{
+    let Some(work) = std::env::var_os("REAL_FLAKES_IFD") else {
+        let _ = (mirror, online, &report);
+        return Ok(root.resolve_installable_with_fetches(inputs, system, selected, fetches));
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let (store, builds) = ifd::prepare(Path::new(&work))?;
+        let mirror = mirror.ok_or_else(|| io::Error::other("REAL_FLAKES_IFD needs a mirror"))?;
+        Ok(ifd::resolve(
+            root,
+            inputs,
+            system,
+            selected,
+            fetches,
+            (&store, &builds),
+            (mirror, online),
+            report,
+        ))
+    }
+    // `DerivationImports` builds in Bubblewrap, on Linux only.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = work;
+        Ok(Err(BuildError::Unsupported(
+            "import from derivation needs Linux".into(),
+        )))
+    }
+}
+
+/// The command a dev shell smoke test runs: the `REAL_FLAKES_SMOKE` script
+/// under `shell -c`, or `default`.
+pub(crate) fn smoke_command(shell: &str, default: &[&str]) -> Vec<String> {
+    match std::env::var("REAL_FLAKES_SMOKE") {
+        Ok(script) if !script.is_empty() => vec![shell.into(), "-c".into(), script],
+        _ => default.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+/// The last `limit` bytes of command output, lossily decoded.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn tail(bytes: &[u8], limit: usize) -> String {
+    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(limit)..]).into_owned()
+}
+
 pub(crate) fn error_json(stage: &str, err: &dyn std::fmt::Display) -> Value {
     json!({"status": "error", "stage": stage, "error": err.to_string()})
 }
@@ -300,36 +364,23 @@ fn eval(args: &[String]) -> Value {
         }
     };
     let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut imports = Value::Null;
-    let resolved = match std::env::var_os("REAL_FLAKES_IFD") {
-        #[cfg(target_os = "linux")]
-        Some(work) => match ifd::prepare(Path::new(&work)) {
-            Ok((store, builds)) => ifd::resolve(
-                &root,
-                &inputs,
-                system,
-                installable(kind, name),
-                &fetches,
-                (&store, &builds),
-                online,
-                &mut imports,
-            ),
-            Err(err) => {
-                let mut value = error_json("setup", &err);
-                value["setup_error"] = json!(format!("preparing the IFD directories: {err}"));
-                return value;
-            }
-        },
-        // `DerivationImports` builds in Bubblewrap, on Linux only.
-        #[cfg(not(target_os = "linux"))]
-        Some(_) => return error_json("eval", &"import from derivation needs Linux"),
-        None => root.resolve_installable_with_fetches(
-            &inputs,
-            system,
-            installable(kind, name),
-            &fetches,
-        ),
+    let mirror = std::env::var_os("REAL_FLAKES_MIRROR").map(PathBuf::from);
+    let resolved = match resolve_selection(
+        &root,
+        &inputs,
+        system,
+        installable(kind, name),
+        &fetches,
+        (mirror.as_deref(), online),
+        &mut imports,
+    ) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            let mut value = error_json("setup", &err);
+            value["setup_error"] = json!(format!("preparing the IFD directories: {err}"));
+            return value;
+        }
     };
     let eval_ms = eval_start.elapsed().as_millis();
     let timing = json!({

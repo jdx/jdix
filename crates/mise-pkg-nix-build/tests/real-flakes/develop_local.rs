@@ -5,19 +5,20 @@
 //! `develop`, which only stages from the cache, this measures what local
 //! builds add.
 use super::realize::{CACHE, Mirror, plan_json, private_dir};
-use super::{DirCache, git_snapshot, installable, offline};
+use super::{DirCache, git_snapshot, installable, offline, smoke_command, tail};
 use mise_pkg_nix_build::{BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches};
 use mise_pkg_store::Client;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 
-/// Run a fixed command in the development shell with the sandbox /bin/sh,
-/// which every shell has: stdenv setup, no hook,
-/// no project files, no network.
+/// Run a command in the development shell with the sandbox /bin/sh, which
+/// every shell has: stdenv setup, no hook, no project files, no network.
+/// `REAL_FLAKES_SMOKE` replaces the fixed command with a script that must
+/// exit successfully.
 #[cfg(target_os = "linux")]
 fn run(plan: &DevShellPlan, _work: &Path) -> Result<std::process::Output, BuildError> {
-    plan.run_trusted(&["/bin/sh", "-c", "echo dev-shell-ok"])
+    plan.run_trusted(&smoke_command("/bin/sh", &["/bin/sh", "-c", "echo dev-shell-ok"]))
 }
 
 /// macOS runs a command name from the shell's PATH in a relocated copy of
@@ -25,18 +26,30 @@ fn run(plan: &DevShellPlan, _work: &Path) -> Result<std::process::Output, BuildE
 #[cfg(target_os = "macos")]
 fn run(plan: &DevShellPlan, work: &Path) -> Result<std::process::Output, BuildError> {
     let scratch = private_dir(&work.join("x"))?;
-    plan.run_relocated_trusted(&scratch, &["sh", "-c", "echo dev-shell-ok"])
+    plan.run_relocated_trusted(&scratch, &smoke_command("sh", &["sh", "-c", "echo dev-shell-ok"]))
 }
 
+/// The smoke result, with its `seconds`: `nix develop --command` times the
+/// command too, so the scoreboard adds them to a shell's times.
 fn smoke_shell(plan: &DevShellPlan, work: &Path) -> Value {
-    match run(plan, work) {
-        Ok(output) if output.status.success() && output.stdout.starts_with(b"dev-shell-ok") => {
-            json!({"status": "ok"})
+    let start = Instant::now();
+    let mut result = smoke_result(run(plan, work));
+    result["seconds"] = json!(start.elapsed().as_secs_f64());
+    result
+}
+
+fn smoke_result(ran: Result<std::process::Output, BuildError>) -> Value {
+    let custom = std::env::var_os("REAL_FLAKES_SMOKE").is_some_and(|s| !s.is_empty());
+    match ran {
+        Ok(output)
+            if output.status.success()
+                && (custom || output.stdout.starts_with(b"dev-shell-ok")) =>
+        {
+            json!({"status": "ok", "stdout": tail(&output.stdout, 300)})
         }
         Ok(output) => {
-            let stderr = &output.stderr[output.stderr.len().saturating_sub(600)..];
-            let tail = String::from_utf8_lossy(stderr);
-            json!({"status": "error", "error": format!("{}: {tail}", output.status)})
+            let stderr = tail(&output.stderr, 600);
+            json!({"status": "error", "error": format!("{}: {stderr}", output.status)})
         }
         Err(err) => json!({"status": "error", "error": err.to_string()}),
     }
@@ -63,14 +76,21 @@ pub fn develop(args: &[String]) -> Value {
         Err(err) => return super::error_json("inputs", &err),
     };
     let fetches = LockedFetches::new(&nars, LockedFetchPolicy::default(), offline);
-    let resolved = match root.resolve_installable_with_fetches(
+    // With `REAL_FLAKES_IFD`, import from derivation as `eval` did, so a
+    // selection that matched that way is realized from the same closure.
+    let mut imports = Value::Null;
+    let resolved = match super::resolve_selection(
+        &root,
         &inputs,
         system,
         installable(kind, name),
         &fetches,
+        (Some(Path::new(mirror)), mode == "online"),
+        &mut imports,
     ) {
-        Ok(resolved) => resolved,
-        Err(err) => return super::error_json("eval", &err),
+        Ok(Ok(resolved)) => resolved,
+        Ok(Err(err)) => return super::error_json("eval", &err),
+        Err(err) => return super::error_json("setup", &err),
     };
     let closure = resolved.closure;
     let mut mirror = Mirror {
@@ -154,6 +174,8 @@ pub fn develop(args: &[String]) -> Value {
         "plan_seconds": plan_seconds,
         "seconds": realize_seconds,
         "smoke": cold_smoke,
+        // The shell hook never runs here; this only records that one exists.
+        "hook": shell.shell_hook().is_some(),
         "warm": warm,
         "mirror_requests": mirror.requests,
         "mirror_downloads": mirror.downloads,

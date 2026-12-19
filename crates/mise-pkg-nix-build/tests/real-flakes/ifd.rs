@@ -31,16 +31,15 @@ pub(crate) fn resolve<F, R>(
     selected: Installable<'_>,
     fetches: &LockedFetches<'_, F>,
     (store, builds): (&Path, &Path),
-    online: bool,
+    (mirror, online): (&Path, bool),
     report: &mut Value,
 ) -> Result<ResolvedInstallable, BuildError>
 where
     F: FnMut(&Request<'_>) -> io::Result<R> + Send,
     R: Read,
 {
-    let mirror = std::env::var_os("REAL_FLAKES_MIRROR").expect("REAL_FLAKES_MIRROR");
     let mirror = RefCell::new(realize::Mirror {
-        dir: mirror.into(),
+        dir: mirror.to_owned(),
         online,
         requests: 0,
         downloads: 0,
