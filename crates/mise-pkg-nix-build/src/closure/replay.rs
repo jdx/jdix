@@ -27,6 +27,22 @@ enum Extra<'a> {
 // selects them for one closure. The planner verifies each store identity.
 type Fetched<'a> = BTreeMap<String, &'a [u8]>;
 
+// The fetched trees whose cache metadata `narinfos` did not record. Planning
+// probes the cache only for sources nobody supplied.
+fn unprobed<'a>(fetched: &Fetched<'a>, narinfos: &BTreeMap<String, Option<String>>) -> Fetched<'a> {
+    fetched
+        .iter()
+        .filter(|(path, _)| {
+            let key = super::store_name(path)
+                .ok()
+                .and_then(|name| name.split_once('-'))
+                .map(|(hash, _)| format!("{hash}.narinfo"));
+            !key.is_some_and(|key| narinfos.contains_key(&key))
+        })
+        .map(|(path, nar)| (path.clone(), *nar))
+        .collect()
+}
+
 // The root's own sources, then fetched trees for paths it does not have.
 fn with_fetched<'a>(mut sources: Fetched<'a>, fetched: &Fetched<'a>) -> Fetched<'a> {
     for (path, nar) in fetched {
@@ -1010,6 +1026,11 @@ impl LocalBuildReceipt {
         (extra, fetched): (Option<Extra<'_>>, &Fetched<'_>),
     ) -> Result<(ClosurePlan, Realization), BuildError> {
         let inputs = &self.0.inputs;
+        // A tree fetched after this plan was recorded, for example by a
+        // later evaluation that reaches the same producer, must not
+        // displace a source the plan took from the signed cache.
+        let fetched = unprobed(fetched, &inputs.narinfos);
+        let fetched = &fetched;
         let output = inputs.target.output();
         let git = match extra {
             Some(Extra::Git(trees)) => trees.binding,
@@ -1100,5 +1121,26 @@ mod tests {
         assert_eq!(merged["/nix/store/a"], b"own");
         assert_eq!(merged["/nix/store/b"], b"extra");
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn a_source_planned_from_the_cache_stays_there_on_restore() {
+        let hit = "/nix/store/0c8j6wg2gn3xkl9i5h4pcmd7q1lzby6f-hit";
+        let miss = "/nix/store/1c8j6wg2gn3xkl9i5h4pcmd7q1lzby6f-miss";
+        let new = "/nix/store/2c8j6wg2gn3xkl9i5h4pcmd7q1lzby6f-new";
+        let fetched = BTreeMap::from([
+            (hit.to_owned(), &b"a"[..]),
+            (miss.to_owned(), &b"b"[..]),
+            (new.to_owned(), &b"c"[..]),
+        ]);
+        let narinfos = BTreeMap::from([
+            (
+                "0c8j6wg2gn3xkl9i5h4pcmd7q1lzby6f.narinfo".to_owned(),
+                Some(String::new()),
+            ),
+            ("1c8j6wg2gn3xkl9i5h4pcmd7q1lzby6f.narinfo".to_owned(), None),
+        ]);
+        let kept = unprobed(&fetched, &narinfos);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), [new]);
     }
 }
