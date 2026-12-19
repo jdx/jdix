@@ -817,8 +817,17 @@ Where this goes in the code:
   0–2, not only from layer 2: the live shell no longer has them, so a
   template must not read an inherited or outer-tool value back either.
   Layers 3–6 may still set them, as they could after any unset. The
-  launcher applies the output in the same Bash, as it applies `above`
-  today. For a command it then
+  output is a list of NUL-terminated records, in order: `name=value` sets
+  a variable, and a bare `name`, with no `=`, unsets one. An unset is
+  printed for a variable the launcher set from `above` that the
+  recomposition no longer sets, such as a template that reads a variable
+  the hook removed; the hook's own unsets need no record, since the live
+  shell already lacks them. `PATH` is always a full value, never a
+  prefix. The launcher applies the records in the same Bash, after
+  `above`, with the same checks: each name is cleared first, a set value
+  is compared in full afterwards, and a record it cannot apply, a
+  malformed record or a non-zero exit from `__compose` ends the session
+  with status 125. For a command it then
   `exec`s the command; for `--bash` the interactive shell stays, with
   stdenv's functions. The hook runs once. This step applies only when the
   hook runs live at layer 2 (`--hook` with a persistent selection), even
