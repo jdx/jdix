@@ -1,4 +1,5 @@
 mod archive;
+mod clone;
 mod compact;
 mod dangling;
 #[cfg(target_os = "linux")]
