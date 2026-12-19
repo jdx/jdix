@@ -170,6 +170,15 @@ fn export_ignore_attributes_and_submodules_fail_closed() {
             ("tree-sitter.json", json),
             ("sub/.gitattributes", "*.md export-ignore\n"),
         ],
+        // Git applies a macro and a quoted pattern too.
+        [
+            ("tree-sitter.json", json),
+            (".gitattributes", "[attr]skip export-ignore\ndocs skip\n"),
+        ],
+        [
+            ("tree-sitter.json", json),
+            (".gitattributes", "\"docs\" export-ignore\n"),
+        ],
     ] {
         let fetcher = served(&files);
         for args in [
@@ -185,11 +194,18 @@ fn export_ignore_attributes_and_submodules_fail_closed() {
         fetch(&fetcher, &format!("{base} exportIgnore = false;")).unwrap();
         fetch(&fetcher, &format!("{base} submodules = true;")).unwrap();
     }
-    let fetcher = served(&[
-        ("tree-sitter.json", json),
-        (".gitattributes", "tree-sitter.json export-subst\n"),
-    ]);
-    fetch(&fetcher, &base).unwrap();
+    // Git 2.56 filters nothing for comments, unset or unspecified
+    // attributes, or export-subst.
+    for attributes in [
+        "tree-sitter.json export-subst\n",
+        "# docs export-ignore\n",
+        "  # docs export-ignore\n",
+        "* -export-ignore\n",
+        "* !export-ignore\n",
+    ] {
+        let fetcher = served(&[("tree-sitter.json", json), (".gitattributes", attributes)]);
+        fetch(&fetcher, &base).unwrap();
+    }
     let fetcher = served(&[("tree-sitter.json", json), (".gitmodules", "")]);
     fetch(&fetcher, &base).unwrap();
     let err = fetch(&fetcher, &format!("{base} submodules = true;")).unwrap_err();

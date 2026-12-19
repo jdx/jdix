@@ -187,12 +187,30 @@ impl<'a> Eval<'a> {
             };
             let bytes = contents.bytes().map_err(|_| EXPORT_IGNORE)?;
             self.charge(bytes.len())?;
-            if bytes.windows(13).any(|w| w == b"export-ignore") {
+            if sets_export_ignore(bytes) {
                 return Err(EXPORT_IGNORE);
             }
         }
         Ok(())
     }
+}
+
+// Whether any line could set export-ignore, directly or in a macro.
+// Comments and unset (`-`) or unspecified (`!`) attributes filter
+// nothing. Any other token naming it counts, even a value or a pattern.
+fn sets_export_ignore(bytes: &[u8]) -> bool {
+    bytes.split(|b| *b == b'\n').any(|line| {
+        let mut tokens = line
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|token| !token.is_empty())
+            .peekable();
+        tokens.peek().is_some_and(|first| !first.starts_with(b"#"))
+            && tokens.any(|token| {
+                let token = token.strip_prefix(b"\"").unwrap_or(token);
+                token.starts_with(b"export-ignore")
+                    && matches!(token.get(13), None | Some(b'=' | b'"'))
+            })
+    })
 }
 
 // Nix's pure-mode error, with the URL's own query and the request's
