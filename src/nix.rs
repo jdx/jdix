@@ -55,7 +55,10 @@ pub enum InstallError {
 /// On Linux, a store whose registry has [gc::Registry::enable_links] gets
 /// prefixes that hard-link unchanged read-only files where reflinks are
 /// unavailable. The closure is leased and recorded first, so collection
-/// keeps those objects while any prefix links them. Remove such a prefix
+/// keeps those objects while any prefix links them. Linking only saves
+/// space: if the lease or records cannot be written, or an object's signed
+/// identity disagrees with the one the store already holds, those files are
+/// copied instead. Remove such a prefix
 /// whole, never make its files writable, and repair a damaged object with
 /// [gc::Registry::repair] before reinstalling it.
 ///
@@ -86,28 +89,44 @@ pub fn install<R: Read>(
         })
         .collect::<Vec<_>>();
     let stage = Stage::create(prefix, marker)?;
+    // Links only save space. Without the registry's lease and records, such
+    // as in a read-only registry, every file is copied instead.
     #[cfg(target_os = "linux")]
-    let registry = linking_registry(store)?;
+    let registry = linking_registry(store).ok().flatten();
     #[cfg(target_os = "linux")]
-    let _lease = match &registry {
-        // The lease keeps the closure until the published prefix links it.
-        // Records come first, so a crash never leaves an unrecorded link.
-        Some(registry) => {
-            let lease = registry.lease(&objects[0])?;
-            registry.record_links(&objects.iter().collect::<Vec<_>>())?;
-            Some(lease)
+    let linking = registry
+        .as_ref()
+        .and_then(|registry| prepare_links(registry, &objects).ok());
+    #[cfg(target_os = "linux")]
+    let report = match &linking {
+        Some((_lease, linkable)) => {
+            mise_pkg_relocate::relocate_linked(store, &stage.tree, prefix, &closure, linkable)?
         }
-        None => None,
-    };
-    #[cfg(target_os = "linux")]
-    let report = match registry {
-        Some(_) => mise_pkg_relocate::relocate_linked(store, &stage.tree, prefix, &closure)?,
         None => relocate(store, &stage.tree, prefix, &closure)?,
     };
     #[cfg(not(target_os = "linux"))]
     let report = relocate(store, &stage.tree, prefix, &closure)?;
     verify_and_publish(store, prefix, &reservation, stage, &report)?;
     Ok(report)
+}
+
+// Lease the closure until the published prefix links it, then record the
+// objects whose signed identity agrees with the store's. Records come
+// first, so a crash never leaves an unrecorded link. Returns the store
+// paths that may be linked.
+#[cfg(target_os = "linux")]
+fn prepare_links<'a>(
+    registry: &'a gc::Registry,
+    objects: &'a [Object],
+) -> io::Result<(gc::Lease<'a>, Vec<&'a str>)> {
+    let lease = registry.lease(&objects[0])?;
+    let recorded = registry.record_links(&objects.iter().collect::<Vec<_>>())?;
+    let linkable = objects
+        .iter()
+        .zip(recorded)
+        .filter_map(|(object, recorded)| recorded.then_some(object.store_path.as_str()))
+        .collect();
+    Ok((lease, linkable))
 }
 
 // The registry of a store that opted in to hard-linked prefixes.

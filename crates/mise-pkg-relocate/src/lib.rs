@@ -224,12 +224,14 @@ pub fn relocate(
 /// removed whole. Only regular inputs this user owns, already read-only in
 /// their final mode and byte-identical to the relocated result, are
 /// linked. Files relocation changed, signed images and anything on another
-/// filesystem are written. Other platforms copy as [relocate] does.
+/// filesystem are written. Only the objects named in `linkable`, by store
+/// path, are linked. Other platforms copy as [relocate] does.
 pub fn relocate_linked(
     extracted: &Path,
     output: &Path,
     prefix: &Path,
     closure: &[StoreObject],
+    linkable: &[&str],
 ) -> io::Result<Report> {
     let paths = paths::Paths::new(prefix, closure)?;
     check_targets(output, prefix)?;
@@ -237,8 +239,10 @@ pub fn relocate_linked(
     let mut state = tree::CopyState::default();
     #[cfg(target_os = "linux")]
     {
-        state.link = true;
+        state.linkable = Some(linkable.iter().map(|path| (*path).to_owned()).collect());
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = linkable;
     walk_store_with(extracted, output, prefix, &paths, closure, state)
 }
 
@@ -448,6 +452,10 @@ fn copy_all(
     state.report.transform_version = TRANSFORM_VERSION;
     let sealing = state.existing.is_none();
     for (source, input) in sources {
+        #[cfg(target_os = "linux")]
+        if let Some(linkable) = &state.linkable {
+            state.link = linkable.contains(&source.store_path);
+        }
         let path = &paths.by_source[&source.store_path];
         let name = path.file_name().unwrap();
         // Dangling references point into this namespace. Never create it.

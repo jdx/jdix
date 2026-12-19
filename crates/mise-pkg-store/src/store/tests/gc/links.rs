@@ -117,7 +117,7 @@ fn an_unrecorded_extra_link_still_fails_closed() -> io::Result<()> {
 }
 
 #[test]
-fn a_conflicting_link_record_is_an_error() -> io::Result<()> {
+fn a_conflicting_link_record_is_not_replaced() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
@@ -127,7 +127,7 @@ fn a_conflicting_link_record_is_an_error() -> io::Result<()> {
     let record = store.join(".mise-pkg-roots-v1/links-v1").join(NAME);
     fs::write(&record, format!("{}\n", "0".repeat(64)))?;
     fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
-    assert!(registry.record_links(&[&object]).is_err());
+    assert_eq!(registry.record_links(&[&object])?, [false]);
     link(&store, &tmp.path().join("prefix"))?;
     assert!(reclaim(&registry, &cache, 1).is_err());
     assert!(store.join(NAME).try_exists()?);
@@ -395,7 +395,16 @@ fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> 
     let passes = AtomicUsize::new(0);
     let prefixes = tmp.path().join("prefixes");
     fs::create_dir(&prefixes)?;
+    // Stops the collector however this scope ends, so a panic in the
+    // installer fails the test instead of leaving the collector running.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
     std::thread::scope(|scope| -> io::Result<()> {
+        let stop = Stop(&done);
         let installer = scope.spawn(|| -> io::Result<()> {
             let registry = Registry::open(&store)?;
             for round in 0..40 {
@@ -446,10 +455,10 @@ fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> 
             }
             Ok(())
         });
-        let installed = installer.join().unwrap();
-        done.store(true, Ordering::SeqCst);
+        let installed = installer.join();
+        drop(stop);
         collector.join().unwrap()?;
-        installed?;
+        installed.unwrap()?;
         // Collection ran after every round, not only before or after them.
         assert!(passes.load(Ordering::SeqCst) >= 40);
         Ok(())
@@ -466,5 +475,127 @@ fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> 
     assert_eq!(reclaim(&registry, &cache, 1000)?, 0);
     fs::remove_dir_all(&prefixes)?;
     assert_eq!(reclaim(&registry, &cache, 1001)?, 1);
+    Ok(())
+}
+
+// The same path and bytes, signed with other references by another cache.
+fn resigned(object: &Object) -> Object {
+    Object {
+        references: vec!["/nix/store/22222222222222222222222222222222-other".to_owned()],
+        ..object.clone()
+    }
+}
+
+#[test]
+fn link_records_follow_the_signed_identity_the_store_already_has() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    // A disagreeing member is skipped, and so copied, not recorded.
+    let other = resigned(&object);
+    assert_eq!(registry.record_links(&[&other, &object])?, [false, true]);
+    install(&registry, &cache);
+    assert!(registry.pin(&object).is_ok());
+    assert_eq!(reclaim(&registry, &cache, 1)?, 0);
+
+    // Recorded first, the other identity is the commitment a proof must match.
+    let store = tmp.path().join("other");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    assert_eq!(registry.record_links(&[&other])?, [true]);
+    let error = registry
+        .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("conflicting link record"),
+        "{error}"
+    );
+    assert!(!store.join(NAME).try_exists()?);
+    Ok(())
+}
+
+// A root with a link into a dependency, installed with proofs for both.
+fn closure(registry: &Registry) -> (Cache, Vec<Object>) {
+    let file = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &file, &file);
+    let bytes = tree("bin", &format!("{DEP}/file"));
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let installed = registry
+        .install(&root.client, ROOT, |key| {
+            if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                Ok(dep.fetch(key))
+            } else {
+                Ok(root.fetch(key))
+            }
+        })
+        .unwrap();
+    let objects = installed
+        .objects()
+        .iter()
+        .map(|i| i.object.clone())
+        .collect();
+    (root, objects)
+}
+
+#[test]
+fn repair_waits_for_a_lease_on_the_object_or_a_dependent() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let (_, objects) = closure(&registry);
+    let (root, dep) = (&objects[0], &objects[1]);
+    let dep_root = store.join(&DEP[PREFIX.len()..]);
+    fs::set_permissions(&dep_root, fs::Permissions::from_mode(0o755))?;
+    for leased in [dep, root] {
+        let lease = registry.lease(leased)?;
+        let error = registry.repair(dep).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(dep_root.try_exists()?);
+        drop(lease);
+    }
+    assert!(registry.repair(dep)?);
+    assert!(!dep_root.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn a_link_retargeted_to_a_missing_file_is_repaired() -> io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let (_, objects) = closure(&registry);
+    let root = store.join(NAME);
+    let link = root.join("link");
+    // Keep every mode and timestamp canonical, so only the target differs.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    fs::remove_file(&link)?;
+    symlink(format!("../{}/missing", &DEP[PREFIX.len()..]), &link)?;
+    let one = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    let times = Timestamps {
+        last_access: one,
+        last_modification: one,
+    };
+    utimensat(CWD, &link, &times, AtFlags::SYMLINK_NOFOLLOW)?;
+    utimensat(CWD, &root, &times, AtFlags::empty())?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555))?;
+    let error = crate::store::verify_inventory_object(&store, &objects[0]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    assert!(registry.repair(&objects[0])?);
+    assert!(!root.try_exists()?);
+    // A missing object, by contrast, is still an error.
+    assert_eq!(
+        registry.repair(&objects[0]).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
     Ok(())
 }

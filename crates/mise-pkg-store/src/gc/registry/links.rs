@@ -11,8 +11,8 @@
 //! still detects that, and [Registry::repair] moves the damaged tree aside
 //! so the next install fetches a verified copy.
 use super::{
-    Observation, Registry, identity, invalid, pending_record, read_private_record, store,
-    sync_directory,
+    Observation, Registry, RootKind, StoreLock, identity, invalid, inventory, pending_record,
+    read_private_record, store, sync_directory,
 };
 use crate::Object;
 use crate::metadata::PREFIX;
@@ -21,6 +21,7 @@ use rustix::fs::{
     statat,
 };
 use rustix::io::Errno;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -183,11 +184,33 @@ impl Registry {
     /// Records are durable before this returns and are never removed, so a
     /// crash between recording and linking only permits links that never
     /// appeared. Fails if links are not enabled.
-    pub fn record_links(&self, objects: &[&Object]) -> io::Result<()> {
-        let directory = self.store.join(super::DIRECTORY).join(DIRECTORY);
+    ///
+    /// Another cache can sign the same path and bytes with other references.
+    /// Under the lock that arbitrates signed identities, an object whose
+    /// proof, root record or link record names a different identity is not
+    /// recorded, and the result is false for it: link only the objects with
+    /// true and copy the rest. Proofs written later must match the records.
+    pub fn record_links(&self, objects: &[&Object]) -> io::Result<Vec<bool>> {
+        let registry = self.store.join(super::DIRECTORY);
+        let _arbitration = StoreLock::exclusive(store::open_private(&registry)?)?;
+        let directory = registry.join(DIRECTORY);
         let dir = store::open_private(&directory)?;
+        let mut results = Vec::with_capacity(objects.len());
         for object in objects {
+            let agrees = |result: io::Result<()>| match result {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(false),
+                Err(e) => Err(e),
+            };
             let path = directory.join(name(object)?);
+            if !(agrees(inventory::check_identity(&registry, object).map(drop))?
+                && agrees(self.check_object(object))?
+                && agrees(recorded(&self.store, object).map(drop))?)
+            {
+                results.push(false);
+                continue;
+            }
+            results.push(true);
             let text = record(object)?;
             let mut pending = pending_record(&directory)?;
             pending.write_all(text.as_bytes())?;
@@ -202,7 +225,8 @@ impl Registry {
                 Err(e) => return Err(e.into()),
             }
         }
-        sync_directory(&dir)
+        sync_directory(&dir)?;
+        Ok(results)
     }
 
     /// Hash one installed object against its signed metadata and, if it no
@@ -222,6 +246,34 @@ impl Registry {
 }
 
 impl Observation<'_> {
+    // Whether a live lease, as the collector sees them, keeps this object.
+    // The closure comes from the recorded proofs' references, unsigned,
+    // since extra references only make this more cautious. A lease whose
+    // closure cannot be read counts as keeping everything.
+    fn leased(&self, object: &Object) -> io::Result<bool> {
+        let mut pending = Vec::new();
+        self.registry.check_roots(|path, kind| {
+            if kind == RootKind::Lease {
+                pending.push(path.to_owned());
+            }
+            Ok(None)
+        })?;
+        let registry = self.registry.store.join(super::DIRECTORY);
+        let mut seen = HashSet::new();
+        while let Some(path) = pending.pop() {
+            if path == object.store_path {
+                return Ok(true);
+            }
+            if seen.insert(path.clone()) {
+                match inventory::references(&registry, &path)? {
+                    Some(references) => pending.extend(references),
+                    None => return Ok(true),
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn repair(&self, object: &Object) -> io::Result<bool> {
         let store = &self.registry.store;
         // Check the metadata before forming any path from it.
@@ -231,9 +283,22 @@ impl Observation<'_> {
         let shared = recorded(store, object)?;
         match store::verify_inventory_tree(store, object, shared) {
             Ok(()) => return Ok(false),
-            // Only a tree that no longer matches is moved.
+            // Only a tree that no longer matches is moved. A name missing
+            // below an existing root, such as a link retargeted to a missing
+            // file, is damage too. So is a dependency the tree's links need
+            // that is gone, which costs only a refetch.
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && store.join(name).symlink_metadata().is_ok() => {}
             Err(e) => return Err(e),
+        }
+        // A consumer that holds a lease may be using the tree right now.
+        if self.leased(object)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a live lease retains this object; retry after it is released",
+            ));
         }
         let registry = store.join(super::DIRECTORY);
         let quarantine = registry.join(QUARANTINE);

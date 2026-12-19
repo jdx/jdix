@@ -70,6 +70,9 @@ pub struct CopyState {
     // Hard-link unchanged read-only inputs that cannot be cloned.
     #[cfg(target_os = "linux")]
     pub(crate) link: bool,
+    // The store paths whose files may be linked, if any may.
+    #[cfg(target_os = "linux")]
+    pub(crate) linkable: Option<std::collections::HashSet<String>>,
 }
 
 impl CopyState {

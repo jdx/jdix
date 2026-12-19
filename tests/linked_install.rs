@@ -235,3 +235,36 @@ fn linked_prefixes_keep_their_object_and_damage_is_repaired()
     assert!(!object.try_exists()?);
     Ok(())
 }
+
+// Linking only saves space. When the registry cannot take the lease or
+// the records, the prefix is copied and the install still succeeds.
+#[test]
+fn an_unwritable_registry_falls_back_to_copies() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::Builder::new()
+        .prefix("p")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(Path::new("/tmp").canonicalize()?)?;
+    let parent = dir.path();
+    let store = parent.join("store");
+    let registry = Registry::initialize(&store)?;
+    registry.enable_links()?;
+    let cache = Cache::new();
+    cache.install(&registry, &store, &parent.join("warm"))?;
+    remove_prefix(&parent.join("warm"))?;
+    let object = store.join(&ROOT["/nix/store/".len()..]).join("plain");
+    let roots = store.join(".mise-pkg-roots-v1");
+    // Read-only link records, then a read-only registry for the lease.
+    for (name, directory) in [("a", roots.join("links-v1")), ("b", roots.clone())] {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500))?;
+        let prefix = parent.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+        let result = install(&cache.client, ROOT, &store, &prefix, |key| cache.fetch(key));
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+        let report = result?;
+        let copy = report.objects[0].path.join("plain");
+        assert_eq!(fs::read(&copy)?, PLAIN);
+        assert_ne!(copy.metadata()?.ino(), object.metadata()?.ino());
+        assert_eq!(object.metadata()?.nlink(), 1);
+    }
+    Ok(())
+}
