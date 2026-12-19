@@ -216,8 +216,11 @@ See README.md, "Scoreboard". In short, on Linux x86-64:
 
 ```sh
 bin=$(bash $tool/prepare.sh "$data")
-for stage in enumerate compare native nix check; do
-  python3 -I $tool/scoreboard.py "$data" "$bin" $stage --jobs 8
-done
+python3 -I $tool/scoreboard.py "$data" "$bin" enumerate --jobs 8
+python3 -I $tool/scoreboard.py "$data" "$bin" compare --jobs 8
+# --redo: realizations from another build of the tool are not kept.
+python3 -I $tool/scoreboard.py "$data" "$bin" native --redo --jobs 8
+python3 -I $tool/scoreboard.py "$data" "$bin" nix --jobs 8
+python3 -I $tool/scoreboard.py "$data" "$bin" check
 python3 -I $tool/scoreboard.py "$data" "$bin" report --record --revision $(git rev-parse --short HEAD) --output $tool/SCOREBOARD.md
 ```

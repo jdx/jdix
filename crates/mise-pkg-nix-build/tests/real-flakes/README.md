@@ -244,7 +244,7 @@ export MISE_PKG_TEST_NIX_ARCHIVE=~/Downloads/nix-2.36.0-x86_64-linux.tar.xz
 bin=$(bash $tool/prepare.sh "$data")
 python3 -I $tool/scoreboard.py "$data" "$bin" enumerate --jobs 8
 python3 -I $tool/scoreboard.py "$data" "$bin" compare --jobs 8
-python3 -I $tool/scoreboard.py "$data" "$bin" native --jobs 8 &
+python3 -I $tool/scoreboard.py "$data" "$bin" native --redo --jobs 8 &
 python3 -I $tool/scoreboard.py "$data" "$bin" nix --jobs 8
 wait
 python3 -I $tool/scoreboard.py "$data" "$bin" check

@@ -1735,9 +1735,12 @@ def rerun_section(ctx, ids):
     if not ctx.system.endswith("darwin"):
         return ["", "## Rerun", "", "See README.md, \"Scoreboard\". In short, on Linux x86-64:", "", "```sh",
                 'bin=$(bash $tool/prepare.sh "$data")',
-                "for stage in enumerate compare native nix check; do",
-                f"  {run} $stage --jobs 8",
-                "done",
+                f"{run} enumerate --jobs 8",
+                f"{run} compare --jobs 8",
+                "# --redo: realizations from another build of the tool are not kept.",
+                f"{run} native --redo --jobs 8",
+                f"{run} nix --jobs 8",
+                f"{run} check",
                 f"{run} report --record --revision $(git rev-parse --short HEAD) --output $tool/SCOREBOARD.md",
                 "```", ""]
     only = " ".join(ids)
