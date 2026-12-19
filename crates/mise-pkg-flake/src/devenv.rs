@@ -573,6 +573,12 @@ fn capture_plan(
         "IN_NIX_SHELL".into(),
         json!({ "type": "exported", "value": "impure" }),
     );
+    // Upstream's environment always exports this, so `configurePhase` in a
+    // dev shell keeps dependency tracking (recorded from Nix 2.36.1).
+    variables.insert(
+        "dontAddDisableDepTrack".into(),
+        json!({ "type": "exported", "value": "1" }),
+    );
     let functions: Map<String, Value> = env
         .functions
         .iter()
@@ -635,7 +641,7 @@ pub fn write_profile(root: &Path, profile: &Path, captured: &Captured) -> Result
             parent.display()
         )));
     }
-    let _lock = lock_profile(&profile, true)?;
+    let _lock = lock_profile(&profile)?;
     let current = match fs::symlink_metadata(&profile) {
         Ok(meta) if !meta.file_type().is_symlink() => {
             return Err(Error::msg(format!(
@@ -664,21 +670,49 @@ pub fn write_profile(root: &Path, profile: &Path, captured: &Captured) -> Result
     store::register(root, &profile)
 }
 
-/// Lock `<profile>.lock` exclusively, creating it if `create` is set. Hold
-/// it from reading a profile's current generation until its generation
-/// links are changed, as `print-dev-env --profile` and `profile
-/// wipe-history` do.
-pub fn lock_profile(profile: &Path, create: bool) -> std::io::Result<fs::File> {
+/// An exclusive lock on `<profile>.lock`, held from reading a profile's
+/// current generation until its generation links are changed, as
+/// `print-dev-env --profile` and `profile wipe-history` do. The file is
+/// removed while the lock is still held, so none is left beside the
+/// profile, as upstream leaves none.
+pub struct ProfileLock {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Take the [ProfileLock] of `profile`. Fails with `NotFound` when the
+/// profile's directory does not exist.
+pub fn lock_profile(profile: &Path) -> std::io::Result<ProfileLock> {
+    use std::os::unix::fs::MetadataExt;
     let mut path = profile.as_os_str().to_owned();
     path.push(".lock");
-    let file = fs::File::options()
-        .read(true)
-        .write(create)
-        .create(create)
-        .truncate(false)
-        .open(path)?;
-    file.lock()?;
-    Ok(file)
+    let path = PathBuf::from(path);
+    loop {
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.lock()?;
+        // A holder that finished removed the file it locked; this lock
+        // counts only if it is still on the file the path names.
+        let held = file.metadata()?;
+        match fs::metadata(&path) {
+            Ok(now) if now.dev() == held.dev() && now.ino() == held.ino() => {
+                return Ok(ProfileLock { path, _file: file });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// `<name>-<n>-link` entries beside a profile.
@@ -961,7 +995,8 @@ eval \"${shellHook:-}\"
             fs::read_link(&profile).unwrap(),
             Path::new("flake-profile-2-link")
         );
-        assert!(dir.path().join("flake-profile.lock").exists());
+        // As upstream, no lock file is left beside the profile.
+        assert!(!dir.path().join("flake-profile.lock").exists());
         assert_eq!(generations(dir.path(), "flake-profile").unwrap().len(), 2);
     }
 
@@ -973,14 +1008,12 @@ eval \"${shellHook:-}\"
         let c = captured();
         write_profile(&root, &profile, &c).unwrap();
         // As if the first run stopped right after switching the link.
-        fs::remove_file(dir.path().join("flake-profile.lock")).unwrap();
         fs::remove_dir_all(root.join("roots")).unwrap();
         write_profile(&root, &profile, &c).unwrap();
         assert_eq!(
             fs::read_link(&profile).unwrap(),
             Path::new("flake-profile-1-link")
         );
-        assert!(dir.path().join("flake-profile.lock").exists());
         let records: Vec<PathBuf> = fs::read_dir(root.join("roots"))
             .unwrap()
             .map(|entry| fs::read_link(entry.unwrap().path()).unwrap())
@@ -1027,7 +1060,7 @@ eval \"${shellHook:-}\"
         let (_root, root) = profile_root();
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("flake-profile");
-        let held = lock_profile(&profile, true).unwrap();
+        let held = lock_profile(&profile).unwrap();
         let writer = {
             let (root, profile) = (root.clone(), profile.clone());
             std::thread::spawn(move || write_profile(&root, &profile, &captured()).unwrap())
@@ -1037,5 +1070,6 @@ eval \"${shellHook:-}\"
         drop(held);
         writer.join().unwrap();
         assert!(fs::read_link(&profile).is_ok());
+        assert!(!dir.path().join("flake-profile.lock").exists());
     }
 }

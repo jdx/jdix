@@ -77,6 +77,10 @@ for mise_capture_name in "${mise_capture_names[@]}"; do
         if (( ${#mise_capture_ref[@]} )); then
             printf '%s\0' "${mise_capture_ref[@]}" || exit 125
         fi ;;
+    # As upstream, which leaves integer variables out (stdenv's hook guards
+    # such as `declare -ig noBrokenSymlinksHookInstalled=1`).
+    *i*)
+        ;;
     *x*)
         printf 'x\0%s\0%s\0' "$mise_capture_name" "$mise_capture_ref" || exit 125 ;;
     *)
@@ -563,6 +567,7 @@ enable -n compgen complete compopt
 export EXPORTED='it'\''s "$(exit 7)" $HOME `x`'
 plain=$'two\nlines\ttab \\ é'
 declare -i number=41+1
+declare -ix exported_number=7
 declare -a list=('a b' '' $'c\nd' '$(exit 8)')
 declare -a sparse=([3]=three [9]=nine)
 declare -a none=()
@@ -606,7 +611,9 @@ set -u
             variables["plain"],
             ShellVariable::Var(text("two\nlines\ttab \\ é"))
         );
-        assert_eq!(variables["number"], ShellVariable::Var(text("42")));
+        // Integer variables are left out, as upstream.
+        assert!(!variables.contains_key("number"));
+        assert!(!variables.contains_key("exported_number"));
         assert_eq!(
             variables["list"],
             ShellVariable::Array(vec![text("a b"), text(""), text("c\nd"), text("$(exit 8)")])

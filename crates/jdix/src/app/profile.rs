@@ -15,7 +15,7 @@ pub fn wipe_history(_ctx: &Context, cmd: WipeHistory) -> Result<()> {
     let profile = std::path::absolute(&profile)?;
     // Held until the old links are gone, so no writer switches generations
     // in between.
-    let _lock = match lock_profile(&profile, false) {
+    let _lock = match lock_profile(&profile) {
         Ok(lock) => lock,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Err(Error::msg(format!(
@@ -31,13 +31,18 @@ pub fn wipe_history(_ctx: &Context, cmd: WipeHistory) -> Result<()> {
     ) else {
         return Err(Error::msg("invalid profile path"));
     };
+    let links = generations(parent, name)?;
+    // Nothing to remove: upstream succeeds whatever the profile is, even
+    // when it is missing.
+    if links.is_empty() {
+        return Ok(());
+    }
     let current = fs::read_link(&profile).map_err(|err| {
         Error::msg(format!(
             "reading profile link \"{}\": {err}",
             profile.display()
         ))
     })?;
-    let links = generations(parent, name)?;
     // Without a current generation, every link could be the one in use.
     if !links.iter().any(|(_, link)| current == Path::new(link)) {
         return Err(Error::msg(format!(

@@ -388,9 +388,9 @@ fn gc_leaves_prefixes_in_use() {
 }
 
 #[test]
-fn wipe_history_needs_the_profile_lock() {
+fn wipe_history_needs_the_profile_directory() {
     let fx = Fixture::new();
-    let profile = fx.base.join("missing-profile");
+    let profile = fx.base.join("missing-dir/flake-profile");
     let out = fx
         .shim()
         .args(["profile", "wipe-history", "--profile"])
@@ -405,6 +405,32 @@ fn wipe_history_needs_the_profile_lock() {
             profile.display()
         ),
     );
+}
+
+/// As upstream: with no generation links there is nothing to remove, so a
+/// missing or dangling profile succeeds and no lock file is left.
+#[test]
+fn wipe_history_without_generations_succeeds() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("profiles");
+    fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink("/nowhere", dir.join("dangling")).unwrap();
+    for name in ["missing", "dangling"] {
+        let out = fx
+            .shim()
+            .args(["profile", "wipe-history", "--profile"])
+            .arg(dir.join(name))
+            .output()
+            .unwrap();
+        assert_success(&out);
+        assert_eq!(stderr(&out), "");
+    }
+    let mut left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["dangling"]);
 }
 
 #[test]

@@ -128,7 +128,7 @@ case_ np-develop-c /work/np 'nix develop -c sh -c "echo FOO=\$FOO; echo HOOKED=\
 case_ np-develop-exit /work/np 'nix develop --command sh -c "exit 5"'
 case_ np-develop-stdin /work/np 'echo "echo FOO=\$FOO HOOKED=\${HOOKED-unset}; exit 7" | nix develop'
 case_ np-print-dev-env-json-keys /work/np 'nix print-dev-env --json > /tmp/e.json; grep -o "\"[A-Za-z_]*\":{\"type\"" /tmp/e.json | sort'
-case_ np-profile /work/np 'nix print-dev-env --profile /tmp/prof > /dev/null; echo rc=$?; ls /tmp | grep prof; nix profile wipe-history --profile /tmp/prof; echo rc=$?'
+case_ np-profile /work/np 'nix print-dev-env --profile /tmp/prof > /dev/null; echo rc=$?; ls /tmp | grep prof; nix profile wipe-history --profile /tmp/prof; echo rc=$?; ls /tmp | grep prof'
 case_ np-show /work/np 'nix flake show'
 case_ np-eval-version /work/np 'nix eval .#default.version'
 case_ prefetch-github-json /work 'nix flake prefetch --json github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade'
@@ -137,5 +137,7 @@ case_ registry-run /work 'nix run nixpkgs#hello'
 
 # profile and store
 case_ wipe-history-missing /work 'nix profile wipe-history --profile /tmp/nope/flake-profile'
+case_ wipe-history-no-profile /work 'nix profile wipe-history --profile /tmp/missing-profile; echo rc=$?; ls /tmp | grep missing-profile'
+case_ wipe-history-dangling /work 'ln -s /nowhere /tmp/dangling; nix profile wipe-history --profile /tmp/dangling; echo rc=$?; ls /tmp | grep dangling'
 case_ store-gc-dry /work 'nix store gc --dry-run >/dev/null 2>&1; echo rc=$?'
 case_ store-gc-arg /work 'nix store gc /nix/store/x'

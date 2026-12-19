@@ -14,11 +14,7 @@ np-metadata stdout: no Fingerprint line (design gap 12)
 np-metadata-json stdout: no fingerprint key (design gap 12)
 np-path-info-unfetched stderr: no substitution progress messages on stderr
 np-build stderr: no substitution progress messages on stderr
-np-develop-c stdout,stderr,exit: the dev-shell build needs Bubblewrap to set a hostname, which run-untrusted's seccomp blocks
-np-develop-exit stdout,stderr,exit: the dev-shell build needs Bubblewrap to set a hostname, which run-untrusted's seccomp blocks
-np-develop-stdin stdout,stderr,exit: the dev-shell build needs Bubblewrap to set a hostname, which run-untrusted's seccomp blocks
-np-print-dev-env-json-keys stdout,stderr,exit: the dev-shell build needs Bubblewrap to set a hostname, which run-untrusted's seccomp blocks
-np-profile stdout,stderr,exit: the dev-shell build needs Bubblewrap to set a hostname, which run-untrusted's seccomp blocks
+np-develop-c stderr: no substitution progress messages on stderr
 eval-dep stdout,stderr,exit: locked git inputs other than GitHub are not evaluated yet (jdx/jdix#521)
 metadata-github stdout,stderr,exit: remote flakes as installables are not supported yet (jdx/jdix#520)
 registry-run stdout,stderr,exit: the built-in nixpkgs registry name is not supported yet (jdx/jdix#520)
