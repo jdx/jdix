@@ -161,6 +161,7 @@ fn spans(bytes: &[u8]) -> io::Result<Spans> {
 
 /// The ranges of a dump that no rewrite may change: its preludes, header
 /// words and instructions.
+#[cfg(feature = "fuzzing")]
 pub(crate) fn instructions(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
     Ok(spans(bytes)?.code)
 }
