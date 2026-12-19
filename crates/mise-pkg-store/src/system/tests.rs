@@ -348,7 +348,13 @@ fn a_plan_stops_at_the_first_failure() {
     let error = plan.run_with(&mut runner, || Ok(host.clone())).unwrap_err();
     assert_eq!(error.number, 4);
     assert!(error.reason.contains("refused"), "{error}");
-    assert_eq!(runner.ran, ["/bin/mkdir -p /nix", "/bin/chmod 0755 /nix"]);
+    // The chmod runs only if the umask left /nix other than 0755.
+    assert_eq!(runner.ran[0], "/bin/mkdir -p /nix");
+    assert!(
+        runner.ran[1..]
+            .iter()
+            .all(|ran| ran == "/bin/chmod 0755 /nix")
+    );
     assert!(!root.path().join("nix/store").exists());
     // Running again picks up where it stopped.
     let mut runner = FakeRoot::new(root.path());
