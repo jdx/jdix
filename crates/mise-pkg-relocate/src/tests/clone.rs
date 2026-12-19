@@ -120,8 +120,10 @@ fn verification_reports_match_cloned_relocations() {
     fs::write(input(sources.path(), &objects[1]), b"file object").unwrap();
     let prefix = private();
     let report = relocate(sources.path(), prefix.path(), prefix.path(), &objects).unwrap();
-    let verified = crate::verify_relocated(sources.path(), prefix.path(), &objects).unwrap();
-    assert_eq!(verified, report);
+    // Hosts that cannot authenticate reuse, such as with SELinux labels,
+    // refuse verification instead.
+    let verified = crate::verify_relocated(sources.path(), prefix.path(), &objects);
+    super::existing::check_reuse(prefix.path(), verified, &report);
 }
 
 // clonefile would carry flags and extended attributes that a written file
