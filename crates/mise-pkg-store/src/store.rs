@@ -597,8 +597,9 @@ fn install_archive<R: Read>(
     // Open before extraction: on Linux, syncing through this descriptor
     // reports any writeback error on the filesystem since this point.
     let store_dir = File::open(links.store)?;
+    let batched = batched_sync(&store_dir)?;
     let mut directories = Vec::new();
-    let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories)?;
+    let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories, batched)?;
     let mut publication = None;
     let published = directories
         .iter()
@@ -607,10 +608,10 @@ fn install_archive<R: Read>(
         .try_for_each(|dir| {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
             nar::normalize_mtime(dir)?;
-            sync_directory(dir)
+            sync_directory(dir, batched)
         })
         // Make the whole object durable before the rename can publish it.
-        .and_then(|()| flush_device(&store_dir))
+        .and_then(|()| flush_device(&store_dir, batched))
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
         .and_then(|()| verify(&tree))
@@ -641,15 +642,15 @@ fn install_archive<R: Read>(
     Ok(Publication::Published(publication))
 }
 
-/// On Linux 5.8 and later, one syncfs persists every file and directory of
-/// the staged object, where a sync per node cost a journal commit each and
+/// With `batched`, one syncfs persists every file and directory of the
+/// staged object, where a sync per node cost a journal commit each and
 /// dominated cold installs. It also writes back other dirty data on the
 /// filesystem. It reports any writeback error on the filesystem since `dir`
 /// was opened, which was before extraction, so a lost write still fails
 /// the installation. An unrelated writer's error fails it too.
 #[cfg(target_os = "linux")]
-fn flush_device(dir: &File) -> io::Result<()> {
-    if !batched_sync() {
+fn flush_device(dir: &File, batched: bool) -> io::Result<()> {
+    if !batched {
         return Ok(());
     }
     #[cfg(test)]
@@ -657,17 +658,26 @@ fn flush_device(dir: &File) -> io::Result<()> {
     Ok(rustix::io::retry_on_intr(|| rustix::fs::syncfs(dir))?)
 }
 
-/// Whether [flush_device] syncs the staged object at once. Before Linux 5.8
-/// syncfs does not report writeback errors, so on an older kernel, or one
-/// whose release does not parse, each file and directory is synced on its
-/// own instead.
+/// Whether [flush_device] syncs the object staged in `dir` at once, instead
+/// of extraction syncing each node. Before Linux 5.8 syncfs does not report
+/// writeback errors. A stacked filesystem such as OverlayFS can lose one
+/// from the filesystem beneath it. So only a kernel from 5.8 on and a
+/// filesystem that records errors on its own superblock qualify.
 #[cfg(target_os = "linux")]
-pub(crate) fn batched_sync() -> bool {
-    static BATCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *BATCHED.get_or_init(|| reports_writeback_errors(rustix::system::uname().release().to_bytes()))
+pub(crate) fn batched_sync(dir: &File) -> io::Result<bool> {
+    static KERNEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let kernel = *KERNEL
+        .get_or_init(|| reports_writeback_errors(rustix::system::uname().release().to_bytes()));
+    Ok(kernel && records_own_errors(rustix::fs::fstatfs(dir)?.f_type as u32))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn batched_sync(_: &File) -> io::Result<bool> {
+    Ok(false)
 }
 
 /// Whether a kernel release such as `5.15.0-91-generic` is 5.8 or later.
+/// A release that does not parse counts as older.
 #[cfg(target_os = "linux")]
 fn reports_writeback_errors(release: &[u8]) -> bool {
     let mut parts = release.split(|&byte| byte == b'.').map(|part| {
@@ -683,11 +693,19 @@ fn reports_writeback_errors(release: &[u8]) -> bool {
     }
 }
 
+/// Local filesystems whose writeback errors are recorded on their own
+/// superblock, by statfs magic: ext2, ext3 and ext4 share one; then XFS,
+/// Btrfs and tmpfs.
+#[cfg(target_os = "linux")]
+fn records_own_errors(magic: u32) -> bool {
+    matches!(magic, 0xEF53 | 0x5846_5342 | 0x9123_683E | 0x0102_1994)
+}
+
 /// On macOS, fsync leaves data in the device's volatile write cache, and
 /// F_FULLFSYNC on any descriptor flushes all of it. Extraction syncs each
 /// file and directory, so one request covers the whole staged object.
 #[cfg(target_os = "macos")]
-fn flush_device(dir: &File) -> io::Result<()> {
+fn flush_device(dir: &File, _: bool) -> io::Result<()> {
     #[cfg(test)]
     tests::DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
     Ok(rustix::io::retry_on_intr(|| {
@@ -697,15 +715,14 @@ fn flush_device(dir: &File) -> io::Result<()> {
 
 /// Elsewhere the per-node syncs already reach stable storage.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn flush_device(_: &File) -> io::Result<()> {
+fn flush_device(_: &File, _: bool) -> io::Result<()> {
     Ok(())
 }
 
 /// Persist a staged directory's entries, unless [flush_device] covers
 /// them.
-fn sync_directory(dir: &Path) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    if batched_sync() {
+fn sync_directory(dir: &Path, batched: bool) -> io::Result<()> {
+    if batched {
         return Ok(());
     }
     Ok(fsync(File::open(dir)?)?)
