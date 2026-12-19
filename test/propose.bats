@@ -46,7 +46,7 @@ if [[ $1 == pr && $2 == create ]]; then
   git show-ref --verify --quiet "refs/heads/$2"
   if [[ $body == - ]]; then cat > "$RUNNER_TEMP/body"; else cp "$body" "$RUNNER_TEMP/body"; fi
   printf '%s\n' "$2" > "$RUNNER_TEMP/open-pr"
-  echo https://github.com/jdx/mise-pkg/pull/2
+  echo https://github.com/jdx/jdix/pull/2
   exit 0
 fi
 if [[ $1 == pr && $2 == close ]]; then
@@ -61,7 +61,7 @@ if [[ $1 == --method ]]; then
   method=$2
   shift 2
 fi
-endpoint=${1#repos/jdx/mise-pkg/}
+endpoint=${1#repos/jdx/jdix/}
 shift
 case "$method $endpoint" in
   'GET pulls')
