@@ -8,14 +8,15 @@
 //! Only `https://` URLs are fetched, redirects included, and at most
 //! [MAX_REDIRECTS] redirects are followed. Nothing is read from the user's
 //! environment beyond those root certificates: no credentials, no netrc, no
-//! cookies and no proxy variables. Bodies are returned as sent, without
-//! content decoding. Callers verify what they download against a signature
-//! or a pinned hash.
+//! cookies and no proxy variables. A caller that honors a proxy passes it as
+//! [Proxy]. Bodies are returned as sent, without content decoding. Callers
+//! verify what they download against a signature or a pinned hash.
 use std::fmt;
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use ureq::ProxyProtocol;
 use ureq::config::{AutoHeaderValue, RedirectAuthHeaders};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, BodyReader};
@@ -40,6 +41,42 @@ pub struct Http {
     /// Seconds allowed to connect, including the TLS handshake. 0 sets no
     /// limit of our own.
     pub connect_timeout: u64,
+    /// Tunnel requests through this proxy.
+    pub proxy: Option<Proxy>,
+}
+
+/// An `http://host:port` proxy that HTTPS requests tunnel through with
+/// `CONNECT`. The proxy resolves the target's name. A URL with credentials
+/// is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proxy {
+    pub url: String,
+    /// Hosts reached directly, as in `NO_PROXY`: a name, which also covers
+    /// its subdomains, a `.domain`, an IP address, or `*` for every host.
+    pub no_proxy: Vec<String>,
+}
+
+impl Proxy {
+    fn agent_proxy(&self) -> io::Result<ureq::Proxy> {
+        let invalid = |why: &str| io::Error::other(format!("proxy '{}': {why}", self.url));
+        let rest = self
+            .url
+            .strip_prefix("http://")
+            .ok_or_else(|| invalid("only http:// proxies are supported"))?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            return Err(invalid("proxy credentials are not supported"));
+        }
+        let parsed = ureq::Proxy::new(&self.url).map_err(|err| invalid(&err.to_string()))?;
+        let mut builder = ureq::Proxy::builder(ProxyProtocol::Http)
+            .host(parsed.host())
+            .port(parsed.port())
+            .resolve_target(false);
+        for host in &self.no_proxy {
+            builder = builder.no_proxy(host);
+        }
+        builder.build().map_err(|err| invalid(&err.to_string()))
+    }
 }
 
 /// An HTTP status that was not a success.
@@ -99,7 +136,7 @@ impl Http {
         body: Option<&[u8]>,
     ) -> io::Result<Body> {
         self.check(url)?;
-        let agent = shared_agent(self.connect_timeout)?;
+        let agent = shared_agent(self.connect_timeout, self.proxy.as_ref())?;
         request(&agent, url, headers, body)
     }
 
@@ -126,16 +163,19 @@ pub fn read_limited(mut r: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// The process's agent for `connect_timeout`, built on first use.
-fn shared_agent(connect_timeout: u64) -> io::Result<Agent> {
-    static AGENTS: Mutex<Vec<(u64, Agent)>> = Mutex::new(Vec::new());
+/// The process's agent for `connect_timeout` and `proxy`, built on first
+/// use.
+fn shared_agent(connect_timeout: u64, proxy: Option<&Proxy>) -> io::Result<Agent> {
+    type Agents = Vec<((u64, Option<Proxy>), Agent)>;
+    static AGENTS: Mutex<Agents> = Mutex::new(Vec::new());
+    let key = (connect_timeout, proxy.cloned());
     let roots = system_roots()?;
     let mut agents = AGENTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, agent)) = agents.iter().find(|(t, _)| *t == connect_timeout) {
+    if let Some((_, agent)) = agents.iter().find(|(k, _)| *k == key) {
         return Ok(agent.clone());
     }
-    let agent = new_agent(connect_timeout, roots);
-    agents.push((connect_timeout, agent.clone()));
+    let agent = new_agent(connect_timeout, roots, proxy)?;
+    agents.push((key, agent.clone()));
     Ok(agent)
 }
 
@@ -176,16 +216,17 @@ fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
-fn new_agent(connect_timeout: u64, roots: RootCerts) -> Agent {
+fn new_agent(connect_timeout: u64, roots: RootCerts, proxy: Option<&Proxy>) -> io::Result<Agent> {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .root_certs(roots)
         .unversioned_rustls_crypto_provider(Arc::new(ring_provider()))
         .build();
-    Agent::config_builder()
+    let proxy = proxy.map(Proxy::agent_proxy).transpose()?;
+    Ok(Agent::config_builder()
         .https_only(true)
         .http_status_as_error(false)
-        .proxy(None)
+        .proxy(proxy)
         .max_redirects(MAX_REDIRECTS)
         .max_redirects_will_error(true)
         .redirect_auth_headers(RedirectAuthHeaders::Never)
@@ -198,7 +239,7 @@ fn new_agent(connect_timeout: u64, roots: RootCerts) -> Agent {
         .timeout_per_write(Some(IO_TIMEOUT))
         .tls_config(tls)
         .build()
-        .new_agent()
+        .new_agent())
 }
 
 fn request(
@@ -258,6 +299,7 @@ mod tests {
         let http = Http {
             offline: true,
             connect_timeout: 1,
+            proxy: None,
         };
         let err = http.get("https://example.invalid/x").unwrap_err();
         assert_eq!(
@@ -272,6 +314,7 @@ mod tests {
         let http = Http {
             offline: false,
             connect_timeout: 1,
+            proxy: None,
         };
         for url in [
             "http://example.invalid/x",
@@ -388,7 +431,7 @@ mod tests {
         }
 
         fn agent(&self) -> Agent {
-            new_agent(5, self.roots())
+            new_agent(5, self.roots(), None).unwrap()
         }
     }
 
@@ -528,11 +571,96 @@ mod tests {
         );
     }
 
+    /// A CONNECT proxy that records each request line and tunnels it.
+    fn connect_proxy() -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { return };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(client.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).unwrap();
+                        if header == "\r\n" || header.is_empty() {
+                            break;
+                        }
+                    }
+                    log.lock().unwrap().push(line.trim_end().to_owned());
+                    let target = line.split(' ').nth(1).unwrap().to_owned();
+                    let upstream = std::net::TcpStream::connect(target).unwrap();
+                    let mut client_w = client.try_clone().unwrap();
+                    client_w
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .unwrap();
+                    let mut up_r = upstream.try_clone().unwrap();
+                    let mut up_w = upstream;
+                    std::thread::spawn(move || {
+                        let _ = io::copy(&mut up_r, &mut client_w);
+                    });
+                    let _ = io::copy(&mut reader, &mut up_w);
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn tunnels_through_a_proxy_unless_the_host_is_excluded() {
+        let server = Server::start(|_, _| ok("through"));
+        let (port, seen) = connect_proxy();
+        let proxy = Proxy {
+            url: format!("http://127.0.0.1:{port}"),
+            no_proxy: Vec::new(),
+        };
+        let agent = new_agent(5, server.roots(), Some(&proxy)).unwrap();
+        let body = request(&agent, &server.url("/"), &[], None).unwrap();
+        assert_eq!(read_limited(body, 100).unwrap(), b"through");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [format!("CONNECT 127.0.0.1:{} HTTP/1.1", server.port)]
+        );
+
+        let direct = Proxy {
+            no_proxy: vec!["127.0.0.1".into()],
+            ..proxy
+        };
+        let agent = new_agent(5, server.roots(), Some(&direct)).unwrap();
+        let body = request(&agent, &server.url("/"), &[], None).unwrap();
+        assert_eq!(read_limited(body, 100).unwrap(), b"through");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refuses_proxy_credentials_and_other_schemes() {
+        for (url, why) in [
+            (
+                "http://user:pw@proxy:3128",
+                "proxy credentials are not supported",
+            ),
+            ("socks5://proxy:1080", "only http:// proxies are supported"),
+            ("https://proxy:443", "only http:// proxies are supported"),
+        ] {
+            let proxy = Proxy {
+                url: url.into(),
+                no_proxy: Vec::new(),
+            };
+            let err = new_agent(5, RootCerts::WebPki, Some(&proxy)).unwrap_err();
+            assert_eq!(err.to_string(), format!("proxy '{url}': {why}"));
+        }
+    }
+
     #[test]
     fn refuses_untrusted_certificate() {
         let server = Server::start(|_, _| ok("secret"));
         let other = Server::start(|_, _| ok(""));
-        let agent = new_agent(5, other.roots());
+        let agent = new_agent(5, other.roots(), None).unwrap();
         let err = request(&agent, &server.url("/"), &[], None).unwrap_err();
         assert!(err.to_string().starts_with("unable to download"), "{err}");
         assert!(err.get_ref().unwrap().downcast_ref::<Status>().is_none());

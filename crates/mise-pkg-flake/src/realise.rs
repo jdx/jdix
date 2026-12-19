@@ -61,6 +61,7 @@ impl Session {
             http: Http {
                 offline: settings.offline,
                 connect_timeout: settings.connect_timeout,
+                proxy: settings.proxy.clone(),
             },
             client: RefCell::new(client),
             substituters: RefCell::new(settings.substituters.clone()),

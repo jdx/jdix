@@ -99,6 +99,9 @@ pub struct Settings {
     pub system: Option<String>,
     /// Report a dirty Git tree.
     pub warn_dirty: bool,
+    /// Tunnel downloads through this proxy. The crate reads no proxy
+    /// variables itself.
+    pub proxy: Option<http::Proxy>,
 }
 
 /// Where warnings and progress go. The default discards everything.

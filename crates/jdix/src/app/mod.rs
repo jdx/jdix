@@ -168,6 +168,7 @@ impl Context {
                 .clone()
                 .or_else(|| self.config.system.clone()),
             warn_dirty: self.config.warn_dirty,
+            proxy: proxy(|name| std::env::var(name).ok()),
         };
         let report = self.report();
         let trust = nix_config::Trust {
@@ -375,8 +376,64 @@ fn usage_error(err: &usage_rs::Error<'_, '_>, words: &[&std::ffi::OsStr]) -> Err
     }
 }
 
+/// The proxy that upstream's downloads use for HTTPS: `https_proxy`,
+/// `HTTPS_PROXY`, `all_proxy` or `ALL_PROXY`, first set wins, with the hosts
+/// in `no_proxy` or `NO_PROXY` reached directly. A bare `host:port` means
+/// `http://host:port`.
+fn proxy(var: impl Fn(&str) -> Option<String>) -> Option<mise_pkg_flake::http::Proxy> {
+    let first = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| var(name).filter(|value| !value.trim().is_empty()))
+    };
+    let url = first(&["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"])?;
+    let url = url.trim();
+    let url = if url.contains("://") {
+        url.to_owned()
+    } else {
+        format!("http://{url}")
+    };
+    let no_proxy = first(&["no_proxy", "NO_PROXY"])
+        .map(|hosts| {
+            hosts
+                .split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(mise_pkg_flake::http::Proxy { url, no_proxy })
+}
+
 #[cfg(test)]
 mod tests {
+    use super::proxy;
+
+    #[test]
+    fn proxy_variables_follow_curl() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        assert_eq!(proxy(env(&[])), None);
+        assert_eq!(proxy(env(&[("http_proxy", "http://p:1")])), None);
+        let p = proxy(env(&[
+            ("HTTPS_PROXY", "p:3128"),
+            ("all_proxy", "http://other:1"),
+            ("NO_PROXY", "localhost, .internal,,10.0.0.1"),
+        ]))
+        .unwrap();
+        assert_eq!(p.url, "http://p:3128");
+        assert_eq!(p.no_proxy, ["localhost", ".internal", "10.0.0.1"]);
+        let p = proxy(env(&[("https_proxy", " "), ("ALL_PROXY", "http://a:2")])).unwrap();
+        assert_eq!(p.url, "http://a:2");
+    }
+
     #[test]
     fn error_layout() {
         assert_eq!(super::error_text("boom"), "error: boom");
