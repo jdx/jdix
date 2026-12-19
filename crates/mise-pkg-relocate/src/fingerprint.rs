@@ -34,7 +34,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 /// How reuse checks an existing prefix.
@@ -235,14 +235,22 @@ fn settle(dir: &Path, walk: &Walk) -> io::Result<()> {
     static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let probe = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = dir.join(format!(".settle.{}.{probe}.tmp", std::process::id()));
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let _ = fs::remove_file(&name);
-    let mut probe = File::from(rustix::fs::open(&name, flags, Mode::from_raw_mode(0o600))?);
-    fs::remove_file(&name)?;
+    let _ = fs::remove_dir(&name);
+    // A directory, like the prefix: overlayfs over layers on different
+    // filesystems gives files their layer's device but directories its own.
+    fs::DirBuilder::new().mode(0o700).create(&name)?;
+    let settled = settle_with(&name, walk);
+    let _ = fs::remove_dir(&name);
+    settled
+}
+
+fn settle_with(probe: &Path, walk: &Walk) -> io::Result<()> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let probe = File::from(rustix::fs::open(probe, flags, Mode::empty())?);
     let start = std::time::Instant::now();
-    loop {
-        // A write sets the ctime from the filesystem's clock.
-        probe.write_all(b"\0")?;
+    for mode in [0o500, 0o700].into_iter().cycle() {
+        // A change of mode sets the ctime from the filesystem's clock.
+        rustix::fs::fchmod(&probe, Mode::from_raw_mode(mode))?;
         let meta = probe.metadata()?;
         if meta.dev() != walk.dev {
             return Err(unsupported("fingerprint manifest on another filesystem"));
@@ -257,6 +265,7 @@ fn settle(dir: &Path, walk: &Walk) -> io::Result<()> {
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    unreachable!("an endless cycle")
 }
 
 /// The report a manifest at `path` recorded, if it is ours, bound to
