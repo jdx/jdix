@@ -1,4 +1,5 @@
-//! The trusted checkpoint commits to the feed, floor and shard membership.
+//! The trusted checkpoint commits to the feed, floor and the membership of
+//! every accepted bucket and shard.
 //! Saturation can suppress an offline miss, never authorize a false one.
 //! Read and publish only under the cache lock or during private initialization.
 use super::{Cache, Checkpoint, Error, Result, bounded, regular};
@@ -72,8 +73,8 @@ impl History {
     pub fn check_unfetched(&self, hash: &[u8; 32]) -> Result<()> {
         let message = match &self.shards {
             Membership::Exact(shards) if shards.binary_search(hash).is_err() => return Ok(()),
-            Membership::Exact(_) => "accepted feed shard is missing",
-            Membership::Saturated => "missing feed shard with saturated history",
+            Membership::Exact(_) => "accepted feed object is missing",
+            Membership::Saturated => "missing feed object with saturated history",
         };
         Err(io::Error::new(io::ErrorKind::InvalidData, message).into())
     }

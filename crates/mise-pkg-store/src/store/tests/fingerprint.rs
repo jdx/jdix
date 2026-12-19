@@ -323,10 +323,9 @@ fn recorded_paths_stay_inside_the_object() {
         bytes
     };
     let manifest = |paths: &[&[u8]]| {
-        paths
-            .iter()
-            .flat_map(|path| entry(path))
-            .collect::<Vec<_>>()
+        let mut bytes = (paths.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(paths.iter().flat_map(|path| entry(path)));
+        bytes
     };
     assert_eq!(
         manifests::recorded(&manifest(&[b"", b"a/b"]))
@@ -346,11 +345,53 @@ fn recorded_paths_stay_inside_the_object() {
     ] {
         assert!(manifests::recorded(&manifest(paths)).is_none(), "{paths:?}");
     }
-    // Cut short anywhere but between entries.
+    // Cut short anywhere, between entries too, or with more than it says.
     let whole = manifest(&[b"", b"a"]);
-    for len in (1..whole.len()).filter(|&len| len != entry(b"").len()) {
+    for len in 0..whole.len() {
         assert!(manifests::recorded(&whole[..len]).is_none(), "{len}");
     }
+    let mut longer = whole.clone();
+    longer.extend(entry(b"b"));
+    assert!(manifests::recorded(&longer).is_none());
+}
+
+// A manifest lost in part in a crash, cut between two entries, does not
+// vouch for the entries it lost.
+#[test]
+fn a_manifest_cut_between_entries_is_hashed_in_full() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let whole = fs::read(fixture.manifest()).unwrap();
+    // The binding, the count, then the root entry: a directory has no link
+    // target.
+    let header = whole.len() - {
+        let mut entries = Vec::new();
+        manifests::snapshot(&fixture.object(), &mut entries).unwrap();
+        entries.len()
+    };
+    let name_len = u64::from_le_bytes(whole[header..header + 8].try_into().unwrap());
+    assert_eq!(name_len, 0);
+    let root = header + 8 + 1 + 11 * 8;
+    fs::write(fixture.manifest(), &whole[..root]).unwrap();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
+}
+
+// Resetting a store that has recorded nothing, or twice, succeeds.
+#[test]
+fn forgetting_without_fingerprints_succeeds() {
+    let fixture = Fixture::new();
+    forget_verbatim_fingerprints(&fixture.store).unwrap();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    forget_verbatim_fingerprints(&fixture.store).unwrap();
+    forget_verbatim_fingerprints(&fixture.store).unwrap();
+}
+
+// The system store's state directory is the one fingerprints use.
+#[test]
+fn the_system_store_state_is_where_fingerprints_go() {
+    let directory = manifests::directory(Path::new(crate::system::STORE)).unwrap();
+    assert_eq!(directory.parent().unwrap(), Path::new(crate::system::STATE));
 }
 
 // Like /nix/store under a /nix that only root can change: nothing can be
@@ -455,6 +496,14 @@ fn settling_waits_for_the_clock_and_refuses_what_it_cannot_order() {
     assert!((meta.ctime(), meta.ctime_nsec()) > newest);
     // Nothing is left behind.
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    // An object that is a file settles with a file.
+    let file = temp.path().join("file");
+    fs::write(&file, b"").unwrap();
+    let mut single = Vec::new();
+    manifests::snapshot(&file, &mut single).unwrap();
+    manifests::settle(temp.path(), &single).unwrap();
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    fs::remove_file(&file).unwrap();
     // A change time the clock never passes, and another filesystem.
     for (index, value) in [(9, i64::MAX), (0, 1)] {
         let mut changed = entries.clone();

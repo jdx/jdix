@@ -30,7 +30,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// The private state of the store `<parent>/<name>` lives in
@@ -39,7 +39,7 @@ const STATE_PREFIX: &str = ".mise-pkg-state-";
 /// Object fingerprints, in the state directory.
 const DIRECTORY: &str = "fingerprints-v1";
 const MAGIC: &[u8] = b"mise-pkg store fingerprint\0";
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 // 100,000 nodes with long names stay well below this.
 const LIMIT: u64 = 64 << 20;
 
@@ -101,7 +101,7 @@ pub(super) fn verify(
     if let (Ok(before), Ok(())) = (before, settled) {
         let mut after = before[..header].to_vec();
         if snapshot(path, &mut after).is_ok() && after == before {
-            let _ = write(&directory, name, &before);
+            let _ = write(&directory, name, &with_count(&before, header));
         }
     }
     Ok(())
@@ -219,13 +219,15 @@ pub(super) fn directory(store: &Path) -> io::Result<PathBuf> {
 /// Open the fingerprint `directory` if it and its state directory are
 /// private and this user's.
 fn open(directory: &Path) -> io::Result<File> {
+    // Opened first, so that a missing directory is NotFound.
+    super::open_private(directory.parent().unwrap())?;
+    let file = super::open_private(directory)?;
     if has_acl(directory.parent().unwrap()) || has_acl(directory) {
         return Err(invalid(
             "store fingerprint directory has an access control list",
         ));
     }
-    super::open_private(directory.parent().unwrap())?;
-    super::open_private(directory)
+    Ok(file)
 }
 
 fn forget(directory: &Path, manifest: &Path) -> io::Result<()> {
@@ -242,6 +244,17 @@ fn binding(name: &OsStr, nar_size: u64, nar_hash: &str) -> Vec<u8> {
     bytes_field(&mut bytes, name.as_bytes());
     bytes.extend(nar_size.to_le_bytes());
     bytes_field(&mut bytes, nar_hash.as_bytes());
+    bytes
+}
+
+/// A manifest: the binding in `snapshot[..header]`, then the number of
+/// entries, then the entries. A manifest cut short between two entries
+/// then has fewer than it says, and does not match.
+fn with_count(snapshot: &[u8], header: usize) -> Vec<u8> {
+    let count = entries(&snapshot[header..]).map_or(0, |entries| entries.len());
+    let mut bytes = snapshot[..header].to_vec();
+    bytes.extend((count as u64).to_le_bytes());
+    bytes.extend(&snapshot[header..]);
     bytes
 }
 
@@ -270,7 +283,12 @@ fn entry(
     *remaining = remaining
         .checked_sub(1)
         .ok_or_else(|| invalid("too many entries"))?;
-    if describe(path, relative, out)? {
+    let directory = describe(path, relative, out)?;
+    // Larger than a manifest can be: it could never be read back.
+    if out.len() as u64 > LIMIT {
+        return Err(invalid("too many entries to record"));
+    }
+    if directory {
         let mut names = fs::read_dir(path)?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<io::Result<Vec<_>>>()?;
@@ -358,13 +376,19 @@ fn unchanged(root: &Path, entries: &[u8]) -> bool {
     }
     let chunk = entries.len().div_ceil(threads);
     std::thread::scope(|scope| {
+        // A chunk no thread could be made for is checked here.
         let checks: Vec<_> = entries
             .chunks(chunk)
-            .map(|entries| scope.spawn(move || check(entries)))
+            .map(|entries| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || check(entries))
+                    .map_err(|_| check(entries))
+            })
             .collect();
-        checks
-            .into_iter()
-            .all(|check| check.join().unwrap_or(false))
+        checks.into_iter().all(|check| match check {
+            Ok(thread) => thread.join().unwrap_or(false),
+            Err(checked) => checked,
+        })
     })
 }
 
@@ -378,9 +402,17 @@ pub(super) struct Recorded<'a> {
     bytes: &'a [u8],
 }
 
-/// Split the entries of a manifest, root first. None if they do not parse
-/// or name a path outside the object.
-pub(super) fn recorded(mut rest: &[u8]) -> Option<Vec<Recorded<'_>>> {
+/// Split the entries of a manifest after its binding, root first. None if
+/// they do not parse, are not as many as it says, or name a path outside
+/// the object.
+pub(super) fn recorded(payload: &[u8]) -> Option<Vec<Recorded<'_>>> {
+    let (count, rest) = payload.split_first_chunk::<8>()?;
+    let entries = entries(rest)?;
+    (u64::try_from(entries.len()).ok()? == u64::from_le_bytes(*count)).then_some(entries)
+}
+
+/// Split the entries of a snapshot, root first, as [recorded] does.
+fn entries(mut rest: &[u8]) -> Option<Vec<Recorded<'_>>> {
     fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
         let (len, tail) = rest.split_first_chunk::<8>()?;
         let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
@@ -430,7 +462,7 @@ pub(super) fn settle(directory: &Path, entries: &[u8]) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let entries = recorded(entries).ok_or_else(|| invalid("unreadable snapshot"))?;
+    let entries = self::entries(entries).ok_or_else(|| invalid("unreadable snapshot"))?;
     // Fields after the path and type: dev, ino, size, mode, uid, gid,
     // nlink, mtime, mtime_nsec, ctime, ctime_nsec.
     let field = |entry: &Recorded<'_>, index: usize| {
@@ -446,16 +478,35 @@ pub(super) fn settle(directory: &Path, entries: &[u8]) -> io::Result<()> {
     static PROBES: AtomicUsize = AtomicUsize::new(0);
     let probe = PROBES.fetch_add(1, Ordering::Relaxed);
     let name = directory.join(format!(".settle-{}-{probe}", std::process::id()));
-    let _ = fs::remove_dir(&name);
-    // A directory, like the object's root: overlayfs over layers on
+    // The same kind as the object's root: overlayfs over layers on
     // different filesystems gives files their layer's device but
     // directories its own.
-    fs::DirBuilder::new().mode(0o700).create(&name)?;
+    let dir = entries[0].bytes[8] == b'd';
+    let remove = || match dir {
+        true => fs::remove_dir(&name),
+        false => fs::remove_file(&name),
+    };
+    let _ = remove();
+    if dir {
+        fs::DirBuilder::new().mode(0o700).create(&name)?;
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&name)?;
+    }
     let settled = (|| {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        // The umask may have left it unreadable.
+        fs::set_permissions(
+            &name,
+            fs::Permissions::from_mode(if dir { 0o700 } else { 0o600 }),
+        )?;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let probe = File::from(rustix::fs::open(&name, flags, Mode::empty())?);
         let start = std::time::Instant::now();
         for mode in [0o500, 0o700].into_iter().cycle() {
+            let mode = if dir { mode } else { mode & 0o600 };
             // A change of mode sets the change time from the filesystem's clock.
             rustix::fs::fchmod(&probe, Mode::from_raw_mode(mode))?;
             let meta = probe.metadata()?;
@@ -474,7 +525,7 @@ pub(super) fn settle(directory: &Path, entries: &[u8]) -> io::Result<()> {
         }
         unreachable!("an endless cycle")
     })();
-    let _ = fs::remove_dir(&name);
+    let _ = remove();
     settled
 }
 

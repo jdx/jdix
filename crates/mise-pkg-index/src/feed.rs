@@ -9,12 +9,12 @@ mod client;
 #[cfg(unix)]
 pub use client::{Client, ClientError};
 
-use super::{Manifest, digest, valid_digest};
+use super::{Index, digest, valid_digest};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-const FORMAT: &str = "mise-pkg-snapshot-v1";
+const FORMAT: &str = "mise-pkg-snapshot-v2";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -28,8 +28,6 @@ pub enum Error {
     Expired,
     #[error("catalog rollback or conflicting snapshot")]
     Rollback,
-    #[error("snapshot does not cover this manifest")]
-    Manifest,
     #[error(transparent)]
     Index(#[from] super::Error),
 }
@@ -127,7 +125,7 @@ struct Document {
     sequence: u64,
     issued: u64,
     expires: u64,
-    manifest_sha256: String,
+    root_sha256: String,
 }
 
 impl Document {
@@ -139,12 +137,13 @@ impl Document {
     }
 }
 
-/// Encode the deterministic bytes for the publisher to sign.
+/// Encode the deterministic bytes for the publisher to sign. The signature
+/// covers the index root, and through its digests every bucket and shard.
 pub fn encode_snapshot(
     sequence: u64,
     issued: u64,
     expires: u64,
-    manifest: &[u8],
+    root: &[u8],
 ) -> Result<Vec<u8>, Error> {
     if sequence == 0 || issued >= expires {
         return Err(Error::Snapshot);
@@ -154,7 +153,7 @@ pub fn encode_snapshot(
         sequence,
         issued,
         expires,
-        manifest_sha256: digest(manifest),
+        root_sha256: digest(root),
     })
     .map_err(|_| Error::Snapshot)
 }
@@ -162,7 +161,6 @@ pub fn encode_snapshot(
 /// A snapshot authenticated at the supplied time. Reverify cached bytes on
 /// each refresh. Never advance durable state on snapshot verification alone.
 pub struct Snapshot {
-    key: [u8; 32],
     checkpoint: Checkpoint,
     doc: Document,
 }
@@ -184,7 +182,7 @@ impl Snapshot {
             .and_then(|key| key.verify_strict(bytes, &Signature::from_bytes(signature)))
             .map_err(|_| Error::Signature)?;
         let doc: Document = serde_json::from_slice(bytes).map_err(|_| Error::Snapshot)?;
-        if doc.format != FORMAT || !valid_digest(&doc.manifest_sha256) {
+        if doc.format != FORMAT || !valid_digest(&doc.root_sha256) {
             return Err(Error::Snapshot);
         }
         doc.check_time(now)?;
@@ -192,11 +190,7 @@ impl Snapshot {
         if let Some(old) = previous {
             checkpoint.check_floor(old)?;
         }
-        Ok(Self {
-            key: *key,
-            checkpoint,
-            doc,
-        })
+        Ok(Self { checkpoint, doc })
     }
 
     pub fn checkpoint(&self) -> &Checkpoint {
@@ -207,23 +201,12 @@ impl Snapshot {
         self.doc.expires
     }
 
-    pub fn manifest_sha256(&self) -> &str {
-        &self.doc.manifest_sha256
+    pub fn root_sha256(&self) -> &str {
+        &self.doc.root_sha256
     }
 
-    /// Authenticate the exact manifest with the same pinned snapshot key.
-    pub fn open_manifest(&self, bytes: &[u8], signature: &[u8; 64]) -> Result<Manifest, Error> {
-        Ok(self.verify_manifest(bytes, signature)?.into_owned())
-    }
-
-    fn verify_manifest<'a>(
-        &self,
-        bytes: &'a [u8],
-        signature: &[u8; 64],
-    ) -> Result<super::Document<'a>, Error> {
-        if bytes.len() > 16 << 20 || digest(bytes) != self.doc.manifest_sha256 {
-            return Err(Error::Manifest);
-        }
-        Ok(super::Document::verify(bytes, signature, &self.key)?)
+    /// Check the exact index root against this snapshot before parsing it.
+    pub fn open_root(&self, bytes: &[u8]) -> Result<Index, Error> {
+        Ok(Index::open(bytes, &self.doc.root_sha256)?)
     }
 }

@@ -391,6 +391,12 @@ def enumerate_project(ctx, pid):
 
 def stage_enumerate(ctx, ids):
     done = {}
+    if ctx.system == "x86_64-linux" and not h.DARWIN:
+        # A category that imports from a derivation is listed again with
+        # the import-from-derivation store, which mounts this cache. Only
+        # compare built it before, so a fresh data directory could not
+        # enumerate such a project.
+        h.ifd_cache(ctx.data)
     for pid, result in pool_map(ctx.jobs, lambda p: enumerate_project(ctx, p), ids):
         counts = {k: len(result[k]) if result.get(k) is not None else None for k in ("packages", "apps", "devShells")}
         print(pid, result["project"], counts, list(result["errors"]), file=sys.stderr, flush=True)

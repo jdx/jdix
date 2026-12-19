@@ -5,25 +5,25 @@ mod rows;
 
 use ed25519_dalek::{Signer, SigningKey};
 use mise_pkg_index::{
-    Bundle, Resolution,
+    Bundle, Resolution, SHARD_LIMIT,
     feed::{Snapshot, encode_snapshot},
-    generate, generate_install_with_preference,
+    generate_install_with_preference,
+    tree::{BUCKET_LIMIT, ROOT_LIMIT},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-pub use args::{
-    BundleRows, PromoteInstall, Stage, StageInstall, Verify, VerifyInstall, VerifyRows,
-};
+pub use args::{BundleRows, PromoteInstall, StageInstall, Verify, VerifyInstall, VerifyRows};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const LIMIT: u64 = 16 << 20; // Match mise-pkg lookup's manifest and shard limits.
+// Input row files and approved arrays. Catalog objects use the index limits.
+const LIMIT: u64 = 16 << 20;
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -72,19 +72,6 @@ fn persist_directory(_: TempDir, _: &Path) -> io::Result<()> {
     ))
 }
 
-// Read only the identities needed to visit every entry. Manifest owns validation
-// and supplies the only digest ever used to construct a shard path.
-#[derive(Deserialize)]
-struct Directory {
-    shards: Vec<Identity>,
-}
-
-#[derive(Deserialize)]
-struct Identity {
-    tool: String,
-    system: String,
-}
-
 fn file_count(path: &Path) -> Result<usize> {
     Ok(fs::read_dir(path)?.try_fold(0, |count, entry| entry.map(|_| count + 1))?)
 }
@@ -93,9 +80,10 @@ struct Verified {
     snapshot: Snapshot,
     snapshot_bytes: Vec<u8>,
     snapshot_signature: [u8; 64],
-    manifest_signature: [u8; 64],
 }
 
+// Check the signed snapshot, then every bucket and shard through the root's
+// digests. The directory must hold exactly the objects the root reaches.
 fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<Verified> {
     let previous = match previous {
         "new" => None,
@@ -110,26 +98,37 @@ fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<Verifi
         now,
         previous.as_ref(),
     )?;
-    let bytes = read(&dir.join("manifest.json"), LIMIT)?;
-    let manifest_signature = raw(&dir.join("manifest.sig"))?;
-    let manifest = snapshot.open_manifest(&bytes, &manifest_signature)?;
-    let directory: Directory = serde_json::from_slice(&bytes)?;
-    let shards = dir.join("shards");
-    if !shards.symlink_metadata()?.is_dir() || directory.shards.is_empty() {
+    let index = snapshot.open_root(&read(&dir.join("root.json"), ROOT_LIMIT as u64)?)?;
+    let (buckets, shards) = (dir.join("buckets"), dir.join("shards"));
+    if !buckets.symlink_metadata()?.is_dir() || !shards.symlink_metadata()?.is_dir() {
+        return Err("expected bucket and shard directories".into());
+    }
+    let mut bucket_files = BTreeMap::new();
+    let mut shard_count = 0;
+    for (slot, hash) in index.buckets().iter().enumerate() {
+        if !bucket_files.contains_key(hash) {
+            let bytes = read(&buckets.join(hash), BUCKET_LIMIT as u64)?;
+            bucket_files.insert(hash.clone(), bytes);
+        }
+        let bucket = index.open_bucket_at(slot, &bucket_files[hash])?;
+        for (tool, system, hash) in bucket.entries() {
+            bucket.open(tool, system, &read(&shards.join(hash), SHARD_LIMIT as u64)?)?;
+            shard_count += 1;
+        }
+    }
+    if shard_count == 0 {
         return Err("expected a nonempty catalog".into());
     }
-    if file_count(&shards)? != directory.shards.len() || file_count(dir)? != 5 {
+    if file_count(&buckets)? != bucket_files.len()
+        || file_count(&shards)? != shard_count
+        || file_count(dir)? != 5
+    {
         return Err("unexpected catalog contents".into());
-    }
-    for Identity { tool, system } in directory.shards {
-        let hash = manifest.digest(&tool, &system).ok_or("missing shard")?;
-        manifest.open(&tool, &system, &read(&shards.join(hash), LIMIT)?)?;
     }
     Ok(Verified {
         snapshot,
         snapshot_bytes,
         snapshot_signature,
-        manifest_signature,
     })
 }
 
@@ -152,7 +151,7 @@ impl InputRow {
     }
 }
 
-fn build(cache: Option<&Path>, compare: Option<&Path>, files: &[PathBuf]) -> Result<Bundle> {
+fn build(cache: &Path, compare: Option<&Path>, files: &[PathBuf]) -> Result<Bundle> {
     let rows = files
         .iter()
         .map(|file| -> Result<InputRow> {
@@ -160,19 +159,6 @@ fn build(cache: Option<&Path>, compare: Option<&Path>, files: &[PathBuf]) -> Res
                 .map_err(|err| format!("{}: {err}", file.display()))?)
         })
         .collect::<Result<Vec<_>>>()?;
-
-    let Some(cache) = cache else {
-        let resolutions = rows
-            .into_iter()
-            .map(|row| match row {
-                InputRow::Plain(resolution) => Ok(resolution),
-                InputRow::Preferred { .. } => {
-                    Err("preferred rows require an install catalog".into())
-                }
-            })
-            .collect::<Result<_>>()?;
-        return Ok(generate(resolutions)?);
-    };
 
     let mut preferred = HashMap::new();
     let mut records = Vec::with_capacity(rows.len());
@@ -204,11 +190,11 @@ fn stage(
     sequence: u64,
     issued: u64,
     expires: u64,
-    cache: Option<&Path>,
+    cache: &Path,
     files: &[PathBuf],
 ) -> Result<String> {
     let bundle = build(cache, None, files)?;
-    let snapshot = encode_snapshot(sequence, issued, expires, &bundle.manifest)?;
+    let snapshot = encode_snapshot(sequence, issued, expires, &bundle.root)?;
     let mut seed = [0; 32];
     let mut stdin = io::stdin().lock();
     stdin.read_exact(&mut seed)?;
@@ -223,18 +209,18 @@ fn stage(
     let tmp = tempfile::tempdir_in(parent)?;
     fs::write(tmp.path().join("public.key"), public)?;
     let catalog = tmp.path().join("catalog");
-    let shards = catalog.join("shards");
-    fs::create_dir_all(&shards)?;
-    for (hash, bytes) in bundle.shards {
-        fs::write(shards.join(hash), bytes)?;
+    fs::create_dir(&catalog)?;
+    for (kind, objects) in [("buckets", bundle.buckets), ("shards", bundle.shards)] {
+        let dir = catalog.join(kind);
+        fs::create_dir(&dir)?;
+        for (hash, bytes) in objects {
+            fs::write(dir.join(hash), bytes)?;
+        }
     }
-    for (name, bytes) in [("manifest", bundle.manifest), ("snapshot", snapshot)] {
-        fs::write(
-            catalog.join(format!("{name}.sig")),
-            key.sign(&bytes).to_bytes(),
-        )?;
-        fs::write(catalog.join(format!("{name}.json")), bytes)?;
-    }
+    fs::write(catalog.join("root.json"), bundle.root)?;
+    // The only signature. It covers the root digest and so every object.
+    fs::write(catalog.join("snapshot.sig"), key.sign(&snapshot).to_bytes())?;
+    fs::write(catalog.join("snapshot.json"), snapshot)?;
     let checkpoint = verify(&catalog, &public, issued, "new")?
         .snapshot
         .checkpoint()
@@ -249,8 +235,8 @@ fn verify_install(
     compare: Option<&Path>,
     files: &[PathBuf],
 ) -> Result<Bundle> {
-    let rebuilt = build(Some(cache), compare, files)?;
-    if digest(&rebuilt.manifest) != verified.snapshot.manifest_sha256() {
+    let rebuilt = build(cache, compare, files)?;
+    if rebuilt.root_sha256() != verified.snapshot.root_sha256() {
         return Err(
             "catalog differs from the supplied resolutions or serving cache metadata".into(),
         );

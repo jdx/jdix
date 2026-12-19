@@ -34,7 +34,7 @@ concurrency:
 jobs:
   prepare:
     if: >-
-      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (vars.NIX_NATIVE_VERIFY_ENABLED == 'true' && github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.head_repository.full_name == github.repository &&
@@ -99,7 +99,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT: ${{ needs.prepare.outputs.artifact }}
-        run: gh api "repos/jdx/mise-pkg/actions/artifacts/$ARTIFACT/zip" > "$RUNNER_TEMP/plans.zip"
+        run: gh api "repos/jdx/jdix/actions/artifacts/$ARTIFACT/zip" > "$RUNNER_TEMP/plans.zip"
       - name: Stage pinned cache objects and verify offline without executing packages
         env:
           SYSTEM: ${{ matrix.system }}

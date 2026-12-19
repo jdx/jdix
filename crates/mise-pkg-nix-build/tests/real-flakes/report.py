@@ -120,8 +120,9 @@ def resources(offline):
     if offline.get("peak_rss_mib") is None:
         return "–"
     disk = offline.get("disk_mib", {})
-    store = disk.get("s", 0)
-    prefixes = sum(v for k, v in disk.items() if k != "s")
+    # The shared /nix/store of the system store mode is not measured.
+    store = "?" if "/nix/store" in disk else disk.get("s", 0)
+    prefixes = sum(v for k, v in disk.items() if k != "s" and isinstance(v, int))
     return f"{offline['peak_rss_mib']} MiB / {store} + {prefixes} MiB"
 
 

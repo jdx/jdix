@@ -5,9 +5,12 @@ unknown_flags error
 subcommand_required #true
 flag "-h --help" help="Print help" action=help builtin=#true
 flag "-V --version" help="Print version" action=version builtin=#true
-cmd lookup help="Print the Nix store path for an exact output after verifying its index signature and shard digest" effect=read {
-    flag --index help="Directory with manifest.json, manifest.sig and shards/<sha256>" required=#true {
+cmd lookup help="Print the Nix store path for an exact output after verifying the signed snapshot and every digest down to its shard" effect=read {
+    flag --index help="Staged catalog with snapshot.json, snapshot.sig, root.json, buckets/<sha256> and shards/<sha256>" required=#true {
         arg <INDEX>
+    }
+    flag --now help="Unix seconds to check the snapshot's validity window against (defaults to now)" {
+        arg <NOW>
     }
     flag --key help="Independently trusted file containing a raw 32-byte Ed25519 public key" required=#true {
         arg <KEY>
@@ -27,23 +30,15 @@ cmd lookup help="Print the Nix store path for an exact output after verifying it
 }
 cmd catalog help="Stage, verify and publish signed package catalogs" subcommand_required=#true {
     flag "-h --help" help="Print help" action=help builtin=#true
-    cmd bundle-rows help="Prepare a content-addressed object and review descriptor from approved resolutions" effect=write {
+    cmd bundle-rows help="Prepare a content-addressed tree of per-tool objects and a review descriptor from approved resolutions" effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
-        arg <DEST> help="New bundle directory"
+        arg <DEST> help="New bundle directory, with review.json and rows/{roots,buckets,tools}/<sha256>.json"
         arg <APPROVED> help="JSON array of approved resolutions"
     }
-    cmd verify-rows help="Verify an approved row object against a review descriptor and print the canonical JSON array" effect=read {
+    cmd verify-rows help="Verify an approved row tree against a review descriptor and print the canonical JSON array" effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <REVIEW> help="Trusted review descriptor"
-        arg <OBJECT> help="Local file containing the immutable row object"
-    }
-    cmd stage help="Stage and sign a catalog from resolution rows, with a raw 32-byte seed on stdin" effect=write {
-        flag "-h --help" help="Print help" action=help builtin=#true
-        arg <DEST> help="New staging directory"
-        arg <SEQUENCE> help="Nonzero snapshot sequence number"
-        arg <ISSUED> help="Start of the snapshot validity window, in Unix seconds"
-        arg <EXPIRES> help="End of the snapshot validity window, in Unix seconds"
-        arg <ROWS>... help="JSON resolution files"
+        arg <OBJECTS> help="Directory holding rows/{roots,buckets,tools}/<sha256>.json for the whole tree"
     }
     cmd stage-install help="Stage and sign an install catalog from a cache capture, with a raw 32-byte seed on stdin" effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -95,6 +90,30 @@ cmd catalog help="Stage, verify and publish signed package catalogs" subcommand_
     }
     cmd publish help="Publish a verified catalog refresh to the live channel" effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
+    }
+}
+cmd store help="Manage package stores" subcommand_required=#true {
+    flag "-h --help" help="Print help" action=help builtin=#true
+    cmd system help="Set up, check or remove an opt-in /nix/store owned by the current user" subcommand_required=#true {
+        long_help #"""
+Set up, check or remove an opt-in /nix/store owned by the current user
+
+mise-pkg relocates packages into a private store by default and needs no root. A /nix/store owned by you lets packages run at their original paths instead, with no relocation or re-signing. Setting it up runs commands as root through sudo, after you confirm them. Each step is skipped when it is already done, so setup and teardown can be run again after an interruption, a reboot or a macOS update.
+"""#
+        flag "-h --help" help="Print help" action=help builtin=#true
+        cmd status help="Report whether /nix/store is set up for this user, and what is left to do" effect=read {
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        cmd setup help="Create /nix/store for this user, with root commands run through sudo" effect=write {
+            flag --dry-run help="Print the plan without running it"
+            flag --yes help="Run the plan without asking" effect=destructive
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        cmd teardown help="Delete /nix/store and every package in it, and undo its setup, with root commands run through sudo" effect=destructive {
+            flag --dry-run help="Print the plan without running it"
+            flag --yes help="Run the plan without asking" effect=destructive
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
     }
 }
 cmd completion help="Generate a shell completion script" effect=read {

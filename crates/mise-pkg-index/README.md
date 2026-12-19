@@ -1,63 +1,75 @@
 # mise-pkg-index
 
-Version 1 maps a tool, system, attribute, concrete version and output to a
-pinned GitHub flake and upstream Nix store path. It operates on bytes in memory.
+An index maps a tool, system, attribute, concrete version and output to a
+pinned GitHub flake, an upstream Nix store path and the installer metadata
+the publisher verified for it. It operates on bytes in memory.
 
 ## Generate
 
-Pass owned `Resolution` rows to `generate`. The jq fixture in
-`tests/fixtures/jq-1.8.2/resolution.json` at the workspace root is one row.
-The returned `Bundle` contains compact UTF-8 JSON without trailing newlines.
+Pass `InstallRecord` values to `generate_install`. Each wraps a
+`Resolution` (the jq fixture in `tests/fixtures/jq-1.8.2/resolution.json`
+at the workspace root is one) with `narinfo_sha256`, the lowercase hex
+SHA-256 of the raw root narinfo, and `max_prefix_bytes`, the relocation
+transform 2 prefix budget for that closure. The catalog's `stage-install`
+command verifies cache metadata before calling `generate_install`. The
+encoder itself only checks structure and ordering. Use `check_resolutions`
+to apply the same row rules to bare resolutions.
 
-- The manifest has `format` set to `mise-pkg-index-v1` and a `shards` array.
-  Each entry contains `tool`, `system` and `sha256`, in that order. Entries are
-  unique and sorted by the UTF-8 bytes of the tool and then the system.
-- Each shard is a nonempty array of rows for that tool and system, in fixture
-  field order. Rows are unique and sorted by attribute, version and output
-  using the same byte ordering. Outputs for one attribute and version must
-  share a flake identity. The shard key is the full lowercase SHA-256 hex
-  digest of its bytes.
+The returned `Bundle` holds compact UTF-8 JSON without trailing newlines in
+three levels. Every object is named by the full lowercase SHA-256 hex digest
+of its exact bytes.
 
-Sign the exact manifest bytes with a dedicated Ed25519 key outside this crate.
-Changing one shard leaves unrelated shard keys intact.
+- **Shard**: a nonempty array of the rows for one tool and system. Rows are
+  unique and sorted by attribute, version and output using byte order.
+  Outputs for one attribute and version must share a flake identity. A
+  shard is at most 4 MiB (`SHARD_LIMIT`).
+- **Bucket**: an array of `{"tool", "system", "sha256"}` entries naming
+  shards, unique and sorted by the UTF-8 bytes of the tool and then the
+  system. A tool belongs to the bucket numbered by the first byte of the
+  SHA-256 of its UTF-8 name (`tree::bucket`), and every entry for that tool
+  is in that bucket. A bucket is at most 1 MiB (`tree::BUCKET_LIMIT`).
+- **Root**: `{"format":"mise-pkg-index-v3","buckets":[...]}` with exactly
+  256 bucket digests in bucket order. Empty buckets encode as `[]` and share
+  one object. A root is at most 32 KiB (`tree::ROOT_LIMIT`).
+
+Generation fails rather than produce an object above its limit. The output
+is byte-identical for any permutation of the same records. Changing one
+shard changes only its bucket and the root: every other bucket and shard
+keeps its digest. Sign a snapshot over the root digest outside this crate.
 
 ## Resolve
 
-1. Call `Manifest::verify` with the raw bytes, detached 64-byte signature and
-   an independently trusted 32-byte public key. The caller owns key distribution,
-   download limits and freshness or rollback policy.
-2. Use `digest("jq", "x86_64-linux")` to locate the shard. Pass those same
-   identifiers and the retrieved bytes to `open`. Propagate verification errors.
-3. Call `lookup("jq", "1.8.2", "bin")` for an exact match. For a provider
+1. Obtain the root digest from an authenticated source, such as a verified
+   snapshot (below). Call `Index::open(bytes, digest)`. It checks the size
+   and digest before parsing, then requires a canonical root.
+2. Read the object named by `index.bucket_sha256("jq")` and pass it to
+   `index.open_bucket("jq", bytes)`. Size and digest are checked first. A
+   bucket that lists a tool from another bucket, or is unsorted, fails.
+3. `bucket.digest("jq", "x86_64-linux")` returns the shard digest, or
+   `None` when the verified bucket proves the pair absent. Asking a bucket
+   about a tool it does not hold is an error, never an absence. Pass the
+   shard bytes to `bucket.open` with the same identifiers.
+4. Call `lookup("jq", "1.8.2", "bin")` for an exact match. For a provider
    request, filter and order `versions("jq")` using provider rules, expand
    default outputs and pass both to `select`. It returns the first candidate
    satisfying all outputs in request order. A missing match returns `None`.
 
-Providers still own group solving, lock compatibility and verification of
-downloaded store objects.
+Propagate every verification error. Providers still own group solving,
+lock compatibility and verification of downloaded store objects.
 
 ## Installer records
 
-For installation, use a `mise-pkg-index-v2` manifest. Its directory layout
-and ordering match v1. Each shard row wraps a full v1 `resolution` with
-`narinfo_sha256` (lowercase hex SHA-256 of the raw root narinfo) and
-`max_prefix_bytes` (the relocation transform 2 prefix budget for that closure).
-The catalog's `stage-install` command verifies cache metadata before calling
-`generate_install`. The encoder itself only checks structure and ordering.
-
 A publisher can call `generate_install_with_preference` to mark one installer
 record per tool and system. The shard encodes the marked row as
-`{"preferred": <installer record>}`. The manifest's shard digest authenticates
+`{"preferred": <installer record>}`. The bucket's shard digest authenticates
 the preference and the record together. Two marked rows invalidate the shard.
 
-After checking freshness, verifying the manifest and opening the tool/system
-shard, call `shard.select_install("jq", ["1.8.2"], "bin")?`. Supply concrete
-versions in provider preference order. A missing match yields `None`. A v1
-shard returns `Error::MissingInstallMetadata`. Existing path lookups work
-with either version.
+After checking freshness and opening the tool/system shard, call
+`shard.select_install("jq", ["1.8.2"], "bin")`. Supply concrete versions in
+provider preference order. A missing match yields `None`.
 
 For a request that follows the publisher's preference, call
-`shard.preferred_install()?` and check the requested attribute and output
+`shard.preferred_install()` and check the requested attribute and output
 against the returned record. A shard with one installer record selects that
 record. A shard with several records needs a marked row to return a preference.
 
@@ -83,10 +95,11 @@ Resolve all paths below that independently chosen feed root.
    Use trusted Unix seconds. It checks both pointer fields, the signature,
    `issued <= now < expires` and monotonicity against the previously accepted
    checkpoint. Only an identical snapshot can repeat a sequence.
-3. Under `manifests/<snapshot.manifest_sha256()>/`, read `manifest.json` and
-   the raw 64-byte `manifest.sig`. Call `snapshot.open_manifest(bytes, signature)`.
-   Use the returned manifest for `shards/<digest>` as above. Bound both manifest
-   and shard downloads to 16 MiB before buffering. Check cached bytes too.
+3. Read `roots/<snapshot.root_sha256()>` and call `snapshot.open_root(bytes)`.
+   Then read `buckets/<digest>` and `shards/<digest>` as above. The snapshot
+   signature is the only signature: it covers the root by digest, and the
+   root covers every bucket and shard the same way. Bound each download to
+   its level's limit before buffering. Check cached bytes too.
 4. After verifying the required shards, atomically persist
    `snapshot.checkpoint().to_string()` before exposing the result. Restore it
    with `parse::<Checkpoint>()`. Serialize refreshes across processes, or
@@ -101,7 +114,7 @@ The library leaves clock trust, HTTP policy and state storage to the caller.
 ## Selective installer client on Unix
 
 `mise_pkg::nix::catalog::feed::Client` implements the refresh protocol above
-for v2 installer catalogs. Provide a trusted public key and minimum checkpoint
+for installer catalogs. Provide a trusted public key and minimum checkpoint
 out of band. Use a persistent absolute directory under private trusted parents
 on a filesystem with exclusive file locking, atomic replacement and directory
 sync. Other platforms can use the portable verifier above with their own
@@ -129,11 +142,14 @@ catalog::select_locked(&cached, "jq", "x86_64-linux", "jq", "1.8.2", "bin", &loc
   It creates a new key namespace below the existing directory. Lost or broken
   state requires trusted recovery. Never infer first use from a failed read.
 - For fresh resolution, `refresh` reads the pointer and reuses verified immutable
-  bytes. A cold lookup reads one pointer, two signed documents with detached
-  signatures and at most one requested shard. A verified manifest omission
-  returns `ClientError::Index(mise_pkg_index::Error::Missing)` after committing
-  the proofs and checkpoint, so a subsequent offline lookup can verify the
-  absence. A listed shard must pass verification before an online refresh
+  bytes. A cold lookup reads one pointer, the snapshot and its detached
+  signature, the root, the tool's bucket and at most one requested shard.
+  After a renewal, an unchanged bucket and shard come from the cache, so a
+  warm lookup downloads only the pointer, snapshot, signature and root
+  (about 18 KiB). A tool missing from its verified bucket returns
+  `ClientError::Index(mise_pkg_index::Error::Missing)` after committing the
+  proofs, the bucket and the checkpoint, so a subsequent offline lookup can
+  verify the absence. A listed shard must pass verification before an online refresh
   commits. The exclusive publication lock rechecks the durable floor.
   Concurrent fetches run outside the lock. A losing stale refresh fails.
 - For a lock, `current` skips the pointer and reads through immutable cache
@@ -150,21 +166,24 @@ catalog::select_locked(&cached, "jq", "x86_64-linux", "jq", "1.8.2", "bin", &loc
 
 ### Distinguish offline misses
 
-`cached` and `with_cached` return `ClientError::Unfetched` only for a shard
-listed by the authenticated manifest whose digest has never been accepted
-and whose file is absent. Use `with_cached` with a live clock to recheck time
+`cached` and `with_cached` return `ClientError::Unfetched` only for a bucket
+listed by the authenticated root, or a shard listed by the tool's verified
+bucket, whose digest has never been accepted and whose file is absent.
+Offline absence therefore requires the tool's bucket from an earlier online
+lookup at this checkpoint or one with the same bucket digest. Use `with_cached` with a live clock to recheck time
 and state immediately before acting. Missing proofs, expiry, rollback,
-damaged objects and deletion of an accepted shard fail verification.
+damaged objects and deletion of an accepted bucket or shard fail verification.
 Online transport errors never become offline misses. Hosts may use verified
 absence or an offline unfetched result to choose an independently trusted
 source only for unlocked automatic selection.
 
 The trusted local checkpoint file now contains the SHA-256 digest of a
 history file binding the publisher namespace, snapshot checkpoint and
-sorted set of accepted shard digests. Only verified shards enter the set.
+sorted set of accepted bucket and shard digests. Only verified objects enter
+the set.
 If a new digest would exceed the 16 MiB history budget, the same commit
 permanently marks that namespace saturated. Missing files can no longer
-produce `Unfetched`. Signed manifest absences, verified fills, cached reads
+produce `Unfetched`. Verified bucket absences, verified fills, cached reads
 and lock matching continue normally. This is local state, separate from
 publisher signatures. The caller must prevent
 replacement or rollback of the entire state including its trusted checkpoint.
@@ -175,7 +194,7 @@ accepted checkpoint. Do not treat an old directory as a fresh cache.
 ### Recover an interrupted update
 
 The checkpoint covers the entire feed. A successful refresh prepares only
-the requested shard. Before going offline, call `current` for each other
+the requested bucket and shard. Before going offline, call `current` for each other
 required tool and system, check each saved record with `select_locked` and
 confirm the checkpoint did not change during that pass. Serialize this
 preparation with other refreshes if offline availability is essential.
@@ -196,17 +215,17 @@ snapshot is still usable because its files remain on disk.
 
 ### Size a feed
 
-Count distinct tool/system pairs. Versions and outputs for the same pair
-share a shard. For a nonempty compact v2 manifest, start with 41 bytes and
-add 100 bytes per pair plus the JSON-escaped UTF-8 lengths of both names
-(excluding quotes). For example, 100,000 pairs shaped like `tool-000000`
-and `x86_64-linux` occupy 12,300,041 bytes. Check the actual encoded bytes
-against the 16 MiB limit for the manifest and separately for each shard.
+The root is always about 17 KiB. Count distinct tool/system pairs: versions
+and outputs for one pair share a shard, and each pair adds an entry of about
+100 bytes plus its name lengths to its tool's bucket. Tools spread evenly
+over the 256 buckets by hash. At nixpkgs scale, 100,000 tools on four
+systems, the largest synthetic bucket is about 220 KiB, well under the
+1 MiB limit. Check the actual encoded bytes: generation fails on an
+oversized bucket or shard.
 
-The Unix client reads and verifies the entire manifest on each lookup,
-including cache hits. It borrows unescaped strings from the signed bytes
-and reads only the requested shard. The byte limits bound individual reads.
-Budget additional memory for decoded entries and set timeouts in the transport.
+The Unix client verifies the root and one bucket on each lookup, including
+cache hits, and reads only the requested shard. The byte limits bound
+individual reads. Set timeouts in the transport.
 
 To measure local file refresh and cached lookup times on synthetic feeds,
 run `cargo test --release -p mise-pkg-index --test client -- --ignored --nocapture`
