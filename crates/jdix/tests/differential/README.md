@@ -16,8 +16,8 @@ credentials. Never on cedar, bamboo, a Mac host or in CI. Bring back only the
 report. jdx/ci-fleet's README, "Running third-party code", has the full policy.
 
 ```bash
-cargo build --release -p mise-pkg-nix-cli
-crates/mise-pkg-nix-cli/tests/differential/run.sh target/release/jdix
+cargo build --release -p jdix
+crates/jdix/tests/differential/run.sh target/release/jdix
 ```
 
 A second argument filters cases by a regular expression. `OUT=<dir>` keeps the

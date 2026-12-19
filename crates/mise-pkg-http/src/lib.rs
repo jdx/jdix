@@ -1,0 +1,540 @@
+//! Blocking HTTPS downloads for mise-pkg tools.
+//!
+//! Requests use [ureq] with rustls and the *ring* crypto provider, and trust
+//! the system's root certificates as loaded by `rustls-native-certs`. That
+//! crate reads `SSL_CERT_FILE` and `SSL_CERT_DIR` in place of the platform
+//! store when either is set.
+//!
+//! Only `https://` URLs are fetched, redirects included, and at most
+//! [MAX_REDIRECTS] redirects are followed. Nothing is read from the user's
+//! environment beyond those root certificates: no credentials, no netrc, no
+//! cookies and no proxy variables. Bodies are returned as sent, without
+//! content decoding. Callers verify what they download against a signature
+//! or a pinned hash.
+use std::fmt;
+use std::io::{self, Read};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use ureq::config::{AutoHeaderValue, RedirectAuthHeaders};
+use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
+use ureq::{Agent, BodyReader};
+
+/// The most redirects followed for one request.
+pub const MAX_REDIRECTS: u32 = 5;
+
+/// How long one read or write on a connection may wait for progress. A slow
+/// but moving download is never cut off.
+pub const IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+const USER_AGENT: &str = concat!("mise-pkg-http/", env!("CARGO_PKG_VERSION"));
+
+/// An HTTPS client.
+///
+/// Clients with the same `connect_timeout` share one connection pool in the
+/// process, so repeated requests to a host can reuse a connection.
+#[derive(Clone, Debug)]
+pub struct Http {
+    /// Refuse every request before any network access.
+    pub offline: bool,
+    /// Seconds allowed to connect, including the TLS handshake. 0 sets no
+    /// limit of our own.
+    pub connect_timeout: u64,
+}
+
+/// An HTTP status that was not a success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status(pub u16);
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HTTP status {}", self.0)
+    }
+}
+
+impl std::error::Error for Status {}
+
+/// Whether an error is a definite 404.
+pub fn is_not_found(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|e| e.downcast_ref::<Status>())
+        .is_some_and(|s| s.0 == 404)
+}
+
+/// A response body, read from the connection as the caller reads it.
+pub struct Body {
+    reader: BodyReader<'static>,
+}
+
+impl Read for Body {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(buf)
+    }
+}
+
+impl fmt::Debug for Body {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Body").finish_non_exhaustive()
+    }
+}
+
+// Transports hand bodies to other threads.
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<Body>();
+};
+
+impl Http {
+    /// GET `url` and return the body. Non-2xx statuses are errors carrying [Status].
+    pub fn get(&self, url: &str) -> io::Result<Body> {
+        self.send(url, &[], None)
+    }
+
+    /// POST `body` to `url` when given, otherwise GET it, with extra `headers`.
+    /// Non-2xx statuses are errors carrying [Status].
+    pub fn send(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> io::Result<Body> {
+        self.check(url)?;
+        let agent = shared_agent(self.connect_timeout)?;
+        request(&agent, url, headers, body)
+    }
+
+    fn check(&self, url: &str) -> io::Result<()> {
+        if self.offline {
+            return Err(io::Error::other(format!(
+                "cannot download '{url}' in offline mode"
+            )));
+        }
+        if !url.starts_with("https://") {
+            return Err(io::Error::other(format!("refusing non-HTTPS URL '{url}'")));
+        }
+        Ok(())
+    }
+}
+
+/// Read a whole body with a limit.
+pub fn read_limited(mut r: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    r.by_ref().take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(io::Error::other("response is too large"));
+    }
+    Ok(buf)
+}
+
+/// The process's agent for `connect_timeout`, built on first use.
+fn shared_agent(connect_timeout: u64) -> io::Result<Agent> {
+    static AGENTS: Mutex<Vec<(u64, Agent)>> = Mutex::new(Vec::new());
+    let roots = system_roots()?;
+    let mut agents = AGENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, agent)) = agents.iter().find(|(t, _)| *t == connect_timeout) {
+        return Ok(agent.clone());
+    }
+    let agent = new_agent(connect_timeout, roots);
+    agents.push((connect_timeout, agent.clone()));
+    Ok(agent)
+}
+
+/// The system's root certificates, loaded once per process.
+fn system_roots() -> io::Result<RootCerts> {
+    static ROOTS: OnceLock<Result<RootCerts, String>> = OnceLock::new();
+    ROOTS
+        .get_or_init(load_system_roots)
+        .clone()
+        .map_err(io::Error::other)
+}
+
+fn load_system_roots() -> Result<RootCerts, String> {
+    let loaded = rustls_native_certs::load_native_certs();
+    if loaded.certs.is_empty() {
+        let mut msg = String::from(
+            "no root certificates could be loaded from the system; \
+             set SSL_CERT_FILE to a PEM bundle",
+        );
+        for err in &loaded.errors {
+            msg.push_str(&format!(": {err}"));
+        }
+        return Err(msg);
+    }
+    Ok(RootCerts::from(
+        loaded
+            .certs
+            .iter()
+            .map(|cert| Certificate::from_der(cert).to_owned()),
+    ))
+}
+
+/// rustls's *ring* provider. rustls deprecates it because *ring* has no
+/// post-quantum key exchange, but the alternative, aws-lc-rs, bundles
+/// OpenSSL-licensed code that the workspace's license policy does not allow.
+#[expect(deprecated, reason = "aws-lc-rs is not license-compatible")]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn new_agent(connect_timeout: u64, roots: RootCerts) -> Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(roots)
+        .unversioned_rustls_crypto_provider(Arc::new(ring_provider()))
+        .build();
+    Agent::config_builder()
+        .https_only(true)
+        .http_status_as_error(false)
+        .proxy(None)
+        .max_redirects(MAX_REDIRECTS)
+        .max_redirects_will_error(true)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
+        .user_agent(USER_AGENT)
+        // Ask for the bytes as stored, even if another crate turns on ureq's
+        // decompression features.
+        .accept_encoding(AutoHeaderValue::None)
+        .timeout_connect((connect_timeout > 0).then(|| Duration::from_secs(connect_timeout)))
+        .timeout_per_read(Some(IO_TIMEOUT))
+        .timeout_per_write(Some(IO_TIMEOUT))
+        .tls_config(tls)
+        .build()
+        .new_agent()
+}
+
+fn request(
+    agent: &Agent,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> io::Result<Body> {
+    let response = match body {
+        Some(body) => {
+            let mut req = agent.post(url);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            req.send(body)
+        }
+        None => {
+            let mut req = agent.get(url);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            req.call()
+        }
+    }
+    .map_err(|err| download_error(url, err))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(io::Error::other(Status(status)));
+    }
+    Ok(Body {
+        reader: response.into_body().into_reader(),
+    })
+}
+
+fn download_error(url: &str, err: ureq::Error) -> io::Error {
+    let kind = match &err {
+        ureq::Error::RequireHttpsOnly(target) => {
+            return io::Error::other(format!("refusing non-HTTPS URL '{target}'"));
+        }
+        ureq::Error::Io(err) => err.kind(),
+        ureq::Error::Timeout(_) => io::ErrorKind::TimedOut,
+        ureq::Error::BadUri(_) | ureq::Error::Http(_) => io::ErrorKind::InvalidInput,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, format!("unable to download '{url}': {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn offline_refuses_before_network() {
+        let http = Http {
+            offline: true,
+            connect_timeout: 1,
+        };
+        let err = http.get("https://example.invalid/x").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "cannot download 'https://example.invalid/x' in offline mode"
+        );
+        assert!(!is_not_found(&err));
+    }
+
+    #[test]
+    fn refuses_non_https() {
+        let http = Http {
+            offline: false,
+            connect_timeout: 1,
+        };
+        for url in [
+            "http://example.invalid/x",
+            "HTTPS://example.invalid",
+            "file:///etc/passwd",
+        ] {
+            let err = http.send(url, &[], Some(b"x")).unwrap_err();
+            assert_eq!(err.to_string(), format!("refusing non-HTTPS URL '{url}'"));
+        }
+    }
+
+    #[test]
+    fn not_found_only_for_404() {
+        assert!(is_not_found(&io::Error::other(Status(404))));
+        assert!(!is_not_found(&io::Error::other(Status(403))));
+        assert!(!is_not_found(&io::Error::other("HTTP status 404")));
+        assert!(!is_not_found(&io::Error::from(io::ErrorKind::NotFound)));
+    }
+
+    #[test]
+    fn read_limited_allows_exactly_the_limit() {
+        assert_eq!(read_limited(&b"abcd"[..], 4).unwrap(), b"abcd");
+        assert_eq!(read_limited(&b""[..], 0).unwrap(), b"");
+        let err = read_limited(&b"abcde"[..], 4).unwrap_err();
+        assert_eq!(err.to_string(), "response is too large");
+    }
+
+    struct Request {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Request {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    struct Response {
+        status: u16,
+        location: Option<String>,
+        body: Vec<u8>,
+    }
+
+    fn ok(body: impl Into<Vec<u8>>) -> Response {
+        Response {
+            status: 200,
+            location: None,
+            body: body.into(),
+        }
+    }
+
+    fn redirect(location: String) -> Response {
+        Response {
+            status: 302,
+            location: Some(location),
+            body: Vec::new(),
+        }
+    }
+
+    fn status(status: u16) -> Response {
+        Response {
+            status,
+            location: None,
+            body: b"error page".to_vec(),
+        }
+    }
+
+    /// A TLS server on 127.0.0.1 with a fresh self-signed certificate. It
+    /// answers each connection once, then closes it.
+    struct Server {
+        port: u16,
+        cert: CertificateDer<'static>,
+    }
+
+    impl Server {
+        fn start(handler: impl Fn(&Request, u16) -> Response + Send + 'static) -> Self {
+            let key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+            let cert = key.cert.der().clone();
+            let private =
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()));
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], private)
+                .unwrap();
+            let config = Arc::new(config);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for tcp in listener.incoming() {
+                    let Ok(tcp) = tcp else { continue };
+                    let conn = rustls::ServerConnection::new(config.clone()).unwrap();
+                    let stream = rustls::StreamOwned::new(conn, tcp);
+                    // A failed handshake is part of some tests.
+                    let _ = answer(stream, &handler, port);
+                }
+            });
+            Server { port, cert }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("https://127.0.0.1:{}{path}", self.port)
+        }
+
+        fn roots(&self) -> RootCerts {
+            RootCerts::from([Certificate::from_der(&self.cert).to_owned()])
+        }
+
+        fn agent(&self) -> Agent {
+            new_agent(5, self.roots())
+        }
+    }
+
+    fn answer(
+        stream: rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
+        handler: &impl Fn(&Request, u16) -> Response,
+        port: u16,
+    ) -> io::Result<()> {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let path = parts.next().unwrap_or_default().to_string();
+        let mut headers = Vec::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line)?;
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_string(), value.trim().to_string()));
+            }
+        }
+        let mut request = Request {
+            method,
+            path,
+            headers,
+            body: Vec::new(),
+        };
+        let length: usize = request
+            .header("content-length")
+            .map_or(0, |v| v.parse().unwrap());
+        request.body.resize(length, 0);
+        reader.read_exact(&mut request.body)?;
+        let response = handler(&request, port);
+        let mut stream = reader.into_inner();
+        let mut head = format!(
+            "HTTP/1.1 {} X\r\ncontent-length: {}\r\nconnection: close\r\n",
+            response.status,
+            response.body.len()
+        );
+        if let Some(location) = response.location {
+            head.push_str(&format!("location: {location}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(&response.body)?;
+        stream.conn.send_close_notify();
+        stream.flush()
+    }
+
+    fn fetch(
+        server: &Server,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> io::Result<Vec<u8>> {
+        let body = request(&server.agent(), &server.url(path), headers, body)?;
+        read_limited(body, 1 << 20)
+    }
+
+    #[test]
+    fn get_and_post_round_trip() {
+        let server = Server::start(|req, _| {
+            ok(format!(
+                "{} {} {} {} {}",
+                req.method,
+                req.path,
+                req.header("x-test").unwrap_or("-"),
+                req.header("accept-encoding").unwrap_or("-"),
+                String::from_utf8_lossy(&req.body),
+            ))
+        });
+        assert_eq!(
+            fetch(&server, "/a?b=c", &[("X-Test", "1")], None).unwrap(),
+            b"GET /a?b=c 1 - "
+        );
+        assert_eq!(
+            fetch(&server, "/p", &[], Some(b"payload")).unwrap(),
+            b"POST /p - - payload"
+        );
+    }
+
+    #[test]
+    fn statuses_become_errors() {
+        let server = Server::start(|req, _| match req.path.as_str() {
+            "/missing" => status(404),
+            "/gone" => status(410),
+            "/fail" => status(500),
+            _ => status(304),
+        });
+        let err = fetch(&server, "/missing", &[], None).unwrap_err();
+        assert!(is_not_found(&err));
+        assert_eq!(err.to_string(), "HTTP status 404");
+        for (path, code) in [("/gone", 410), ("/fail", 500), ("/other", 304)] {
+            let err = fetch(&server, path, &[], None).unwrap_err();
+            assert!(!is_not_found(&err));
+            let status = err.get_ref().unwrap().downcast_ref::<Status>().unwrap();
+            assert_eq!(*status, Status(code));
+        }
+    }
+
+    /// `/r/N` redirects to `/r/N+1` until N reaches the number in the query.
+    fn redirect_chain(req: &Request, port: u16) -> Response {
+        let (path, stop) = req.path.split_once('?').unwrap();
+        let n: u32 = path.strip_prefix("/r/").unwrap().parse().unwrap();
+        let stop: u32 = stop.parse().unwrap();
+        if n < stop {
+            redirect(format!("https://127.0.0.1:{port}/r/{}?{stop}", n + 1))
+        } else {
+            ok(format!("{n}"))
+        }
+    }
+
+    #[test]
+    fn follows_at_most_five_redirects() {
+        let server = Server::start(redirect_chain);
+        assert_eq!(fetch(&server, "/r/0?5", &[], None).unwrap(), b"5");
+        let err = fetch(&server, "/r/0?6", &[], None).unwrap_err();
+        assert!(err.to_string().contains("too many redirects"), "{err}");
+        assert!(!is_not_found(&err));
+    }
+
+    #[test]
+    fn refuses_redirect_to_http() {
+        let server = Server::start(|_, port| redirect(format!("http://127.0.0.1:{port}/plain")));
+        let err = fetch(&server, "/start", &[], None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "refusing non-HTTPS URL 'http://127.0.0.1:{}/plain'",
+                server.port
+            )
+        );
+    }
+
+    #[test]
+    fn refuses_untrusted_certificate() {
+        let server = Server::start(|_, _| ok("secret"));
+        let other = Server::start(|_, _| ok(""));
+        let agent = new_agent(5, other.roots());
+        let err = request(&agent, &server.url("/"), &[], None).unwrap_err();
+        assert!(err.to_string().starts_with("unable to download"), "{err}");
+        assert!(err.get_ref().unwrap().downcast_ref::<Status>().is_none());
+    }
+}

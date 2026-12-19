@@ -22,7 +22,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-pub type Send = Box<dyn FnMut(&Request<'_>) -> io::Result<File> + std::marker::Send>;
+/// The transport for locked inputs: HTTPS responses streamed as they arrive.
+pub type Send = Box<dyn FnMut(&Request<'_>) -> io::Result<http::Body> + std::marker::Send>;
 
 const MAX_RECEIPT: u64 = 32 << 20;
 const ID_LEN: usize = 2;

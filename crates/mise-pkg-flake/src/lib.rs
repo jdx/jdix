@@ -14,7 +14,7 @@ pub mod cache;
 pub mod devenv;
 pub mod flakeref;
 pub mod fs;
-pub mod http;
+pub use mise_pkg_http as http;
 pub mod metadata;
 pub mod nix_config;
 pub mod realise;
