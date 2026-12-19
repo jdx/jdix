@@ -122,15 +122,18 @@ APP_PROGRAM = (
 # hides the evaluator's resource usage, and a child forked directly from
 # Python would inherit this process's RSS high-water mark.
 # `REAL_FLAKES_TIME` names another GNU time binary, such as one unpacked
-# from the distribution's package on a host without it; it is mounted as
-# /usr/bin/time and needs only the C library.
+# from the distribution's package on a host without it. It needs only the
+# C library, and is mounted outside /usr, which an online sandbox mounts
+# read-only from the host (where /usr/bin/time may not exist).
+HOST_TIME = os.environ.get("REAL_FLAKES_TIME", "/usr/bin/time")
+SANDBOX_TIME = "/report/gnu-time"
 _LOADERS = {
     "x86_64": ("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2"),
     "aarch64": ("/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", "/lib/ld-linux-aarch64.so.1"),
 }
 _LIBC = f"/usr/lib/{ARCH}-linux-gnu/libc.so.6"
 TIME_MOUNTS = [
-    "--ro-bind", os.environ.get("REAL_FLAKES_TIME", "/usr/bin/time"), "/usr/bin/time",
+    "--ro-bind", HOST_TIME, SANDBOX_TIME,
     "--ro-bind", _LIBC, _LIBC,
     "--ro-bind", *_LOADERS.get(ARCH, _LOADERS["x86_64"]),
 ]
@@ -147,7 +150,7 @@ def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.D
         time_file = Path(report, "time")
         time_file.touch()
         cmd = [*prlimit(), *sandbox, *mounts, "--bind", str(time_file), "/report/time", *final, "--",
-               "/usr/bin/time", "-f", "%e %M", "-o", "/report/time", *inner]
+               SANDBOX_TIME, "-f", "%e %M", "-o", "/report/time", *inner]
         rc = run_limited(cmd, timeout, 5, stdout=stdout, stderr=stderr, stdin=stdin)
         return rc, *read_time(time_file)
 
@@ -160,7 +163,7 @@ def time_command(report):
     """The host's time(1) writing wall seconds and peak RSS to `report`."""
     if DARWIN:
         return ["/usr/bin/time", "-l", "-o", str(report)]
-    return ["/usr/bin/time", "-f", "%e %M", "-o", str(report)]
+    return [HOST_TIME, "-f", "%e %M", "-o", str(report)]
 
 
 def read_time(report):
