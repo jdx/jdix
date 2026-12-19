@@ -22,20 +22,41 @@ pub struct DevShellLayer<'a> {
     pub hook_variables: Option<&'a BTreeMap<String, String>>,
     /// Entries a recorded shell hook prepended to `PATH`.
     pub hook_path_prepend: Option<&'a str>,
+    /// Entries a recorded shell hook removed from `PATH`. They are removed
+    /// from the shell's own entries only, such as stdenv's `/path-not-set`
+    /// that numtide's devshell removes. Removing an inherited entry is not
+    /// replayed, and `PATH` is then reported in [DevShellOverrides::dropped].
+    pub hook_path_remove: Option<&'a str>,
+    /// For a consumer that applies the shell as data only (activation,
+    /// `mise shell`, `mise env`, a command without the hook): which
+    /// variables it may apply. Code-bearing ones are always left out (see
+    /// [mise_pkg_core::is_code_bearing]). `None` applies every variable;
+    /// use it only for an explicit, trusted run of the shell's hook.
+    pub policy: Option<mise_pkg_core::EnvPolicy<'a>>,
+}
+
+/// What [dev_shell_layer] sets, and what it left out.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DevShellOverrides {
+    /// Values to set over the inherited environment.
+    pub variables: BTreeMap<OsString, OsString>,
+    /// Names the layer's policy left out, for the caller to report.
+    pub dropped: Vec<String>,
 }
 
 /// Compute overrides to apply on top of `inherited`, as [crate::activation]
 /// does for packages. Apply [crate::activation] afterwards with the result
 /// merged into the inherited map, so package directories come first.
 ///
-/// [PREPENDED] variables put the shell's entries, then the hook's `PATH`
-/// entries ahead of them, before the inherited entries, keeping the first
+/// [PREPENDED] variables put the shell's entries, less those the hook
+/// removed, then the hook's `PATH` entries ahead of them, before the inherited entries, keeping the first
 /// occurrence. Empty entries are dropped: they would mean the working
 /// directory. Every other variable replaces the inherited value.
 pub fn dev_shell_layer(
     layer: DevShellLayer<'_>,
     inherited: &BTreeMap<OsString, OsString>,
-) -> io::Result<BTreeMap<OsString, OsString>> {
+) -> io::Result<DevShellOverrides> {
+    let allowed = |name: &str| layer.policy.is_none_or(|policy| policy.allows(name));
     let mut values: BTreeMap<&str, &str> = layer
         .variables
         .iter()
@@ -45,12 +66,17 @@ pub fn dev_shell_layer(
         values.extend(hook.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
     let mut overrides = BTreeMap::new();
+    let mut dropped = Vec::new();
     for (name, value) in values {
         if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid development shell variable {name:?}"),
             ));
+        }
+        if !allowed(name) {
+            dropped.push(name.to_owned());
+            continue;
         }
         if PREPENDED.contains(&name) {
             continue;
@@ -62,13 +88,25 @@ pub fn dev_shell_layer(
             .then_some(layer.hook_path_prepend)
             .flatten();
         let shell = layer.variables.get(name).map(String::as_str);
-        if hook.is_none() && shell.is_none() {
+        if (hook.is_none() && shell.is_none()) || !allowed(name) {
             continue;
         }
-        let ours = [hook, shell]
-            .into_iter()
+        let removed: Vec<PathBuf> = (name == "PATH")
+            .then_some(layer.hook_path_remove)
             .flatten()
-            .flat_map(|value| env::split_paths(OsStr::new(value)).collect::<Vec<_>>());
+            .map(|value| env::split_paths(OsStr::new(value)).collect())
+            .unwrap_or_default();
+        let shell: Vec<PathBuf> = shell
+            .map(|value| env::split_paths(OsStr::new(value)).collect())
+            .unwrap_or_default();
+        if removed.iter().any(|entry| !shell.contains(entry)) {
+            dropped.push(name.to_owned());
+        }
+        let ours = hook
+            .map(|value| env::split_paths(OsStr::new(value)).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(shell.into_iter().filter(|entry| !removed.contains(entry)));
         let theirs = inherited
             .get(OsStr::new(name))
             .into_iter()
@@ -82,7 +120,10 @@ pub fn dev_shell_layer(
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, format!("{name}: {err}")))?;
         overrides.insert(OsString::from(name), value);
     }
-    Ok(overrides)
+    Ok(DevShellOverrides {
+        variables: overrides,
+        dropped,
+    })
 }
 
 // The expected values use Unix list separators.
@@ -118,8 +159,10 @@ mod tests {
             variables: &variables,
             hook_variables: None,
             hook_path_prepend: None,
+            hook_path_remove: None,
+            policy: None,
         };
-        let overrides = dev_shell_layer(layer, &inherited).unwrap();
+        let overrides = dev_shell_layer(layer, &inherited).unwrap().variables;
         assert_eq!(
             overrides,
             os(&[
@@ -139,8 +182,12 @@ mod tests {
             variables: &variables,
             hook_variables: Some(&hook),
             hook_path_prepend: Some("/proj/bin"),
+            hook_path_remove: None,
+            policy: None,
         };
-        let overrides = dev_shell_layer(layer, &os(&[("PATH", "/bin")])).unwrap();
+        let overrides = dev_shell_layer(layer, &os(&[("PATH", "/bin")]))
+            .unwrap()
+            .variables;
         assert_eq!(overrides[OsStr::new("PATH")], "/proj/bin:/s/bin:/bin");
         assert_eq!(overrides[OsStr::new("MODE")], "hook");
         assert_eq!(overrides[OsStr::new("FROM_HOOK")], "1");
@@ -150,8 +197,12 @@ mod tests {
             variables: &empty,
             hook_variables: None,
             hook_path_prepend: Some("/proj/bin"),
+            hook_path_remove: None,
+            policy: None,
         };
-        let overrides = dev_shell_layer(layer, &os(&[("PATH", "/bin")])).unwrap();
+        let overrides = dev_shell_layer(layer, &os(&[("PATH", "/bin")]))
+            .unwrap()
+            .variables;
         assert_eq!(overrides, os(&[("PATH", "/proj/bin:/bin")]));
     }
 
@@ -162,9 +213,11 @@ mod tests {
             variables: &variables,
             hook_variables: None,
             hook_path_prepend: None,
+            hook_path_remove: None,
+            policy: None,
         };
         let mut env = os(&[("PATH", "/bin")]);
-        env.extend(dev_shell_layer(layer, &env).unwrap());
+        env.extend(dev_shell_layer(layer, &env).unwrap().variables);
         let packages = [mise_pkg_core::PackageEnvironment {
             pkg_config_dirs: vec!["/p/openssl/lib/pkgconfig".into()],
             ..Default::default()
@@ -177,6 +230,74 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_hook_removes_only_the_shells_own_path_entries() {
+        let variables = map(&[("PATH", "/path-not-set:/s/bash/bin")]);
+        let layer = |remove| DevShellLayer {
+            variables: &variables,
+            hook_variables: None,
+            hook_path_prepend: Some("/ds/bin"),
+            hook_path_remove: Some(remove),
+            policy: None,
+        };
+        let inherited = os(&[("PATH", "/usr/bin:/bin")]);
+        let devshell = dev_shell_layer(layer("/path-not-set:/s/bash/bin"), &inherited).unwrap();
+        assert_eq!(
+            devshell.variables[OsStr::new("PATH")],
+            "/ds/bin:/usr/bin:/bin"
+        );
+        assert!(devshell.dropped.is_empty());
+        let inherited_removal =
+            dev_shell_layer(layer("/path-not-set:/usr/bin"), &inherited).unwrap();
+        assert_eq!(
+            inherited_removal.variables[OsStr::new("PATH")],
+            "/ds/bin:/s/bash/bin:/usr/bin:/bin"
+        );
+        assert_eq!(inherited_removal.dropped, ["PATH"]);
+    }
+
+    #[test]
+    fn data_only_consumers_leave_out_code_bearing_variables() {
+        let variables = map(&[
+            ("PATH", "/s/bin"),
+            ("GOROOT", "/s/go"),
+            ("BASH_ENV", "/s/rc"),
+            ("LD_PRELOAD", "/s/lib.so"),
+        ]);
+        let hook = map(&[("PROMPT_COMMAND", "touch x"), ("FROM_HOOK", "1")]);
+        let layer = |policy| DevShellLayer {
+            variables: &variables,
+            hook_variables: Some(&hook),
+            hook_path_prepend: None,
+            hook_path_remove: None,
+            policy,
+        };
+        let inherited = os(&[("PATH", "/bin")]);
+        let data =
+            dev_shell_layer(layer(Some(mise_pkg_core::EnvPolicy::Denylist)), &inherited).unwrap();
+        assert_eq!(
+            data.variables,
+            os(&[
+                ("FROM_HOOK", "1"),
+                ("GOROOT", "/s/go"),
+                ("PATH", "/s/bin:/bin")
+            ])
+        );
+        assert_eq!(data.dropped, ["BASH_ENV", "LD_PRELOAD", "PROMPT_COMMAND"]);
+        // An allowlist keeps only its names, never code.
+        let names = ["PATH", "LD_PRELOAD"];
+        let allow = dev_shell_layer(
+            layer(Some(mise_pkg_core::EnvPolicy::Allowlist(&names))),
+            &inherited,
+        )
+        .unwrap();
+        assert_eq!(allow.variables, os(&[("PATH", "/s/bin:/bin")]));
+        // An explicit, trusted run of the hook applies everything.
+        let trusted = dev_shell_layer(layer(None), &inherited).unwrap();
+        assert_eq!(trusted.variables[OsStr::new("BASH_ENV")], "/s/rc");
+        assert!(trusted.dropped.is_empty());
+    }
+
+    #[test]
     fn rejects_names_and_values_the_environment_cannot_hold() {
         for (name, value) in [("", "x"), ("A=B", "x"), ("NUL", "a\0b")] {
             let variables = map(&[(name, value)]);
@@ -184,6 +305,8 @@ mod tests {
                 variables: &variables,
                 hook_variables: None,
                 hook_path_prepend: None,
+                hook_path_remove: None,
+                policy: None,
             };
             assert!(
                 dev_shell_layer(layer, &BTreeMap::new()).is_err(),
