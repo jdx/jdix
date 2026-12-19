@@ -194,6 +194,8 @@ fn tarballs_fetch_by_any_sha256_encoding_into_one_tree() {
                 "1b85iy7js12fnczzfd9y3avsxpj2nw18jmixg1by9w7jk8m7d9b9"
                 "aaV2Kpry8ORXeD1WiQK3Qt6utxo+Nfc/s04ELY+PBa0="
                 "{HASH}"
+                "{HASH}io"
+                "sha256-aaV2Kpry8ORXeD1WiQK3Qt6utxo+Nfc/s04ELY+PBa0"
             ];
             paths = map (sha256: builtins.fetchTarball {{ url = "{URL}"; inherit sha256; }}) sha256;
             tree = builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = "{HASH}"; }};
@@ -216,6 +218,56 @@ fn tarballs_fetch_by_any_sha256_encoding_into_one_tree() {
             nar_hash: HASH.into()
         }]
     );
+}
+
+#[test]
+fn fetch_tree_nar_hashes_are_sha256_sri_as_in_nix_2_36() {
+    // Nix 2.36.0 rejects every other encoding with "is not SRI", though
+    // fetchTarball's sha256 accepts them. Text after the padding is ignored,
+    // as are leftover bits, and the result reports the canonical hash.
+    let data = HASH.trim_end_matches('=');
+    for hash in [
+        format!("{HASH}io"),
+        format!("{HASH}="),
+        data.to_owned(),
+        HASH.replace("0=", "1="),
+    ] {
+        let fetcher = Fetcher::new();
+        let expr = format!(
+            r#"let tree = builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = "{hash}"; }};
+            in assert tree.narHash == "{HASH}" && tree.outPath == "{SOURCE}";
+            tree // {{ shortRev = "x"; rev = "x"; }}"#
+        );
+        evaluate(Some(&fetcher), &expr).unwrap_or_else(|e| panic!("{hash}: {e}"));
+        assert_eq!(
+            fetcher.calls(),
+            [LockedFetch::Tarball {
+                url: URL.into(),
+                nar_hash: HASH.into()
+            }],
+            "{hash}"
+        );
+    }
+    let fetcher = Fetcher::new();
+    for hash in [
+        "69a5762a9af2f0e457783d568902b742deaeb71a3e35f73fb34e042d8f8f05ad".to_owned(),
+        "sha256:69a5762a9af2f0e457783d568902b742deaeb71a3e35f73fb34e042d8f8f05ad".to_owned(),
+        "1b85iy7js12fnczzfd9y3avsxpj2nw18jmixg1by9w7jk8m7d9b9".to_owned(),
+        "aaV2Kpry8ORXeD1WiQK3Qt6utxo+Nfc/s04ELY+PBa0=".to_owned(),
+        "sha256:aaV2Kpry8ORXeD1WiQK3Qt6utxo+Nfc/s04ELY+PBa0=".to_owned(),
+        format!("{data}io"),
+        HASH.replace("sha256", "SHA256"),
+    ] {
+        for request in [
+            format!(r#"type = "tarball"; url = "{URL}";"#),
+            REQUEST.to_owned(),
+        ] {
+            let expr = format!(r#"builtins.fetchTree {{ {request} narHash = "{hash}"; }}"#);
+            let err = evaluate(Some(&fetcher), &expr).unwrap_err();
+            assert!(matches!(err.root(), Error::Unsupported(_)), "{hash}: {err}");
+        }
+    }
+    assert!(fetcher.calls().is_empty());
 }
 
 #[test]
@@ -615,7 +667,7 @@ fn shallow_git_commits_fetch_like_an_explicit_grant() {
 
 #[test]
 fn lock_trees_win_and_only_a_missing_one_is_fetched() {
-    // Nix 2.36.0 accepts a narHash in any SHA-256 encoding.
+    // Nix 2.36.0 ignores text after the SRI padding and compares digests.
     let files = grammar();
     let fetcher = Fetcher::new();
     let flake = r#"{
@@ -625,7 +677,7 @@ fn lock_trees_win_and_only_a_missing_one_is_fetched() {
             packages.x86_64-linux.default = derivation {
                 name = "two"; builder = "/ignore"; system = "x86_64-linux";
                 src = builtins.fetchTree { REQUEST
-                    narHash = "69a5762a9af2f0e457783d568902b742deaeb71a3e35f73fb34e042d8f8f05ad"; };
+                    narHash = "sha256-aaV2Kpry8ORXeD1WiQK3Qt6utxo+Nfc/s04ELY+PBa0=io"; };
             };
         };
     }"#

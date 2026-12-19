@@ -1,4 +1,4 @@
-use super::source::{component, github_owner, revision, sha256_sri};
+use super::source::{component, github_owner, nar_hash_sri, revision};
 use super::{Error, Forge, Source, wire};
 
 const GH: &str = "https://github.com/";
@@ -68,8 +68,8 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     } else {
         return super::release::source(id, attrs);
     };
-    let hash = text("narHash")?;
-    if !sha256_sri(hash) || rev.bytes().all(|b| b == b'0') {
+    let hash = nar_hash_sri(text("narHash")?).ok_or_else(invalid)?;
+    if rev.bytes().all(|b| b == b'0') {
         return Err(invalid());
     }
     Ok(Source {
@@ -77,7 +77,7 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         owner: owner.into(),
         repo: repo.into(),
         rev: rev.into(),
-        nar_hash: hash.into(),
+        nar_hash: hash,
         last_modified: Some(number("lastModified")?),
         rev_count,
         dir: None,

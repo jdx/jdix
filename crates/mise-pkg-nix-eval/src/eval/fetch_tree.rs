@@ -163,9 +163,7 @@ impl<'a> Eval<'a> {
             .ok_or(REQUEST)?;
         let reference = self.text_field(args, "ref", depth, REQUEST)?;
         let hash = self.text_field(args, "narHash", depth, REQUEST)?;
-        let hash = hash
-            .map(|hash| sri(&hash, "fetchTree narHash"))
-            .transpose()?;
+        let hash = hash.map(|hash| nar_hash(&hash)).transpose()?;
         // Nix reports the archive's own time and ignores this attribute.
         self.int_field(args, "lastModified", depth)?;
         let Some(rev) = self.text_field(args, "rev", depth, REQUEST)? else {
@@ -258,7 +256,11 @@ impl<'a> Eval<'a> {
         if rev.as_deref().is_some_and(|rev| !full_rev(rev)) || rev_count.is_some_and(|n| n < 0) {
             return Err(REQUEST);
         }
-        let nar_hash = pinned_hash(&hash, "fetchTree narHash")?;
+        let nar_hash = if hash.is_empty() {
+            ZERO_HASH.to_owned()
+        } else {
+            nar_hash(&hash)?
+        };
         let url = https(url)?;
         let request = match kind {
             UrlKind::Tarball => LockedFetch::Tarball {
@@ -328,6 +330,7 @@ impl<'a> Eval<'a> {
             .text_field(args, "rev", depth, REQUEST)?
             .ok_or(REQUEST)?;
         let hash = self.text_field(args, "narHash", depth, REQUEST)?;
+        let hash = hash.map(|hash| nar_hash(&hash)).transpose()?;
         // Require all fields for exactly one fetcher. Once these are
         // accounted for, no unknown options may remain.
         if args.len() - usize::from(hash.is_some()) != 5 {
@@ -588,13 +591,20 @@ fn pinned_hash(hash: &str, what: &'static str) -> Result<String> {
     sri(hash, what)
 }
 
+/// A fetchTree narHash as canonical SRI. Nix 2.36 takes only SHA-256 SRI
+/// here, though fetchTarball's sha256 may use any encoding.
+fn nar_hash(hash: &str) -> Result<String> {
+    if !hash.starts_with("sha256-") {
+        return Err(Error::Unsupported("fetchTree narHash"));
+    }
+    sri(hash, "fetchTree narHash")
+}
+
 /// A SHA-256 in base16, nix32, base64 or SRI form, as SRI.
 fn sri(hash: &str, what: &'static str) -> Result<String> {
     use mise_pkg_store::derivation::FixedHash;
+    // Like Nix, ignore anything after the Base64 padding, however long.
     let invalid = Error::Unsupported(what);
-    if hash.len() > 128 {
-        return Err(invalid);
-    }
     let hash = FixedHash::parse(hash, Some("sha256"), None).map_err(|_| invalid.clone())?;
     hash.encode("sri").map_err(|_| invalid)
 }

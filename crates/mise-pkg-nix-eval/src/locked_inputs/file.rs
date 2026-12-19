@@ -1,6 +1,6 @@
 //! A non-flake GitHub raw JSON input. A short object name in the URL
 //! is only a locator. The full SHA-256 pin authenticates the file NAR.
-use super::source::{component, github_owner, sha256_sri};
+use super::source::{component, github_owner, nar_hash_sri};
 use super::{Error, Forge, Source, wire};
 
 pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
@@ -48,16 +48,13 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     {
         return Err(unsupported());
     }
-    let hash = text("narHash")?;
-    if !sha256_sri(hash) {
-        return Err(Error::InvalidSource(id.into()));
-    }
+    let hash = nar_hash_sri(text("narHash")?).ok_or_else(|| Error::InvalidSource(id.into()))?;
     Ok(Source {
         forge: Forge::GithubFile,
         owner: owner.into(),
         repo: format!("{repo}/raw/{rev}/{path}"),
         rev: String::new(),
-        nar_hash: hash.into(),
+        nar_hash: hash,
         last_modified: None,
         rev_count: None,
         dir: None,

@@ -133,12 +133,11 @@ impl Source {
         let owner = text("owner")?;
         let repo = text("repo")?;
         let rev = text("rev")?;
-        let nar_hash = text("narHash")?;
+        let nar_hash = nar_hash_sri(text("narHash")?).ok_or_else(invalid)?;
         let dir = attrs.get("dir").map(|_| text("dir")).transpose()?;
         if !forge.valid_owner(owner)
             || !component(repo)
             || !revision(rev)
-            || !sha256_sri(nar_hash)
             || dir.is_some_and(|path| !subdirectory(path))
         {
             return Err(invalid());
@@ -148,7 +147,7 @@ impl Source {
             owner: owner.into(),
             repo: repo.into(),
             rev: rev.into(),
-            nar_hash: nar_hash.into(),
+            nar_hash,
             dir: dir.map(String::from),
             last_modified: number("lastModified")?,
             rev_count: number("revCount")?,
@@ -174,6 +173,27 @@ pub(super) fn subdirectory(path: &str) -> bool {
     path.split('/').all(component)
 }
 
+/// A lock's narHash, in the canonical SRI form that Nix reports and that
+/// fetched sources are checked against. Nix 2.36 accepts only SHA-256 SRI
+/// here, decoded like its other Base64 digests: up to the first `=`,
+/// ignoring leftover bits. So `sha256-<digest>=io` names `sha256-<digest>=`.
+/// Without verified sources nothing is checked, and only the canonical
+/// form is accepted.
+pub(crate) fn nar_hash_sri(hash: &str) -> Option<String> {
+    if !hash.starts_with("sha256-") {
+        return None;
+    }
+    #[cfg(feature = "verified-sources")]
+    {
+        use mise_pkg_store::derivation::FixedHash;
+        let hash = FixedHash::parse_sha256(hash, None, Some("recursive")).ok()?;
+        Some(hash.sri())
+    }
+    #[cfg(not(feature = "verified-sources"))]
+    sha256_sri(hash).then(|| hash.to_owned())
+}
+
+/// A canonical SHA-256 SRI hash, as this library records one.
 pub(crate) fn sha256_sri(hash: &str) -> bool {
     let Some(digest) = hash.strip_prefix("sha256-") else {
         return false;

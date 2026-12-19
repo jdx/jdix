@@ -115,3 +115,67 @@ fn convert_hash_matches_nix_2_36_and_validates_the_digest() {
         );
     }
 }
+
+#[test]
+fn convert_hash_reads_base64_like_nix_2_36() {
+    // Nix 2.36.0 reads Base64 up to the first `=` and ignores leftover bits.
+    // SRI may be unpadded; bare and `sha256:` Base64 need the padded length.
+    let sri = "sha256-HS/n40Ng8S5N14DtEH/upwlxdzwCoOEJA40EMdCcLw4=";
+    let data = sri.trim_end_matches('=');
+    let bare = &sri[7..];
+    let convert = |hash: &str, algo: &str| {
+        Nix2_36.evaluate(&format!(
+            r#"builtins.convertHash {{ hash = "{hash}"; {algo} toHashFormat = "sri"; }}"#
+        ))
+    };
+    for (hash, algo) in [
+        (format!("{sri}io"), ""),
+        (format!("{sri}=="), ""),
+        (format!("{sri}=io"), r#"hashAlgo = "sha256";"#),
+        (data.to_owned(), ""),
+        (format!("{data}=io"), ""),
+        (sri.replace("4=", "5=io"), ""),
+        (sri.replace("4=", "7"), ""),
+        (format!("sha256:{}", bare.replace("4=", "5=")), ""),
+        (bare.replace("4=", "5="), r#"hashAlgo = "sha256";"#),
+    ] {
+        assert_eq!(
+            convert(&hash, algo),
+            Ok(Value::String(sri.into())),
+            "{hash}"
+        );
+    }
+    let sha512 = "sha512-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==";
+    let data512 = sha512.trim_end_matches('=');
+    for hash in [
+        format!("{sha512}io"),
+        format!("{data512}=A"),
+        format!("sha512:{}=A", &data512[7..]),
+        format!("{}x", &data512[..data512.len() - 1]),
+    ] {
+        assert_eq!(
+            convert(&hash, ""),
+            Ok(Value::String(sha512.into())),
+            "{hash}"
+        );
+    }
+    for (hash, algo) in [
+        (format!("{data}io"), ""),
+        (format!("{data}!"), ""),
+        (format!("{data}A"), ""),
+        (format!("{}!{}", &data[..20], &data[20..]), ""),
+        (format!("{}={}", &data[..20], &data[20..]), ""),
+        (format!(" {sri}"), ""),
+        (sri.replace('-', "- "), ""),
+        (sri.replace("sha256", "SHA256"), ""),
+        (sri.replace("sha256", "Sha256"), ""),
+        (format!("sha256:{bare}io"), ""),
+        (format!("sha256:{}", bare.trim_end_matches('=')), ""),
+        (format!("sha256:{}=AAA", &bare[..40]), ""),
+        (bare.to_owned(), ""),
+        (format!("{bare}io"), r#"hashAlgo = "sha256";"#),
+        (format!("{}A=", data512), ""),
+    ] {
+        assert!(convert(&hash, algo).is_err(), "{hash}");
+    }
+}

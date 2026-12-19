@@ -84,28 +84,36 @@ impl FixedHash {
     }
 }
 
+/// Nix 2.36 decodes Base64 up to the first `=` and ignores the rest. The
+/// characters before it must all be Base64 and give exactly the digest,
+/// whatever bits are left over. SRI text may have any length. Bare and
+/// `algo:` Base64 must also have the padded length, which selects Base64
+/// over the other encodings.
+const NIX_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone),
+);
+
 fn decode<const N: usize>(hash: &str, prefix: &str) -> Option<[u8; N]> {
     let mut digest = [0; N];
     let base64_len = N.div_ceil(3) * 4;
     // Only the dash form is SRI. A colon supplies the algorithm for an
     // ordinary digest, so it must keep the bare encoding's length rules.
     let sri = hash.strip_prefix(prefix).and_then(|s| s.strip_prefix('-'));
-    let hash = match hash.split_once(':') {
-        Some((name, encoded)) if name == prefix => encoded,
-        Some(_) => return None,
-        None => hash,
+    let hash = match (sri, hash.split_once(':')) {
+        (Some(encoded), _) => encoded,
+        (None, Some((name, encoded))) if name == prefix => encoded,
+        (None, Some(_)) => return None,
+        (None, None) => hash,
     };
     if sri.is_some() || hash.len() == base64_len {
-        let encoded = sri.unwrap_or(hash);
-        let engine = if encoded.len() == base64_len {
-            &BASE64_STANDARD
-        } else if sri.is_some() && encoded.len() == (N * 8).div_ceil(6) {
-            &BASE64_STANDARD_NO_PAD
-        } else {
-            return None;
-        };
-        // Both engines enforce zero trailing bits and their padding mode.
-        if engine.decode_slice(encoded, &mut digest).ok()? != N {
+        let encoded = hash;
+        let data = encoded.split_once('=').map_or(encoded, |(data, _)| data);
+        if data.len() != (N * 8).div_ceil(6)
+            || NIX_BASE64.decode_slice(data, &mut digest).ok()? != N
+        {
             return None;
         }
     } else if hash.len() == (N * 8).div_ceil(5) {
@@ -184,7 +192,6 @@ mod tests {
                 format!("sha256:{SRI}"),
                 format!("sha256:{}", BASE64.trim_end_matches('=')),
                 format!("sha256:{}", HEX.to_uppercase()),
-                format!("sha256:{}", BASE64.replace("8=", "9=")),
                 format!("sha256:2{}", &NIX[1..]),
             ] {
                 assert!(FixedHash::parse(&hash, algo, None).is_err(), "{hash}");
@@ -196,15 +203,11 @@ mod tests {
     #[test]
     fn reject_noncanonical_or_unsupported_hashes() {
         for hash in [
-            SRI.replace("8=", "9="), // nonzero padding bits
-            SRI.replace("8=", "9"),
             SRI.replace("h8=", "Q=="), // only 31 bytes
             SRI.trim_end_matches("8=").to_owned(),
             SRI.replace("-A", "-?"),
-            format!("{SRI}="),
             SRI.replace("sha256-", "sha512-"),
             BASE64.trim_end_matches('=').to_owned(),
-            BASE64.replace("8=", "9="),
             BASE64.replace("h8=", "Q=="),
             BASE64.replace('A', "_"),
             format!("2{}", &NIX[1..]),
@@ -263,10 +266,8 @@ mod tests {
         }
         for hash in [
             format!("4{}", &nix[1..]),
-            sri.replace("w==", "x=="),
-            sri.replace("w==", "x"),
             sri.trim_end_matches("w==").to_owned(),
-            sri.strip_suffix('=').unwrap().to_owned(),
+            format!("{}=", sri.trim_end_matches("w==")),
             base64.trim_end_matches('=').to_owned(),
             SRI.to_owned(),
             BASE64.to_owned(),
@@ -275,5 +276,92 @@ mod tests {
         }
         assert!(FixedHash::parse(&sri, ALGO, None).is_err());
         assert!(FixedHash::parse(&sri, algo, Some("text")).is_err());
+    }
+
+    /// Observed with Nix 2.36.0: Base64 is decoded up to the first `=`,
+    /// leftover bits are ignored, and the result must be the digest. The
+    /// spelling is kept where the caller keeps it; the digest is canonical.
+    #[test]
+    fn base64_digests_decode_like_nix_2_36() {
+        let bytes: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let data = SRI.trim_end_matches('=');
+        let bare = BASE64.trim_end_matches('=');
+        for hash in [
+            format!("{SRI}io"),
+            format!("{SRI}="),
+            format!("{SRI}=io"),
+            format!("{SRI}AAAA"),
+            format!("{SRI} "),
+            format!("{SRI}\n"),
+            format!("{SRI}é"),
+            format!("{SRI}:x"),
+            SRI.replace("8=", "9="),
+            SRI.replace("8=", "9=io"),
+            SRI.replace("8=", "9"),
+            SRI.replace("8=", "/"),
+            format!("sha256:{}", BASE64.replace("8=", "9=")),
+        ] {
+            for algo in [None, ALGO] {
+                assert!(
+                    matches!(FixedHash::parse(&hash, algo, None), Ok(FixedHash::Flat(h)) if h == bytes),
+                    "{hash}"
+                );
+            }
+        }
+        assert!(matches!(
+            FixedHash::parse(&BASE64.replace("8=", "9="), ALGO, None),
+            Ok(FixedHash::Flat(h)) if h == bytes
+        ));
+        for hash in [
+            format!("{data}io"), // 33 bytes before any `=`
+            format!("{data}A"),  // 33 bytes
+            format!("{data}!"),  // not Base64
+            format!("{}!{}", &data[..20], &data[20..]),
+            format!("{}={}", &data[..20], &data[20..]),
+            format!("{}={}", &data[..42], &data[42..]),
+            format!("{} {}", &data[..20], &data[20..]),
+            SRI.replace('-', "-="),
+            SRI.replace("-A", "-_"), // URL-safe alphabet
+            format!(" {SRI}"),
+            SRI.replace("sha256-", "sha256- "),
+            SRI.replace("sha256", "SHA256"),
+            SRI.replace("sha256", "Sha256"),
+            "sha256-".to_owned(),
+            format!("sha256:{BASE64}io"), // not the padded length
+            format!("sha256:{bare}"),
+            format!("sha256:{bare}A"),
+            format!("sha256:{}=AAA", &bare[..40]),
+            format!("{BASE64}io"),
+        ] {
+            for algo in [None, ALGO] {
+                assert!(FixedHash::parse(&hash, algo, None).is_err(), "{hash}");
+            }
+        }
+        // Without an algorithm, bare Base64 is ambiguous.
+        assert!(FixedHash::parse(BASE64, None, None).is_err());
+
+        let digest: [u8; 64] = std::array::from_fn(|i| i as u8);
+        let sha512 = format!("sha512-{}", BASE64_STANDARD.encode(digest));
+        let data = sha512.trim_end_matches('=');
+        for hash in [
+            format!("{sha512}io"),
+            format!("{sha512}="),
+            format!("{data}=io"),
+            data.to_owned(),
+            format!("{}x", &data[..data.len() - 1]),
+            format!("sha512:{}=A", &data[7..]),
+        ] {
+            assert!(
+                matches!(FixedHash::parse(&hash, None, None), Ok(FixedHash::FlatSha512(h)) if h == digest),
+                "{hash}"
+            );
+        }
+        for hash in [
+            format!("{data}A="),
+            data[..data.len() - 1].to_owned(),
+            format!("sha512:{}A=", &data[7..]),
+        ] {
+            assert!(FixedHash::parse(&hash, None, None).is_err(), "{hash}");
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! An indirect nixpkgs lock can designate an immutable source in the
 //! logical Nix store. Validate the identity without opening that path.
-use super::source::{revision, sha256_sri};
+use super::source::{nar_hash_sri, revision};
 use super::{Error, Forge, Source, wire};
 use mise_pkg_store::{derivation::FixedHash, identity};
 
@@ -25,11 +25,8 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
         return Err(unsupported());
     }
     let text = |key| attrs.get(key).and_then(|x| x.as_str()).ok_or_else(invalid);
-    let hash = text("narHash")?;
-    if !sha256_sri(hash) {
-        return Err(invalid());
-    }
-    let Ok(FixedHash::Nar(bytes)) = FixedHash::parse_sha256(hash, None, Some("recursive")) else {
+    let hash = nar_hash_sri(text("narHash")?).ok_or_else(invalid)?;
+    let Ok(FixedHash::Nar(bytes)) = FixedHash::parse_sha256(&hash, None, Some("recursive")) else {
         return Err(invalid());
     };
     let path = identity::nar("source", bytes, &[]).map_err(|_| invalid())?;
@@ -55,7 +52,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
         owner: "nixpkgs".into(),
         repo: path,
         rev,
-        nar_hash: hash.into(),
+        nar_hash: hash,
         dir: None,
         last_modified: Some(time),
         rev_count: None,

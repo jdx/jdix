@@ -219,7 +219,6 @@ fn rejects_unimplemented_fetchers_options_and_malformed_pins() {
         ("rev", "main"),
         ("rev", &"z".repeat(40)),
         ("narHash", "sha256-AAAA"),
-        ("narHash", &NAR_HASH.replace("A=", "B=")),
         ("narHash", &NAR_HASH.replace('A', "-")),
         ("dir", "/tmp"),
         ("dir", "../source"),
@@ -227,6 +226,42 @@ fn rejects_unimplemented_fetchers_options_and_malformed_pins() {
         let mut node = pinned(json!({}));
         node["locked"][key] = json!(value);
         assert_eq!(one(node), Err(Error::InvalidSource("x".into())), "{key}");
+    }
+}
+
+/// A lock's narHash as Nix 2.36.0 reads it: only SHA-256 SRI, Base64 up to
+/// the first `=`, leftover bits ignored. The input reports the canonical
+/// hash, and that is what a fetched source must match.
+#[cfg(feature = "verified-sources")]
+#[test]
+fn lock_nar_hashes_decode_like_nix_2_36() {
+    let digest = "sha256-XNq5+jE+s2lutMbBTe4WUmi3wV9DDt72jqn20cmwGvU=";
+    let data = digest.trim_end_matches('=');
+    let with = |hash: &str| {
+        let mut node = pinned(json!({}));
+        node["locked"]["narHash"] = json!(hash);
+        one(node)
+    };
+    for hash in [
+        format!("{digest}io"),
+        format!("{digest}="),
+        format!("{digest}!"),
+        data.to_owned(),
+        digest.replace("U=", "V="),
+    ] {
+        let graph = with(&hash).unwrap_or_else(|e| panic!("{hash}: {e:?}"));
+        assert_eq!(graph.nodes["x"].source.as_ref().unwrap().nar_hash, digest);
+    }
+    let hex = "5cdab9fa313eb3696eb4c6c14dee165268b7c15f430edef68ea9f6d1c9b01af5";
+    for hash in [
+        format!("{data}io"),
+        format!("{}!{}", &data[..20], &data[20..]),
+        digest.replace("sha256", "SHA256"),
+        digest.replace('-', ":"),
+        digest.replace("sha256-", ""),
+        format!("sha256:{hex}"),
+    ] {
+        assert_eq!(with(&hash), Err(Error::InvalidSource("x".into())), "{hash}");
     }
 }
 

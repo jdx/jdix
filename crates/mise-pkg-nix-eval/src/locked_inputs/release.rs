@@ -1,7 +1,7 @@
 //! Recognize Nix's locked channel archives without following the
 //! channel URL or consulting a registry. The full lock and NAR remain required.
 
-use super::source::{revision, sha256_sri};
+use super::source::{nar_hash_sri, revision};
 use super::{Error, Forge, Source, wire};
 
 /// Return the exact relative archive key of an official NixOS stable,
@@ -77,10 +77,11 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     };
     let release = release(text("url")?).ok_or_else(unsupported)?;
     let rev = text("rev")?;
-    let nar_hash = text("narHash")?;
-    if !revision(rev) || rev.bytes().all(|b| b == b'0') || !sha256_sri(nar_hash) {
+    let nar_hash = nar_hash_sri(text("narHash")?);
+    let Some(nar_hash) = nar_hash.filter(|_| revision(rev) && rev.bytes().any(|b| b != b'0'))
+    else {
         return Err(Error::InvalidSource(id.into()));
-    }
+    };
     if !rev.starts_with(release.short_rev) {
         return Err(unsupported());
     }
@@ -94,7 +95,7 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         owner: release.channel.into(),
         repo: release.path.into(),
         rev: rev.into(),
-        nar_hash: nar_hash.into(),
+        nar_hash,
         last_modified: Some(modified),
         rev_count: None,
         dir: None,

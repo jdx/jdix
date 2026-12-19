@@ -1,4 +1,4 @@
-use super::source::{component, sha256_sri};
+use super::source::{component, nar_hash_sri};
 use super::{Error, Forge, at_node, wire};
 use std::collections::BTreeMap;
 
@@ -73,7 +73,7 @@ impl FetchPin {
     }
 
     pub(crate) fn shallow_request(url: &str, rev: &str, hash: Option<&str>) -> Option<()> {
-        if url.len() > 4096 || hash.is_some_and(|h| !sha256_sri(h)) {
+        if url.len() > 4096 || hash.is_some_and(|h| !super::source::sha256_sri(h)) {
             return None;
         }
         let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
@@ -177,11 +177,10 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     if !attrs.contains_key("narHash") {
         return Err(unlocked());
     }
-    let nar_hash = text("narHash")?;
-    if !sha256_sri(nar_hash)
-        || attrs
-            .get("dir")
-            .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
+    let nar_hash = nar_hash_sri(text("narHash")?).ok_or_else(invalid)?;
+    if attrs
+        .get("dir")
+        .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
         || ["lastModified", "revCount"]
             .iter()
             .any(|key| attrs.get(*key).is_some_and(|v| !v.is_u64()))
@@ -228,10 +227,7 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
             rev: rev.into(),
         }
     };
-    Ok(FetchPin {
-        location,
-        nar_hash: nar_hash.into(),
-    })
+    Ok(FetchPin { location, nar_hash })
 }
 
 pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error> {
@@ -266,13 +262,12 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
     };
     let url = text("url")?;
     let rev = text("rev")?;
-    let nar_hash = text("narHash")?;
+    let nar_hash = nar_hash_sri(text("narHash")?).ok_or_else(invalid)?;
     let shallow = flag("shallow")?;
     let last_modified = number("lastModified")?;
     let rev_count = number("revCount")?;
     flag("allRefs")?;
     if !super::source::revision(rev)
-        || !sha256_sri(nar_hash)
         || attrs.get("ref").is_some_and(|r| !r.is_string())
         || attrs
             .get("dir")
@@ -304,7 +299,7 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
             last_modified,
             rev_count,
         },
-        nar_hash: nar_hash.into(),
+        nar_hash,
     })
 }
 

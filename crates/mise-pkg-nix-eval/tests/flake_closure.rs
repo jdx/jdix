@@ -1323,37 +1323,146 @@ fn the_closure_records_the_selected_output_name() {
 }
 
 #[test]
-fn extra_sha256_sri_padding_is_preserved_in_the_recipe_only() {
-    // Nix 2.36.0 derivation show on this synthetic fixed output.
+fn output_hashes_decode_like_nix_2_36_and_keep_their_spelling() {
+    // Nix 2.36.0 drvPath and outPath for derivation { name = "x";
+    // system = "x86_64-linux"; builder = "/bin/sh"; outputHash = HASH; }
+    // plus the listed attributes. Base64 is read up to the first `=`, with
+    // leftover bits ignored. The recipe keeps the spelling; the output uses
+    // the digest. nmgui's fetchFromGitHub hash ends in "=io".
     let flake = r#"{ outputs = { self }: {
-        packages.x86_64-linux.default = derivation {
-            name = "hash-probe"; system = "aarch64-darwin"; builder = "/ignore";
-            outputHash = "HASH"; outputHashMode = "recursive";
-        };
+        packages.x86_64-linux.default = derivation ({
+            name = "x"; system = "x86_64-linux"; builder = "/bin/sh"; outputHash = "HASH";
+        } // EXTRA);
     }; }"#;
     let lock = lock(json!({}), json!({}));
-    let plan = |hash: &str| closure(&flake.replace("HASH", hash), &lock, &[], "default");
-    let canonical = "sha256-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
-    let padded = format!("{canonical}=");
-    let result = plan(&padded).unwrap();
-    assert_eq!(
-        result.drv_path,
-        "/nix/store/qf98x57x6w8dxpsy32qq49jhz4wzxpjq-hash-probe.drv"
-    );
-    let drv = &result.derivations[&result.drv_path];
-    assert_eq!(drv.json["env"]["outputHash"], padded);
-    assert_eq!(drv.json["outputs"]["out"]["hash"], canonical);
-    assert_eq!(
-        drv.outputs["out"],
-        "/nix/store/lyjr1s2x9ycq3d6j99pjmn7w2ky5dzwf-hash-probe"
-    );
-    for invalid in [
-        padded.replace("8==", "9=="), // nonzero trailing bits
-        padded.replace("8==", "=="),  // short digest
-        padded.replace("8==", "8=A"),
-        format!("{padded}="),
+    let plan = |hash: &str, extra: &str| {
+        closure(
+            &flake.replace("HASH", hash).replace("EXTRA", extra),
+            &lock,
+            &[],
+            "default",
+        )
+    };
+    const NAR: &str = r#"{ outputHashMode = "recursive"; }"#;
+    const NAR_ALGO: &str = r#"{ outputHashMode = "recursive"; outputHashAlgo = "sha256"; }"#;
+    const FLAT: &str = "{}";
+    let digest = "sha256-HS/n40Ng8S5N14DtEH/upwlxdzwCoOEJA40EMdCcLw4=";
+    let nar_out = "/nix/store/psqc80ipwkk5k65plrx14dmjanaihxli-x";
+    let flat_out = "/nix/store/akwarxx7s9gsl2m4mihihqs348d861m5-x";
+    let sha512 = "sha512-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw=io";
+    for (hash, extra, drv_path, out) in [
+        (digest, NAR, "bgxx5d56n2xp0lfdsjk70sl8b896a390", nar_out),
+        (
+            &format!("{digest}io"),
+            NAR,
+            "ch3akcghrviplnhh016gxb4c70kccazi",
+            nar_out,
+        ),
+        (
+            &format!("{digest}io"),
+            NAR_ALGO,
+            "pp0jb8449fxm3b48pn4qxn4wwvdjn3v5",
+            nar_out,
+        ),
+        (
+            &format!("{digest}io"),
+            FLAT,
+            "jxzlf47mxikb98z7mp6zrqad8dh1wg43",
+            flat_out,
+        ),
+        (
+            &format!("{digest}="),
+            NAR,
+            "z373av5ri3qvwyf03fam8q12sp6ra4nn",
+            nar_out,
+        ),
+        (
+            &format!("{digest}=io"),
+            FLAT,
+            "zxya3l11h114b6p1jdnr3ipsghld4rmi",
+            flat_out,
+        ),
+        (
+            &format!("{digest} "),
+            NAR,
+            "9avq4j8jcaq9q9d5aj4piqznc7lh0llv",
+            nar_out,
+        ),
+        (
+            digest.trim_end_matches('='),
+            FLAT,
+            "66f4b6rhxkpkz6kk5271bhdn7lfdpkl3",
+            flat_out,
+        ),
+        (
+            &digest.replace("4=", "5="),
+            NAR_ALGO,
+            "xib6zr6bz4qpwalnipjlprn0kxjs73s3",
+            nar_out,
+        ),
+        (
+            &digest.replace("4=", "5=io"),
+            NAR,
+            "c0j5p9286fjr7m9xsprb01jf9apmgz2x",
+            nar_out,
+        ),
+        (
+            &digest.replace("4=", "5"),
+            FLAT,
+            "48n2r0zcbpr5sf9fbms2zj72kf85dmg1",
+            flat_out,
+        ),
+        (
+            &digest.replace("4=", "5=").replace('-', ":"),
+            NAR,
+            "dhrsqq2scqnxiarhfcw58vcm7vv6y82c",
+            nar_out,
+        ),
+        (
+            &digest.replace("4=", "5=").replace("sha256-", ""),
+            NAR_ALGO,
+            "26ivly7z3p4ccvby3va7mgc63h3yaxr0",
+            nar_out,
+        ),
+        (
+            sha512,
+            NAR,
+            "rc8mnhwv4y9q552xg7avfyf4c8sxvvhz",
+            "/nix/store/4fxzylz89xf8rmdg1fmr3vzjjvrwqb96-x",
+        ),
+        (
+            sha512,
+            FLAT,
+            "1fvyv2xrnzc6lil5slzxplkaxaqkyr8n",
+            "/nix/store/fwpy0rwcgbgzlc9wfkf4y5l76v17j10f-x",
+        ),
     ] {
-        assert!(plan(&invalid).is_err(), "{invalid}");
+        let result = plan(hash, extra).unwrap_or_else(|e| panic!("{hash:?} {extra}: {e}"));
+        assert_eq!(
+            result.drv_path,
+            format!("/nix/store/{drv_path}-x.drv"),
+            "{hash:?} {extra}"
+        );
+        let drv = &result.derivations[&result.drv_path];
+        assert_eq!(drv.json["env"]["outputHash"], *hash);
+        assert_eq!(drv.outputs["out"], out, "{hash:?} {extra}");
+        if hash != sha512 {
+            assert_eq!(drv.json["outputs"]["out"]["hash"], digest);
+        }
+    }
+    let data = digest.trim_end_matches('=');
+    for (hash, extra) in [
+        (format!("{data}io"), NAR), // 33 bytes before any `=`
+        (format!("{}!{}", &data[..27], &data[27..]), NAR),
+        (format!("{}={}", &data[..42], &data[42..]), NAR),
+        (digest.replace("Lw4=", "Lw=="), NAR), // 31 bytes
+        (digest.replace("sha256", "SHA256"), NAR),
+        (format!(" {digest}"), NAR),
+        (format!("{}io", digest.replace('-', ":")), NAR),
+        (digest.replace("sha256-", ""), NAR),
+        (sha512.to_owned(), NAR_ALGO),
+    ] {
+        assert!(plan(&hash, extra).is_err(), "{hash:?} {extra}");
     }
 }
 
