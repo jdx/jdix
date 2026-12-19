@@ -1296,6 +1296,7 @@ dependencies = [
  "ed25519-dalek",
  "mise-pkg-catalog",
  "mise-pkg-index",
+ "mise-pkg-store",
  "serde_json",
  "tempfile",
  "usage-rs",
@@ -1435,7 +1436,9 @@ version = "0.0.3"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "exacl",
  "flate2",
+ "log",
  "lzma-rust2",
  "proptest",
  "rustix",

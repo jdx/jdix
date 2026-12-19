@@ -1,5 +1,5 @@
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg_index::{Resolution, generate};
+use mise_pkg_index::{InstallRecord, Resolution, feed::encode_snapshot, generate_install};
 use std::fs;
 use std::process::Command;
 
@@ -41,18 +41,30 @@ fn lookup_requires_an_authentic_exact_match() {
         "../../../tests/fixtures/jq-1.8.2/resolution.json"
     ))
     .unwrap();
-    let bundle = generate(vec![row.clone()]).unwrap();
+    let bundle = generate_install(vec![InstallRecord {
+        resolution: row.clone(),
+        narinfo_sha256: "ab".repeat(32),
+        max_prefix_bytes: 50,
+    }])
+    .unwrap();
+    let snapshot = encode_snapshot(1, 100, 200, &bundle.root).unwrap();
     let signing = SigningKey::from_bytes(&[7; 32]);
-    let mut signature = signing.sign(&bundle.manifest).to_bytes();
+    let mut signature = signing.sign(&snapshot).to_bytes();
     fs::write(&key, signing.verifying_key().to_bytes()).unwrap();
-    fs::create_dir_all(index.join("shards")).unwrap();
-    fs::write(index.join("manifest.json"), bundle.manifest).unwrap();
-    fs::write(index.join("manifest.sig"), signature).unwrap();
-    let (digest, bytes) = bundle.shards.into_iter().next().unwrap();
-    let shard = index.join("shards").join(digest);
-    fs::write(&shard, bytes).unwrap();
+    for (kind, objects) in [("buckets", &bundle.buckets), ("shards", &bundle.shards)] {
+        fs::create_dir_all(index.join(kind)).unwrap();
+        for (digest, bytes) in objects {
+            fs::write(index.join(kind).join(digest), bytes).unwrap();
+        }
+    }
+    fs::write(index.join("root.json"), &bundle.root).unwrap();
+    fs::write(index.join("snapshot.json"), &snapshot).unwrap();
+    fs::write(index.join("snapshot.sig"), signature).unwrap();
+    let shard = index
+        .join("shards")
+        .join(bundle.shards.keys().next().unwrap());
 
-    let lookup = |version: &str| {
+    let lookup = |version: &str, now: &str| {
         cli()
             .args([
                 "lookup",
@@ -62,6 +74,8 @@ fn lookup_requires_an_authentic_exact_match() {
                 "x86_64-linux",
                 "--output",
                 "bin",
+                "--now",
+                now,
                 "--index",
             ])
             .arg(&index)
@@ -70,20 +84,23 @@ fn lookup_requires_an_authentic_exact_match() {
             .output()
             .unwrap()
     };
-    let out = lookup("1.8.2");
+    let out = lookup("1.8.2", "150");
     assert!(out.status.success(), "{:?}", out);
     assert_eq!(
         String::from_utf8(out.stdout).unwrap().trim(),
         row.store_path
     );
-    assert!(!lookup("latest").status.success());
+    assert!(!lookup("latest", "150").status.success());
+    let expired = lookup("1.8.2", "200");
+    assert!(!expired.status.success() && expired.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&expired.stderr).contains("validity window"));
     fs::write(&shard, b"[]").unwrap();
-    let bad_shard = lookup("1.8.2");
+    let bad_shard = lookup("1.8.2", "150");
     assert!(!bad_shard.status.success() && bad_shard.stdout.is_empty());
     assert!(String::from_utf8_lossy(&bad_shard.stderr).contains("SHA-256 mismatch"));
     signature[0] ^= 1;
-    fs::write(index.join("manifest.sig"), signature).unwrap();
-    let bad_signature = lookup("1.8.2");
+    fs::write(index.join("snapshot.sig"), signature).unwrap();
+    let bad_signature = lookup("1.8.2", "150");
     assert!(!bad_signature.status.success() && bad_signature.stdout.is_empty());
     assert!(String::from_utf8_lossy(&bad_signature.stderr).contains("signature"));
 }

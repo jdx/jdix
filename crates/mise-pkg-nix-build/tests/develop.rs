@@ -104,6 +104,52 @@ fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
     ));
 }
 
+/// A shell's root is never built, so lists that only check its outputs,
+/// such as `disallowedReferences = [ go ]` on a Go package that `nix
+/// develop` falls back to, do not stop it. Anything else still does.
+#[test]
+fn shell_roots_may_restrict_the_outputs_they_never_build() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    let tool = objects[2].store_path.clone();
+    let root = closure.drv_path.clone();
+    let env = |closure: &mut FlakeClosure| {
+        closure.derivations.get_mut(&root).unwrap().json["env"]
+            .as_object_mut()
+            .unwrap()
+            .clone()
+    };
+    let original = env(&mut closure);
+    for key in [
+        "disallowedReferences",
+        "disallowedRequisites",
+        "allowedReferences",
+        "allowedRequisites",
+    ] {
+        // Not even read: an entry no build would accept does not matter.
+        for value in [tool.as_str(), "not-a-store-path"] {
+            let mut changed = original.clone();
+            changed.insert(key.into(), json!(value));
+            closure.derivations.get_mut(&root).unwrap().json["env"] = json!(changed);
+            DevShellPlan::new(&closure, &objects).unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
+    }
+    for (key, value) in [
+        ("__noChroot", "1"),
+        ("__sandboxProfile", "(allow default)"),
+        ("requiredSystemFeatures", "kvm"),
+        ("outputChecks", "x"),
+    ] {
+        let mut changed = original.clone();
+        changed.insert(key.into(), json!(value));
+        closure.derivations.get_mut(&root).unwrap().json["env"] = json!(changed);
+        assert!(
+            matches!(DevShellPlan::new(&closure, &objects), Err(BuildError::Unsupported(m)) if m == key),
+            "{key}"
+        );
+    }
+}
+
 #[path = "develop/files.rs"]
 mod files;
 #[path = "develop/hooks.rs"]

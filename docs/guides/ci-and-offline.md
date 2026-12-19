@@ -1,0 +1,88 @@
+---
+title: CI, sandboxes & offline
+description: Run jdix in GitHub Actions, Buildkite, Docker containers, hermetic sandboxes, and air-gapped offline environments, and reclaim space with safe GC.
+---
+
+# CI, sandboxes & offline
+
+`jdix` is designed to work identically on laptops and CI runners without privileged daemons, host Nix installations, or dirty checkouts.
+
+## Using `jdix` in CI
+
+Because `jdix` is a single user-space binary with a self-contained store under `$HOME`, adding it to GitHub Actions or Buildkite takes one step:
+
+```yaml
+- uses: jdx/mise-action@v3
+- run: |
+    mise trust --allow project
+    mise nix dev -- cargo test
+```
+
+Or with standalone `jdix`:
+
+```sh
+jdix trust --allow project
+jdix dev --no-hook -- cargo test
+```
+
+Cache `~/.local/share/jdix/store` and `~/.cache/jdix` across runs for fast warm builds. On self-hosted runners where you control the host, running `jdix store setup` once unlocks zero-relocation `/nix/store` speed.
+
+### Non-interactive trust grants
+
+In non-interactive shells and CI, `jdix` never prompts and always fails closed if a required grant (`project`, `hook`, `nix-config`, `go-proxy`, or `env:<VAR>`) is missing, printing the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed.
+
+### Linux containers & Bubblewrap
+
+On Linux, local builds run inside Bubblewrap (`/usr/bin/bwrap`) with unprivileged user namespaces (`--unshare-all --unshare-user`).
+
+- **Standard Linux hosts:** Works out of the box once `bubblewrap` is installed (verify with `jdix doctor`).
+- **Ubuntu 24.04+ AppArmor:** If `kernel.apparmor_restrict_unprivileged_userns=1` blocks `bwrap`, install or enable Ubuntu's standard `bwrap` AppArmor profile.
+- **Docker / Podman containers:** Enable user namespaces and unmasked `/proc` (`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`, or rootless Podman) when local builds are needed — note that relaxing these security options weakens isolation between the container and the host. If all dependencies come from signed binary caches, substitution (`--no-build`) works without user namespaces.
+
+`jdix` always fails closed when a sandbox cannot be initialized — it never silently falls back to unsandboxed builds.
+
+## Hermetic execution flags
+
+For reproducible scripts, tests, or untrusted projects, isolate commands with `--deny-*` flags (matching `mise`):
+
+```sh
+# Block network access during execution
+jdix dev --deny-net -- ./scripts/build.sh
+
+# Run against a disposable copy of the checkout (writes disappear on exit)
+jdix dev --deny-write -- make check
+
+# Full hermetic sandbox (no network, disposable checkout, clean environment)
+jdix run --deny-all .#tool -- --version
+```
+
+In `mise`, the exact same `--deny-net`, `--deny-write`, and `--deny-all` flags apply across `mise nix dev`, `mise x --flake .`, and `mise run --flake .`.
+
+## Offline workflows
+
+Once a flake's inputs, closure, and trust grants are in place, every operation works completely offline with zero network calls and without re-supplying approval flags:
+
+```sh
+jdix build --offline
+jdix dev --offline -- cargo test
+jdix run --offline .#app -- --version
+```
+
+`jdix` re-verifies receipts, source digests, and cached store objects locally. Any missing uncached input fails closed immediately with the exact store path or flake input that is missing.
+
+## Garbage collection & live roots
+
+`jdix` tracks every active prefix, build result, and running shell/app with **shared leases and live roots**, so garbage collection never deletes objects in use by another terminal or background build:
+
+```sh
+# Reclaim unreferenced store objects past the grace period
+jdix store gc
+
+# Preview what would be removed without deleting anything
+jdix store gc --dry-run
+
+# Inspect store paths, NAR hashes, references, and closure sizes
+jdix store info .#default
+```
+
+When used through `mise`, `mise prune` and `mise nix store gc` operate on the same shared store while preserving active tool installs, `[packages]` library groups, and live flake roots.

@@ -5,7 +5,7 @@
 # and PROPOSAL_BODY (a Markdown file) select a new-tool proposal.
 # With --open it only prints the number of an open proposal, if any.
 set -euo pipefail
-repository=jdx/mise-pkg
+repository=jdx/jdix
 repo="repos/$repository"
 proposals() {
   gh api --method GET "$repo/pulls" --paginate -f state=open -f base=main -f per_page=100 \
@@ -61,12 +61,18 @@ fi
 if [[ -n ${PROPOSAL_BODY:-} ]]; then
   url=$(gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file "$PROPOSAL_BODY")
 else
-  url=$(gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file - <<BODY
-Review the [current rows](https://nix.jdx.dev/rows/$before.json) and [proposed rows](https://nix.jdx.dev/rows/$after.json) in the [discovery diff](https://github.com/$repository/actions/runs/$GITHUB_RUN_ID). Both native Buildkite jobs must verify and install the proposed outputs before approval. The daily publisher uses only the reviewed digest on main.
+  # The changed tools come from `python3 -m catalog.rows changes`, if run.
+  body="$RUNNER_TEMP/proposal-body.md"
+  cat >"$body" <<BODY
+Review the changes between the [current rows](https://nix.jdx.dev/rows/roots/$before.json) and [proposed rows](https://nix.jdx.dev/rows/roots/$after.json) in the [discovery run](https://github.com/$repository/actions/runs/$GITHUB_RUN_ID). Both native Buildkite jobs must verify and install the changed outputs before approval. The daily publisher uses only the reviewed digest on main.
 
-*AI-assisted — Tool: Codex; model: OpenAI/GPT-6; version: unavailable.*
 BODY
-)
+  if [[ -s $RUNNER_TEMP/changes.md ]]; then
+    cat "$RUNNER_TEMP/changes.md" >>"$body"
+    echo >>"$body"
+  fi
+  echo "*AI-assisted — Tool: Codex; model: OpenAI/GPT-6; version: unavailable.*" >>"$body"
+  url=$(gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file "$body")
 fi
 echo "$url"
 

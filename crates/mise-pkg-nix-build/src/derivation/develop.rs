@@ -147,7 +147,7 @@ impl DevShellPlan {
             pool: &pool,
             sandbox_paths: &sandbox_paths,
         };
-        let mut plan = StorePlan::prepare(&drv, b"dev-shell", &context, &bindings)?;
+        let mut plan = StorePlan::prepare_unbuilt(&drv, b"dev-shell", &context, &bindings)?;
         // Never let passAsFile turn the withheld hook into a readable
         // shellHookPath, or replace a required setup binding by a file.
         for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
@@ -230,13 +230,12 @@ impl DevShellPlan {
                 "structured development shell attributes".into(),
             ));
         }
+        // Never built, so lists that only check its outputs do not apply.
+        drv.validate_dev_root(name)?;
         #[cfg(target_os = "macos")]
-        let out = drv.validate_without_build_files(name)?;
+        let out = drv.without_build_files()?;
         #[cfg(target_os = "linux")]
-        let out = {
-            drv.validate(name)?;
-            drv.single_out()?
-        };
+        let out = drv.single_out()?;
         if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
             return Err(Invalid(format!("inconsistent shell output {out}")));
         }
@@ -487,8 +486,12 @@ impl DevShellPlan {
     /// in `inputs` instead of the original store paths, so the captured
     /// variables name paths that exist on the host. An empty `inputs`
     /// receives a read-only relocation. A populated one is verified against
-    /// the inputs, reading every byte and trusting no earlier result, and is
-    /// never changed. A mismatch is an error and leaves it as found.
+    /// the inputs and is never changed. It skips reading every byte only when
+    /// a usable fingerprint kept beside it, as `.mise-pkg-fingerprint-<name>`
+    /// in the same private parent (see [mise_pkg_relocate::Check]), shows the
+    /// directory unchanged since its relocation or last full check. Without
+    /// one, every byte is read. Remove that file with the directory. A
+    /// mismatch is an error and leaves the directory as found.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated
     /// to this exact input closure, outside the inputs, and short enough
