@@ -75,15 +75,18 @@ pub(crate) fn reuse(
     // The owner and permission checks of the full check.
     crate::tree::check_prefix(prefix)?;
     let binding = binding(prefix, closure);
-    let Ok(before) = walk(prefix, false) else {
-        return full();
-    };
-    if let Some(report) = read(manifest, &binding, &before.bytes) {
+    let before = walk(prefix, false);
+    if let Ok(before) = &before
+        && let Some(report) = read(manifest, &binding, &before.bytes)
+    {
         return Ok(report);
     }
     // Settle before the full check reads anything, so that every later
     // change has a newer ctime than this snapshot records.
-    let settled = private_parent(manifest).and_then(|parent| settle(&parent, &before));
+    let settled = match &before {
+        Ok(before) => private_parent(manifest).and_then(|parent| settle(&parent, before)),
+        Err(_) => Err(unsupported("the prefix could not be walked")),
+    };
     let report = full().inspect_err(|_| {
         // Nothing vouches for a prefix that failed.
         if private_parent(manifest).is_ok() {
@@ -91,7 +94,9 @@ pub(crate) fn reuse(
         }
     })?;
     // Record only what was there throughout the check.
-    if settled.is_ok() && snapshot(prefix).is_ok_and(|after| after == before.bytes) {
+    if let (Ok(before), Ok(())) = (&before, settled)
+        && snapshot(prefix).is_ok_and(|after| after == before.bytes)
+    {
         let _ = write(manifest, &binding, &report, &before.bytes);
     }
     Ok(report)
