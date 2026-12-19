@@ -279,8 +279,9 @@ as `--fetch` does instead of importing from derivations). Then copy
 `report --title
 "Real-project scoreboard: aarch64-darwin subset" --output
 SCOREBOARD-darwin.md` there with `--system aarch64-darwin` and the same
-`--only` ids. Shells use `develop` there, which stages from the cache only,
-and there is no Nix side or strace audit. The Nix
+`--only` ids. Shells use `develop-local` there too, building what the
+cache lacks in the Seatbelt sandbox, and there is no Nix side or strace
+audit. The Nix
 evaluation times in a Darwin report were measured on the Linux host.
 
 ## Other systems and macOS
