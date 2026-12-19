@@ -12,6 +12,10 @@ pub(crate) use fetch::GitDemands;
 pub(crate) use retry::retry;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use fetch::{
+    FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, locked_flake_url, prefetch_flake,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use shallow::ShallowGitSources;

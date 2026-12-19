@@ -10,6 +10,8 @@ use std::io::{self, Read};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) mod demand;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) mod local;
 mod pack;
 mod pkt;
 mod tree;
@@ -52,6 +54,7 @@ struct Capabilities {
     shallow: bool,
     filter: bool,
     object_format: bool,
+    ls_refs: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -91,20 +94,19 @@ pub(super) fn download<R: Read>(
     let rev = tree::hex_id(pin.rev.as_bytes())
         .ok_or_else(|| BuildError::Invalid(format!("source node {label:?}: invalid git rev")))?;
     let remote = Remote::connect(send, pin.url, label)?;
-    let caps = &remote.caps;
-    let mut upload = |fetch: Fetch| -> Result<io::Result<Objects>, BuildError> {
-        let response = remote.upload(send, rev, fetch)?;
-        Ok(packfile(&response).and_then(|pack| pack::parse(&pack, fetch.limits)))
-    };
 
     // A compressed pack can exceed the NAR through headers and
     // incompressible content, as for tarballs.
     let tree_fetch = Fetch::snapshot(
-        caps.shallow,
+        remote.caps.shallow,
         limits,
         limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20),
     );
-    let objects = upload(tree_fetch)?.map_err(fail)?;
+    let response = remote.upload(send, rev, tree_fetch)?;
+    let objects = packfile(&response)
+        .and_then(|pack| pack::parse(&pack, tree_fetch.limits))
+        .map_err(fail)?;
+    drop(response);
     let (archive, entries, _) = verify_tree(
         &objects,
         rev,
@@ -123,27 +125,7 @@ pub(super) fn download<R: Read>(
     if let Some(locked) = pin.rev_count {
         let count = match counted {
             Some(count) => count,
-            None => {
-                let history = |filter_trees| Fetch {
-                    deepen: false,
-                    filter_trees,
-                    max_transfer: MAX_HISTORY_TRANSFER,
-                    limits: pack::Limits {
-                        objects: MAX_HISTORY_OBJECTS,
-                        inflated: MAX_HISTORY_INFLATED,
-                    },
-                };
-                let objects = match upload(history(caps.filter))? {
-                    Ok(objects) => objects,
-                    // A server can advertise `filter` and still refuse tree
-                    // filters. It reports that as an error packet.
-                    Err(err) if caps.filter && err.kind() == io::ErrorKind::Other => {
-                        upload(history(false))?.map_err(fail)?
-                    }
-                    Err(err) => return Err(fail(err)),
-                };
-                rev_count(&objects, rev).map_err(fail)?
-            }
+            None => history_count(send, &remote, rev)?,
         };
         if count != locked {
             return Err(BuildError::Invalid(format!(
@@ -152,6 +134,186 @@ pub(super) fn download<R: Read>(
         }
     }
     Ok((archive, entries))
+}
+
+// Count the commits reachable from `rev` with a commit-only fetch, or the
+// whole history when the server cannot filter trees.
+fn history_count<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    remote: &Remote<'_>,
+    rev: Oid,
+) -> Result<u64, BuildError> {
+    let fail = |e| failure(remote.label, e);
+    let mut upload = |fetch: Fetch| -> Result<io::Result<Objects>, BuildError> {
+        let response = remote.upload(send, rev, fetch)?;
+        Ok(packfile(&response).and_then(|pack| pack::parse(&pack, fetch.limits)))
+    };
+    let history = |filter_trees| Fetch {
+        deepen: false,
+        filter_trees,
+        max_transfer: MAX_HISTORY_TRANSFER,
+        limits: pack::Limits {
+            objects: MAX_HISTORY_OBJECTS,
+            inflated: MAX_HISTORY_INFLATED,
+        },
+    };
+    let objects = match upload(history(remote.caps.filter))? {
+        Ok(objects) => objects,
+        // A server can advertise `filter` and still refuse tree
+        // filters. It reports that as an error packet.
+        Err(err) if remote.caps.filter && err.kind() == io::ErrorKind::Other => {
+            upload(history(false))?.map_err(fail)?
+        }
+        Err(err) => return Err(fail(err)),
+    };
+    rev_count(&objects, rev).map_err(fail)
+}
+
+/// A commit resolved without a pinned hash: its tree as a NAR, the NAR's
+/// SHA-256 SRI, the committer time and, unless shallow, the revision count.
+pub(super) struct Resolved {
+    pub archive: PinnedArchive,
+    pub nar_hash: String,
+    pub last_modified: u64,
+    pub rev_count: Option<u64>,
+}
+
+/// Fetch `rev` from a smart HTTP remote with no pinned hash, as a new lock
+/// entry needs it. The commit ID authenticates the tree. Unless `shallow`,
+/// also count its history for `revCount`.
+pub(super) fn resolve<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    rev: &str,
+    shallow: bool,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<Resolved, BuildError> {
+    let fail = |e| failure(label, e);
+    let rev = tree::hex_id(rev.as_bytes())
+        .ok_or_else(|| BuildError::Invalid(format!("{label}: invalid git rev")))?;
+    let remote = Remote::connect(send, url, label)?;
+    let tree_fetch = Fetch::snapshot(
+        remote.caps.shallow,
+        limits,
+        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20),
+    );
+    let response = remote.upload(send, rev, tree_fetch)?;
+    let objects = packfile(&response)
+        .and_then(|pack| pack::parse(&pack, tree_fetch.limits))
+        .map_err(fail)?;
+    let (archive, _, last_modified) = verify_tree(&objects, rev, None, None, limits, label)?;
+    let rev_count = if shallow {
+        None
+    } else if !tree_fetch.deepen {
+        Some(rev_count(&objects, rev).map_err(fail)?)
+    } else {
+        drop(objects);
+        Some(history_count(send, &remote, rev)?)
+    };
+    let nar_hash = mise_pkg_store::source::nar_hash(&archive.nar()?);
+    Ok(Resolved {
+        archive,
+        nar_hash,
+        last_modified,
+        rev_count,
+    })
+}
+
+/// One reference listed by `ls-refs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RemoteRef {
+    pub name: String,
+    /// The full commit or tag ID the reference points to.
+    pub id: String,
+    /// The target of a symbolic reference such as `HEAD`.
+    pub symref_target: Option<String>,
+    /// The commit an annotated tag points to.
+    pub peeled: Option<String>,
+}
+
+const MAX_REF_LISTING: usize = 1 << 20;
+
+/// List the references starting with any of `prefixes` with protocol
+/// version 2's `ls-refs` command, including symbolic targets and peeled
+/// tags. A prefix keeps the response small for repositories with many refs.
+pub(super) fn ls_refs<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    prefixes: &[String],
+    label: &str,
+) -> Result<Vec<RemoteRef>, BuildError> {
+    let fail = |e| failure(label, e);
+    let remote = Remote::connect(send, url, label)?;
+    if !remote.caps.ls_refs {
+        return Err(fail(unsupported(
+            "git server does not offer the ls-refs command",
+        )));
+    }
+    let mut body = Vec::new();
+    pkt::write_line(&mut body, "command=ls-refs");
+    if remote.caps.object_format {
+        pkt::write_line(&mut body, "object-format=sha1");
+    }
+    pkt::write_delim(&mut body);
+    pkt::write_line(&mut body, "symrefs");
+    pkt::write_line(&mut body, "peel");
+    for prefix in prefixes {
+        pkt::write_line(&mut body, &format!("ref-prefix {prefix}"));
+    }
+    pkt::write_flush(&mut body);
+    let response = transfer(
+        send,
+        &Request {
+            url: &remote.upload_url,
+            headers: &UPLOAD_PACK_HEADERS,
+            body: Some(&body),
+        },
+        MAX_REF_LISTING,
+        label,
+    )?;
+    parse_ref_listing(&response).map_err(fail)
+}
+
+fn parse_ref_listing(response: &[u8]) -> io::Result<Vec<RemoteRef>> {
+    let bad = || invalid("invalid git ref listing");
+    let hex = |text: &[u8]| -> io::Result<String> {
+        tree::hex_id(text)
+            .map(hex::encode)
+            .ok_or_else(|| invalid("invalid git ref listing"))
+    };
+    let mut reader = Reader::new(response);
+    let mut refs = Vec::new();
+    while let Some(line) = reader.line()? {
+        let mut words = line.split(|&b| b == b' ');
+        let id = words.next().ok_or_else(bad)?;
+        let name = words.next().ok_or_else(bad)?;
+        let name = std::str::from_utf8(name).map_err(|_| bad())?.to_owned();
+        let mut entry = RemoteRef {
+            name,
+            // An unborn HEAD has no ID.
+            id: if id == b"unborn" {
+                String::new()
+            } else {
+                hex(id)?
+            },
+            symref_target: None,
+            peeled: None,
+        };
+        for attribute in words {
+            if let Some(target) = attribute.strip_prefix(b"symref-target:") {
+                entry.symref_target =
+                    Some(std::str::from_utf8(target).map_err(|_| bad())?.to_owned());
+            } else if let Some(peeled) = attribute.strip_prefix(b"peeled:") {
+                entry.peeled = Some(hex(peeled)?);
+            }
+        }
+        refs.push(entry);
+    }
+    if !reader.is_empty() {
+        return Err(invalid("trailing data after git ref listing"));
+    }
+    Ok(refs)
 }
 
 fn failure(label: &str, err: io::Error) -> BuildError {
@@ -348,6 +510,7 @@ fn capabilities(advertisement: &[u8]) -> io::Result<Capabilities> {
     }
     let mut fetch = None;
     let mut object_format = false;
+    let mut ls_refs = false;
     while let Some(line) = reader.line()? {
         let (key, value) = match line.iter().position(|&b| b == b'=') {
             Some(eq) => (&line[..eq], Some(&line[eq + 1..])),
@@ -355,6 +518,7 @@ fn capabilities(advertisement: &[u8]) -> io::Result<Capabilities> {
         };
         match key {
             b"fetch" => fetch = Some(value.unwrap_or_default()),
+            b"ls-refs" => ls_refs = true,
             b"object-format" => {
                 if value != Some(b"sha1") {
                     return Err(unsupported("git object format other than SHA-1"));
@@ -372,6 +536,7 @@ fn capabilities(advertisement: &[u8]) -> io::Result<Capabilities> {
         shallow: has(b"shallow"),
         filter: has(b"filter"),
         object_format,
+        ls_refs,
     })
 }
 

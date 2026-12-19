@@ -2257,6 +2257,7 @@ dependencies = [
  "command-fds",
  "ed25519-dalek",
  "flate2",
+ "gix",
  "hex",
  "memchr",
  "mise-pkg-nix-eval",

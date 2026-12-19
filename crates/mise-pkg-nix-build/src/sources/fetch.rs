@@ -29,12 +29,18 @@ mod cache;
 mod declarations;
 mod eval;
 mod git;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod lock;
 mod locked;
 pub use cache::SourceCache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use git::demand::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use git::demand::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use lock::{
+    FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, locked_flake_url, prefetch_flake,
+};
 pub use locked::{LockedFetchPolicy, LockedFetches};
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,
