@@ -594,12 +594,13 @@ impl Session {
             hex::decode_to_slice(&saved.pin, &mut pin)
                 .map_err(|_| Error::msg("invalid jdix receipt"))?;
             let receipt = LocalBuildReceipt::open(&receipt_path, pin)?;
-            let package = receipt.restore_package_with_fetches(
+            let package = receipt.restore_package(
                 &flake.snapshot,
-                (closure, name),
+                closure,
+                name,
                 &self.client.borrow(),
-                (&store, &builds),
-                fetches,
+                mise_pkg_nix_build::BuildDirs::new(&store, &builds),
+                mise_pkg_nix_build::PlanOptions::new().with_fetches(fetches),
             )?;
             return relocate(package);
         }
@@ -624,11 +625,12 @@ impl Session {
         crate::fs::private_dir(&store)?;
         crate::fs::private_dir(&builds)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
-        let recorded = flake.snapshot.plan_recorded_with_fetches(
-            (closure, name),
+        let recorded = flake.snapshot.plan_recorded(
+            closure,
+            name,
             &self.client.borrow(),
-            (&store, &builds),
-            fetches,
+            mise_pkg_nix_build::BuildDirs::new(&store, &builds),
+            mise_pkg_nix_build::PlanOptions::new().with_fetches(fetches),
             |key: &str| {
                 if key == missing {
                     return Err(io::ErrorKind::NotFound.into());

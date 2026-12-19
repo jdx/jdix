@@ -312,11 +312,11 @@ fn local_plan(
     let (store, builds) = (work.join("store"), work.join("builds"));
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
-    let recorded = snapshot.plan_dev_shell_recorded_with_fetches(
+    let recorded = snapshot.plan_dev_shell_recorded(
         closure,
         &session.client.borrow(),
-        (&store, &builds),
-        fetches,
+        mise_pkg_nix_build::BuildDirs::new(&store, &builds),
+        mise_pkg_nix_build::PlanOptions::new().with_fetches(fetches),
         |key: &str| session.substitute(key),
     )?;
     crate::realise::announce(&*session.report, recorded.plan());
