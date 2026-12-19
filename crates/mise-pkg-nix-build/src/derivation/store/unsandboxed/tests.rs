@@ -555,14 +555,15 @@ mkdir -p "$out""#;
 fn an_interrupted_build_is_cleared_by_the_next_one() {
     let fixture = Fixture::new();
     let directory = fixture.builds.join("fixture");
-    // What a killed build leaves: its directory, its lock file, no holder.
+    // What a killed build leaves: its directory with the marker, and its
+    // plan lock free.
     fs::create_dir_all(directory.join("build/tmp")).unwrap();
     fs::write(directory.join(LOCK), "").unwrap();
     fs::write(directory.join("build/partial"), "x").unwrap();
     let built = fixture.build(r#"mkdir -p "$out""#).unwrap();
     assert!(built.outputs["out"].object.path.exists());
     assert!(!directory.join("build").exists());
-    // A finished build keeps no lock file, so it is never taken for one.
+    // A finished build keeps no marker, so it is never taken for one.
     assert!(!directory.join(LOCK).exists());
     let error = fixture.build(r#"mkdir -p "$out""#).unwrap_err();
     assert!(matches!(error, BuildError::Occupied(_)), "{error}");
@@ -573,14 +574,15 @@ fn a_build_directory_in_use_is_left_alone() {
     let fixture = Fixture::new();
     let directory = fixture.builds.join("fixture");
     fs::create_dir_all(&directory).unwrap();
-    let held = fs::File::create(directory.join(LOCK)).unwrap();
-    held.try_lock().unwrap();
+    fs::write(directory.join(LOCK), "").unwrap();
     fs::write(directory.join("mine"), "x").unwrap();
+    // Another build holds the plan's lock.
+    let held = Held::lock(&fixture.builds.join(".fixture.lock"));
     let error = fixture.build(r#"mkdir -p "$out""#).unwrap_err();
     assert!(matches!(error, BuildError::Occupied(_)), "{error}");
     assert!(directory.join("mine").exists());
     assert_eq!(fixture.claims(), 0);
-    // So is one without a lock file, which no unsandboxed build left.
+    // A directory without the marker holds a finished build's outputs.
     drop(held);
     fs::remove_file(directory.join(LOCK)).unwrap();
     let error = fixture.build(r#"mkdir -p "$out""#).unwrap_err();
@@ -698,27 +700,26 @@ fn a_sealed_output_directory_reaches_the_audit() {
 #[test]
 fn a_reservation_left_unpublished_is_cleared() {
     let fixture = Fixture::new();
-    // What a build killed between locking and publishing leaves.
-    let staged = fixture.builds.join(".fixture.reserve-abc123");
-    fs::create_dir_all(staged.join("build")).unwrap();
-    fs::write(staged.join(LOCK), "").unwrap();
-    // One still held is left alone.
-    let held = fixture.builds.join(".fixture.reserve-held");
-    fs::create_dir(&held).unwrap();
-    let lock = fs::File::create(held.join(LOCK)).unwrap();
-    lock.try_lock().unwrap();
+    // What builds killed before publishing leave: one after writing the
+    // marker, one before.
+    let marked = fixture.builds.join(".fixture.reserve-abc123");
+    fs::create_dir(&marked).unwrap();
+    fs::write(marked.join(LOCK), "").unwrap();
+    let bare = fixture.builds.join(".fixture.reserve-def456");
+    fs::create_dir(&bare).unwrap();
+    // While another build holds the plan's lock, they may be its own.
+    let held = Held::lock(&fixture.builds.join(".fixture.lock"));
+    let error = fixture.build(r#"mkdir -p "$out""#).unwrap_err();
+    assert!(matches!(error, BuildError::Occupied(_)), "{error}");
+    assert!(marked.exists() && bare.exists());
+    drop(held);
     fixture.build(r#"mkdir -p "$out""#).unwrap();
-    assert!(!staged.exists());
-    assert!(held.exists());
     let leftovers: Vec<_> = fs::read_dir(&fixture.builds)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .filter(|name| name.to_string_lossy().contains(".reserve-"))
         .collect();
-    assert_eq!(
-        leftovers,
-        [std::ffi::OsString::from(".fixture.reserve-held")]
-    );
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 #[test]
@@ -769,9 +770,9 @@ fn only_a_process_that_may_be_the_builders_counts() {
         // Out of its group and session, but below it.
         stat(escaped).may_be_builders(Some(&group)),
     ];
-    // In another session and below nothing of the build's, as another
-    // login is.
-    let other_login = stat(escaped).may_be_builders(None);
+    // In another session and below neither the builder nor this process,
+    // as another login is: init, unless this test is init itself.
+    let other_login = std::process::id() != 1 && stat(1).may_be_builders(None);
     // In this session, as the builder is.
     let session = stat(std::process::id()).may_be_builders(None);
     let _ = rustix::process::kill_process(
@@ -784,4 +785,87 @@ fn only_a_process_that_may_be_the_builders_counts() {
     assert_eq!(counted, [true, true]);
     assert!(!other_login);
     assert!(session);
+}
+
+#[test]
+fn what_an_exited_builder_leaves_is_still_found() {
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    let subreaper = Subreaper::hold().unwrap();
+    // A builder that starts a child out of its session, then exits.
+    let mut builder = std::process::Command::new("/bin/sh")
+        .args(["-c", "/usr/bin/setsid /bin/sleep 30 & echo $!"])
+        .process_group(0)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    io::BufReader::new(builder.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let left: u32 = line.trim().parse().unwrap();
+    builder.wait().unwrap();
+    let me = std::process::id();
+    let mut adopted = false;
+    for _ in 0..500 {
+        let stat = process_stat(left).unwrap();
+        if stat.parent == me && stat.session != process_stat(me).unwrap().session {
+            adopted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // With the builder gone, nothing but this process links them.
+    let found = process_stat(left).unwrap().may_be_builders(None);
+    let pid = rustix::process::Pid::from_raw(left as i32).unwrap();
+    let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+    rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).unwrap();
+    let mut killed = vec![pidfd];
+    for _ in 0..500 {
+        reap(&mut killed);
+        if killed.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(subreaper);
+    assert!(adopted, "the builder's child was not reparented here");
+    assert!(found);
+    assert!(killed.is_empty(), "the adopted child was not reaped");
+    assert!(process_stat(left).is_none_or(|stat| stat.parent != me));
+}
+
+/// A lock on a file, held by a `flock` child. Held in a process of its own
+/// rather than this one: a process another test forks shares this one's
+/// descriptors until it execs, which could keep a lock dropped here alive
+/// for a moment.
+struct Held(std::process::Child);
+
+impl Held {
+    fn lock(path: &Path) -> Self {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"exec 9>"$1" && /usr/bin/flock -n 9 && echo ready && exec sleep 30"#,
+                "sh",
+            ])
+            .arg(path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        Self(child)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

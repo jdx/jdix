@@ -19,11 +19,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The first descriptor at which the builder receives the locks: the
-/// build directory's, then the output claims'. Input claims stay in this
+/// plan's ([reserve]), then the output claims'. Input claims stay in this
 /// process, so a large closure costs the builder no descriptors.
 const LOCK_FDS: i32 = 3;
 
-/// The lock file in a build directory, held by the build and its builder.
+/// The marker in a build directory whose build hasn't finished. With the
+/// plan's lock free ([reserve]), a directory that has it was left by an
+/// interrupted build.
 const LOCK: &str = ".lock";
 
 impl StorePlan {
@@ -40,9 +42,9 @@ impl StorePlan {
     /// then claimed: its store path must be empty, and until the claim is
     /// released, every installation and import refuses that path.
     ///
-    /// The build directory holds a locked `.lock` file. The builder holds
-    /// duplicates of that lock and the output claims' locks from descriptor 3
-    /// on. Input claims stay with this process: if it dies, the next sweep
+    /// The plan's lock, on `.<name>.lock` beside the build directory, is
+    /// held for the whole build ([reserve]). The builder holds duplicates of
+    /// that lock and the output claims' locks from descriptor 3 on. Input claims stay with this process: if it dies, the next sweep
     /// may remove an input under a builder that still runs, but that build's
     /// outputs are never imported.
     /// If this process dies, they stay locked only while some process keeps
@@ -67,11 +69,17 @@ impl StorePlan {
     /// builder's started during the build and its descriptors can't be
     /// read, such as a non-dumpable one: it might hold a lock unseen. One
     /// may be the builder's if it is in the builder's group, in this
-    /// process's session, which the builder inherits, or below the builder.
-    /// Others, such as another login or another user's process, are left
-    /// out. A process that left the group and closed the descriptors is not
-    /// tracked, nor is one that left the session, can't be read and is no
-    /// longer below the builder: with no sandbox, nothing contains it.
+    /// process's session, which the builder inherits, or below the builder
+    /// or this process. While the build runs this process is a child
+    /// subreaper, so what the builder leaves behind is reparented here
+    /// rather than to init, and stays below it; this process reaps those it
+    /// kills. Others, such as another login or another user's process, are
+    /// left out. One that is exiting is waited for instead: its descriptors
+    /// can't be read once its memory is released, but close a moment
+    /// later. A process that left the group and closed the descriptors is
+    /// not tracked: with no sandbox, nothing contains it. In a program that
+    /// embeds mise-pkg, such a process becomes that program's child when it
+    /// outlives the builder, and is not reaped.
     ///
     /// After a successful build, each output moves from the store directory
     /// the claims were taken in, held open since, to the private build
@@ -172,6 +180,7 @@ impl StorePlan {
             ));
         }
         let mut command = self.host_command(&build, &locks)?;
+        let subreaper = Subreaper::hold()?;
         let spawned = command
             .spawn()
             .map_err(|error| self.builder_error("start", error))?;
@@ -184,6 +193,8 @@ impl StorePlan {
             markers,
             settled: false,
             survivors_hold_every_lock: false,
+            killed: Vec::new(),
+            _subreaper: subreaper,
         };
         // Close this process's copies of the builder's descriptors.
         drop(command);
@@ -259,7 +270,7 @@ impl StorePlan {
             crate::output::canonicalize(&self.directory.join(name), 0)?;
         }
         remove_tree(&build)?;
-        // The directory now holds only the outputs. With no lock file, it is
+        // The directory now holds only the outputs. With no marker, it is
         // never taken for an interrupted build's.
         fs::remove_file(self.directory.join(LOCK))?;
         self.audit()
@@ -326,12 +337,7 @@ fn take_output(store: &HeldStore, name: &str, claim: &mut Claim, target: &Path) 
             let Some(mode) = store.sealed(name) else {
                 return Err(error);
             };
-            rustix::fs::chmodat(
-                &store.dir,
-                name,
-                rustix::fs::Mode::from_raw_mode(mode | 0o700),
-                rustix::fs::AtFlags::empty(),
-            )?;
+            store.open_up(name, mode)?;
             return claim.move_out(target);
         }
         moved => moved,
@@ -550,6 +556,11 @@ struct Reap {
     /// Whether every process [Self::settle] gave up on holds every lock in
     /// [Self::markers], so that the locks last exactly as long as they do.
     survivors_hold_every_lock: bool,
+    /// Pidfds of processes killed and not yet reaped.
+    killed: Vec<rustix::fd::OwnedFd>,
+    /// Held until the builder's processes are settled, after the fields
+    /// above.
+    _subreaper: Subreaper,
 }
 
 /// What a failed build leaves of its build directory and its lock.
@@ -605,6 +616,7 @@ impl Reap {
             if left.is_empty() {
                 // Everything found is gone. One whose descriptors can't be
                 // read may still hold a lock, so the claims stay.
+                reap(&mut self.killed);
                 if let Some(error) = unreadable {
                     return Err(error);
                 }
@@ -615,8 +627,10 @@ impl Reap {
                 let _ = rustix::process::kill_process_group(group, Signal::KILL);
             }
             for found in &left {
-                kill(found.pid, self.group, &self.markers, self.since);
+                self.killed
+                    .extend(kill(found.pid, self.group, &self.markers, self.since));
             }
+            reap(&mut self.killed);
             if Instant::now() > deadline {
                 self.survivors_hold_every_lock =
                     unreadable.is_none() && left.iter().all(|found| found.holds_every_lock);
@@ -731,6 +745,8 @@ fn classify(
     let fds = match fs::read_dir(proc.join("fd")) {
         Ok(fds) => fds,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // Exiting: found, so settling waits until it is gone.
+        Err(_) if stat.exiting => return Ok(Some((member, 0))),
         Err(error) if stat.start < since || !stat.may_be_builders(group) => {
             // Older than the builder, or unrelated to it: not one of its
             // processes.
@@ -747,27 +763,68 @@ fn classify(
             ));
         }
     };
+    // The process may turn non-dumpable while its descriptors are read:
+    // then each read fails as the directory would have. A descriptor
+    // closed meanwhile is NotFound, and holds nothing.
+    let may_hold = stat.start >= since && stat.may_be_builders(group);
+    let exiting = std::cell::Cell::new(false);
+    let unreadable = |error: io::Error| -> io::Result<()> {
+        match error.kind() {
+            io::ErrorKind::NotFound => Ok(()),
+            _ if !may_hold => Ok(()),
+            // Exiting: found, so settling waits until it is gone.
+            _ if process_stat(pid).is_some_and(|stat| stat.exiting) => {
+                exiting.set(true);
+                Ok(())
+            }
+            _ => Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "process {pid} started during the build and its descriptors can't be \
+                     read ({error}), so it may hold the build's locks"
+                ),
+            )),
+        }
+    };
     let mut held = vec![false; markers.len()];
-    for fd in fds.flatten() {
-        let Ok(meta) = fs::metadata(fd.path()) else {
-            continue;
+    for fd in fds {
+        let fd = match fd {
+            Ok(fd) => fd,
+            Err(error) => {
+                unreadable(error)?;
+                continue;
+            }
         };
-        if let Some(index) = markers
+        let meta = match fs::metadata(fd.path()) {
+            Ok(meta) => meta,
+            Err(error) => {
+                unreadable(error)?;
+                continue;
+            }
+        };
+        let Some(index) = markers
             .iter()
             .position(|marker| *marker == (meta.dev(), meta.ino()))
-            && holds_lock(pid, &fd.file_name().to_string_lossy()).unwrap_or(false)
-        {
-            held[index] = true;
+        else {
+            continue;
+        };
+        match holds_lock(pid, &fd.file_name().to_string_lossy()) {
+            Ok(true) => held[index] = true,
+            Ok(false) => {}
+            Err(error) => unreadable(error)?,
         }
     }
     let held = held.into_iter().filter(|held| *held).count();
-    Ok((member || held > 0).then_some((member, held)))
+    Ok((member || held > 0 || exiting.get()).then_some((member, held)))
 }
 
 /// What /proc/<pid>/stat says of a process.
 struct ProcessStat {
     /// A zombie or dead process.
     dead: bool,
+    /// Exiting (PF_EXITING): it runs no more code, and its descriptors close
+    /// shortly, but once its memory is released they can't be read.
+    exiting: bool,
     parent: u32,
     group: String,
     session: String,
@@ -778,7 +835,8 @@ struct ProcessStat {
 impl ProcessStat {
     /// Whether the process may be one the builder started: in its process
     /// `group` (the builder's own ID), in this process's session, which the
-    /// builder inherits, or below the builder. Another login, a system
+    /// builder inherits, or below the builder or this process, which
+    /// adopts what the builder leaves behind. Another login, a system
     /// service or another user's process is none of these. True if this
     /// process's session can't be read.
     fn may_be_builders(&self, group: Option<&str>) -> bool {
@@ -789,12 +847,14 @@ impl ProcessStat {
             Ok(session) if self.session != session.as_raw_nonzero().to_string() => {}
             _ => return true,
         }
-        let Some(builder) = group.and_then(|group| group.parse::<u32>().ok()) else {
-            return false;
-        };
+        // While the build runs this process is a child subreaper
+        // ([Subreaper]), so what the builder leaves behind is reparented
+        // here rather than to init, and is still found below it.
+        let builder = group.and_then(|group| group.parse::<u32>().ok());
+        let me = std::process::id();
         let mut parent = self.parent;
         for _ in 0..128 {
-            if parent == builder {
+            if parent == me || Some(parent) == builder {
                 return true;
             }
             match process_stat(parent) {
@@ -812,6 +872,7 @@ fn process_stat(pid: u32) -> Option<ProcessStat> {
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
     Some(ProcessStat {
         dead: matches!(*fields.first()?, "Z" | "X"),
+        exiting: fields.get(6)?.parse::<u32>().ok()? & 0x4 != 0,
         parent: fields.get(1)?.parse().ok()?,
         group: fields.get(2)?.to_string(),
         session: fields.get(3)?.to_string(),
@@ -829,30 +890,96 @@ fn holds_lock(pid: u32, fd: &str) -> io::Result<bool> {
 }
 
 /// SIGKILL `pid` through a pidfd, once the process it names is checked to
-/// be one of the builder's, so a reused pid is never hit.
-fn kill(pid: Pid, group: Option<Pid>, markers: &[(u64, u64)], since: u64) {
+/// be one of the builder's, so a reused pid is never hit. Returns the pidfd
+/// of a process it signalled, through which [reap] reaps exactly that
+/// process if it became this process's child.
+fn kill(
+    pid: Pid,
+    group: Option<Pid>,
+    markers: &[(u64, u64)],
+    since: u64,
+) -> Option<rustix::fd::OwnedFd> {
     let group = group.map(|group| group.as_raw_nonzero().to_string());
     match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
         Ok(pidfd) => {
             let pid = pid.as_raw_nonzero().get() as u32;
             if let Ok(Some(_)) = classify(pid, group.as_deref(), markers, since) {
                 let _ = rustix::process::pidfd_send_signal(&pidfd, Signal::KILL);
+                return Some(pidfd);
             }
+            None
         }
         // Linux before 5.3 has no pidfds.
         Err(rustix::io::Errno::NOSYS) => {
             let _ = rustix::process::kill_process(pid, Signal::KILL);
+            None
         }
-        Err(_) => {}
+        Err(_) => None,
     }
 }
 
-/// Create the plan's build directory with its locked [LOCK] file. The
-/// directory is made and locked under a temporary name beside it, then
-/// renamed into place, so no other build sees it unlocked. A directory
-/// already there is taken over only if it has a lock file that no process
-/// holds: an interrupted build left it, and nothing that build started can
-/// still write there. Otherwise it is occupied.
+/// Reap each killed process that has exited and is this process's child,
+/// adopted as [Subreaper], keeping the others. A pidfd names one process,
+/// so another child, such as one another thread waits for, is never
+/// reaped.
+fn reap(killed: &mut Vec<rustix::fd::OwnedFd>) {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    killed.retain(|pidfd| {
+        matches!(
+            waitid(
+                WaitId::PidFd(pidfd.as_fd()),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+            ),
+            Ok(None)
+        )
+    });
+}
+
+/// Keeps this process a child subreaper while any unsandboxed build runs,
+/// so a process the builder leaves behind is reparented here rather than
+/// to init, and is still found below this process. A subreaper set before
+/// the first build is left as it is.
+struct Subreaper;
+
+/// How many builds hold [Subreaper], and whether the first one set it.
+static SUBREAPERS: std::sync::Mutex<(usize, bool)> = std::sync::Mutex::new((0, false));
+
+impl Subreaper {
+    fn hold() -> io::Result<Self> {
+        let mut state = SUBREAPERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.0 == 0 {
+            state.1 = rustix::process::child_subreaper()?.is_none();
+            if state.1 {
+                rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
+            }
+        }
+        state.0 += 1;
+        Ok(Self)
+    }
+}
+
+impl Drop for Subreaper {
+    fn drop(&mut self) {
+        let mut state = SUBREAPERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.0 -= 1;
+        if state.0 == 0 && state.1 {
+            let _ = rustix::process::set_child_subreaper(None);
+        }
+    }
+}
+
+/// Take the plan's build directory, returning the lock that holds it: an
+/// exclusive lock on `.<name>.lock` beside it, a file never removed, so the
+/// lock alone decides which build owns the name. Another build holding it
+/// is Occupied. Holding it, every reservation left unpublished is
+/// abandoned and removed, and a directory with the [LOCK] marker is an
+/// interrupted build's and is removed too. A directory without one holds a
+/// finished build's outputs and is Occupied. The new directory is made with
+/// its marker under a temporary name, then renamed into place.
 fn reserve(directory: &Path) -> Result<fs::File, BuildError> {
     let (Some(parent), Some(base)) = (
         directory.parent(),
@@ -861,38 +988,63 @@ fn reserve(directory: &Path) -> Result<fs::File, BuildError> {
         let shown = directory.display();
         return Err(Invalid(format!("invalid build directory {shown}")));
     };
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(parent.join(format!(".{base}.lock")))?;
+    // A child another thread forks shares this process's descriptors until
+    // it execs, so a lock a build of this plan just dropped can stay held
+    // for a moment. Another build holds it far longer.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(BuildError::Occupied(directory.to_owned()));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
     let prefix = format!(".{base}.reserve-");
-    // A reservation this process or another left before publishing it.
     for name in names(parent)? {
         if name.to_str().is_some_and(|name| name.starts_with(&prefix)) {
-            abandoned(&parent.join(name))?;
+            remove_tree(&parent.join(name))?;
         }
+    }
+    match fs::symlink_metadata(directory) {
+        Ok(meta) if meta.is_dir() => match fs::symlink_metadata(directory.join(LOCK)) {
+            Ok(_) => remove_tree(directory)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(BuildError::Occupied(directory.to_owned()));
+            }
+            Err(error) => return Err(error.into()),
+        },
+        Ok(_) => return Err(BuildError::Occupied(directory.to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     let staged = tempfile::Builder::new()
         .prefix(&prefix)
         .tempdir_in(parent)?;
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(staged.path().join(LOCK))?;
-    lock.try_lock().map_err(io::Error::from)?;
-    for _ in 0..2 {
-        match publish_dir(staged.path(), directory) {
-            Ok(()) => {
-                // Renamed: nothing is left at the temporary path to remove.
-                let _ = staged.keep();
-                return Ok(lock);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if !abandoned(directory)? {
-                    break;
-                }
-            }
-            Err(error) => return Err(error.into()),
+    fs::write(staged.path().join(LOCK), "")?;
+    match publish_dir(staged.path(), directory) {
+        Ok(()) => {
+            // Renamed: nothing is left at the temporary path to remove.
+            let _ = staged.keep();
+            Ok(lock)
         }
+        // Not another build, which would hold the lock.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(BuildError::Occupied(directory.to_owned()))
+        }
+        Err(error) => Err(error.into()),
     }
-    Err(BuildError::Occupied(directory.to_owned()))
 }
 
 /// Rename the directory `from` to `to` unless something is there already,
@@ -922,35 +1074,6 @@ fn publish_dir(from: &Path, to: &Path) -> io::Result<()> {
         }
         Err(error) => Err(error.into()),
     }
-}
-
-/// Remove `directory` if an interrupted build left it: its lock file is
-/// there, still in place, and no process holds its lock. Says whether it
-/// did. The lock stays held while the directory is removed.
-fn abandoned(directory: &Path) -> io::Result<bool> {
-    use rustix::fs::{Mode, OFlags};
-    let path = directory.join(LOCK);
-    let lock = match rustix::fs::open(
-        &path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fs::File::from(fd),
-        Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(false),
-        Err(fs::TryLockError::Error(error)) => return Err(error),
-    }
-    let held = lock.metadata()?;
-    let now = fs::symlink_metadata(&path)?;
-    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
-        return Ok(false);
-    }
-    remove_tree(directory)?;
-    Ok(true)
 }
 
 /// The store directory the claims are taken in, held open: inputs are
@@ -997,6 +1120,21 @@ impl HeldStore {
     /// Whether anything is at `name` in the held directory.
     fn entry(&self, name: &str) -> Option<rustix::fs::Stat> {
         rustix::fs::statat(&self.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()
+    }
+
+    /// Give the directory at `name` owner access, without following a link
+    /// put there since: opened with O_PATH and O_NOFOLLOW, which needs no
+    /// access to it, and changed through that descriptor.
+    fn open_up(&self, name: &str, mode: u32) -> io::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+        let dir = rustix::fs::openat(
+            &self.dir,
+            name,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o700) & 0o7777))
     }
 
     /// The mode of `name` if it is a directory its owner can't write to.
