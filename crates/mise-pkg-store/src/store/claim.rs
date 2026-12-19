@@ -120,6 +120,11 @@ fn c_name(name: &[u8]) -> io::Result<CString> {
 /// The claims directory of `store`, if its state directory can hold claims:
 /// a directory this user owns. Anything else there holds none.
 fn claims_directory(store: &Path) -> io::Result<Option<PathBuf>> {
+    // A store path with no name, such as one ending in `..`, has no state
+    // directory, so it holds no claims.
+    if store.file_name().is_none() {
+        return Ok(None);
+    }
     let state = state_directory(store)?;
     match state.symlink_metadata() {
         Ok(meta) if meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw() => {
@@ -408,9 +413,10 @@ pub(crate) fn take(
         }
         Err(error) => return Err(error),
     };
-    // Nothing else opens a new marker while the store lock is held. No
-    // other process has a duplicate of it yet, so on an error below,
-    // closing it unlocks it.
+    let store_id = identity(&store_lock.0)?;
+    // Nothing else opens a new marker while the store lock is held. A
+    // process spawned meanwhile may inherit a duplicate of it, so a failure
+    // below unlocks it explicitly rather than only closing it.
     file.try_lock()?;
     let lock = file;
     // From here a crash leaves an unconfirmed marker, which a sweep removes
@@ -436,11 +442,12 @@ pub(crate) fn take(
         // The marker may be confirmed already. Retire it so that no crash
         // can bring it back confirmed over something published later.
         let _ = retire(&lock, &claims, &c, written);
+        let _ = lock.unlock();
         return Err(error);
     }
     Ok(Claim {
         store: store.to_owned(),
-        store_id: identity(&store_lock.0)?,
+        store_id,
         name: name.to_owned(),
         claims,
         marker: Some(lock),
@@ -490,23 +497,65 @@ fn sweep_locked(store_dir: &File, claims: &File) -> io::Result<Vec<(Vec<u8>, io:
     Ok(stuck)
 }
 
-/// Make the directory at `name` this user's to search, read and write, as a
-/// build may have sealed it, even with mode `0000`. Only a directory found
-/// by a no-follow lookup is passed here, while nothing else writes in its
-/// tree.
-fn unseal(dir: &File, name: &CStr) -> io::Result<()> {
-    rustix::fs::chmodat(dir, name, Mode::RWXU, AtFlags::empty()).map_err(errno)
+/// Refuse a descriptor for anything but the entry `stat` describes.
+fn same(opened: &impl AsFd, stat: &rustix::fs::Stat) -> io::Result<()> {
+    let now = rustix::fs::fstat(opened).map_err(errno)?;
+    if (now.st_dev, now.st_ino) != (stat.st_dev, stat.st_ino) {
+        return Err(invalid("a claimed tree changed while it was handled"));
+    }
+    Ok(())
 }
 
-/// Unseal and open the directory at `name`, which `stat` found there,
-/// refusing anything else that is at the name by now.
-fn open_unsealed(dir: &File, name: &CStr, stat: &rustix::fs::Stat) -> io::Result<File> {
-    unseal(dir, name)?;
-    let opened = open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
-    let now = rustix::fs::fstat(&opened).map_err(errno)?;
-    if (now.st_dev, now.st_ino) != (stat.st_dev, stat.st_ino) {
-        return Err(invalid("a claimed tree changed while it was removed"));
+/// Set the mode of the directory at `name` in `dir`, which `stat` found
+/// there, even one a build sealed with mode `0000`. A link is never
+/// followed, and a different entry at the name by now is refused, so the
+/// change never reaches outside the claimed tree.
+fn set_mode(dir: &File, name: &CStr, stat: &rustix::fs::Stat, mode: Mode) -> io::Result<()> {
+    match open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()) {
+        Ok(opened) => {
+            same(&opened, stat)?;
+            return rustix::fs::fchmod(&opened, mode).map_err(errno);
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(error) => return Err(error),
     }
+    // Sealed against reading, so it cannot be opened to change its mode.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // A path descriptor needs no access to the directory. fchmod
+        // refuses one, but its /proc link names exactly that directory.
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let entry = rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(errno)?;
+        same(&entry, stat)?;
+        let link = format!("/proc/self/fd/{}", entry.as_raw_fd());
+        rustix::fs::chmod(link.as_str(), mode).map_err(errno)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // fchmodat with this flag changes a link itself, never its target,
+        // so at most a link swapped in meanwhile changes mode.
+        rustix::fs::chmodat(dir, name, mode, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+        let now = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+        if (now.st_dev, now.st_ino) != (stat.st_dev, stat.st_ino) {
+            return Err(invalid("a claimed tree changed while it was handled"));
+        }
+        Ok(())
+    }
+}
+
+/// The permission bits `stat` holds.
+fn mode_of(stat: &rustix::fs::Stat) -> Mode {
+    Mode::from_raw_mode(stat.st_mode)
+        & (Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SUID | Mode::SGID | Mode::SVTX)
+}
+
+/// Make the directory at `name`, which `stat` found there, this user's to
+/// search, read and write, as a build may have sealed it, and open it.
+fn open_unsealed(dir: &File, name: &CStr, stat: &rustix::fs::Stat) -> io::Result<File> {
+    set_mode(dir, name, stat, Mode::RWXU)?;
+    let opened = open_at(dir, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+    same(&opened, stat)?;
     Ok(opened)
 }
 
@@ -536,7 +585,7 @@ fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
             // Nothing else writes in the tree: its claim is being finished
             // under the exclusive store lock. Moving a directory to another
             // parent rewrites its `..`, which needs write access to it.
-            unseal(dir, name)?;
+            set_mode(dir, name, &stat, Mode::RWXU)?;
             loop {
                 let to = c_name(format!(".mise-pkg-deep-{moved}").as_bytes())?;
                 *moved += 1;
@@ -644,18 +693,51 @@ impl Claim {
             parent
         };
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let parent = File::from(rustix::fs::open(parent, flags, Mode::empty()).map_err(errno)?);
-        rustix::fs::renameat_with(&store_lock.0, &c, &parent, name, RenameFlags::NOREPLACE)
-            .map_err(|error| {
-                io::Error::new(
-                    io::Error::from(error).kind(),
+        let parent_dir = File::from(rustix::fs::open(parent, flags, Mode::empty()).map_err(errno)?);
+        // Anywhere in the store, by any spelling, the output could take a
+        // name another claim reserves, or be taken for a store object.
+        let store_id = identity(&store_lock.0)?;
+        for ancestor in fs::canonicalize(parent)?.ancestors() {
+            let meta = fs::metadata(ancestor)?;
+            if (meta.dev(), meta.ino()) == store_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
                     format!(
-                        "cannot move {} to {}: {error}",
-                        self.path().display(),
+                        "cannot move a claimed output to {}, inside the store",
                         to.display()
                     ),
-                )
-            })?;
+                ));
+            }
+        }
+        let parent = parent_dir;
+        let stat =
+            rustix::fs::statat(&store_lock.0, &c, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+        // Moving a directory to another parent rewrites its `..`, which
+        // needs write access to it. A sealed one is opened up for the move
+        // and sealed again where it lands.
+        let sealed = FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+            && !mode_of(&stat).contains(Mode::WUSR);
+        if sealed {
+            set_mode(&store_lock.0, &c, &stat, mode_of(&stat) | Mode::RWXU)?;
+        }
+        let moved =
+            rustix::fs::renameat_with(&store_lock.0, &c, &parent, name, RenameFlags::NOREPLACE);
+        if sealed {
+            let _ = match moved {
+                Ok(()) => set_mode(&parent, &c_name(name.as_bytes())?, &stat, mode_of(&stat)),
+                Err(_) => set_mode(&store_lock.0, &c, &stat, mode_of(&stat)),
+            };
+        }
+        moved.map_err(|error| {
+            io::Error::new(
+                io::Error::from(error).kind(),
+                format!(
+                    "cannot move {} to {}: {error}",
+                    self.path().display(),
+                    to.display()
+                ),
+            )
+        })?;
         parent.sync_all()?;
         store_lock.0.sync_all()?;
         // Unlocked once retired, or on an error, which leaves the confirmed
@@ -735,5 +817,53 @@ impl AsFd for Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         let _ = self.finish(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn stat_at(dir: &File, name: &CStr) -> rustix::fs::Stat {
+        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).unwrap()
+    }
+
+    #[test]
+    fn a_mode_change_never_follows_a_link_swapped_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = File::open(temp.path()).unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o750)).unwrap();
+        for sealed in [false, true] {
+            fs::create_dir(temp.path().join("a")).unwrap();
+            if sealed {
+                fs::set_permissions(temp.path().join("a"), fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+            let stat = stat_at(&dir, c"a");
+            fs::remove_dir(temp.path().join("a")).unwrap();
+            std::os::unix::fs::symlink(&outside, temp.path().join("a")).unwrap();
+            assert!(set_mode(&dir, c"a", &stat, Mode::RWXU).is_err(), "{sealed}");
+            let mode = fs::metadata(&outside).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o750, "{sealed}");
+            fs::remove_file(temp.path().join("a")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_mode_change_opens_a_directory_sealed_against_everything() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = File::open(temp.path()).unwrap();
+        fs::create_dir(temp.path().join("a")).unwrap();
+        fs::set_permissions(temp.path().join("a"), fs::Permissions::from_mode(0o000)).unwrap();
+        let stat = stat_at(&dir, c"a");
+        set_mode(&dir, c"a", &stat, Mode::RWXU).unwrap();
+        let mode = fs::metadata(temp.path().join("a"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 }
