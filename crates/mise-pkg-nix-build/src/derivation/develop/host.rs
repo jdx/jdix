@@ -17,18 +17,27 @@ use std::process::Command;
 /// layers above the shell set, so that they still win over the hook. The
 /// files sit in `$mise_dev_dir`, so no path is written into shell source.
 /// `read -d ''` fails at the end of a file without NUL, so its status is
-/// ignored even under an inherited `errexit`. The `PATH` the hook starts
-/// with is recorded, since Bash supplies one when the environment has none.
+/// ignored. The `PATH` the hook starts with is recorded, since Bash supplies
+/// one when the environment has none.
+///
+/// The hook starts with Bash's default options, whatever `SHELLOPTS` the
+/// environment carried, as in the sandbox. It is sourced, not evaluated, so
+/// that a `return` ends only the hook and the rest still runs. Options the
+/// hook sets are put aside while the launcher records and restores, then
+/// set again for an interactive session.
 macro_rules! hook_body {
     () => {
         concat!(
             r#"
+builtin set +eu
 if [[ -n $mise_dev_record ]]; then
     builtin printf '%s' "${PATH-}" > "$mise_dev_dir/path0" || builtin exit 125
 fi
 IFS= builtin read -r -d '' shellHook < "$mise_dev_dir/hook" || builtin true
 builtin export shellHook
-builtin eval -- "$shellHook"
+builtin source "$mise_dev_dir/hook"
+mise_dev_opts=$-
+builtin set +eu
 if [[ -n $mise_dev_record ]]; then
     {
 "#,
@@ -44,7 +53,9 @@ while IFS= builtin read -r -d '' mise_dev_set || [[ -n $mise_dev_set ]]; do
         builtin export -- "$mise_dev_set"
     fi
 done < "$mise_dev_dir/above"
-builtin unset mise_dev_set
+[[ $mise_dev_opts != *e* ]] || builtin set -e
+[[ $mise_dev_opts != *u* ]] || builtin set -u
+builtin unset mise_dev_set mise_dev_opts
 "#
         )
     };
@@ -289,7 +300,16 @@ impl DevShellLaunch<'_> {
 }
 
 /// Variables Bash or the launcher change on their own, never the hook.
-const BASH_MANAGED: [&str; 5] = ["PWD", "OLDPWD", "SHLVL", "_", "shellHook"];
+/// `SHELLOPTS` and `BASHOPTS` are rewritten by Bash to its current options.
+const BASH_MANAGED: [&str; 7] = [
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+    "shellHook",
+    "SHELLOPTS",
+    "BASHOPTS",
+];
 
 fn diff(before: &BTreeMap<OsString, OsString>, after: Vec<(String, String)>) -> HookExports {
     let mut exports = HookExports::default();
@@ -651,7 +671,12 @@ set -- replaced
     #[test]
     fn interactive_bash_loads_functions_then_runs_the_hook() {
         let fixture = fixture();
-        let session = launch(&fixture, Some("export FROM_HOOK=1; greet hook"), true);
+        // A `return` ends the hook, never the launcher's own steps.
+        let session = launch(
+            &fixture,
+            Some("export FROM_HOOK=1; greet hook; return; export LATE=1"),
+            true,
+        );
         let mut child = session
             .command(DevShellProgram::Bash)
             .unwrap()
@@ -674,6 +699,7 @@ set -- replaced
         );
         let exports = session.recorded_exports().unwrap().unwrap();
         assert_eq!(exports.variables["FROM_HOOK"], "1");
+        assert!(!exports.variables.contains_key("LATE"));
     }
 
     fn run_recorded(fixture: &Fixture, hook: &str) -> HookExports {
@@ -700,7 +726,9 @@ set -- replaced
             "-c",
             r#"printf '%s|%s' "$FROM_HOOK" "$BASH_ENV""#,
         ]);
-        let output = launch(&fixture, Some("export FROM_HOOK=1"), false)
+        // The hook starts without errexit or nounset: neither the false
+        // command nor the unset variable ends it.
+        let output = launch(&fixture, Some("false; : $UNSET; export FROM_HOOK=1"), false)
             .command(DevShellProgram::Command(&args))
             .unwrap()
             .output()
@@ -710,6 +738,12 @@ set -- replaced
             String::from_utf8(output.stdout).unwrap(),
             format!("1|{}", rc.display())
         );
+        // Bash's rewrite of SHELLOPTS is not the hook's export, and a hook
+        // that opts into errexit and nounset still gets recorded.
+        let mut fixture = self::fixture();
+        fixture.env.insert("SHELLOPTS".into(), "errexit".into());
+        let exports = run_recorded(&fixture, "set -eu; export FROM_HOOK=1");
+        assert_eq!(exports.variables.keys().collect::<Vec<_>>(), ["FROM_HOOK"]);
     }
 
     #[test]
