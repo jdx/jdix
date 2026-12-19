@@ -156,15 +156,22 @@ library's own sandbox. Nix uses the private store mounted at `/nix` with
 `sandbox = false`, so its builds run directly in the outer, network-less
 sandbox.
 
-These Nix builds can write what that sandbox mounts writable: the
-project's private store and work directory, and its own `build-trace-v2`
-in `ifd-cache/`. The rest of `ifd-cache/` is mounted read-only, since its
-NARs are hard links into the mirror. The seeding markers live in
-`seeded/<id>/`, outside the work directory, and before reusing them the
-harness verifies each seeded path against the store with
-`nix-store --verify-path`. A store that fails is discarded and seeded again.
-`--ifd` writes `results-ifd/`, so `--realize`, which evaluates without
-import from derivation, never selects its rows. It refuses `--fetch` and
-`--realize`, so an unsandboxed build never shares the host network.
+These Nix builds can write whatever that sandbox mounts writable, so in
+this mode each project's state lives in `ifd-state/<id>/`, which starts
+afresh on every run and is never mounted itself. Its `work/`, `nix/` (the
+private store and its database), `seed/` and `trace/` are each mounted on
+their own, so a build cannot redirect one. `trace/` is the project's own
+`build-trace-v2` inside `ifd-cache/`, the only part of the shared cache
+that is writable. The rest is mounted read-only, since its NARs are hard
+links into the mirror. `own/` holds the runner's seeding markers and logs
+and the native side's directories, and is never mounted. Before reusing a
+seeded path, the harness verifies it with `nix-store --verify-path` and
+checks that the database's narHash still matches the one its marker
+expects. If not, the state starts afresh. A tree that cannot be seeded makes
+the row a setup error. Narinfo misses are not cached, since the mirror can
+fill between kinds. `--ifd` writes `results-ifd/`, so `--realize`, which
+evaluates without import from derivation, never selects its rows. It
+refuses `--fetch` and `--realize`, so an unsandboxed build never shares the
+host network.
 
 The results from 2026-12-18 are in the pull request that added this harness.

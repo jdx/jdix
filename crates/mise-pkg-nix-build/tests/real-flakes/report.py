@@ -76,6 +76,8 @@ def table(rows, baseline):
         errors = []
         if native.get("status") != "ok" and row["verdict"] != "both-absent":
             errors.append("native: " + short(native.get("error")))
+        if native.get("seed_error"):
+            errors.append("setup: " + short(native["seed_error"]))
         if nix.get("status") == "error":
             errors.append("Nix: " + short(nix.get("error")))
         if row["verdict"] == "both-absent":
