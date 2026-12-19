@@ -107,18 +107,19 @@ for mise_dev_name in \
         # stderr becomes the file each read checks: opened once, and only
         # when a file is read, whatever `noclobber`, the umask or the
         # descriptors setup left; any message from Bash there fails the
-        # capture. `builtin exec` would undo its redirection afterwards;
-        # `command exec` keeps it, once no function of that name stands in
-        # the way. Setup's own `command` function is put back afterwards, so
-        # it is still captured.
+        # capture. Only a plain `exec` keeps its redirection: `builtin exec`
+        # undoes it afterwards, and after `command exec` Bash 3.2 never
+        # returns from `exit`. Setup's own `exec` function would stand in the
+        # way, so it is set aside and put back afterwards, and still
+        # captured.
         if [[ -z $mise_dev_read ]]; then
             mise_dev_value=
-            if builtin declare -F command > /dev/null; then
-                mise_dev_value=$(builtin declare -f command) || exit 125
+            if builtin declare -F exec > /dev/null; then
+                mise_dev_value=$(builtin declare -f exec) || exit 125
                 [[ -n $mise_dev_value ]] || exit 125
-                builtin unset -f command || exit 125
+                builtin unset -f exec || exit 125
             fi
-            command exec 2>| "$NIX_BUILD_TOP/.mise-dev-read" || exit 125
+            exec 2>| "$NIX_BUILD_TOP/.mise-dev-read" || exit 125
             if [[ -n $mise_dev_value ]]; then
                 builtin eval "$mise_dev_value" || exit 125
             fi
@@ -596,19 +597,20 @@ mod tests {
     }
 
     #[test]
-    fn pass_as_file_reads_keep_setups_command_function_and_ignore_its_traces() {
+    fn pass_as_file_reads_keep_setups_exec_and_command_functions_and_ignore_traces() {
         let top = tempfile::tempdir().unwrap();
         let top_str = top.path().to_str().unwrap();
         std::fs::write(top.path().join(".attr-0"), "text").unwrap();
         let setup = format!(
             "export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\n\
-             command() {{ builtin command \"$@\"; }}\n\
+             command() {{ builtin command \"$@\"; }}\nexec() {{ builtin exec \"$@\"; }}\n\
              trap 'echo debug >&2' DEBUG\nset -v\n{CAPTURE}"
         );
         let output = run_capture(&setup, top_str);
         let env = DevShellEnv::parse(output, None, top_str).unwrap();
         assert_eq!(env.variables["text"], "text");
         assert!(env.functions.contains("command ()"), "{}", env.functions);
+        assert!(env.functions.contains("exec ()"), "{}", env.functions);
     }
 
     #[test]
