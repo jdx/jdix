@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
@@ -569,7 +569,7 @@ fn processes_left_running_are_stopped_or_left_behind() {
 #[test]
 fn build_directories_are_created_privately_or_refused() {
     let uid = rustix::process::getuid().as_raw();
-    let invalid = |result: Result<(), BuildError>, text: &str| {
+    let invalid = |result: Result<super::Identity, BuildError>, text: &str| {
         assert!(
             matches!(&result, Err(BuildError::Invalid(message)) if message.contains(text)),
             "{result:?}"
@@ -586,9 +586,10 @@ fn build_directories_are_created_privately_or_refused() {
     let tmp = Path::new("/tmp").canonicalize().unwrap();
     let name = format!("mise-pkg-build-test-{}", std::process::id());
     let path = tmp.join(&name);
-    super::create_private(&tmp, &name, uid).unwrap();
+    let id = super::create_private(&tmp, &name, uid).unwrap();
     let meta = fs::symlink_metadata(&path).unwrap();
     assert!(meta.is_dir());
+    assert_eq!(id, (meta.dev() as i64, meta.ino()));
     assert_eq!(meta.permissions().mode() & 0o777, 0o700);
     // Even this user's directory is never adopted.
     fs::write(path.join("keep"), "x").unwrap();
@@ -685,6 +686,7 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
     group(gone.id());
     fs::DirBuilder::new().mode(0o700).create(&top).unwrap();
     fs::write(Path::new(&top).join("work"), "x").unwrap();
+    record_created(Path::new(&top));
     build_multi(&json).unwrap();
     assert!(!store.exists() && !Path::new(&top).exists());
 
@@ -809,26 +811,86 @@ fn stale_store_directories_of_another_derivation_use_its_build_directory() {
             .create(&other_top)
             .unwrap();
         fs::write(other_top.join("work"), "x").unwrap();
+        record_created(&other_top);
     };
 
-    // Its daemon names its own build directory, not this build's.
+    // Its daemon names its own build directory, not this build's. The
+    // error lists every spelling recovery checked, and removes both.
     leave_store(Some(&other));
     place_other();
     let mut daemon = detached(&format!("/tmp/{other}/daemon"));
-    refused(build_multi(&json), &other_top.display().to_string());
+    let physical = Path::new(MULTI_STORE).canonicalize().unwrap();
+    let pattern = format!(
+        "pgrep -lf '{MULTI_STORE}|{}|{}|/tmp/{other}'",
+        physical.display(),
+        other_top.display()
+    );
+    refused(build_multi(&json), &pattern);
+    let removal = format!("rm -rf {} {}`", physical.display(), other_top.display());
+    refused(build_multi(&json), &removal);
     assert_eq!(fs::read_to_string(other_top.join("work")).unwrap(), "x");
     stop(&mut daemon);
     // Once it exited, both of its directories go, and this build runs.
     assert_eq!(build_multi(&json).unwrap().lines().count(), 5);
     assert!(!store.exists() && !other_top.exists());
 
-    // A directory that does not record its build directory stays.
+    // A directory that does not record its build directory stays, and the
+    // error names none.
+    let no_build = |result: Result<String, BuildError>| {
+        let text = format!("{result:?}");
+        assert!(!text.contains("mise-pkg-build"), "{text}");
+        refused(
+            result,
+            &format!("pgrep -lf '{MULTI_STORE}|{}'", physical.display()),
+        );
+    };
     leave_store(None);
-    refused(build_multi(&json), "does not name its build directory");
+    no_build(build_multi(&json));
     // Nor does one recording something else.
     fs::remove_dir_all(store).unwrap();
     leave_store(Some("../../etc"));
-    refused(build_multi(&json), "does not name its build directory");
+    no_build(build_multi(&json));
+}
+
+/// A build interrupted after recording its build directory's name but
+/// before creating it leaves the name with no identity. A directory of this
+/// user already at that name is not the build's: recovery removes the store
+/// directory only, and the directory and its contents stay, as with a
+/// directory there with another identity.
+#[test]
+fn stale_recovery_keeps_build_directories_it_did_not_create() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let json = multi(None);
+    let store = Path::new(MULTI_STORE);
+    let top = build_top();
+    let top = Path::new(&top);
+    let ours = top.file_name().unwrap().to_str().unwrap();
+    let kept = |result: Result<String, BuildError>| {
+        assert!(
+            matches!(&result, Err(BuildError::Invalid(message)) if message.contains("already exists")),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(top.join("precious")).unwrap(), "x");
+        assert!(!store.exists());
+    };
+    fs::DirBuilder::new().mode(0o700).create(top).unwrap();
+    fs::write(top.join("precious"), "x").unwrap();
+
+    // Interrupted before mkdirat: the name, no identity.
+    leave_store(Some(ours));
+    kept(build_multi(&json));
+    // An identity that is not this directory's.
+    leave_store(Some(ours));
+    rustix::fs::setxattr(
+        store,
+        super::BUILD_ID,
+        b"1:2",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+    kept(build_multi(&json));
+    fs::remove_dir_all(top).unwrap();
 }
 
 /// When the build fails after starting its builder, here as recording its
@@ -858,4 +920,18 @@ fn builders_are_stopped_when_the_build_fails_after_starting_them() {
         .unwrap();
     assert_eq!(status.code(), Some(1));
     assert!(!Path::new(MULTI_STORE).exists() && !Path::new(&build_top()).exists());
+}
+
+/// Record `build` in [MULTI_STORE] as the build directory its build
+/// created.
+fn record_created(build: &Path) {
+    let meta = fs::symlink_metadata(build).unwrap();
+    let id = format!("{}:{}", meta.dev(), meta.ino());
+    rustix::fs::setxattr(
+        MULTI_STORE,
+        super::BUILD_ID,
+        id.as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
 }

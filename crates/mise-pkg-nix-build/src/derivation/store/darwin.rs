@@ -69,6 +69,20 @@ const BUILDER: &str = ".builder";
 /// never the one the next build would use.
 const BUILD_MARKER: &str = "dev.mise-pkg.build";
 
+/// The extended attribute holding the identity, `<dev>:<ino>`, of the build
+/// directory this build created, set right after creating it. Recovery
+/// removes a build directory only when it still has that identity: before
+/// it is set, a directory at the recorded name may be one this build never
+/// made.
+const BUILD_ID: &str = "dev.mise-pkg.build-id";
+
+/// A directory's device and inode.
+type Identity = (i64, u64);
+
+fn identity(stat: &rustix::fs::Stat) -> Identity {
+    (i64::from(stat.st_dev), stat.st_ino)
+}
+
 /// Tests make recording the builder's process group fail once the builder
 /// has created this file.
 #[cfg(test)]
@@ -177,16 +191,15 @@ impl StorePlan {
             other.lock()?;
             match store.symlink_metadata() {
                 Ok(now) if (now.dev(), now.ino()) == (found.dev(), found.ino()) => {
-                    let physical = store.canonicalize()?;
-                    let build = recorded_build(&physical);
-                    if let Some(build) = &build
-                        && stale(&store, &physical, build, uid)?
-                    {
-                        remove_tree(build)?;
-                        remove_tree(&physical)?;
+                    let left = Left::read(&store)?;
+                    if left.build.is_some() && stale(&left, uid)? {
+                        if let (Some(build), Some(id)) = (&left.build, left.identity) {
+                            remove_created(build, id, uid)?;
+                        }
+                        remove_tree(&left.physical)?;
                         continue;
                     }
-                    return Err(Invalid(left_behind(&store, &physical, build.as_deref())));
+                    return Err(Invalid(left.refusal()));
                 }
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -223,8 +236,19 @@ impl StorePlan {
             .parent()
             .ok_or_else(|| Invalid("private store directory at the root".into()))?;
         let name = self.build_name()?;
-        create_private(tmp, &name, rustix::process::getuid().as_raw())?;
-        Ok(tmp.join(name))
+        let (dev, ino) = create_private(tmp, &name, rustix::process::getuid().as_raw())?;
+        let build = tmp.join(name);
+        let id = format!("{dev}:{ino}");
+        if let Err(e) = rustix::fs::setxattr(
+            physical,
+            BUILD_ID,
+            id.as_bytes(),
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            remove_tree(&build)?;
+            return Err(io::Error::from(e).into());
+        }
+        Ok(build)
     }
 
     /// See [BUILD].
@@ -457,17 +481,139 @@ fn record_group(physical: &Path, group: u32) -> io::Result<()> {
         .write_all(format!("{group}\n").as_bytes())
 }
 
-/// The build directory recorded in [BUILD_MARKER] of a private store
-/// directory, next to it, or None when missing or malformed.
-fn recorded_build(physical: &Path) -> Option<PathBuf> {
-    let mut name = [0; 64];
-    let len = rustix::fs::lgetxattr(physical, BUILD_MARKER, &mut name).ok()?;
-    let name = std::str::from_utf8(&name[..len]).ok()?;
-    let digest = name.strip_prefix(BUILD)?;
-    if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+/// What a private store directory left by a build that did not finish
+/// records about that build.
+struct Left {
+    /// The store directory through `/tmp`, as builders see it.
+    store: PathBuf,
+    physical: PathBuf,
+    /// The build directory named in [BUILD_MARKER], when valid.
+    build: Option<PathBuf>,
+    /// The identity in [BUILD_ID], when valid.
+    identity: Option<Identity>,
+}
+
+impl Left {
+    fn read(store: &Path) -> io::Result<Self> {
+        let physical = store.canonicalize()?;
+        let attr = |name: &str| {
+            let mut value = [0; 64];
+            let len = rustix::fs::lgetxattr(&physical, name, &mut value).ok()?;
+            String::from_utf8(value[..len].to_vec()).ok()
+        };
+        let build = attr(BUILD_MARKER).and_then(|name| {
+            let digest = name.strip_prefix(BUILD)?;
+            (digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| physical.parent().map(|parent| parent.join(&name)))?
+        });
+        let identity = attr(BUILD_ID).and_then(|id| {
+            let (dev, ino) = id.split_once(':')?;
+            Some((dev.parse().ok()?, ino.parse().ok()?))
+        });
+        Ok(Left {
+            store: store.to_owned(),
+            physical,
+            build,
+            identity,
+        })
     }
-    Some(physical.parent()?.join(name))
+
+    /// Both directories as a process may name them, through `/tmp` and
+    /// canonically: what recovery looks for and the error tells to check.
+    fn paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![self.store.clone(), self.physical.clone()];
+        if let Some(build) = &self.build {
+            paths.push(build.clone());
+            if let (Some(tmp), Some(name)) = (self.store.parent(), build.file_name()) {
+                paths.push(tmp.join(name));
+            }
+        }
+        paths
+    }
+
+    /// The error when [stale] could not prove the directories safe to
+    /// remove. It names the build directory only when this build recorded
+    /// creating it.
+    fn refusal(&self) -> String {
+        let paths: Vec<String> = self
+            .paths()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let mut checks = Vec::new();
+        if let Some(group) = fs::read_to_string(self.physical.join(BUILDER))
+            .ok()
+            .and_then(|text| text.trim_end().parse::<u32>().ok())
+        {
+            checks.push(format!("`pgrep -lg {group}`"));
+        }
+        checks.push(format!("`pgrep -lf '{}'`", paths.join("|")));
+        let mut removed = vec![self.physical.display().to_string()];
+        if let (Some(build), Some(_)) = (&self.build, self.identity) {
+            removed.push(build.display().to_string());
+        }
+        let removed = removed.join(" ");
+        format!(
+            "{} was left by a build that did not finish, and its builder may still run. Make \
+             sure none of its processes do ({} list none), then remove what it left: \
+             `chmod -R u+w {removed}; rm -rf {removed}`",
+            self.store.display(),
+            checks.join(" and "),
+        )
+    }
+}
+
+/// Remove the build directory `build` that a build left, only if it is
+/// still the directory that build created, with identity `id`, this user's
+/// and private. Anything else there stays, and so then blocks the next
+/// build as one that already exists. The directory is first moved to a new
+/// name, and removed only once what moved proves to be it.
+fn remove_created(build: &Path, id: Identity, uid: u32) -> Result<(), BuildError> {
+    use rustix::fs::{AtFlags, Mode, RenameFlags, fstat, openat, renameat_with, statat};
+    use rustix::io::Errno;
+    let (Some(tmp), Some(name)) = (build.parent(), build.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(Invalid(format!("build directory {}", build.display())));
+    };
+    let parent = trusted_parent(tmp)?;
+    let stat = match openat(&parent, name, DIRECTORY, Mode::empty()) {
+        Ok(dir) => fstat(&dir).map_err(io::Error::from)?,
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
+        Err(e) => return Err(io::Error::from(e).into()),
+    };
+    if identity(&stat) != id || stat.st_uid != uid || stat.st_mode as u32 & 0o077 != 0 {
+        return Ok(());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let moved = format!("{name}.removing-{}-{nanos}", std::process::id());
+    renameat_with(
+        &parent,
+        name,
+        &parent,
+        moved.as_str(),
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(io::Error::from)?;
+    let now =
+        statat(&parent, moved.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+    if identity(&now) != id {
+        let _ = renameat_with(
+            &parent,
+            moved.as_str(),
+            &parent,
+            name,
+            RenameFlags::NOREPLACE,
+        );
+        return Err(Invalid(format!(
+            "{} changed while it was being removed",
+            build.display()
+        )));
+    }
+    remove_tree(&tmp.join(moved))?;
+    Ok(())
 }
 
 /// Open a directory without following a link at its path.
@@ -511,10 +657,9 @@ fn alive(physical: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-/// Whether the private store directory `physical`, which the caller has
-/// locked and found left by a build that did not finish, can be removed
-/// with its build directory `build`: no process of that build can still
-/// run, and both are this user's and private. The executor that held the
+/// Whether the private store directory `left`, which the caller has locked
+/// and found left by a build that did not finish, can be removed with the
+/// build directory it created: no process of that build can still run. The executor that held the
 /// lock is gone, but nothing stopped its builder, which could still write
 /// to the same paths in a new build. It cannot run if the build never got
 /// to start it, as [ALIVE] is missing in a directory of the current
@@ -525,8 +670,8 @@ fn alive(physical: &Path) -> io::Result<fs::File> {
 /// the crate's README. To catch the common case of such a daemon, no
 /// process of this user may mention either directory in its arguments.
 /// Anything inconclusive leaves both in place.
-fn stale(store: &Path, physical: &Path, build: &Path, uid: u32) -> Result<bool, BuildError> {
-    use rustix::fs::{AtFlags, FileType, Mode, fstat, openat, statat};
+fn stale(left: &Left, uid: u32) -> Result<bool, BuildError> {
+    let physical = &left.physical;
     let mut version = [0; 8];
     match rustix::fs::lgetxattr(physical, MARKER, &mut version) {
         Ok(len) if version[..len] == *VERSION => (),
@@ -565,31 +710,7 @@ fn stale(store: &Path, physical: &Path, build: &Path, uid: u32) -> Result<bool, 
         }
         _ => return Ok(false),
     }
-    // A process may name either directory through /tmp or canonically.
-    let mut spellings = vec![store.to_owned(), physical.to_owned(), build.to_owned()];
-    if let (Some(parent), Some(name)) = (store.parent(), build.file_name()) {
-        spellings.push(parent.join(name));
-    }
-    let spellings: Vec<&Path> = spellings.iter().map(PathBuf::as_path).collect();
-    if mentioned(&spellings, uid)? {
-        return Ok(false);
-    }
-    let name = build
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| Invalid("build directory name".into()))?;
-    let parent = trusted_parent(build.parent().unwrap_or(Path::new("/")))?;
-    match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(rustix::io::Errno::NOENT) => return Ok(true),
-        Err(e) => return Err(io::Error::from(e).into()),
-        Ok(found) if FileType::from_raw_mode(found.st_mode as _) != FileType::Directory => {
-            return Ok(false);
-        }
-        Ok(_) => (),
-    }
-    let dir = openat(&parent, name, DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
-    let stat = fstat(&dir).map_err(io::Error::from)?;
-    Ok(stat.st_uid == uid && stat.st_mode as u32 & 0o077 == 0)
+    Ok(!mentioned(&left.paths(), uid)?)
 }
 
 /// Whether signal 0 to a process group showed it empty. Only `ESRCH` does:
@@ -602,7 +723,7 @@ fn group_gone(signalled: rustix::io::Result<()>) -> bool {
 /// Whether a process of `uid` mentions one of `paths` in its arguments,
 /// as a daemon a builder started usually does. `pgrep` failing counts as
 /// a match.
-fn mentioned(paths: &[&Path], uid: u32) -> io::Result<bool> {
+fn mentioned(paths: &[PathBuf], uid: u32) -> io::Result<bool> {
     let mut pattern = String::new();
     for path in paths {
         let text = path
@@ -628,35 +749,6 @@ fn mentioned(paths: &[&Path], uid: u32) -> io::Result<bool> {
     Ok(status.code() != Some(1))
 }
 
-/// The error for a private store directory a build left behind that
-/// [stale] could not prove safe to remove.
-fn left_behind(store: &Path, physical: &Path, build: Option<&Path>) -> String {
-    let group = fs::read_to_string(physical.join(BUILDER))
-        .ok()
-        .and_then(|text| text.trim_end().parse::<u32>().ok());
-    let running = match group {
-        Some(group) => format!("`pgrep -lg {group}` and `pgrep -lf {}`", store.display()),
-        None => format!("`pgrep -lf {}`", store.display()),
-    };
-    let physical = physical.display();
-    match build {
-        Some(build) => format!(
-            "{} was left by a build that did not finish, and its builder may still run. \
-             Make sure none of its processes do ({running} list none), then remove it and \
-             its build directory: `chmod -R u+w {physical} {build}; rm -rf {physical} {build}`",
-            store.display(),
-            build = build.display(),
-        ),
-        None => format!(
-            "{} was left by a build that did not finish, and does not name its build \
-             directory, /private/tmp/{BUILD}<digest>. Make sure none of its processes still \
-             run ({running} list none), then remove it and that build directory: \
-             `chmod -R u+w {physical}; rm -rf {physical}`",
-            store.display(),
-        ),
-    }
-}
-
 /// Create `name` in `parent` as a new directory of `uid`, mode 0700, and
 /// never adopt one that is already there. The builder and the cleanup use
 /// its path, so check through descriptors that nobody else can replace it:
@@ -664,8 +756,8 @@ fn left_behind(store: &Path, physical: &Path, build: Option<&Path>) -> String {
 /// that is sticky, as `/private/tmp` is, so only `uid` and root can rename
 /// or remove entries `uid` owns there, and the new directory must be `uid`'s
 /// with no access for anyone else. Nothing below it can then be swapped
-/// either.
-fn create_private(parent: &Path, name: &str, uid: u32) -> Result<(), BuildError> {
+/// either. Returns its identity.
+fn create_private(parent: &Path, name: &str, uid: u32) -> Result<Identity, BuildError> {
     use rustix::fs::{AtFlags, FileType, Mode, fstat, mkdirat, openat, statat};
     let path = parent.join(name);
     let dir = trusted_parent(parent)?;
@@ -700,7 +792,7 @@ fn create_private(parent: &Path, name: &str, uid: u32) -> Result<(), BuildError>
                     path.display()
                 )));
             }
-            Ok(())
+            Ok(identity(&stat))
         });
     if checked.is_err() {
         // Remove what this call made, so that it does not block the next
