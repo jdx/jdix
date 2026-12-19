@@ -205,13 +205,18 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     } else {
         command.arg("--rcfile").arg(&rcfile);
     }
-    exec(command, bash.as_os_str())
+    let failed = exec(command, bash.as_os_str());
+    // Bash never started, so nothing else removes the file.
+    let _ = std::fs::remove_file(&rcfile);
+    failed
 }
 
-/// `exec -- 'word'...`, each word single-quoted byte for byte.
+/// `\exec -- 'word'...`, each word single-quoted byte for byte. The line
+/// before it turns on POSIX mode, where the special builtin `exec` comes
+/// before any function of that name, and the backslash stops an alias.
 fn exec_line(words: &[OsString]) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
-    let mut line = b"exec --".to_vec();
+    let mut line = b"POSIXLY_CORRECT=1\n\\exec --".to_vec();
     for word in words {
         line.extend_from_slice(b" '");
         for &byte in word.as_bytes() {
@@ -318,7 +323,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rc = dir.path().join("rc.sh");
         let mut text =
-            b"set -- hijacked; jdix_command=(false); exec() { echo hijacked; }; unset -f exec\n"
+            b"set -- hijacked; jdix_command=(false); shopt -s expand_aliases\n\
+              exec() { echo hijacked; }; builtin() { echo hijacked; }; command() { echo hijacked; }\n\
+              alias exec='echo hijacked'\n"
                 .to_vec();
         text.extend(exec_line(&[
             OsString::from("printf"),
