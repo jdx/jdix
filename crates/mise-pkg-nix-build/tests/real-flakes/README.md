@@ -268,9 +268,13 @@ python3 -I $tool/nixpkgs.py "$data" "$bin" report --results wide --baseline base
 `prepare` needs the network once, to download nixpkgs unless its NAR is
 already in `nars/`. Everything after it is offline. Rows are appended to
 `nixpkgs/<results>/rows.jsonl` as attributes finish, so an interrupted run
-resumes. Only failures keep their logs, under
-`nixpkgs/<results>/<system>/<attr>/`. With 32 jobs the fixed sample takes
-about five minutes and the wide one under an hour on a 32-core machine.
+resumes. A results directory belongs to the binary and sample that started
+it and to one run at a time: `run` refuses another binary or sample, so
+after a rebuild pass a new `--results` name and compare with `--baseline`.
+On resume, rows from an older verdict rule and mismatches without a
+closure diff are evaluated again. Only failures keep their logs, under
+`nixpkgs/<results>/<system>/<attr>/`. With 32 jobs on a 32-core machine the
+fixed sample takes about five minutes and the wide one one to two hours.
 
 The report counts verdicts per set. **Native coverage** is matches over the
 attributes Nix evaluates. It then groups native-only failures, attributes

@@ -15,11 +15,13 @@ store and native `eval` subcommand.
 
 Results go to DATA/nixpkgs/<results>/rows.jsonl, one JSON object per line,
 appended as attributes finish, so an interrupted run resumes where it stopped.
+A results directory belongs to one binary and sample, and to one run at a time.
 """
 
 import argparse
 import collections
 import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
@@ -44,6 +46,10 @@ LAST_MODIFIED = 1797314405
 PID = "nixpkgs"
 SEED = "mise-pkg-nixpkgs-sweep-2026-12-18"
 TIMEOUT = 600
+# The verdict rule. A row from another rule is evaluated again on resume, and
+# the newer row replaces it: load_rows keeps the last row for each key.
+# 2: a match also needs the same selected output name and path.
+RULE = 2
 # Sample sizes.
 RANDOM_TOP_LEVEL = 3000
 RANDOM_PYTHON = 500
@@ -281,7 +287,8 @@ def evaluate(data, binary, nixes, results, system, kind, attr):
     nix, dirs = nixes[system]
     n = native(data, binary, system, attr, out)
     x = official(nix, dirs, data, system, attr, out)
-    row = {"system": system, "set": kind, "attr": attr, "native": n, "nix": x, "verdict": verdict(n, x)}
+    row = {"system": system, "set": kind, "attr": attr, "native": n, "nix": x, "verdict": verdict(n, x),
+           "rule": RULE}
     if row["verdict"] == "mismatch":
         document = show_official(nix, dirs, data, x["drv_path"], out)
         if document is not None and (out / "native.json").exists():
@@ -295,15 +302,51 @@ def evaluate(data, binary, nixes, results, system, kind, attr):
     return row
 
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def claim(results, binary, sample):
+    """Take the results directory for this run. Fails if another run holds
+    it, or if its rows came from a different binary or sample: resuming
+    would then keep verdicts this binary never produced. The returned lock
+    lasts as long as the file stays open."""
+    lock = open(results / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"{results} is in use by another run")
+    inputs = {"binary": sha256_file(binary), "sample": sample.name, "sample_sha256": sha256_file(sample)}
+    meta = results / "inputs.json"
+    if meta.exists():
+        if json.loads(meta.read_text()) != inputs:
+            sys.exit(f"{results} holds rows from another binary or sample; pass a new --results name")
+    else:
+        meta.write_text(json.dumps(inputs, indent=2) + "\n")
+    return lock
+
+
+def settled(row):
+    # A mismatch whose closure diff failed (a timeout, say) runs again.
+    return row.get("rule") == RULE and not (row["verdict"] == "mismatch" and "diff" not in row)
+
+
 def run_sweep(data, binary, args):
     results = data / PID / args.results
     results.mkdir(parents=True, exist_ok=True)
+    sample = data / PID / args.sample
+    lock = claim(results, binary, sample)  # noqa: F841 (held until return)
     rows_file = results / "rows.jsonl"
     done = set()
     for row in read_rows(rows_file, repair=True):
-        done.add((row["system"], row["attr"]))
+        if settled(row):
+            done.add((row["system"], row["attr"]))
     todo = []
-    for line in (data / PID / args.sample).read_text().splitlines():
+    for line in sample.read_text().splitlines():
         system, kind, attr = line.split("\t")
         if (system, attr) in done or (args.only_set and kind not in args.only_set):
             continue
@@ -380,6 +423,10 @@ def report(data, args):
     results = data / PID / args.results
     rows = load_rows(results)
     baseline = load_rows(data / PID / args.baseline) if args.baseline else None
+    unsettled = sum(not settled(r) for r in rows.values())
+    if unsettled:
+        print(f"{unsettled} rows predate the current rule or lack a mismatch diff; "
+              f"`run` evaluates them again.\n")
     sets = sorted({(r["system"], r["set"]) for r in rows.values()}, key=lambda s: (s[0] != "x86_64-linux", s[1]))
     verdicts = ["match", "mismatch", "native-error", "nix-error", "both-error"]
     print("| system | set | attrs | " + " | ".join(verdicts) + " | native coverage |")
