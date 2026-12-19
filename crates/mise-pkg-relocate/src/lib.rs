@@ -88,6 +88,11 @@ pub struct Report {
     pub macho_files_signed: usize,
     pub archives_changed: usize,
     pub links_changed: usize,
+    /// Files whose bytes relocation left unchanged, created as clones of
+    /// their input so that both share storage: FICLONE on Linux, and on
+    /// macOS the system copy, which clones on APFS. Zero where the
+    /// filesystem has no clones, which then gets ordinary copies.
+    pub cloned_files: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.
     /// Nix ignores such text when it scans for references, so these are

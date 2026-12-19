@@ -63,6 +63,10 @@ pub struct CopyState {
     pending: Vec<std::path::PathBuf>,
     #[cfg(target_os = "macos")]
     pub(super) scratch: bool,
+    // Set once the filesystem refuses to clone, so unchanged files are not
+    // compared against their input again.
+    #[cfg(target_os = "linux")]
+    no_clone: bool,
 }
 
 impl CopyState {
@@ -94,8 +98,17 @@ impl CopyState {
             // Signing rewrites the file. [seal] removes write access once the
             // entire relocation has been checked.
             let mode = if executable { 0o755 } else { 0o644 };
-            let mut file = File::create_new(output)?;
-            file.write_all(&data)?;
+            let cloned = match sign {
+                false => self.clone_unchanged(input, output, &data)?,
+                true => None,
+            };
+            let (mut file, filled) = match cloned {
+                Some(created) => created,
+                None => (File::create_new(output)?, false),
+            };
+            if !filled {
+                file.write_all(&data)?;
+            }
             file.set_permissions(Permissions::from_mode(mode))?;
             #[cfg(target_os = "linux")]
             self.writes.sync(file)?;
@@ -116,6 +129,71 @@ impl CopyState {
             }
         }
         Ok(Copied::file(executable, &data))
+    }
+
+    /// Share the input's blocks when relocation left a file's bytes as they
+    /// were: FICLONE on Linux (btrfs, XFS and others with reflinks) and
+    /// clonefile on macOS (APFS). The output is a new inode with its own
+    /// mode, so a later change to either file never reaches the other.
+    /// Returns the created output and whether it already holds `data`, or
+    /// None to write it. Without clone support this costs one failed call.
+    #[cfg(target_os = "linux")]
+    fn clone_unchanged(
+        &mut self,
+        input: &Path,
+        output: &Path,
+        data: &[u8],
+    ) -> io::Result<Option<(File, bool)>> {
+        use rustix::io::Errno;
+        if self.no_clone || !same_contents(input, data)? {
+            return Ok(None);
+        }
+        let file = File::create_new(output)?;
+        match rustix::fs::ioctl_ficlone(&file, File::open(input)?) {
+            Ok(()) => {
+                self.report.cloned_files += 1;
+                return Ok(Some((file, true)));
+            }
+            // No reflinks here, or the input is on another filesystem.
+            Err(Errno::OPNOTSUPP | Errno::XDEV | Errno::NOTTY | Errno::NOSYS) => {
+                self.no_clone = true;
+            }
+            // This file only, such as one the filesystem cannot share.
+            Err(Errno::INVAL | Errno::PERM | Errno::ACCESS | Errno::TXTBSY) => {}
+            Err(e) => return Err(e.into()),
+        }
+        // A refused clone leaves the new file empty. Write it in full.
+        if file.metadata()?.len() != 0 {
+            file.set_len(0)?;
+        }
+        Ok(Some((file, false)))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_unchanged(
+        &mut self,
+        input: &Path,
+        output: &Path,
+        data: &[u8],
+    ) -> io::Result<Option<(File, bool)>> {
+        if !same_contents(input, data)? {
+            return Ok(None);
+        }
+        // std::fs::copy tries fclonefileat first and copies otherwise. Either
+        // way the output holds the input's bytes. It would replace an
+        // existing file, which a fresh relocation tree never has.
+        if output.symlink_metadata().is_ok() {
+            return Err(io::Error::from(ErrorKind::AlreadyExists));
+        }
+        fs::copy(input, output)?;
+        // The clone keeps the input's read-only mode. Changing the mode and
+        // syncing need no write access.
+        let file = File::open(output)?;
+        if file.metadata()?.len() != data.len() as u64 {
+            return Err(invalid("file size changed during relocation"));
+        }
+        self.report.cloned_files += 1;
+        Ok(Some((file, true)))
     }
 
     /// Rename the store directory in a file too large to read whole. Refuse
@@ -603,6 +681,24 @@ pub(super) fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Whether the input still holds exactly these bytes, read in chunks.
+fn same_contents(path: &Path, data: &[u8]) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() != data.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = vec![0; CHUNK.min(data.len().max(1))];
+    let mut rest = data;
+    while !rest.is_empty() {
+        let read = fill(&mut file, &mut buffer[..CHUNK.min(rest.len())])?;
+        if read == 0 || buffer[..read] != rest[..read] {
+            return Ok(false);
+        }
+        rest = &rest[read..];
+    }
+    Ok(fill(&mut file, &mut buffer[..1])? == 0)
+}
+
 // Renaming the store directory decides each reference within its first
 // SHORTEST_REFERENCE bytes and changes only the directory, so chunks that
 // overlap by one byte less see every reference. A reference that reaches the
@@ -943,4 +1039,24 @@ fn rejects_damage_in_full_and_partial_signature_batches() {
         full.queue_check(&signed).unwrap();
     }
     assert!(full.queue_check(&signed).is_err());
+}
+
+#[test]
+fn compares_inputs_across_chunks_and_lengths() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("file");
+    let data: Vec<u8> = (0..CHUNK * 2 + 3).map(|i| (i % 253) as u8).collect();
+    fs::write(&path, &data)?;
+    assert!(same_contents(&path, &data)?);
+    assert!(!same_contents(&path, &data[..data.len() - 1])?);
+    let mut changed = data.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(!same_contents(&path, &changed)?);
+    changed = data.clone();
+    changed[CHUNK] ^= 1;
+    assert!(!same_contents(&path, &changed)?);
+    fs::write(&path, b"")?;
+    assert!(same_contents(&path, b"")?);
+    assert!(!same_contents(&path, b"x")?);
+    Ok(())
 }
