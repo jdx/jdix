@@ -183,7 +183,18 @@ fn links_outside_the_group_keep_the_original_directories() {
         env
     );
     assert!(!root.join("overlay").exists());
-    assert!(!root.join("overlay.partial").exists());
+    assert!(!root.join(".pkg-config-overlay.partial").exists());
+    // A trailing separator names the same directory.
+    fs::remove_file(pc_secret(&root)).unwrap();
+    let dest = format!("{}/overlay/", root.display());
+    let overlay = pkg_config_overlay(&env, Path::new(&dest)).unwrap();
+    assert_eq!(overlay.pkg_config_dirs.len(), 1);
+    assert!(root.join("overlay/ok.pc").exists());
+    fs::set_permissions(root.join("overlay"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn pc_secret(root: &Path) -> std::path::PathBuf {
+    root.join("out/lib/pkgconfig/secret.pc")
 }
 
 #[test]
@@ -202,7 +213,7 @@ fn a_link_loop_keeps_the_original_directories() {
         env
     );
     assert!(!root.join("overlay").exists());
-    assert!(!root.join("overlay.partial").exists());
+    assert!(!root.join(".pkg-config-overlay.partial").exists());
 }
 
 #[test]

@@ -16,6 +16,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+/// The directory beside the overlay that holds it until every file is copied.
+pub const PARTIAL: &str = ".pkg-config-overlay.partial";
 /// The largest `.pc` file the overlay copies.
 const MAX_PC_FILE: u64 = 1 << 20;
 /// The longest expanded variable or field. A longer one counts as undefined.
@@ -57,15 +59,18 @@ const MAX_VARS: usize = 1 << 20;
 /// whose path contains `$`, a backslash or a control character, which no
 /// pkg-config implementation reads back the same. The overlay never copies
 /// content from outside the group's pkg-config directories. Files are
-/// written to `dest` with `.partial` appended, which must not exist either,
-/// and moved to `dest` once all are copied, so `dest` only ever holds a
+/// written to [PARTIAL] beside `dest`, which must not exist either, and
+/// moved to `dest` once all are copied, so `dest` only ever holds a
 /// complete overlay. The partial directory is removed on error or fallback.
 pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<PackageEnvironment> {
     let dirs = crate::directories(std::slice::from_ref(env), |p| &p.pkg_config_dirs)?;
     if !dest.is_absolute() {
         return Err(invalid(dest, "expected an absolute overlay directory"));
     }
-    if dest.file_name().is_some_and(|name| name == "pkgconfig") {
+    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
+        return Err(invalid(dest, "expected an overlay directory with a name"));
+    };
+    if name == "pkgconfig" {
         return Err(invalid(dest, "an overlay directory named pkgconfig"));
     }
     let allowed = dirs
@@ -74,9 +79,7 @@ pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<P
         .collect::<io::Result<Vec<_>>>()?;
     // Files are written next to dest and moved into place only when all
     // are copied, so dest never holds a partial overlay.
-    let mut partial = dest.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
+    let partial = parent.join(PARTIAL);
     if fs::symlink_metadata(dest).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
