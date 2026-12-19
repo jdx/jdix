@@ -558,8 +558,17 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None):
     summary["fixed_outputs"] = len(fods)
     if fods:
         wanted = [d + "^*" for d in sorted(fods)]
-        offline.timed(dirs, project, ["build", "--dry-run", *wanted], out / f"{label}.fdry.out",
-                      out / f"{label}.fdry.err", 600)
+        rc, *_ = offline.timed(dirs, project, ["build", "--dry-run", *wanted], out / f"{label}.fdry.out",
+                               out / f"{label}.fdry.err", 600)
+        if rc:
+            # Without the whole prerequisite list, the networked fetch step
+            # could build a regular derivation: only fixed-output builders
+            # may get the network.
+            summary["deps_exit"] = rc
+            summary["error"] = ("listing fixed-output prerequisites offline failed: "
+                                + tail(out / f"{label}.fdry.err", 1500))
+            summary["fod_outputs"] = sorted(fod_outputs)
+            return summary
         deps, _ = dry_run(tail(out / f"{label}.fdry.err", 10 ** 7))
         deps = sorted(set(deps) - fods)
         if deps:
@@ -896,6 +905,7 @@ def native_selection(ctx, selection, row, work_root):
             # same mirror, in this run's own directories.
             (work / "ifd").mkdir(mode=0o700)
             env["REAL_FLAKES_IFD"] = str(work / "ifd")
+        if selection.kind == "shell":
             env["REAL_FLAKES_SMOKE"] = selection.smoke_script()
         trace = out / f"{mode}.strace"
         if mode == "offline" and linux_audit:
@@ -940,11 +950,13 @@ def native_selection(ctx, selection, row, work_root):
 
 def comparison_id(selection, row, side):
     """What a realization on `side` was realized from: the selection as
-    listed (its smoke command included) and the comparison's derivations.
+    listed (its smoke command included), the program a smoke check runs,
+    and the comparison's derivations.
     Recorded in each realization row; a row whose identity differs from the
     current comparison's is superseded, so resume redoes it and the report
     ignores it. Nix realizes from its own evaluation alone."""
     basis = {"selection": [selection.kind, selection.fragment, selection.smoke],
+             "program": [row["nix"].get("program"), row.get("mainProgram")],
              "nix": [row["nix"].get("status"), row["nix"].get("drv_path")]}
     if side == "native":
         basis["native"] = [row.get("verdict"), row["native"].get("drv_path")]
@@ -1734,10 +1746,12 @@ def rerun_section(ctx, ids):
             "See README.md, \"Scoreboard\". Official Nix evaluates the Darwin outputs on Linux x86-64:", "",
             "```sh", 'bin=$(bash $tool/prepare.sh "$data")',
             f"{run} enumerate {flags} --jobs 8", f"{run} compare {flags} --jobs 8", "```", "",
-            "Then copy `cohort.tsv`, `git/`, `nars/` and `scoreboard-aarch64-darwin/` from the data "
-            "directory to the Mac, and there:", "",
-            "```sh", f"{run} compare --recorded-nix {flags} --jobs 1",
-            f"{run} native {flags} --jobs 1", f"{run} check {flags}",
+            "Then copy `cohort.tsv`, `git/` (keeping its symbolic links), `nars/`, `fetch/` and "
+            "`scoreboard-aarch64-darwin/` from the data directory to the Mac, and there build the tool "
+            "and run:", "",
+            "```sh", 'bin=$(bash $tool/build.sh)',
+            f"{run} compare --recorded-nix {flags} --jobs 1",
+            f"{run} native --redo {flags} --jobs 1", f"{run} check {flags}",
             f"{run} report {flags} --revision $(git rev-parse --short HEAD) \\",
             "  --title 'Real-project scoreboard: aarch64-darwin subset' --output $tool/SCOREBOARD-darwin.md",
             "```", ""]

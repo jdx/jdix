@@ -273,8 +273,10 @@ network and with its own sandbox off. For aarch64-darwin, run
 `enumerate` and `compare` with `--system aarch64-darwin` on Linux (Nix
 evaluates the Darwin outputs there and builds nothing, so compare fetches
 as `--fetch` does instead of importing from derivations). Then copy
-`cohort.tsv`, `git/`, `nars/` and `scoreboard-aarch64-darwin/` to the Mac
-and run `compare --recorded-nix`, `native`, `check` and `report --title
+`cohort.tsv`, `git/` (keeping its symbolic links), `nars/`, `fetch/` and
+`scoreboard-aarch64-darwin/` to the Mac, build the tool there with
+`build.sh`, and run `compare --recorded-nix`, `native --redo`, `check` and
+`report --title
 "Real-project scoreboard: aarch64-darwin subset" --output
 SCOREBOARD-darwin.md` there with `--system aarch64-darwin` and the same
 `--only` ids. Shells use `develop` there, which stages from the cache only,
