@@ -263,13 +263,19 @@ fn unchanged(prefix: &Path, entries: &[u8]) -> bool {
     }
     let chunk = entries.len().div_ceil(threads);
     std::thread::scope(|scope| {
+        // A chunk no thread could be made for is checked here.
         let checks: Vec<_> = entries
             .chunks(chunk)
-            .map(|entries| scope.spawn(move || check(entries)))
+            .map(|entries| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || check(entries))
+                    .map_err(|_| check(entries))
+            })
             .collect();
-        checks
-            .into_iter()
-            .all(|check| check.join().unwrap_or(false))
+        checks.into_iter().all(|check| match check {
+            Ok(thread) => thread.join().unwrap_or(false),
+            Err(checked) => checked,
+        })
     })
 }
 
