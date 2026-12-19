@@ -469,10 +469,20 @@ impl Observation<'_> {
         }
         let mut roots = inventory.roots.to_vec();
         self.registry.check_roots(|path, kind| {
-            let object = graph
-                .get(path)
-                .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
-                .object;
+            let Some(decision) = graph.get(path) else {
+                // A local output the inventory leaves out, as its record is
+                // stale or names an entry that is, is kept with what it
+                // names below whatever roots it. Only a root naming nothing
+                // in the store is missing.
+                let unlisted = path
+                    .strip_prefix(metadata::PREFIX)
+                    .is_some_and(|name| local.iter().any(|(entry, _)| entry.as_str() == name));
+                if unlisted {
+                    return Ok(None);
+                }
+                return Err(invalid(Error::Missing(path.to_owned())));
+            };
+            let object = decision.object;
             roots.push(Root {
                 kind,
                 store_path: &object.store_path,

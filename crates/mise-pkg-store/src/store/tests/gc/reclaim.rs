@@ -453,6 +453,31 @@ fn a_local_output_without_a_sound_record_is_kept_and_never_stops_reclaim() -> io
 }
 
 #[test]
+fn a_rooted_local_output_without_a_sound_record_never_stops_reclaim() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    import_local(&store, LOCAL_DEP, "dep")?;
+    let leased = registry.local(LOCAL_UNUSED)?.unwrap();
+    let lease = registry.lease(&leased)?;
+    // The leased entry is replaced, the same bytes at a new inode, so its
+    // record no longer describes it.
+    let replaced = store.join(name_of(LOCAL_UNUSED));
+    fs::copy(&replaced, tmp.path().join("copy"))?;
+    fs::remove_file(&replaced)?;
+    fs::rename(tmp.path().join("copy"), &replaced)?;
+    // The leased one is kept, and reclaim still removes the unused one.
+    let mut now = 0;
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 1);
+    assert!(replaced.exists());
+    assert!(!store.join(name_of(LOCAL_DEP)).exists());
+    drop(lease);
+    Ok(())
+}
+
+#[test]
 fn an_interrupted_local_removal_recovers_after_a_reimport() -> io::Result<()> {
     for phase in ["staged", "prepared", "renamed", "unlinked", "purged"] {
         let tmp = tempfile::tempdir()?;
