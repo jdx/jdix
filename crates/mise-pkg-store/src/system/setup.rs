@@ -863,8 +863,14 @@ pub fn status_for(host: &Host) -> Status {
     let plan = match plan_for(Action::Setup, host) {
         Ok(plan) => plan,
         // A setup refusal, such as for FileVault, says nothing about a host
-        // where teardown left only the empty /nix mount point.
-        Err(_) if only_mount_point(host) => return Status::Absent,
+        // where teardown left only the empty /nix mount point. A Nix
+        // installation, whose evidence may lie outside /nix, is still
+        // refused.
+        Err(refusal)
+            if !matches!(refusal, Refusal::NixInstallation { .. }) && only_mount_point(host) =>
+        {
+            return Status::Absent;
+        }
         Err(refusal) => return Status::Refused(refusal),
     };
     // A daemon that runs as root must run only what root controls.
@@ -1604,6 +1610,7 @@ pub(super) fn add_volume(container: &str, encrypted: bool) -> String {
     };
     format!(
         "{add} && u=$({DISKUTIL} info -plist {VOLUME} | {PLUTIL} -extract VolumeUUID raw -) \
+         && {{ [ -z \"$(/usr/bin/tail -c 1 {FSTAB})\" ] || echo >> {FSTAB}; }} \
          && echo \"{VOLUME_RECORD}$u\" >> {FSTAB}"
     )
 }

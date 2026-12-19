@@ -1709,3 +1709,51 @@ fn the_unlock_command_retries_and_succeeds_only_when_unlocked() {
     // An inspection that never works fails, rather than passing as unlocked.
     assert_eq!(run(&["fail"]), (false, 0, String::new()));
 }
+
+#[test]
+fn a_nix_daemon_beside_an_empty_mount_point_is_still_refused() {
+    let root = tempfile::tempdir().unwrap();
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(root.path().join("nix"))
+        .unwrap();
+    let daemons = root.path().join("Library/LaunchDaemons");
+    fs::create_dir_all(&daemons).unwrap();
+    fs::write(daemons.join("org.nixos.nix-daemon.plist"), "").unwrap();
+    let host = mac(root.path(), clean_mac());
+    assert!(matches!(
+        status_for(&host),
+        Status::Refused(Refusal::NixInstallation { .. })
+    ));
+}
+
+/// The command that creates the volume, run by a real shell against
+/// stand-ins for diskutil and plutil and a copy of fstab.
+#[test]
+fn the_volume_record_goes_on_its_own_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display().to_string();
+    let stub = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    stub("diskutil", "exit 0");
+    stub("plutil", &format!("echo {VOLUME_UUID}"));
+    let fstab = dir.path().join("fstab");
+    // Someone left fstab without a final newline.
+    fs::write(&fstab, format!("{FSTAB_LINE}\nUUID=1 /other apfs rw")).unwrap();
+    let script = add_volume("disk3", false)
+        .replace("/usr/sbin/diskutil", &format!("'{d}/diskutil'"))
+        .replace("/usr/bin/plutil", &format!("'{d}/plutil'"))
+        .replace("/etc/fstab", &format!("'{d}/fstab'"));
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        fs::read_to_string(&fstab).unwrap(),
+        format!("{FSTAB_LINE}\nUUID=1 /other apfs rw\n{VOLUME_RECORD}{VOLUME_UUID}\n")
+    );
+}
