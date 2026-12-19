@@ -8,7 +8,12 @@ rewritten before comparing.
 
 The upstream side first builds the `sx` fixture and publishes it to a signed
 `file://` cache, which the jdix side trusts. The `np` cases fetch nixpkgs and
-cache.nixos.org, and run third-party code: run this on bamboo only, never in CI.
+cache.nixos.org.
+
+Upstream Nix and nixpkgs are third-party code. Run this suite only on `elm-e2e`
+(x86_64) or `dogwood-e2e` (aarch64): rented hosts off the home network with no
+credentials. Never on cedar, bamboo, a Mac host or in CI. Bring back only the
+report. jdx/ci-fleet's README, "Running third-party code", has the full policy.
 
 ```bash
 cargo build --release -p mise-pkg-nix-cli

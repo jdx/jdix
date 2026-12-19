@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Differential test: run the same commands with upstream Nix and with jdix,
 # each in its own container over identical /work fixtures, and compare
-# stdout, stderr and exit status. Third-party code runs: use bamboo only.
+# stdout, stderr and exit status. Third-party code runs: use elm-e2e or
+# dogwood-e2e only (see README.md).
 #
 #   run.sh <linux jdix binary> [case-name-regex]
 #
