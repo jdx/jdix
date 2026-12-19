@@ -43,6 +43,104 @@ The caller authenticates the mapping from a package to its store path. Cache
 signatures authenticate the objects. Keep the installation report local
 because its paths and digests describe the transformed files.
 
+### Opt-in system store
+
+Rootless relocation stays the default: it needs no root, daemon or `/nix`.
+A user who prefers speed can instead give mise-pkg a `/nix/store` of their
+own. Objects then install and run at their original store paths, with no
+relocation, no rewritten bytes and no re-signed Mach-O binaries. It is a
+single-user store with no daemon, and nothing selects it on its own. A
+caller opts in explicitly: package installs call
+`mise_pkg::nix::install_in_system_store` instead of `install`, which still
+refuses `/nix`, and `ClosurePlan` and the other build APIs take `/nix/store`
+as their store directory.
+
+- `mise_pkg::nix::install_in_system_store` installs a catalog output and its
+  closure verbatim, verified against the signed NAR hashes.
+- A `ClosurePlan` whose store is `/nix/store` publishes the outputs it builds
+  or fetches there too, checked against the NAR hash of the audited output.
+  `ClosurePlan::execute_in_system_store_trusted` and
+  `LocalPackage::in_system_store` report the closure in place instead of
+  relocating it. On macOS, `DevShellPlan::run_in_system_store_trusted` runs a
+  dev shell over its inputs in place. Linux dev shells already see their
+  inputs at their original paths. macOS builds still run in a relocated
+  copy of their inputs under Seatbelt, and their outputs are restored to
+  their original paths before publication.
+- Links, leases and GC planning use the same registry as in a private store.
+  Offline reclaim authenticates every store entry from its recorded signed
+  narinfo, so it stops, deleting nothing, once the store holds an entry
+  without one, such as a local build output. `Registry::install` does not
+  install into the system store yet.
+
+`mise_pkg_store::system::SystemStore::open` accepts `/nix/store` only if
+mise-pkg set it up for the current user: a real directory owned by the user
+with mode 0700, under a `/nix` that only root or the user can change, next
+to the `/nix/.mise-pkg-store` marker that names the user. It refuses any sign
+of a Nix installation, such as `/nix/var/nix/db`, a daemon socket or a
+`nix-daemon` launchd or systemd service. Every installer in mise-pkg-store
+and mise-pkg-nix-build runs this check before writing to a store under
+`/nix`, so mise-pkg never writes into or takes over a store that Nix manages.
+
+Setup needs root once. `mise_pkg_store::system::plan(Action::Setup)` and
+`plan(Action::Teardown)` only inspect the host and return an ordered list of
+steps. Each step is one root command, a program with literal arguments and
+optional standard input and no shell, plus a check of whether it is already
+done. Show the plan, ask the user, and only after they agree run it with
+`Plan::run(&mut Sudo)`. That runs each pending step as one `sudo`
+invocation, checks its result, and stops at the first failure. Running a
+plan again skips what is done, so an interrupted setup or teardown just
+needs another run. `system::status()` reports whether the store is healthy,
+absent, partly set up (after an interruption, before a needed reboot, or
+after a macOS update reset part of it), broken, or refused because `/nix`
+belongs to Nix or to someone else. The internal CLI does exactly that:
+
+```sh
+mise-pkg store system setup --dry-run   # prints the plan and changes nothing
+mise-pkg store system setup             # prints the plan, asks, then runs it with sudo
+mise-pkg store system status
+mise-pkg store system teardown          # deletes the store and reverses each step
+```
+
+Without a terminal to ask on, setup and teardown refuse unless given
+`--yes`.
+
+On Linux, setup creates `/nix` owned by root, the marker, and `/nix/store`
+owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
+
+1. adds `LABEL=mise-pkg-nix /nix apfs rw,nobrowse` to `/etc/fstab`, so the
+   volume mounts at `/nix` at boot and stays hidden from the Finder. This
+   entry comes first and goes last, so it attributes every other change to
+   mise-pkg;
+2. adds `nix` to `/etc/synthetic.conf` (see `man synthetic.conf`) and runs
+   `apfs.util -t` to create the `/nix` mount point. If macOS cannot create it
+   without a reboot, setup stops there and asks for one, and running it
+   again afterwards finishes;
+3. adds the case-sensitive APFS volume `mise-pkg-nix` to the boot volume's
+   container, mounts it at `/nix`, and enables ownership on it;
+4. turns off Spotlight indexing with `mdutil -i off` and
+   `/nix/.metadata_never_index`;
+5. makes `/nix` root's, writes the marker and creates `/nix/store` for the
+   user.
+
+Teardown deletes only what that entry or the marker attributes to mise-pkg:
+the `mise-pkg-nix` volume, the `nix` line in `/etc/synthetic.conf` and then
+the fstab entry, leaving other entries alone. Setup writes a comment beside
+its fstab entry when it adds the `nix` line, and teardown removes that line
+only if the comment is there, so a `nix` line that was there before setup
+stays. The empty `/nix` mount point disappears at the next reboot.
+
+With FileVault on, or when `fdesetup isactive` gives no answer, setup will
+not create the volume: an unencrypted volume would sit outside FileVault's
+protection, and an encrypted one needs an unlock at every boot that
+mise-pkg does not install yet. A volume that setup created is still checked
+and repaired. Setup refuses a `mise-pkg-nix` volume that neither its fstab
+entry nor its marker attributes to it, rather than adopting it.
+
+Before each step, running a plan inspects the host and plans again. It stops
+without running anything more if an earlier step was undone or the step's
+command is no longer the one shown, as when someone edited `/etc/fstab`
+since. Run the command again to review the new plan.
+
 To derive just the cache metadata key for an output, use `narinfo_path`.
 
 ```rust

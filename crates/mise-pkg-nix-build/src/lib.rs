@@ -85,6 +85,7 @@ pub use sources::ShallowGitSources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{
     CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, FixedOutputNars, LocalBuild, Origin,
+    SystemReport,
 };
 #[cfg(target_os = "linux")]
 pub use closure::{
