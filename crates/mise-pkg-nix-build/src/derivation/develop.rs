@@ -491,7 +491,9 @@ impl DevShellPlan {
     /// in the same private parent (see [mise_pkg_relocate::Check]), shows the
     /// directory unchanged since its relocation or last full check. Without
     /// one, every byte is read. Remove that file with the directory. A
-    /// mismatch is an error and leaves the directory as found.
+    /// mismatch is an error and leaves the directory as found. An empty
+    /// directory that no later run could verify, such as one carrying an
+    /// SELinux label, is refused as `Unsupported` before anything is written.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated
     /// to this exact input closure, outside the inputs, and short enough

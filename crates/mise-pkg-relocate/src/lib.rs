@@ -383,6 +383,16 @@ pub fn verify_relocated_trees_with(
     })
 }
 
+/// Check an empty `prefix`, before a durable relocation into it, for what
+/// would make every later [verify_relocated_trees] of it fail however
+/// unchanged it is: a mode other than 0700, extended attributes, or a host
+/// label (SELinux on Linux, provenance on macOS), which returns
+/// `Unsupported`. A relocation whose own files gain a label the prefix does
+/// not have is still refused, by the verification.
+pub fn check_reusable_prefix(prefix: &Path) -> io::Result<()> {
+    tree::check_host(prefix, &[])
+}
+
 /// Like [verify_relocated], reading each object from its own tree as for
 /// [relocate_trees]. Verifies a prefix that [relocate_trees] wrote.
 pub fn verify_relocated_trees(

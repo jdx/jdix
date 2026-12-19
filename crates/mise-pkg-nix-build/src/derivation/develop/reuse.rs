@@ -34,6 +34,9 @@ pub(super) fn reused_inputs(
     // times. So a manifest that cannot be removed, as in a parent
     // another user can write to, does not stop the relocation.
     forget_fingerprint(inputs);
+    // A prefix no later run could verify, such as one the host labels, is
+    // refused before anything is written, rather than after a first use.
+    mise_pkg_relocate::check_reusable_prefix(inputs)?;
     match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
         Ok(report) => {
             record_fingerprint(inputs, &report);

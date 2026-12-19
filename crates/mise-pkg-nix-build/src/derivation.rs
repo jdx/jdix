@@ -518,8 +518,10 @@ impl BuildPlan {
     /// Prepare a native, single-output plan from official v4 derivation JSON.
     /// The store must be an existing canonical private directory. Bind exactly
     /// the direct inputs, in any order. No builder runs during preparation.
-    /// Prefixes and staged paths must use ASCII letters, digits, slash, dot,
-    /// underscore, plus and hyphen to allow literal substitution in scripts.
+    /// Prefixes and staged paths must be canonical and use only letters and
+    /// digits in any script, common combining accents, slash, dot,
+    /// underscore, plus and hyphen, none of them special in shell text, to
+    /// allow literal substitution in scripts.
     pub fn from_json(
         json: &[u8],
         store: &Path,

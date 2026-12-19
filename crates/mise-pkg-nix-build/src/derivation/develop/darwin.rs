@@ -94,7 +94,9 @@ impl DevShellPlan {
     /// parent (see [mise_pkg_relocate::Check]), shows the directory unchanged
     /// since its relocation or last full check. Without one, as when that
     /// file is missing or the parent is not private, every byte is read.
-    /// Remove that file with the directory. Only the
+    /// Remove that file with the directory. An empty `inputs` that no later
+    /// run could verify, such as one carrying a provenance label, is refused
+    /// as `Unsupported` before anything is written. Only the
     /// command's build directory is created under `scratch` and removed.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated
