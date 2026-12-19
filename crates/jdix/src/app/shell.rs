@@ -162,17 +162,31 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
         devenv::quote(&captured.dir(&session.root).display().to_string())
     );
     script += &prompt(ctx, &session.applied.borrow());
+    let user_shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .filter(|shell| std::path::Path::new(shell).file_name() != Some(OsStr::new("bash")));
+    // A command, or a non-Bash login shell, runs from the file's last line,
+    // which nothing the environment or the shell hook sets can change.
+    let tail: Option<Vec<OsString>> = match (argv, enter.shell, user_shell) {
+        (Some(argv), _, _) if !argv.is_empty() => Some(argv),
+        // stdenv sets SHELL to its own Bash, so the user's comes from here.
+        (_, DevShell::User, Some(shell)) => Some(vec![shell]),
+        _ => None,
+    };
     let mut rcfile = tempfile::Builder::new()
         .prefix("jdix-develop-")
         .suffix(".sh")
         .tempfile()?;
-    // The file removes itself as soon as bash reads it, with or without -c.
+    // The file removes itself as soon as bash reads it.
     let remove = format!(
         "rm -f -- {}\n",
         devenv::quote(&rcfile.path().display().to_string())
     );
     std::io::Write::write_all(&mut rcfile, remove.as_bytes())?;
     std::io::Write::write_all(&mut rcfile, script.as_bytes())?;
+    if let Some(words) = &tail {
+        std::io::Write::write_all(&mut rcfile, &exec_line(words))?;
+    }
     let (_, rcfile) = rcfile.keep().map_err(|e| Error::from(e.error))?;
     let bash = captured.bash().unwrap_or_else(|| PathBuf::from("bash"));
     let mut command = Command::new(&bash);
@@ -184,27 +198,31 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
             .collect();
         command.env_clear().envs(kept);
     }
-    let user_shell = std::env::var_os("SHELL")
-        .filter(|shell| !shell.is_empty())
-        .filter(|shell| std::path::Path::new(shell).file_name() != Some(OsStr::new("bash")));
-    match (argv, enter.shell, user_shell) {
-        (Some(argv), _, _) if !argv.is_empty() => {
-            // Save the command first: the shell hook may run `set --`.
-            command.args(["--noprofile", "--norc", "-c"]);
-            command.arg("jdix_command=(\"$@\"); source \"$0\"; exec \"${jdix_command[@]}\"");
-            command.arg(&rcfile).args(&argv);
-        }
-        (_, DevShell::User, Some(shell)) => {
-            // stdenv sets SHELL to its own Bash, so keep the user's first.
-            command.args(["--noprofile", "--norc", "-c"]);
-            command.arg("jdix_shell=$1; source \"$0\"; exec \"$jdix_shell\"");
-            command.arg(&rcfile).arg(shell);
-        }
-        _ => {
-            command.arg("--rcfile").arg(&rcfile);
-        }
+    if tail.is_some() {
+        command.args(["--noprofile", "--norc"]).arg(&rcfile);
+    } else {
+        command.arg("--rcfile").arg(&rcfile);
     }
     exec(command, bash.as_os_str())
+}
+
+/// `exec -- 'word'...`, each word single-quoted byte for byte.
+fn exec_line(words: &[OsString]) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut line = b"exec --".to_vec();
+    for word in words {
+        line.extend_from_slice(b" '");
+        for &byte in word.as_bytes() {
+            if byte == b'\'' {
+                line.extend_from_slice(b"'\\''");
+            } else {
+                line.push(byte);
+            }
+        }
+        line.push(b'\'');
+    }
+    line.push(b'\n');
+    line
 }
 
 pub fn print_dev_env(ctx: &Context, cmd: PrintDevEnv) -> Result<()> {
@@ -287,4 +305,37 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
 /// fish single quoting: only `\` and `'` are special inside.
 fn fish_quote(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_exec_line_survives_what_the_environment_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join("rc.sh");
+        let mut text =
+            b"set -- hijacked; jdix_command=(false); exec() { echo hijacked; }; unset -f exec\n"
+                .to_vec();
+        text.extend(exec_line(&[
+            OsString::from("printf"),
+            OsString::from("%s|"),
+            OsString::from("it's"),
+            OsString::from("-n"),
+            OsString::from("$HOME `id`"),
+        ]));
+        std::fs::write(&rc, text).unwrap();
+        let out = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc"])
+            .arg(&rc)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "it's|-n|$HOME `id`|");
+    }
 }
