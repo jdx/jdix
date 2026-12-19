@@ -95,10 +95,17 @@ pub mod fuzzing {
     pub fn zsh_instructions(bytes: &[u8]) -> io::Result<Vec<std::ops::Range<usize>>> {
         binary::zsh::instructions(bytes)
     }
+
+    /// Sign a Mach-O image's plain ad hoc signatures again in place, as
+    /// relocation does after changing it. Returns false, with nothing
+    /// changed, for any other image.
+    pub fn adhoc_resign(bytes: &mut [u8]) -> bool {
+        binary::adhoc::resign(bytes)
+    }
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 15;
+pub const TRANSFORM_VERSION: u32 = 16;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -572,7 +579,16 @@ fn copy_all(
             return Err(invalid(format!("reserved name for {}", source.store_path)));
         }
         let target = output.join(name);
-        let tree_sha256 = tree::copy(input, &target, paths, &source.store_path, &mut state)
+        // An existing tree's files are compared on other threads. The first
+        // mismatch in walk order is the one reported, as when comparing each
+        // in turn, before any error the walk met later.
+        if state.existing.is_some() {
+            state.checks = Some(tree::Checks::new());
+        }
+        let copied = tree::copy(input, &target, paths, &source.store_path, &mut state);
+        let checked = state.checks.take().map_or(Ok(()), tree::Checks::finish);
+        let tree_sha256 = checked
+            .and(copied)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.report.objects.push(RelocatedObject {
             source: (*source).clone(),

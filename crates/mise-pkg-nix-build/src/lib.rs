@@ -103,7 +103,7 @@ pub use derivation::{
     StoreOutputs, StorePlan,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use derivation::{DevShellEnv, DevShellPlan};
+pub use derivation::{DataVariables, DevShellEnv, DevShellPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits};
 pub use mise_pkg_nix_eval::locked_inputs::{

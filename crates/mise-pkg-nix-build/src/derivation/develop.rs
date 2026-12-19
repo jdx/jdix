@@ -20,7 +20,7 @@ mod capture;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod reuse;
-pub use capture::DevShellEnv;
+pub use capture::{DataVariables, DevShellEnv};
 #[cfg(target_os = "linux")]
 mod libraries;
 #[cfg(target_os = "linux")]
