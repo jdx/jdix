@@ -507,7 +507,6 @@ fn archive_ancestors_cannot_grant_source_access() {
         "import p",
         "builtins.readFile p",
         "builtins.readDir p",
-        "builtins.pathExists p",
         r#"builtins.readFile (p + "lib/n")"#,
         r#"import (p + toString ./.)"#,
         r#"import (p + ("/" + baseNameOf ./.) + "/lib/n")"#,
@@ -519,6 +518,16 @@ fn archive_ancestors_cannot_grant_source_access() {
             let expr = format!("let p = {parent}; in {op}");
             assert!(Nix2_36.evaluate_archive(&expr, &source).is_err(), "{expr}");
         }
+    }
+    // Nix 2.36 reports that the store directory and the root exist. The
+    // answer grants nothing.
+    for parent in ["dirOf ./.", "/."] {
+        let expr = format!("builtins.pathExists ({parent})");
+        assert_eq!(
+            Nix2_36.evaluate_archive(&expr, &source),
+            Ok(Value::Bool(true)),
+            "{expr}"
+        );
     }
     // Joining text to an ancestor is lexical in Nix 2.36 and yields the same
     // inert text that toString ./. already gives, never a readable path.

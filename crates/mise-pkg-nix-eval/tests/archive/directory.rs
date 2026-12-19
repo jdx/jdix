@@ -156,7 +156,13 @@ fn queries_do_not_upgrade_strings_or_absolute_paths_to_file_authority() {
     ] {
         for arg in [r#""./lib""#, "(toString ./lib)", "/lib", "../lib"] {
             let expr = format!("{op} {arg}");
-            assert!(Nix2_36.evaluate_archive(&expr, &source).is_err(), "{expr}");
+            let result = Nix2_36.evaluate_archive(&expr, &source);
+            // Pure evaluation answers false outside the store.
+            if op.ends_with("athExists") && arg == "/lib" {
+                assert_eq!(result, Ok(Value::Bool(false)), "{expr}");
+            } else {
+                assert!(result.is_err(), "{expr}");
+            }
         }
         let expr = format!(r#"{op} "/lib""#);
         assert!(Nix2_36.evaluate(&expr).is_err());
@@ -231,25 +237,63 @@ fn pure_existence_checks_report_strings_outside_the_store_as_missing() {
             );
         }
     }
-    // The archive itself lives in the store. Answering needs a real lookup.
-    for path in [
-        "/",
-        "/nix",
-        "/nix/",
-        "/nix/store",
-        "/nix/store/x-source/lib",
-        "/nix/./store",
-        "//nix//store",
-        "/tmp/../nix/store/x",
-        "/../../nix",
+    // Pure evaluation in Nix 2.36 reports the root and the store directory
+    // but nothing else outside the store, as strings or as paths.
+    for (path, exists) in [
+        ("/", true),
+        ("/nix", false),
+        ("/nix/", false),
+        ("/nix/store", true),
+        ("/nix/store/", true),
+        ("/nix/./store", true),
+        ("//nix//store", true),
+        ("/nix/store/.git", false),
+        ("/nix/store/x-source/lib", false),
+        ("/tmp/../nix/store/x", false),
+        ("/../../nix", false),
     ] {
-        let expr = format!(r#"builtins.pathExists "{path}""#);
-        assert_eq!(
-            Nix2_36.evaluate_archive(&expr, &source),
-            Err(Error::Unsupported("pathExists on a store path string")),
-            "{expr}"
-        );
+        for expr in [
+            format!(r#"builtins.pathExists "{path}""#),
+            format!(r#"builtins.pathExists (/. + "{path}")"#),
+        ] {
+            assert_eq!(
+                Nix2_36.evaluate_archive(&expr, &source),
+                Ok(Value::Bool(exists)),
+                "{expr}"
+            );
+        }
     }
+    // Another store path may or may not exist on this machine.
+    for path in [
+        "/nix/store/00000000000000000000000000000000-x",
+        "/nix/store/00000000000000000000000000000000-x/lib",
+    ] {
+        for expr in [
+            format!(r#"builtins.pathExists "{path}""#),
+            format!("builtins.pathExists {path}"),
+        ] {
+            assert_eq!(
+                Nix2_36.evaluate_archive(&expr, &source),
+                Err(Error::Unsupported("pathExists on a store path string")),
+                "{expr}"
+            );
+        }
+    }
+    // poetry2nix walks dirOf up to / looking for .gitignore files.
+    assert_eq!(
+        Nix2_36.evaluate_archive(
+            r#"let up = builtins.dirOf; in map builtins.pathExists [
+              (up ./.) (up ./. + "/.git") (up (up ./.)) (up (up (up ./.)))
+            ]"#,
+            &source
+        ),
+        Ok(Value::List(vec![
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true)
+        ]))
+    );
     // A coerced archive path is a store path string with context.
     for expr in [
         "builtins.pathExists (toString ./lib)",

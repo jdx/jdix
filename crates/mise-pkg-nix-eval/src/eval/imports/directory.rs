@@ -207,6 +207,11 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         let literal = match self.force(arg, depth)? {
             Head::Path(literal) => literal,
+            // An inert path, such as repeated dirOf above a source tree.
+            // poetry2nix walks up to / looking for .gitignore files.
+            Head::LexicalPath(text, _) if matches!(op, Primitive::PathExists) => {
+                return self.absent_outside_store(&text);
+            }
             // Nix 2.36 reads directories and file types through the same
             // lexical `toString ./path` strings, as numtide/devshell's
             // `importTree` does.
@@ -292,13 +297,25 @@ impl<'a> Eval<'a> {
                 _ => parts.push(part),
             }
         }
-        if parts
-            .iter()
-            .zip(["nix", "store"])
-            .all(|(part, store)| *part == store)
-        {
-            return Err(Error::Unsupported("pathExists on a store path string"));
-        }
-        Ok(Head::Bool(false))
+        // Pure evaluation in Nix 2.36 reports the root and the store
+        // directory, but no other path outside the store. Whether another
+        // store path exists depends on the machine.
+        Ok(Head::Bool(match parts.as_slice() {
+            [] | ["nix", "store"] => true,
+            ["nix", "store", name, ..] if store_hash_prefix(name) => {
+                return Err(Error::Unsupported("pathExists on a store path string"));
+            }
+            _ => false,
+        }))
     }
+}
+
+// The 32 nix-base32 characters and dash that begin a store path name.
+fn store_hash_prefix(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > 33
+        && bytes[32] == b'-'
+        && bytes[..32]
+            .iter()
+            .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(b))
 }
