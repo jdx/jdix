@@ -169,9 +169,12 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
 3. **native**: each matching selection that is realized, with
    `realize` (packages and apps) or `develop-local` (shells), online then
    offline as `run.py --realize` does. `REAL_FLAKES_SMOKE` passes the
-   shell's smoke command. The offline invocation, a cold run into empty
-   directories and a warm run with the same directories, runs under
-   `strace -f`, which records every `connect` and `execve`. A
+   shell's smoke command. A selection compared with import from
+   derivation (Linux) is realized the same way (`REAL_FLAKES_IFD`), so it
+   is realized from the closure that matched. The offline invocation, a
+   cold run into empty directories and a warm run with the same
+   directories, runs under `strace -f`, which records every `connect` and
+   `execve`; on Linux the stage refuses to start without `strace`. A
    non-loopback internet connection that was not refused for lack of a
    route counts as network use: the builds' own sandbox has no route, so
    only a process outside it could get further. Any host Nix binary, or a
@@ -183,7 +186,9 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    would. A **prime** store first substitutes everything cache.nixos.org
    has (network, `max-jobs = 0`), then builds the fixed-output derivations
    that would otherwise be built, which get the network as hash-pinned
-   fetches; anything else they need is built before, offline. Each
+   fetches; anything else they need is built before, offline, and if that
+   fails the prime stops there, so the fetch step never builds project
+   code with the network. Each
    selection then gets an empty **cold** store that substitutes only from
    the prime store (`local?root=/prime`, read-only and trusted, which Nix
    needs to use it at all; its paths are cache.nixos.org's, fixed outputs
@@ -196,7 +201,8 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    empty home.
 5. **check**: each checkout is still the recorded commit with no changed,
    extra or ignored files and the same index, with no Git hooks, and the
-   host has no `/nix` and no `nix` on `PATH`.
+   host has no `/nix` and no `nix` on `PATH`. A Git command that fails is
+   a check error, not an unchanged checkout. This is one check at the end.
 6. **report**: totals, bucket counts, per-project rows and the ranked
    failure buckets in Markdown, plus `selections.tsv` and `buckets.json`
    (every failure with its exact error) beside the results.
@@ -205,7 +211,11 @@ Both sides build with the same parallelism: the library sets
 `NIX_BUILD_CORES=1` and builds one derivation at a time, so Nix gets
 `cores = 1` and `max-jobs = 1`. Native cold and warm times add the
 selection's evaluation time to the realization runs, which the tool times
-after evaluating; Nix's include its evaluation. Native cold substitutes
+after evaluating; Nix's include its evaluation. A shell's times include
+its smoke command on both sides, as `nix develop --command` times it;
+shell rows realized before the native smoke was timed have no comparable
+times and are left out. Medians are `statistics.median` throughout.
+Native cold substitutes
 from the local mirror of cache.nixos.org's compressed NARs, Nix's from the
 uncompressed prime store, which favours Nix slightly. Cache hits and local
 builds come from each side's plan for the cold run (`nix build --dry-run`
@@ -215,11 +225,17 @@ minutes by default), which counts as a timeout, not a verdict.
 Each selection stops at its first failure, in this order: setup, the
 comparison (native evaluation error, derivation mismatch, or an error from
 Nix alone), the native online and offline runs, the smoke command, then the
-network audit. The bucket is the stage and the normalized first line of the
+network audit. A match whose offline replay of the imports fails is an
+import replay failure. Official Nix's own realization failures, where the
+native side had none, are kept in the failure data and listed apart. The
+bucket is the stage and the normalized first line of the
 error (store paths, hashes and numbers replaced), with a few named buckets
 for common shapes of one cause. Every derivation mismatch is listed in
-[regressions.tsv](regressions.tsv), which `report` checks: a listed
-selection that no longer matches fails the report.
+[regressions.tsv](regressions.tsv), which `report` checks: a case stays
+`open` until it matches, then `fixed` for good, and a fixed case that
+mismatches again fails the report. `report --record` merges what it
+observed into the file and keeps every case it did not observe, such as
+those outside `--only`.
 
 ```sh
 data=~/.cache/mise-pkg-real-flakes
@@ -236,9 +252,12 @@ python3 -I $tool/scoreboard.py "$data" "$bin" report --record \
   --revision $(git rev-parse --short HEAD) --output $tool/SCOREBOARD.md
 ```
 
-`--only 05 20` limits a stage to some projects. `native` and `nix` keep the
-results already recorded and realize only the rest, so a stopped run
-resumes; `--redo` realizes everything again. To measure a new mise-pkg
+`--only 05 20` limits a stage to some projects. Each realization row
+records the identity of the comparison it was realized from (the
+selection with its smoke command and the compared derivations). `native`
+and `nix` keep the rows recorded for the current comparison and realize
+only the rest, so a stopped run resumes; `--redo` realizes everything
+again. The report ignores a row whose comparison has since changed. To measure a new mise-pkg
 build without running official Nix again, rebuild the tool and run
 `compare --recorded-nix`, which evaluates only the native side against the
 recorded official rows, then `native --redo`.

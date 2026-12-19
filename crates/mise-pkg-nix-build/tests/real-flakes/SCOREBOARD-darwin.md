@@ -1,6 +1,6 @@
 # Real-project scoreboard: aarch64-darwin subset
 
-Generated 2026-12-19 on darwin-arm64 for `aarch64-darwin`: 20 projects, 82 selections from [selections.tsv](selections.tsv), official Nix 2.36.0 (evaluated on Linux), mise-pkg at 9cec393b. Bulk results stay in the data directory.
+Generated 2026-12-19 on linux-x86_64 for `aarch64-darwin`: 20 projects, 82 selections from [selections.tsv](selections.tsv), official Nix 2.36.0 (evaluated on Linux), mise-pkg at 9cec393b. Bulk results stay in the data directory.
 
 | Measure | Native | Nix |
 |---|---|---|
@@ -10,8 +10,8 @@ Generated 2026-12-19 on darwin-arm64 for `aarch64-darwin`: 20 projects, 82 selec
 | Derivation mismatches | 0 | – |
 | Realized selections that work, smoke included (of 40) | 3 | not run: Linux only |
 | Warm offline runs with no network or host program use | not audited: no strace on macOS | – |
-| Runs that executed a host Nix binary | 0 | – |
-| Checkouts unchanged after every stage | 20 of 20 | – |
+| Audited runs that executed a host Nix binary | not audited | – |
+| Checkouts unchanged at the final check | 20 of 20 | – |
 | Host has `/nix` or `nix` on PATH | no | – |
 
 Bucket counts by stage:
@@ -82,12 +82,20 @@ Eval: selections that evaluate, native/Nix. Match: identical `.drv` closures. Wo
 
 ## Rerun
 
-See README.md, "Scoreboard". In short, on Linux x86-64:
+See README.md, "Scoreboard". Official Nix evaluates the Darwin outputs on Linux x86-64:
 
 ```sh
 bin=$(bash $tool/prepare.sh "$data")
-for stage in enumerate compare native nix check; do
-  python3 -I $tool/scoreboard.py "$data" "$bin" $stage --jobs 8
-done
-python3 -I $tool/scoreboard.py "$data" "$bin" report --output $tool/SCOREBOARD.md
+python3 -I $tool/scoreboard.py "$data" "$bin" enumerate --system aarch64-darwin --only 02 03 04 05 09 13 15 19 31 39 46 49 51 53 57 62 82 86 95 104 --jobs 8
+python3 -I $tool/scoreboard.py "$data" "$bin" compare --system aarch64-darwin --only 02 03 04 05 09 13 15 19 31 39 46 49 51 53 57 62 82 86 95 104 --jobs 8
+```
+
+Then copy `cohort.tsv`, `git/`, `nars/` and `scoreboard-aarch64-darwin/` from the data directory to the Mac, and there:
+
+```sh
+python3 -I $tool/scoreboard.py "$data" "$bin" compare --recorded-nix --system aarch64-darwin --only 02 03 04 05 09 13 15 19 31 39 46 49 51 53 57 62 82 86 95 104 --jobs 1
+python3 -I $tool/scoreboard.py "$data" "$bin" native --system aarch64-darwin --only 02 03 04 05 09 13 15 19 31 39 46 49 51 53 57 62 82 86 95 104 --jobs 1
+python3 -I $tool/scoreboard.py "$data" "$bin" check --system aarch64-darwin --only 02 03 04 05 09 13 15 19 31 39 46 49 51 53 57 62 82 86 95 104
+python3 -I $tool/scoreboard.py "$data" "$bin" report --system aarch64-darwin --only 02 03 04 05 09 13 15 19 31 39 46 49 51 53 57 62 82 86 95 104 --revision $(git rev-parse --short HEAD) \
+  --title 'Real-project scoreboard: aarch64-darwin subset' --output $tool/SCOREBOARD-darwin.md
 ```

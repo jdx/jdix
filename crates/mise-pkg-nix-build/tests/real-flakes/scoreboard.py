@@ -563,9 +563,18 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None):
         deps, _ = dry_run(tail(out / f"{label}.fdry.err", 10 ** 7))
         deps = sorted(set(deps) - fods)
         if deps:
-            offline.timed(dirs, project, ["build", "--no-link", "--keep-going", *[d + "^*" for d in deps]],
-                          out / f"{label}.deps.out", out / f"{label}.deps.err", PHASE_TIMEOUT)
+            rc, *_ = offline.timed(dirs, project, ["build", "--no-link", "--keep-going", *[d + "^*" for d in deps]],
+                                   out / f"{label}.deps.out", out / f"{label}.deps.err", PHASE_TIMEOUT)
             summary["fetcher_builds"] = len(deps)
+            if rc:
+                # The fetch step has the network and no sandbox: it must
+                # find every regular prerequisite built, or it would build
+                # project code with the network.
+                summary["deps_exit"] = rc
+                summary["error"] = ("building fixed-output prerequisites offline failed: "
+                                    + tail(out / f"{label}.deps.err", 1500))
+                summary["fod_outputs"] = sorted(fod_outputs)
+                return summary
         fetch = Nix(ctx.data, ctx.system, ifd=True, net=True,
                     settings={"substituters": "", "max-jobs": "4", "cores": "1"})
         rc, *_ = fetch.timed(dirs, project, ["build", "--no-link", "--keep-going", *wanted],
@@ -868,7 +877,8 @@ def native_selection(ctx, selection, row, work_root):
     else:
         command = "realize"
     result = {"id": pid, "tag": selection.tag, "kind": selection.kind, "command": command}
-    linux_audit = not h.DARWIN and shutil.which("strace")
+    # stage_native requires strace on Linux.
+    linux_audit = not h.DARWIN
     # The library refuses directories others can write to, up to its own.
     work_root.mkdir(mode=0o700, exist_ok=True)
     os.chmod(work_root, 0o700)
@@ -881,7 +891,11 @@ def native_selection(ctx, selection, row, work_root):
                ctx.system, *selection_args, str(project), str(ctx.data / "git" / f"{pid}.tracked"), rev,
                last_modified]
         env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
-        if selection.kind == "shell":
+        if row.get("ifd") and not h.DARWIN:
+            # Evaluate as compare did: with import from derivation, from the
+            # same mirror, in this run's own directories.
+            (work / "ifd").mkdir(mode=0o700)
+            env["REAL_FLAKES_IFD"] = str(work / "ifd")
             env["REAL_FLAKES_SMOKE"] = selection.smoke_script()
         trace = out / f"{mode}.strace"
         if mode == "offline" and linux_audit:
@@ -924,6 +938,31 @@ def native_selection(ctx, selection, row, work_root):
     return result
 
 
+def comparison_id(selection, row, side):
+    """What a realization on `side` was realized from: the selection as
+    listed (its smoke command included) and the comparison's derivations.
+    Recorded in each realization row; a row whose identity differs from the
+    current comparison's is superseded, so resume redoes it and the report
+    ignores it. Nix realizes from its own evaluation alone."""
+    basis = {"selection": [selection.kind, selection.fragment, selection.smoke],
+             "nix": [row["nix"].get("status"), row["nix"].get("drv_path")]}
+    if side == "native":
+        basis["native"] = [row.get("verdict"), row["native"].get("drv_path")]
+    return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def current(ctx, results, compared, side):
+    """The realization rows in `results` that belong to the current
+    comparison of their selection."""
+    rows = {}
+    for selections in ctx.selections.values():
+        for selection in selections:
+            result, row = results.get(selection.key), compared.get(selection.key)
+            if result and row and result.get("comparison") == comparison_id(selection, row, side):
+                rows[selection.key] = result
+    return rows
+
+
 def realized(ctx, pid, compared, side):
     """(index, selection, row) for each selection to realize on one side:
     marked for realizing, evaluated (by both sides for native, by Nix for
@@ -937,8 +976,10 @@ def realized(ctx, pid, compared, side):
             continue
         if side == "nix" and row.get("nix", {}).get("status") != "ok":
             continue
-        # `nix run` builds what `nix build` of the same derivation does.
-        identity = (selection.kind == "shell", row["nix"].get("drv_path"), selection.smoke)
+        # `nix run` builds what `nix build` of the same derivation does, but
+        # an app may run another program from it.
+        program = (row["nix"].get("program"), row.get("mainProgram"))
+        identity = (selection.kind == "shell", row["nix"].get("drv_path"), selection.smoke, program)
         if identity in seen:
             continue
         seen.add(identity)
@@ -961,15 +1002,19 @@ def native_project(ctx, pid, compared):
                 continue
             result = native_selection(ctx, selection, row, work_root)
             result["started"] = time.time()
+            result["comparison"] = comparison_id(selection, row, "native")
         results[selection.key] = result
     return results
 
 
 def stage_native(ctx, ids):
+    if not h.DARWIN and not shutil.which("strace"):
+        sys.exit("the Linux offline audit needs strace on PATH")
     compared = load(ctx.results / "compare.json")
     if not ctx.redo:
-        # Results already recorded stay, so a stopped run can resume.
-        ctx.done = set(load(ctx.results / "native.json"))
+        # Results already recorded for the current comparison stay, so a
+        # stopped run can resume.
+        ctx.done = set(current(ctx, load(ctx.results / "native.json"), compared, "native"))
     for pid, results in pool_map(ctx.jobs, lambda p: native_project(ctx, p, compared), ids):
         for key, result in results.items():
             off = result.get("offline", {})
@@ -1092,6 +1137,8 @@ def nix_prime(ctx, pid, chosen, out):
         targets.update(realize_targets(online, dirs, project, selection, row, out, f"prime.env.{selection.tag}"))
     targets = sorted(targets)
     summary = {"status": "ok", **obtain(ctx, dirs, project, targets, out, "prime", build=False)}
+    if summary.get("deps_exit"):
+        summary.update(status="error", stage="prime")
     summary["seconds"] = round(time.monotonic() - start, 2)
     return dirs, summary
 
@@ -1218,10 +1265,12 @@ def nix_project(ctx, pid, compared):
         out.mkdir()
         if prime.get("status") != "ok":
             results[selection.key] = {"id": pid, "tag": selection.tag, "kind": selection.kind,
-                                      "cold": dict(prime, stage="prime")}
+                                      "cold": dict(prime, stage="prime"),
+                                      "comparison": comparison_id(selection, row, "nix")}
             continue
         result = nix_selection(ctx, selection, row, prime_dirs, prime, out)
         result["prime"] = {k: v for k, v in prime.items() if k != "fod_outputs"}
+        result["comparison"] = comparison_id(selection, row, "nix")
         results[selection.key] = result
     h.clear(prime_dirs.base)
     return results
@@ -1232,9 +1281,9 @@ def stage_nix(ctx, ids):
         sys.exit("official Nix runs on Linux only")
     # The --ifd store mounts include this cache, which these phases replace.
     h.ifd_cache(ctx.data)
-    if not ctx.redo:
-        ctx.done = set(load(ctx.results / "nix.json"))
     compared = load(ctx.results / "compare.json")
+    if not ctx.redo:
+        ctx.done = set(current(ctx, load(ctx.results / "nix.json"), compared, "nix"))
     for pid, results in pool_map(ctx.jobs, lambda p: nix_project(ctx, p, compared), ids):
         for key, result in results.items():
             print(f"{key:40} cold={result.get('cold', {}).get('status')}/{result.get('cold', {}).get('seconds')}s "
@@ -1259,10 +1308,18 @@ def check_project(ctx, pid):
     project = ctx.data / "git" / pid
     git = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(project)]
     commit = ctx.cohort[pid][2]
-    head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, env=git_env()).stdout.strip()
-    status = subprocess.run([*git, "status", "--porcelain", "--ignored", "--untracked-files=all"],
-                            capture_output=True, text=True, env=git_env()).stdout
-    tracked = subprocess.run([*git, "ls-files", "-s", "-z"], capture_output=True, env=git_env()).stdout
+    outputs = []
+    for args in (["rev-parse", "HEAD"], ["status", "--porcelain", "--ignored", "--untracked-files=all"],
+                 ["ls-files", "-s", "-z"]):
+        done = subprocess.run([*git, *args], capture_output=True, env=git_env())
+        if done.returncode != 0:
+            # An inspection that failed shows nothing, which is not "unchanged".
+            return {"status": "error", "problems": [
+                f"git {args[0]} exited {done.returncode}: {done.stderr.decode(errors='replace')[-500:]}"]}
+        outputs.append(done.stdout)
+    head = outputs[0].decode().strip()
+    status = outputs[1].decode(errors="replace")
+    tracked = outputs[2]
     recorded = (ctx.data / "git" / f"{pid}.tracked").read_bytes()
     hooks = sorted(p.name for p in (project / ".git" / "hooks").glob("*") if not p.name.endswith(".sample"))
     problems = []
@@ -1354,8 +1411,19 @@ def error_text(value):
                 return str(item["error"])
             if item.get("exit"):
                 return f"exit status: {item['exit']}: {item.get('stderr') or item.get('stdout') or ''}"
-    smoke = value.get("smoke") or {}
-    return str(smoke.get("error") or smoke.get("output") or "")
+            if failed_smoke(item.get("smoke")):
+                return smoke_error(item["smoke"])
+    if failed_smoke(value.get("smoke")):
+        return smoke_error(value["smoke"])
+    return ""
+
+
+def failed_smoke(smoke):
+    return isinstance(smoke, dict) and smoke.get("status") not in (None, "ok", "skipped", "no-program")
+
+
+def smoke_error(smoke):
+    return str(smoke.get("error") or smoke.get("output") or f"smoke {smoke.get('status')}")
 
 
 def bucket_for(stage, text):
@@ -1368,6 +1436,7 @@ def bucket_for(stage, text):
 
 
 BOTH_FAIL = ("both eval", "native smoke (Nix too)")
+NIX_FAIL = ("nix realize",)
 
 
 def outcome(selection, compared, native, nix):
@@ -1394,6 +1463,12 @@ def outcome(selection, compared, native, nix):
         if str(row["native"].get("exit")) == "124":
             return result, (f"native eval: timeout after {h.TIMEOUT // 60} min", text)
         return result, (bucket_for(f"native {stage}", text), text)
+    if verdict == "replay-error":
+        # The derivations matched, but replaying the imports offline did not
+        # select them again: an unconfirmed native result.
+        replay = ((row["native"].get("timing") or {}).get("imports") or {}).get("replay")
+        text = str(replay or "offline replay of the imports failed")
+        return result, (bucket_for("native import replay", text), text)
     if verdict == "mismatch":
         diff = row.get("diff", {})
         text = ("program mismatch" if row.get("program_mismatch") else
@@ -1402,8 +1477,13 @@ def outcome(selection, compared, native, nix):
         return result, ("mismatch: derivations differ", text)
     if not selection.realize:
         return result, None
+    return result, native_stop(native, nix) or nix_stop(nix)
+
+
+def native_stop(native, nix):
+    """The native realization's first failure, if any."""
     if native is None:
-        return result, None
+        return None
     for mode in ("online", "offline"):
         value = native.get(mode)
         if value is None:
@@ -1412,19 +1492,34 @@ def outcome(selection, compared, native, nix):
             text = error_text(value) or error_text(value.get("warm"))
             stage = value.get("stage") or "realize"
             if stage == "timeout" or value.get("exit") == 124:
-                return result, (f"native {mode}: timeout after {PHASE_TIMEOUT // 60} min", text)
-            return result, (bucket_for(f"native {mode} {stage}", text), text)
+                return f"native {mode}: timeout after {PHASE_TIMEOUT // 60} min", text
+            return bucket_for(f"native {mode} {stage}", text), text
     offline = native.get("offline", {})
     smoke = native.get("smoke") or offline.get("smoke") or {}
-    if smoke.get("status") not in ("ok", "skipped", "no-program", None):
-        text = error_text({"smoke": smoke}) or smoke.get("status", "")
-        nix_smoke_status = ((nix or {}).get("smoke") or {}).get("status")
-        stage = "native smoke" + (" (Nix too)" if nix_smoke_status not in (None, "ok", "skipped", "no-program") else "")
-        return result, (bucket_for(stage, text), text)
+    if failed_smoke(smoke):
+        text = smoke_error(smoke)
+        stage = "native smoke" + (" (Nix too)" if failed_smoke((nix or {}).get("smoke")) else "")
+        return bucket_for(stage, text), text
     audit_result = offline.get("audit") or {}
     if audit_result.get("status") == "error":
-        return result, ("native warm: network or host program used", json.dumps(audit_result)[:500])
-    return result, None
+        return "native warm: network or host program used", json.dumps(audit_result)[:500]
+    return None
+
+
+def nix_stop(nix):
+    """Official Nix's own realization failure, kept in the failure data and
+    listed apart in the report. A selection Nix did not realize has none."""
+    if nix is None:
+        return None
+    for phase in ("cold", "warm"):
+        value = nix.get(phase)
+        if value is not None and value.get("status") != "ok":
+            text = error_text(value) or f"exit {value.get('exit')}"
+            return bucket_for(f"nix realize {value.get('stage') or phase}", text), text
+    if failed_smoke(nix.get("smoke")):
+        text = smoke_error(nix["smoke"])
+        return bucket_for("nix realize smoke", text), text
+    return None
 
 
 def median(values):
@@ -1453,6 +1548,15 @@ def native_metrics(native, eval_seconds):
     else:
         cold, warm, plan = off.get("seconds"), (off.get("warm") or {}).get("seconds"), off.get("plan", {})
         planning = off.get("plan_seconds")
+        # `nix develop --command` times the smoke command too, so a shell's
+        # times include it on both sides. Rows from before the smoke was
+        # timed have no comparable times.
+        smoke_seconds = ((native.get("smoke") or off.get("smoke") or {}).get("seconds"),
+                         (((off.get("warm") or {}).get("smoke")) or {}).get("seconds"))
+        if None in smoke_seconds or cold is None or warm is None:
+            cold = warm = planning = None
+        else:
+            cold, warm = cold + smoke_seconds[0], warm + smoke_seconds[1]
     add = (lambda s: round(s + (eval_seconds or 0), 2) if s is not None else None)
     return {"cold": add(cold), "warm": add(warm), "planning": planning, "peak": off.get("peak_rss_mib"),
             "disk": sum(v for v in off.get("disk_mib", {}).values() if isinstance(v, int)) or None,
@@ -1483,18 +1587,18 @@ def works(result, side):
     return (result.get("smoke") or {}).get("status") in ("ok", "skipped", "no-program", None)
 
 
-def record_regressions(cases):
+def record_regressions(ledger):
     lines = ["# id\tkind\tfragment\tstatus\tfirst differing derivation"]
-    for pid, selection, status, first, _ in cases:
-        lines.append("\t".join([pid, selection.kind, selection.fragment or "-",
-                                "fixed" if status == "fixed" else "open", first]))
+    for (pid, kind, fragment), (status, first) in sorted(ledger.items()):
+        lines.append("\t".join([pid, kind, fragment or "-", status, first]))
     (HERE / "regressions.tsv").write_text("\n".join(lines) + "\n")
 
 
 def stage_report(ctx, ids, output, title, record=False):
     compared = load(ctx.results / "compare.json")
-    native = load(ctx.results / "native.json")
-    nixr = load(ctx.results / "nix.json")
+    # Realizations of a superseded comparison do not count.
+    native = current(ctx, load(ctx.results / "native.json"), compared, "native")
+    nixr = current(ctx, load(ctx.results / "nix.json"), compared, "nix")
     checks = load(ctx.results / "checks.json")
     buckets = collections.defaultdict(list)
     projects, totals = [], collections.Counter()
@@ -1551,9 +1655,10 @@ def stage_report(ctx, ids, output, title, record=False):
     # Where official Nix fails too, the selection is not one a developer
     # can use: listed apart, as they say nothing about mise-pkg.
     both = [(b, hits) for b, hits in ranked if b.startswith(BOTH_FAIL)]
+    nix_only = [(b, hits) for b, hits in ranked if b.startswith(NIX_FAIL)]
     rank = 0
     for bucket, hits in ranked:
-        if bucket.startswith(BOTH_FAIL):
+        if bucket.startswith(BOTH_FAIL + NIX_FAIL):
             continue
         rank += 1
         pids = sorted({p for p, *_ in hits})
@@ -1564,9 +1669,13 @@ def stage_report(ctx, ids, output, title, record=False):
     if both:
         lines += ["", f"Official Nix fails as well on {sum(len(h) for _, h in both)} selections, which are "
                   "not counted above: " + "; ".join(f"{md(b.split(': ', 1)[1])} ({len(h)})" for b, h in both) + "."]
-    cases, problems = regressions(ctx, compared, ids)
+    if nix_only:
+        lines += ["", f"Official Nix failed to realize {sum(len(h) for _, h in nix_only)} selections where the "
+                  "native side had no failure (it may not have realized them), also not counted above: "
+                  + "; ".join(f"{md(b)} ({len(h)})" for b, h in nix_only) + "."]
+    ledger, cases, problems = regressions(ctx, compared, ids)
     if record:
-        record_regressions(cases)
+        record_regressions(ledger)
     lines += ["", "## Regression cases", "",
               "Every derivation mismatch, recorded in [regressions.tsv](regressions.tsv). "
               "`report` fails when a fixed case mismatches again.", ""]
@@ -1601,17 +1710,37 @@ def stage_report(ctx, ids, output, title, record=False):
             f"{p['native_eval']}/{p['nix_eval']} | {p['match']}/{p['present']} | "
             f"{p['native_works']}/{p['nix_works']} of {p['realize']} | {pair('cold')} | {pair('warm')} | "
             f"{pair('peak')} | {pair('disk')} | {hb(nmet)} | {hb(xmet)} | {md(stop[:80])} |")
-    lines += ["", "## Rerun", "", "See README.md, \"Scoreboard\". In short, on Linux x86-64:", "", "```sh",
-              "bin=$(bash $tool/prepare.sh \"$data\")",
-              "for stage in enumerate compare native nix check; do",
-              "  python3 -I $tool/scoreboard.py \"$data\" \"$bin\" $stage --jobs 8",
-              "done",
-              "python3 -I $tool/scoreboard.py \"$data\" \"$bin\" report --output $tool/SCOREBOARD.md", "```", ""]
+    lines += rerun_section(ctx, ids)
     output.write_text("\n".join(lines))
     write_details(ctx, selection_rows, ranked)
     print(f"wrote {output}", file=sys.stderr)
     if problems:
         sys.exit("regressed: " + "; ".join(problems))
+
+
+def rerun_section(ctx, ids):
+    run = 'python3 -I $tool/scoreboard.py "$data" "$bin"'
+    if not ctx.system.endswith("darwin"):
+        return ["", "## Rerun", "", "See README.md, \"Scoreboard\". In short, on Linux x86-64:", "", "```sh",
+                'bin=$(bash $tool/prepare.sh "$data")',
+                "for stage in enumerate compare native nix check; do",
+                f"  {run} $stage --jobs 8",
+                "done",
+                f"{run} report --record --revision $(git rev-parse --short HEAD) --output $tool/SCOREBOARD.md",
+                "```", ""]
+    only = " ".join(ids)
+    flags = f"--system {ctx.system} --only {only}"
+    return ["", "## Rerun", "",
+            "See README.md, \"Scoreboard\". Official Nix evaluates the Darwin outputs on Linux x86-64:", "",
+            "```sh", 'bin=$(bash $tool/prepare.sh "$data")',
+            f"{run} enumerate {flags} --jobs 8", f"{run} compare {flags} --jobs 8", "```", "",
+            "Then copy `cohort.tsv`, `git/`, `nars/` and `scoreboard-aarch64-darwin/` from the data "
+            "directory to the Mac, and there:", "",
+            "```sh", f"{run} compare --recorded-nix {flags} --jobs 1",
+            f"{run} native {flags} --jobs 1", f"{run} check {flags}",
+            f"{run} report {flags} --revision $(git rev-parse --short HEAD) \\",
+            "  --title 'Real-project scoreboard: aarch64-darwin subset' --output $tool/SCOREBOARD-darwin.md",
+            "```", ""]
 
 
 def report_header(ctx, totals, checks, projects, buckets, timed=()):
@@ -1637,11 +1766,14 @@ def report_header(ctx, totals, checks, projects, buckets, timed=()):
         "| Warm offline runs with no network or host program use | "
         + (f"{t['audit_ok']} of {t['audited']} audited | network blocked by namespace |" if not darwin else
            "not audited: no strace on macOS | – |"),
-        f"| Runs that executed a host Nix binary | {t['nix_execs']} | – |",
+        "| Audited runs that executed a host Nix binary | "
+        + (f"{t['nix_execs']} of {t['audited']} | – |" if not darwin else "not audited | – |"),
         *timing_rows(timed),
-        f"| Checkouts unchanged after every stage | {unchanged} of {len(project_checks)} | – |",
-        f"| Host has `/nix` or `nix` on PATH | {'yes' if host.get('nix_dir') or host.get('nix_on_path') else 'no'}"
-        f" | – |",
+        "| Checkouts unchanged at the final check | "
+        + (f"{unchanged} of {len(project_checks)} | – |" if project_checks else "not checked | – |"),
+        "| Host has `/nix` or `nix` on PATH | "
+        + (("yes" if host.get("nix_dir") or host.get("nix_on_path") else "no") if host else "not checked")
+        + " | – |",
     ]
     lines += ["", "Bucket counts by stage:", ""]
     by_stage = collections.Counter()
@@ -1658,14 +1790,12 @@ def timing_rows(timed):
     and unpacks its NAR) before any build starts."""
     if not timed:
         return []
-    def median(values):
-        values = sorted(v for v in values if v is not None)
-        return values[len(values) // 2] if values else None
     native, nix = [n for n, _ in timed], [x for _, x in timed]
     shares = [n["planning"] / n["cold"] for n in native if n.get("planning") and n.get("cold")]
-    share = median(shares)
+    share = statistics.median(shares) if shares else None
     return [
-        f"| Median cold seconds, over the {len(timed)} selections both realized | "
+        f"| Median cold seconds, over the {len(timed)} selections both sides realized with comparable "
+        f"times (a shell's include its smoke command on both sides) | "
         f"{fmt(median(n['cold'] for n in native))} | {fmt(median(x['cold'] for x in nix))} |",
         f"| Median warm seconds, same selections | {fmt(median(n.get('warm') for n in native))} | "
         f"{fmt(median(x.get('warm') for x in nix))} |",
@@ -1691,8 +1821,10 @@ def write_details(ctx, selection_rows, ranked):
 def regressions(ctx, compared, ids):
     """Every derivation mismatch as a regression case. `regressions.tsv`
     records each one found (id, kind, fragment, status, first differing
-    derivation): `open` until it matches, then `fixed`, after which a
-    mismatch again is a regression. Returns (rows for the report, problems)."""
+    derivation): `open` until it matches, then `fixed` for good, so a
+    mismatch again is a regression every time. Cases this run did not
+    observe (outside `--only`, or not compared) stay as recorded. Returns
+    (the updated ledger, rows for the report, problems)."""
     path = HERE / "regressions.tsv"
     recorded = {}
     if path.exists():
@@ -1700,7 +1832,7 @@ def regressions(ctx, compared, ids):
             if line.strip() and not line.startswith("#"):
                 pid, kind, fragment, status, *rest = line.split("\t")
                 recorded[(pid, kind, "" if fragment == "-" else fragment)] = (status, rest[0] if rest else "")
-    rows, problems = [], []
+    ledger, rows, problems = dict(recorded), [], []
     for pid in ids:
         for selection in ctx.selections.get(pid, []):
             row = compared.get(selection.key)
@@ -1712,11 +1844,13 @@ def regressions(ctx, compared, ids):
                 diff = row.get("diff", {})
                 first = (diff.get("differing") or diff.get("only_native") or diff.get("only_nix") or ["program"])[0]
                 rows.append((pid, selection, "open" if status != "fixed" else "regressed", first, diff))
+                ledger[key] = ("fixed" if status == "fixed" else "open", first)
                 if status == "fixed":
                     problems.append(f"{pid} {selection.command()} matched before and mismatches again")
-            elif status == "open" and row["verdict"] == "match":
+            elif status in ("open", "fixed") and row["verdict"] == "match":
                 rows.append((pid, selection, "fixed", first, {}))
-    return rows, problems
+                ledger[key] = ("fixed", first)
+    return ledger, rows, problems
 
 
 HOME_DIR = re.compile(r"(?:/home|/Users)/[^/\s'\"`:]+")

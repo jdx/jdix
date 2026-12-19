@@ -10,11 +10,11 @@ Generated 2026-12-19 on linux-x86_64 for `x86_64-linux`: 106 projects, 465 selec
 | Derivation mismatches | 0 | – |
 | Realized selections that work, smoke included (of 213) | 59 | 117 (tried 189) |
 | Warm offline runs with no network or host program use | 62 of 62 audited | network blocked by namespace |
-| Runs that executed a host Nix binary | 0 | – |
-| Median cold seconds, over the 60 selections both realized | 510 | 11.2 |
-| Median warm seconds, same selections | 6.5 | 1.6 |
-| Median share of native cold time spent substituting (the plan step) | 97% | – |
-| Checkouts unchanged after every stage | 106 of 106 | – |
+| Audited runs that executed a host Nix binary | 0 of 62 | – |
+| Median cold seconds, over the 22 selections both sides realized with comparable times (a shell's include its smoke command on both sides) | 441 | 12.3 |
+| Median warm seconds, same selections | 12.9 | 1.1 |
+| Median share of native cold time spent substituting (the plan step) | 81% | – |
+| Checkouts unchanged at the final check | 106 of 106 | – |
 | Host has `/nix` or `nix` on PATH | no | – |
 
 Bucket counts by stage:
@@ -26,6 +26,8 @@ Bucket counts by stage:
 - native online: 14
 - native online plan: 13
 - native smoke (Nix too): 3
+- nix realize smoke: 2
+- nix realize cold: 2
 - native online develop-local: 1
 
 ## Failure buckets
@@ -87,6 +89,8 @@ Each selection stops at its first failure. Ranked by selections, then projects. 
 
 Official Nix fails as well on 22 selections, which are not counted above: attribute 'currentTime' missing (4); attribute '<attribute>' does not exist (3); Failed assertions: (2); attribute 'riscv64' missing (2); function 'anonymous lambda' called with unexpected argument 'default-groups' (2); Cannot build '<store-path>'. (1); Failed to open archive (Unrecognized archive format) (1); devenv was not able to determine the current directory. (1); expected flake output attribute '<attribute>' to be a derivation or path but found a function: «lambda @ /project/extra-pkgs/bbenv/lib/bbenv (1); expected flake output attribute '<attribute>' to be a derivation or path but found a set: { __functionArgs = «thunk»; __functor = «thunk»; o (1); expected flake output attribute '<attribute>' to be a derivation or path but found a set: { all = «thunk»; cargo-config = «thunk»; cargo-wil (1); info: Usage: zig [command] [options] (1); unrecognised flag '--version' (1); usage: nix-fast-build [-h] [--nix NIX] [--nix-eval-jobs NIX_EVAL_JOBS] (1).
 
+Official Nix failed to realize 4 selections where the native side had no failure (it may not have realized them), also not counted above: nix realize smoke: bwrap: execvp <store-path>: No such file or directory (2); nix realize cold: Cannot build '<store-path>'. (1); nix realize cold: home directory "/homeless-shelter" exists; please remove it to assure purity of builds without sandboxing (1).
+
 ## Regression cases
 
 Every derivation mismatch, recorded in [regressions.tsv](regressions.tsv). `report` fails when a fixed case mismatches again.
@@ -100,29 +104,29 @@ Eval: selections that evaluate, native/Nix. Match: identical `.drv` closures. Wo
 | # | Project | Eco | Style | Sel | Eval N/X | Match | Works N/X | Cold N/X | Warm N/X | Peak N/X | Disk N/X | Hits/builds N | Hits/builds X | First stop |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 01 | numtide/flake-utils | nix | plain | 0 | 0/0 | 0/0 | 0/0 of 0 | –/– | –/– | –/– | –/– | – | – |  |
-| 02 | nix-community/nix-direnv | nix | flake-parts | 5 | 5/5 | 5/5 | 2/2 of 2 | 293/3.1 | 9.3/1.2 | 324/299 | 826/1154 | 32/15 | 251/16 |  |
-| 03 | oxalica/nil | rust | plain | 4 | 4/4 | 4/4 | 2/2 of 2 | 1252/231 | 13.5/1.6 | 569/483 | 3416/3820 | 394/111 | 699/112 |  |
-| 04 | zigtools/zls | zig | plain | 3 | 3/3 | 3/3 | 2/2 of 2 | 256/87.7 | 55.7/0.8 | 266/1188 | 1068/1085 | 10/5 | 76/6 |  |
+| 02 | nix-community/nix-direnv | nix | flake-parts | 5 | 5/5 | 5/5 | 2/2 of 2 | 299/3.1 | 14.8/1.2 | 324/299 | 826/1154 | 32/15 | 251/16 |  |
+| 03 | oxalica/nil | rust | plain | 4 | 4/4 | 4/4 | 2/2 of 2 | 1508/231 | 21.8/1.6 | 569/483 | 3416/3820 | 394/111 | 699/112 |  |
+| 04 | zigtools/zls | zig | plain | 3 | 3/3 | 3/3 | 2/2 of 2 | 373/87.7 | 110/0.8 | 266/1188 | 1068/1085 | 10/5 | 76/6 |  |
 | 05 | cachix/cachix | haskell | devenv | 5 | 3/3 | 3/5 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | both eval: Failed assertions: |
 | 06 | numtide/treefmt-nix | nix | plain | 0 | 0/0 | 0/0 | 0/0 of 0 | –/– | –/– | –/– | –/– | – | – |  |
-| 07 | helix-editor/helix | rust | rust-overlay | 3 | 1/3 | 1/3 | 1/1 of 2 | 632/61.7 | 33.2/2.3 | 418/392 | 4675/5180 | 27/11 | 169/12 | native eval: fetching git+https://gitlab.com/gabmus/tree-sitter-blueprint?rev=<h |
-| 08 | pyproject-nix/uv2nix | python | pyproject-nix | 4 | 4/4 | 4/4 | 2/2 of 2 | 484/6.4 | 4.3/1.8 | 312/260 | 1045/1553 | 29/7 | 349/8 |  |
+| 07 | helix-editor/helix | rust | rust-overlay | 3 | 1/3 | 1/3 | 1/1 of 2 | –/61.7 | –/2.3 | 418/392 | 4675/5180 | 27/11 | 169/12 | native eval: fetching git+https://gitlab.com/gabmus/tree-sitter-blueprint?rev=<h |
+| 08 | pyproject-nix/uv2nix | python | pyproject-nix | 4 | 4/4 | 4/4 | 2/2 of 2 | 458/6.4 | 3.5/1.8 | 312/260 | 1045/1553 | 29/7 | 349/8 |  |
 | 09 | nix-community/gomod2nix | go | flake-utils | 2 | 2/2 | 2/2 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native online realize: unsupported derivation: <store-path> is not in the binary |
-| 10 | hercules-ci/flake-parts | nix | plain | 1 | 1/1 | 1/1 | 1/1 of 1 | 1360/27.1 | 9.8/2.0 | 830/898 | 1486/1510 | 21/2 | 172/4 |  |
+| 10 | hercules-ci/flake-parts | nix | plain | 1 | 1/1 | 1/1 | 1/1 of 1 | –/27.1 | –/2.0 | 830/898 | 1486/1510 | 21/2 | 172/4 |  |
 | 11 | nix-community/nixd | cpp | flake-parts | 8 | 8/8 | 8/8 | 1/2 of 2 | 1568/272 | 13.3/0.8 | 267/773 | 2278/2461 | 16/3 | 144/3 | native online plan: unsupported derivation: disallowedRequisites |
 | 12 | ghostty-org/ghostty | zig | zig-overlay,zon2nix | 8 | 6/8 | 6/8 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native online: timeout after 30 min |
-| 13 | ipetkov/crane | rust | crane | 6 | 6/6 | 6/6 | 2/2 of 2 | 152/1.1 | 3.3/0.6 | 436/280 | 374/380 | 17/3 | 155/4 |  |
+| 13 | ipetkov/crane | rust | crane | 6 | 6/6 | 6/6 | 2/2 of 2 | 67.2/1.1 | 2.3/0.6 | 436/280 | 374/380 | 17/3 | 155/4 |  |
 | 14 | cachix/git-hooks.nix | nix | plain | 5 | 5/5 | 5/5 | 1/1 of 2 | 343/1.7 | 70.6/1.2 | 389/381 | 1104/864 | 1/0 | 65/0 | native online develop-local: exit status: N: /bin/sh: line N: git: command not f |
 | 15 | nix-community/poetry2nix | python | flake-utils | 6 | 6/6 | 6/6 | 0/1 of 3 | –/– | –/– | –/– | –/– | – | – | native online realize: private build I/O: <path>: <path>: linked __pycache__ dir |
-| 16 | jj-vcs/jj | rust | rust-overlay,flake-utils | 3 | 3/3 | 3/3 | 1/1 of 2 | 659/69.0 | 10.4/1.3 | 460/409 | 4951/5414 | 37/12 | 208/13 | native online: timeout after 30 min |
+| 16 | jj-vcs/jj | rust | rust-overlay,flake-utils | 3 | 3/3 | 3/3 | 1/1 of 2 | –/69.0 | –/1.3 | 460/409 | 4951/5414 | 37/12 | 208/13 | native online: timeout after 30 min |
 | 17 | maralorn/nix-output-monitor | haskell | flake-utils | 3 | 3/3 | 3/3 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native online realize: unsupported derivation: source <store-path> of <store-pat |
 | 18 | Mic92/sops-nix | nix | plain | 7 | 7/7 | 7/7 | 1/2 of 2 | 271/11.2 | 37.0/3.1 | 347/308 | 910/1048 | 7/1 | 108/1 | native online: timeout after 30 min |
-| 19 | numtide/devshell | nix | plain | 4 | 3/4 | 3/4 | 1/1 of 2 | 673/3.5 | 2.0/0.5 | 178/209 | 845/1291 | 19/6 | 122/8 | native online realize: invalid private output: <path> |
-| 20 | hyprwm/Hyprland | cpp | plain | 5 | 5/5 | 5/5 | 1/1 of 2 | 1576/163 | 11.2/4.9 | 520/805 | 5073/5656 | 71/13 | 425/14 | native online: timeout after 30 min |
+| 19 | numtide/devshell | nix | plain | 4 | 3/4 | 3/4 | 1/1 of 2 | –/3.5 | –/0.5 | 178/209 | 845/1291 | 19/6 | 122/8 | native online realize: invalid private output: <path> |
+| 20 | hyprwm/Hyprland | cpp | plain | 5 | 5/5 | 5/5 | 1/1 of 2 | –/163 | –/4.9 | 520/805 | 5073/5656 | 71/13 | 425/14 | native online: timeout after 30 min |
 | 21 | NixOS/nixfmt | haskell | plain | 4 | 0/4 | 0/4 | 0/2 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: timeout after 15 min |
 | 22 | cachix/devenv | nix | rust-overlay,flake-parts,crate2nix | 5 | 0/5 | 0/5 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: timeout after 15 min |
 | 23 | nix-community/nixvim | nix | flake-parts | 5 | 3/5 | 3/5 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: JSON float formatting |
-| 24 | oxalica/rust-overlay | rust | plain | 5 | 5/5 | 5/5 | 1/2 of 2 | 324/42.4 | 6.7/2.8 | 1687/738 | 2248/2675 | 13/6 | 81/7 | native online realize: private build I/O: <path>: <path>: store reference in an  |
+| 24 | oxalica/rust-overlay | rust | plain | 5 | 5/5 | 5/5 | 1/2 of 2 | –/42.4 | –/2.8 | 1687/738 | 2248/2675 | 13/6 | 81/7 | native online realize: private build I/O: <path>: <path>: store reference in an  |
 | 25 | haskell/haskell-language-server | haskell | flake-utils | 5 | 4/5 | 4/5 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native online: timeout after 30 min |
 | 26 | nix-community/disko | nix | plain | 5 | 4/5 | 4/5 | 0/2 of 2 | –/– | –/– | –/– | –/– | – | – | native online: timeout after 30 min |
 | 27 | nix-community/naersk | rust | fenix | 2 | 1/1 | 1/2 | 1/1 of 1 | 462/7.8 | 3.9/1.7 | 486/357 | 2081/2552 | 10/18 | 109/18 | both eval: expected flake output attribute '<attribute>' to be a derivation or p |
@@ -131,45 +135,45 @@ Eval: selections that evaluate, native/Nix. Match: identical `.drv` closures. Wo
 | 30 | sxyazi/yazi | rust | rust-overlay,flake-utils | 4 | 0/4 | 0/4 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported builtin |
 | 31 | eza-community/eza | rust | naersk,rust-overlay,flake-utils | 5 | 5/5 | 5/5 | 0/2 of 2 | –/– | –/– | –/– | –/– | – | – | native online realize: builder failed with exit status: N |
 | 32 | atuinsh/atuin | rust | crane,fenix,flake-parts | 3 | 0/3 | 0/3 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: expected an archive path |
-| 33 | nushell/nushell | rust | rust-overlay | 7 | 3/7 | 3/7 | 1/1 of 2 | 415/61.3 | 6.5/1.0 | 346/391 | 4455/4915 | 25/9 | 115/10 | native eval: unsupported builtin |
-| 34 | DioxusLabs/dioxus | rust | crane,rust-overlay,flake-parts | 3 | 1/3 | 1/3 | 1/1 of 2 | 742/45.5 | 6.5/1.7 | 452/391 | 3436/4355 | 22/9 | 324/10 | native eval: unsupported Nix feature: expected an archive path |
-| 35 | lldap/lldap | rust | crane,rust-overlay,flake-utils | 4 | 2/4 | 2/4 | 1/2 of 3 | 800/59.8 | 6.7/1.9 | 361/402 | 4492/5015 | 26/12 | 211/13 | native eval: unsupported Nix feature: expected an archive path |
+| 33 | nushell/nushell | rust | rust-overlay | 7 | 3/7 | 3/7 | 1/1 of 2 | –/61.3 | –/1.0 | 346/391 | 4455/4915 | 25/9 | 115/10 | native eval: unsupported builtin |
+| 34 | DioxusLabs/dioxus | rust | crane,rust-overlay,flake-parts | 3 | 1/3 | 1/3 | 1/1 of 2 | –/45.5 | –/1.7 | 452/391 | 3436/4355 | 22/9 | 324/10 | native eval: unsupported Nix feature: expected an archive path |
+| 35 | lldap/lldap | rust | crane,rust-overlay,flake-utils | 4 | 2/4 | 2/4 | 1/2 of 3 | –/59.8 | –/1.9 | 361/402 | 4492/5015 | 26/12 | 211/13 | native eval: unsupported Nix feature: expected an archive path |
 | 36 | nickel-lang/nickel | rust | crane,rust-overlay,flake-utils | 6 | 0/6 | 0/6 | 0/1 of 3 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: expected an archive path |
 | 37 | topiary/topiary | rust | crane,rust-overlay | 7 | 1/7 | 1/7 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: expected an archive path |
-| 38 | orhun/git-cliff | rust | rust-overlay,flake-utils | 4 | 4/4 | 4/4 | 2/2 of 2 | 996/624 | 9.9/1.8 | 420/747 | 3217/4082 | 441/121 | 622/122 |  |
-| 39 | casey/just | rust | flake-utils | 2 | 2/2 | 2/2 | 2/2 of 2 | 409/86.9 | 6.2/1.8 | 366/602 | 4120/3189 | 156/100 | 302/101 |  |
-| 40 | niri-wm/niri | rust | plain | 4 | 1/4 | 1/4 | 1/2 of 2 | 826/25.1 | 7.9/1.3 | 507/257 | 9520/5278 | 23/0 | 403/1 | native eval: unsupported builtin |
-| 41 | nix-community/comma | rust | naersk,flake-utils | 4 | 4/4 | 4/4 | 2/2 of 3 | 362/43.9 | 8.1/2.1 | 498/320 | 3808/2867 | 42/60 | 186/63 |  |
+| 38 | orhun/git-cliff | rust | rust-overlay,flake-utils | 4 | 4/4 | 4/4 | 2/2 of 2 | 1625/624 | 14.4/1.8 | 420/747 | 3217/4082 | 441/121 | 622/122 |  |
+| 39 | casey/just | rust | flake-utils | 2 | 2/2 | 2/2 | 2/2 of 2 | 510/86.9 | 9.2/1.8 | 366/602 | 4120/3189 | 156/100 | 302/101 |  |
+| 40 | niri-wm/niri | rust | plain | 4 | 1/4 | 1/4 | 1/2 of 2 | –/25.1 | –/1.3 | 507/257 | 9520/5278 | 23/0 | 403/1 | native eval: unsupported builtin |
+| 41 | nix-community/comma | rust | naersk,flake-utils | 4 | 4/4 | 4/4 | 2/2 of 3 | 377/43.9 | 12.5/2.1 | 498/320 | 3808/2867 | 42/60 | 186/63 |  |
 | 42 | flox/flox | rust | crane,fenix | 6 | 0/6 | 0/6 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: match regular expression |
 | 43 | DeterminateSystems/flake-checker | rust | crane,fenix | 3 | 0/3 | 0/3 | 0/2 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: checking flake inputs: unsupported locked source on node <name> |
-| 44 | NixOS/nix-index | rust | plain | 6 | 6/6 | 6/6 | 2/2 of 3 | 626/173 | 6.3/1.5 | 404/368 | 3679/2996 | 253/38 | 426/39 |  |
-| 45 | nix-community/nh | rust | plain | 3 | 3/3 | 3/3 | 1/2 of 2 | 632/31.6 | 5.0/3.2 | 436/218 | 8534/4802 | 15/0 | 112/1 | native online realize: builder failed with exit status: N |
-| 46 | nix-community/nurl | rust | plain | 2 | 2/2 | 2/2 | 2/1 of 2 | 851/154 | 30.5/2.6 | 394/373 | 2908/2322 | 205/38 | 380/39 |  |
-| 47 | serokell/deploy-rs | rust | flake-utils | 5 | 5/5 | 5/5 | 2/2 of 3 | 557/95.6 | 6.9/3.5 | 405/530 | 3311/2613 | 186/27 | 365/28 |  |
+| 44 | NixOS/nix-index | rust | plain | 6 | 6/6 | 6/6 | 2/2 of 3 | 911/173 | 9.5/1.5 | 404/368 | 3679/2996 | 253/38 | 426/39 |  |
+| 45 | nix-community/nh | rust | plain | 3 | 3/3 | 3/3 | 1/2 of 2 | –/31.6 | –/3.2 | 436/218 | 8534/4802 | 15/0 | 112/1 | native online realize: builder failed with exit status: N |
+| 46 | nix-community/nurl | rust | plain | 2 | 2/2 | 2/2 | 2/1 of 2 | 951/154 | 59.0/2.6 | 394/373 | 2908/2322 | 205/38 | 380/39 | nix realize smoke: bwrap: execvp <store-path>: No such file or directory |
+| 47 | serokell/deploy-rs | rust | flake-utils | 5 | 5/5 | 5/5 | 2/2 of 3 | 651/95.6 | 8.3/3.5 | 405/530 | 3311/2613 | 186/27 | 365/28 |  |
 | 48 | tailscale/tailscale | go | plain | 3 | 3/3 | 3/3 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | native online realize: unsupported derivation: <store-path> is not in the binary |
 | 49 | direnv/direnv | go | gomod2nix | 2 | 2/2 | 2/2 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native online realize: unsupported derivation: <store-path> is not in the binary |
 | 50 | jesseduffield/lazygit | go | flake-parts | 3 | 0/3 | 0/3 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: checking flake inputs: unsupported locked source on node <name> |
 | 51 | charmbracelet/gum | go | flake-utils | 2 | 2/2 | 2/2 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | native online realize: unsupported derivation: <store-path> is not in the binary |
 | 52 | jetify-com/devbox | go | flake-utils | 2 | 0/2 | 0/2 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: invalid or unsupported output hash |
 | 53 | numtide/treefmt | go | blueprint | 5 | 0/5 | 0/5 | 0/2 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: expected an archive path |
-| 54 | peterldowns/nix-search-cli | go | flake-utils | 5 | 5/5 | 5/5 | 1/1 of 3 | 436/3.4 | 1.4/0.8 | 172/181 | 1992/1457 | 11/0 | 61/1 | native online realize: unsupported derivation: <store-path> is not in the binary |
+| 54 | peterldowns/nix-search-cli | go | flake-utils | 5 | 5/5 | 5/5 | 1/1 of 3 | –/3.4 | –/0.8 | 172/181 | 1992/1457 | 11/0 | 61/1 | native online realize: unsupported derivation: <store-path> is not in the binary |
 | 55 | elves/elvish | go | gomod2nix | 3 | 3/3 | 3/3 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native online realize: unsupported derivation: <store-path> is not in the binary |
 | 56 | yorukot/superfile | go | gomod2nix,flake-utils | 5 | 5/5 | 5/5 | 0/1 of 3 | –/– | –/– | –/– | –/– | – | – | native online realize: unsupported derivation: <store-path> is not in the binary |
 | 57 | a-h/templ | go | plain | 5 | 1/5 | 1/5 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: split regular expression |
-| 58 | Mic92/nixpkgs-review | python | flake-parts | 4 | 4/4 | 4/4 | 1/2 of 2 | 940/11.8 | 4.5/1.8 | 335/326 | 1267/1792 | 33/1 | 224/3 | native online: timeout after 30 min |
+| 58 | Mic92/nixpkgs-review | python | flake-parts | 4 | 4/4 | 4/4 | 1/2 of 2 | –/11.8 | –/1.8 | 335/326 | 1267/1792 | 33/1 | 224/3 | native online: timeout after 30 min |
 | 59 | Mic92/nix-fast-build | python | flake-parts | 3 | 3/3 | 3/3 | 0/1 of 2 | 424/5.9 | 48.1/0.7 | 234/162 | 1436/1269 | 21/1 | 134/1 | native smoke (Nix too): usage: nix-fast-build [-h] [--nix NIX] [--nix-eval-jobs  |
-| 60 | nix-community/vulnix | python | flake-parts | 3 | 3/3 | 3/3 | 1/1 of 2 | 588/4.4 | 3.8/2.9 | 333/300 | 1720/1352 | 15/0 | 177/1 | native online realize: private build I/O: <path>: <path>: store reference in an  |
+| 60 | nix-community/vulnix | python | flake-parts | 3 | 3/3 | 3/3 | 1/1 of 2 | –/4.4 | –/2.9 | 333/300 | 1720/1352 | 15/0 | 177/1 | native online realize: private build I/O: <path>: <path>: store reference in an  |
 | 61 | element-hq/synapse | python | rust-overlay,devenv | 1 | 0/0 | 0/1 | 0/0 of 1 | –/– | –/– | –/– | –/– | – | – | both eval: devenv was not able to determine the current directory. |
-| 62 | amperser/proselint | python | uv2nix,pyproject-nix | 8 | 8/8 | 8/8 | 2/1 of 3 | 376/5.6 | 43.8/0.8 | 197/168 | 1014/1082 | 18/14 | 84/14 |  |
-| 63 | sshuttle/sshuttle | python | uv2nix,flake-utils,pyproject-nix | 3 | 1/1 | 1/3 | 1/1 of 2 | 165/1.8 | 1.2/0.8 | 241/208 | 1106/1050 | 4/0 | 55/1 | both eval: function 'anonymous lambda' called with unexpected argument 'default- |
+| 62 | amperser/proselint | python | uv2nix,pyproject-nix | 8 | 8/8 | 8/8 | 2/1 of 3 | 376/5.6 | 43.8/0.8 | 197/168 | 1014/1082 | 18/14 | 84/14 | nix realize cold: home directory "/homeless-shelter" exists; please remove it to |
+| 63 | sshuttle/sshuttle | python | uv2nix,flake-utils,pyproject-nix | 3 | 1/1 | 1/3 | 1/1 of 2 | –/1.8 | –/0.8 | 241/208 | 1106/1050 | 4/0 | 55/1 | both eval: function 'anonymous lambda' called with unexpected argument 'default- |
 | 64 | kainctl/isd | python | uv2nix,pyproject-nix | 5 | 1/5 | 1/5 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: split regular expression |
 | 65 | laixintao/flameshow | python | poetry2nix,flake-utils | 3 | 0/1 | 0/3 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | both eval: attribute 'riscv64' missing |
 | 66 | sdaqo/anipy-cli | python | poetry2nix | 3 | 0/3 | 0/3 | 0/2 of 3 | –/– | –/– | –/– | –/– | – | – | native eval: checking flake inputs: flake node <name>: input <name> does not mat |
-| 67 | pyproject-nix/build-system-pkgs | python | uv2nix,pyproject-nix | 1 | 1/1 | 1/1 | 1/1 of 1 | 448/5.6 | 2.9/2.1 | 384/365 | 1048/1570 | 6/1 | 201/2 |  |
-| 68 | Effect-TS/effect | node | plain | 1 | 1/1 | 1/1 | 1/1 of 1 | 453/8.9 | 5.3/1.6 | 588/231 | 5610/3316 | 11/0 | 110/2 |  |
+| 67 | pyproject-nix/build-system-pkgs | python | uv2nix,pyproject-nix | 1 | 1/1 | 1/1 | 1/1 of 1 | –/5.6 | –/2.1 | 384/365 | 1048/1570 | 6/1 | 201/2 |  |
+| 68 | Effect-TS/effect | node | plain | 1 | 1/1 | 1/1 | 1/1 of 1 | –/8.9 | –/1.6 | 588/231 | 5610/3316 | 11/0 | 110/2 |  |
 | 69 | oven-sh/bun | node | flake-utils | 1 | 0/1 | 0/1 | 0/1 of 1 | –/– | –/– | –/– | –/– | – | – | native inputs: private build I/O: source NAR exceeds size limit |
 | 70 | nix-community/cache-nix-action | node | devshell,flake-parts | 4 | 0/4 | 0/4 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: checking flake inputs: flake node <name>: checking flake declaratio |
-| 71 | numtide/llm-agents.nix | node | flake-parts,bun2nix | 5 | 1/5 | 1/5 | 1/2 of 2 | 623/17.9 | 6.5/1.6 | 378/391 | 1444/1966 | 49/5 | 270/7 | native eval: unsupported Nix feature: split regular expression |
+| 71 | numtide/llm-agents.nix | node | flake-parts,bun2nix | 5 | 1/5 | 1/5 | 1/2 of 2 | –/17.9 | –/1.6 | 378/391 | 1444/1966 | 49/5 | 270/7 | native eval: unsupported Nix feature: split regular expression |
 | 72 | gitbutlerapp/gitbutler | node | rust-overlay,flake-utils | 1 | 1/1 | 1/1 | 0/1 of 1 | –/– | –/– | –/– | –/– | – | – | native online: timeout after 30 min |
 | 73 | tree-sitter/tree-sitter | c | plain | 8 | 8/8 | 8/8 | 0/1 of 3 | –/– | –/– | –/– | –/– | – | – | native online realize: builder failed with exit status: N |
 | 74 | NixOS/nixos-homepage | node | flake-parts | 5 | 0/5 | 0/5 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | native inputs: invalid build input: source node <name>: source archive exceeds e |
@@ -182,29 +186,29 @@ Eval: selections that evaluate, native/Nix. Match: identical `.drv` closures. Wo
 | 81 | simplex-chat/simplex-chat | haskell | haskell.nix,flake-utils | 4 | 0/4 | 0/4 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native inputs: private build I/O: source NAR exceeds size limit |
 | 82 | nmattia/niv | haskell | flake-utils | 5 | 5/5 | 5/5 | 0/2 of 2 | –/– | –/– | –/– | –/– | – | – | native online realize: private build I/O: <path>: <path>: store reference in an  |
 | 83 | mitchellh/libxev | zig | flake-utils,zig-overlay | 3 | 0/3 | 0/3 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: checking flake inputs: flake node <name>: checking flake declaratio |
-| 84 | mitchellh/zig-overlay | zig | plain | 7 | 4/7 | 4/7 | 1/1 of 3 | 218/7.0 | 55.2/0.5 | 228/362 | 1299/1084 | 9/1 | 136/2 | native eval: missing attribute <name> |
+| 84 | mitchellh/zig-overlay | zig | plain | 7 | 4/7 | 4/7 | 1/1 of 3 | 246/7.0 | 110/0.5 | 228/362 | 1299/1084 | 9/1 | 136/2 | native eval: missing attribute <name> |
 | 85 | rockorager/libvaxis | zig | plain | 1 | 0/1 | 0/1 | 0/1 of 1 | –/– | –/– | –/– | –/– | – | – | native eval: checking flake inputs: unsupported locked source on node <name> |
 | 86 | natecraddock/zf | zig | plain | 1 | 0/1 | 0/1 | 0/1 of 1 | –/– | –/– | –/– | –/– | – | – | native eval: checking flake inputs: unsupported locked source on node <name> |
 | 87 | Cloudef/zig2nix | zig | flake-utils | 10 | 10/10 | 10/10 | 0/0 of 3 | –/– | –/– | –/– | –/– | – | – | native online realize: unsupported derivation: <store-path> is not in the binary |
 | 88 | NixOS/nix | cpp | flake-parts | 9 | 5/9 | 5/9 | 1/1 of 2 | 50.9/1.8 | 10.2/1.7 | 560/573 | 342/1267 | 1/0 | 58/0 | native eval: unsupported Nix feature: pathExists on a store path string |
-| 89 | NixOS/patchelf | cpp | flake-parts | 7 | 7/7 | 7/7 | 2/2 of 2 | 377/9.2 | 6.3/1.9 | 364/342 | 1442/1832 | 32/6 | 182/7 |  |
-| 90 | Alexays/Waybar | cpp | plain | 3 | 3/3 | 3/3 | 1/1 of 2 | 692/9.7 | 8.9/1.6 | 427/358 | 6414/3728 | 41/0 | 476/1 | native online realize: builder failed with exit status: N |
-| 91 | hyprwm/hyprlock | cpp | plain | 3 | 3/3 | 3/3 | 1/2 of 2 | 636/54.4 | 2.9/2.3 | 246/396 | 1045/1563 | 28/4 | 210/5 | native online realize: private build I/O: <path>: <path>: store reference in an  |
-| 92 | hyprwm/hyprpaper | cpp | plain | 4 | 4/4 | 4/4 | 1/2 of 2 | 1049/126 | 3.7/1.5 | 256/805 | 1107/1632 | 41/7 | 247/8 | native online realize: private build I/O: <path>: <path>: store reference in an  |
+| 89 | NixOS/patchelf | cpp | flake-parts | 7 | 7/7 | 7/7 | 2/2 of 2 | 30.1/9.2 | 6.2/1.9 | 364/342 | 1442/1832 | 32/6 | 182/7 |  |
+| 90 | Alexays/Waybar | cpp | plain | 3 | 3/3 | 3/3 | 1/1 of 2 | –/9.7 | –/1.6 | 427/358 | 6414/3728 | 41/0 | 476/1 | native online realize: builder failed with exit status: N |
+| 91 | hyprwm/hyprlock | cpp | plain | 3 | 3/3 | 3/3 | 1/2 of 2 | –/54.4 | –/2.3 | 246/396 | 1045/1563 | 28/4 | 210/5 | native online realize: private build I/O: <path>: <path>: store reference in an  |
+| 92 | hyprwm/hyprpaper | cpp | plain | 4 | 4/4 | 4/4 | 1/2 of 2 | –/126 | –/1.5 | 256/805 | 1107/1632 | 41/7 | 247/8 | native online realize: private build I/O: <path>: <path>: store reference in an  |
 | 93 | NixOS/nix-eval-jobs | cpp | plain | 5 | 0/5 | 0/5 | 0/2 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: checking flake inputs: unsupported locked source on node <name> |
 | 94 | nix-community/nixGL | cpp | flake-utils | 5 | 1/1 | 1/5 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | both eval: attribute 'currentTime' missing |
 | 95 | ocaml/dune | ocaml | plain | 8 | 2/8 | 2/8 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: Nix expression exceeds evaluator limits |
 | 96 | ocaml/ocaml-lsp | ocaml | flake-utils | 8 | 0/8 | 0/8 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: checking flake inputs: flake node <name>: input <name> does not mat |
 | 97 | leanprover/lean4 | lean | plain | 3 | 0/3 | 0/3 | 0/1 of 1 | –/– | –/– | –/– | –/– | – | – | native inputs: private build I/O: source NAR exceeds size limit |
-| 98 | jlesquembre/clj-nix | clojure | devshell | 4 | 2/2 | 2/4 | 1/1 of 2 | 463/7.9 | 4.1/1.6 | 658/328 | 2269/2766 | 17/15 | 177/17 | native online realize: unsupported derivation: <store-path> is not in the binary |
-| 99 | typelevel/typelevel-nix | scala | devshell,flake-utils | 3 | 3/3 | 3/3 | 1/0 of 2 | –/– | –/– | –/– | –/– | – | – | native online realize: private build I/O: <path>: <path>: store reference in an  |
+| 98 | jlesquembre/clj-nix | clojure | devshell | 4 | 2/2 | 2/4 | 1/1 of 2 | –/7.9 | –/1.6 | 658/328 | 2269/2766 | 17/15 | 177/17 | native online realize: unsupported derivation: <store-path> is not in the binary |
+| 99 | typelevel/typelevel-nix | scala | devshell,flake-utils | 3 | 3/3 | 3/3 | 1/0 of 2 | –/– | –/– | –/– | –/– | – | – | nix realize cold: Cannot build '<store-path>'. |
 | 100 | tadfisher/android-nixpkgs | android | devshell,flake-utils | 4 | 1/4 | 1/4 | 0/1 of 1 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: invalid or unsupported output hash |
 | 101 | mrcjkb/rustaceanvim | lua | flake-parts | 7 | 7/7 | 7/7 | 0/0 of 2 | –/– | –/– | –/– | –/– | – | – | native online realize: builder failed with exit status: N |
-| 102 | lumen-oss/lux | lua | crane,flake-parts | 8 | 4/8 | 4/8 | 1/2 of 2 | 698/7.3 | 7.2/1.4 | 623/499 | 2973/3506 | 49/3 | 194/4 | native eval: unsupported Nix feature: expected an archive path |
+| 102 | lumen-oss/lux | lua | crane,flake-parts | 8 | 4/8 | 4/8 | 1/2 of 2 | –/7.3 | –/1.4 | 623/499 | 2973/3506 | 49/3 | 194/4 | native eval: unsupported Nix feature: expected an archive path |
 | 103 | nix-community/dream2nix | nix | pyproject-nix | 7 | 0/7 | 0/7 | 0/1 of 2 | –/– | –/– | –/– | –/– | – | – | native eval: unsupported Nix feature: import requires a relative path value |
 | 104 | numtide/blueprint | nix | plain | 2 | 2/2 | 2/2 | 1/1 of 1 | 597/13.3 | 2.9/1.0 | 237/227 | 416/835 | 6/1 | 95/1 |  |
-| 105 | nix-community/nix-unit | nix | plain | 4 | 4/4 | 4/4 | 1/1 of 2 | 828/13.6 | 7.8/1.6 | 340/618 | 2192/2401 | 43/3 | 303/6 | native smoke (Nix too): unrecognised flag '--version' |
-| 106 | NixOS/nixos-search | nix | flake-parts | 8 | 8/8 | 8/8 | 1/1 of 2 | 498/9.0 | 6.5/1.7 | 594/398 | 2789/3345 | 28/3 | 134/5 | native online realize: binary cache: private store <store-path>: unsupported NAR |
+| 105 | nix-community/nix-unit | nix | plain | 4 | 4/4 | 4/4 | 1/1 of 2 | 800/13.6 | 11.1/1.6 | 340/618 | 2192/2401 | 43/3 | 303/6 | native smoke (Nix too): unrecognised flag '--version' |
+| 106 | NixOS/nixos-search | nix | flake-parts | 8 | 8/8 | 8/8 | 1/1 of 2 | –/9.0 | –/1.7 | 594/398 | 2789/3345 | 28/3 | 134/5 | native online realize: binary cache: private store <store-path>: unsupported NAR |
 
 ## Rerun
 
@@ -215,5 +219,5 @@ bin=$(bash $tool/prepare.sh "$data")
 for stage in enumerate compare native nix check; do
   python3 -I $tool/scoreboard.py "$data" "$bin" $stage --jobs 8
 done
-python3 -I $tool/scoreboard.py "$data" "$bin" report --output $tool/SCOREBOARD.md
+python3 -I $tool/scoreboard.py "$data" "$bin" report --record --revision $(git rev-parse --short HEAD) --output $tool/SCOREBOARD.md
 ```

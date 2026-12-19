@@ -29,9 +29,18 @@ fn run(plan: &DevShellPlan, work: &Path) -> Result<std::process::Output, BuildEr
     plan.run_relocated_trusted(&scratch, &smoke_command("sh", &["sh", "-c", "echo dev-shell-ok"]))
 }
 
+/// The smoke result, with its `seconds`: `nix develop --command` times the
+/// command too, so the scoreboard adds them to a shell's times.
 fn smoke_shell(plan: &DevShellPlan, work: &Path) -> Value {
+    let start = Instant::now();
+    let mut result = smoke_result(run(plan, work));
+    result["seconds"] = json!(start.elapsed().as_secs_f64());
+    result
+}
+
+fn smoke_result(ran: Result<std::process::Output, BuildError>) -> Value {
     let custom = std::env::var_os("REAL_FLAKES_SMOKE").is_some_and(|s| !s.is_empty());
-    match run(plan, work) {
+    match ran {
         Ok(output)
             if output.status.success()
                 && (custom || output.stdout.starts_with(b"dev-shell-ok")) =>
@@ -67,14 +76,21 @@ pub fn develop(args: &[String]) -> Value {
         Err(err) => return super::error_json("inputs", &err),
     };
     let fetches = LockedFetches::new(&nars, LockedFetchPolicy::default(), offline);
-    let resolved = match root.resolve_installable_with_fetches(
+    // With `REAL_FLAKES_IFD`, import from derivation as `eval` did, so a
+    // selection that matched that way is realized from the same closure.
+    let mut imports = Value::Null;
+    let resolved = match super::resolve_selection(
+        &root,
         &inputs,
         system,
         installable(kind, name),
         &fetches,
+        (Some(Path::new(mirror)), mode == "online"),
+        &mut imports,
     ) {
-        Ok(resolved) => resolved,
-        Err(err) => return super::error_json("eval", &err),
+        Ok(Ok(resolved)) => resolved,
+        Ok(Err(err)) => return super::error_json("eval", &err),
+        Err(err) => return super::error_json("setup", &err),
     };
     let closure = resolved.closure;
     let mut mirror = Mirror {

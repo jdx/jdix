@@ -210,14 +210,21 @@ pub fn realize(args: &[String]) -> Value {
     };
     // Sources the evaluation locks itself come from the cache `eval` filled.
     let fetches = LockedFetches::new(&nars, LockedFetchPolicy::default(), offline);
-    let resolved = match root.resolve_installable_with_fetches(
+    // With `REAL_FLAKES_IFD`, import from derivation as `eval` did, so a
+    // selection that matched that way is realized from the same closure.
+    let mut imports = Value::Null;
+    let resolved = match super::resolve_selection(
+        &root,
         &inputs,
         system,
         installable(kind, name),
         &fetches,
+        (Some(Path::new(mirror)), mode == "online"),
+        &mut imports,
     ) {
-        Ok(resolved) => resolved,
-        Err(err) => return super::error_json("eval", &err),
+        Ok(Ok(resolved)) => resolved,
+        Ok(Err(err)) => return super::error_json("eval", &err),
+        Err(err) => return super::error_json("setup", &err),
     };
     let closure = resolved.closure;
     let mut mirror = Mirror {
