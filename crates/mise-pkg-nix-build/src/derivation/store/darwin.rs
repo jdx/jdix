@@ -69,18 +69,47 @@ const BUILDER: &str = ".builder";
 /// never the one the next build would use.
 const BUILD_MARKER: &str = "dev.mise-pkg.build";
 
-/// The extended attribute holding the identity, `<dev>:<ino>`, of the build
-/// directory this build created, set right after creating it. Recovery
-/// removes a build directory only when it still has that identity: before
-/// it is set, a directory at the recorded name may be one this build never
-/// made.
+/// The extended attribute holding the [Identity] of the build directory
+/// this build created, set right after creating it. Recovery removes a
+/// build directory only when it still has that identity: before it is set,
+/// a directory at the recorded name may be one this build never made.
 const BUILD_ID: &str = "dev.mise-pkg.build-id";
 
-/// A directory's device and inode.
-type Identity = (i64, u64);
+/// A directory's inode and birth time, written as `stat -f '%i %.9FB'`
+/// prints them. Unlike the device number, both survive a remount; the
+/// directory must also be on its parent's file system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity {
+    ino: u64,
+    born: i64,
+    nanos: i64,
+}
 
-fn identity(stat: &rustix::fs::Stat) -> Identity {
-    (i64::from(stat.st_dev), stat.st_ino)
+impl Identity {
+    fn of(stat: &rustix::fs::Stat) -> Self {
+        Identity {
+            ino: stat.st_ino,
+            born: stat.st_birthtime,
+            nanos: stat.st_birthtime_nsec,
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let (ino, born) = text.split_once(' ')?;
+        let (born, nanos) = born.split_once('.')?;
+        (nanos.len() == 9).then_some(())?;
+        Some(Identity {
+            ino: ino.parse().ok()?,
+            born: born.parse().ok()?,
+            nanos: nanos.parse().ok()?,
+        })
+    }
+}
+
+impl std::fmt::Display for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}.{:09}", self.ino, self.born, self.nanos)
+    }
 }
 
 /// Tests make recording the builder's process group fail once the builder
@@ -236,9 +265,9 @@ impl StorePlan {
             .parent()
             .ok_or_else(|| Invalid("private store directory at the root".into()))?;
         let name = self.build_name()?;
-        let (dev, ino) = create_private(tmp, &name, rustix::process::getuid().as_raw())?;
+        let id = create_private(tmp, &name, rustix::process::getuid().as_raw())?;
         let build = tmp.join(name);
-        let id = format!("{dev}:{ino}");
+        let id = id.to_string();
         if let Err(e) = rustix::fs::setxattr(
             physical,
             BUILD_ID,
@@ -506,10 +535,7 @@ impl Left {
             (digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
                 .then(|| physical.parent().map(|parent| parent.join(&name)))?
         });
-        let identity = attr(BUILD_ID).and_then(|id| {
-            let (dev, ino) = id.split_once(':')?;
-            Some((dev.parse().ok()?, ino.parse().ok()?))
-        });
+        let identity = attr(BUILD_ID).and_then(|id| Identity::parse(&id));
         Ok(Left {
             store: store.to_owned(),
             physical,
@@ -548,18 +574,25 @@ impl Left {
             checks.push(format!("`pgrep -lg {group}`"));
         }
         checks.push(format!("`pgrep -lf '{}'`", paths.join("|")));
-        let mut removed = vec![self.physical.display().to_string()];
-        if let (Some(build), Some(_)) = (&self.build, self.identity) {
-            removed.push(build.display().to_string());
-        }
-        let removed = removed.join(" ");
-        format!(
+        let mut text = format!(
             "{} was left by a build that did not finish, and its builder may still run. Make \
-             sure none of its processes do ({} list none), then remove what it left: \
-             `chmod -R u+w {removed}; rm -rf {removed}`",
+             sure none of its processes do ({} list none), then remove it: \
+             `chmod -R u+w {physical}; rm -rf {physical}`.",
             self.store.display(),
             checks.join(" and "),
-        )
+            physical = self.physical.display(),
+        );
+        // Never in the command: the directory at that name may since be
+        // another one, or a later build's.
+        if let (Some(build), Some(id)) = (&self.build, self.identity) {
+            text.push_str(&format!(
+                " Its build directory {build} is the one it created only if `stat -f '%i \
+                 %.9FB' {build}` prints `{id}`: remove it only then, and only while no build \
+                 of this derivation runs.",
+                build = build.display(),
+            ));
+        }
+        text
     }
 }
 
@@ -576,12 +609,16 @@ fn remove_created(build: &Path, id: Identity, uid: u32) -> Result<(), BuildError
         return Err(Invalid(format!("build directory {}", build.display())));
     };
     let parent = trusted_parent(tmp)?;
+    // A device number can change across a remount, but the directory must
+    // be on its parent's file system now.
+    let device = fstat(&parent).map_err(io::Error::from)?.st_dev;
+    let same = |stat: &rustix::fs::Stat| stat.st_dev == device && Identity::of(stat) == id;
     let stat = match openat(&parent, name, DIRECTORY, Mode::empty()) {
         Ok(dir) => fstat(&dir).map_err(io::Error::from)?,
         Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
         Err(e) => return Err(io::Error::from(e).into()),
     };
-    if identity(&stat) != id || stat.st_uid != uid || stat.st_mode as u32 & 0o077 != 0 {
+    if !same(&stat) || stat.st_uid != uid || stat.st_mode as u32 & 0o077 != 0 {
         return Ok(());
     }
     let nanos = std::time::SystemTime::now()
@@ -599,7 +636,7 @@ fn remove_created(build: &Path, id: Identity, uid: u32) -> Result<(), BuildError
     .map_err(io::Error::from)?;
     let now =
         statat(&parent, moved.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
-    if identity(&now) != id {
+    if !same(&now) {
         let _ = renameat_with(
             &parent,
             moved.as_str(),
@@ -792,7 +829,7 @@ fn create_private(parent: &Path, name: &str, uid: u32) -> Result<Identity, Build
                     path.display()
                 )));
             }
-            Ok(identity(&stat))
+            Ok(Identity::of(&stat))
         });
     if checked.is_err() {
         // Remove what this call made, so that it does not block the next

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
@@ -589,7 +589,17 @@ fn build_directories_are_created_privately_or_refused() {
     let id = super::create_private(&tmp, &name, uid).unwrap();
     let meta = fs::symlink_metadata(&path).unwrap();
     assert!(meta.is_dir());
-    assert_eq!(id, (meta.dev() as i64, meta.ino()));
+    // Written as the error tells to check it.
+    let shown = Command::new("/usr/bin/stat")
+        .args(["-f", "%i %.9FB"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(shown.stdout).unwrap().trim_end(),
+        id.to_string()
+    );
+    assert_eq!(super::Identity::parse(&id.to_string()), Some(id));
     assert_eq!(meta.permissions().mode() & 0o777, 0o700);
     // Even this user's directory is never adopted.
     fs::write(path.join("keep"), "x").unwrap();
@@ -642,6 +652,7 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
             matches!(&result, Err(BuildError::Invalid(message)) if message.contains("did not finish")),
             "{result:?}"
         );
+        removes_only_the_store(&result);
         assert_eq!(fs::read_to_string(store.join("left")).unwrap(), "x");
     };
     let sleeper = |stdin: Stdio| {
@@ -803,6 +814,7 @@ fn stale_store_directories_of_another_derivation_use_its_build_directory() {
             matches!(&result, Err(BuildError::Invalid(message)) if message.contains(text)),
             "{result:?}"
         );
+        removes_only_the_store(&result);
         assert_eq!(fs::read_to_string(store.join("left")).unwrap(), "x");
     };
     let place_other = || {
@@ -826,8 +838,17 @@ fn stale_store_directories_of_another_derivation_use_its_build_directory() {
         other_top.display()
     );
     refused(build_multi(&json), &pattern);
-    let removal = format!("rm -rf {} {}`", physical.display(), other_top.display());
+    // Only the store directory is in the command. The build directory is
+    // named with the identity to check first.
+    let removal = format!("rm -rf {}`.", physical.display());
     refused(build_multi(&json), &removal);
+    let id = super::Identity::of(&rustix::fs::lstat(&other_top).unwrap());
+    let check = format!(
+        "Its build directory {top} is the one it created only if `stat -f '%i %.9FB' {top}` \
+         prints `{id}`",
+        top = other_top.display()
+    );
+    refused(build_multi(&json), &check);
     assert_eq!(fs::read_to_string(other_top.join("work")).unwrap(), "x");
     stop(&mut daemon);
     // Once it exited, both of its directories go, and this build runs.
@@ -885,7 +906,19 @@ fn stale_recovery_keeps_build_directories_it_did_not_create() {
     rustix::fs::setxattr(
         store,
         super::BUILD_ID,
-        b"1:2",
+        b"1 2.000000000",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+    kept(build_multi(&json));
+    // Its inode with another birth time: a directory that reused it.
+    leave_store(Some(ours));
+    let mut reused = super::Identity::of(&rustix::fs::lstat(top).unwrap());
+    reused.nanos = (reused.nanos + 1) % 1_000_000_000;
+    rustix::fs::setxattr(
+        store,
+        super::BUILD_ID,
+        reused.to_string().as_bytes(),
         rustix::fs::XattrFlags::empty(),
     )
     .unwrap();
@@ -925,8 +958,7 @@ fn builders_are_stopped_when_the_build_fails_after_starting_them() {
 /// Record `build` in [MULTI_STORE] as the build directory its build
 /// created.
 fn record_created(build: &Path) {
-    let meta = fs::symlink_metadata(build).unwrap();
-    let id = format!("{}:{}", meta.dev(), meta.ino());
+    let id = super::Identity::of(&rustix::fs::lstat(build).unwrap()).to_string();
     rustix::fs::setxattr(
         MULTI_STORE,
         super::BUILD_ID,
@@ -934,4 +966,21 @@ fn record_created(build: &Path) {
         rustix::fs::XattrFlags::empty(),
     )
     .unwrap();
+}
+
+/// The commands a refusal prints never remove a build directory: the
+/// directory at its name may not be the one the left build created.
+fn removes_only_the_store(result: &Result<String, BuildError>) {
+    let Err(BuildError::Invalid(message)) = result else {
+        return;
+    };
+    let commands = message
+        .split("rm -rf ")
+        .chain(message.split("u+w "))
+        .skip(1);
+    for command in commands {
+        let command = command.split('`').next().unwrap();
+        assert!(!command.contains("mise-pkg-build"), "{message}");
+    }
+    assert!(message.contains("rm -rf "), "{message}");
 }
