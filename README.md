@@ -129,12 +129,32 @@ its fstab entry when it adds the `nix` line, and teardown removes that line
 only if the comment is there, so a `nix` line that was there before setup
 stays. The empty `/nix` mount point disappears at the next reboot.
 
-With FileVault on, or when `fdesetup isactive` gives no answer, setup will
-not create the volume: an unencrypted volume would sit outside FileVault's
-protection, and an encrypted one needs an unlock at every boot that
-mise-pkg does not install yet. A volume that setup created is still checked
-and repaired. Setup refuses a `mise-pkg-nix` volume that neither its fstab
-entry nor its marker attributes to it, rather than adopting it.
+With FileVault on, setup creates the volume encrypted, so the store stays
+inside FileVault's protection:
+
+- It stores a random 256-bit passphrase in the System keychain as
+  `dev.jdx.mise-pkg.nix-volume`, readable without a prompt only by
+  `/usr/sbin/diskutil` and `/usr/bin/security`. The passphrase reaches those
+  commands through standard input. No plan, command line or message shows it.
+- It creates the volume with that passphrase, then installs the LaunchDaemon
+  `dev.jdx.mise-pkg.nix-volume` (root:wheel, 0644). At boot, before login,
+  the daemon runs one fixed command that pipes the passphrase from the
+  keychain to `diskutil apfs unlockVolume <uuid> -stdinpassphrase`. Only
+  the volume's validated UUID varies.
+- Status reports a locked volume, and reports the store broken when the plist
+  or anything the daemon runs or reads could be changed by someone but root.
+  Teardown removes the daemon, then the volume, then the keychain item.
+
+The tradeoff: root, and so any administrator of the Mac through `sudo`, can
+read the passphrase and unlock the store. At rest the store is as protected
+as the System keychain, which FileVault encrypts. It is not protected from
+the Mac's administrators. There is no unencrypted option while FileVault is
+on. When `fdesetup isactive` gives no answer, setup creates no volume.
+
+A volume that setup created is still checked and repaired. Setup refuses a
+`mise-pkg-nix` volume that neither its fstab entry nor its marker attributes
+to it, rather than adopting it, and an encrypted one whose passphrase is not
+in the keychain.
 
 Before each step, running a plan inspects the host and plans again. It stops
 without running anything more if an earlier step was undone or the step's

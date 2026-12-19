@@ -1,4 +1,6 @@
-use super::setup::{FSTAB_LINE, FSTAB_NOTE, Host, MacHost, Volume, plan_for, status_for};
+use super::setup::{
+    DAEMON_PLIST, FSTAB_LINE, FSTAB_NOTE, Host, MacHost, Volume, plan_for, status_for,
+};
 use super::*;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
@@ -483,6 +485,7 @@ fn macos_status_after_an_update_reset_the_mount_point() {
         mount_point: Some("/nix".into()),
         ownership: true,
         indexing_off: true,
+        ..Volume::default()
     };
     fs::write(root.path().join("nix/.metadata_never_index"), "").unwrap();
     let mut host = Host::at_root(
@@ -513,16 +516,6 @@ fn macos_status_after_an_update_reset_the_mount_point() {
 fn setup_refuses_what_it_did_not_create() {
     let root = tempfile::tempdir().unwrap();
     for (host, expected) in [
-        (
-            mac(
-                root.path(),
-                MacHost {
-                    filevault: Some(true),
-                    ..clean_mac()
-                },
-            ),
-            "FileVault",
-        ),
         (
             mac(
                 root.path(),
@@ -629,6 +622,7 @@ fn plans_a_macos_teardown_that_keeps_other_entries() {
         mount_point: Some("/nix".into()),
         ownership: true,
         indexing_off: true,
+        ..Volume::default()
     };
     let host = mac_as(
         root.path(),
@@ -848,6 +842,8 @@ struct FakeMac<'a> {
     stitch_fails: bool,
     /// The uid whose marker the volume holds, seen once it is mounted.
     volume_marker: Option<u32>,
+    /// The passphrase stored in the fake System keychain.
+    passphrase: Option<String>,
 }
 
 impl Runner for FakeMac<'_> {
@@ -946,6 +942,48 @@ impl Runner for FakeMac<'_> {
                 fs::Permissions::from_mode(u32::from_str_radix(mode, 8).unwrap()),
             )?,
             ("/usr/bin/tee", [path]) => fs::write(at(path), stdin)?,
+            ("/usr/bin/security", ["-i"]) => {
+                assert!(!mac.keychain_item, "the passphrase is stored once");
+                let words: Vec<&str> = stdin.split_whitespace().collect();
+                let at_w = words.iter().position(|w| *w == "-w").unwrap();
+                let secret = words[at_w + 1];
+                assert_eq!(secret.len(), 64, "{stdin}");
+                assert!(secret.bytes().all(|b| b.is_ascii_hexdigit()));
+                assert!(stdin.contains("-T /usr/sbin/diskutil -T /usr/bin/security "));
+                self.passphrase = Some(secret.into());
+                mac.keychain_item = true;
+            }
+            ("/usr/bin/security", ["delete-generic-password", ..]) => {
+                mac.keychain_item = false;
+                self.passphrase = None;
+            }
+            ("/bin/sh", ["-c", script]) => {
+                // Only ever a fixed pipe from the keychain to diskutil.
+                let (read, run) = script.split_once(" | ").unwrap();
+                assert_eq!(
+                    read,
+                    "/usr/bin/security find-generic-password -a mise-pkg-nix \
+                     -s dev.jdx.mise-pkg.nix-volume -w /Library/Keychains/System.keychain"
+                );
+                assert!(mac.keychain_item && self.passphrase.is_some());
+                if run.contains(" addVolume ") {
+                    mac.volume = Some(Volume {
+                        device: "disk3s7".into(),
+                        uuid: UUID.into(),
+                        encrypted: true,
+                        mount_point: Some("/nix".into()),
+                        ..Volume::default()
+                    });
+                    mac.at_nix = Some(VOLUME.into());
+                } else {
+                    assert_eq!(
+                        run,
+                        format!("/usr/sbin/diskutil apfs unlockVolume {UUID} -stdinpassphrase")
+                    );
+                    mac.volume.as_mut().unwrap().locked = false;
+                }
+            }
+            ("/bin/rm", ["-f", path]) => fs::remove_file(at(path))?,
             ("/bin/mkdir", ["-p", path]) => fs::create_dir_all(at(path))?,
             _ => panic!("unexpected command {command}"),
         }
@@ -970,6 +1008,7 @@ fn macos_setup_and_teardown_run_to_completion() {
         stitches: false,
         stitch_fails: false,
         volume_marker: None,
+        passphrase: None,
     };
     // Without a reboot, setup stops once synthetic.conf names /nix.
     let setup = plan_for(Action::Setup, &host.borrow()).unwrap();
@@ -1065,6 +1104,7 @@ fn an_unmounted_volume_is_checked_once_mounted() {
         stitches: true,
         stitch_fails: false,
         volume_marker: Some(uid().wrapping_add(1)),
+        passphrase: None,
     };
     for action in [Action::Teardown, Action::Setup] {
         let plan = plan_for(action, &host.borrow()).unwrap();
@@ -1123,21 +1163,19 @@ fn filevault_only_blocks_creating_a_volume() {
                 mount_point: Some("/nix".into()),
                 ownership: true,
                 indexing_off: true,
+                ..Volume::default()
             }),
             at_nix: Some(VOLUME.into()),
             ..clean_mac()
         },
     );
     assert!(status_for(&host).is_healthy());
-    let clean = tempfile::tempdir().unwrap();
-    let fresh = mac(
-        clean.path(),
-        MacHost {
-            filevault: Some(true),
-            ..clean_mac()
-        },
-    );
-    assert!(matches!(status_for(&fresh), Status::Refused(_)));
+    // An encrypted volume whose passphrase is lost cannot be unlocked.
+    let mut encrypted = host.macos.clone().unwrap();
+    encrypted.volume.as_mut().unwrap().encrypted = true;
+    let encrypted = mac_as(root.path(), uid(), encrypted);
+    let error = plan_for(Action::Setup, &encrypted).unwrap_err().to_string();
+    assert!(error.contains("not in the System keychain"), "{error}");
 }
 
 #[test]
@@ -1330,4 +1368,125 @@ fn an_import_never_recreates_a_store_removed_since_it_was_opened() {
             .is_err()
     );
     assert_eq!(fs::read_dir(store.path()).unwrap().count(), 0);
+}
+
+const UUID: &str = "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D";
+
+/// Runs nothing and reports success.
+struct Accept;
+
+impl Runner for Accept {
+    fn run(&mut self, _: &RootCommand) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn with_filevault_on_the_volume_is_encrypted_and_unlocked_at_boot() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("Library/LaunchDaemons")).unwrap();
+    let host = std::cell::RefCell::new(mac_as(
+        root.path(),
+        uid(),
+        MacHost {
+            filevault: Some(true),
+            ..clean_mac()
+        },
+    ));
+    let probe = || Ok(host.borrow().clone());
+    let mut runner = FakeMac {
+        host: &host,
+        stitches: true,
+        stitch_fails: false,
+        volume_marker: None,
+        passphrase: None,
+    };
+    let setup = plan_for(Action::Setup, &host.borrow()).unwrap();
+    assert!(
+        setup
+            .notes
+            .iter()
+            .any(|note| note.contains("any administrator"))
+    );
+    setup.run_with(&mut runner, probe).unwrap();
+    let status = status_for(&host.borrow());
+    assert!(status.is_healthy(), "{status}");
+    // The passphrase is in no plan, command or message.
+    let secret = runner.passphrase.clone().unwrap();
+    assert!(!format!("{setup:?}").contains(&secret));
+    assert!(!commands(&setup).concat().contains(&secret));
+    // The daemon unlocks exactly this volume with a fixed command.
+    let plist_path = root.path().join(&DAEMON_PLIST[1..]);
+    let plist = fs::read_to_string(&plist_path).unwrap();
+    assert_eq!(plist, super::setup::daemon_plist(UUID));
+    assert!(plist.contains(&format!("unlockVolume {UUID} -stdinpassphrase")));
+    assert!(!plist.contains(&secret));
+
+    // A boot at which the daemon did not run leaves the volume locked.
+    {
+        let mut host = host.borrow_mut();
+        let mac = host.macos.as_mut().unwrap();
+        let volume = mac.volume.as_mut().unwrap();
+        volume.locked = true;
+        volume.mount_point = None;
+        mac.at_nix = None;
+    }
+    assert!(matches!(status_for(&host.borrow()), Status::Locked));
+    let again = plan_for(Action::Setup, &host.borrow()).unwrap();
+    let store_step = again
+        .steps
+        .iter()
+        .find(|step| step.check_is_keychain())
+        .unwrap();
+    assert!(store_step.done, "the stored passphrase is reused");
+    again.run_with(&mut runner, probe).unwrap();
+    assert!(status_for(&host.borrow()).is_healthy());
+    assert_eq!(runner.passphrase.as_deref(), Some(secret.as_str()));
+
+    // A daemon plist that someone but root could change is broken.
+    fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o664)).unwrap();
+    let status = status_for(&host.borrow());
+    assert!(matches!(status, Status::Broken(_)), "{status}");
+    assert!(status.to_string().contains("unlock daemon"), "{status}");
+    fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let teardown = plan_for(Action::Teardown, &host.borrow()).unwrap();
+    teardown.run_with(&mut runner, probe).unwrap();
+    let host = host.borrow();
+    let mac = host.macos.as_ref().unwrap();
+    assert!(mac.volume.is_none() && !mac.keychain_item);
+    assert!(!plist_path.exists());
+    assert!(plan_for(Action::Teardown, &host).unwrap().is_done());
+}
+
+#[test]
+fn the_unlock_daemon_takes_only_a_volume_uuid() {
+    let root = tempfile::tempdir().unwrap();
+    let mut volume = Volume {
+        device: "disk3s7".into(),
+        uuid: "x; touch /tmp/pwned".into(),
+        encrypted: true,
+        locked: true,
+        ..Volume::default()
+    };
+    let host = |volume: &Volume| {
+        mac(
+            root.path(),
+            MacHost {
+                fstab: Some(format!("{FSTAB_LINE}\n")),
+                synthetic: Some("nix\n".into()),
+                keychain_item: true,
+                volume: Some(volume.clone()),
+                ..clean_mac()
+            },
+        )
+    };
+    fs::create_dir_all(root.path().join("nix")).unwrap();
+    let plan = plan_for(Action::Setup, &host(&volume)).unwrap();
+    let error = plan
+        .run_with(&mut Accept, || Ok(host(&volume)))
+        .unwrap_err();
+    assert!(error.to_string().contains("no valid UUID"), "{error}");
+    volume.uuid = UUID.into();
+    assert!(plan_for(Action::Setup, &host(&volume)).is_ok());
 }
