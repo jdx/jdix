@@ -104,6 +104,8 @@ fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
     ));
 }
 
+#[path = "develop/environment.rs"]
+mod environment;
 #[path = "develop/files.rs"]
 mod files;
 #[path = "develop/hooks.rs"]

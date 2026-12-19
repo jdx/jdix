@@ -201,7 +201,6 @@ pub(crate) fn placeholder(output: &str) -> String {
 /// with. Text may follow a store path directly, as in nixpkgs' Haskell
 /// builder: `echo "Build with ${ghc}."`. Nix finds references by hash, and
 /// a hash names one object.
-#[cfg(target_os = "macos")]
 pub(super) fn bound_name(name: &str, allowed: impl Fn(&str) -> bool) -> Option<&str> {
     (34..=name.len())
         .rev()
