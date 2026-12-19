@@ -159,16 +159,21 @@ concept.
    and records the exported variables (and, for bash, the functions). This
    captured environment is what both interactive develop and the mise env layer
    use. Package code never runs to compute an environment on `cd`.
-4. **`shellHook` runs only when the command line asks for it, in a trusted
-   project.** That means `mise flake develop` (`--no-hook` skips it) or
-   `--hook` on `mise x`/`mise run`. It never runs from `hook-env`,
+4. **`shellHook` runs only when the command line asks for it, in an
+   explicitly trusted project.** That means `mise flake develop` (`--no-hook`
+   skips it) or `--hook` on `mise x`/`mise run`. Implicit trust never covers
+   the hook, and the first run asks to approve the evaluated hook (see "Trust
+   prompt"). It never runs from `hook-env`,
    `mise shell`, `mise env`, the `[flake]` key alone, `MISE_FLAKE`, or
    directory discovery. A project can opt into **hook capture**: an explicit
    develop records the variables the hook exported, and activation replays
-   them as data.
+   them as data. Variables that carry code (`BASH_ENV`, `LD_PRELOAD`,
+   `PROMPT_COMMAND`, …) are never applied as data: only an explicit, trusted
+   hook run applies them (see "Code-bearing variables").
 5. **`$SHELL` by default, `--bash` for full `nix develop` parity.** The default
-   runs the hook in bash, then `exec`s the user's `$SHELL` with the resulting
-   exports. Functions and aliases are lost, as with direnv. `--bash` starts an
+   runs the hook in bash with stdenv's functions defined, then `exec`s the
+   user's `$SHELL` with the resulting exports. Functions and aliases are lost
+   at that point, as with direnv. `--bash` starts an
    interactive bash with stdenv's functions (`genericBuild`, phases) and runs
    the hook in it.
 6. **A trusted flake's dev shell is one layer of the mise environment**, opted
@@ -268,9 +273,10 @@ concept.
 11. **Implicit trust and the env layer.** mise implicitly trusts the active
     config for `mise x`, `mise run` and `mise install` outside CI. Should that
     trust also allow the flake layer's sandboxed setup capture?
-    *Recommendation:* yes, as it allows tasks and `_.source` today. The hook
-    never runs from those commands. `mise flake develop` keeps an explicit
-    prompt.
+    *Recommendation:* yes for the sandboxed setup capture, as it allows tasks
+    and `_.source` today. Never for the hook: `--hook` on any command, and
+    `mise flake develop`, need an explicit trust entry and the hook approval
+    (see "Trust prompt").
 
 ## Background: what exists today
 
@@ -366,12 +372,14 @@ and the interactive form runs the launcher in place of `cmd`. Every row above
 except `--bash` and `--flake-only` has a `mise x` spelling.
 
 `IN_NIX_SHELL` is `impure` in live mode and `pure` under `--sandbox`. mise
-also sets `MISE_FLAKE_SHELL=<drv path>`, so nested mise invocations can
-recognize the layer (see "Nesting").
+also sets `MISE_FLAKE_SHELL`, bound to the project root, the selection and
+the drv path, plus `__MISE_FLAKE_DIFF` with what the layer changed, so nested
+mise invocations can recognize the layer and remove it (see "Nesting").
 
 ### Pipeline
 
-1. **Trust.** The project root must be trusted (see "Trust prompt").
+1. **Trust.** The project root must be trusted (see "Trust prompt"). Nothing
+   is evaluated before that.
 2. **Evaluate.** Use `ActivationCache` when it hits, and evaluate otherwise,
    exactly as today.
 3. **Realize inputs.** Use a receipt or local pin when one exists. Otherwise
@@ -385,9 +393,12 @@ recognize the layer (see "Nesting").
    computes its environment in the build sandbox rather than on the host. It
    is also why the env layer can reuse the capture without running package
    code on `cd`.
-6. **Launch on the host.** The launcher applies the captured env, runs the
-   hook, and starts the shell or command in the cwd. Nothing is sandboxed:
-   there is a TTY, stdin, network, the real `$HOME` and the live checkout.
+6. **Approve the hook** on its first run (see "Trust prompt").
+7. **Launch on the host.** The launcher applies the composed env, defines
+   stdenv's functions, runs the hook, sets the layers above the flake again
+   (see "Precedence"), and starts the shell or command in the cwd. Nothing is
+   sandboxed: there is a TTY, stdin, network, the real `$HOME` and the live
+   checkout.
 
 Steps 2–5 are the same work `mise install` and `mise x` do for the env layer
 (Part 2). Develop adds only the launch.
@@ -398,7 +409,9 @@ mise-pkg runs a fixed script after `. $stdenv/setup`:
 
 - `env -0` gives the exported variables, NUL-separated, so values never need
   to be parsed as shell.
-- `declare -f` gives the shell functions. These are used only by `--bash`.
+- `declare -f` gives the shell functions. The launcher defines them before
+  the hook, and `--bash` keeps them in the session. They are code, so they
+  are never exported and never reach a data-only consumer.
 - The hook text is already known from the derivation (`DevShellPlan::shell_hook`).
 
 Filtering, in mise-pkg (`DevShellEnv`):
@@ -421,19 +434,59 @@ Filtering, in mise-pkg (`DevShellEnv`):
   matches `nix develop`'s impure mode closely enough to be predictable, and it
   is the rule Part 2 uses too.
 
+### Code-bearing variables
+
+Setup can export a variable whose value makes a shell or an unrelated host
+program run code as soon as it starts, without the user starting anything
+from the shell. A data-only consumer must not apply those. mise-pkg
+classifies them in `mise_pkg_core::is_code_bearing` (`crates/mise-pkg-core/src/env_code.rs`), and `DevShellEnv` and
+`HookExports` mark them (`code_bearing()`, `data_variables(policy)`).
+
+| Group | Names | Why |
+|---|---|---|
+| Shell startup | `BASH_ENV`, `ENV`, `ZDOTDIR`, `FPATH`, `XDG_CONFIG_HOME` | the next shell sources files from there |
+| Prompts | `PROMPT_COMMAND`, `PS0`–`PS4`, `PROMPT`, `RPROMPT` | evaluated by the user's interactive shell (prompt expansion runs `$(…)`) |
+| Exported functions | `BASH_FUNC_*`, any name containing `%%` | bash imports them as functions |
+| Dynamic loader | `LD_*`, `DYLD_*` | preloads, audit modules and library search paths reach every dynamically linked host program |
+| Commands run for the user | `EDITOR`, `VISUAL`, `PAGER`, `MANPAGER`, `BROWSER`, `LESSOPEN`, `LESSCLOSE`, `SUDO_ASKPASS`, `SSH_ASKPASS` | other programs run the value |
+| Git | `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `GIT_EDITOR`, `GIT_PAGER`, `GIT_EXTERNAL_DIFF`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG`, `GIT_CONFIG_*` | git runs or loads them, and `GIT_CONFIG_*` can set any config, including commands |
+| Runtimes | `PYTHONSTARTUP`, `PERL5OPT`, `PERL5DB`, `RUBYOPT`, `NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `DOTNET_STARTUP_HOOKS`, `CORECLR_*` | startup code or options naming code, loaded into every run |
+| glibc | `GCONV_PATH` | conversion modules loaded by unrelated programs |
+
+Search paths such as `PATH`, `PKG_CONFIG_PATH` or `PYTHONPATH` stay data:
+like `PATH`, they choose what runs only when the user starts that program.
+
+- **Data-only consumers** drop the code-bearing variables and report them:
+  activation, `mise shell`, `mise env`, `mise x`/`mise run` without `--hook`,
+  and the composition of the layer (`DevShellLayer { policy: Some(..) }`).
+  Each command reports the names once on stderr, never the values.
+- **Explicit, trusted hook runs** (`mise flake develop`, `--hook`) apply
+  every captured variable and the functions, as `nix develop` does, after the
+  hook approval.
+- **Allowlist mode.** `EnvPolicy::Allowlist` keeps only reviewed names, and
+  never a code-bearing one. mise exposes it as a setting,
+  `flake.env_allowlist = [...]`, for users who want the layer to carry only
+  named variables.
+- A recorded hook export is replayed under the same rule, so a hook that sets
+  `PROMPT_COMMAND` takes effect only when the hook runs again, explicitly.
+
 ### `$SHELL` versus bash
 
 - **Default (`$SHELL`).** mise writes a short launcher script into a private
-  0700 runtime dir. The script sets the captured exports and `eval`s the hook
-  in a non-interactive bash on the live checkout. If the hook exits, the
-  session ends with its status, as in `nix develop`. Otherwise the script
-  `exec`s `$SHELL` (or the command). The user keeps their own prompt,
-  completions and rc files. They get the hook's exports but not its functions
-  or aliases, the same trade direnv and nix-direnv make. If `$SHELL` is unset,
+  0700 runtime dir. The script runs in a non-interactive bash on the live
+  checkout, with the composed env. It defines stdenv's captured functions,
+  so a hook can call `addToSearchPath` and the like as under `nix develop`,
+  then `eval`s the hook. If the hook exits, the session ends with its status,
+  as in `nix develop`. Otherwise the script sets the layers above the flake
+  again (see "Precedence") and `exec`s `$SHELL` (or the command). The
+  functions are not exported, so they are gone after the `exec`. The user
+  keeps their own prompt, completions and rc files. They get the hook's
+  exports but not its functions or aliases, the same trade direnv and
+  nix-direnv make. If `$SHELL` is unset,
   or is a shell mise can't identify, mise falls back to bash.
 - **`--bash`.** An interactive bash with `--rcfile` set to a generated file.
-  That file restores the exports and the `declare -f` functions, then `eval`s
-  the hook. `genericBuild`, `unpackPhase` and the other phase functions work,
+  That file defines the `declare -f` functions, `eval`s the hook, then sets
+  the layers above the flake again. `genericBuild`, `unpackPhase` and the other phase functions work,
   for people who use the dev shell to debug builds. Which bash to use is open
   question 2.
 - **Rules for generated files.** mise never interpolates user arguments into
@@ -447,36 +500,54 @@ The trust model stays mise's own: a trusted directory may run its code on
 explicit commands. That code includes `[env] _.source`, tasks, and now stdenv
 setup in a sandbox plus the hook on the host.
 
-- **Untrusted, TTY.** develop prompts once, with mise's existing trust prompt
-  and flake-specific text:
-  ```
-  mise flake develop runs code from /home/u/proj:
-    - the flake's stdenv setup, in a sandbox
-    - its shellHook (24 lines), with your permissions, network and files
-  Trust /home/u/proj? [y/N]
-  ```
-  `y` records the same trust entry as `mise trust`.
-- **Untrusted, no TTY.** develop fails with today's message and hint
-  (`project_dir_trust_hint`).
-- **Paranoid mode.** mise also records the hook's SHA-256 at trust time.
-  develop re-prompts, or fails without a TTY, when the hook text changes.
-  Outside paranoid mode, trusting the directory covers its hook. This is the
-  same level as tasks: the hook is project code pinned by `flake.lock`.
-- **`--sandbox`.** No hook runs unless asked (`--sandbox --hook`), so CI can
-  run setup-only shells. The trust requirement stays, because setup and
-  builders run regardless.
-- **Implicit trust.** mise implicitly trusts the active config for `exec`,
-  `run` and `install` outside CI and paranoid mode. That trust also covers the
-  env layer's sandboxed setup capture, the same way it covers tasks and
-  `_.source` today. It never runs the hook, because those commands never do.
-  `mise flake develop` does not get implicit trust: it prompts, because it
-  runs the hook on the host. See open question 11.
+Trust comes in two steps, because the hook is known only after evaluation,
+and evaluation needs trust.
+
+1. **Directory trust, before anything is evaluated.** It covers evaluation,
+   realizing inputs and the sandboxed setup capture.
+   - **Untrusted, TTY.** The first command that needs the layer prompts once,
+     with mise's existing trust prompt and flake-specific text. It names what
+     will run, without evaluating:
+     ```
+     mise runs the stdenv setup of the flake in /home/u/proj, in a sandbox,
+     and puts its development shell in this command's environment.
+     Trust /home/u/proj? [y/N]
+     ```
+     `y` records the same trust entry as `mise trust`.
+   - **Untrusted, no TTY.** The command fails with today's message and hint
+     (`project_dir_trust_hint`).
+   - **Implicit trust.** mise implicitly trusts the active config for `exec`,
+     `run` and `install` outside CI and paranoid mode. That covers this step,
+     the same way it covers tasks and `_.source` today, and nothing more.
+2. **Hook approval, after evaluation, before the hook first runs on the
+   host.** `mise flake develop` and `--hook` on `mise x`/`mise run` need an
+   explicit trust entry (implicit trust is not enough), and then show the
+   evaluated hook:
+   ```
+   The shellHook of /home/u/proj#default runs with your permissions,
+   network and files (24 lines, sha256 3f9a…). [v]iew, [y]es, [N]o?
+   ```
+   `v` pages the hook text. `y` records a `hook` grant next to the trust
+   entry. Without a TTY the command fails with the exact
+   `mise trust --allow hook` command to run. `mise trust --show` prints the
+   hook text and its digest, so it can be reviewed first.
+   - **Outside paranoid mode** the grant is `{project}`: once approved, later
+     hook changes are covered, like tasks. The hook is project code pinned by
+     `flake.lock`.
+   - **Paranoid mode** binds the grant to the hook's SHA-256. A changed hook
+     re-asks, or fails without a TTY.
+
+- **`--sandbox`.** Develop runs the hook in the sandbox too, by default, and
+  `--no-hook` skips it, the same rule as live develop. CI can run setup-only
+  shells with `--sandbox --no-hook`. Directory trust stays required, because
+  setup and builders run regardless. The hook approval is not needed: the
+  hook runs without the checkout's write access, the network or the real home.
 - **Why this differs from `_.source`.** hook-env already runs a trusted
   config's `_.source` on every recompute. Flake hooks are deliberately
   stricter for two reasons. They routinely have side effects (git-hooks.nix
   installs `.git/hooks`, others start services or print banners). And
   producing the setup env means running stdenv, which is package code. So the
-  flake layer on `cd` is data only.
+  flake layer on `cd` is data only, without code-bearing variables.
 
 ### Linux and macOS
 
@@ -516,8 +587,19 @@ it fails with today's message when Bubblewrap is missing.
   `__MISE_DIFF` for children, as `paths_for_child` does today for package
   discovery paths (`packages/activation.rs:55-67`).
 - **Inside a develop shell:**
-  - `MISE_FLAKE_SHELL` is set, and `hook-env` and `mise x` treat the flake
-    layer as already applied. They don't re-add it, and they don't revert it.
+  - develop sets `MISE_FLAKE_SHELL=<root>\0<flake ref>#<attribute>\0<drv path>`
+    (encoded as one value) and `__MISE_FLAKE_DIFF`, the layer's own changes in
+    `__MISE_DIFF`'s format.
+  - `hook-env` and `mise x` compute their own selection first: the project
+    root, the selector (key, `MISE_FLAKE`, `--flake=REF`, or `--no-flake`)
+    and the cached drv path. Only when all three match the marker do they
+    treat the layer as already applied, and neither re-add nor revert it.
+  - Otherwise the marker is stale: after `cd` into another project, a nested
+    `mise x` for another project, `--flake=REF` naming another shell, or
+    `--no-flake`. mise reverts `__MISE_FLAKE_DIFF` from the base, removes
+    both markers for children, and composes the new selection (or none). The
+    hook's live side effects stay, as they do after leaving a `nix develop`
+    shell's directory.
   - `mise flake develop` inside develop starts a fresh composition from the
     reverted base.
 
@@ -553,6 +635,14 @@ hook = "develop"           # develop | capture | never
     `flake =`.
   - None of these selectors moves the layer's position in the precedence
     table below.
+  - **The anchor.** Layers 1 and 3 split configs by an anchor directory.
+    With the key, it is the directory of the config that names the flake.
+    With `--flake`, `MISE_FLAKE`, a task's `flake =` or `flake.activate`,
+    no config names it, so the anchor is the flake's own directory (the one
+    with `flake.nix`). Configs in the anchor directory or below it are
+    project tools (layer 3). Configs above it, and the global config, are
+    outer tools (layer 1). So `mise x --flake` from a project whose
+    `mise.toml` sits beside `flake.nix` gives the same precedence as the key.
 - **Flake-only, no `mise.toml`:** set `flake.activate = true` in the global
   config. Activation then treats a trusted directory with `flake.nix` as if a
   config there said `shell = "default"`. `mise x` and `mise run` do the same.
@@ -566,9 +656,9 @@ Lowest to highest. Each layer is computed from the one below it.
 | # | Layer | Source | Notes |
 |---|---|---|---|
 | 0 | Inherited env | `PRISTINE_ENV` (the process env with `__MISE_DIFF` reversed) | |
-| 1 | Outer tools | `[tools]` from configs less specific than the one naming the flake (global, parent dirs): bins and `exec_env` | e.g. a global `node` |
-| 2 | **Flake shell** | captured setup env (+ captured hook exports if `hook = "capture"`) | `PATH`, `XDG_DATA_DIRS` prepend; others replace |
-| 3 | Project tools | `[tools]` from the naming config and more specific ones: bins and `exec_env` (`GOROOT`, `JAVA_HOME`, …) | tool bins go **before** flake `PATH` |
+| 1 | Outer tools | `[tools]` from configs above the anchor (global, parent dirs): bins and `exec_env` | e.g. a global `node` |
+| 2 | **Flake shell** | captured setup env (+ captured hook exports if `hook = "capture"`, or the live hook's exports with `--hook`) | `PATH`, `XDG_DATA_DIRS` prepend; others replace; code-bearing ones only with `--hook` |
+| 3 | Project tools | `[tools]` from configs in the anchor directory or below: bins and `exec_env` (`GOROOT`, `JAVA_HOME`, …) | tool bins go **before** flake `PATH` |
 | 4 | `[env]`, all configs | non-tool directives, global first and closest last, then `tools = true` directives, as today | templates see layers 0–3 (`{{env.PKG_CONFIG_PATH}}` includes the flake's); `_.path` stays ahead of tool bins |
 | 5 | `[packages]` | where mise applies them today (`mise x`, tasks; not hook-env) | prepends pkg-config/CMake dirs onto what 0–4 produced (`mise_pkg_env::activation`) |
 | 6 | Task | task tools, `env`, task `[packages]`, task `flake =` override | computed per task from a fresh base, as `prepare_task_context` does today |
@@ -580,6 +670,11 @@ Where this goes in the code:
   (`ToolSource`).
 - **Layer 2** is inserted between them, both for variables and for
   `tool_paths` in `list_final_paths_split`.
+- **A live hook stays at layer 2.** The hook runs after the whole env is
+  composed, so its exports would otherwise replace layers 3–6. The launcher
+  therefore gets what layers 3–6 set (`DevShellLaunch::above`) and sets it
+  again after the hook: their variables win, and the project's tool bins go
+  back ahead of the hook's `PATH` entries. Variables only the hook sets stay.
 - **Layer 4 is unchanged.** Every `[env]` stays above the flake, including the
   global config's, because an explicit `[env]` entry is always user intent.
   Keeping it unchanged also leaves `Config::load_env` and its cache untouched.
@@ -646,24 +741,33 @@ when `[flake]` is set. Without `[flake]`, nothing changes.
 | `hook =` | `mise flake develop`, `mise x --hook`, `mise run --hook` | `hook-env`, `mise shell`, `mise env`, `mise x`/`run` without `--hook` |
 |---|---|---|
 | `develop` (default) | runs the hook | setup env only |
-| `capture` | runs the hook, then records which exported variables it added or changed, as data | applies setup env + recorded hook exports, if the recording matches the current hook text and setup env; otherwise setup env only + one warning |
+| `capture` | runs the hook. `mise flake develop` and `mise x --hook` then record which exported variables it added or changed, as data; `mise run --hook` does not record | applies setup env + recorded hook exports, if the recording matches the current hook text and setup env; otherwise setup env only + one warning |
 | `never` | doesn't run it (same as `--no-hook`) | setup env only |
 
 - **`--hook` in tasks.** With `mise run --hook`, each task that uses the layer
   runs the hook in its own bash before its command, so no hook state crosses
   tasks.
 
-- **Diff rules for a capture.** The capture follows `_.source`'s
-  `EnvDiff::from_bash_script` rules: changes are diffed against the setup env,
-  and a `PATH` change is kept only as a pure prepend.
+- **Diff rules for a capture.** Changes are diffed against the env the hook
+  started with, as `_.source`'s `EnvDiff::from_bash_script` does, before the
+  layers above are set again. A `PATH` change is kept as the entries the hook
+  prepended plus the entries it removed (`HookExports::path_prepend` and
+  `path_remove`). A replay removes those entries only from the shell's own
+  `PATH` entries, which is what numtide's devshell needs: its hook removes
+  stdenv's `/path-not-set` (and the bash entry) before prepending its own
+  directories. A hook that appends or reorders `PATH`, or removes an
+  inherited entry, is not replayed for `PATH`, and activation says so once.
+  Code-bearing exports are recorded but never replayed as data.
 - **What a capture records.** A capture runs on the live checkout, so it can
   record paths in the checkout, such as `PATH=$PWD/bin:$PATH`. It records only
   exports: no functions, aliases or side effects. Side effects such as
   git-hooks.nix installing `.git/hooks` happen only when develop runs the hook.
 - **How a capture is keyed:** hook text SHA-256, captured setup env digest, and
   project root.
-- **Refreshing a capture.** Only `mise flake develop` refreshes it. Activation
-  never does.
+- **Refreshing a capture.** `mise flake develop` and `mise x --hook` refresh
+  it; develop is `mise x --flake --hook` under option B, so this is one rule.
+  `mise run --hook` runs the hook once per task, possibly in parallel, and
+  does not record. Activation never does.
 
 ### Activation (`mise activate`, `hook-env`)
 
@@ -673,16 +777,36 @@ evaluates, fetches, builds, runs setup, or runs the hook.
 - **Prompt path (nothing changed).**
   - mise's existing hook-env fast path compares its watch files and session
     state, and returns early.
-  - The flake adds `flake.nix`, `flake.lock`, the trust entry, and up to 64
-    files from the `ActivationCache` trace (stored in the payload) to the
-    session's `watch_files`.
+  - The flake adds `flake.nix`, `flake.lock`, the trust entry, the project's
+    **layer generation file**, and files from the `ActivationCache` trace
+    (stored in the payload) to the session's `watch_files`.
+  - **Layer generation.** Every successful prepare (`mise install`, or a
+    refreshing `mise x`/`mise run`/`mise flake develop`) rewrites
+    `$MISE_STATE_DIR/flake/<project key>/generation`. The session watches it
+    even when no layer is prepared yet, so after a "not prepared" prompt the
+    next prompt recomputes as soon as `mise install` finishes. hook-env's
+    existing `latest_update` comparison is what notices the new mtime.
+  - **Trace size.** The trace records every path evaluation read (#464 does
+    not truncate it). The session watches all of them up to
+    `flake.watch_limit` (default 256 files, about 0.3 ms of `stat`s). Beyond
+    that it watches the first files of the trace, which are the flake's own
+    `.nix` files, plus the generation file. For a shell whose trace exceeds
+    the limit, the change path re-checks the whole trace on every `cd` into
+    the project and every explicit command, and activation prints once,
+    when the layer is applied: `mise: flake shell .#default reads N files;
+    edits to most of them are noticed on cd or "mise install"`. Raising the
+    limit trades prompt time for promptness.
   - When `env_cache` is on, `compute_env_cache_key` also includes the cache
     entry identity and the capture digest.
   - Target: no measurable change from today's hook-env fast path.
 - **Change path (a watched file changed, or `cd` into the project).**
   1. **`ActivationCache::lookup`** (about 0.4 ms in #464) against the checkout.
-     A hit's `payload` holds everything activation needs: the filtered env
-     after the layer 2 rules, the input-tree identity, and the hook-capture key.
+     A hit's `payload` holds everything activation needs: the layer's own
+     values (the captured variables, and the `PATH`/`XDG_DATA_DIRS` entries it
+     prepends), the input-tree identity, and the hook-capture key. It never
+     holds values composed against an inherited env: `mise install` runs in
+     another shell than the prompt, so composition with the current inherited
+     env (`dev_shell_layer`) happens at step 3, on every apply.
      The derivation graph is never decoded on this path (it costs 30–130 ms).
   2. **A seal check of the host-visible input tree.** This stats one seal
      marker per top-level store object, not every file, and costs O(objects).
@@ -718,8 +842,10 @@ Why trusting the seal on the prompt path is acceptable:
 
 | Command | Flake layer behavior |
 |---|---|
-| `mise install` | Evaluate, realize, make inputs host-visible, capture env, and store the `ActivationCache` entry with its payload. This is the "prepare" step for activation. |
+| `mise install` | Evaluate, realize, make inputs host-visible, capture env, store the `ActivationCache` entry with its payload, and bump the layer generation. This is the "prepare" step for activation. |
 | `mise x`, `mise run` | Use a cache hit after a full fingerprint check. On a miss, refresh like `mise install` when `exec_auto_install` or `task.run_auto_install` allows it (both default to true). Otherwise fail with the miss. |
+| `mise x --hook` | Like `mise x`, then run the hook. In `capture` mode it also refreshes the hook capture. |
+| `mise run --hook` | Like `mise run`, then run the hook in each task. Never records a capture. |
 | `mise flake develop` | Refresh, then launch. In `capture` mode it also refreshes the hook capture. |
 | `mise env` | Like `mise x`. |
 | `mise shell --flake` | Refresh like `mise x`, then set `MISE_FLAKE`. Later prompts apply the layer from the cache. |
@@ -748,11 +874,27 @@ something would need the network. Activation needs no network at all.
 | `--build-import <DRV^OUT>` | gone. Import-from-derivation follows `nix.local_builds` (the generator builds in the sandbox like any other local build, announced first). New setting `nix.import_from_derivation = true` to refuse it. | builders are already sandboxed and announced; IFD only adds *when* they run |
 | `--large-eval` | gone. Evaluate with the standard profile, then retry once with the large profile on a budget error, and log it. Setting `nix.eval_memory = "standard" \| "large" \| "auto"` (default `auto`). | grants no trust today |
 | `--go-vendor <DRV>`, `--go-toolchain <PATH>` | gone. The planner identifies Go vendor derivations and their toolchain structurally. They run under the same local-build policy plus the Go proxy grant below. | the grant that matters is what may reach proxy.golang.org |
-| `--public-go-module`, `--public-go-sum` | **trust grant** `go-proxy`: in a TTY, mise shows the number of modules and the `go.sum` SHA-256, asks once, and records `{project, go.sum digest}` in the trust store. Non-TTY: `mise trust --allow go-proxy` (exact command in the error). Setting `nix.go_proxy = "ask" \| "never"`. | the risk is leaking private module names; binding the grant to the reviewed `go.sum` digest keeps today's guarantee, and recording it removes "repeat offline" |
+| `--public-go-module`, `--public-go-sum` | **trust grant** `go-proxy`, bound to the exact list of `module@version` names that would go to proxy.golang.org (see below). Setting `nix.go_proxy = "ask" \| "never"`. | the risk is leaking private module names; the user reviews every name before any is sent, and recording the grant removes "repeat offline" |
 | `--allow-shallow-git <PIN>` | **trust grant** `shallow-git`: on first need, mise computes the pin itself and asks. It records `{project, flake.lock entry, pin}`, and a changed `flake.lock` entry re-asks. | today the user has to hand-assemble the pin; mise can do that and show it |
 | `--no-build` | stays (backed by `nix.local_builds`) | |
 | `flake run --sandbox` | stays | |
 
+- **The Go proxy grant.** The risk is disclosure of private module names, so
+  approval must come from reviewing those names, not from a count or a
+  digest mise derived from the checkout.
+  - `mise flake go-modules [FLAKE]` lists every `module@version` that the
+    build would request from proxy.golang.org, sorted, one per line, and
+    prints the SHA-256 of that list. It sends nothing.
+  - In a TTY, the first build that needs the proxy shows the same list
+    (paged when it is long, with the count first) and asks once. `y` records
+    `{project, list digest}`.
+  - Without a TTY, the build fails with the list's digest and the commands to
+    run: `mise flake go-modules` to review, then
+    `mise trust --allow go-proxy=<sha256>`. The digest is supplied by the
+    user after their review, as `reviewed_go_modules` requires today, and
+    mise records the grant only if it matches the current list.
+  - Any change to the list (a new module, a new version) re-asks. Offline
+    runs reuse the recorded grant.
 - **Where grants live.** Grants go in mise's trust store, next to the
   directory's trust entry, with a `kind`, a `binding` digest and a timestamp.
   They don't go in the project, because a project must not grant itself
@@ -774,9 +916,13 @@ What mise-pkg owns (CLI-independent, synthetic-fixture tested):
   - **System store:** in place.
   - **Verification:** `seal_check()` (cheap), `verify_fingerprints()`
     (cold-run-speed), and `verify_bytes()` (today's).
-- **`DevShellEnv::launch(Launch { shell: Shell::User | Shell::Bash, hook, cwd, argv })`**
+- **`DevShellLaunch { env, bash, hook, functions, above, record, runtime }`**
   returns a `Command` with no sandbox and inherited stdio, and writes the
-  launcher or rcfile to a caller-supplied private dir.
+  launcher or rcfile to a caller-supplied private dir. It defines the
+  functions before the hook and sets `above` again after it.
+- **`mise_pkg_core::is_code_bearing` and `EnvPolicy`**, used by
+  `DevShellEnv::data_variables`, `HookExports::data_variables` and
+  `DevShellLayer::policy`.
 - **`DevShellEnv::capture_hook(cwd)`** runs the hook on the live checkout in a
   non-interactive bash and returns the exported diff.
 - **`mise_pkg_env::flake_layer(inherited, &DevShellEnv) -> overrides`** applies
@@ -887,13 +1033,13 @@ and run on linux-x64 and macos-arm64.
 
 | Test | Workflow | Proves |
 |---|---|---|
-| `test_flake_selectors` (new, nix/17) | flake only + mixed | `mise x --flake -- cmd` and `mise run --flake` work with no `mise.toml`; the same precedence matrix as the key (mise `go` beats flake `go` either way); `--flake=.#ci` replaces the key's selection and `--no-flake` drops it; a task's own `flake =` beats `--flake`; the hook marker appears only with `--hook`; an untrusted flake named by `--flake` prompts in a TTY and fails without one |
+| `test_flake_selectors` (new, nix/17) | flake only + mixed | `mise x --flake -- cmd` and `mise run --flake` work with no `mise.toml`; the same precedence matrix as the key (mise `go` beats flake `go` either way); `--flake=.#ci` replaces the key's selection and `--no-flake` drops it; a task's own `flake =` beats `--flake`; the hook marker appears only with `--hook`; an untrusted flake named by `--flake` prompts in a TTY and fails without one; a code-bearing export (`BASH_ENV`) reaches the command only with `--hook`, and is reported otherwise; a `--hook` export does not override project `go` or `[env]` |
 | `test_nix_flake_workflow_slow` (rewritten, nix/18) | flake only | develop via `script`: TTY, stdin, a write to the live checkout persists; hook ran exactly once; `--no-hook`; `--sandbox` still leaves `git status --ignored` clean; `--bash` has `genericBuild`; offline rerun with a dead proxy; no `mise.toml`/`mise.lock` created |
-| `test_flake_develop_trust` (new, nix/18) | flake only | untrusted: TTY prompt, non-TTY error with hint; paranoid mode re-prompts on a changed hook |
-| `test_flake_trust_grants` (new, nix/21) | flake only | Go proxy grant asked once, recorded, reused offline; changed `go.sum` re-asks; `nix.go_proxy = "never"` refuses; shallow Git grant bound to the lock entry |
+| `test_flake_develop_trust` (new, nix/18) | flake only | untrusted: TTY prompt, non-TTY error with hint; implicit trust runs setup but `--hook` still asks for the hook approval; the approval shows the hook digest; paranoid mode re-prompts on a changed hook; `--sandbox` runs the hook and `--sandbox --no-hook` does not; inside develop, `cd` to another project or `mise x --no-flake` removes the develop layer |
+| `test_flake_trust_grants` (new, nix/21) | flake only | `mise flake go-modules` lists the names and sends nothing; the TTY prompt shows every name; a non-TTY `--allow go-proxy=<sha256>` with a wrong digest is refused; Go proxy grant recorded and reused offline; a changed module list re-asks; `nix.go_proxy = "never"` refuses; shallow Git grant bound to the lock entry |
 | `test_nix_project_workflow_slow` (unchanged) | mise project | no `[flake]` means no layer and today's behavior |
 | `test_nix_mixed_workflow_slow` (rewritten, nix/19) | mixed | precedence matrix: mise `go` beats flake `go`, flake beats a global tool, `[env]` beats a flake var, `{{env.X}}` sees the flake var, task env on top; two parallel tasks with different `flake =` and packages don't leak; `hook = "develop"` never writes the marker from `mise x`/`mise run`; `capture` replays the export without the marker; `MISE_FLAKE` and `mise shell --flake` select a shell for the session without running the hook; `flake.lock` edit leaves `mise.lock` alone and vice versa |
-| `test_flake_activate` (new, nix/20) | mixed + flake only | `cd` before `mise install`: "not prepared" and no layer; after: layer applied, hook marker absent; edit `flake.nix`: stale warning, last good kept; `mise install` refreshes; leaving reverts every flake var; offline activation works; untrusted dir gets nothing; `flake.activate = true` covers a flake-only dir |
+| `test_flake_activate` (new, nix/20) | mixed + flake only | `cd` before `mise install`: "not prepared" and no layer; after `mise install` the next prompt applies the layer without a `cd`; hook marker absent; `PATH` composes against the current shell's `PATH`, not the one `mise install` ran in; an edit to a file only the trace names is noticed; a devshell-style hook capture replays its `PATH` (placeholder removed); edit `flake.nix`: stale warning, last good kept; `mise install` refreshes; leaving reverts every flake var; offline activation works; untrusted dir gets nothing; `flake.activate = true` covers a flake-only dir |
 | `test_flake_activate_perf` (mise-pkg harness, not CI-gating) | perf | `hyperfine` of `mise hook-env` on prompt and change paths for nix-direnv and git-hooks.nix shells on bamboo and jdx-mini-m6; target under 10 ms over baseline on a hit |
 
 The real-project script (`scripts/nix-real-workflows.sh`) and mise-pkg's
@@ -911,9 +1057,12 @@ and activation timings.
   activation with `hook = "develop"`. That is open question 1, and the
   detection hint keeps it from being silent.
 - **`gitignoreSource` shells depend on every tracked file.** #464's precision
-  limit means any edit makes the layer stale. This is sound but noisy. The
-  stale warning is once per change, and the follow-up in #464 (origin-carrying
-  strings) narrows it.
+  limit means any edit makes the layer stale. Such traces usually exceed
+  `flake.watch_limit`, so the prompt path notices edits to the flake's own
+  files at once, and edits to the rest on the next `cd` or explicit command
+  (see "Trace size"). This is sound but noisy when noticed. The stale warning
+  is once per change, and the follow-up in #464 (origin-carrying strings)
+  narrows it.
 - **IFD evaluations are never cached by #464.** Such projects always miss on
   the change path, and run on their last good layer until `mise install`.
   Document it.
