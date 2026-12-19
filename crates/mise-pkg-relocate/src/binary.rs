@@ -941,18 +941,38 @@ fn checked_bytes(signed: Vec<u8>, path: &Path, before: &[Slice<'_>]) -> io::Resu
     Ok(signed)
 }
 
-/// Sign `data`, a Mach-O image relocation changed, in place without
-/// codesign when every slice carries a plain ad hoc signature, by hashing
-/// its code again ([adhoc]). Returns false, with `data` unchanged, for
-/// [sign] or [signed_copy] to sign it with codesign. The result depends
-/// only on `data`, so relocation and reuse make the same bytes.
+/// Sign `data`, the image at `input` as relocation changed it, in place
+/// without codesign when every slice carries a plain ad hoc signature, by
+/// hashing its code again ([adhoc]). Returns false, with `data` unchanged,
+/// for [sign] or [signed_copy] to sign it with codesign. The result depends
+/// only on `data` and the original's entitlements, so relocation and reuse
+/// make the same bytes. Strict codesign verification of the result still
+/// decides whether relocation accepts it.
 #[cfg(target_os = "macos")]
-pub(crate) fn sign_in_place(data: &mut [u8]) -> bool {
+pub(crate) fn sign_in_place(input: &Path, data: &mut [u8]) -> io::Result<bool> {
     #[cfg(test)]
     if NO_ADHOC.with(std::cell::Cell::get) {
-        return false;
+        return Ok(false);
     }
-    adhoc::resign(data)
+    // The entitlements must be the original's, as [sign_from] requires of
+    // codesign's output. Relocation may have rewritten a path in them, and
+    // their special slot cannot tell: nothing authenticates the hashes an
+    // original carries, so one may already match the rewritten blob.
+    // Relocation rewrites paths at the same length and never adds a blob,
+    // so an image without entitlements now had none before.
+    let Ok(after) = check_macho(data) else {
+        return Ok(false);
+    };
+    if after
+        .iter()
+        .any(|slice| slice.entitlements != Entitlements::default())
+    {
+        let original = crate::tree::read_file(input, crate::tree::INPUT_LIMIT)?;
+        if check_macho(&original).ok().as_ref() != Some(&after) {
+            return Ok(false);
+        }
+    }
+    Ok(adhoc::resign(data))
 }
 
 // Tests sign every image with codesign when set, per thread.
