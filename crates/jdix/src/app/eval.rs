@@ -6,6 +6,7 @@ use super::{Context, Error, Result};
 use mise_pkg_nix_eval::verified::{Attribute, AttributeRequest};
 use mise_pkg_nix_eval::{CompatibilityTarget, Expression, Printed};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Write;
 
 pub fn eval(ctx: &Context, cmd: Eval) -> Result<()> {
@@ -14,14 +15,21 @@ pub fn eval(ctx: &Context, cmd: Eval) -> Result<()> {
             "'--raw' and '--json' are mutually exclusive".into(),
         ));
     }
-    let environment: Option<BTreeMap<String, String>> =
-        ctx.globals.impure.then(|| std::env::vars().collect());
+    let environment = ctx.globals.impure.then(|| environment(std::env::vars_os()));
     let value = if cmd.expr.is_some() || cmd.file.is_some() {
         expression(&cmd, environment.as_ref())?
     } else {
         attribute(ctx, &cmd, environment.as_ref())?
     };
     print(&value, cmd.raw, cmd.json)
+}
+
+/// What `builtins.getEnv` reads with `--impure`. Nix strings here are
+/// UTF-8, so a variable whose name or value is not reads as unset, and the
+/// other variables still work.
+fn environment(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<String, String> {
+    vars.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
 }
 
 fn expression(cmd: &Eval, environment: Option<&BTreeMap<String, String>>) -> Result<Printed> {
@@ -95,4 +103,25 @@ fn print(value: &Printed, raw: bool, json: bool) -> Result<()> {
         writeln!(out, "{value}")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn variables_that_are_not_utf8_read_as_unset() {
+        let bad = || OsString::from_vec(b"\xff".to_vec());
+        let vars = [
+            (OsString::from("HOME"), OsString::from("/home/u")),
+            (OsString::from("BAD_VALUE"), bad()),
+            (bad(), OsString::from("x")),
+        ];
+        let env = environment(vars.into_iter());
+        assert_eq!(
+            env.into_iter().collect::<Vec<_>>(),
+            [("HOME".to_owned(), "/home/u".to_owned())]
+        );
+    }
 }
