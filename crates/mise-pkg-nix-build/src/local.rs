@@ -1,11 +1,12 @@
 //! Bind the local root and its lock to one immutable, in-memory snapshot.
 use crate::{BuildError, ClosureProfile, FetchedSources, Installable, ResolvedInstallable};
 use mise_pkg_nix_eval::verified::{FlakeClosure, LocalGitRevision, SourceOptions};
-use mise_pkg_store::source::{LargeSource, SourceSnapshot};
+use mise_pkg_store::source::{LargeSource, SourceReads, SourceSnapshot, SourceTrace};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 mod imports;
 
@@ -20,6 +21,7 @@ pub struct LocalFlake {
     git: Option<LocalGitRevision>,
     profile: ClosureProfile,
     omitted_gitlinks: bool,
+    trace: Option<Arc<SourceTrace>>,
 }
 
 impl LocalFlake {
@@ -95,6 +97,7 @@ impl LocalFlake {
             git: None,
             omitted_gitlinks: !gitlinks.is_empty(),
             profile: ClosureProfile::default(),
+            trace: None,
         })
     }
 
@@ -122,6 +125,38 @@ impl LocalFlake {
     pub fn with_closure_profile(mut self, profile: ClosureProfile) -> Self {
         self.profile = profile;
         self
+    }
+
+    /// Record which parts of the snapshot every later evaluation of it reads,
+    /// for [crate::activation::ActivationCache::store]. Reads made directly
+    /// through [Self::source] are not recorded. Recording costs a little
+    /// memory per distinct path and grants nothing.
+    #[must_use]
+    pub fn with_read_trace(mut self) -> Self {
+        self.trace = Some(Arc::new(SourceTrace::new()));
+        self
+    }
+
+    /// What evaluations of this snapshot have read so far, or `None` without
+    /// [Self::with_read_trace].
+    pub fn read_trace(&self) -> Option<SourceReads> {
+        self.trace.as_ref().map(|trace| trace.reads())
+    }
+
+    pub(crate) fn flake_dir(&self) -> &str {
+        &self.flake_dir
+    }
+
+    pub(crate) fn git(&self) -> Option<&LocalGitRevision> {
+        self.git.as_ref()
+    }
+
+    pub(crate) fn profile(&self) -> ClosureProfile {
+        self.profile
+    }
+
+    pub(crate) fn lock(&self) -> &str {
+        &self.lock
     }
 
     fn source_options(&self) -> SourceOptions<'_> {
@@ -343,6 +378,10 @@ impl LocalFlake {
                 "local flake lock does not match fetched inputs".into(),
             ));
         }
-        Ok(self.source()?)
+        let source = self.source()?;
+        Ok(match &self.trace {
+            Some(trace) => source.traced(trace),
+            None => source,
+        })
     }
 }

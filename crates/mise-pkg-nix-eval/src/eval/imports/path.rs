@@ -74,7 +74,7 @@ impl<'a> Eval<'a> {
                     self.lexical_source_path(&text)?
                 };
                 let (tree, path) = literal.target();
-                let (source, _) = self.archive(tree)?;
+                let source = self.archive_source(tree)?;
                 let (resolved, entry) = source
                     .resolve_metered(&path, false, |bytes| {
                         self.charge(bytes + 32)
@@ -113,9 +113,14 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         self.charge(512 + literal.target_len())?;
         let (tree, path) = literal.target();
-        let (source, root) = self.archive(tree)?;
         // The root has no relative basename. Nix uses the last component
-        // of the logical source path, including its hash.
+        // of the logical source path, including its hash. A filter can
+        // leave out files that hash, so that name exposes the identity.
+        let (source, root) = if path.is_empty() && name.is_none() {
+            self.archive(tree)?
+        } else {
+            self.archive_unobserved(tree)?
+        };
         let basename = if path.is_empty() { root } else { &path };
         let name = name.unwrap_or_else(|| basename.rsplit('/').next().unwrap());
         let charge = |bytes| {

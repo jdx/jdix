@@ -1,0 +1,681 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+use mise_pkg_nix_build::activation::{
+    ActivationCache, ActivationKey, ActivationLimits, ActivationSource, Lookup, Miss, Skipped,
+};
+use mise_pkg_nix_build::{
+    ClosureProfile, Installable, LocalFlake, LocalGitRevision, ResolvedInstallable,
+};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const SYSTEM: &str = "x86_64-linux";
+const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+const OTHER_REV: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+fn no_network(_: &str) -> std::io::Result<std::io::Empty> {
+    panic!("input-free flake attempted a download")
+}
+
+// A flake whose outputs read a file, import a module, test for an optional
+// file, list a directory and copy a filtered subtree.
+const FLAKE: &str = r#"{
+  outputs = { self }: let
+    mk = system: builtins.derivation {
+      name = "probe";
+      inherit system;
+      builder = "/bin/sh";
+      args = [
+        (builtins.readFile ./data.txt)
+        (import ./lib.nix).value
+        (if builtins.pathExists ./optional.nix then "optional" else "none")
+        (builtins.concatStringsSep "," (builtins.attrNames (builtins.readDir ./modules)))
+        (builtins.getEnv "HOME")
+        "${builtins.path {
+          path = ./src;
+          name = "src";
+          filter = path: type: builtins.baseNameOf path != "ignored.txt";
+        }}"
+      ];
+    };
+  in {
+    packages.x86_64-linux.default = mk "x86_64-linux";
+    packages.aarch64-linux.default = mk "aarch64-linux";
+    devShells.x86_64-linux.default = mk "x86_64-linux";
+    packages.x86_64-linux.rev = builtins.derivation {
+      name = "rev-${self.shortRev or "dirty"}";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    };
+    packages.x86_64-linux.whole = builtins.derivation {
+      name = "whole";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ "${self}" ];
+    };
+  };
+}
+"#;
+
+const LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}"#;
+
+struct Project {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    cache_dir: tempfile::TempDir,
+    untracked: BTreeSet<PathBuf>,
+    gitlinks: BTreeSet<PathBuf>,
+    git: Option<LocalGitRevision>,
+}
+
+impl Project {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (path, text) in [
+            ("flake.nix", FLAKE),
+            ("flake.lock", LOCK),
+            ("data.txt", "data"),
+            ("lib.nix", "{ value = \"lib\"; }"),
+            ("README.md", "readme"),
+            ("modules/a.nix", "{}"),
+            ("src/main.c", "int main;"),
+            ("src/ignored.txt", "ignored"),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        Self {
+            _dir: dir,
+            root,
+            cache_dir: tempfile::tempdir().unwrap(),
+            untracked: BTreeSet::new(),
+            gitlinks: BTreeSet::new(),
+            git: None,
+        }
+    }
+
+    fn cache(&self) -> ActivationCache {
+        ActivationCache::open(&self.cache_dir.path().join("activation")).unwrap()
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn key<'a>(&'a self, installable: Installable<'a>, system: &'a str) -> ActivationKey<'a> {
+        ActivationKey {
+            root: &self.root,
+            flake_dir: "",
+            system,
+            installable,
+            profile: ClosureProfile::Standard,
+            salt: b"test",
+        }
+    }
+
+    fn snapshot(&self) -> LocalFlake {
+        let untracked = &self.untracked;
+        let flake = LocalFlake::snapshot_at_with_gitlinks(
+            &self.root,
+            "",
+            |path| !untracked.contains(path),
+            &self.gitlinks,
+        )
+        .unwrap()
+        .with_read_trace();
+        match &self.git {
+            Some(git) if git.is_dirty() => flake
+                .with_dirty_git_revision(git.revision(), git.last_modified())
+                .unwrap(),
+            Some(git) => flake
+                .with_git_revision(git.revision(), git.last_modified(), git.rev_count())
+                .unwrap(),
+            None => flake,
+        }
+    }
+
+    fn evaluate(&self, installable: Installable<'_>, system: &str) -> ResolvedInstallable {
+        let flake = self.snapshot();
+        let inputs = flake.fetch(no_network).unwrap();
+        let resolved = flake
+            .resolve_installable(&inputs, system, installable)
+            .unwrap();
+        self.cache()
+            .store(
+                &self.key(installable, system),
+                &flake,
+                &resolved,
+                b"payload",
+            )
+            .unwrap()
+            .unwrap();
+        resolved
+    }
+
+    fn lookup(&self, installable: Installable<'_>, system: &str) -> Lookup {
+        let untracked = &self.untracked;
+        let mut include = |path: &Path| !untracked.contains(path);
+        self.cache().lookup(
+            &self.key(installable, system),
+            ActivationSource {
+                include: &mut include,
+                gitlinks: &self.gitlinks,
+                git: self.git.as_ref(),
+            },
+        )
+    }
+
+    fn hit(&self, installable: Installable<'_>) -> ResolvedInstallable {
+        match self.lookup(installable, SYSTEM) {
+            Lookup::Hit(hit) => {
+                assert_eq!(hit.payload(), b"payload");
+                let resolved = hit.resolved().unwrap();
+                assert_eq!(hit.drv_path(), resolved.closure.drv_path);
+                resolved
+            }
+            Lookup::Miss(miss) => panic!("expected a hit, got {miss:?}"),
+        }
+    }
+
+    fn miss(&self, installable: Installable<'_>) -> Miss {
+        match self.lookup(installable, SYSTEM) {
+            Lookup::Hit(_) => panic!("expected a miss"),
+            Lookup::Miss(miss) => miss,
+        }
+    }
+}
+
+const DEFAULT: Installable<'static> = Installable::Package("");
+
+fn changed(path: &str) -> Miss {
+    Miss::Changed(path.into())
+}
+
+#[test]
+fn a_hit_returns_the_saved_evaluation_until_a_read_file_changes() {
+    let project = Project::new();
+    assert_eq!(project.miss(DEFAULT), Miss::Absent);
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    assert_eq!(project.hit(DEFAULT), resolved);
+    // Files the evaluation never read do not matter.
+    project.write("README.md", "edited");
+    project.write("src/ignored.txt", "edited, but filtered out");
+    project.write("modules/a.nix", "{ edited = true; }");
+    assert_eq!(project.hit(DEFAULT), resolved);
+
+    for (path, text) in [
+        ("data.txt", "edited"),
+        ("lib.nix", "{ value = \"other\"; }"),
+        ("src/main.c", "int main(void);"),
+        ("flake.nix", &format!("{FLAKE}\n")),
+    ] {
+        project.write(path, text);
+        assert_eq!(project.miss(DEFAULT), changed(path), "{path}");
+        let fresh = project.evaluate(DEFAULT, SYSTEM);
+        assert_ne!(fresh.closure.drv_path, resolved.closure.drv_path, "{path}");
+        assert_eq!(project.hit(DEFAULT), fresh);
+    }
+}
+
+#[test]
+fn the_lock_system_and_selection_are_part_of_the_entry() {
+    let project = Project::new();
+    project.evaluate(DEFAULT, SYSTEM);
+    assert_eq!(
+        project.lookup(DEFAULT, "aarch64-linux").miss(),
+        Some(Miss::Absent)
+    );
+    assert_eq!(project.miss(Installable::DevShell(None)), Miss::Absent);
+    let shell = project.evaluate(Installable::DevShell(None), SYSTEM);
+    assert_eq!(project.hit(Installable::DevShell(None)), shell);
+    let other = project.evaluate(DEFAULT, "aarch64-linux");
+    assert!(
+        matches!(project.lookup(DEFAULT, "aarch64-linux"), Lookup::Hit(hit) if hit.resolved().unwrap() == other)
+    );
+
+    project.write("flake.lock", &format!("{LOCK}\n"));
+    assert_eq!(project.miss(DEFAULT), changed("flake.lock"));
+    fs::remove_file(project.root.join("flake.lock")).unwrap();
+    assert_eq!(project.miss(DEFAULT), changed("flake.lock"));
+}
+
+#[test]
+fn untracked_files_never_affect_a_lookup() {
+    let mut project = Project::new();
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    project.untracked.insert("optional.nix".into());
+    project.untracked.insert("modules/b.nix".into());
+    project.write("optional.nix", "{}");
+    project.write("modules/b.nix", "{}");
+    assert_eq!(project.hit(DEFAULT), resolved);
+    // Tracking a file the evaluation looked for invalidates the entry.
+    project.untracked.remove(Path::new("optional.nix"));
+    assert_eq!(project.miss(DEFAULT), changed("optional.nix"));
+    project.evaluate(DEFAULT, SYSTEM);
+    project.untracked.remove(Path::new("modules/b.nix"));
+    assert_eq!(project.miss(DEFAULT), changed("modules"));
+    // So does no longer tracking a file it read.
+    project.evaluate(DEFAULT, SYSTEM);
+    project.untracked.insert("data.txt".into());
+    assert_eq!(project.miss(DEFAULT), changed("data.txt"));
+}
+
+#[test]
+fn a_touched_but_identical_file_revalidates_by_hash() {
+    let project = Project::new();
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    let path = project.root.join("data.txt");
+    // Replace the file with an identical copy: new inode and times.
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "data").unwrap();
+    assert_eq!(project.hit(DEFAULT), resolved);
+    assert_eq!(project.hit(DEFAULT), resolved);
+    // Same size, different contents, same timestamps.
+    let times = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, "atad").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(times)
+        .unwrap();
+    assert_eq!(project.miss(DEFAULT), changed("data.txt"));
+}
+
+#[test]
+fn type_and_mode_changes_invalidate() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let project = Project::new();
+    project.evaluate(DEFAULT, SYSTEM);
+    let path = project.root.join("src/main.c");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(project.miss(DEFAULT), changed("src/main.c"));
+    project.evaluate(DEFAULT, SYSTEM);
+    fs::rename(
+        project.root.join("data.txt"),
+        project.root.join("data2.txt"),
+    )
+    .unwrap();
+    symlink("data2.txt", project.root.join("data.txt")).unwrap();
+    assert_eq!(project.miss(DEFAULT), changed("data.txt"));
+}
+
+#[test]
+fn git_metadata_matters_only_as_far_as_the_evaluation_can_see_it() {
+    let mut project = Project::new();
+    project.git = Some(LocalGitRevision::clean(REV, 1_700_000_000, Some(3)).unwrap());
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    // The default package never forces the metadata, only its shape.
+    project.git = Some(LocalGitRevision::clean(OTHER_REV, 1_800_000_000, Some(4)).unwrap());
+    assert_eq!(project.hit(DEFAULT), resolved);
+    project.git = Some(LocalGitRevision::dirty(REV, 1_700_000_000).unwrap());
+    assert_eq!(project.miss(DEFAULT), Miss::Git);
+    project.git = None;
+    assert_eq!(project.miss(DEFAULT), Miss::Git);
+
+    // `self.shortRev or "dirty"` forces the revision when it exists.
+    let rev = Installable::Package("rev");
+    project.git = Some(LocalGitRevision::clean(REV, 1_700_000_000, Some(3)).unwrap());
+    let clean = project.evaluate(rev, SYSTEM);
+    assert!(clean.closure.drv_path.ends_with("-rev-0123456.drv"));
+    project.write("README.md", "edited");
+    assert_eq!(project.hit(rev), clean);
+    project.git = Some(LocalGitRevision::clean(OTHER_REV, 1_700_000_000, Some(3)).unwrap());
+    assert_eq!(project.miss(rev), Miss::Git);
+    // When it is absent, the dirty shape still selects the fallback.
+    project.git = Some(LocalGitRevision::dirty(REV, 1_700_000_000).unwrap());
+    let dirty = project.evaluate(rev, SYSTEM);
+    assert!(dirty.closure.drv_path.ends_with("-rev-dirty.drv"));
+    project.git = Some(LocalGitRevision::clean(REV, 1_700_000_000, Some(3)).unwrap());
+    assert_eq!(project.miss(rev), Miss::Git);
+}
+
+#[test]
+fn exposing_the_whole_snapshot_depends_on_every_tracked_file() {
+    let mut project = Project::new();
+    let whole = Installable::Package("whole");
+    let resolved = project.evaluate(whole, SYSTEM);
+    project.untracked.insert("scratch".into());
+    project.write("scratch", "untracked");
+    assert_eq!(project.hit(whole), resolved);
+    project.write("README.md", "edited");
+    assert_eq!(project.miss(whole), changed("README.md"));
+    project.evaluate(whole, SYSTEM);
+    project.write("new.txt", "tracked");
+    assert_eq!(project.miss(whole), changed(""));
+}
+
+#[test]
+fn the_environment_is_never_read() {
+    let project = Project::new();
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    let args = &resolved.closure.derivations[&resolved.closure.drv_path].json["args"];
+    // builtins.getEnv "HOME" is empty in pure evaluation.
+    assert_eq!(args[4], "");
+}
+
+#[test]
+fn a_damaged_entry_is_a_miss_and_is_replaced() {
+    let project = Project::new();
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    let dir = project.cache_dir.path().join("activation");
+    let entry = fs::read_dir(&dir)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "entry"))
+        .unwrap();
+    let good = fs::read(&entry).unwrap();
+    for damaged in [
+        Vec::new(),
+        good[..good.len() / 2].to_vec(),
+        {
+            let mut bytes = good.clone();
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 1;
+            bytes
+        },
+        b"not an entry".to_vec(),
+    ] {
+        fs::write(&entry, &damaged).unwrap();
+        // Damage past the header shows when the result is read.
+        match project.lookup(DEFAULT, SYSTEM) {
+            Lookup::Miss(miss) => assert_eq!(miss, Miss::Unreadable),
+            Lookup::Hit(hit) => assert!(hit.resolved().is_err()),
+        }
+    }
+    // Damage in the header is a miss.
+    let mut bytes = good.clone();
+    bytes[40] ^= 1;
+    fs::write(&entry, &bytes).unwrap();
+    assert_eq!(project.miss(DEFAULT), Miss::Unreadable);
+    let fresh = project.evaluate(DEFAULT, SYSTEM);
+    assert_eq!(fresh, resolved);
+    assert_eq!(project.hit(DEFAULT), resolved);
+}
+
+#[test]
+fn concurrent_writers_and_readers_see_whole_entries() {
+    let project = Project::new();
+    let flake = project.snapshot();
+    let inputs = flake.fetch(no_network).unwrap();
+    let resolved = flake.resolve_installable(&inputs, SYSTEM, DEFAULT).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let cache = project.cache();
+                for _ in 0..20 {
+                    cache
+                        .store(&project.key(DEFAULT, SYSTEM), &flake, &resolved, b"payload")
+                        .unwrap()
+                        .unwrap();
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    match project.lookup(DEFAULT, SYSTEM) {
+                        Lookup::Hit(hit) => assert_eq!(hit.resolved().unwrap(), resolved),
+                        Lookup::Miss(miss) => assert_eq!(miss, Miss::Absent),
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(project.hit(DEFAULT), resolved);
+    let leftovers = fs::read_dir(project.cache_dir.path().join("activation"))
+        .unwrap()
+        .filter(|item| {
+            !item
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".entry")
+        })
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+#[test]
+fn store_refuses_untraced_snapshots_and_keys_for_other_snapshots() {
+    let project = Project::new();
+    let flake = LocalFlake::snapshot(&project.root, |_| true).unwrap();
+    let inputs = flake.fetch(no_network).unwrap();
+    let resolved = flake.resolve_installable(&inputs, SYSTEM, DEFAULT).unwrap();
+    let cache = project.cache();
+    assert_eq!(
+        cache
+            .store(&project.key(DEFAULT, SYSTEM), &flake, &resolved, b"")
+            .unwrap(),
+        Err(Skipped::Untraced)
+    );
+    let traced = project.snapshot();
+    traced
+        .resolve_installable(&inputs, SYSTEM, DEFAULT)
+        .unwrap();
+    let mut key = project.key(DEFAULT, SYSTEM);
+    key.flake_dir = "sub";
+    assert_eq!(
+        cache.store(&key, &traced, &resolved, b"").unwrap(),
+        Err(Skipped::Key)
+    );
+    // A cache inside the source root is refused.
+    let inside = ActivationCache::open(&project.root.join(".cache")).unwrap();
+    assert_eq!(
+        inside
+            .store(&project.key(DEFAULT, SYSTEM), &traced, &resolved, b"")
+            .unwrap(),
+        Err(Skipped::Key)
+    );
+    // A file edited after the snapshot cannot be bound to it.
+    project.write("data.txt", "edited");
+    assert_eq!(
+        cache
+            .store(&project.key(DEFAULT, SYSTEM), &traced, &resolved, b"")
+            .unwrap(),
+        Err(Skipped::Changed("data.txt".into()))
+    );
+}
+
+#[test]
+fn the_oldest_entries_are_collected() {
+    let project = Project::new();
+    let flake = project.snapshot();
+    let inputs = flake.fetch(no_network).unwrap();
+    let resolved = flake.resolve_installable(&inputs, SYSTEM, DEFAULT).unwrap();
+    let cache = ActivationCache::with_limits(
+        &project.cache_dir.path().join("activation"),
+        ActivationLimits {
+            entries: 2,
+            bytes: u64::MAX,
+        },
+    )
+    .unwrap();
+    for salt in [b"1", b"2", b"3"] {
+        let mut key = project.key(DEFAULT, SYSTEM);
+        key.salt = salt;
+        cache.store(&key, &flake, &resolved, b"").unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let entries = fs::read_dir(project.cache_dir.path().join("activation"))
+        .unwrap()
+        .count();
+    assert_eq!(entries, 2);
+}
+
+trait MissExt {
+    fn miss(self) -> Option<Miss>;
+}
+
+impl MissExt for Lookup {
+    fn miss(self) -> Option<Miss> {
+        match self {
+            Lookup::Hit(_) => None,
+            Lookup::Miss(miss) => Some(miss),
+        }
+    }
+}
+
+// Each expression becomes a derivation argument. `whole` says whether the
+// result depends on every tracked file, so editing an unread one misses.
+#[test]
+fn every_way_to_expose_the_snapshot_identity_is_recorded() {
+    for (expr, whole) in [
+        ("\"plain\"", false),
+        ("toString ./src", true),
+        ("toString ./.", true),
+        ("\"${./.}\"", true),
+        ("\"${./src}\"", false),
+        ("self.outPath", true),
+        ("self.sourceInfo.outPath", true),
+        ("self.narHash", true),
+        (
+            "builtins.toJSON (builtins.unsafeGetAttrPos \"a\" { a = 1; })",
+            true,
+        ),
+        ("builtins.toJSON __curPos", true),
+        (
+            "toString (builtins.unsafeGetAttrPos \"a\" { a = 1; }).line",
+            false,
+        ),
+        (
+            "toString (builtins.attrNames (builtins.unsafeGetAttrPos \"a\" { a = 1; }))",
+            false,
+        ),
+        (
+            "\"${builtins.path { path = ./.; filter = p: t: baseNameOf p != \"README.md\"; }}\"",
+            true,
+        ),
+        (
+            "\"${builtins.path { path = ./.; name = \"x\"; filter = p: t: baseNameOf p != \"README.md\"; }}\"",
+            false,
+        ),
+        ("builtins.readFile (./. + \"/data.txt\")", false),
+        ("builtins.hashFile \"sha256\" ./data.txt", false),
+        (
+            "toString (builtins.length (builtins.attrNames (builtins.readDir ./src)))",
+            false,
+        ),
+        ("toString (self ? rev)", false),
+    ] {
+        let project = Project::new();
+        project.write(
+            "flake.nix",
+            &format!(
+                r#"{{
+  outputs = {{ self }}: {{
+    packages.x86_64-linux.default = builtins.derivation {{
+      name = "probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ ({expr}) ];
+    }};
+  }};
+}}
+"#
+            ),
+        );
+        let resolved = project.evaluate(DEFAULT, SYSTEM);
+        assert_eq!(project.hit(DEFAULT), resolved, "{expr}");
+        project.write("README.md", "edited");
+        match project.lookup(DEFAULT, SYSTEM) {
+            Lookup::Hit(_) if !whole => {}
+            Lookup::Miss(Miss::Changed(path)) if whole => assert_eq!(path, "README.md", "{expr}"),
+            other => panic!(
+                "{expr}: {}",
+                if whole {
+                    "expected a miss"
+                } else {
+                    "expected a hit"
+                }
+                .to_owned()
+                    + &format!(" got {:?}", other.miss())
+            ),
+        }
+    }
+}
+
+#[test]
+fn git_metadata_values_are_recorded_separately_from_the_tree() {
+    let mut project = Project::new();
+    project.write(
+        "flake.nix",
+        r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = builtins.derivation {
+      name = "probe-${toString self.lastModified}";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    };
+  };
+}
+"#,
+    );
+    project.git = Some(LocalGitRevision::clean(REV, 1_700_000_000, Some(3)).unwrap());
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    project.write("README.md", "edited");
+    assert_eq!(project.hit(DEFAULT), resolved);
+    project.git = Some(LocalGitRevision::clean(REV, 1_700_000_001, Some(3)).unwrap());
+    assert_eq!(project.miss(DEFAULT), Miss::Git);
+}
+
+#[test]
+fn nested_flakes_and_gitlinks_follow_the_snapshot_rules() {
+    let mut project = Project::new();
+    project.write(
+        "sub/flake.nix",
+        r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = builtins.derivation {
+      name = "nested";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ (builtins.toJSON (builtins.readDir ../vendor/lib)) (builtins.readFile ../data.txt) ];
+    };
+  };
+}
+"#,
+    );
+    project.write("vendor/lib/file", "submodule contents");
+    project.gitlinks.insert("vendor/lib".into());
+    fn key(p: &Project) -> ActivationKey<'_> {
+        ActivationKey {
+            flake_dir: "sub",
+            ..p.key(DEFAULT, SYSTEM)
+        }
+    }
+    let flake =
+        LocalFlake::snapshot_at_with_gitlinks(&project.root, "sub", |_| true, &project.gitlinks)
+            .unwrap()
+            .with_read_trace();
+    let inputs = flake.fetch(no_network).unwrap();
+    let resolved = flake.resolve_installable(&inputs, SYSTEM, DEFAULT).unwrap();
+    let cache = project.cache();
+    cache
+        .store(&key(&project), &flake, &resolved, b"")
+        .unwrap()
+        .unwrap();
+    let lookup = |p: &Project| {
+        let mut include = |_: &Path| true;
+        cache.lookup(
+            &key(p),
+            ActivationSource {
+                include: &mut include,
+                gitlinks: &p.gitlinks,
+                git: None,
+            },
+        )
+    };
+    assert!(matches!(lookup(&project), Lookup::Hit(hit) if hit.resolved().unwrap() == resolved));
+    // A gitlink is an empty directory whatever its checkout holds.
+    project.write("vendor/lib/other", "more");
+    assert!(matches!(lookup(&project), Lookup::Hit(_)));
+    project.write("data.txt", "edited");
+    assert_eq!(lookup(&project).miss(), Some(changed("data.txt")));
+    project.write("data.txt", "data");
+    project.gitlinks.clear();
+    assert_eq!(lookup(&project).miss(), Some(changed("vendor/lib")));
+}
