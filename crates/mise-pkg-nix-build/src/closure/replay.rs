@@ -341,6 +341,33 @@ impl RecordedPlan {
         )
     }
 
+    /// Like [Self::for_source], also supplying the trees `fetches` fetched
+    /// while evaluating, for a producer approved inside
+    /// [LocalFlake::resolve_with_imports_trusted_with_fetches]. Replay with
+    /// [LocalBuildReceipt::replay_source_with_fetches] and the same trees.
+    pub fn for_source_with_fetches<R: Read, F, T: Read>(
+        root: &LocalFlake,
+        producer: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        fetches: &crate::LockedFetches<'_, F>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(producer)?;
+        Self::prepare_with(
+            root,
+            producer,
+            Target::source(producer)?,
+            client,
+            directories,
+            (None, &fetched),
+            fetch,
+        )
+    }
+
     fn prepare<R: Read>(
         root: &LocalFlake,
         closure: &FlakeClosure,
@@ -924,6 +951,31 @@ impl LocalBuildReceipt {
             client,
             (store, builds),
             None,
+        )?;
+        plan.capture_source(&result.closure)
+    }
+
+    /// Like [Self::replay_source], for a producer recorded by
+    /// [RecordedPlan::for_source_with_fetches]. Supply the same fetched trees.
+    pub fn replay_source_with_fetches<F, T: Read>(
+        &self,
+        root: &LocalFlake,
+        producer: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        fetches: &crate::LockedFetches<'_, F>,
+    ) -> Result<SourceSnapshot, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(producer)?;
+        let (plan, result) = self.restore_with(
+            root,
+            producer,
+            Target::source(producer)?,
+            client,
+            directories,
+            (None, &fetched),
         )?;
         plan.capture_source(&result.closure)
     }

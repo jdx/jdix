@@ -138,6 +138,33 @@ impl ShallowGitSources<'_> {
         )
     }
 
+    /// Like [Self::plan_source], also supplying the trees `fetches` fetched
+    /// while evaluating, inside
+    /// [LocalFlake::resolve_with_sources_trusted_with_fetches]. Replay with
+    /// [Self::replay_source_with_fetches] and the same trees.
+    pub fn plan_source_with_fetches<R: Read, F, T: Read>(
+        &self,
+        root: &LocalFlake,
+        producer: &FlakeClosure,
+        client: &Client,
+        (directories, fetches): ((&Path, &Path), &crate::LockedFetches<'_, F>),
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<RecordedPlan, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(producer)?;
+        RecordedPlan::prepare_with(
+            root,
+            producer,
+            Target::source(producer)?,
+            client,
+            directories,
+            (Some(Extra::Git(self)), &fetched),
+            fetch,
+        )
+    }
+
     /// As [LocalBuildReceipt::replay_source], in a fresh producer callback
     /// with the same demanded pins and a separate producer approval.
     pub fn replay_source(
@@ -155,6 +182,31 @@ impl ShallowGitSources<'_> {
             client,
             directories,
             Some(Extra::Git(self)),
+        )?;
+        plan.capture_source(&result.closure)
+    }
+
+    /// As [Self::replay_source], for a producer recorded by
+    /// [Self::plan_source_with_fetches]. Supply the same fetched trees.
+    pub fn replay_source_with_fetches<F, T: Read>(
+        &self,
+        receipt: &LocalBuildReceipt,
+        root: &LocalFlake,
+        producer: &FlakeClosure,
+        client: &Client,
+        (directories, fetches): ((&Path, &Path), &crate::LockedFetches<'_, F>),
+    ) -> Result<SourceSnapshot, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let fetched = fetches.plan_sources(producer)?;
+        let (plan, result) = receipt.restore_with(
+            root,
+            producer,
+            Target::source(producer)?,
+            client,
+            directories,
+            (Some(Extra::Git(self)), &fetched),
         )?;
         plan.capture_source(&result.closure)
     }
