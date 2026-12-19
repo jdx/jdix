@@ -863,6 +863,12 @@ Mapping: `mise_pkg_store::gc::Registry`: `plan` over jdix's roots (result links,
 profiles and the registry's own leases), then reclaim. Roots whose link no longer exists
 or no longer points into the store are dropped first.
 
+A prefix in use is never collected, root or not. Every jdix process holds a shared
+`flock` on each prefix it creates or uses until it exits, and a program it execs (`run`,
+`shell`, `develop`) inherits those locks. Creating a prefix holds a store-wide lock
+shared; collection holds it exclusively while it picks, and skips any prefix it cannot
+lock exclusively without waiting.
+
 ## `nix.conf`
 
 jdix reads, in order (later wins, as upstream), and never writes:
@@ -935,7 +941,10 @@ prefix and `4` in the prompt decode to `$`. jdix therefore judges the joined `PS
 each of the flake's values on its own as well. A piece the flake leaves to the user
 (nix.conf's value, or the inherited `PS1` when no `bash-prompt` is set) counts as
 unknown text: it can complete an escape the flake starts, and the user's own prompt
-never makes the flake's untrusted. A prompt is inert only if every backslash starts
+never makes the flake's untrusted. Unknown text can also end in `$` or `\$`, as `\w\$`
+does, so flake text right after it must not start with `(`, `{`, `[` or `\W` (a
+directory's own name), which would make `$(`, `${` or `$[`. A user prompt that leaves
+`$(` or a backquote open is already broken and is not guarded. A prompt is inert only if every backslash starts
 one of the display escapes `\u`, `\h`, `\H`, `\w`, `\W`, `\n`, `\r`, `\e`, `\a`, `\[`,
 `\]`, `\\`, `\t`, `\T`, `\@`, `\A`, `\d`, `\j`, `\l`, `\s`, `\v`, `\V`, `\!` and `\#`,
 there is no other `$` and no backquote, and `\$` comes only before the end or a space,
