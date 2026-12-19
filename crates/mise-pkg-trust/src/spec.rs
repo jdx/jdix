@@ -87,10 +87,8 @@ fn parse(arg: &str) -> Result<Parsed> {
         "go-proxy" => Parsed::BareGoProxy,
         _ => {
             if let Some(rest) = arg.strip_prefix("hook:") {
-                let (target, sha256) = match rest.rsplit_once("=sha256:") {
-                    Some((target, hex)) => (target, Some(pin(hex)?)),
-                    None => (rest, None),
-                };
+                let (target, hex) = split_pin(rest);
+                let sha256 = hex.map(pin).transpose()?;
                 let Some((flake, attribute)) = target.split_once('#') else {
                     return Err(bad("expected hook:<flake>#<attribute>".into()));
                 };
@@ -116,6 +114,30 @@ fn parse(arg: &str) -> Result<Parsed> {
             }
         }
     })
+}
+
+/// Split `<flake>#<attribute>[=sha256:<hex>]` at the last `=sha256:` in the
+/// attribute that is outside a quoted segment, so `devShells.x."a=sha256:b"`
+/// keeps its quoted text. In quotes, `\` escapes the next character.
+fn split_pin(rest: &str) -> (&str, Option<&str>) {
+    const SEPARATOR: &str = "=sha256:";
+    let bytes = rest.as_bytes();
+    let mut i = rest.find('#').map_or(rest.len(), |hash| hash + 1);
+    let mut quoted = false;
+    let mut found = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b'=' if !quoted && rest[i..].starts_with(SEPARATOR) => found = Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    match found {
+        Some(at) => (&rest[..at], Some(&rest[at + SEPARATOR.len()..])),
+        None => (rest, None),
+    }
 }
 
 impl AllowRequest {

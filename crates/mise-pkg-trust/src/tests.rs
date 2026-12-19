@@ -180,6 +180,13 @@ fn refuses_symlinked_dir() {
     symlink(&real, f.store.dir()).unwrap();
     assert_eq!(insecure(f.store.load(&f.root)), "is a symlink");
     insecure(f.store.allow(&f.root, Grant::Project, "t"));
+    // Trailing `/` or `/.` would open the target; they are dropped.
+    for suffix in ["/", "/.", "//./"] {
+        let dir = format!("{}{suffix}", f.store.dir().display());
+        let store = TrustStore::new(&dir).unwrap();
+        assert_eq!(store.dir(), f.store.dir());
+        assert_eq!(insecure(store.load(&f.root)), "is a symlink", "{dir}");
+    }
 
     // A symlinked directory inside the store too.
     fs::remove_file(f.store.dir()).unwrap();
@@ -467,6 +474,10 @@ fn go_proxy_patterns() {
     assert!(module_matches(p, "github.com/acme-public/x/v2"));
     assert!(!module_matches(p, "github.com/acme-public"));
     assert!(!module_matches(p, "github.com/acme-public/"));
+    // Every further segment is non-empty.
+    assert!(!module_matches(p, "github.com/acme-public/x/"));
+    assert!(!module_matches(p, "github.com/acme-public//x"));
+    assert!(!module_matches(p, "github.com/acme-public/x//v2"));
     assert!(!module_matches(p, "github.com/acme-publicity/x"));
     assert!(!module_matches(p, "github.com/Acme-public/x"));
     assert!(module_matches("golang.org/x/mod", "golang.org/x/mod"));
@@ -645,7 +656,43 @@ fn revoke_grammar() {
         parse("env:path"),
         Revoke::Grant(Grant::env("path").unwrap())
     );
-    for bad in ["", "hook:", "hook:attr", "env:", "go-proxy:module=*", "all"] {
+    // `=sha256:` inside a quoted attribute is part of the attribute.
+    let quoted = r#"devShells.x."ci=sha256:notes""#;
+    assert_eq!(
+        parse(&format!("hook:.#{quoted}")),
+        Revoke::Hook {
+            flake: ".".into(),
+            attribute: quoted.into(),
+            sha256: None,
+        }
+    );
+    assert_eq!(
+        parse(&format!("hook:.#{quoted}=sha256:{A}")),
+        Revoke::Hook {
+            flake: ".".into(),
+            attribute: quoted.into(),
+            sha256: Some(A.into()),
+        }
+    );
+    let escaped = r#"devShells.x."a\"=sha256:b""#;
+    assert_eq!(
+        parse(&format!("hook:.#{escaped}")),
+        Revoke::Hook {
+            flake: ".".into(),
+            attribute: escaped.into(),
+            sha256: None,
+        }
+    );
+    for bad in [
+        "",
+        "hook:",
+        "hook:attr",
+        &format!("hook:.=sha256:{A}"),
+        &format!("hook:.#{quoted}=sha256:notes"),
+        "env:",
+        "go-proxy:module=*",
+        "all",
+    ] {
         assert!(Revoke::parse(bad).is_err(), "{bad:?}");
     }
 }
@@ -749,6 +796,56 @@ fn roots_must_be_absolute_and_canonical() {
         assert!(f.store.allow(Path::new(bad), Grant::Project, "t").is_err());
     }
     assert!(TrustStore::new("relative").is_err());
+    assert!(TrustStore::new("/").is_err());
+    assert!(TrustStore::new("/home/u/trust/..").is_err());
+}
+
+#[test]
+fn a_file_too_large_to_read_is_never_written() {
+    let f = fixture();
+    f.allow(Grant::Project);
+    let before = fs::read(f.file()).unwrap();
+    let via = "v".repeat(4 << 20);
+    let err = f.store.allow(&f.root, Grant::env("X").unwrap(), &via);
+    assert!(matches!(err, Err(Error::Invalid(_))), "{err:?}");
+    assert_eq!(fs::read(f.file()).unwrap(), before);
+    assert!(f.allow(Grant::env("X").unwrap()));
+}
+
+/// Under a umask that takes even the owner's access, the store still comes
+/// out private and usable: directories 0700, the lock and file 0600, and a
+/// second write can reopen the lock. A umask is per process, so the test
+/// runs again in a child that sets it.
+#[test]
+fn creates_a_usable_store_under_any_umask() {
+    const CHILD: &str = "MISE_PKG_TRUST_TEST_UMASK";
+    if std::env::var_os(CHILD).is_some() {
+        let f = fixture();
+        fs::create_dir_all(f.store.dir().parent().unwrap()).unwrap();
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o777));
+        assert!(f.allow(Grant::Project));
+        assert!(f.allow(Grant::env("X").unwrap()));
+        let v1 = f.store.dir().join("v1");
+        for dir in [f.store.dir().to_owned(), v1.clone(), v1.join("projects")] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+        assert_eq!(mode(&v1.join("lock")), 0o600);
+        assert_eq!(mode(&f.file()), 0o600);
+        assert!(f.load().env("X").is_some());
+        return;
+    }
+    let name = "tests::creates_a_usable_store_under_any_umask";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

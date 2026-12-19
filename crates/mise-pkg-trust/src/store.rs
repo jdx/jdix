@@ -70,17 +70,27 @@ pub struct TrustStore {
 }
 
 impl TrustStore {
-    /// A store in `dir`, which must be absolute. Nothing is created or
-    /// checked until a call reads or writes.
+    /// A store in `dir`, which must be absolute and end in a directory
+    /// name. Nothing is created or checked until a call reads or writes.
+    ///
+    /// A trailing `/` or `/.` is dropped: `O_NOFOLLOW` does not apply to a
+    /// path that ends in one, so it would open a symlink's target.
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
-        let dir = dir.into();
+        let dir: PathBuf = dir.into();
         if !dir.is_absolute() {
             return Err(Error::invalid(format!(
                 "trust directory must be absolute, got {}",
                 dir.display()
             )));
         }
-        Ok(Self { dir })
+        let normal: PathBuf = dir.components().collect();
+        if !matches!(normal.components().next_back(), Some(Component::Normal(_))) {
+            return Err(Error::invalid(format!(
+                "trust directory must end in a directory name, got {}",
+                dir.display()
+            )));
+        }
+        Ok(Self { dir: normal })
     }
 
     /// The store in [super::trust_dir_from_env].
@@ -216,14 +226,7 @@ impl TrustStore {
             return Ok(None);
         };
         let lock_path = v1_path.join("lock");
-        let lock = rustix::fs::openat(
-            &v1,
-            "lock",
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(|e| open_error(v1.as_fd(), "lock", &lock_path, e, Expect::File))?;
-        let lock = File::from(lock);
+        let lock = open_lock(&v1, &lock_path)?;
         check(&lock, &lock_path, Expect::File)?;
         loop {
             match rustix::fs::flock(&lock, FlockOperation::LockExclusive) {
@@ -288,6 +291,30 @@ fn check(file: &File, path: &Path, expect: Expect) -> Result<()> {
     Ok(())
 }
 
+/// Open `v1/lock` for writing. A new lock is made 0600 whatever the umask; an
+/// existing one keeps its inode, which other writers may hold.
+fn open_lock(v1: &File, path: &Path) -> Result<File> {
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let owner = Mode::RUSR | Mode::WUSR;
+    loop {
+        match rustix::fs::openat(v1, "lock", flags, Mode::empty()) {
+            Ok(fd) => return Ok(File::from(fd)),
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(open_error(v1.as_fd(), "lock", path, e, Expect::File)),
+        }
+        match rustix::fs::openat(v1, "lock", flags | OFlags::CREATE | OFlags::EXCL, owner) {
+            Ok(fd) => {
+                let lock = File::from(fd);
+                rustix::fs::fchmod(&lock, owner).map_err(|e| Error::io(path, e))?;
+                return Ok(lock);
+            }
+            // Another writer created it first.
+            Err(Errno::EXIST) => {}
+            Err(e) => return Err(open_error(v1.as_fd(), "lock", path, e, Expect::File)),
+        }
+    }
+}
+
 /// Turn a failed `O_NOFOLLOW` open into an error, naming a symlink.
 fn open_error(dir: BorrowedFd<'_>, name: &str, path: &Path, err: Errno, expect: Expect) -> Error {
     let stat = match err {
@@ -317,36 +344,32 @@ fn open_dir(dir: BorrowedFd<'_>, name: impl AsRef<Path>, path: &Path) -> Result<
             Ok(Some(file))
         }
         Err(Errno::NOENT) => Ok(None),
-        Err(err) => Err(match name.to_str() {
-            Some(name) => open_error(dir, name, path, err, Expect::Dir),
-            None => Error::io(path, err),
-        }),
+        Err(err) => Err(dir_open_error(dir, name, path, err)),
     }
 }
 
-/// Create the trust directory and any missing parents, then make the
-/// directory itself 0700 whatever the umask, and check it.
-fn create_top(dir: &Path) -> Result<File> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| Error::io(dir, e))?;
-    let fd = rustix::fs::openat(
-        CWD,
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| match dir.to_str() {
-        Some(name) => open_error(CWD, name, dir, e, Expect::Dir),
-        None => Error::io(dir, e),
-    })?;
-    make_private(File::from(fd), dir)
+fn dir_open_error(dir: BorrowedFd<'_>, name: &Path, path: &Path, err: Errno) -> Error {
+    match name.to_str() {
+        Some(name) => open_error(dir, name, path, err, Expect::Dir),
+        None => Error::io(path, err),
+    }
 }
 
-/// Open a subdirectory, creating it 0700 when `create` is set and it is
-/// missing.
+/// Create the trust directory and any missing parents. The directory
+/// itself is made as [new_dir] makes one.
+fn create_top(dir: &Path) -> Result<File> {
+    if let Some(parent) = dir.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| Error::io(parent, e))?;
+    }
+    new_dir(CWD, dir, dir)
+}
+
+/// Open a subdirectory, creating it with [new_dir] when `create` is set and
+/// it is missing.
 fn subdir(parent: &File, name: &str, path: &Path, create: bool) -> Result<Option<File>> {
     if let Some(dir) = open_dir(parent.as_fd(), name, path)? {
         return Ok(Some(dir));
@@ -354,18 +377,67 @@ fn subdir(parent: &File, name: &str, path: &Path, create: bool) -> Result<Option
     if !create {
         return Ok(None);
     }
+    new_dir(parent.as_fd(), Path::new(name), path).map(Some)
+}
+
+/// Create a directory 0700 whatever the umask, then open and check it. One
+/// another writer created first is only opened and checked. One this call
+/// created but could not make usable is removed again.
+fn new_dir(parent: BorrowedFd<'_>, name: &Path, path: &Path) -> Result<File> {
     match rustix::fs::mkdirat(parent, name, Mode::RWXU) {
-        Ok(()) | Err(Errno::EXIST) => {}
+        Ok(()) => {}
+        Err(Errno::EXIST) => {
+            return open_dir(parent, name, path)?.ok_or_else(|| Error::io(path, Errno::NOENT));
+        }
         Err(e) => return Err(Error::io(path, e)),
     }
+    let made = open_new_dir(parent, name, path);
+    if made.is_err() {
+        let _ = rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR);
+    }
+    made
+}
+
+/// Open a directory just created, first giving the owner access when the
+/// umask took it, and make it private.
+fn open_new_dir(parent: BorrowedFd<'_>, name: &Path, path: &Path) -> Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let opened = match rustix::fs::openat(parent, name, flags, Mode::empty()) {
+        Err(Errno::ACCESS) => {
+            chmod_unopened(parent, name, path)?;
+            rustix::fs::openat(parent, name, flags, Mode::empty())
+        }
+        opened => opened,
+    };
+    let fd = opened.map_err(|e| dir_open_error(parent, name, path, e))?;
+    make_private(File::from(fd), path)
+}
+
+/// Set a directory the owner cannot read to 0700 without opening it for
+/// reading. An `O_PATH` descriptor needs no permission on the directory,
+/// and a chmod through `/proc/self/fd` reaches the inode it opened, never a
+/// symlink put in its place.
+#[cfg(target_os = "linux")]
+fn chmod_unopened(parent: BorrowedFd<'_>, name: &Path, path: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
     let fd = rustix::fs::openat(
         parent,
         name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| open_error(parent.as_fd(), name, path, e, Expect::Dir))?;
-    make_private(File::from(fd), path).map(Some)
+    .map_err(|e| dir_open_error(parent, name, path, e))?;
+    rustix::fs::chmod(format!("/proc/self/fd/{}", fd.as_raw_fd()), Mode::RWXU)
+        .map_err(|e| Error::io(path, e))
+}
+
+/// Set a directory the owner cannot read to 0700 without opening it. With
+/// `AT_SYMLINK_NOFOLLOW`, a symlink put in its place is changed instead of
+/// its target, and the open that follows refuses it.
+#[cfg(target_os = "macos")]
+fn chmod_unopened(parent: BorrowedFd<'_>, name: &Path, path: &Path) -> Result<()> {
+    rustix::fs::chmodat(parent, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| Error::io(path, e))
 }
 
 /// Set a just-created directory we own to 0700, then check it.
@@ -410,7 +482,14 @@ fn read_project(
 /// Write `bytes` to a temporary file in `v1/projects`, fsync it, rename it
 /// over `name` and fsync the directory. The caller holds the lock, so one
 /// temporary name per project suffices; a stale one from a crash is removed.
+/// More than [MAX_FILE] bytes is refused, leaving the old file as it was.
 fn replace(projects: &File, dir_path: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(Error::invalid(format!(
+            "the grants for {} would be larger than 4 MiB",
+            dir_path.join(name).display()
+        )));
+    }
     let temp = format!(".{name}.tmp");
     let temp_path = dir_path.join(&temp);
     match rustix::fs::unlinkat(projects, temp.as_str(), AtFlags::empty()) {

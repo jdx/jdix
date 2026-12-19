@@ -881,48 +881,141 @@ fn flake_cache_grants_apply_without_the_flag() {
     assert_eq!(stdout(&out), format!("removed every grant for {root}\n"));
 }
 
-#[test]
-fn project_caches_need_a_grant() {
-    let fx = Fixture::new();
+/// Publish hello to a second cache and name it, with its key, in a
+/// `jdix.toml` in `dir`.
+fn other_cache_in_jdix_toml(fx: &Fixture, dir: &Path) {
     let other = fx.base.join("other-cache");
     fs::create_dir(&other).unwrap();
     let key = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
     fx.publish_to(&other, "hello", &hello_tree(), &key, "other-1");
     let public = support::base64(key.verifying_key().as_bytes());
+    fs::create_dir_all(dir).unwrap();
     fs::write(
-        fx.flake.join("jdix.toml"),
+        dir.join("jdix.toml"),
         format!(
             "extra-substituters = [\"file://{}\"]\nextra-trusted-public-keys = [\"other-1:{public}\"]\n",
             other.display()
         ),
     )
     .unwrap();
+}
 
-    let out = fx
-        .jdix()
-        .args(["--offline", "build", ".#hello"])
-        .output()
-        .unwrap();
+/// A build from `dir` ignores the caches of its `jdix.toml` and prints the
+/// commands that grant them; after running those, the build uses them.
+fn project_caches_need_a_grant_in(fx: &Fixture, dir: &Path) {
+    other_cache_in_jdix_toml(fx, dir);
+    let build = || {
+        let mut command = fx.jdix();
+        command
+            .current_dir(dir)
+            .args(["--offline", "build", ".#hello"]);
+        command.output().unwrap()
+    };
+    let out = build();
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     let prefix = format!(
         "warning: ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  ",
-        fx.flake.join("jdix.toml").display()
+        dir.join("jdix.toml").display()
     );
     let line = err
         .strip_prefix(&prefix)
         .and_then(|rest| rest.lines().next())
         .unwrap_or_else(|| panic!("{err}"));
     assert!(line.starts_with("jdix trust "), "{line}");
-    run_printed(&fx, line);
+    assert!(line.ends_with(&format!(" {}", dir.display())), "{line}");
+    run_printed(fx, line);
+
+    let out = build();
+    assert_success(&out);
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn project_caches_need_a_grant() {
+    let fx = Fixture::new();
+    project_caches_need_a_grant_in(&fx, &fx.flake);
+}
+
+/// A `jdix.toml` below the project root: the printed command names its
+/// directory, where `jdix trust` finds it, and `--show nix-config` there
+/// shows its set.
+#[test]
+fn project_caches_in_a_subdirectory_need_a_grant() {
+    let fx = Fixture::new();
+    let sub = fx.flake.join("sub");
+    project_caches_need_a_grant_in(&fx, &sub);
 
     let out = fx
         .jdix()
-        .args(["--offline", "build", ".#hello"])
+        .current_dir(&sub)
+        .args(["trust", "--show", "nix-config"])
         .output()
         .unwrap();
     assert_success(&out);
-    assert_eq!(stderr(&out), "");
+    let shown = stdout(&out);
+    let current = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("current: "))
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert!(current.starts_with("nix-config=sha256:"), "{shown}");
+    assert!(
+        shown.contains(&format!("\n  {current}  granted ")),
+        "{shown}"
+    );
+    assert!(shown.contains("\n  substituter file://"), "{shown}");
+
+    // A symlink to the directory finds the same jdix.toml.
+    std::os::unix::fs::symlink(&sub, fx.base.join("alias")).unwrap();
+    let out = fx
+        .jdix()
+        .current_dir(&fx.base)
+        .args(["trust", "--show", "nix-config", "alias"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(
+        stdout(&out).contains(&format!("\ncurrent: {current}\n")),
+        "{}",
+        stdout(&out)
+    );
+
+    // Without a kind, the word after --show is the project.
+    let out = fx
+        .jdix()
+        .current_dir(&fx.base)
+        .args(["trust", "--show", "flake/sub"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(
+        stdout(&out).starts_with(&format!("{}\n", fx.flake.display())),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// `--untrust` reads no grants, so it can remove a project file this
+/// version cannot read even when `jdix.toml` asks for caches.
+#[test]
+fn untrust_removes_an_unreadable_project_file() {
+    let fx = Fixture::new();
+    other_cache_in_jdix_toml(&fx, &fx.flake);
+    let out = fx.jdix().arg("trust").output().unwrap();
+    assert_success(&out);
+    let store = mise_pkg_trust::TrustStore::new(fx.base.join("xdg-state/jdix/trust")).unwrap();
+    let file = store.project_file(&fx.flake).unwrap();
+    fs::write(&file, r#"{"format": 2}"#).unwrap();
+
+    let out = fx.jdix().args(["trust", "--show"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let out = fx.jdix().args(["trust", "--untrust"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stdout(&out),
+        format!("removed every grant for {}\n", fx.flake.display())
+    );
+    assert!(!file.exists());
 }
 
 #[test]
@@ -1199,6 +1292,17 @@ fn native_run_and_x() {
         &out,
         1,
         "error: jdix x needs a command after '--'\nTry 'jdix --help' for more information.\n",
+    );
+
+    let out = fx
+        .jdix()
+        .args(["x", "--hook", ".#hello", "--", "hello"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: --hook runs the dev shell's shellHook, so it takes no package references\nTry 'jdix --help' for more information.\n",
     );
 }
 

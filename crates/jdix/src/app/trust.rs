@@ -41,19 +41,49 @@ fn shell_word(text: &str) -> String {
     }
 }
 
-/// The command that records `grant`, with `jdix trust <root>` first when
-/// the project itself is not trusted yet.
-pub fn allow_command(root: &Path, grant: &Grant, project: bool) -> String {
-    let root = shell_word(&root.display().to_string());
+/// The command that records `grant`, with `jdix trust <path>` first when
+/// the project itself is not trusted yet. `path` is the project root or a
+/// directory in it where the command should look for the artifact.
+pub fn allow_command(path: &Path, grant: &Grant, project: bool) -> String {
+    let path = shell_word(&path.display().to_string());
     let allow = format!(
-        "jdix trust --allow {} {root}",
+        "jdix trust --allow {} {path}",
         shell_word(&grant.to_string())
     );
     if project {
         allow
     } else {
-        format!("jdix trust {root} && {allow}")
+        format!("jdix trust {path} && {allow}")
     }
+}
+
+/// Text from a project, such as a hook, made safe to show on a terminal:
+/// control characters other than newline and tab, and the characters that
+/// reorder bidirectional text, are shown as `\u{..}` escapes (`\r` for a
+/// carriage return). Otherwise they could hide what is shown from the
+/// reader, while the shell still runs it.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() || reorders(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The marks and embedding, override and isolate controls of bidirectional
+/// text.
+fn reorders(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 fn terminal() -> bool {
@@ -187,7 +217,7 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
         eprintln!(
             "{}#{attribute} has a shellHook that jdix has not been allowed to run:\n{}\n",
             root.display(),
-            hook.trim_end()
+            visible(hook.trim_end())
         );
         if ask("Allow it for this project?")? {
             record(store, &root, grant, grants.project().is_some())?;
@@ -201,11 +231,37 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
     )))
 }
 
+/// The kind `--show` names, and the project path. A word after `--show`
+/// that is not a kind is the path, so `--show <path>` still lists grants.
+fn show_args(
+    show: Option<Option<String>>,
+    path: Option<PathBuf>,
+) -> Result<(bool, Option<BareKind>, Option<PathBuf>)> {
+    let Some(word) = show else {
+        return Ok((false, None, path));
+    };
+    let Some(word) = word else {
+        return Ok((true, None, path));
+    };
+    match AllowRequest::parse(&word) {
+        Ok(AllowRequest::Bare(kind)) => Ok((true, Some(kind), path)),
+        _ if path.is_none() => Ok((true, None, Some(PathBuf::from(word)))),
+        _ => Err(Error::Usage(format!(
+            "--show takes hook, nix-config or go-proxy, not '{word}'"
+        ))),
+    }
+}
+
 pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
-    let root = source::project_root(cmd.path.as_deref().unwrap_or(Path::new(".")))?;
+    let (show, kind, path) = show_args(cmd.show, cmd.path)?;
+    let path = path.as_deref().unwrap_or(Path::new("."));
+    let root = source::project_root(path)?;
+    // Where to look for the artifacts: the path given, which may be below
+    // the root.
+    let start = path.canonicalize()?;
     let store = store()?;
     let changes = !cmd.allow.is_empty() || !cmd.revoke.is_empty();
-    if cmd.untrust && (changes || cmd.show) {
+    if cmd.untrust && (changes || show) {
         return Err(Error::msg("--untrust cannot be combined with other flags"));
     }
     if cmd.untrust {
@@ -216,7 +272,7 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         }
         return Ok(());
     }
-    if !changes && !cmd.show {
+    if !changes && !show {
         return allow(&store, &root, Grant::Project);
     }
     for arg in &cmd.revoke {
@@ -228,7 +284,7 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         let grant = match AllowRequest::parse(arg).map_err(fail)? {
             AllowRequest::Grant(grant) => check_pin(ctx, &root, grant)?,
             AllowRequest::NixConfig { digest } => {
-                let sets = current_caches(ctx, &root, cmd.path.as_deref())?;
+                let sets = current_caches(ctx, &root, &start)?;
                 match sets.iter().find(|set| set.digest() == digest) {
                     Some(set) => set.grant_for_digest(&digest).map_err(fail)?,
                     None => {
@@ -245,7 +301,7 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
                     }
                 }
             }
-            AllowRequest::Bare(kind) => match bare(ctx, &root, kind)? {
+            AllowRequest::Bare(kind) => match bare(ctx, &root, &start, kind)? {
                 Some(grant) => grant,
                 None => {
                     println!("nothing allowed for {arg}");
@@ -255,8 +311,13 @@ pub fn trust(ctx: &Context, cmd: Trust) -> Result<()> {
         };
         allow(&store, &root, grant)?;
     }
-    if cmd.show {
-        show(&store, &root)?;
+    if show {
+        list(&store, &root)?;
+    }
+    if let Some(kind) = kind {
+        for (text, grant) in current(ctx, &root, &start, kind)? {
+            println!("{text}\ncurrent: {grant}");
+        }
     }
     Ok(())
 }
@@ -271,7 +332,7 @@ fn allow(store: &TrustStore, root: &Path, grant: Grant) -> Result<()> {
     Ok(())
 }
 
-fn show(store: &TrustStore, root: &Path) -> Result<()> {
+fn list(store: &TrustStore, root: &Path) -> Result<()> {
     let Some(grants) = store.show(root).map_err(fail)? else {
         println!("{} has no grants", root.display());
         return Ok(());
@@ -297,7 +358,9 @@ fn show(store: &TrustStore, root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuse a pinned grant whose pin is not the current artifact's.
+/// Refuse a pinned grant whose pin is not the current artifact's. A hook
+/// grant comes back as the hook check names it, with a short attribute
+/// such as `default` expanded.
 fn check_pin(ctx: &Context, root: &Path, grant: Grant) -> Result<Grant> {
     match &grant {
         Grant::Hook {
@@ -305,17 +368,14 @@ fn check_pin(ctx: &Context, root: &Path, grant: Grant) -> Result<Grant> {
             attribute,
             sha256,
         } => {
-            let current = current_hook(ctx, root, flake, Some(attribute))?;
-            match &current {
-                Some(Grant::Hook { sha256: actual, .. }) if actual == sha256 => Ok(grant),
-                Some(Grant::Hook { sha256: actual, .. }) => Err(fail(trust::Error::PinMismatch {
-                    expected: sha256.clone(),
-                    actual: actual.clone(),
-                })),
-                _ => Err(Error::msg(format!(
-                    "{flake}#{attribute} has no shellHook to allow"
-                ))),
-            }
+            let dir = if flake == "." {
+                root.to_owned()
+            } else {
+                root.join(flake)
+            };
+            let target = format!("{}#{attribute}", dir.display());
+            pinned_hook(current_hook(ctx, root, &target)?, sha256)
+                .map_err(|err| Error::msg(format!("{flake}#{attribute}: {err}")))
         }
         Grant::GoProxySum { go_sum_sha256 } => {
             let actual = go_sum(root)?;
@@ -332,101 +392,117 @@ fn check_pin(ctx: &Context, root: &Path, grant: Grant) -> Result<Grant> {
     }
 }
 
-/// Show the current artifact of a bare kind and pin it after `y`.
-fn bare(ctx: &Context, root: &Path, kind: BareKind) -> Result<Option<Grant>> {
+/// Show the current artifact of a bare kind and pin it after `y`. The grant
+/// is built from the very artifact shown.
+fn bare(ctx: &Context, root: &Path, start: &Path, kind: BareKind) -> Result<Option<Grant>> {
     if !terminal() {
         return Err(Error::msg(
             "a bare grant needs a terminal to confirm it; pass the pinned form instead",
         ));
     }
-    let grant = match kind {
-        BareKind::Hook => {
-            let Some(grant) = current_hook(ctx, root, ".", None)? else {
-                return Err(Error::msg(format!(
-                    "the default dev shell of {} has no shellHook",
-                    root.display()
-                )));
-            };
-            let hook = shown_hook(ctx, root)?;
-            eprintln!("{}\n", hook.trim_end());
-            grant
-        }
-        BareKind::NixConfig => {
-            let mut sets = current_caches(ctx, root, None)?;
-            if sets.len() > 1 {
-                return Err(Error::msg(
-                    "the flake and jdix.toml ask for different caches; allow one with nix-config=sha256:<digest>",
-                ));
-            }
-            let set = sets.remove(0);
-            for url in set.substituters() {
-                eprintln!("  substituter {url}");
-            }
-            for key in set.trusted_public_keys() {
-                eprintln!("  trusted-public-key {key}");
-            }
-            Grant::NixConfig(set)
-        }
-        BareKind::GoProxy => {
-            let sha = go_sum(root)?;
-            eprintln!("go.sum sha256:{sha}");
-            Grant::go_proxy_sum(&sha).map_err(fail)?
-        }
-    };
+    let mut current = current(ctx, root, start, kind)?;
+    if current.len() > 1 {
+        return Err(Error::msg(
+            "the flake and jdix.toml ask for different caches; allow one with nix-config=sha256:<digest>",
+        ));
+    }
+    let (text, grant) = current.remove(0);
+    eprintln!("{text}\n");
     Ok(ask(&format!("Allow {grant}?"))?.then_some(grant))
 }
 
-/// The dev shell of `<root>/<flake>#<attribute>`, captured as `jdix dev`
-/// would.
-fn capture(ctx: &Context, root: &Path, flake: &str, attribute: Option<&str>) -> Result<Captured> {
-    let dir = if flake == "." {
-        root.to_owned()
-    } else {
-        root.join(flake)
-    };
-    let mut text = dir.display().to_string();
-    if let Some(attribute) = attribute {
-        text = format!("{text}#{attribute}");
-    }
-    let session = ctx.session()?;
-    Ok(devenv::capture(&session, Some(&text))?)
-}
-
-fn current_hook(
+/// The current artifacts of a kind for the project at `start`, each as the
+/// text to review and the grant that pins it. Never empty.
+fn current(
     ctx: &Context,
     root: &Path,
-    flake: &str,
-    attribute: Option<&str>,
-) -> Result<Option<Grant>> {
-    let captured = capture(ctx, root, flake, attribute)?;
-    Ok(hook_grant(&captured)?.map(|(_, grant)| grant))
+    start: &Path,
+    kind: BareKind,
+) -> Result<Vec<(String, Grant)>> {
+    Ok(match kind {
+        BareKind::Hook => {
+            let Some((grant, hook)) = current_hook(ctx, root, &start.display().to_string())? else {
+                return Err(Error::msg(format!(
+                    "the default dev shell of {} has no shellHook",
+                    start.display()
+                )));
+            };
+            vec![(visible(hook.trim_end()), grant)]
+        }
+        BareKind::NixConfig => current_caches(ctx, root, start)?
+            .into_iter()
+            .map(|set| {
+                let mut lines = Vec::new();
+                for url in set.substituters() {
+                    lines.push(format!("  substituter {url}"));
+                }
+                for key in set.trusted_public_keys() {
+                    lines.push(format!("  trusted-public-key {key}"));
+                }
+                (lines.join("\n"), Grant::NixConfig(set))
+            })
+            .collect(),
+        BareKind::GoProxy => {
+            let sha = go_sum(root)?;
+            let grant = Grant::go_proxy_sum(&sha).map_err(fail)?;
+            vec![(format!("go.sum sha256:{sha}"), grant)]
+        }
+    })
 }
 
-fn shown_hook(ctx: &Context, root: &Path) -> Result<String> {
-    let captured = capture(ctx, root, ".", None)?;
-    Ok(captured.shell_hook().unwrap_or_default().to_owned())
+/// The hook of the dev shell `target` names, captured once as `jdix dev`
+/// would, with the grant that pins that same text. A shell of another
+/// project is refused, since its grant would be recorded under `root`.
+fn current_hook(ctx: &Context, root: &Path, target: &str) -> Result<Option<(Grant, String)>> {
+    let session = ctx.session()?;
+    let captured = devenv::capture(&session, Some(target))?;
+    let Some((origin, grant)) = hook_grant(&captured)? else {
+        return Ok(None);
+    };
+    if origin != root {
+        return Err(Error::msg(format!(
+            "{target} belongs to the project {}, not {}",
+            origin.display(),
+            root.display()
+        )));
+    }
+    let hook = captured.shell_hook().unwrap_or_default().to_owned();
+    Ok(Some((grant, hook)))
 }
 
-/// The cache sets the project asks for: the flake's `nixConfig` and the
-/// nearest `jdix.toml` at or above `path` (default: the root).
-fn current_caches(ctx: &Context, root: &Path, path: Option<&Path>) -> Result<Vec<NixConfig>> {
+/// The grant for the current hook when its text has pin `sha256`.
+fn pinned_hook(current: Option<(Grant, String)>, sha256: &str) -> Result<Grant> {
+    let Some((grant, hook)) = current else {
+        return Err(Error::msg("there is no shellHook to allow"));
+    };
+    let actual = trust::sha256_hex(hook.as_bytes());
+    if actual != sha256 {
+        return Err(fail(trust::Error::PinMismatch {
+            expected: sha256.to_owned(),
+            actual,
+        }));
+    }
+    Ok(grant)
+}
+
+/// The cache sets the project asks for: the `nixConfig` of the flake at
+/// or above `start`, and the nearest `jdix.toml` at or above it, both
+/// within `root`.
+fn current_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Vec<NixConfig>> {
     let mut sets = Vec::new();
-    if root.join("flake.nix").is_file() {
+    let within = || start.ancestors().take_while(|dir| dir.starts_with(root));
+    if within().any(|dir| dir.join("flake.nix").is_file()) {
         let flake = source::open(
             &ctx.report(),
             false,
             &flakeref::FlakeRef::Local {
-                path: root.to_owned(),
+                path: start.to_owned(),
                 git: None,
             },
         )?;
         sets.extend(flake_caches(&nix_config::read(&flake))?);
     }
-    let start = path.map_or_else(|| root.to_owned(), Path::to_owned);
-    let start = std::path::absolute(start)?;
-    if let Some(file) = start
-        .ancestors()
-        .take_while(|dir| dir.starts_with(root))
+    if let Some(file) = within()
         .map(|dir| dir.join("jdix.toml"))
         .find(|file| file.is_file())
     {
@@ -519,6 +595,59 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("\n  jdix trust --allow 'hook:"), "{err}");
+    }
+
+    #[test]
+    fn hooks_are_shown_with_terminal_controls_escaped() {
+        // A carriage return and an erase-line would leave only "printf
+        // SAFE" on screen, while Bash runs `printf BAD`.
+        assert_eq!(
+            visible("printf BAD #\r\u{1b}[2Kprintf SAFE\n\techo ok"),
+            "printf BAD #\\r\\u{1b}[2Kprintf SAFE\n\techo ok"
+        );
+        assert_eq!(
+            visible("a\u{9b}b\u{7f}c\u{202e}d\u{2066}e"),
+            "a\\u{9b}b\\u{7f}c\\u{202e}d\\u{2066}e"
+        );
+        assert_eq!(visible("échö 'ok' \\n"), "échö 'ok' \\n");
+    }
+
+    #[test]
+    fn a_pinned_hook_grant_records_the_checked_attribute() {
+        let sha = trust::sha256_hex(b"echo hi");
+        let expanded = Grant::hook(".", "devShells.x86_64-linux.foo", &sha).unwrap();
+        let current = || Some((expanded.clone(), "echo hi".to_owned()));
+        // `hook:.#foo=sha256:...` records `devShells.<system>.foo`.
+        assert_eq!(pinned_hook(current(), &sha).unwrap(), expanded);
+        let err = pinned_hook(current(), &"0".repeat(64)).unwrap_err();
+        assert!(err.to_string().contains(&format!("sha256:{sha}")), "{err}");
+        assert!(pinned_hook(None, &sha).is_err());
+    }
+
+    #[test]
+    fn show_takes_a_kind_or_the_path() {
+        let path = |p: &str| Some(PathBuf::from(p));
+        let args = |show: Option<Option<&str>>, p: Option<PathBuf>| {
+            show_args(show.map(|word| word.map(str::to_owned)), p)
+        };
+        assert_eq!(args(None, None).unwrap(), (false, None, None));
+        assert_eq!(
+            args(Some(None), path("p")).unwrap(),
+            (true, None, path("p"))
+        );
+        assert_eq!(
+            args(Some(Some("hook")), None).unwrap(),
+            (true, Some(BareKind::Hook), None)
+        );
+        assert_eq!(
+            args(Some(Some("nix-config")), path("p")).unwrap(),
+            (true, Some(BareKind::NixConfig), path("p"))
+        );
+        assert_eq!(
+            args(Some(Some("../p")), None).unwrap(),
+            (true, None, path("../p"))
+        );
+        assert!(args(Some(Some("env:X")), path("p")).is_err());
     }
 
     #[test]

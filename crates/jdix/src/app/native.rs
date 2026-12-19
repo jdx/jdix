@@ -315,9 +315,9 @@ pub struct StoreInfo {
 /// Show, grant or revoke trust for a project
 #[derive(Args)]
 pub struct Trust {
-    /// List the project's grants, or the current artifact of one kind
-    #[usage(long)]
-    pub show: bool,
+    /// List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
+    #[usage(long, value_name = "KIND")]
+    pub show: Option<Option<String>>,
     /// Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...
     #[usage(long, var)]
     pub allow: Vec<String>,
@@ -376,7 +376,10 @@ pub fn run(argv: &[OsString]) -> Result<()> {
     };
     let (config, project) = config::Config::load_native(&globals)?;
     let mut ctx = Context { globals, config };
-    project_caches(&mut ctx, &project)?;
+    // Untrusting reads no grants, so an unreadable project file can go.
+    if !matches!(&cli.command, Verb::Trust(trust) if trust.untrust) {
+        project_caches(&mut ctx, project.as_ref())?;
+    }
     ctx.globals.offline |= ctx.config.offline;
     match cli.command {
         Verb::Dev(cmd) => {
@@ -399,6 +402,12 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             cmd.deny.check()?;
             if cmd.command.is_empty() {
                 return Err(Error::Usage("jdix x needs a command after '--'".into()));
+            }
+            if cmd.hook && !cmd.refs.is_empty() {
+                return Err(Error::Usage(
+                    "--hook runs the dev shell's shellHook, so it takes no package references"
+                        .into(),
+                ));
             }
             if cmd.refs.is_empty() {
                 let enter = Enter {
@@ -516,12 +525,12 @@ pub fn run(argv: &[OsString]) -> Result<()> {
 
 /// Apply the caches and keys of the project's `jdix.toml` when a
 /// `nix-config` grant covers them, or a terminal answer allows them.
-fn project_caches(ctx: &mut Context, project: &config::Native) -> Result<()> {
-    let (substituters, keys) = project.caches();
-    let Some(requested) = super::trust::requested_caches(substituters, keys)? else {
+fn project_caches(ctx: &mut Context, project: Option<&(PathBuf, config::Native)>) -> Result<()> {
+    let Some((file, project)) = project else {
         return Ok(());
     };
-    let Some(file) = config::project_file()? else {
+    let (substituters, keys) = project.caches();
+    let Some(requested) = super::trust::requested_caches(substituters, keys)? else {
         return Ok(());
     };
     let dir = file.parent().unwrap_or(std::path::Path::new("."));
@@ -543,8 +552,9 @@ fn project_caches(ctx: &mut Context, project: &config::Native) -> Result<()> {
         super::warn(&format!(
             "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",
             file.display(),
+            // The command looks for jdix.toml at or above its path.
             super::trust::allow_command(
-                &root,
+                dir,
                 &mise_pkg_trust::Grant::NixConfig(requested),
                 grants.project().is_some()
             )

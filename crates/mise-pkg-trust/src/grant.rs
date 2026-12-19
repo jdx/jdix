@@ -461,12 +461,13 @@ pub fn grants_digest<'a>(grants: impl IntoIterator<Item = &'a Grant>) -> String 
 }
 
 /// Whether a module path matches a pattern (see [Grant::GoProxyModule]).
+/// A wildcard matches only further segments that are all non-empty.
 pub(super) fn module_matches(pattern: &str, module: &str) -> bool {
     match pattern.strip_suffix("/*") {
         Some(prefix) => module
             .strip_prefix(prefix)
             .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|rest| !rest.is_empty()),
+            .is_some_and(|rest| rest.split('/').all(|segment| !segment.is_empty())),
         None => pattern == module,
     }
 }
