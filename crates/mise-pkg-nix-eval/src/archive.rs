@@ -71,9 +71,9 @@ pub enum ClosureProfile {
     /// The default limits documented on [crate::verified::flake_closure].
     #[default]
     Standard,
-    /// For large nixpkgs workloads, allow 4,096 files, 4,608 lookup paths,
+    /// For large nixpkgs workloads, allow 4,096 files, 6,144 lookup paths,
     /// 40 MiB of ordinary source, 3,670,016 tokens, depth 2,048, 3.5 MiB per
-    /// ordinary JSON document and 1,536 times the basic work budget (capped
+    /// ordinary JSON document and 3,072 times the basic work budget (capped
     /// at `usize::MAX`). The scoped worker still has a 64 MiB stack. Large
     /// evaluations can use over 2 GiB of memory. Bound concurrent evaluations
     /// independently. A directory import caches the directory and its
@@ -99,13 +99,17 @@ impl ClosureProfile {
                 files: 4096,
                 // Proxmox opens 3,835 distinct files and 463 directories.
                 // Keep both probes bounded without increasing file capacity.
-                paths: 4608,
+                // Ghostty's wayland-cinnamon app at 6f8ac8af looks up 5,437
+                // paths.
+                paths: 6144,
                 // rust-overlay at d7247da5 forces all 960 release manifests
                 // (26.6 MB) for its package set: 32,621,991 source bytes and
                 // 2,942,802 tokens with nixpkgs. Official Nix reads them too.
                 bytes: 40 << 20,
                 tokens: 7 << 19,
-                work: eval::WORK_BUDGET.saturating_mul(1536),
+                // The flox crate2nix shell needs 20.7 billion units and
+                // 2.3 GiB of peak RSS. dune's packages need 18.3 billion.
+                work: eval::WORK_BUDGET.saturating_mul(3072),
                 ..standard
             },
         }

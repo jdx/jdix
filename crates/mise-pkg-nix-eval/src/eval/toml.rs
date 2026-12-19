@@ -8,7 +8,8 @@ use toml_parser::{Source, lexer::TokenKind};
 // DeTable buffers tokens and parse events before building its tree. A large
 // Cargo.lock has long strings, while an array like [0,0,...] can produce
 // one token per byte. Cap the buffered input separately, including trivia.
-const MAX_TOML_TOKENS: usize = 96 * 1024;
+// zed's 514,107-byte Cargo.lock has 107,484 tokens.
+const MAX_TOML_TOKENS: usize = 256 * 1024;
 
 const INVALID: Error = Error::Type("valid TOML document");
 

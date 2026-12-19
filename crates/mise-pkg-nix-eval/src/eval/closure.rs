@@ -468,7 +468,7 @@ fn only_closure_planning_gets_the_larger_work_budget() {
         (ArchiveProfile::Standard.limits(), 1),
         (ArchiveProfile::Nixpkgs.limits(), 144),
         (ClosureProfile::Standard.limits(), 512),
-        (ClosureProfile::Nixpkgs.limits(), 1536),
+        (ClosureProfile::Nixpkgs.limits(), 3072),
     ] {
         let (mut eval, _) = Eval::new_archive(
             bundle.root().unwrap(),

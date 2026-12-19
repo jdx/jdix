@@ -40,14 +40,14 @@ fn document_bytes_and_lexer_tokens_are_bounded_independently() {
     for (profile, c, limit) in [
         (Standard, '#', 64 * 1024),
         (Nixpkgs, '#', 512 * 1024),
-        (Nixpkgs, '\n', 96 * 1024),
+        (Nixpkgs, '\n', 256 * 1024),
     ] {
         let mut doc = c.to_string().repeat(limit);
         assert_eq!(evaluate(&doc, profile, IS_DOCUMENT), Ok(Value::Bool(true)));
         doc.push(c);
         assert_eq!(evaluate(&doc, profile, IS_DOCUMENT), Err(Error::Limit));
     }
-    let dense = format!("a = [{}]", "0,".repeat(50_000));
+    let dense = format!("a = [{}]", "0,".repeat(140_000));
     assert_eq!(evaluate(&dense, Nixpkgs, IS_DOCUMENT), Err(Error::Limit));
 }
 
