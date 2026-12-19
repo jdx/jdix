@@ -200,4 +200,90 @@ fn rejects_bad_command_and_setup_cannot_exit_early_with_success() {
     assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
 }
 
+// Every entry below a directory: its path, inode, mode and file bytes.
+fn tree_state(dir: &Path) -> Vec<(PathBuf, u64, u32, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut entries = Vec::new();
+    let mut pending = vec![dir.to_owned()];
+    while let Some(path) = pending.pop() {
+        let meta = path.symlink_metadata().unwrap();
+        let bytes = if meta.is_file() {
+            fs::read(&path).unwrap()
+        } else {
+            Vec::new()
+        };
+        if meta.is_dir() {
+            pending.extend(path.read_dir().unwrap().map(|e| e.unwrap().path()));
+        }
+        entries.push((path, meta.ino(), meta.mode(), bytes));
+    }
+    entries.sort();
+    entries
+}
+
+#[test]
+fn reused_inputs_are_relocated_once_then_verified_unchanged() {
+    let (fixture, _) = stage("set -eu\nexport answer=40 PATH=\"$nativeBuildInputs\"\n");
+    let objects = dev_shell_inputs(
+        &fixture.closure,
+        &fixture.client,
+        &fixture.store,
+        &BTreeMap::new(),
+        |key| fixture.fetch(key),
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
+    let inputs = fixture.prefix.parent().unwrap().join("i");
+    fs::DirBuilder::new().mode(0o700).create(&inputs).unwrap();
+    let run = || plan.run_reused_trusted(&inputs, &fixture.prefix, &["tool", "$(exit 98)"]);
+    let check = |output: std::process::Output| {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"42\n");
+        assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
+    };
+    check(run().unwrap());
+    let relocated = tree_state(&inputs);
+    assert!(relocated.len() > 4);
+    check(run().unwrap());
+    assert_eq!(tree_state(&inputs), relocated);
+
+    // Scratch and inputs never nest.
+    assert!(matches!(
+        plan.run_reused_trusted(&inputs, &inputs, &["tool"]),
+        Err(BuildError::Invalid(_))
+    ));
+
+    // An edit fails verification and is left in place.
+    let (tool, _, mode, bytes) = relocated
+        .iter()
+        .find(|(path, ..)| path.ends_with("tool"))
+        .unwrap();
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    fs::set_permissions(tool, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(tool, &changed).unwrap();
+    fs::set_permissions(tool, fs::Permissions::from_mode(*mode)).unwrap();
+    let edited = tree_state(&inputs);
+    assert!(matches!(
+        run(),
+        Err(BuildError::Io(err)) if err.kind() == io::ErrorKind::InvalidData
+    ));
+    assert_eq!(tree_state(&inputs), edited);
+    assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
+
+    // Removing the relocation starts over.
+    for entry in inputs.read_dir().unwrap() {
+        mise_pkg_relocate::remove_tree(&entry.unwrap().path()).unwrap();
+    }
+    check(run().unwrap());
+    let again = tree_state(&inputs);
+    let contents = |state: &[(PathBuf, u64, u32, Vec<u8>)]| {
+        state
+            .iter()
+            .map(|(p, _, m, b)| (p.clone(), *m, b.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(contents(&again), contents(&relocated));
+}
+
 mod snapshot;

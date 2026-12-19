@@ -17,14 +17,18 @@ impl Fixture {
     pub(super) fn supports_reuse(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            use rustix::fs::{AtFlags, CWD, StatxFlags, llistxattr, statx};
+            use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 
             let id = StatxFlags::MNT_ID;
-            statx(CWD, &self.prefix, AtFlags::SYMLINK_NOFOLLOW, id)
+            if !statx(CWD, &self.prefix, AtFlags::SYMLINK_NOFOLLOW, id)
                 .is_ok_and(|info| info.stx_mask & id.bits() != 0)
-                && llistxattr(&self.prefix, &mut [0; 1][..]) == Ok(0)
+            {
+                return false;
+            }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return rustix::fs::llistxattr(&self.prefix, &mut [0; 1][..]) == Ok(0);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         false
     }
 
@@ -39,7 +43,7 @@ impl Fixture {
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn verify(&self, receipt: &SubstitutionReceipt) -> Result<Report, BuildError> {
         receipt.verify_relocated(
             &self.closure,
@@ -146,7 +150,7 @@ fn missing_or_corrupt_tree_cannot_be_replaced_by_a_receipt() {
     assert!(fixture.prefix.read_dir().unwrap().next().is_none());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn existing_substitution_requires_the_selection_signed_metadata_and_original_trees() {
     let mut fixture = Fixture::new();

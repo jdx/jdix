@@ -71,7 +71,7 @@ impl SubstitutionReceipt {
         Ok(relocate(store, destination, prefix, &objects)?)
     }
 
-    /// On Linux, authenticate an existing signed substitution at its final private
+    /// On Linux and macOS, authenticate an existing signed substitution at its final private
     /// prefix without writing another copy. As in [Self::replay], supply the
     /// trusted selection and client independently. Revalidate all narinfos
     /// and verbatim objects, then compare the exact prefix contents against
@@ -83,7 +83,8 @@ impl SubstitutionReceipt {
     /// A damaged or unsupported result is an error. This API never repairs
     /// or removes it. Use [Self::replay] into a new empty prefix on hosts
     /// without mount IDs or extended attribute inspection, or with automatic
-    /// SELinux labels. See [mise_pkg_relocate::verify_relocated] for limits.
+    /// SELinux labels or macOS provenance attributes. See
+    /// [mise_pkg_relocate::verify_relocated] for limits.
     pub fn verify_relocated(
         &self,
         closure: &FlakeClosure,

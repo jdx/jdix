@@ -2,7 +2,8 @@ mod archive;
 mod clone;
 mod compact;
 mod dangling;
-#[cfg(target_os = "linux")]
+mod deep;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod existing;
 mod fuzz;
 mod gnu_archive;
@@ -733,9 +734,13 @@ fn macho_load_paths_are_rewritten_and_require_signing() {
     assert!(binary::rewrite(&mut invalid, &paths, &mut report).is_err());
     #[cfg(not(target_os = "macos"))]
     assert_eq!(
-        binary::sign(Path::new("unused"), Path::new("unused"))
-            .unwrap_err()
-            .kind(),
+        binary::sign(
+            Path::new("unused"),
+            Path::new("unused"),
+            Path::new("unused")
+        )
+        .unwrap_err()
+        .kind(),
         ErrorKind::Unsupported
     );
 }
@@ -812,6 +817,8 @@ fn check_signed_rpath(arch_flags: &[&str]) {
     let original = entitlements(&binary);
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
     assert_eq!(report.macho_files_signed, 1);
+    let verified = crate::verify_relocated(source.path(), output.path(), &objects[..1]);
+    existing::check_reuse(output.path(), verified, &report);
     let scratch = private_prefix(50);
     let trees = [(objects[0].clone(), binary)];
     let temporary = crate::relocate_scratch(&trees, scratch.path()).unwrap();
@@ -826,6 +833,183 @@ fn check_signed_rpath(arch_flags: &[&str]) {
                 .success()
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
+    use std::process::Command;
+    let plist = |name: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>{name}</string>
+<key>CFBundleIdentifier</key><string>org.example.{name}</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>"#
+        )
+    };
+    let objects = jq();
+    let source = private();
+    let root = input(source.path(), &objects[0]);
+    // A deep bundle, and a shallow one whose executable sorts before its
+    // Info.plist. Each resource is copied after the executable, so a bundle
+    // seal made then would miss it.
+    let deep = root.join("Applications/T.app/Contents");
+    fs::create_dir_all(deep.join("MacOS")).unwrap();
+    fs::create_dir_all(deep.join("Resources")).unwrap();
+    fs::write(deep.join("Info.plist"), plist("T")).unwrap();
+    fs::write(deep.join("Resources/text"), "resource").unwrap();
+    let shallow = root.join("lib/S.bundle");
+    fs::create_dir_all(&shallow).unwrap();
+    fs::write(shallow.join("Info.plist"), plist("A")).unwrap();
+    fs::write(shallow.join("text"), "resource").unwrap();
+    let images = ["Applications/T.app/Contents/MacOS/T", "lib/S.bundle/A"];
+    let main = source.path().join("main.c");
+    fs::write(&main, "int main(void) { return 0; }").unwrap();
+    for image in images {
+        assert!(
+            Command::new("/usr/bin/cc")
+                .arg(&main)
+                .arg("-o")
+                .arg(root.join(image))
+                .arg(format!("-Wl,-rpath,{}/lib", objects[0].store_path))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let output = private_prefix(50);
+    binary::SIGN_DIRS.with(|dirs| dirs.borrow_mut().clear());
+    binary::SIGNED_SYNCS.with(|synced| synced.borrow_mut().clear());
+    crate::tree::DEVICE_FLUSHES.with(|n| n.set(0));
+    crate::tree::SEALED_UNFLUSHED.with(|n| n.set(0));
+    let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
+    assert_eq!(report.macho_files_signed, 2);
+    // codesign rewrote each image after its first sync, so each is synced
+    // again, then covered by the one device cache flush before publication.
+    // They are synced while staged, before the tree is published.
+    let synced = binary::SIGNED_SYNCS.with(|synced| synced.take());
+    assert_eq!(synced.len(), images.len());
+    for image in images {
+        assert!(synced.iter().any(|path| path.ends_with(image)), "{image}");
+    }
+    assert_eq!(crate::tree::DEVICE_FLUSHES.with(|n| n.get()), 1);
+    // Sealing came before that flush.
+    assert_eq!(crate::tree::SEALED_UNFLUSHED.with(|n| n.get()), 0);
+    // Bundle executables are signed and verified on a copy in the private
+    // output, never in the shared temporary directory, and none remain. The
+    // deep image is signed and verified that way. The shallow one is signed
+    // before its Info.plist is copied, so only its verification needs one.
+    let dirs = binary::SIGN_DIRS.with(|dirs| dirs.take());
+    assert_eq!(dirs.len(), 3);
+    for dir in &dirs {
+        assert_eq!(dir.parent(), Some(output.path()));
+        assert!(!dir.exists());
+    }
+    // Reuse signs a private copy of each image and compares the bytes. It
+    // writes nothing in the prefix, and keeps no copy.
+    let verified = crate::verify_relocated(source.path(), output.path(), &objects[..1]);
+    existing::check_reuse(output.path(), verified, &report);
+    for dir in binary::SIGN_DIRS.with(|dirs| dirs.take()) {
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(!dir.exists());
+    }
+    let scratch = private_prefix(50);
+    let trees = [(objects[0].clone(), root)];
+    let temporary = crate::relocate_scratch(&trees, scratch.path()).unwrap();
+    for object in [&report.objects[0], &temporary[0]] {
+        assert!(
+            !object
+                .path
+                .join("Applications/T.app/Contents/_CodeSignature")
+                .exists()
+        );
+        assert!(!object.path.join("lib/S.bundle/_CodeSignature").exists());
+        for image in images {
+            let path = object.path.join(image);
+            // The image is valid on its own, as exec checks it.
+            let dir = tempfile::tempdir().unwrap();
+            let copy = dir.path().join(path.file_name().unwrap());
+            fs::copy(&path, &copy).unwrap();
+            assert!(
+                Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--strict", "--all-architectures"])
+                    .arg(&copy)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(Command::new(&path).status().unwrap().success());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn signing_copies_are_private_from_creation() {
+    // Run alone in a child process with an empty umask, which this test
+    // must not impose on others running concurrently. Modes then show what
+    // creation requested, with no later chmod to narrow them.
+    if std::env::var_os("MISE_TEST_UMASK_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("MISE_TEST_UMASK_CHILD", "1")
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    rustix::process::umask(rustix::fs::Mode::empty());
+    let stage = private();
+    let scratch = binary::SignScratch::new(stage.path()).unwrap();
+    scratch.write(OsStr::new("image"), b"bytes").unwrap();
+    let mode = |path: &Path| path.symlink_metadata().unwrap().permissions().mode() & 0o7777;
+    assert_eq!(scratch.path().parent(), Some(stage.path()));
+    assert_eq!(mode(scratch.path()), 0o700);
+    assert_eq!(mode(&scratch.path().join("image")), 0o700);
+    assert_eq!(scratch.read(OsStr::new("image")).unwrap(), b"bytes");
+    // Never replaces or follows an entry.
+    assert!(scratch.write(OsStr::new("image"), b"other").is_err());
+    symlink("image", scratch.path().join("link")).unwrap();
+    assert!(scratch.read(OsStr::new("link")).is_err());
+    fs::hard_link(scratch.path().join("image"), scratch.path().join("alias")).unwrap();
+    assert!(scratch.read(OsStr::new("image")).is_err());
+    let dir = scratch.path().to_owned();
+    drop(scratch);
+    assert!(!dir.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recognizes_bundle_and_framework_executables() {
+    for path in [
+        "/p/A.app/Contents/MacOS/A",
+        "/p/A.app/Contents/PlugIns/B.bundle/Contents/MacOS/helper",
+        "/p/F.framework/Versions/A/F",
+        "/p/F.framework/F",
+    ] {
+        assert!(binary::bundle_executable(Path::new(path)), "{path}");
+    }
+    for path in [
+        "/p/bin/A",
+        "/p/A.app/Contents/Frameworks/libz.dylib",
+        "/p/F.framework/Versions/A/Libraries/libz.dylib",
+        "/p/MacOS/A",
+    ] {
+        assert!(!binary::bundle_executable(Path::new(path)), "{path}");
+    }
+    // codesign takes any directory with an Info.plist for a shallow bundle.
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("A");
+    assert!(!binary::bundle_executable(&image));
+    fs::write(dir.path().join("Info.plist"), "").unwrap();
+    assert!(binary::bundle_executable(&image));
 }
 
 #[test]
@@ -954,7 +1138,7 @@ fn scratch_signing_matches_individual_images_at_the_same_paths() {
     assert_eq!(serial.objects, batch);
     serial.verify_at(prefix).unwrap();
     // An individual signature must still verify on a partial final batch.
-    binary::verify(&[root.join("bin/34")]).unwrap();
+    binary::verify(&[root.join("bin/34")], prefix).unwrap();
 }
 
 #[test]

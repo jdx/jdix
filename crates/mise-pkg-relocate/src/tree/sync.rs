@@ -117,7 +117,7 @@ mod tests {
                 state.writes.sync(file)
             });
             let error = result
-                .and_then(|_| state.finish(std::path::Path::new("/")))
+                .and_then(|_| state.finish(std::path::Path::new("/"), |_| Ok(())))
                 .unwrap_err();
             assert_eq!(error.raw_os_error(), expected);
         }
