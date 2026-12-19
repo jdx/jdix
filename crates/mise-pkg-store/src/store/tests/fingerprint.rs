@@ -569,3 +569,20 @@ fn objects_are_matched_together_and_each_on_its_own() {
     ));
     assert!(!manifests::matched(&store, &missing)[20]);
 }
+
+// Objects are matched at once only when every one is present. An install
+// that fetches checks each existing object in turn, after the fetches
+// before it.
+#[test]
+fn objects_are_matched_at_once_only_when_none_is_missing() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let batches = || manifests::MATCHED.get();
+    let before = batches();
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    assert_eq!(batches(), before + 1);
+    make_writable(&fixture.store, 0).unwrap();
+    fs::remove_dir_all(fixture.object()).unwrap();
+    fixture.install().unwrap();
+    assert_eq!(batches(), before + 1);
+}

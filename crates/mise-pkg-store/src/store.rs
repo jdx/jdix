@@ -395,28 +395,33 @@ impl Client {
             .iter()
             .map(|record| (record.object.store_path.as_str(), record))
             .collect();
-        // Check every existing verbatim object's fingerprint at once, on
-        // shared threads, rather than each in turn below.
-        let fingerprinted: HashSet<&str> = if verbatim {
-            let existing: Vec<_> = objects
+        // Check every verbatim object's fingerprint at once, on shared
+        // threads, rather than each in turn below. The answers are used only
+        // when every object is present and matched. Then no fetch runs
+        // between this check and the reuse it allows, and the check is as
+        // recent as one made in turn. Otherwise each is checked in turn.
+        let fingerprinted: HashSet<&str> = if verbatim
+            && objects.iter().all(|record| {
+                let name = &record.object.store_path[PREFIX.len()..];
+                !missing.contains(name) && store.join(name).symlink_metadata().is_ok()
+            }) {
+            let keys: Vec<_> = objects
                 .iter()
-                .map(|record| &record.object)
-                .filter(|object| !missing.contains(&object.store_path[PREFIX.len()..]))
-                .collect();
-            let keys: Vec<_> = existing
-                .iter()
-                .map(|object| {
+                .map(|record| {
+                    let object = &record.object;
                     let name = OsStr::new(&object.store_path[PREFIX.len()..]);
                     (name, object.nar_size, object.nar_hash.as_str())
                 })
                 .collect();
             let matched = fingerprint::matched(&store, &keys);
-            existing
-                .iter()
-                .zip(matched)
-                .filter(|(_, matched)| *matched)
-                .map(|(object, _)| object.store_path.as_str())
-                .collect()
+            if matched.iter().all(|matched| *matched) {
+                objects
+                    .iter()
+                    .map(|record| record.object.store_path.as_str())
+                    .collect()
+            } else {
+                HashSet::new()
+            }
         } else {
             HashSet::new()
         };

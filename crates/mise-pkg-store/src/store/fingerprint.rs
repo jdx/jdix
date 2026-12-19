@@ -47,6 +47,8 @@ const LIMIT: u64 = 64 << 20;
 thread_local! {
     /// Full hashes of existing objects on this thread.
     pub(crate) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Batches of objects matched at once on this thread.
+    pub(crate) static MATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Verify the existing object at `path` in `store`, which `full` hashes in
@@ -116,6 +118,8 @@ pub(super) fn verify(
 pub(super) fn matched(store: &Path, objects: &[(&OsStr, u64, &str)]) -> Vec<bool> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    #[cfg(test)]
+    MATCHED.with(|n| n.set(n.get() + 1));
     let Ok(directory) = directory(store) else {
         return vec![false; objects.len()];
     };
@@ -172,7 +176,10 @@ pub(super) fn matched(store: &Path, objects: &[(&OsStr, u64, &str)]) -> Vec<bool
         .min(CHECK_THREADS)
         .min(jobs.len());
     std::thread::scope(|scope| {
-        let helpers: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        // Jobs no helper could be made for are left to this thread.
+        let helpers: Vec<_> = (1..threads)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
         work();
         // A helper that panicked leaves its jobs unchecked: match nothing.
         if helpers.into_iter().any(|helper| helper.join().is_err()) {
