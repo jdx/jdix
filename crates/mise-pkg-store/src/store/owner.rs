@@ -80,11 +80,11 @@ pub(crate) fn ownership(path: &Path, restore: bool) -> io::Result<Ownership> {
         remaining = remaining
             .checked_sub(1)
             .ok_or_else(|| invalid("stored tree exceeds limits"))?;
-        // A directory readable but not searchable lists its entries but
-        // cannot stat them.
+        // Every refusal below is a node this user cannot examine, so the
+        // tree is unverifiable, never cleared and never an error.
         let stat = match statat(&*parent, &entry, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
-            Err(Errno::ACCESS) => {
+            Err(e) if denied(e) => {
                 hidden.get_or_insert(path);
                 continue;
             }
@@ -96,27 +96,59 @@ pub(crate) fn ownership(path: &Path, restore: bool) -> io::Result<Ownership> {
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             continue;
         }
-        if restore {
-            restore_directory(&parent, &entry, &stat)?;
+        // A failed restore leaves the directory as it was, and the open
+        // below then decides.
+        if restore
+            && let Err(e) = restore_directory(&parent, &entry, &stat)
+            && !e
+                .raw_os_error()
+                .map(Errno::from_raw_os_error)
+                .is_some_and(denied)
+        {
+            return Err(e);
         }
         let child = match openat(&*parent, &entry, flags, Mode::empty()) {
             Ok(child) => Arc::new(File::from(child)),
-            Err(Errno::ACCESS) => {
+            Err(e) if denied(e) => {
                 hidden.get_or_insert(path);
                 continue;
             }
             Err(e) => return Err(e.into()),
         };
-        for name in Dir::read_from(&*child)? {
-            let name = name?;
-            let name = name.file_name().to_bytes();
-            if !matches!(name, b"." | b"..") {
-                let name = OsStr::from_bytes(name);
-                pending.push((child.clone(), OsString::from(name), path.join(name)));
+        // Listing reopens the directory, which needs search as well as
+        // read, so a directory at mode 0444 opens but cannot be listed.
+        match entries(&child) {
+            Ok(names) => {
+                for name in names {
+                    let path = path.join(&name);
+                    pending.push((child.clone(), name, path));
+                }
             }
+            Err(e) if denied(e) => {
+                hidden.get_or_insert(path);
+            }
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(hidden.map_or(Ownership::Own, Ownership::Unverifiable))
+}
+
+// A refusal that only means this user cannot examine the node.
+fn denied(error: Errno) -> bool {
+    matches!(error, Errno::ACCESS | Errno::PERM)
+}
+
+// The names in an open directory, without `.` and `..`.
+fn entries(directory: &File) -> Result<Vec<OsString>, Errno> {
+    let mut names = Vec::new();
+    for name in Dir::read_from(directory)? {
+        let name = name?;
+        let name = name.file_name().to_bytes();
+        if !matches!(name, b"." | b"..") {
+            names.push(OsStr::from_bytes(name).to_owned());
+        }
+    }
+    Ok(names)
 }
 
 // Give the current user's directory owner read and search. Other bits stay.

@@ -25,6 +25,11 @@ enum Case {
     HiddenForeign,
     /// Our directory `d`, at mode 000, holds only our files, one edited.
     HiddenDamage,
+    /// Our directory `d`, at mode 0444, opens but cannot be listed or
+    /// searched, and holds another user's file.
+    ListableForeign,
+    /// Our directory `d`, at mode 0444, holds only our files, one edited.
+    ListableDamage,
     /// A damaged root mode and an edited `a`, both found before the foreign
     /// file `b` by any walk in name order.
     DamageBeforeForeign,
@@ -32,11 +37,13 @@ enum Case {
 
 use Case::*;
 
-const CASES: [Case; 5] = [
+const CASES: [Case; 7] = [
     ForeignRoot,
     ForeignChild,
     HiddenForeign,
     HiddenDamage,
+    ListableForeign,
+    ListableDamage,
     DamageBeforeForeign,
 ];
 
@@ -66,13 +73,18 @@ impl Case {
         match self {
             ForeignRoot => Some(""),
             ForeignChild | DamageBeforeForeign => Some("b"),
-            HiddenForeign => Some("d/f"),
-            HiddenDamage => None,
+            HiddenForeign | ListableForeign => Some("d/f"),
+            HiddenDamage | ListableDamage => None,
         }
     }
 
-    fn hidden(self) -> bool {
-        matches!(self, HiddenForeign | HiddenDamage)
+    // The mode that hides `d` from a walk by anyone but root.
+    fn hidden(self) -> Option<u32> {
+        match self {
+            HiddenForeign | HiddenDamage => Some(0o000),
+            ListableForeign | ListableDamage => Some(0o444),
+            _ => None,
+        }
     }
 
     // Damage this user's own nodes, as an edit through a linked prefix would.
@@ -85,7 +97,7 @@ impl Case {
             fs::set_permissions(file, fs::Permissions::from_mode(0o444))
         };
         match self {
-            HiddenDamage => edit(&root.join("d/f")),
+            HiddenDamage | ListableDamage => edit(&root.join("d/f")),
             DamageBeforeForeign => edit(&root.join("a")),
             _ => Ok(()),
         }
@@ -94,8 +106,10 @@ impl Case {
     // Hide `d` from a walk by anyone but root, or show it again.
     fn hide(self, root: &Path, hidden: bool) -> io::Result<()> {
         let d = root.join("d");
-        if self.hidden() && d.try_exists()? {
-            let mode = if hidden { 0o000 } else { 0o555 };
+        if let Some(mode) = self.hidden()
+            && d.try_exists()?
+        {
+            let mode = if hidden { mode } else { 0o555 };
             fs::set_permissions(d, fs::Permissions::from_mode(mode))?;
         }
         Ok(())
@@ -128,8 +142,8 @@ fn check(store: &Path, case: Case) -> io::Result<()> {
     let root = store.join(NAME);
     // What the owner walk finds: root sees through a hidden directory.
     let found = match case {
-        HiddenForeign | HiddenDamage if !as_root() => Some(RootKind::Unverifiable),
-        HiddenDamage => None,
+        _ if case.hidden().is_some() && !as_root() => Some(RootKind::Unverifiable),
+        HiddenDamage | ListableDamage => None,
         _ => Some(RootKind::Foreign),
     };
     // GC keeps and reports the object and finishes the pass. A tree wholly

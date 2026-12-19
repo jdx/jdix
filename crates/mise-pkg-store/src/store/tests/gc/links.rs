@@ -561,14 +561,16 @@ fn repair_waits_for_any_live_lease() -> io::Result<()> {
     let (_, objects) = closure(&registry);
     let (root, dep) = (&objects[0], &objects[1]);
     let damaged = store.join(NAME);
-    fs::set_permissions(&damaged, fs::Permissions::from_mode(0o755))?;
+    // A mode repair would otherwise restore while it walks.
+    fs::set_permissions(&damaged, fs::Permissions::from_mode(0o000))?;
     // The object's own lease, and one on its dependency, whose closure
     // never reaches it.
     for leased in [root, dep] {
         let lease = registry.lease(leased)?;
         let error = registry.repair(root).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert!(damaged.try_exists()?);
+        // Nothing changed while the lease was live, not even the mode.
+        assert_eq!(damaged.symlink_metadata()?.mode() & 0o7777, 0);
         drop(lease);
     }
     assert!(registry.repair(root)?);

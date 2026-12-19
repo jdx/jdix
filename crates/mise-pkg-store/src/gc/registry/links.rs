@@ -220,7 +220,8 @@ impl Registry {
     /// republish the prefixes that linked it: they still share the damaged
     /// inodes. Holds the exclusive store lock and returns WouldBlock while
     /// installs or other GC work run, or while any lease is live, since its
-    /// holder may be using this object. The quarantined tree is kept for
+    /// holder may be using this object. Either way it changes nothing, not
+    /// even a directory mode. The quarantined tree is kept for
     /// inspection and never read again. Returns Unsupported, changing
     /// nothing, on a store without [Self::enable_links].
     pub fn repair(&self, object: &Object) -> io::Result<bool> {
@@ -257,6 +258,12 @@ impl Observation<'_> {
         let name = name(object)?;
         // A bad record is not damage to the tree, so it is reported first.
         let shared = recorded(store, object)?;
+        // A consumer that holds a lease may be using the tree right now, so
+        // nothing in it changes, not even a directory mode, while one is
+        // live.
+        if self.any_lease()? {
+            return Err(leased());
+        }
         // Another user's tree is refused, never moved, wherever in it the
         // foreign node is and whatever damage comes before it. Directories
         // this user owns regain owner read and search on the way, so a
@@ -273,13 +280,6 @@ impl Observation<'_> {
                 if e.kind() == io::ErrorKind::NotFound
                     && store.join(name).symlink_metadata().is_ok() => {}
             Err(e) => return Err(e),
-        }
-        // A consumer that holds a lease may be using the tree right now.
-        if self.any_lease()? {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "a lease is live in this store; retry repair after it is released",
-            ));
         }
         let registry = store.join(super::DIRECTORY);
         let quarantine = registry.join(QUARANTINE);
@@ -390,4 +390,11 @@ mod tests {
         assert!(status.success());
         Ok(())
     }
+}
+
+fn leased() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "a lease is live in this store; retry repair after it is released",
+    )
 }
