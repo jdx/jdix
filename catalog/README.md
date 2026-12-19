@@ -126,9 +126,11 @@ tools and systems, all by SHA-256. A client reads the root, one bucket and
 one shard, and keeps unchanged buckets cached across snapshots. The
 publisher uploads children before parents: new shards, new buckets, the
 root, then the snapshot. It skips buckets the previous root already lists,
-since that publication verified them and their shards from the serving
-origin. It reaches that root only through digests from the journal's
-pointer, and uploads every bucket if it cannot. See the
+after reading each one again from the serving origin. That publication
+verified their shards from the origin, and published objects are immutable
+and never deleted. The publisher reaches that root only through digests from
+the journal's pointer, and uploads every bucket if any read fails. To repair
+a lost shard, restore its exact bytes; its digest names them. See the
 [index format](../crates/mise-pkg-index/README.md).
 
 If public delivery of a reviewed object fails, restore the exact bytes at
