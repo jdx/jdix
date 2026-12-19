@@ -91,6 +91,43 @@ fn bracket_runs_split_at_the_longest_match() {
 }
 
 #[test]
+fn repeated_literals_split_like_single_byte_runs() {
+    // Nix 2.36.0. nixpkgs lib.sources.sourceByGlobs splits globs on
+    // "\\*+", which vimPluginsUpdater reaches.
+    for source in [
+        r#"builtins.split "\\*+" "**/*.py" == ["" [] "/" [] ".py"]"#,
+        r#"builtins.split "\\*+" "src/**" == ["src/" [] ""]"#,
+        r#"builtins.split "\\*+" "a***b*" == ["a" [] "b" [] ""]"#,
+        r#"builtins.split "\\*+" "none" == ["none"]"#,
+        r#"builtins.split "\\*+" "" == [""]"#,
+        r#"builtins.split "(\\*+)" "a**b*c" == ["a" ["**"] "b" ["*"] "c"]"#,
+        r#"builtins.split "-+" "a--b-λ---" == ["a" [] "b" [] "λ" [] ""]"#,
+        r#"builtins.split "(-+)" "-x" == ["" ["-"] "x"]"#,
+        r#"builtins.split " +" "  a  b " == ["" [] "a" [] "b" [] ""]"#,
+        r#"builtins.split "\\.+" "a...b" == ["a" [] "b"]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+    // Nix repeats only the last byte of a multibyte literal.
+    for pattern in ["λ+", "\\\\d+", "a++", "ab+", "(a)+"] {
+        assert!(
+            matches!(
+                evaluate(&format!(r#"builtins.split "{pattern}" (throw "unused")"#)),
+                Err(Error::Unsupported(_))
+            ),
+            "{pattern}"
+        );
+    }
+    assert_eq!(
+        evaluate(&format!(
+            r#"builtins.length (builtins.split "(\\*+)" "{}")"#,
+            "a*".repeat(30000)
+        )),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
 fn bracket_splits_reject_unsupported_forms_and_meter_every_run() {
     for pattern in [
         "[ab]*",

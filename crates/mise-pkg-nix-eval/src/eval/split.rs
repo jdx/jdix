@@ -144,6 +144,18 @@ fn run(body: &str) -> Option<Delimiter> {
     })
 }
 
+// One repeated ASCII literal such as `-+` or `\*+` is the run [x]+.
+// nixpkgs lib.sources.sourceByGlobs splits globs with the latter.
+fn repeated(body: &str) -> Option<Delimiter> {
+    let mut chars = body.chars();
+    let atom = literal(&mut chars)?;
+    (chars.as_str() == "+").then(|| Delimiter::Run {
+        first: Class::literal(atom as u8),
+        rest: None,
+        single: None,
+    })
+}
+
 // A single bracket expression such as [A-Z]. Nix matches bytes, so a
 // negated class would split multibyte characters. Refuse those.
 fn byte(body: &str) -> Option<Delimiter> {
@@ -273,7 +285,11 @@ fn delimiter(pattern: &str) -> Result<(Delimiter, bool)> {
     if let Some(result) = edge(body, group.is_some()) {
         return Ok(result);
     }
-    if let Some(run) = run(body).or_else(|| byte(body)).or_else(|| either(body)) {
+    if let Some(run) = run(body)
+        .or_else(|| repeated(body))
+        .or_else(|| byte(body))
+        .or_else(|| either(body))
+    {
         return Ok((run, group.is_some()));
     }
     let padded = body.strip_prefix(" *").and_then(|s| s.strip_suffix(" *"));
