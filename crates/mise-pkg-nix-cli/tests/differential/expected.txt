@@ -1,0 +1,19 @@
+# Known differences: "<case name>: <reason>". run.sh fails on any other.
+# Keep each reason short. Fix the cause and drop the line when you can.
+eval-throw: no error trace lines yet (design gap 7)
+eval-fn-json: no source excerpt under the error yet (design gap 7)
+metadata: no Fingerprint line (design gap 12)
+metadata-json: no fingerprint key (design gap 12)
+metadata-path: no Fingerprint line (design gap 12)
+metadata-path-json: no fingerprint key (design gap 12)
+dirty-metadata-json: no fingerprint key (design gap 12)
+cfg-metadata-json: no fingerprint key (design gap 12)
+np-metadata: no Fingerprint line (design gap 12)
+np-metadata-json: no fingerprint key (design gap 12)
+np-path-info-unfetched: no substitution progress messages on stderr
+np-build: no substitution progress messages on stderr
+np-develop-c: the dev-shell build needs Bubblewrap, blocked in a default container; the host direnv demo covers it
+np-develop-exit: the dev-shell build needs Bubblewrap, blocked in a default container
+np-develop-stdin: the dev-shell build needs Bubblewrap, blocked in a default container
+np-print-dev-env-json-keys: the dev-shell build needs Bubblewrap, blocked in a default container
+np-profile: the dev-shell build needs Bubblewrap, blocked in a default container
