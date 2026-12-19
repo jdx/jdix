@@ -226,6 +226,16 @@ impl<R: Read> Sink<R> for Extraction<'_> {
     }
 }
 
+// Another user could change a tree they own after it is verified, so every
+// node must belong to the current user. Kind PermissionDenied, never the
+// InvalidData of damage, so repair leaves the tree alone.
+fn check_owner(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if meta.uid() == rustix::process::geteuid().as_raw() {
+        return Ok(());
+    }
+    Err(super::owner::foreign(path))
+}
+
 // On macOS sync_all requests F_FULLFSYNC, a flush of the whole device
 // cache for every file. Hand the file to the device and let the publisher
 // flush the cache once for the object.
@@ -243,9 +253,9 @@ fn sync_file(file: &File) -> io::Result<()> {
 // timestamp and type. A store object root is never a link.
 pub(super) fn check_root(path: &Path, shared: bool) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
+    check_owner(path, &meta)?;
     let mode = meta.mode() & 0o7777;
-    if meta.uid() != rustix::process::geteuid().as_raw()
-        || meta.mtime() != STORE_MTIME.tv_sec
+    if meta.mtime() != STORE_MTIME.tv_sec
         || meta.mtime_nsec() != STORE_MTIME.tv_nsec
         || !(meta.is_dir() && mode == 0o555
             || meta.is_file() && matches!(mode, 0o444 | 0o555) && (shared || meta.nlink() == 1))
@@ -282,6 +292,7 @@ fn encode_node(
         return Err(invalid("stored tree exceeds depth limit"));
     }
     let meta = path.symlink_metadata()?;
+    check_owner(path, &meta)?;
     if meta.mtime() != STORE_MTIME.tv_sec || meta.mtime_nsec() != STORE_MTIME.tv_nsec {
         return Err(invalid("noncanonical store modification time"));
     }
