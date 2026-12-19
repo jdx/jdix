@@ -280,11 +280,13 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
             let Some((owner, repo)) = path.split_once('/') else {
                 return Ok(false);
             };
+            // poetry2nix and nix-overlays pin nixpkgs with ?rev=FULL_REV.
             return Ok(component(owner)
                 && component(repo)
-                && query
+                && (query
                     .strip_prefix("ref=")
-                    .is_some_and(|reference| github_archive_ref(reference, None)));
+                    .is_some_and(|reference| github_archive_ref(reference, None))
+                    || query.strip_prefix("rev=").is_some_and(revision)));
         }
         Some(_) => return Ok(false),
         None => locator,
