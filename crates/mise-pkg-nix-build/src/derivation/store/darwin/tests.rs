@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
@@ -531,18 +531,58 @@ fn mark(store: &Path) {
     rustix::fs::setxattr(store, super::MARKER, b"1", rustix::fs::XattrFlags::empty()).unwrap();
 }
 
+/// A builder that records the directories it ran in.
+const RECORD: &str = r#"
+"$probe/bin/probe" "$probe/bin/probe" "$dev"
+printf '%s\n' "${NIX_STORE#/tmp/}" "$NIX_BUILD_TOP" "$("$probe/bin/probe" -cwd)" > "$out"
+"#;
+
+/// Build [MULTI] with [RECORD] and return the five characters of its
+/// private store directory and its build directory, both gone again.
+fn build_recording() -> (String, String) {
+    let text = build_multi(&multi(Some(RECORD))).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let [store, top, cwd] = lines[..] else {
+        panic!("{text}")
+    };
+    assert_eq!(cwd, top);
+    assert!(Path::new("/tmp").join(store).symlink_metadata().is_err());
+    assert!(Path::new(top).symlink_metadata().is_err());
+    (store.to_owned(), top.to_owned())
+}
+
+/// A fallback store directory: five random characters, not [MULTI]'s own.
+fn fallback_store(name: &str) {
+    assert_eq!(name.len(), 5, "{name}");
+    assert!(
+        name.bytes().all(|b| super::STORE_CHARS.contains(&b)),
+        "{name}"
+    );
+    assert_ne!(format!("/tmp/{name}"), MULTI_STORE);
+}
+
+/// A fallback build directory: as long as [MULTI]'s own, with 32 random
+/// hex digits in place of its digest.
+fn fallback_top(top: &str) {
+    let tmp = Path::new("/tmp").canonicalize().unwrap();
+    let name = Path::new(top).strip_prefix(&tmp).unwrap().to_str().unwrap();
+    let digest = name.strip_prefix(super::BUILD).unwrap();
+    assert_eq!(digest.len(), 32, "{top}");
+    assert!(
+        digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    assert_eq!(top.len(), build_top().len());
+    assert_ne!(top, build_top());
+}
+
 #[test]
-fn leftover_and_foreign_store_directories_fail_untouched() {
+fn leftover_store_and_build_directories_fail_untouched() {
     let _serial = serial();
     let _placed = Placed::claim();
     let json = multi(None);
     let store = Path::new(MULTI_STORE);
-    let rejected = |result: Result<String, BuildError>| {
-        assert!(
-            matches!(&result, Err(BuildError::Invalid(message)) if message.contains(MULTI_STORE)),
-            "{result:?}"
-        );
-    };
 
     // A build that did not finish left its directory, and a process of
     // it might still write there.
@@ -561,19 +601,6 @@ fn leftover_and_foreign_store_directories_fail_untouched() {
     build_multi(&json).unwrap();
     assert!(!store.exists());
 
-    // Another program's directory.
-    fs::DirBuilder::new().mode(0o700).create(store).unwrap();
-    fs::write(store.join("work"), "keep").unwrap();
-    rejected(build_multi(&json));
-    assert_eq!(fs::read_to_string(store.join("work")).unwrap(), "keep");
-    fs::remove_file(store.join("work")).unwrap();
-
-    // Others could enter this one.
-    mark(store);
-    fs::set_permissions(store, fs::Permissions::from_mode(0o755)).unwrap();
-    rejected(build_multi(&json));
-    fs::remove_dir(store).unwrap();
-
     // A build directory left by a build that did not finish.
     let top = build_top();
     fs::DirBuilder::new().mode(0o700).create(&top).unwrap();
@@ -589,23 +616,69 @@ fn leftover_and_foreign_store_directories_fail_untouched() {
     );
     assert!(!store.exists());
     crate::derivation::store::remove_tree(Path::new(&top)).unwrap();
-    // Something else at its path, such as a link, is not this user's.
+}
+
+/// Anything at [MULTI]'s own store or build directory that this user's
+/// executor did not make, as another user can to block its builds, stays
+/// untouched, and the build runs under names nobody can predict instead.
+#[test]
+fn taken_directory_names_are_left_for_unpredictable_ones() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let store = Path::new(MULTI_STORE);
+    let top = build_top();
+
+    // Free names are the derivation's own.
+    assert_eq!(build_recording(), ("88888".to_owned(), top.clone()));
+
+    // A build directory others can enter, as another user's is.
+    fs::DirBuilder::new().mode(0o755).create(&top).unwrap();
+    fs::write(Path::new(&top).join("work"), "keep").unwrap();
+    let (name, used) = build_recording();
+    assert_eq!(name, "88888");
+    fallback_top(&used);
+    assert_eq!(
+        fs::read_to_string(Path::new(&top).join("work")).unwrap(),
+        "keep"
+    );
+    crate::derivation::store::remove_tree(Path::new(&top)).unwrap();
+    // A link, which is not followed.
     let elsewhere = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(elsewhere.path(), &top).unwrap();
-    let result = build_multi(&json);
-    assert!(
-        matches!(&result, Err(BuildError::Invalid(message)) if message.contains("not a build directory of this user")),
-        "{result:?}"
-    );
+    let (name, used) = build_recording();
+    assert_eq!(name, "88888");
+    fallback_top(&used);
+    assert!(fs::symlink_metadata(&top).unwrap().is_symlink());
+    assert_eq!(elsewhere.path().read_dir().unwrap().count(), 0);
     fs::remove_file(&top).unwrap();
 
-    // A link, even to a marked directory.
+    // Once the store directory moves, its lock no longer covers the
+    // derivation's own build directory, so that moves too.
+    let mut used = BTreeMap::new();
+    // Another program's directory.
+    fs::DirBuilder::new().mode(0o700).create(store).unwrap();
+    fs::write(store.join("work"), "keep").unwrap();
+    used.insert("unmarked", build_recording());
+    assert_eq!(fs::read_to_string(store.join("work")).unwrap(), "keep");
+    fs::remove_file(store.join("work")).unwrap();
+    // One others could enter.
+    mark(store);
+    fs::set_permissions(store, fs::Permissions::from_mode(0o755)).unwrap();
+    used.insert("open", build_recording());
+    fs::remove_dir(store).unwrap();
+    // A link, even to a marked private directory.
     let elsewhere = tempfile::tempdir().unwrap();
     fs::set_permissions(elsewhere.path(), fs::Permissions::from_mode(0o700)).unwrap();
     mark(elsewhere.path());
     std::os::unix::fs::symlink(elsewhere.path(), store).unwrap();
-    rejected(build_multi(&json));
+    used.insert("link", build_recording());
+    assert_eq!(elsewhere.path().read_dir().unwrap().count(), 0);
     fs::remove_file(store).unwrap();
+    for (name, top) in used.values() {
+        fallback_store(name);
+        fallback_top(top);
+    }
+    assert!(!Path::new(&top).exists());
 }
 
 #[test]
@@ -641,15 +714,19 @@ fn processes_left_running_are_stopped_or_left_behind() {
 }
 
 /// The build directory is created, never adopted, and only where nobody
-/// else can replace it.
+/// else can replace it. A name held by anything this user's executor did
+/// not make is left untouched, for the build to use another.
 #[test]
 fn build_directories_are_created_privately_or_refused() {
     let uid = rustix::process::getuid().as_raw();
-    let invalid = |result: Result<super::Identity, BuildError>, text: &str| {
+    let invalid = |result: Result<Option<super::Identity>, BuildError>, text: &str| {
         assert!(
             matches!(&result, Err(BuildError::Invalid(message)) if message.contains(text)),
             "{result:?}"
         );
+    };
+    let taken = |result: Result<Option<super::Identity>, BuildError>| {
+        assert!(matches!(result, Ok(None)), "{result:?}");
     };
     // A parent another user could write to and is not sticky.
     let open = tempfile::tempdir().unwrap();
@@ -662,7 +739,7 @@ fn build_directories_are_created_privately_or_refused() {
     let tmp = Path::new("/tmp").canonicalize().unwrap();
     let name = format!("mise-pkg-build-test-{}", std::process::id());
     let path = tmp.join(&name);
-    let id = super::create_private(&tmp, &name, uid).unwrap();
+    let id = super::create_private(&tmp, &name, uid).unwrap().unwrap();
     let meta = fs::symlink_metadata(&path).unwrap();
     assert!(meta.is_dir());
     // Written as the error tells to check it.
@@ -677,20 +754,28 @@ fn build_directories_are_created_privately_or_refused() {
     );
     assert_eq!(super::Identity::parse(&id.to_string()), Some(id));
     assert_eq!(meta.permissions().mode() & 0o777, 0o700);
-    // Even this user's directory is never adopted.
+    // Even this user's directory is never adopted. A private one may be
+    // left by a build that did not finish.
     fs::write(path.join("keep"), "x").unwrap();
     invalid(super::create_private(&tmp, &name, uid), "already exists");
     assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "x");
+    // One others can enter was not made by this executor.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    taken(super::create_private(&tmp, &name, uid));
+    assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "x");
+    assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o755);
     fs::remove_dir_all(&path).unwrap();
-    // A link is refused without following it.
+    // Neither was a link, which is not followed, or a file.
     let target = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(target.path(), &path).unwrap();
-    invalid(
-        super::create_private(&tmp, &name, uid),
-        "not a build directory of this user",
-    );
+    taken(super::create_private(&tmp, &name, uid));
+    assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
     fs::remove_file(&path).unwrap();
     assert_eq!(target.path().read_dir().unwrap().count(), 0);
+    fs::write(&path, "x").unwrap();
+    taken(super::create_private(&tmp, &name, uid));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "x");
+    fs::remove_file(&path).unwrap();
     // A directory this call made but whose checks fail is removed again,
     // so the next build can create it: here it is not the given user's.
     invalid(
@@ -698,13 +783,13 @@ fn build_directories_are_created_privately_or_refused() {
         "not a private directory of this user",
     );
     assert!(fs::symlink_metadata(&path).is_err());
-    super::create_private(&tmp, &name, uid).unwrap();
+    super::create_private(&tmp, &name, uid).unwrap().unwrap();
     fs::remove_dir(&path).unwrap();
-    // So is another user's directory: root's /usr.
-    invalid(
-        super::create_private(Path::new("/"), "usr", uid),
-        "not a build directory of this user",
-    );
+    // Nor another user's directory or file: root's /usr and /private/etc/hosts.
+    taken(super::create_private(Path::new("/"), "usr", uid));
+    let etc = Path::new("/private/etc");
+    assert_eq!(fs::symlink_metadata(etc.join("hosts")).unwrap().uid(), 0);
+    taken(super::create_private(etc, "hosts", uid));
 }
 
 /// A build whose executor was killed leaves its private store directory.
