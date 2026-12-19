@@ -1,5 +1,7 @@
 """Fetch reviewed rows or stage an unsigned candidate for review."""
 
+from __future__ import annotations
+
 from hashlib import sha256
 from pathlib import Path
 import subprocess
@@ -24,14 +26,15 @@ def verify(executable: Path, review: Path, path: Path) -> bytes:
     )
 
 
-def approved(executable: Path) -> bytes:
+def approved(executable: Path, review: Path | None = None) -> bytes:
     # Only the digest enters the fixed R2 URL. Rust checks the entire review
     # descriptor and the canonical rows before any consumer gets the bytes.
-    digest = r2.review_digest(REVIEW)
+    review = REVIEW if review is None else review
+    digest = r2.review_digest(review)
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "rows.json"
         path.write_bytes(r2.fetch_rows(digest))
-        return verify(executable, REVIEW, path)
+        return verify(executable, review, path)
 
 
 def stage(executable: Path, bundle: Path) -> None:
