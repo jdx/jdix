@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", feature = "fuzzing", test))]
+pub(crate) mod adhoc;
 mod archive;
 pub(crate) mod python;
 pub(crate) mod zsh;
@@ -773,11 +775,23 @@ thread_local! {
 
 #[cfg(target_os = "macos")]
 fn run_codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
-    let result = std::process::Command::new("/usr/bin/codesign")
+    codesign_result(codesign_command(args, paths).output()?)
+}
+
+#[cfg(target_os = "macos")]
+fn codesign_command(args: &[&str], paths: &[impl AsRef<Path>]) -> std::process::Command {
+    #[cfg(test)]
+    CODESIGN_RUNS.with(|runs| runs.set(runs.get() + 1));
+    let mut command = std::process::Command::new("/usr/bin/codesign");
+    command
         .env_clear()
         .args(args)
-        .args(paths.iter().map(AsRef::as_ref))
-        .output()?;
+        .args(paths.iter().map(AsRef::as_ref));
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn codesign_result(result: std::process::Output) -> io::Result<()> {
     if !result.status.success() {
         return Err(io::Error::other(format!(
             "codesign failed ({}): {}",
@@ -788,13 +802,69 @@ fn run_codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
     Ok(())
 }
 
+// Tests count codesign processes, per thread.
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    pub(crate) static CODESIGN_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "macos")]
+const VERIFY: &[&str] = &["--verify", "--strict", "--all-architectures"];
+
 #[cfg(target_os = "macos")]
 pub fn verify(paths: &[std::path::PathBuf], stage: &Path) -> io::Result<()> {
-    codesign(
-        &["--verify", "--strict", "--all-architectures"],
-        paths,
-        stage,
-    )
+    codesign(VERIFY, paths, stage)
+}
+
+/// A strict verification of [verify] running while relocation continues.
+/// [Self::wait] reports its result. Dropping it unwaited stops it.
+#[cfg(target_os = "macos")]
+pub(crate) struct Verifying(Option<std::process::Child>);
+
+#[cfg(target_os = "macos")]
+impl Verifying {
+    /// Start verifying `paths`, which nothing changes until [Self::wait]
+    /// returns. Bundle executables are verified alone and at once, as by
+    /// [verify].
+    pub fn start(paths: &[std::path::PathBuf], stage: &Path) -> io::Result<Self> {
+        let (alone, here): (Vec<&Path>, Vec<&Path>) = paths
+            .iter()
+            .map(AsRef::as_ref)
+            .partition(|path| bundle_executable(path));
+        let running = if here.is_empty() {
+            None
+        } else {
+            let child = codesign_command(VERIFY, &here)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            Some(child)
+        };
+        let verifying = Self(running);
+        for path in alone {
+            codesign_alone(VERIFY, path, stage)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        }
+        Ok(verifying)
+    }
+
+    pub fn wait(mut self) -> io::Result<()> {
+        match self.0.take() {
+            Some(child) => codesign_result(child.wait_with_output()?),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Verifying {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -852,6 +922,26 @@ fn checked_bytes(signed: Vec<u8>, path: &Path, before: &[Slice<'_>]) -> io::Resu
         )));
     }
     Ok(signed)
+}
+
+/// Sign `data`, a Mach-O image relocation changed, in place without
+/// codesign when every slice carries a plain ad hoc signature, by hashing
+/// its code again ([adhoc]). Returns false, with `data` unchanged, for
+/// [sign] or [signed_copy] to sign it with codesign. The result depends
+/// only on `data`, so relocation and reuse make the same bytes.
+#[cfg(target_os = "macos")]
+pub(crate) fn sign_in_place(data: &mut [u8]) -> bool {
+    #[cfg(test)]
+    if NO_ADHOC.with(std::cell::Cell::get) {
+        return false;
+    }
+    adhoc::resign(data)
+}
+
+// Tests sign every image with codesign when set, per thread.
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    pub(crate) static NO_ADHOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(target_os = "macos")]
