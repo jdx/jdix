@@ -169,21 +169,34 @@ impl StorePlan {
     /// private store directory. The store directory's lock covers it, as
     /// every build of the derivation takes that lock, so one already there
     /// was left by a build that did not finish, or made by someone else:
-    /// fail without touching it.
+    /// fail without touching it. Like the store directory, the path is the
+    /// same for every user, so that outputs recording it are the same
+    /// everywhere, and another user can occupy it.
     fn build_directory(&self, physical: &Path) -> Result<PathBuf, BuildError> {
         let tmp = physical
             .parent()
             .ok_or_else(|| Invalid("private store directory at the root".into()))?;
         let build = tmp.join(self.build_name()?);
-        match fs::DirBuilder::new().mode(0o700).create(&build) {
-            Ok(()) => Ok(build),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(Invalid(format!(
-                "{} already exists. A build that did not finish may have left it: make sure \
-                 none of its processes still run, then remove it.",
+        let error = match fs::DirBuilder::new().mode(0o700).create(&build) {
+            Ok(()) => return Ok(build),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => e,
+            Err(e) => return Err(e.into()),
+        };
+        // The store directory shows this user.
+        let uid = fs::symlink_metadata(physical)?.uid();
+        let found = fs::symlink_metadata(&build).map_err(|_| error)?;
+        if !found.is_dir() || found.uid() != uid {
+            return Err(Invalid(format!(
+                "{} is not a build directory of this user. Another user or program \
+                 made it, and only they or an administrator can remove it.",
                 build.display()
-            ))),
-            Err(e) => Err(e.into()),
+            )));
         }
+        Err(Invalid(format!(
+            "{} already exists. A build that did not finish may have left it: make sure \
+             none of its processes still run, then remove it.",
+            build.display()
+        )))
     }
 
     /// See [BUILD].

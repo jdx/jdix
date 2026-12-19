@@ -513,6 +513,15 @@ fn leftover_and_foreign_store_directories_fail_untouched() {
     );
     assert!(!store.exists());
     crate::derivation::store::remove_tree(Path::new(&top)).unwrap();
+    // Something else at its path, such as a link, is not this user's.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), &top).unwrap();
+    let result = build_multi(&json);
+    assert!(
+        matches!(&result, Err(BuildError::Invalid(message)) if message.contains("not a build directory of this user")),
+        "{result:?}"
+    );
+    fs::remove_file(&top).unwrap();
 
     // A link, even to a marked directory.
     let elsewhere = tempfile::tempdir().unwrap();
