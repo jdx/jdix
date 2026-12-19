@@ -282,7 +282,23 @@ pub(super) fn records(stdout: &[u8]) -> Result<Records, BuildError> {
 /// Whether a value names `private` as a path, alone or in a list. Tokens
 /// are split on list and flag separators, quotes around them are ignored,
 /// and so is a leading compiler flag such as `-I` before an absolute path.
+/// Absolute paths compare after repeated slashes and `.` components are
+/// removed, so `//build/lib` and `/./build` still name `/build`.
 fn mentions(value: &str, private: &str) -> bool {
+    let lexical = |path: String| -> String {
+        if !path.starts_with('/') {
+            return path;
+        }
+        let mut out = String::new();
+        for part in path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+        {
+            out.push('/');
+            out.push_str(part);
+        }
+        if out.is_empty() { "/".to_owned() } else { out }
+    };
     let unquote = |token: &str| token.trim_matches(['"', '\'']).to_owned();
     value
         .split([':', ';', ',', '=', ' ', '\t', '\n'])
@@ -291,10 +307,10 @@ fn mentions(value: &str, private: &str) -> bool {
             let flag = token
                 .strip_prefix('-')
                 .map(|rest| unquote(rest.trim_start_matches(|c: char| c.is_ascii_alphabetic())));
-            match flag {
+            lexical(match flag {
                 Some(path) if path.starts_with('/') => path,
                 _ => token,
-            }
+            })
         })
         .any(|token| {
             token
@@ -362,6 +378,9 @@ mod tests {
             "--prefix=/build/out",
             "--prefix=\"/build/out\"",
             "'/build/x' -I'/build/include'",
+            "//build/lib",
+            "/./build/out",
+            "-I//build//include",
         ] {
             assert!(mentions(value, "/build"), "{value}");
         }
