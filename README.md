@@ -11,7 +11,7 @@ A ground-up, clean-room MIT reimplementation of [Nix](https://nixos.org/) in Rus
 - **Opt-in `/nix/store` for zero-relocation speed:** Users who want binaries to run verbatim at their original `/nix/store` paths can opt into a single-user store (including FileVault-encrypted APFS volumes on macOS) via interactive `setup`, `status`, and `teardown` commands — no daemon, and never touching an existing Nix installation.
 - **Authenticated substitution & sandboxed local builds:** Verifies Ed25519 `cache.nixos.org` signatures and NAR hashes before extraction, and builds cache misses locally in isolated sandboxes (Bubblewrap on Linux, Seatbelt on macOS) with fixed-output derivations, multiple outputs, `__structuredAttrs`, and import-from-derivation.
 - **Fail closed:** Signature or hash verification failures, network errors, and lock mismatches stop immediately. Never modifies user profiles or project checkouts, and never executes package code or shell hooks during discovery or activation.
-- **Optional signed catalog:** A bucketed, content-addressed package index under a single Ed25519-signed snapshot with rollback floors and provable absence ([catalog/README.md](catalog/README.md)). Native Nix evaluation works without it when an entry is missing or the catalog is unreachable.
+- **Optional signed catalog:** A bucketed, content-addressed package index under a single Ed25519-signed snapshot with rollback floors and provable absence ([catalog/README.md](https://github.com/jdx/jdix/blob/main/catalog/README.md)). Native Nix evaluation works without it when an entry is missing or the catalog is unreachable.
 
 ## Standalone `jdix` CLI (in progress)
 
@@ -23,12 +23,12 @@ The crate names `jdix`, `mise-pkg-flake`, and `mise-pkg-http` are reserved on cr
 
 Real-project compatibility is tracked continuously against official Nix 2.36 over 106 frozen, unchanged developer flakes (Rust, Go, Python, Haskell, C/C++, Zig, Node, Nix tooling, and more — covering `crane`, `naersk`, `rust-overlay`, `gomod2nix`, `uv2nix`, `poetry2nix`, `flake-parts`, `devenv`, and `mkShell`):
 
-- Harness & methodology: [crates/mise-pkg-nix-build/tests/real-flakes/README.md](crates/mise-pkg-nix-build/tests/real-flakes/README.md)
-- Linux (`x86_64-linux`) scoreboard: [SCOREBOARD.md](crates/mise-pkg-nix-build/tests/real-flakes/SCOREBOARD.md)
-- macOS (`aarch64-darwin`) scoreboard: [SCOREBOARD-darwin.md](crates/mise-pkg-nix-build/tests/real-flakes/SCOREBOARD-darwin.md)
-- Differential evaluator & runtime probes: [crates/mise-pkg-nix-runtime/tests/differential/README.md](crates/mise-pkg-nix-runtime/tests/differential/README.md)
+- Harness & methodology: [crates/mise-pkg-nix-build/tests/real-flakes/README.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/README.md)
+- Linux (`x86_64-linux`) scoreboard: [SCOREBOARD.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/SCOREBOARD.md)
+- macOS (`aarch64-darwin`) scoreboard: [SCOREBOARD-darwin.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/SCOREBOARD-darwin.md)
+- Differential evaluator & runtime probes: [crates/mise-pkg-nix-runtime/tests/differential/README.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-runtime/tests/differential/README.md)
 
-Every selection evaluated natively is checked for exact `.drv` closure and output-path equality against upstream Nix, with zero derivation mismatches recorded in [regressions.tsv](crates/mise-pkg-nix-build/tests/real-flakes/regressions.tsv).
+Every selection evaluated natively is checked for exact `.drv` closure and output-path equality against upstream Nix, with zero derivation mismatches recorded in [regressions.tsv](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/regressions.tsv).
 
 ## Workspace Architecture
 
@@ -37,16 +37,16 @@ Every selection evaluated natively is checked for exact `.drv` closure and outpu
 | `mise-pkg` (root) | Public Rust library API (`nix` installation, `group` locking/installation, `narinfo_path`) |
 | `mise-pkg-core` | Shared package request, selection, lock, and group types |
 | `mise-pkg-nix-eval` | Native lazy Nix language evaluator: builtins, overlays, flakes, lock graphs, fetchers, IFD, nixpkgs |
-| `mise-pkg-nix-build` | Derivation planning, sandboxed local builds (Bubblewrap / Seatbelt), fixed outputs, multiple outputs, `__structuredAttrs`, dev shells ([README](crates/mise-pkg-nix-build/README.md)) |
-| `mise-pkg-nix-runtime` | Binary-cache substitution, NAR verification, differential & parity tests ([README](crates/mise-pkg-nix-runtime/tests/differential/README.md)) |
-| `mise-pkg-store` | Private rootless store, opt-in single-user `/nix/store`, deduplication, live roots, safe GC |
+| `mise-pkg-nix-build` | Derivation planning, sandboxed local builds (Bubblewrap / Seatbelt), fixed outputs, multiple outputs, `__structuredAttrs`, dev shells ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/README.md)) |
+| `mise-pkg-nix-runtime` | Flake evaluation with an explicitly trusted Nix executable, plus differential & parity tests ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-runtime/tests/differential/README.md)) |
+| `mise-pkg-store` | Binary-cache substitution & NAR verification, private rootless store, opt-in single-user `/nix/store`, deduplication, live roots, safe GC |
 | `mise-pkg-relocate` | Fixed-width store-path rewriting for binaries/scripts/bytecode, with in-place ad-hoc Mach-O signing on macOS |
 | `mise-pkg-env` | Dev-shell and library environment assembly (`pkg-config`, CMake, runtime paths) |
-| `mise-pkg-index` | Signed bucketed client feed, rollback floors, and offline verification ([README](crates/mise-pkg-index/README.md)) |
-| `mise-pkg-catalog` | Catalog staging, verification, and promotion protocol ([README](crates/mise-pkg-catalog/README.md)) |
+| `mise-pkg-index` | Signed bucketed client feed, rollback floors, and offline verification ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-index/README.md)) |
+| `mise-pkg-catalog` | Catalog staging, verification, and promotion protocol ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-catalog/README.md)) |
 | `mise-pkg-conda` | Conda native package provider for `mise` |
 | `mise-pkg-brew` | Homebrew native package provider for `mise` |
-| `mise-pkg-compat` | Local compatibility probes for staged package trees ([README](crates/mise-pkg-compat/README.md)) |
+| `mise-pkg-compat` | Local compatibility probes for staged package trees ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-compat/README.md)) |
 | `mise-pkg-cli` | Internal maintainer CLI (`mise-pkg`, built with `usage-rs`) for catalog and system-store management |
 
 ## Using the Rust Library (`mise-pkg`)
@@ -74,7 +74,7 @@ let jq = report.objects[0].path.join("bin/jq");
 # fn main() {}
 ```
 
-Keep the installation report local because its paths and digests describe the transformed files. To derive just the cache metadata key for an output, use `narinfo_path`:
+The caller authenticates the mapping from a package to its `root` store path (supplying `root` from a trusted source such as the signed catalog or a verified lock); cache signatures authenticate only the store objects and their closure. Keep the installation report local because its paths and digests describe the transformed files. To derive just the cache metadata key for an output, use `narinfo_path`:
 
 ```rust
 let path = "/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin";
@@ -103,8 +103,8 @@ On Linux, setup creates `/nix`, the user marker, and `/nix/store` (`0700`). On m
 
 ### Multi-provider package groups & signed catalog
 
-- **Package groups (`mise_pkg::group`):** Configure trusted sources in `group::Sources`, resolve and lock a group with `group::lock` (`GroupPolicy` + optional `GroupLock`), and install with `group::install`. Supported providers include Nix, Conda, and Homebrew; installation returns a `PackageEnvironment` for `mise-pkg-env`.
-- **Signed catalog (`mise-pkg catalog --help`):** See [catalog/README.md](catalog/README.md) for automated discovery, rehearsal, verification, and R2 publication.
+- **Package groups (`mise_pkg::group`):** Configure trusted sources in `group::Sources`, resolve and lock a group with `group::lock` (`GroupPolicy` + optional `GroupLock`), and install with `group::install`. Supported providers include Nix, Conda, and Homebrew; `group::install` returns `Result<Installed, Error>`, with `Installed.environment` providing the `PackageEnvironment` for `mise-pkg-env`.
+- **Signed catalog (`mise-pkg catalog --help`):** See [catalog/README.md](https://github.com/jdx/jdix/blob/main/catalog/README.md) for automated discovery, rehearsal, verification, and R2 publication.
 
 ## Development
 
@@ -118,4 +118,4 @@ mise run render      # regenerate mise-pkg.usage.kdl after CLI changes
 
 ## License
 
-MIT — see [LICENSE](./LICENSE). All implementations are written clean-room from published formats and black-box behavioral tests; GPL and LGPL code and dependencies are prohibited and enforced with `cargo-deny`.
+MIT — see [LICENSE](https://github.com/jdx/jdix/blob/main/LICENSE). All implementations are written clean-room from published formats and black-box behavioral tests; GPL and LGPL code and dependencies are prohibited and enforced with `cargo-deny`.
