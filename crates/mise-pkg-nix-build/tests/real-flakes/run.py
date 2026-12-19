@@ -1011,7 +1011,7 @@ def official(nix, dirs, project, out, kind, attribute, row):
                                 out / f"{kind}.nix.app.json", out / f"{kind}.nix.err")
         timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
         if rc:
-            nix_row = {"status": "error", "error": (out / f"{kind}.nix.err").read_text()[-3000:]}
+            nix_row = {"status": "error", "exit": rc, "error": (out / f"{kind}.nix.err").read_text()[-3000:]}
         else:
             app = json.loads((out / f"{kind}.nix.app.json").read_text())
             nix_row["program"] = app["program"]
@@ -1026,7 +1026,7 @@ def official(nix, dirs, project, out, kind, attribute, row):
                                 out / f"{kind}.nix.json", out / f"{kind}.nix.err")
         timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
         if rc:
-            nix_row.update(status="error", error=(out / f"{kind}.nix.err").read_text()[-3000:])
+            nix_row.update(status="error", exit=rc, error=(out / f"{kind}.nix.err").read_text()[-3000:])
         else:
             document = json.loads((out / f"{kind}.nix.json").read_text())
             derivations, roots = graph(document)
