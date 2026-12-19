@@ -314,20 +314,21 @@ fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output
 fn cleanup_failure_preserves_the_command_result_without_logging_it() {
     use std::os::unix::process::ExitStatusExt;
 
-    // An ordinary file makes remove_dir_all fail deterministically.
+    // A path below an ordinary file makes removal fail deterministically.
     let file = tempfile::NamedTempFile::new().unwrap();
+    let directory = file.path().join("scratch");
     let output = Output {
         status: std::process::ExitStatus::from_raw(7 << 8),
         stdout: b"private stdout".to_vec(),
         stderr: b"private stderr".to_vec(),
     };
-    let error = finish(file.path().to_owned(), Ok(output.clone())).unwrap_err();
+    let error = finish(directory.clone(), Ok(output.clone())).unwrap_err();
     let message = format!("{error} {error:?}");
     assert!(!message.contains("private stdout") && !message.contains("private stderr"));
     let BuildError::DevShellCleanup(cleanup) = error else {
         panic!("{error}");
     };
-    assert_eq!(cleanup.directory, file.path());
+    assert_eq!(cleanup.directory, directory);
     assert_eq!(cleanup.outcome.unwrap(), output);
 }
 

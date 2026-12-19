@@ -4,6 +4,8 @@
 //! trusted, moved or removed, whatever else is wrong with it. A directory
 //! the walk cannot search hides what is below it, so the tree is
 //! unverifiable rather than cleared.
+use crate::dirs::{identity, reopen_parent};
+use rustix::fs::fstat;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, chmodat, openat, statat};
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
@@ -11,7 +13,6 @@ use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Ownership {
@@ -72,17 +73,29 @@ pub(crate) fn ownership(path: &Path, restore: bool) -> io::Result<Ownership> {
     };
     let euid = rustix::process::geteuid().as_raw();
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let parent = Arc::new(File::open(parent)?);
-    let mut pending = vec![(parent, name.to_owned(), path.to_owned())];
+    // Depth first, holding only the directory whose entries are examined:
+    // each level keeps its identity and the entries still to examine.
+    let mut parent = File::open(parent)?;
+    let mut levels = vec![(
+        identity(&fstat(&parent)?),
+        vec![(name.to_owned(), path.to_owned())],
+    )];
     let mut hidden = None;
     let mut remaining = crate::nar::MAX_NODES;
-    while let Some((parent, entry, path)) = pending.pop() {
+    while let Some((_, pending)) = levels.last_mut() {
+        let Some((entry, path)) = pending.pop() else {
+            levels.pop();
+            if let Some((id, _)) = levels.last() {
+                parent = reopen_parent(&parent, *id)?;
+            }
+            continue;
+        };
         remaining = remaining
             .checked_sub(1)
             .ok_or_else(|| invalid("stored tree exceeds limits"))?;
         // Every refusal below is a node this user cannot examine, so the
         // tree is unverifiable, never cleared and never an error.
-        let stat = match statat(&*parent, &entry, AtFlags::SYMLINK_NOFOLLOW) {
+        let stat = match statat(&parent, &entry, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
             Err(e) if denied(e) => {
                 hidden.get_or_insert(path);
@@ -107,8 +120,8 @@ pub(crate) fn ownership(path: &Path, restore: bool) -> io::Result<Ownership> {
         {
             return Err(e);
         }
-        let child = match openat(&*parent, &entry, flags, Mode::empty()) {
-            Ok(child) => Arc::new(File::from(child)),
+        let child = match openat(&parent, &entry, flags, Mode::empty()) {
+            Ok(child) => File::from(child),
             Err(e) if denied(e) => {
                 hidden.get_or_insert(path);
                 continue;
@@ -119,10 +132,15 @@ pub(crate) fn ownership(path: &Path, restore: bool) -> io::Result<Ownership> {
         // read, so a directory at mode 0444 opens but cannot be listed.
         match entries(&child) {
             Ok(names) => {
-                for name in names {
-                    let path = path.join(&name);
-                    pending.push((child.clone(), name, path));
-                }
+                let names = names
+                    .into_iter()
+                    .map(|name| {
+                        let path = path.join(&name);
+                        (name, path)
+                    })
+                    .collect();
+                levels.push((identity(&fstat(&child)?), names));
+                parent = child;
             }
             Err(e) if denied(e) => {
                 hidden.get_or_insert(path);
@@ -188,4 +206,20 @@ pub(crate) fn set_directory_mode(parent: &File, name: &OsStr, mode: Mode) -> io:
     }
     // Without following, a directory replaced by a link changes only the link.
     Ok(chmodat(parent, name, mode, AtFlags::SYMLINK_NOFOLLOW)?)
+}
+
+#[test]
+fn walks_deep_trees_with_few_descriptors() {
+    if !crate::dirs::with_descriptor_limit(64) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let top = tmp.path().join("object");
+    let deepest = crate::dirs::nest(&top, 300);
+    // Damaged at the bottom: repair restores owner read and search.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&deepest, std::fs::Permissions::from_mode(0o300)).unwrap();
+    assert!(matches!(ownership(&top, true).unwrap(), Ownership::Own));
+    let mode = std::fs::metadata(&deepest).unwrap().permissions().mode();
+    assert_eq!(mode & 0o700, 0o700);
 }

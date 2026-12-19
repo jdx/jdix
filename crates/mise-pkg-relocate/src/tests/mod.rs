@@ -2,6 +2,7 @@ mod archive;
 mod clone;
 mod compact;
 mod dangling;
+mod deep;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod existing;
 mod fuzz;
