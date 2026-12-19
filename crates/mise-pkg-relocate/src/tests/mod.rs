@@ -828,63 +828,76 @@ fn check_signed_rpath(arch_flags: &[&str]) {
 #[test]
 fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
     use std::process::Command;
+    let plist = |name: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>{name}</string>
+<key>CFBundleIdentifier</key><string>org.example.{name}</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>"#
+        )
+    };
     let objects = jq();
     let source = private();
     let root = input(source.path(), &objects[0]);
-    let contents = root.join("Applications/T.app/Contents");
-    fs::create_dir_all(contents.join("MacOS")).unwrap();
-    fs::create_dir_all(contents.join("Resources")).unwrap();
-    fs::write(
-        contents.join("Info.plist"),
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>T</string>
-<key>CFBundleIdentifier</key><string>org.example.t</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-</dict></plist>"#,
-    )
-    .unwrap();
-    // Copied after the executable, so a bundle seal made then would miss it.
-    fs::write(contents.join("Resources/text"), "resource").unwrap();
+    // A deep bundle, and a shallow one whose executable sorts before its
+    // Info.plist. Each resource is copied after the executable, so a bundle
+    // seal made then would miss it.
+    let deep = root.join("Applications/T.app/Contents");
+    fs::create_dir_all(deep.join("MacOS")).unwrap();
+    fs::create_dir_all(deep.join("Resources")).unwrap();
+    fs::write(deep.join("Info.plist"), plist("T")).unwrap();
+    fs::write(deep.join("Resources/text"), "resource").unwrap();
+    let shallow = root.join("lib/S.bundle");
+    fs::create_dir_all(&shallow).unwrap();
+    fs::write(shallow.join("Info.plist"), plist("A")).unwrap();
+    fs::write(shallow.join("text"), "resource").unwrap();
+    let images = ["Applications/T.app/Contents/MacOS/T", "lib/S.bundle/A"];
     let main = source.path().join("main.c");
     fs::write(&main, "int main(void) { return 0; }").unwrap();
-    assert!(
-        Command::new("/usr/bin/cc")
-            .arg(&main)
-            .arg("-o")
-            .arg(contents.join("MacOS/T"))
-            .arg(format!("-Wl,-rpath,{}/lib", objects[0].store_path))
-            .status()
-            .unwrap()
-            .success()
-    );
+    for image in images {
+        assert!(
+            Command::new("/usr/bin/cc")
+                .arg(&main)
+                .arg("-o")
+                .arg(root.join(image))
+                .arg(format!("-Wl,-rpath,{}/lib", objects[0].store_path))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     let output = private_prefix(50);
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
-    assert_eq!(report.macho_files_signed, 1);
+    assert_eq!(report.macho_files_signed, 2);
     let scratch = private_prefix(50);
     let trees = [(objects[0].clone(), root)];
     let temporary = crate::relocate_scratch(&trees, scratch.path()).unwrap();
     for object in [&report.objects[0], &temporary[0]] {
-        let contents = object.path.join("Applications/T.app/Contents");
-        assert!(!contents.join("_CodeSignature").exists());
-        // The image is valid on its own, as exec checks it.
-        let dir = tempfile::tempdir().unwrap();
-        let copy = dir.path().join("T");
-        fs::copy(contents.join("MacOS/T"), &copy).unwrap();
         assert!(
-            Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict", "--all-architectures"])
-                .arg(&copy)
-                .status()
-                .unwrap()
-                .success()
+            !object
+                .path
+                .join("Applications/T.app/Contents/_CodeSignature")
+                .exists()
         );
-        assert!(
-            Command::new(contents.join("MacOS/T"))
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(!object.path.join("lib/S.bundle/_CodeSignature").exists());
+        for image in images {
+            let path = object.path.join(image);
+            // The image is valid on its own, as exec checks it.
+            let dir = tempfile::tempdir().unwrap();
+            let copy = dir.path().join(path.file_name().unwrap());
+            fs::copy(&path, &copy).unwrap();
+            assert!(
+                Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--strict", "--all-architectures"])
+                    .arg(&copy)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(Command::new(&path).status().unwrap().success());
+        }
     }
 }
 
@@ -907,6 +920,12 @@ fn recognizes_bundle_and_framework_executables() {
     ] {
         assert!(!binary::bundle_executable(Path::new(path)), "{path}");
     }
+    // codesign takes any directory with an Info.plist for a shallow bundle.
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("A");
+    assert!(!binary::bundle_executable(&image));
+    fs::write(dir.path().join("Info.plist"), "").unwrap();
+    assert!(binary::bundle_executable(&image));
 }
 
 #[test]

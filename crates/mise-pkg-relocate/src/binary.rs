@@ -503,9 +503,12 @@ fn codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether codesign would take `path` for the main executable of a bundle
-/// (`*/Contents/MacOS/*`) or framework (`*.framework/Versions/*/*` or
-/// `*.framework/*`) and sign or verify the whole bundle instead.
+/// Whether codesign could take `path` for the main executable of a bundle
+/// and sign or verify the whole bundle instead: in `*/Contents/MacOS/`, a
+/// framework (`*.framework/Versions/*/*` or `*.framework/*`), or beside an
+/// `Info.plist`, as in a shallow bundle (`App.app/App`). Any directory with
+/// an `Info.plist` counts, whatever its name. Check at each signing and
+/// verification, since relocation may copy the plist after the image.
 #[cfg(target_os = "macos")]
 pub(crate) fn bundle_executable(path: &Path) -> bool {
     use std::ffi::OsStr;
@@ -521,6 +524,7 @@ pub(crate) fn bundle_executable(path: &Path) -> bool {
     (named(parent, "MacOS") && named(grandparent, "Contents"))
         || framework(parent)
         || (named(grandparent, "Versions") && framework(grandparent.and_then(Path::parent)))
+        || path.with_file_name("Info.plist").symlink_metadata().is_ok()
 }
 
 /// Signing the main executable of a bundle adds `Contents/_CodeSignature`
