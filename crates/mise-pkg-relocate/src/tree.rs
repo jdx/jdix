@@ -16,7 +16,7 @@ mod clone;
 mod existing;
 #[cfg(test)]
 pub(crate) use existing::LABELED;
-pub(crate) use existing::{Checks, Existing};
+pub(crate) use existing::{Checks, Existing, check_host};
 #[cfg(target_os = "linux")]
 pub(crate) mod sync;
 
@@ -167,11 +167,15 @@ impl CopyState {
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(staged) = binary::Staged::prepare(input, name, &data)? {
+                    // Compared after the group is signed, in this place in
+                    // walk order.
+                    let at = self.checks.as_mut().map(Checks::reserve);
                     return Ok(Copied::Reused(Box::new(Reused {
                         staged,
                         input: input.to_owned(),
                         output: output.to_owned(),
                         executable,
+                        at,
                     })));
                 }
                 data = binary::signed_copy(input, name, &data)?;
@@ -582,6 +586,8 @@ struct Reused {
     input: std::path::PathBuf,
     output: std::path::PathBuf,
     executable: bool,
+    /// Its number in walk order among the comparisons of [CopyState::checks].
+    at: Option<usize>,
 }
 
 impl Copied {
@@ -636,7 +642,14 @@ fn sign_images(children: &mut [Copied], state: &mut CopyState) -> io::Result<()>
                     .as_ref()
                     .ok_or_else(|| invalid("expected an existing relocation"))?;
                 let mode = sealed_mode(reused.executable);
-                existing.file(&reused.input, &reused.output, mode, &bytes)?;
+                let compared = existing.file(&reused.input, &reused.output, mode, &bytes);
+                if let Err(error) = compared {
+                    // Report it in walk order with the queued comparisons.
+                    return Err(match (reused.at, &state.checks) {
+                        (Some(at), Some(checks)) => checks.fail(at, error),
+                        _ => error,
+                    });
+                }
                 *child = Copied::file(reused.executable, &bytes);
             }
             Copied::Ready(_) => {}
@@ -1445,10 +1458,24 @@ fn copy_directory(
             // pending copies, each holding a private directory open, never
             // accumulate with depth.
             for name in &group[1..] {
-                if fs::symlink_metadata(input.join(name))?.is_dir() {
-                    break;
+                let next =
+                    fs::symlink_metadata(input.join(name)).and_then(|meta| match meta.is_dir() {
+                        true => Ok(None),
+                        false => child(name, state).map(Some),
+                    });
+                match next {
+                    Ok(Some(node)) => nodes.push(node),
+                    Ok(None) => break,
+                    Err(error) => {
+                        // Compare the staged copies before this one first,
+                        // so that a mismatch among them, earlier in walk
+                        // order, is the one reported.
+                        if state.existing.is_some() {
+                            let _ = sign_images(&mut nodes, state);
+                        }
+                        return Err(error);
+                    }
                 }
-                nodes.push(child(name, state)?);
             }
             sign_images(&mut nodes, state)?;
             let taken = nodes.len();

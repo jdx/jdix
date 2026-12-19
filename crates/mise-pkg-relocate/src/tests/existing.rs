@@ -4,7 +4,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 // Probe the clean fixture independently so an unexpected verification
 // failure on a supported host cannot turn a positive test into a skip.
-fn supports_reuse(prefix: &Path) -> bool {
+pub(super) fn supports_reuse(prefix: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
