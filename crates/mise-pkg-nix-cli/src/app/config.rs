@@ -17,6 +17,9 @@ pub struct Config {
     pub substituters: Vec<String>,
     pub trusted_public_keys: Vec<String>,
     pub accept_flake_config: bool,
+    /// The caller refused flake settings for this command, so neither a
+    /// remembered answer nor a prompt may accept one.
+    pub refuse_flake_config: bool,
     pub warn_dirty: bool,
     pub system: Option<String>,
     pub bash_prompt: Option<String>,
@@ -33,6 +36,7 @@ impl Default for Config {
             substituters: vec![DEFAULT_SUBSTITUTER.into()],
             trusted_public_keys: vec![DEFAULT_KEY.into()],
             accept_flake_config: false,
+            refuse_flake_config: false,
             warn_dirty: true,
             system: None,
             bash_prompt: None,
@@ -73,6 +77,11 @@ impl Config {
         if let Some(accept) = globals.accept_flake_config {
             config.accept_flake_config = accept;
         }
+        config.refuse_flake_config = globals.accept_flake_config == Some(false)
+            || globals
+                .options
+                .iter()
+                .any(|(name, value)| name == "accept-flake-config" && value == "false");
         if globals.no_warn_dirty {
             config.warn_dirty = false;
         }

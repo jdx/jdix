@@ -101,6 +101,31 @@ fn eval_values() {
 }
 
 #[test]
+fn build_and_run_name_missing_attributes() {
+    let fx = Fixture::new();
+    let sys = system();
+    let url = fx.flake_url();
+    let out = fx.jdix().args(["build", ".#nope"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "error: flake '{url}' does not provide attribute 'packages.{sys}.nope', \
+             'legacyPackages.{sys}.nope' or 'nope'\n"
+        )
+    );
+    let out = fx.jdix().args(["run", ".#nope"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "error: flake '{url}' does not provide attribute 'apps.{sys}.nope', \
+             'packages.{sys}.nope', 'legacyPackages.{sys}.nope' or 'nope'\n"
+        )
+    );
+}
+
+#[test]
 fn eval_missing_attribute() {
     let fx = Fixture::new();
     let out = fx.jdix().args(["eval", ".#nope"]).output().unwrap();
@@ -510,10 +535,13 @@ fn flake_metadata_and_show() {
 fn path_info_reports_verified_metadata() {
     let fx = Fixture::cached();
     let logical = fx.out_path("hello");
-    // Not realised yet: the plain form still names the output path.
+    // path-info realises nothing. Not realised yet, the output is not valid.
     let out = fx.jdix().args(["path-info", ".#hello"]).output().unwrap();
-    assert_success(&out);
-    assert_eq!(stdout(&out), format!("{logical}\n"));
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!("error: path '{logical}' is not valid\n")
+    );
     let out = fx.jdix().args(["path-info", &logical]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
@@ -523,7 +551,18 @@ fn path_info_reports_verified_metadata() {
         )
     );
 
-    build_path(&fx, ".#hello");
+    let realised = build_path(&fx, ".#hello");
+    let out = fx.jdix().args(["path-info", ".#hello"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{logical}\n"));
+    // jdix's own printed path names the same output.
+    let out = fx
+        .jdix()
+        .args(["path-info", realised.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{logical}\n"));
     let out = fx
         .jdix()
         .args(["path-info", "--json", "--json-format", "2", ".#hello"])

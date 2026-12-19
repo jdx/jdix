@@ -1,7 +1,7 @@
 //! `jdix run`, `shell`, `develop` and `print-dev-env`.
 use super::args::{Develop, PrintDevEnv, Run, Shell};
 use super::build::select_outputs;
-use super::flakeref::{self, Installable};
+use super::flakeref::Installable;
 use super::realise::{Purpose, Session};
 use super::{Context, Error, Result, devenv, store};
 use mise_pkg_nix_build::{AppProgram, Installable as Select};
@@ -35,7 +35,7 @@ pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>) -> Result<(
     let text = cmd.installable.unwrap_or_else(|| ".".into());
     let mut args: Vec<OsString> = cmd.args.into_iter().map(OsString::from).collect();
     args.extend(trailing.unwrap_or_default());
-    let (flake, attr) = match flakeref::parse_installable(&text)? {
+    let (flake, attr) = match session.installable(&text)? {
         Installable::Flake { flake, attr, .. } => (flake, attr),
         Installable::StorePath(_) => {
             return Err(Error::Unsupported(
@@ -64,7 +64,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>) -> Resu
     };
     let mut bins: Vec<PathBuf> = Vec::new();
     for text in &texts {
-        match flakeref::parse_installable(text)? {
+        match session.installable(text)? {
             Installable::Flake {
                 flake,
                 attr,

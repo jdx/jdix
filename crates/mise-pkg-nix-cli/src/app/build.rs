@@ -1,6 +1,6 @@
 //! `jdix build`.
 use super::args::Build;
-use super::flakeref::{self, Installable, Outputs};
+use super::flakeref::{Installable, Outputs};
 use super::realise::{self, Purpose, Realised, Session};
 use super::{Context, Error, Result, store};
 use mise_pkg_nix_build::{FlakeClosure, Installable as Select};
@@ -117,7 +117,7 @@ pub fn select_outputs(closure: &FlakeClosure, outputs: &Outputs) -> Result<Vec<S
 }
 
 fn build_one(session: &Session<'_>, text: &str) -> Result<Built> {
-    let (flake, attr, outputs) = match flakeref::parse_installable(text)? {
+    let (flake, attr, outputs) = match session.installable(text)? {
         Installable::Flake {
             flake,
             attr,
@@ -161,7 +161,7 @@ fn dry_run(session: &Session<'_>, texts: &[String], json: bool) -> Result<()> {
             flake,
             attr,
             outputs,
-        } = flakeref::parse_installable(text)?
+        } = session.installable(text)?
         else {
             continue;
         };

@@ -20,7 +20,27 @@ pub struct Applied {
 }
 
 /// Only change an interactive prompt, so upstream applies them unasked.
-const SAFE: [&str; 3] = ["bash-prompt", "bash-prompt-prefix", "bash-prompt-suffix"];
+const PROMPTS: [&str; 3] = ["bash-prompt", "bash-prompt-prefix", "bash-prompt-suffix"];
+
+/// Bash expands parameters, commands and arithmetic in PS1 only after a
+/// `$` or a backquote. Without either, a prompt value runs nothing. The
+/// prompt escapes `\$` and `\\` are allowed: bash quotes what they produce.
+fn inert_prompt(name: &str, value: &str) -> bool {
+    if !PROMPTS.contains(&name) {
+        return false;
+    }
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => if let Some('$' | '\\') = chars.clone().next() {
+                chars.next();
+            },
+            '$' | '`' => return false,
+            _ => {}
+        }
+    }
+    true
+}
 const CACHES: [&str; 4] = [
     "substituters",
     "extra-substituters",
@@ -124,6 +144,9 @@ fn ask(name: &str, value: &str) -> Result<bool> {
 }
 
 fn trusted(ctx: &Context, name: &str, value: &str) -> Result<bool> {
+    if ctx.config.refuse_flake_config {
+        return Ok(false);
+    }
     if ctx.config.accept_flake_config {
         return Ok(true);
     }
@@ -144,13 +167,13 @@ pub fn decide(ctx: &Context, settings: &BTreeMap<String, String>) -> Result<Appl
     let list =
         |value: &str| -> Vec<String> { value.split_whitespace().map(str::to_owned).collect() };
     for (name, value) in settings {
-        if !SAFE.contains(&name.as_str()) && !CACHES.contains(&name.as_str()) {
+        if !PROMPTS.contains(&name.as_str()) && !CACHES.contains(&name.as_str()) {
             ctx.warn(&format!(
                 "jdix ignores the flake configuration setting '{name}'"
             ));
             continue;
         }
-        if !SAFE.contains(&name.as_str()) && !trusted(ctx, name, value)? {
+        if !inert_prompt(name, value) && !trusted(ctx, name, value)? {
             ctx.warn(&format!(
                 "ignoring untrusted flake configuration setting '{name}'.\nPass '--accept-flake-config' to trust it"
             ));
@@ -168,4 +191,23 @@ pub fn decide(ctx: &Context, settings: &BTreeMap<String, String>) -> Result<Appl
         }
     }
     Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompts_that_expand_need_trust() {
+        assert!(inert_prompt(
+            "bash-prompt",
+            "\\[\\e[1;32m\\][dev]\\$ \\[\\e[0m\\]"
+        ));
+        assert!(!inert_prompt("bash-prompt", "$(touch /tmp/x)> "));
+        assert!(!inert_prompt("bash-prompt-suffix", "`id`"));
+        assert!(!inert_prompt("bash-prompt", "${PWD}"));
+        assert!(!inert_prompt("bash-prompt", "\\\\$(id)"));
+        assert!(!inert_prompt("bash-prompt", "\\`id`"));
+        assert!(!inert_prompt("extra-substituters", "https://x"));
+    }
 }

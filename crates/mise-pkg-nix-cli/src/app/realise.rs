@@ -72,6 +72,14 @@ impl<'a> Session<'a> {
             .unwrap_or_else(host_system)
     }
 
+    /// Parse an installable. jdix's own realised paths name their outputs.
+    pub fn installable(&self, text: &str) -> Result<super::flakeref::Installable> {
+        if let Some(logical) = super::store::logical_for(&self.root, text) {
+            return Ok(super::flakeref::Installable::StorePath(logical));
+        }
+        super::flakeref::parse_installable(text)
+    }
+
     /// A transport for locked inputs and the sources evaluation fetches.
     pub fn sender(&self) -> Send {
         let http = self.http.clone();
@@ -104,20 +112,13 @@ impl<'a> Session<'a> {
             .clone()
             .unwrap_or_else(|| self.ctx.config.trusted_public_keys.clone());
         keys.extend(applied.extra_trusted_public_keys.iter().cloned());
-        // An unusable key from a flake trusts nothing; it does not fail the command.
+        // An unusable key from a flake trusts nothing and, as upstream, fails
+        // nothing either.
         let configured = &self.ctx.config.trusted_public_keys;
         let keys: Vec<&str> = keys
             .iter()
             .map(String::as_str)
-            .filter(|key| {
-                let usable =
-                    configured.iter().any(|c| c == key) || Client::with_keys(&[key]).is_ok();
-                if !usable {
-                    self.ctx
-                        .warn(&format!("ignoring invalid trusted public key '{key}'"));
-                }
-                usable
-            })
+            .filter(|key| configured.iter().any(|c| c == key) || Client::with_keys(&[key]).is_ok())
             .collect();
         *self.client.borrow_mut() = Client::with_keys(&keys)
             .map_err(|err| Error::msg(format!("invalid trusted-public-keys: {err}")))?;

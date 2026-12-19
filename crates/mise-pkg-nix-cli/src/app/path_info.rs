@@ -3,8 +3,8 @@
 //! an output.
 use super::args::PathInfo;
 use super::build::select_outputs;
-use super::flakeref::{self, Installable};
-use super::realise::{Runtime, Session};
+use super::flakeref::Installable;
+use super::realise::{self, Runtime, Session};
 use super::{Context, Error, Result};
 use base64::Engine as _;
 use mise_pkg_nix_build::Installable as Select;
@@ -196,8 +196,8 @@ pub fn path_info(ctx: &Context, cmd: PathInfo) -> Result<()> {
     // Logical roots, in the order given.
     let mut roots = Vec::new();
     for text in &texts {
-        match flakeref::parse_installable(text)? {
-            Installable::StorePath(path) => roots.push((path, true)),
+        match session.installable(text)? {
+            Installable::StorePath(path) => roots.push((path, None)),
             Installable::Flake {
                 flake,
                 attr,
@@ -208,7 +208,8 @@ pub fn path_info(ctx: &Context, cmd: PathInfo) -> Result<()> {
                 let resolved =
                     session.resolve(&flake, &inputs, Select::Package(&attr), &fetches)?;
                 for name in select_outputs(&resolved.closure, &outputs)? {
-                    roots.push((resolved.closure.outputs()[&name].clone(), false));
+                    let drv = resolved.closure.drv_path.clone();
+                    roots.push((resolved.closure.outputs()[&name].clone(), Some(drv)));
                 }
             }
         }
@@ -217,11 +218,24 @@ pub fn path_info(ctx: &Context, cmd: PathInfo) -> Result<()> {
     let mut infos = BTreeMap::new();
     let mut paths = Vec::new();
     let mut seen = BTreeSet::new();
-    for (root, explicit) in &roots {
+    for (root, drv) in &roots {
         let found = closure_infos(&session, root)?;
         let valid = found.is_some() || super::store::find_realised(&session.root, root)?.is_some();
-        if *explicit && !valid {
-            eprintln!("don't know how to build these paths:\n  {root}");
+        // path-info never realises anything. Like upstream, it says what a
+        // build would do, then fails.
+        if !valid {
+            match drv {
+                None => eprintln!("don't know how to build these paths:\n  {root}"),
+                Some(drv) => {
+                    let cached = match realise::narinfo_key(root) {
+                        Some(key) => session.substitute(&key).is_ok(),
+                        None => false,
+                    };
+                    if !cached {
+                        eprintln!("this derivation will be built:\n  {drv}");
+                    }
+                }
+            }
             return Err(Error::msg(format!("path '{root}' is not valid")));
         }
         match found {
@@ -237,9 +251,6 @@ pub fn path_info(ctx: &Context, cmd: PathInfo) -> Result<()> {
                 return Err(Error::Unsupported(format!(
                     "metadata of locally built paths yet: '{root}'"
                 )));
-            }
-            None if needs_metadata => {
-                return Err(Error::msg(format!("path '{root}' is not valid")));
             }
             None => {
                 if seen.insert(root.clone()) {

@@ -88,6 +88,25 @@ fn prefixes(root: &Path) -> Result<Vec<(PathBuf, Option<Marker>)>> {
     Ok(found)
 }
 
+/// The logical path of a realised output that `text` names, so jdix's own
+/// printed paths work as installables. A symlink such as `result` counts.
+pub fn logical_for(root: &Path, text: &str) -> Option<String> {
+    let path = Path::new(text);
+    if !path.is_absolute() && !text.starts_with('.') {
+        return None;
+    }
+    let path = fs::canonicalize(path).ok()?;
+    let root = fs::canonicalize(root).ok()?;
+    if !path.starts_with(&root) {
+        return None;
+    }
+    prefixes(&root).ok()?.into_iter().find_map(|(_, marker)| {
+        let marker = marker?;
+        let realised = fs::canonicalize(&marker.path).ok()?;
+        (realised == path).then_some(marker.logical)
+    })
+}
+
 /// Find a realised output by its logical path.
 pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
     for (dir, marker) in prefixes(root)? {

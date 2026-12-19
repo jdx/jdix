@@ -14,7 +14,7 @@ impl<'a> Eval<'a> {
         if let Some(found) = self.search(outputs, &candidates)? {
             return Ok(found);
         }
-        Err(Error::Missing(candidates.join(" or ")))
+        Err(Error::MissingAttribute(candidates))
     }
 }
 

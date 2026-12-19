@@ -5,7 +5,7 @@
 //! JSON form `print-dev-env --json` prints, beside the relocated inputs.
 //! Later calls reuse that record, so shell activation (direnv) never runs
 //! package code.
-use super::flakeref::{self, Installable};
+use super::flakeref::Installable;
 use super::realise::{Prefix, Runtime, Session};
 use super::{Error, Result, store};
 use mise_pkg_nix_build::{
@@ -163,7 +163,7 @@ fn function_body(declared: &str) -> String {
 /// Evaluate and capture the development environment of an installable.
 pub fn capture(session: &Session<'_>, text: Option<&str>) -> Result<Captured> {
     let text = text.unwrap_or(".");
-    let Installable::Flake { flake, attr, .. } = flakeref::parse_installable(text)? else {
+    let Installable::Flake { flake, attr, .. } = session.installable(text)? else {
         return Err(Error::Unsupported(
             "store paths as development shells".into(),
         ));
