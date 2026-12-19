@@ -39,6 +39,15 @@ fn channel_declarations_match_only_the_corresponding_release() {
             "https://channels.nixos.org/nixos-26.11/nixexprs.tar.zst",
             "https://releases.nixos.org/nixos/26.11/nixos-26.11.1234.0123456789ab/nixexprs.tar.zst",
         ),
+        (
+            "https://channels.nixos.org/nixos-unstable-small/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixos/unstable-small/nixos-26.05pre982961.0123456789ab/nixexprs.tar.xz",
+        ),
+        // The older spelling redirects to the same channel.
+        (
+            "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixpkgs/nixpkgs-27.05pre1133810.0123456789ab/nixexprs.tar.xz",
+        ),
     ] {
         let text = lock(channel, url).to_string();
         let graph = reconcile(&flake(channel), &text).unwrap();
@@ -59,6 +68,8 @@ fn channel_declarations_match_only_the_corresponding_release() {
         nixpkgs.to_string(),
         CHANNEL.replace(".xz", ".zst"),
         CHANNEL.replace("channels.", "other."),
+        CHANNEL.replace("channels.nixos.org", "nixos.org/channel"),
+        CHANNEL.replace("unstable", "unstable-small"),
     ] {
         assert!(reconcile(&flake(&wrong), &lock(&wrong, RELEASE).to_string()).is_err());
     }

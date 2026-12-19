@@ -82,3 +82,86 @@ fn cache_only_pins_require_the_nixpkgs_registry_entry() {
         assert!(!accepts(original.clone(), bad), "{field}");
     }
 }
+
+#[test]
+fn flakehub_releases_match_their_declared_version_range() {
+    // Lock shapes Nix 2.36 writes for FlakeHub inputs. The version range
+    // in the original resolved to the locked release once, as in Nix.
+    let crane = "https://api.flakehub.com/f/pinned/ipetkov/crane/0.24.0/01a024fa-8efd-7f73-ab14-d020d0f08bde/source.tar.gz";
+    let compat = format!(
+        "https://api.flakehub.com/f/pinned/edolstra/flake-compat/1.1.0/01948eb7-9cba-704f-bbf3-3fa956735b52/source.tar.gz?rev={REV}&revCount=69"
+    );
+    let fenix = format!(
+        "https://api.flakehub.com/f/pinned/nix-community/fenix/0.1.2184%2Brev-{REV}/019550c8-7792-7766-8dd2-80fad5595f70/source.tar.gz"
+    );
+    let original = |url: &str| json!({"type":"tarball","url":url});
+    let locked = |url: &str| json!({"type":"tarball","url":url,"narHash":HASH,"lastModified":0,"rev":REV,"revCount":69});
+    for (declared, url) in [
+        ("https://flakehub.com/f/ipetkov/crane/0", crane),
+        (
+            "https://flakehub.com/f/edolstra/flake-compat/1.tar.gz",
+            &compat,
+        ),
+        ("https://flakehub.com/f/nix-community/fenix/0.1", &fenix),
+        ("https://flakehub.com/f/nix-community/fenix/*", &fenix),
+        ("https://flakehub.com/f/ipetkov/crane/=0.24.0", crane),
+        ("https://flakehub.com/f/ipetkov/crane/~0.24", crane),
+        ("https://flakehub.com/f/ipetkov/crane/^0.24", crane),
+    ] {
+        assert!(accepts(original(declared), locked(url)), "{url}");
+    }
+    // The versioned key omits the query, which rev and revCount record.
+    let lock = json!({"version":7,"root":"root","nodes":{"root":{"inputs":{"nixpkgs":"src"}},"src":{
+        "original":original("https://flakehub.com/f/edolstra/flake-compat/1.tar.gz"),
+        "locked":locked(&compat)}}});
+    let flake = r#"{ inputs.nixpkgs.url = "https://flakehub.com/f/edolstra/flake-compat/1.tar.gz"; outputs = { self, nixpkgs }: {}; }"#;
+    let graph = reconcile(flake, &lock.to_string()).unwrap();
+    let pin = graph.nodes["src"].source.as_ref().unwrap();
+    assert_eq!(
+        (pin.owner.as_str(), pin.repo.as_str(), pin.rev_count),
+        (
+            "edolstra",
+            "flake-compat/1.1.0/01948eb7-9cba-704f-bbf3-3fa956735b52/source.tar.gz",
+            Some(69)
+        )
+    );
+    for declared in [
+        "https://flakehub.com/f/other/crane/0",
+        "https://flakehub.com/f/ipetkov/other/0",
+        "https://flakehub.com/f/ipetkov/crane/0/x",
+        "https://flakehub.com/f/ipetkov/crane/",
+        "https://flakehub.com/f/ipetkov/crane/0?x=1",
+        "https://api.flakehub.com/f/ipetkov/crane/0",
+    ] {
+        assert!(!accepts(original(declared), locked(crane)), "{declared}");
+    }
+    let declared = "https://flakehub.com/f/ipetkov/crane/0";
+    for url in [
+        crane.replace("0.24.0", &format!("0.24.0%2Brev-{}", "1".repeat(40))),
+        crane.replace("0.24.0", "0.24.0%2F"),
+        crane.replace("0.24.0", "."),
+        crane.replace("0.24.0", ".."),
+        crane.replace("0.24.0", "0..24"),
+        crane.replace("0.24.0", "0.24."),
+        crane.replace("0.24.0", "v0.24.0"),
+        crane.replace("ipetkov", "ip%2Fetkov"),
+        crane.replace("8efd", "../."),
+        crane.replace("source.tar.gz", "other.tar.gz"),
+        format!("{crane}/extra"),
+        format!("{crane}?rev={REV}&revCount=70"),
+        format!("{crane}?rev={}&revCount=69", "1".repeat(40)),
+        format!("{crane}?foo"),
+    ] {
+        assert!(!accepts(original(declared), locked(&url)), "{url}");
+    }
+    // Only FlakeHub's weekly nixpkgs answers a bare `nixpkgs`.
+    assert!(!accepts(
+        json!({"type":"indirect","id":"nixpkgs"}),
+        locked(crane)
+    ));
+    let weekly = HUB.replace("0.1.123", "0.1.69");
+    assert!(accepts(
+        json!({"type":"indirect","id":"nixpkgs"}),
+        locked(&weekly)
+    ));
+}
