@@ -1245,9 +1245,10 @@ def smoke(offline, row, args=("--version",)):
         if name:
             # As `nix run`: a declared program is a path under bin, nested
             # or not, as on the Nix side; it must stay in the prefix.
-            declared = package / "bin" / name
-            real = Path(os.path.realpath(declared))
-            inside = real.is_relative_to(Path(os.path.realpath(package.parent)))
+            # A declaration that is not a path names no program.
+            declared = package / "bin" / name if isinstance(name, str) else None
+            real = Path(os.path.realpath(declared)) if declared else None
+            inside = real is not None and real.is_relative_to(Path(os.path.realpath(package.parent)))
             program = str(declared) if inside and real.is_file() and os.access(real, os.X_OK) else None
         else:
             # Else a lone executable.
