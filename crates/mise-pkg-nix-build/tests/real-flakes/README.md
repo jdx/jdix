@@ -231,7 +231,12 @@ python3 -I $tool/scoreboard.py "$data" "$bin" check
 python3 -I $tool/scoreboard.py "$data" "$bin" report --output $tool/SCOREBOARD.md
 ```
 
-`--only 05 20` limits a stage to some projects. For aarch64-darwin, run
+`--only 05 20` limits a stage to some projects. `native` and `nix` keep the
+results already recorded and realize only the rest, so a stopped run
+resumes; `--redo` realizes everything again. To measure a new mise-pkg
+build without running official Nix again, rebuild the tool and run
+`compare --recorded-nix`, which evaluates only the native side against the
+recorded official rows, then `native --redo`. For aarch64-darwin, run
 `enumerate` and `compare` with `--system aarch64-darwin` on Linux (Nix
 evaluates the Darwin outputs there and builds nothing, so compare fetches
 as `--fetch` does instead of importing from derivations). Then copy

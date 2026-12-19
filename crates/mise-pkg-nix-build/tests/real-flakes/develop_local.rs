@@ -16,7 +16,7 @@ use std::time::Instant;
 /// `REAL_FLAKES_SMOKE` replaces the fixed command with a script that must
 /// exit successfully.
 fn smoke_shell(plan: &DevShellPlan) -> Value {
-    let argv = smoke_command(&["/bin/sh", "-c", "echo dev-shell-ok"]);
+    let argv = smoke_command("/bin/sh", &["/bin/sh", "-c", "echo dev-shell-ok"]);
     let custom = std::env::var_os("REAL_FLAKES_SMOKE").is_some_and(|s| !s.is_empty());
     match plan.run_trusted(&argv) {
         Ok(output)

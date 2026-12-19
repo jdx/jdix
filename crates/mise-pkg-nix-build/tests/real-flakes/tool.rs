@@ -270,10 +270,10 @@ pub(crate) fn installable<'a>(kind: &str, name: &'a str) -> Installable<'a> {
 }
 
 /// The command a dev shell smoke test runs: the `REAL_FLAKES_SMOKE` script
-/// under `bash -c`, or `default`.
-pub(crate) fn smoke_command(default: &[&str]) -> Vec<String> {
+/// under `shell -c`, or `default`.
+pub(crate) fn smoke_command(shell: &str, default: &[&str]) -> Vec<String> {
     match std::env::var("REAL_FLAKES_SMOKE") {
-        Ok(script) if !script.is_empty() => vec!["/bin/sh".into(), "-c".into(), script],
+        Ok(script) if !script.is_empty() => vec![shell.into(), "-c".into(), script],
         _ => default.iter().map(|s| (*s).to_owned()).collect(),
     }
 }

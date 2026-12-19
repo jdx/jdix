@@ -154,6 +154,7 @@ class Context:
         self.results.mkdir(parents=True, exist_ok=True)
         self.binary = self.data / "bin" / "real-flakes"
         self.redo = getattr(args, "redo", False)
+        self.revision = getattr(args, "revision", None)
         self.done = set()
         self.cohort = collections.OrderedDict()
         for line in (self.data / "cohort.tsv").read_text().splitlines():
@@ -619,25 +620,41 @@ def compare_project(ctx, pid, recorded=None):
     names = ctx.names(pid)
     base = ctx.results / "compare" / pid
     base.mkdir(parents=True, exist_ok=True)
+    ifd = ctx.system == "x86_64-linux" and not h.DARWIN
     if recorded is not None:
         nix_root_hash = h.recorded_root_hash(base)
         rows = {}
+        scratch = ctx.results / "work" / "native" / pid
+        scratch.mkdir(parents=True, exist_ok=True)
+        prepared = load(ctx.data / "fetch" / f"{pid}.json")
         for selection in selections:
             if selection.key not in recorded:
                 continue
             row = dict(recorded[selection.key])
-            for stale in ("diff", "program_mismatch"):
+            for stale in ("diff", "program_mismatch", "outputs_match"):
                 row.pop(stale, None)
             out = base / selection.tag
-            # Fetching what evaluation locks itself, as official Nix did.
+            # Fetching what evaluation locks itself, as official Nix did;
+            # on Linux also importing from derivations, as compare does.
             row["native"] = h.native_eval(ctx.data, ctx.binary, pid, selection.kind, selection.fragment, out,
-                                          ctx.system, nix_root_hash, True)
+                                          ctx.system, nix_root_hash, not ifd,
+                                          scratch / selection.tag if ifd else None)
+            if prepared.get("status") == "error":
+                native = row["native"]
+                native.update(status="error", stage="inputs", error=prepared["error"],
+                              eval_error=native.get("error"))
+            native_outputs = root_outputs(out / f"{selection.kind}.native.json", row["native"].get("drv_path"))
+            if native_outputs is not None and row["nix"].get("outputs") is not None:
+                row["outputs_match"] = native_outputs == row["nix"]["outputs"]
             row["native_host"] = platform.system().lower() + "-" + platform.machine()
             row["verdict"] = "setup-error" if row["nix"].get("status") == "skipped" else h.verdict(
                 row, out, selection.kind)
             rows[selection.key] = row
+        try:
+            h.clear(scratch)
+        except OSError:
+            pass
         return rows
-    ifd = ctx.system == "x86_64-linux" and not h.DARWIN
     nix = h.Nix(ctx.data, ctx.system, online=not ifd, ifd=ifd)
     dirs = h.Dirs(ctx.data, pid, ifd) if ifd else dirs_at(ctx.data, pid, ctx.results / "work" / "compare" / pid,
                                                           False)
@@ -1600,20 +1617,23 @@ def report_header(ctx, totals, checks, projects, buckets):
     unchanged = sum(1 for r in project_checks.values() if r.get("status") == "ok")
     t = totals
     present = t["present"] or 1
+    darwin = ctx.system.endswith("darwin")
     lines = [
         f"Generated {time.strftime('%Y-%m-%d')} on {platform.system().lower()}-{platform.machine()} for "
         f"`{ctx.system}`: {projects} projects, {t['selections']} selections from "
-        f"[selections.tsv](selections.tsv), official Nix 2.36.0. "
-        f"Bulk results stay in the data directory.", "",
+        f"[selections.tsv](selections.tsv), official Nix 2.36.0"
+        + (" (evaluated on Linux)" if darwin else "")
+        + (f", mise-pkg at {ctx.revision}" if ctx.revision else "") + ". Bulk results stay in the data directory.", "",
         "| Measure | Native | Nix |", "|---|---|---|",
         f"| Selections that evaluate (of {t['present']} Nix has) | {t['native_eval']} | {t['nix_eval']} |",
         f"| Identical `.drv` closures | {t['match']} ({100 * t['match'] // present}%) | – |",
         f"| Identical output paths | {t['outputs_match']} | – |",
         f"| Derivation mismatches | {t['mismatch']} | – |",
         f"| Realized selections that work, smoke included (of {t['realize']}) | {t['native_works']} | "
-        f"{t['nix_works']} (tried {t['nix_tried']}) |",
-        f"| Warm offline runs with no network or host program use | {t['audit_ok']} of {t['audited']} "
-        f"audited | network blocked by namespace |",
+        + (f"{t['nix_works']} (tried {t['nix_tried']}) |" if not darwin else "not run: Linux only |"),
+        "| Warm offline runs with no network or host program use | "
+        + (f"{t['audit_ok']} of {t['audited']} audited | network blocked by namespace |" if not darwin else
+           "not audited: no strace on macOS | – |"),
         f"| Runs that executed a host Nix binary | {t['nix_execs']} | – |",
         f"| Checkouts unchanged after every stage | {unchanged} of {len(project_checks)} | – |",
         f"| Host has `/nix` or `nix` on PATH | {'yes' if host.get('nix_dir') or host.get('nix_on_path') else 'no'}"
@@ -1697,6 +1717,7 @@ def main():
                         help="compare: native side only, against official rows already recorded")
     parser.add_argument("--output", type=Path, help="select: draft file; report: Markdown file")
     parser.add_argument("--title", default="Real-project scoreboard")
+    parser.add_argument("--revision", help="report: the mise-pkg commit the native side was built from")
     parser.add_argument("--redo", action="store_true",
                         help="native, nix: realize selections that already have results again")
     parser.add_argument("--record", action="store_true",
