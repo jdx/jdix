@@ -313,8 +313,11 @@ fill_volume() {
 	vol=$(volume "$env")
 	"$engine" volume create "$vol" >/dev/null || return 1
 	created_volumes+=" $engine/$vol"
-	cid=$("$engine" create -v "$vol:/lsm" "$image_tag" true) || return 1
+	# Named and recorded before it exists: a signal during create runs
+	# cleanup before an ID returned by create could be recorded.
+	cid=$vol-setup
 	created_containers+=" $engine/$cid"
+	"$engine" create --name "$cid" -v "$vol:/lsm" "$image_tag" true >/dev/null || return 1
 	for d in flake pkgs empty home root; do
 		if ! "$engine" cp -a "$dir/$d" "$cid:/lsm/$d" >/dev/null; then
 			"$engine" rm "$cid" >/dev/null 2>&1
