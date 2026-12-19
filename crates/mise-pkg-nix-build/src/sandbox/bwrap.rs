@@ -125,19 +125,27 @@ type Identity = (u64, u64, u64, i64, i64);
 /// A launcher output, kept for as long as [LAUNCHER] is the same file.
 type Cached = Mutex<Option<(Identity, Option<String>)>>;
 
-/// Run the host's Bubblewrap with `arg` and keep its standard output, or
-/// None if it could not run or took longer than a few seconds, with the
-/// identity of the file it ran. None at all if [LAUNCHER] is missing. The
-/// output is reused until [LAUNCHER] is replaced, so upgrading Bubblewrap
-/// needs no restart. The launch closes inherited descriptors, as every
-/// sandbox launch does.
-fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<(Identity, Option<String>)> {
+/// What one run of the host's Bubblewrap gave.
+enum Probe {
+    /// Its standard output, or None if it could not run or took longer
+    /// than a few seconds.
+    Ran(Option<String>),
+    /// [LAUNCHER] was replaced while it ran, so the output may be either
+    /// file's: none is kept, and the caller should probe again.
+    Replaced,
+}
+
+/// Run the host's Bubblewrap with `arg`, with the identity of the file it
+/// ran. None if [LAUNCHER] is missing. The output is reused until
+/// [LAUNCHER] is replaced, so upgrading Bubblewrap needs no restart. The
+/// launch closes inherited descriptors, as every sandbox launch does.
+fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<(Identity, Probe)> {
     let identity = launcher_identity()?;
     let mut cached = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((seen, output)) = cached.as_ref()
         && *seen == identity
     {
-        return Some((identity, output.clone()));
+        return Some((identity, Probe::Ran(output.clone())));
     }
     let mut command = Command::new(LAUNCHER);
     command
@@ -148,15 +156,12 @@ fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<(Identity
     #[cfg(target_os = "linux")]
     agent_bridle_fdguard::deny_inherited_fds(&mut command);
     let output = bounded_output(command, Duration::from_secs(5));
-    // If the file was replaced while it ran, the output may be either
-    // file's: keep none of it, and report the new identity, which matches
-    // no earlier probe, so the caller probes again.
     let after = launcher_identity()?;
     if after != identity {
-        return Some((after, None));
+        return Some((after, Probe::Replaced));
     }
     *cached = Some((identity, output.clone()));
-    Some((identity, output))
+    Some((identity, Probe::Ran(output)))
 }
 
 /// The identity of [LAUNCHER], or None if it is missing.
@@ -233,14 +238,18 @@ fn require_options(command: &Command, hidden: &[&str]) -> Result<(), SandboxErro
     // version of the file whose help lacked the option; if it keeps
     // changing, let the launch report what happens.
     for _ in 0..3 {
-        let Some((identity, Some(help))) = launcher_output("--help", &HELP) else {
-            return Ok(());
+        let (identity, help) = match launcher_output("--help", &HELP) {
+            Some((identity, Probe::Ran(Some(help)))) => (identity, help),
+            Some((_, Probe::Replaced)) => continue,
+            // Bubblewrap is missing or its help can't be read: the launch
+            // reports what happens.
+            _ => return Ok(()),
         };
         let Some((option, since)) = missing_option(command, hidden, &help) else {
             return Ok(());
         };
         match launcher_output("--version", &VERSION) {
-            Some((seen, version)) if seen == identity => {
+            Some((seen, Probe::Ran(version))) if seen == identity => {
                 return Err(SandboxError::Outdated {
                     version: version.unwrap_or_else(|| "an unknown version".to_owned()),
                     option,
