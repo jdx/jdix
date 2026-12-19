@@ -53,11 +53,13 @@ const MAX_VARS: usize = 1 << 20;
 /// pkg-config directory. Otherwise `env` is returned unchanged and builds
 /// see the original files without runtime paths: when there is no `.pc`
 /// file, one is larger than 1 MiB, one is a symbolic link that resolves
-/// outside `env.pkg_config_dirs`, or `${pcfiledir}` is used in a directory
+/// outside `env.pkg_config_dirs` or not at all (a loop), or `${pcfiledir}` is used in a directory
 /// whose path contains `$`, a backslash or a control character, which no
 /// pkg-config implementation reads back the same. The overlay never copies
-/// content from outside the group's pkg-config directories. On error
-/// `dest` is removed.
+/// content from outside the group's pkg-config directories. Files are
+/// written to `dest` with `.partial` appended, which must not exist either,
+/// and moved to `dest` once all are copied, so `dest` only ever holds a
+/// complete overlay. The partial directory is removed on error or fallback.
 pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<PackageEnvironment> {
     let dirs = crate::directories(std::slice::from_ref(env), |p| &p.pkg_config_dirs)?;
     if !dest.is_absolute() {
@@ -70,17 +72,35 @@ pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<P
         .iter()
         .map(|dir| dir.canonicalize())
         .collect::<io::Result<Vec<_>>>()?;
+    // Files are written next to dest and moved into place only when all
+    // are copied, so dest never holds a partial overlay.
+    let mut partial = dest.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("overlay directory exists: {dest:?}"),
+        ));
+    }
     let mut created = false;
-    let written = write_overlay(&dirs, &allowed, dest, &mut created);
+    let written =
+        write_overlay(&dirs, &allowed, &partial, &mut created).and_then(
+            |complete| match complete {
+                true => fs::rename(&partial, dest).map(|()| true),
+                false => Ok(false),
+            },
+        );
     match written {
         Ok(true) => Ok(PackageEnvironment {
             pkg_config_dirs: vec![dest.to_owned()],
             ..env.clone()
         }),
         Ok(false) | Err(_) => {
-            if created {
-                // The directory is still writable, so its files can be removed.
-                let _ = fs::remove_dir_all(dest);
+            if created && fs::symlink_metadata(&partial).is_ok() {
+                // Make it writable again so its files can be removed.
+                let _ = fs::set_permissions(&partial, fs::Permissions::from_mode(0o700));
+                let _ = fs::remove_dir_all(&partial);
             }
             written.map(|_| env.clone())
         }
@@ -145,7 +165,8 @@ enum Contents {
     File(Vec<u8>),
     NotAFile,
     TooLarge,
-    /// A link that resolves outside the group's pkg-config directories.
+    /// A link that resolves outside the group's pkg-config directories, or
+    /// can't be resolved.
     Outside,
 }
 
@@ -156,7 +177,10 @@ fn read_pc(allowed: &[PathBuf], path: &Path) -> io::Result<Contents> {
     if metadata.is_symlink() {
         let target = match path.canonicalize() {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Contents::NotAFile),
-            result => result?,
+            // A loop, or anything else that stops resolution: leave the
+            // original directories as they are rather than fail the group.
+            Err(_) => return Ok(Contents::Outside),
+            Ok(target) => target,
         };
         if !allowed.iter().any(|dir| target.starts_with(dir)) {
             return Ok(Contents::Outside);

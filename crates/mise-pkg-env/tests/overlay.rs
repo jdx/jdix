@@ -183,6 +183,26 @@ fn links_outside_the_group_keep_the_original_directories() {
         env
     );
     assert!(!root.join("overlay").exists());
+    assert!(!root.join("overlay.partial").exists());
+}
+
+#[test]
+fn a_link_loop_keeps_the_original_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let pc = root.join("out/lib/pkgconfig");
+    write(&pc.join("a.pc"), "Libs: -L/a -la\n");
+    symlink("loop.pc", pc.join("loop.pc")).unwrap();
+    let env = PackageEnvironment {
+        pkg_config_dirs: vec![pc],
+        ..Default::default()
+    };
+    assert_eq!(
+        pkg_config_overlay(&env, &root.join("overlay")).unwrap(),
+        env
+    );
+    assert!(!root.join("overlay").exists());
+    assert!(!root.join("overlay.partial").exists());
 }
 
 #[test]
