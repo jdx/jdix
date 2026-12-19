@@ -1,6 +1,5 @@
 use super::{ClosurePlan, Transport};
 use crate::BuildError;
-use crate::derivation::store::{fingerprint, record_fingerprint, reuse_check};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_relocate::{Check, Report, StoreObject, relocate};
 use mise_pkg_store::{CacheSource, Client};
@@ -69,19 +68,16 @@ impl SubstitutionReceipt {
     ) -> Result<Report, BuildError> {
         let objects =
             self.verified_objects(closure, name, client, store, &[destination, prefix])?;
-        let report = relocate(store, destination, prefix, &objects)?;
-        record_fingerprint(destination, prefix, &report);
-        Ok(report)
+        Ok(relocate(store, destination, prefix, &objects)?)
     }
 
     /// On Linux and macOS, authenticate an existing signed substitution at its final private
     /// prefix without writing another copy. As in [Self::replay], supply the
     /// trusted selection and client independently. Revalidate all narinfos
     /// and verbatim objects, then compare the exact prefix contents against
-    /// their expected relocation. The comparison reads every byte only when
-    /// the prefix changed since its relocation or last full comparison, by
-    /// its fingerprint beside it (see [mise_pkg_relocate::Check]). Use
-    /// [Self::verify_relocated_with] to choose.
+    /// their expected relocation, reading every byte. No saved relocation
+    /// report is trusted. See [Self::verify_relocated_with] to compare a
+    /// fingerprint first.
     ///
     /// Hold exclusive access to the private store and prefix, including
     /// stable ancestors and mounts. Keep the result immutable and available
@@ -99,13 +95,15 @@ impl SubstitutionReceipt {
         store: &Path,
         prefix: &Path,
     ) -> Result<Report, BuildError> {
-        let manifest = fingerprint(prefix);
-        let check = reuse_check(manifest.as_deref());
-        self.verify_relocated_with(closure, name, client, store, prefix, check)
+        self.verify_relocated_with(closure, name, client, store, prefix, Check::Full)
     }
 
     /// Like [Self::verify_relocated], comparing the prefix as `check` says.
     /// [Check::Full] reads every byte and trusts no earlier result.
+    /// [Check::Fingerprint] names a manifest in a private directory outside
+    /// the prefix, which the first full comparison writes and later ones
+    /// compare before reading any bytes. Remove it with the prefix. The
+    /// signatures and verbatim objects are checked in full either way.
     pub fn verify_relocated_with(
         &self,
         closure: &FlakeClosure,

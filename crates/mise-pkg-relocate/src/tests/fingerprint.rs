@@ -244,3 +244,31 @@ fn untrusted_manifests_are_ignored() {
     assert!(other.is_err());
     assert_eq!(FULL_CHECKS.get(), before + 1);
 }
+
+#[test]
+fn a_prefix_made_again_at_the_same_path_is_checked_in_full() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let old = fs::read(&fixture.manifest).unwrap();
+    for entry in fs::read_dir(fixture.prefix.path()).unwrap() {
+        crate::remove_tree(&entry.unwrap().path()).unwrap();
+    }
+    let report = relocate_trees(&fixture.trees, fixture.prefix.path(), fixture.prefix.path());
+    assert_eq!(report.unwrap(), fixture.report);
+    // The old manifest, bound to the same prefix and closure, is left in
+    // place: the new trees' inodes and ctimes differ from those it records.
+    fs::write(&fixture.manifest, &old).unwrap();
+    fixture.full_then_fast();
+    assert_ne!(fs::read(&fixture.manifest).unwrap(), old);
+}
+
+#[test]
+fn a_failed_check_discards_the_manifest() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.in_directory("share/doc", |dir| fs::write(dir.join("extra"), "").unwrap());
+    fixture.fails();
+    assert!(!fixture.manifest.exists());
+}

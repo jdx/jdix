@@ -64,9 +64,7 @@ impl ClosurePlan {
         else {
             return Ok(None);
         };
-        let report = relocate(store, destination, prefix, &objects)?;
-        crate::derivation::store::record_fingerprint(destination, prefix, &report);
-        Ok(Some(report))
+        Ok(Some(relocate(store, destination, prefix, &objects)?))
     }
 
     pub(crate) fn substitution_objects<R: Read>(

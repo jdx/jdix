@@ -71,7 +71,12 @@ pub(crate) fn reuse(
     if let Some(report) = read(manifest, &binding, &before) {
         return Ok(report);
     }
-    let report = full()?;
+    let report = full().inspect_err(|_| {
+        // Nothing vouches for a prefix that failed.
+        if private_parent(manifest).is_ok() {
+            let _ = fs::remove_file(manifest);
+        }
+    })?;
     // Record only what was there throughout the check.
     if snapshot(prefix).is_ok_and(|after| after == before) {
         let _ = write(manifest, &binding, &report, &before);
