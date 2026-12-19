@@ -623,6 +623,21 @@ fn objects_are_matched_together_and_each_on_its_own() {
 // that fetches checks each existing object in turn, after the fetches
 // before it.
 #[test]
+fn manifests_over_the_budget_are_matched_one_at_a_time() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let before = manifests::MATCHED.get();
+    manifests::BUDGET.set(1);
+    let reused = fixture.reuse();
+    manifests::BUDGET.set(64 << 20);
+    // Not at once, but each object still matches its own fingerprint.
+    assert_eq!(reused.unwrap(), 0);
+    assert_eq!(manifests::MATCHED.get(), before);
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    assert_eq!(manifests::MATCHED.get(), before + 1);
+}
+
+#[test]
 fn objects_are_matched_at_once_only_when_none_is_missing() {
     let fixture = Fixture::new();
     assert_eq!(fixture.reuse().unwrap(), 1);

@@ -49,6 +49,8 @@ thread_local! {
     pub(crate) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Batches of objects matched at once on this thread.
     pub(crate) static MATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes of manifests a batch may hold on this thread.
+    pub(crate) static BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(LIMIT) };
 }
 
 /// Verify the existing object at `path` in `store`, which `full` hashes in
@@ -124,22 +126,37 @@ pub(super) fn verify(
 pub(super) fn matched(store: &Path, objects: &[(&OsStr, u64, &str)]) -> Vec<bool> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    #[cfg(test)]
-    MATCHED.with(|n| n.set(n.get() + 1));
     let Ok(directory) = directory(store) else {
         return vec![false; objects.len()];
     };
-    let manifests: Vec<Option<Vec<u8>>> = objects
-        .iter()
-        .map(|&(name, nar_size, nar_hash)| {
-            let mut recorded = read(&directory, &directory.join(name)).ok()?;
-            let binding = binding(name, nar_size, nar_hash);
-            recorded.starts_with(&binding).then(|| {
-                recorded.drain(..binding.len());
-                recorded
-            })
-        })
-        .collect();
+    // At most one manifest's worth in all, as checking one object at a time
+    // holds. A closure whose manifests are larger is checked that way.
+    #[cfg(not(test))]
+    let mut budget = LIMIT;
+    #[cfg(test)]
+    let mut budget = BUDGET.get();
+    let mut manifests: Vec<Option<Vec<u8>>> = Vec::with_capacity(objects.len());
+    for &(name, nar_size, nar_hash) in objects {
+        let manifest = read(&directory, &directory.join(name))
+            .ok()
+            .and_then(|mut recorded| {
+                let binding = binding(name, nar_size, nar_hash);
+                recorded.starts_with(&binding).then(|| {
+                    recorded.drain(..binding.len());
+                    recorded
+                })
+            });
+        let size = manifest
+            .as_ref()
+            .map_or(0, |manifest| manifest.len() as u64);
+        let Some(left) = budget.checked_sub(size) else {
+            return vec![false; objects.len()];
+        };
+        budget = left;
+        manifests.push(manifest);
+    }
+    #[cfg(test)]
+    MATCHED.with(|n| n.set(n.get() + 1));
     let parsed: Vec<Option<Vec<Recorded<'_>>>> = manifests
         .iter()
         .map(|manifest| recorded(manifest.as_deref()?))
