@@ -485,10 +485,14 @@ fn unchanged(root: &Path, entries: &[u8]) -> bool {
                     .map_err(|_| check(entries))
             })
             .collect();
-        checks.into_iter().all(|check| match check {
-            Ok(thread) => thread.join().unwrap_or(false),
-            Err(checked) => checked,
-        })
+        // Every helper is joined, so that none's panic outlives the scope.
+        checks
+            .into_iter()
+            .map(|check| match check {
+                Ok(thread) => thread.join().unwrap_or(false),
+                Err(checked) => checked,
+            })
+            .fold(true, |all, unchanged| unchanged & all)
     })
 }
 
