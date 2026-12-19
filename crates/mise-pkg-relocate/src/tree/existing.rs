@@ -181,7 +181,8 @@ fn distinguishes_platform_limits_from_unexpected_metadata() {
 }
 
 // macOS has no bind mounts, so a mounted volume is its own device. NARs
-// have no file flags or extended attributes, and relocation sets none.
+// have no file flags, extended attributes or access control lists, and
+// relocation sets none.
 #[cfg(target_os = "macos")]
 fn checked_mount(path: &Path) -> io::Result<u64> {
     let info = rustix::fs::lstat(path)?;
@@ -191,7 +192,27 @@ fn checked_mount(path: &Path) -> io::Result<u64> {
     let mut buf = [0; PROVENANCE.len()];
     let names = rustix::fs::llistxattr(path, &mut buf[..]).map(|size| &buf[..size]);
     check_attributes(names)?;
+    check_acl(exacl::getfacl(path, exacl::AclOption::SYMLINK_ACL).map(|acl| acl.len()))?;
     Ok(info.st_dev as u64)
+}
+
+// An ACL entry can grant another user write access that the mode bits do
+// not show, and listxattr hides the attribute that stores it. Read the
+// extended ACL itself, without following a final symlink. Any entry is a
+// mismatch, so the prefix is rebuilt instead of reused.
+#[cfg(target_os = "macos")]
+fn check_acl(entries: io::Result<usize>) -> io::Result<()> {
+    match entries {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(invalid("unexpected relocated access control list")),
+        Err(e)
+            if e.kind() == io::ErrorKind::Unsupported
+                || e.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error()) =>
+        {
+            Err(unsupported("reuse requires access control list inspection"))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 // macOS 13 and later can label files written by a process that Gatekeeper
@@ -231,6 +252,13 @@ fn distinguishes_platform_limits_from_unexpected_metadata() {
             ErrorKind::InvalidData
         );
     }
+    check_acl(Ok(0)).unwrap();
+    assert_eq!(check_acl(Ok(1)).unwrap_err().kind(), ErrorKind::InvalidData);
+    let notsup = io::Error::from_raw_os_error(Errno::NOTSUP.raw_os_error());
+    assert_eq!(
+        check_acl(Err(notsup)).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

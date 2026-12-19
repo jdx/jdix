@@ -221,6 +221,57 @@ fn rejects_file_flags() {
     check_reuse(prefix, verify(), &report);
 }
 
+// An ACL entry can let another user write to a prefix whose mode bits look
+// sealed. Any entry, on a file, a directory or a link, is a mismatch.
+#[cfg(target_os = "macos")]
+#[test]
+fn rejects_access_control_lists() {
+    use std::process::Command;
+    let source = private();
+    let output = private();
+    let objects = objects();
+    let [program, library] = &objects;
+    let root = input(source.path(), program);
+    fs::create_dir_all(root.join("share")).unwrap();
+    fs::write(root.join("share/data"), b"inert").unwrap();
+    symlink("share/data", root.join("link")).unwrap();
+    fs::write(input(source.path(), library), b"inert").unwrap();
+    let prefix = output.path();
+    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    let verify = || verify_relocated(source.path(), prefix, &objects);
+    check_reuse(prefix, verify(), &report);
+    if !supports_reuse(prefix) {
+        return;
+    }
+    let acl = |op: &str, path: &Path| {
+        let mut chmod = Command::new("/bin/chmod");
+        // -h acts on a link itself.
+        if path.is_symlink() {
+            chmod.arg("-h");
+        }
+        let status = chmod.arg(op).arg("everyone allow write").arg(path).status();
+        assert!(status.unwrap().success());
+    };
+    let root = &report.objects[0].path;
+    for path in [
+        root.clone(),
+        root.join("share"),
+        root.join("share/data"),
+        root.join("link"),
+        report.objects[1].path.clone(),
+    ] {
+        acl("+a", &path);
+        assert_eq!(
+            verify().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "{}",
+            path.display()
+        );
+        acl("-a", &path);
+        check_reuse(prefix, verify(), &report);
+    }
+}
+
 // Relocation signs every rewritten Mach-O image. Reuse signs a private copy
 // and compares, leaving the prefix as it was, and a different signature
 // over the same code is a mismatch.
