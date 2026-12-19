@@ -195,7 +195,7 @@ impl Registry {
                     // Persist any proofs left visible by a failed writer
                     // before allowing transport callbacks to take pins.
                     sync_directory(&store::open_private(&directory)?)?;
-                    sync_directory(&guard.0)?;
+                    sync_directory(guard.file())?;
                     // Reject known conflicts before requesting any archive.
                     let objects: HashMap<_, _> = selection
                         .iter()

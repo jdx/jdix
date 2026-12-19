@@ -567,7 +567,7 @@ fn reclaims_abandoned_read_only_stages_without_following_links() {
     }
     let active = try_lock_stage(&stage).unwrap().unwrap();
     // Model a concurrent spawn between fork and close-on-exec.
-    let inherited = active.0.try_clone().unwrap();
+    let inherited = active.file().try_clone().unwrap();
     private_dir(&store).unwrap();
     assert!(stage.exists());
     drop(active);

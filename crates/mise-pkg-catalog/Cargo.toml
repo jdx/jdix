@@ -8,6 +8,7 @@ publish = false
 description = "Local staging and verification of signed mise package catalogs"
 
 [dependencies]
+mise-pkg-core.workspace = true
 ed25519-dalek = { version = "3", default-features = false }
 hex = "0.4"
 mise-pkg-index = { version = "=0.0.3", path = "../mise-pkg-index" }
