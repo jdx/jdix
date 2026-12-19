@@ -305,6 +305,10 @@ impl Registry {
 
     fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
         let activity = StoreLock::shared(store::open_private(&self.store)?)?;
+        // The store may have become one that a fresh open refuses, as when
+        // a Nix installation appeared beside the system store. Its records
+        // follow the same admission decision.
+        crate::system::guard(&self.store)?;
         let directory = self.store.join(DIRECTORY);
         let dir = store::open_private(&directory)?;
         let (name, record) = encode(kind, object)?;

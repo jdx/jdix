@@ -180,7 +180,9 @@ impl Check {
                 if want {
                     fstab.is_some_and(has_fstab_line)
                 } else {
-                    !fstab.is_some_and(|text| has_fstab_line(text) || has_fstab_note(text))
+                    !fstab.is_some_and(|text| {
+                        has_fstab_line(text) || has_fstab_note(text) || has_volume_record(text)
+                    })
                 }
             }
             Check::VolumeExists(want) => mac.is_some_and(|m| m.volume.is_some()) == want,
@@ -483,6 +485,7 @@ pub struct MacHost {
 #[doc(hidden)]
 pub struct Volume {
     pub device: String,
+    pub uuid: String,
     pub mount_point: Option<String>,
     pub ownership: bool,
     /// `mdutil -s` does not report indexing enabled at the mount point.
@@ -554,6 +557,7 @@ impl MacHost {
                 Some(Volume {
                     device: plist_string(&plist, "DeviceIdentifier")
                         .ok_or_else(|| io::Error::other("volume without a device"))?,
+                    uuid: plist_string(&plist, "VolumeUUID").unwrap_or_default(),
                     mount_point: plist_string(&plist, "MountPoint").filter(|m| !m.is_empty()),
                     ownership: plist_bool(&plist, "GlobalPermissionsEnabled") == Some(true),
                     indexing_off: plist_string(&plist, "MountPoint")
@@ -694,9 +698,42 @@ pub fn plan_for(action: Action, host: &Host) -> Result<Plan, Refusal> {
 }
 
 #[doc(hidden)]
+/// Whether nothing of setup's is left on macOS but maybe an empty /nix.
+fn only_mount_point(host: &Host) -> bool {
+    let Some(mac) = &host.macos else {
+        return false;
+    };
+    let empty = |path: &str| match fs::read_dir(host.at(path)) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    };
+    mac.volume.is_none()
+        && mac.at_nix.is_none()
+        && !mac
+            .synthetic
+            .as_deref()
+            .is_some_and(|text| names_nix(text) || links_nix(text))
+        && !mac.fstab.as_deref().is_some_and(|text| {
+            has_fstab_line(text)
+                || has_fstab_note(text)
+                || has_volume_record(text)
+                || other_nix_mount(text)
+        })
+        && empty("/nix")
+}
+
 pub fn status_for(host: &Host) -> Status {
     let plan = match plan_for(Action::Setup, host) {
         Ok(plan) => plan,
+        // A setup refusal, such as for FileVault, says nothing about a host
+        // where teardown left only the empty /nix mount point. A Nix
+        // installation, whose evidence may lie outside /nix, is still
+        // refused.
+        Err(refusal)
+            if !matches!(refusal, Refusal::NixInstallation { .. }) && only_mount_point(host) =>
+        {
+            return Status::Absent;
+        }
         Err(refusal) => return Status::Refused(refusal),
     };
     let done = plan.steps.iter().filter(|step| step.done).count();
@@ -840,15 +877,15 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
 }
 
 fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal> {
-    // Setup writes its fstab entry before it creates the volume, and the
-    // marker once it is mounted. A volume with neither is not one setup
-    // made, and adopting it would let teardown delete it later.
-    if mac.volume.is_some() && !marked && !mac.fstab.as_deref().is_some_and(has_fstab_line) {
+    // The command that creates the volume records its UUID in fstab, and
+    // setup writes the marker once it is mounted. A volume with neither is
+    // not one setup made, and adopting it would let teardown delete it later.
+    if mac.volume.is_some() && !marked && !recorded_volume(mac) {
         return Err(Refusal::NotOurs {
             path: "/nix".into(),
             reason: format!(
-                "a volume named {VOLUME} exists, but neither the fstab entry nor the \
-                 marker that setup writes says setup created it. If setup created it \
+                "a volume named {VOLUME} exists, but neither the UUID setup records in \
+                 /etc/fstab nor its marker says setup created it. If setup created it \
                  for you, mount it with `sudo diskutil mount -mountPoint /nix {VOLUME}` \
                  so that its marker shows, and run setup again. If it is not in use, \
                  delete it with `diskutil apfs deleteVolume {VOLUME}`"
@@ -884,6 +921,12 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal
         return Err(Refusal::NotOurs {
             path: "/nix".into(),
             reason: format!("the volume {name} is mounted there"),
+        });
+    }
+    if mac.volume.is_none() && !is_container(&mac.container) {
+        return Err(Refusal::Unsafe {
+            path: "/".into(),
+            reason: format!("unexpected APFS container {:?}", mac.container),
         });
     }
     if mac.fstab.as_deref().is_some_and(other_nix_mount) {
@@ -927,22 +970,11 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal
         stitch,
         Step::new(
             format!(
-                "add the APFS volume {VOLUME} to {} and mount it at /nix",
+                "add the APFS volume {VOLUME} to {}, mount it at /nix and record its UUID \
+                 in {FSTAB}",
                 mac.container
             ),
-            RootCommand::new(
-                DISKUTIL,
-                &[
-                    "apfs",
-                    "addVolume",
-                    &mac.container,
-                    // Store names are case-sensitive.
-                    "Case-sensitive APFS",
-                    VOLUME,
-                    "-mountpoint",
-                    "/nix",
-                ],
-            ),
+            RootCommand::new("/bin/sh", &["-c", &add_volume(&mac.container)]),
             Check::VolumeExists(true),
         )
         .remounting(),
@@ -1010,13 +1042,13 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                     reason: format!("the volume {name} is mounted there"),
                 });
             }
-            let attributable = marked || mac.fstab.as_deref().is_some_and(has_fstab_line);
+            let attributable = marked || recorded_volume(mac);
             if mac.volume.is_some() && !attributable {
                 return Err(Refusal::NotOurs {
                     path: "/nix".into(),
                     reason: format!(
-                        "the volume {VOLUME} has neither the fstab entry nor the marker \
-                         that setup writes. If setup created it for you, mount it with \
+                        "the volume {VOLUME} has neither the UUID setup records in \
+                         /etc/fstab nor its marker. If setup created it for you, mount it with \
                          `sudo diskutil mount -mountPoint /nix {VOLUME}` so that its marker \
                          shows, and run teardown again"
                     ),
@@ -1066,6 +1098,8 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                         r"/^LABEL=mise-pkg-nix \/nix apfs rw,nobrowse$/d",
                         "-e",
                         r"/^# mise-pkg added nix to \/etc\/synthetic\.conf$/d",
+                        "-e",
+                        r"/^# mise-pkg volume [0-9A-Fa-f-]*$/d",
                         FSTAB,
                     ],
                 ),
@@ -1080,7 +1114,17 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                         reason: "no marker shows that mise-pkg set it up".into(),
                     });
                 }
-                // Nothing here is attributable to mise-pkg.
+                // Nothing here is attributable to mise-pkg. An empty /nix,
+                // as setup leaves before it writes the marker or teardown
+                // after it removes it, may still be someone's mount point.
+                if fs::read_dir(host.at("/nix")).is_ok_and(|mut entries| entries.next().is_none()) {
+                    plan.notes.push(
+                        "An empty /nix remains, and nothing records that setup created it \
+                         (setup or teardown may have stopped part way), so it stays. If nothing \
+                         needs it, remove it with `sudo rmdir /nix`."
+                            .into(),
+                    );
+                }
                 return Ok(plan);
             }
             plan.steps.extend([Step::new(
@@ -1151,6 +1195,52 @@ fn has_fstab_line(text: &str) -> bool {
 
 fn has_fstab_note(text: &str) -> bool {
     text.lines().any(|line| line == FSTAB_NOTE)
+}
+
+/// Starts the fstab comment that records the UUID of the volume setup made.
+pub(super) const VOLUME_RECORD: &str = "# mise-pkg volume ";
+
+fn has_volume_record(text: &str) -> bool {
+    text.lines().any(|line| line.starts_with(VOLUME_RECORD))
+}
+
+/// Whether fstab records the UUID of the [VOLUME] volume as one setup made.
+fn recorded_volume(mac: &MacHost) -> bool {
+    let (Some(volume), Some(fstab)) = (&mac.volume, &mac.fstab) else {
+        return false;
+    };
+    is_uuid(&volume.uuid)
+        && fstab
+            .lines()
+            .any(|line| line.strip_prefix(VOLUME_RECORD) == Some(volume.uuid.as_str()))
+}
+
+/// Whether `text` is a volume UUID such as `0A1B2C3D-…`.
+fn is_uuid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Whether `text` names an APFS container such as `disk3`.
+fn is_container(text: &str) -> bool {
+    text.strip_prefix("disk")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Creates the volume and, in the same command, records its UUID in fstab.
+/// Only a volume this command made carries that record, so a same-named
+/// volume that appears otherwise is never adopted. Stopped between the two,
+/// the volume is unattributed, and setup asks for it to be deleted.
+pub(super) fn add_volume(container: &str) -> String {
+    format!(
+        "{DISKUTIL} apfs addVolume {container} 'Case-sensitive APFS' {VOLUME} -mountpoint /nix \
+         && u=$({DISKUTIL} info -plist {VOLUME} | /usr/bin/plutil -extract VolumeUUID raw -) \
+         && {{ [ -z \"$(/usr/bin/tail -c 1 {FSTAB})\" ] || echo >> {FSTAB}; }} \
+         && echo \"{VOLUME_RECORD}$u\" >> {FSTAB}"
+    )
 }
 
 /// Whether an fstab entry other than setup's mounts something at `/nix`.
