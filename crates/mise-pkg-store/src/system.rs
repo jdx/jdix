@@ -206,7 +206,7 @@ impl SystemStore {
     /// Fails with WouldBlock if the path is claimed already, and with
     /// AlreadyExists if anything is at it. This waits for installations
     /// into the store to finish, so never call it while installing into
-    /// the store in the same process. The claim lives in [super::STATE],
+    /// the store in the same process. The claim lives in [STATE],
     /// which setup creates.
     pub fn claim(&self, store_path: &str) -> io::Result<Claim> {
         let name = store_path
