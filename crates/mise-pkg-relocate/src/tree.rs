@@ -188,19 +188,30 @@ impl CopyState {
         if output.symlink_metadata().is_ok() {
             return Err(io::Error::from(ErrorKind::AlreadyExists));
         }
-        fs::copy(input, output)?;
-        // The clone keeps the input's read-only mode. Changing the mode and
-        // syncing need no write access.
-        let file = File::open(output)?;
-        if file.metadata()?.len() != data.len() as u64 {
+        // Remove a copy that cannot be used, then write the bytes instead.
+        let discard = || match fs::remove_file(output) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(None),
+        };
+        if fs::copy(input, output).is_err() {
+            return discard();
+        }
+        // The clone keeps the input's mode. Changing the mode and syncing need
+        // no write access, but a mode without owner read cannot be reopened.
+        let Ok((file, len)) = File::open(output).and_then(|file| {
+            let len = file.metadata()?.len();
+            Ok((file, len))
+        }) else {
+            return discard();
+        };
+        if len != data.len() as u64 {
             return Err(invalid("cloned file changed during relocation"));
         }
         // An output that carries metadata or cannot be inspected is written
         // from the bytes instead.
         if !plain_file(&file) {
             drop(file);
-            fs::remove_file(output)?;
-            return Ok(None);
+            return discard();
         }
         count_clone();
         Ok(Some((file, true)))
