@@ -17,6 +17,7 @@ const methods: InstallMethod[] = [
 const selected = ref("mise");
 const status = ref("");
 let copyTimer: number | undefined;
+let copyGeneration = 0;
 
 function clearCopyTimer() {
   if (copyTimer !== undefined) {
@@ -25,22 +26,39 @@ function clearCopyTimer() {
   }
 }
 
-onBeforeUnmount(clearCopyTimer);
+function selectMethod(id: string) {
+  copyGeneration++;
+  clearCopyTimer();
+  selected.value = id;
+  status.value = "";
+}
+
+onBeforeUnmount(() => {
+  copyGeneration++;
+  clearCopyTimer();
+});
 
 const current = computed(
   () => methods.find((m) => m.id === selected.value) ?? methods[0],
 );
 
 async function copyCommand() {
+  const gen = ++copyGeneration;
   clearCopyTimer();
   try {
     await navigator.clipboard.writeText(current.value.command);
+    if (gen !== copyGeneration) return;
+    clearCopyTimer();
     status.value = "Copied";
     copyTimer = window.setTimeout(() => {
-      status.value = "";
+      if (gen === copyGeneration) {
+        status.value = "";
+      }
       copyTimer = undefined;
     }, 2000);
   } catch {
+    if (gen !== copyGeneration) return;
+    clearCopyTimer();
     status.value = "Select the command to copy it.";
   }
 }
@@ -54,7 +72,7 @@ async function copyCommand() {
         :key="method.id"
         type="button"
         :aria-pressed="selected === method.id"
-        @click="clearCopyTimer(); selected = method.id; status = ''"
+        @click="selectMethod(method.id)"
       >
         {{ method.label }}
       </button>
