@@ -191,7 +191,10 @@ impl Derivation {
                 "outputs" => (),
                 key if outputs.contains_key(key) => (),
                 "builder" | "system" | "name" => return Err(Invalid(key.clone())),
+                // Nix's builder honors these only as "1". nixpkgs writes
+                // __noChroot = isDarwin, which is "" elsewhere.
                 "__darwinAllowLocalNetworking"
+                | "__noChroot"
                 | "__structuredAttrs"
                 | "__sandboxProfile"
                 | "__propagatedSandboxProfile"

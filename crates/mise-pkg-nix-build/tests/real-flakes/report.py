@@ -13,6 +13,7 @@ from pathlib import Path
 VERDICT = {
     "match": "match",
     "mismatch": "**mismatch**",
+    "replay-error": "**replay error**",
     "native-error": "**native only fails**",
     "nix-error": "**Nix only fails**",
     "both-error": "both fail",
@@ -76,10 +77,17 @@ def table(rows, baseline):
         verdict = VERDICT.get(row["verdict"], row["verdict"])
         before = baseline.get((row["id"], row["kind"]))
         if before and before["verdict"] != row["verdict"]:
-            verdict += f" (main: {VERDICT.get(before['verdict'], before['verdict'])})"
+            # A baseline compared under the other policy differs by policy,
+            # not by a change on main.
+            label = "main"
+            if bool(before.get("ifd")) != bool(row.get("ifd")):
+                label = "with IFD" if before.get("ifd") else "without IFD"
+            verdict += f" ({label}: {VERDICT.get(before['verdict'], before['verdict'])})"
         errors = []
         if native.get("status") != "ok" and row["verdict"] != "both-absent":
             errors.append("native: " + short(native.get("error")))
+        if native.get("setup_error"):
+            errors.append("setup: " + short(native["setup_error"]))
         if nix.get("status") == "error":
             errors.append("Nix: " + short(nix.get("error")))
         if row["verdict"] == "both-absent":

@@ -252,12 +252,18 @@ impl<'a> Eval<'a> {
             }
             // Other double-underscore names are ordinary environment data.
             // The builder applies its own restrictions at execution time.
-            if matches!(key, "__noChroot" | "__functor" | "__toString") {
+            if matches!(key, "__functor" | "__toString") {
                 return Err(Error::Unsupported("special derivation attributes"));
             }
             let value = self.force(*id, depth)?;
             if skip_null && matches!(value, Head::Null) {
                 continue;
+            }
+            // Nix keeps __noChroot as ordinary data, read only by the
+            // builder. Disabled, as nixpkgs writes isDarwin on Linux, it
+            // asks for nothing; any other value would leave the sandbox.
+            if key == "__noChroot" && !matches!(value, Head::Bool(false)) {
+                return Err(Error::Unsupported("special derivation attributes"));
             }
             // These experimental flags are consumed by Nix itself. Even
             // when false, they must not enter the derivation record.

@@ -38,7 +38,12 @@ impl Mirror {
     }
 
     /// NotFound only for a definite 404, as the planner requires.
-    fn get(&mut self, namespace: &str, key: &str, url: &str) -> io::Result<Cursor<Vec<u8>>> {
+    pub(crate) fn get(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        url: &str,
+    ) -> io::Result<Cursor<Vec<u8>>> {
         self.requests += 1;
         let file = self.file(namespace, key);
         let missing = file.with_extension("404");
