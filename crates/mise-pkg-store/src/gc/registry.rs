@@ -454,6 +454,12 @@ impl Observation<'_> {
                 if inventory::has_record(&directory, &path)? {
                     return Err(invalid(Error::Incomplete));
                 }
+                // A store object is a directory or a file. Anything else
+                // at a store name is no local output, and fails closed.
+                let kind = entry.file_type()?;
+                if !kind.is_dir() && !kind.is_file() {
+                    return Err(invalid(Error::Incomplete));
+                }
                 let meta = entry.metadata()?;
                 local.push((name.to_owned(), local::current(&directory, &path, &meta)?));
             }

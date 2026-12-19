@@ -5,8 +5,8 @@
 //! [crate::system::SystemStore::import_nar] records each one it publishes
 //! into a store with a registry, at `local-v1/<hash>.local`: its NAR hash
 //! and size, the inode of the entry it was recorded for, and the store
-//! entries whose hash part appears anywhere in its files or link targets,
-//! as Nix finds the references of what it builds. GC then treats it as an
+//! entries whose hash part appears anywhere in its file contents, entry
+//! names or link targets, as Nix finds the references of what it builds. GC then treats it as an
 //! object like any signed one: it keeps it while a root or another kept
 //! object needs it, and otherwise rehashes it against the recorded NAR hash
 //! and removes it.
@@ -86,7 +86,10 @@ fn scan_tree(path: &Path, known: &HashSet<Hash>) -> io::Result<BTreeSet<Hash>> {
             scan(target.as_os_str().as_encoded_bytes(), 0, known, &mut found);
         } else if meta.is_dir() {
             for entry in fs::read_dir(&path).map_err(|e| context(&path, e))? {
-                pending.push(entry.map_err(|e| context(&path, e))?.path());
+                let entry = entry.map_err(|e| context(&path, e))?;
+                // Entry names are in the NAR too.
+                scan(entry.file_name().as_encoded_bytes(), 0, known, &mut found);
+                pending.push(entry.path());
             }
         } else if meta.is_file() {
             let mut file = File::open(&path).map_err(|e| context(&path, e))?;
