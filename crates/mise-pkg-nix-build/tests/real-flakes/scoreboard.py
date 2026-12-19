@@ -274,8 +274,12 @@ class Nix(h.Nix):
             # sandbox a build user cannot create directories at the root,
             # such as its HOME, /homeless-shelter, which Nix refuses to
             # build with once a build left it behind. So offline phases,
-            # which build, get a read-only root after every mount.
-            final = ["--remount-ro", "/"] if self.ifd and not self.online else []
+            # which build, get a read-only root after every mount, and an
+            # empty writable /tmp, as Nix's sandbox gives each build.
+            building = self.ifd and not self.online
+            if building:
+                sandbox = [*sandbox, "--tmpfs", "/tmp"]
+            final = ["--remount-ro", "/"] if building else []
             return h.measured(sandbox, inner, stdout, stderr, timeout=timeout, final=final)
 
 
@@ -1399,7 +1403,7 @@ def nix_project(ctx, pid, compared):
         out.mkdir()
         if prime.get("status") != "ok":
             results[selection.key] = {"id": pid, "tag": selection.tag, "kind": selection.kind,
-                                      "cold": dict(prime, stage="prime"),
+                                      "cold": dict(prime, stage=prime.get("stage", "prime")),
                                       "comparison": comparison_id(selection, row, "nix")}
             continue
         result = nix_selection(ctx, selection, row, prime_dirs, prime, out, cache)
@@ -1592,7 +1596,6 @@ NIX_HARNESS = "nix harness"
 HARNESS_ERRORS = [
     ("home directory left by an earlier unsandboxed build",
      re.compile(r'home directory "/homeless-shelter" exists')),
-    ("temporary directory outside the build directory", re.compile(r"/tmp/[\w.-]+: createDirectory")),
     ("working directory missing in the unsandboxed build", re.compile(r"Failed to setup working directory")),
     ("Nix internal assertion with builds unsandboxed", re.compile(r"Assertion '!\(flags & O_NOFOLLOW\)'")),
 ]

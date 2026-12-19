@@ -215,9 +215,10 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
    before 2026-12-20 did; each row records which (`cold_from`) and the
    report counts only rows of the mode asked for. Builds run unsandboxed
    in the outer Bubblewrap, so offline phases remount its root read-only
-   after every mount: as in Nix's sandbox, a build cannot create
-   directories there, such as its home, `/homeless-shelter`, which Nix
-   refuses to build with once an earlier build left it. An untimed setup evaluation with
+   after every mount and give builds an empty writable `/tmp`: as in
+   Nix's sandbox, a build cannot create directories at the root, such as
+   its home, `/homeless-shelter`, which Nix refuses to build with once an
+   earlier build left it. An untimed setup evaluation with
    the network, no substituters and no builds fills Nix's fetcher cache
    first. The cold run is `nix build` (or `nix develop --command` with the
    smoke script, which runs the shell hook as Nix does), then a **warm**
