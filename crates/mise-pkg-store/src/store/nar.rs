@@ -236,11 +236,14 @@ fn check_owner(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
     Err(super::owner::foreign(path))
 }
 
-// On Linux the publisher's one syncfs persists every file of the object,
-// so a file is not synced on its own.
+// On Linux 5.8 and later the publisher's one syncfs persists every file
+// of the object, so a file is not synced on its own.
 #[cfg(target_os = "linux")]
-fn sync_file(_: &File) -> io::Result<()> {
-    Ok(())
+fn sync_file(file: &File) -> io::Result<()> {
+    if super::batched_sync() {
+        return Ok(());
+    }
+    file.sync_all()
 }
 
 // On macOS sync_all requests F_FULLFSYNC, a flush of the whole device

@@ -641,17 +641,46 @@ fn install_archive<R: Read>(
     Ok(Publication::Published(publication))
 }
 
-/// On Linux, one syncfs persists every file and directory of the staged
-/// object, where a sync per node cost a journal commit each and dominated
-/// cold installs. It also writes back other dirty data on the filesystem.
-/// Since Linux 5.8 it reports any writeback error on the filesystem since
-/// `dir` was opened, which was before extraction, so a lost write still
-/// fails the installation.
+/// On Linux 5.8 and later, one syncfs persists every file and directory of
+/// the staged object, where a sync per node cost a journal commit each and
+/// dominated cold installs. It also writes back other dirty data on the
+/// filesystem. It reports any writeback error on the filesystem since `dir`
+/// was opened, which was before extraction, so a lost write still fails
+/// the installation. An unrelated writer's error fails it too.
 #[cfg(target_os = "linux")]
 fn flush_device(dir: &File) -> io::Result<()> {
+    if !batched_sync() {
+        return Ok(());
+    }
     #[cfg(test)]
     tests::DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
     Ok(rustix::io::retry_on_intr(|| rustix::fs::syncfs(dir))?)
+}
+
+/// Whether [flush_device] syncs the staged object at once. Before Linux 5.8
+/// syncfs does not report writeback errors, so on an older kernel, or one
+/// whose release does not parse, each file and directory is synced on its
+/// own instead.
+#[cfg(target_os = "linux")]
+pub(crate) fn batched_sync() -> bool {
+    static BATCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BATCHED.get_or_init(|| reports_writeback_errors(rustix::system::uname().release().to_bytes()))
+}
+
+/// Whether a kernel release such as `5.15.0-91-generic` is 5.8 or later.
+#[cfg(target_os = "linux")]
+fn reports_writeback_errors(release: &[u8]) -> bool {
+    let mut parts = release.split(|&byte| byte == b'.').map(|part| {
+        let digits = part.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        std::str::from_utf8(&part[..digits])
+            .ok()?
+            .parse::<u32>()
+            .ok()
+    });
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (5, 8),
+        _ => false,
+    }
 }
 
 /// On macOS, fsync leaves data in the device's volatile write cache, and
@@ -672,15 +701,13 @@ fn flush_device(_: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// Persist a staged directory's entries. [flush_device] covers them on
-/// Linux.
-#[cfg(target_os = "linux")]
-fn sync_directory(_: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
+/// Persist a staged directory's entries, unless [flush_device] covers
+/// them.
 fn sync_directory(dir: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if batched_sync() {
+        return Ok(());
+    }
     Ok(fsync(File::open(dir)?)?)
 }
 

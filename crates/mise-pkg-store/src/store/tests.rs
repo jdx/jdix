@@ -1033,9 +1033,38 @@ fn one_device_flush_publishes_an_object_with_many_files() {
     for name in names {
         assert_eq!(fs::read(installed[0].path.join(name)).unwrap(), b"data");
     }
-    // Not one per file: a file is at most handed to the device.
-    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+    // Not one per file: a file is at most handed to the device. A Linux
+    // kernel before 5.8 syncs each node instead.
+    #[cfg(target_os = "linux")]
+    let flushes = usize::from(super::batched_sync());
+    #[cfg(target_os = "macos")]
+    let flushes = 1;
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), flushes);
     // Reusing the published object writes and flushes nothing.
     Cache::new(&bytes, &bytes).install(&store).unwrap();
-    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
+    assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), flushes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_kernels_that_report_writeback_errors_sync_once() {
+    for (release, batched) in [
+        ("5.8.0", true),
+        ("5.15.0-91-generic", true),
+        ("6.1.0+", true),
+        ("7.0.0-48-generic", true),
+        ("10.0", true),
+        ("5.7.19", false),
+        ("4.19.0-27-amd64", false),
+        ("3.10.0-1160.el7.x86_64", false),
+        ("5", false),
+        ("", false),
+        ("linux", false),
+    ] {
+        assert_eq!(
+            super::reports_writeback_errors(release.as_bytes()),
+            batched,
+            "{release}"
+        );
+    }
 }
