@@ -1,34 +1,47 @@
-# jdix: a Nix-compatible flake CLI
+# jdix: a native flake CLI with a Nix-compatible shim
 
 Status: proposed, phase 1. Owner: the jdix session, reporting to the integration lead.
 
-`jdix` is a standalone command that replaces `nix` for the flake commands that tools and
-scripts actually call. It runs mise-pkg's evaluator, store and sandboxed builds directly,
-with no daemon, no root and no Nix installation. An opt-in `nix` symlink pointing at
-`jdix` lets direnv, devenv and CI scripts run unchanged.
+`jdix` runs flakes with mise-pkg's evaluator, store and sandboxed builds directly, with
+no daemon, no root and no Nix installation. One binary has two faces (jdx, 2026-12-19):
 
-This document fixes the phase-1 command surface. For each command it gives the flags jdix
-accepts and refuses, its exact output and exit codes, and the mise-pkg code it maps to.
-Where mise-pkg lacks something, the doc names the gap. The output contract comes from
-black-box runs of upstream Nix 2.36.1 (see [How the contract was recorded](#how-the-contract-was-recorded)).
+- **The native CLI**, `jdix <verb>`: flat verbs shared with mise's `mise nix <verb>`,
+  jdix's own configuration and trust grants, and no Nix UX baggage. This is the
+  interface people use.
+- **The Nix shim**, run as `nix` through an opt-in symlink or as `jdix nix <args>`: a
+  strict copy of upstream Nix 2.36's flake commands, byte for byte where it was
+  recorded, so direnv, devenv, Makefiles and CI scripts run unchanged. It exists only
+  for drop-in compatibility.
+
+Both faces call the same library code, so they differ in arguments and output, never in
+what gets built or trusted.
+
+This document fixes the phase-1 surface of both. For the shim it gives the flags jdix
+accepts and refuses, the exact output and exit codes, and the mise-pkg code each command
+maps to. Where mise-pkg lacks something, the doc names the gap. The shim's contract
+comes from black-box runs of upstream Nix 2.36.1 (see [How the contract was recorded](#how-the-contract-was-recorded)).
 No Nix, Lix, nix-direnv or devenv source was read.
 
 ## Goals and non-goals
 
 Phase 1 covers:
 
-- `jdix build`, `run`, `shell`, `develop` (with `-c`/`--command`) and `print-dev-env`;
-- `jdix flake metadata`, `show`, `lock`, `update` and `prefetch`;
-- `jdix eval` (with `--raw` and `--json`), `path-info`, `store gc` and `--version`;
-- reading `nix.conf` for substituters and trusted keys;
-- applying a flake's `nixConfig` only after an explicit trust decision;
-- running as `nix` through `argv[0]`;
-- `profile wipe-history --profile <path>` and nothing else from `nix profile`.
-  direnv's `use flake` calls it right after `print-dev-env` (see [direnv](#direnv-use-flake)).
+- the native verbs in [Native CLI](#native-cli): `dev`, `x`, `run`, `env`, `build`,
+  `eval`, `info`, `ls`, `lock`, `update`, `prefetch`, `store`, `trust`, `doctor` and
+  `nix`;
+- the shim's `build`, `run`, `shell`, `develop` (with `-c`/`--command`) and
+  `print-dev-env`; `flake metadata`, `show`, `lock`, `update` and `prefetch`; `eval`
+  (with `--raw` and `--json`), `path-info`, `store gc` and `--version`;
+- the shim's `profile wipe-history --profile <path>` and nothing else from `nix profile`.
+  direnv's `use flake` calls it right after `print-dev-env` (see [direnv](#direnv-use-flake));
+- reading `nix.conf` for substituters and trusted keys, in both faces;
+- applying a flake's `nixConfig` only after an explicit trust decision, recorded in the
+  trust store that mise shares.
 
 Out of scope: the rest of `nix profile`, `nix-env`, the daemon protocol, remote builders,
 `--store` URIs to remote stores, `nix copy` and `nixos-rebuild`. The legacy commands
-(`nix-shell -p`, `nix-build`, `nix-instantiate`, `nix-store`) come in phase 2.
+(`nix-shell -p`, `nix-build`, `nix-instantiate`, `nix-store`) come in phase 2, in the
+shim only.
 
 ## Crate layout
 
@@ -36,16 +49,21 @@ jdx decided the crate layout on 2026-12-19. The crate names are reserved on crat
 
 - `crates/jdix`, package `jdix`, publishable, so `cargo install jdix` works once it is
   released. Its binary is `jdix`. It stays thin: argument parsing with `usage-rs`, like
-  `crates/mise-pkg-cli`, output formatting, `nix.conf`, the trust prompt and the
-  `result` links. Nothing else.
+  `crates/mise-pkg-cli`, the two faces' output formatting, configuration files, prompts
+  and links. Nothing else.
 - `mise-pkg-flake` holds the flake orchestration from the start: opening a local or
   remote flake (snapshot plus Git metadata), fetching its inputs into the source cache,
   resolving installables, substitute-then-build, relocation into private prefixes, GC
   roots and collection, dev-shell environments, and lock resolution's orchestration.
-  `build`, `run`, `shell`, `develop` and `print-dev-env` are thin formatting over it.
+  Every native verb and every shim command is formatting over it.
 - `mise-pkg-http` is the HTTPS client: rustls with the `ring` provider and the system's
-  root certificates, blocking, HTTPS only, no credentials. It is a library crate so mise
-  can share it later.
+  root certificates, blocking and HTTPS only. It never reads credentials itself: a
+  caller passes request headers, and `mise-pkg-flake` adds an access token only as
+  [nix.conf](#nixconf) describes. It drops `Authorization` on every redirect. It is a
+  library crate so mise can share it later.
+- The trust and grant store is the one jdx/jdix#479 specifies in its Part 3 (proposed
+  crate `mise-pkg-trust`, name pending the lead's reservation). jdix and mise read and
+  write the same files. jdix owns only its prompts and its `trust` command.
 - Library crates take no CLI dependencies. New subsystem behavior goes into the crates
   that own the subsystem: dev-shell capture and lock resolution in `mise-pkg-nix-build`,
   attribute evaluation in `mise-pkg-nix-eval`, trust anchors in `mise-pkg-store`.
@@ -53,42 +71,138 @@ jdx decided the crate layout on 2026-12-19. The crate names are reserved on crat
 ### `mise-pkg-flake` for mise
 
 mise's own flake pipeline (`src/backend/nix_backend/flake`, about 5,000 lines, built on
-mise's settings, tokio and reqwest) moves onto `mise-pkg-flake` later. The API is shaped
-for that move:
+mise's settings, tokio and reqwest) moves onto `mise-pkg-flake` later, and `mise nix
+<verb>` mirrors `jdix <verb>` one to one. The API is shaped for that move:
 
 - Settings arrive as a plain struct: store root, cache directory, substituters, trusted
-  keys, offline, system. The crate never reads `nix.conf`, environment variables or
-  mise's settings; each caller maps its own configuration into the struct.
+  keys, offline, system. The crate never reads `nix.conf`, `jdix.toml`, environment
+  variables or mise's settings; each caller maps its own configuration into the struct.
 - Network access goes through a caller-supplied transport (the same
   `FnMut(&Request) -> io::Result<R>` shape `mise-pkg-nix-build` uses), with
   `mise-pkg-http` as the default. mise can pass its own client instead.
 - Calls are blocking and synchronous. mise calls them from `spawn_blocking`.
 - Results are data: realised paths with their logical identities, dev-shell
-  environments as values, lock changes as a list. No printing; warnings return as values
-  for the caller to show.
-- Trust decisions (a flake's `nixConfig`) are made by the caller and passed in as
-  applied settings. The crate never prompts.
+  environments as values, lock changes as a list. Warnings and progress go to a
+  caller-supplied reporter; the crate never prints.
+- Trust decisions (a flake's `nixConfig`, a hook) come from a caller-supplied policy
+  backed by the shared grant store. The crate never prompts.
 
 "Thin binary" is true of all of jdix. The gap table below lists what had to be written.
 
-## Invocation
+## Two faces
 
-### Program name
+### Dispatch
 
-jdix reads the basename of `argv[0]`:
+jdix chooses its face before parsing anything else:
 
-| Name | Behavior |
+| Invocation | Face |
 |---|---|
-| `jdix` | Native name. Usage errors say `Try 'jdix --help'`. |
-| `nix` | Drop-in mode. Same commands, and every message names `nix` exactly as upstream does, such as `Try 'nix --help' for more information.` |
-| `nix-shell`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-env`, `nix-channel`, `nix-collect-garbage`, `nix-daemon` | Refused with `error: jdix does not implement '<name>'; see https://github.com/jdx/mise-pkg/blob/main/docs/design/jdix-cli.md` and exit 1. The legacy commands are phase 2. |
+| `argv[0]` basename `nix` | Shim. Every message names `nix` exactly as upstream does, such as `Try 'nix --help' for more information.` |
+| `jdix nix <args...>` | Shim, without a symlink. Messages name `nix` too, since the arguments are upstream's. |
+| `argv[0]` basename `jdix`, or any other name | Native CLI. Usage errors say `Try 'jdix --help'`. |
+| `argv[0]` basename `nix-shell`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-env`, `nix-channel`, `nix-collect-garbage`, `nix-daemon` | Refused with `error: jdix does not implement '<name>'; see https://github.com/jdx/jdix/blob/main/docs/design/jdix-cli.md` and exit 1. The legacy commands are phase 2. |
 
 The symlink is opt-in. jdix never creates one by itself, never replaces an existing `nix`
-on `PATH`, and does not search `PATH` for a real Nix to fall back on. Users create it:
+on `PATH`, and does not search `PATH` for a real Nix to fall back on. Users create it,
+and `jdix doctor` reports whether it exists and where it points:
 
 ```sh
 ln -s "$(command -v jdix)" ~/.local/bin/nix
 ```
+
+### `--version`
+
+- `jdix --version` prints `jdix <version> (Nix 2.36 compatible)` and exits 0
+  (jdx, 2026-12-19).
+- In the shim, `nix --version` and `jdix nix --version` print exactly `nix (Nix) 2.36.1`
+  and exit 0. Tools match that line with a regular expression or compare the third field
+  as a version, so a suffix such as `+jdix` would break some of them. The number is the
+  upstream release whose behavior jdix's tests pin, not jdix's own version. It changes
+  only when the differential suite moves to a new release. Both lines come from one
+  constant.
+
+## Native CLI
+
+The native face drops what only exists for Nix's history (jdx, 2026-12-19):
+
+- flat verbs, no nested `flake` subcommands for common operations;
+- no `./result` symlink unless `-o`/`--out-link` asks for one;
+- no `--extra-experimental-features`, `--option`, `--accept-flake-config` or
+  `profile wipe-history`;
+- no `jdix shell`: `mise shell` changes the current shell, so a verb that starts a
+  subshell would collide with it. `dev` and `x` cover that use;
+- sandboxing with `--deny-net`, `--deny-write` and `--deny-all`, as in mise, instead of
+  a separate `--sandbox` flag;
+- one grant store with `mise trust` instead of per-invocation approval flags.
+
+Its output is jdix's own, not upstream's. Human output may change between releases;
+`--json` output is versioned and documented with each verb.
+
+### Commands
+
+| Verb | Does | Shim equivalent |
+|---|---|---|
+| `jdix dev [ref] [-- cmd...]`, alias `develop` | Interactive dev shell on the live checkout with `$SHELL`, or `--bash` for stdenv's phase functions. Runs the `shellHook` once a `hook` grant covers it. With `-- cmd`, runs the command in that environment. | `develop` |
+| `jdix x [ref...] -- cmd...`, alias `exec` | Runs a command with a flake's dev-shell environment, or with packages' `bin` on `PATH` when a ref names packages. Skips the `shellHook` unless `--hook`. | `shell -c`, `develop -c` |
+| `jdix run [ref] [-- args...]` | Runs a flake app, or a package's `mainProgram`. | `run` |
+| `jdix env [ref]` | Prints the dev-shell environment as exports: `--bash` (default), `--zsh`, `--fish` or `--json`. Skips the `shellHook` unless `--hook`. | `print-dev-env` |
+| `jdix build [ref...]` | Builds or substitutes outputs and prints their realised paths, one per line. No link unless `-o`/`--out-link`. `^out,dev`, `^*`, `--json`, `--dry-run`, `--offline`, `--no-build` (substitute only, fail on a miss). | `build --print-out-paths --no-link` |
+| `jdix eval <ref-or-expr>` | Flake attributes, `-f <file>` or `--expr`, with `--json`, `--raw`, `--apply` and `--impure`. | `eval` |
+| `jdix info [ref]` | The flake's description, locked URL, revision and inputs. `--json`. | `flake metadata` |
+| `jdix ls [ref]` | The flake's outputs as a tree. `--json`, `--all-systems`. | `flake show` |
+| `jdix lock [ref]`, `jdix update [input...]` | Create or refresh `flake.lock`. | `flake lock`, `flake update` |
+| `jdix prefetch <ref>` | Fetch a source and print its locked reference and `narHash`. | `flake prefetch` |
+| `jdix store setup\|status\|teardown` | The opt-in single-user `/nix/store` (`mise_pkg_store::system`), with FileVault checks on macOS. The rootless store stays the default. | none |
+| `jdix store gc` | Collects objects no root reaches. | `store gc` |
+| `jdix store info <path-or-ref>` | Verified narinfo metadata of a realised object. | `path-info` |
+| `jdix trust [path]` | Grants for a project: `--show [kind]`, `--allow <grant>`, `--revoke <grant>`, `--untrust`. | `--accept-flake-config` (one run only) |
+| `jdix doctor` | Sandbox (Bubblewrap or Seatbelt), store health, prefix length, caches and the `nix` symlink. | none |
+| `jdix nix <args...>` | The shim, without a symlink. | all |
+
+Selection, substitution, building and environment capture are the shim commands' (see
+[Nix shim commands](#nix-shim-commands)). Where the native verb differs, it differs only
+in what it prints and in the `result` link. `mise nix <verb>` takes the same verbs.
+
+### Configuration
+
+jdix reads, later wins:
+
+1. `nix.conf`, for `substituters`, `extra-substituters`, `trusted-public-keys` and
+   `extra-trusted-public-keys` only, from the files the shim reads (see [nix.conf](#nixconf));
+2. `$XDG_CONFIG_HOME/jdix/config.toml` (default `~/.config/jdix/config.toml`);
+3. `jdix.toml` in the project root;
+4. command-line flags.
+
+```toml
+substituters = ["https://cache.nixos.org"]
+trusted-public-keys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
+offline = false
+```
+
+A project's `jdix.toml` can add substituters only through a `nix-config` grant, exactly
+as a flake's `nixConfig` can: a checkout must not trust a cache on its own.
+
+### Trust
+
+`jdix trust` and every prompt use the grant store of jdx/jdix#479, Part 3. The kinds
+that matter to jdix are `project`, `hook` (pinned to the `shellHook` SHA-256) and
+`nix-config` (the exact substituter URLs and keys). In a terminal the first command that
+needs a grant shows the artifact and asks once; `y` records the grant. Without a
+terminal the command fails and prints the exact `jdix trust --allow <grant> <path>`
+command. Grants made by `mise trust` count for jdix and the other way round.
+
+### Sandboxing
+
+`--deny-net`, `--deny-write` and `--deny-all` restrict the command jdix starts for `dev`,
+`x` and `run`, with mise's meanings: no network; no writes except temporary and device
+paths; and no reads, writes, network or inherited environment. Builds and dev-shell
+capture are always sandboxed, whatever the flags. Without a working sandbox
+(`jdix doctor` says why) a `--deny-*` flag fails instead of running unrestricted.
+
+## Nix shim
+
+The shim reproduces upstream's flags, messages and exit codes. [Store and paths](#store-and-paths)
+and [Flake references](#flake-references) apply to both faces.
 
 ### Global flags
 
@@ -192,7 +306,7 @@ only identify something stay logical:
 | `drvPath`, `«derivation ...»`, `.drv` names in messages, `flake.lock`, `flake metadata` `path` | logical `/nix/store` path |
 | `PATH` and every variable from `print-dev-env` and `develop` | realised host paths, rewritten from the logical paths |
 
-With the opt-in real `/nix/store` (mise-pkg PR #463, `mise_pkg_store::system`), the
+With the opt-in real `/nix/store` (jdx/jdix#463, `mise_pkg_store::system`), the
 realised path is the logical path and jdix's output matches upstream byte for byte.
 jdix never writes into a `/nix/store` that belongs to an existing Nix installation: it
 uses `/nix/store` only when `mise_pkg_store::system::status()` reports a healthy store
@@ -227,20 +341,11 @@ error: flake 'git+file:///work/fx' does not provide attribute 'packages.x86_64-l
 
 The flake URL in that message is the resolved URL, not what the user typed.
 
-## Commands
+## Nix shim commands
 
-Each section gives the flags, the output contract and the mise-pkg mapping. "Gap" marks
-something that has to be written before the command works end to end.
-
-### `--version`
-
-- `jdix --version` prints `jdix <version> (Nix 2.36 compatible)` and exits 0
-  (jdx, 2026-12-19).
-- Invoked as `nix`, `--version` prints exactly `nix (Nix) 2.36.1` and exits 0. Tools
-  match that line with a regular expression or compare the third field as a version, so
-  a suffix such as `+jdix` would break some of them. The number is the upstream release
-  whose behavior jdix's tests pin, not jdix's own version. It changes only when the
-  differential suite moves to a new release. Both lines come from one constant.
+Each section gives the shim's flags, its output contract and the mise-pkg mapping. The
+usage lines say `jdix`, but the shim runs as `nix` or `jdix nix`. "Gap" marks something
+that has to be written before the command works end to end.
 
 ### `build`
 
@@ -423,17 +528,18 @@ jdix develop [installable] [-c|--command cmd args...] [-i|--ignore-environment] 
 ```
 
 - Same selection and environment as `print-dev-env`.
-- With `-c`, jdix writes the `print-dev-env` script to a temporary file and runs
-  `bash --noprofile --norc -c 'source "$0"; rm -f -- "$0"; exec "$@"' <tmp> cmd args...`
-  on the
-  host with the caller's environment. The shell hook runs, as upstream: the recorded
+- With `-c`, jdix writes the `print-dev-env` script to a temporary file whose first line
+  removes the file, and runs
+  `bash --noprofile --norc -c 'jdix_command=("$@"); source "$0"; exec "${jdix_command[@]}"' <tmp> cmd args...`
+  on the host with the caller's environment. The command is saved before the script is
+  sourced, so a hook that runs `set --` cannot replace it. The shell hook runs, as upstream: the recorded
   run printed `hook-ran` and saw `HOOKED=1`.
 - Exit: the command's status. Upstream runs the command with Bash's `exec`, so a missing
   command prints Bash's `<script>: line <n>: exec: does-not-exist: not found` and exits
   127. jdix prints `bash: line 1: exec: does-not-exist: not found` and exits 127.
   The line text differs and the status matches.
-- Without `-c`, jdix starts an interactive `bash --rcfile <tmp>`. The rcfile sources the
-  environment, runs the hook and sets `PS1` from `bash-prompt`, `bash-prompt-prefix` and
+- Without `-c`, jdix starts an interactive `bash --rcfile <tmp>`. The rcfile removes
+  itself, sources the environment, runs the hook and sets `PS1` from `bash-prompt`, `bash-prompt-prefix` and
   `bash-prompt-suffix` when set.
 - Upstream with stdin from a pipe (`echo '...' | nix develop`) ran the piped commands
   in a shell where the hook had **not** run and `FOO` was empty. jdix does the same:
@@ -760,7 +866,8 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
 | `connect-timeout`, `stalled-download-timeout` | HTTP timeouts. |
-| `netrc-file`, `access-tokens` | Read only to authenticate requests to the matching host. Never logged, never written to a lock or to jdix's cache. |
+| `access-tokens` | `host=token` pairs. `mise-pkg-flake` adds `Authorization: Bearer <token>` to an HTTPS request only when the request URL's host equals the pair's host exactly, port included when the pair names one. Never sent to another host, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14. |
+| `netrc-file` | Not read in phase 1. A private source fails with the server's status. Gap 14. |
 
 Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` at
 `-v` and above, so a shared `nix.conf` does not spam every command.
@@ -768,7 +875,7 @@ Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` 
 Single-user note: upstream ignores substituters that are not in `trusted-substituters`
 for a client that is not a trusted user of a multi-user daemon. jdix has no daemon. The
 store is the user's own, so the user's configuration is applied as written. With the
-shared real `/nix/store` (PR #463), only the system `nix.conf` is read for substituters
+shared real `/nix/store` (jdx/jdix#463), only the system `nix.conf` is read for substituters
 and keys, because a shared store needs the trust of every user of it.
 
 Gaps:
@@ -791,11 +898,16 @@ Pass '--accept-flake-config' to trust it
 
 The second line has no `warning:` prefix. In the same run, `bash-prompt` produced no
 warning, so upstream applies prompt settings without asking. Bash expands parameters,
-commands and arithmetic in `PS1`, so a prompt value can run code as the user. jdix
-applies `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix` without asking only
-when the value has no `$` and no backquote outside the prompt escapes `\$` and `\\`,
-which Bash quotes itself. Any other prompt value needs the same decision as a cache
-setting.
+commands and arithmetic in `PS1`, so a prompt value can run code as the user. Bash also
+decodes prompt escapes before it expands, so `\044` becomes `$` and `\140` a
+backquote. jdix applies `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix`
+without asking only when the value has no `$`, no backquote, and no backslash except
+in an escape that yields fixed or Bash-quoted text: `\$`, `\\`, `\[`, `\]`, `\a`,
+`\e`, `\n`, `\r`, `\h`, `\H`, `\u`, `\w`, `\W`, `\s`, `\v`, `\V`, `\j`, `\l`,
+`\t`, `\T`, `\@`, `\A`, `\d`, `\!` and `\#`. Octal escapes and `\D{...}` make the
+value need a decision. A prompt value that needs one is applied only with
+`--accept-flake-config` for that run: the `nix-config` grant pins caches and keys, not
+prompts.
 
 jdix's decision, in order:
 
@@ -803,14 +915,19 @@ jdix's decision, in order:
   `--option accept-flake-config false`: ignore, with upstream's warning. A remembered
   answer or a prompt cannot override it.
 - `--accept-flake-config` or `accept-flake-config = true`: apply.
-- A remembered `always` answer for this setting and value: apply.
-- Otherwise, when stdin and stderr are both terminals: ask once per setting and value,
-  `allow flake setting '<name>' = '<value>'? [y/N/always]`. The prompt was not recorded
-  (the recordings had no terminal), so the wording is jdix's own. An `always` answer
-  is stored in `$XDG_DATA_HOME/jdix/trusted-settings.json` (`~/.local/share/jdix` when
-  `XDG_DATA_HOME` is unset), keyed by setting and
-  value. That is jdix's own file; jdix never reads or writes Nix's.
+- A `nix-config` grant for the project that covers every substituter and key the flake
+  asks for: apply them. The grant lives in the store that mise shares (jdx/jdix#479,
+  Part 3), so a grant made by `mise trust` or `jdix trust` counts here.
+- Otherwise, when stdin and stderr are both terminals: show each URL and key and ask
+  once. `y` records a `nix-config` grant pinned to exactly that set and applies it. `n`
+  ignores the settings for this run and records nothing. The prompt was not recorded
+  (the recordings had no terminal), so the wording is jdix's own. jdix never reads or
+  writes Nix's `trusted-settings.json`.
 - Otherwise: warn as upstream and ignore.
+
+`--accept-flake-config` applies the settings for this run only and records nothing, as
+upstream. The native CLI has no such flag: `jdix trust --allow nix-config=sha256:<digest>`
+records the grant instead.
 
 Only `substituters`, `extra-substituters`, `trusted-public-keys`,
 `extra-trusted-public-keys` and the three prompt settings can be applied. Others warn
@@ -824,8 +941,13 @@ authorized, and a key scoped to one command cannot undo an object it admitted.
 
 Gap: `mise_pkg_nix_eval` accepts only a fixed set of `nixConfig` names and fails the
 evaluation on any other ("unsupported"). Phase 1 adds the settings above, as literals
-only, to that set. jdix reads their values from the literal `nixConfig` attribute set.
-Settings that could change evaluation still fail it.
+only, and settings that cannot change evaluation (`warn-dirty`, `max-jobs`, `cores`,
+`keep-going`, `keep-outputs`, `keep-derivations`, timeouts, `fallback`, `log-lines` and
+the like) with a literal string, integer or boolean value. Those reach jdix's
+`ignores the flake configuration setting` warning without being evaluated. Settings that
+could change evaluation (`pure-eval`, `allow-import-from-derivation = true`,
+`allow-unsafe-native-code-during-evaluation` and any name not on the list) still fail
+it.
 
 ## direnv `use flake`
 
@@ -884,6 +1006,9 @@ documented unsupported case.
   first publishes the synthetic packages to a signed `file://` cache that the jdix side
   trusts. It compares stdout, stderr and exit status, rewriting only jdix's private
   store paths, and fails on any difference that `expected.txt` does not explain.
+- **Native CLI.** The same CI fixtures run every native verb, with `--json` output
+  checked against fixed values, and `jdix trust` against a temporary `JDIX_TRUST_DIR`.
+  The native face has no upstream to compare with.
 - **direnv demo.** A clean container or user with no Nix, `jdix` on `PATH` as `nix`, a
   nixpkgs `mkShell` flake and an `.envrc` with `use flake`. `direnv exec . hello` must
   run the dev shell's `hello`.
@@ -929,6 +1054,9 @@ Measured with the differential suite and the recorded cases. Each one is listed 
 | 11 | `deriver`, `signatures` and `registrationTime` in store metadata | `mise-pkg-store` | path-info |
 | 12 | Upstream's flake fingerprint | none | flake metadata (unsupported) |
 | 13 | Global flake registry | none, by design | registry refs other than `nixpkgs` |
+| 14 | `access-tokens` scoped per host; `netrc-file` | `mise-pkg-flake` | private sources |
+| 15 | Shared trust and grant store | `mise-pkg-trust` (jdx/jdix#479) | `trust`, `dev`, nixConfig |
+| 16 | `--deny-*` sandbox for host commands | `mise-pkg-nix-build` sandbox | `dev`, `x`, `run` |
 
 ## Decisions
 
@@ -942,3 +1070,10 @@ jdx answered the design's open questions on 2026-12-19:
    and mise moves onto it later (see [Crate layout](#crate-layout)).
 3. **`--version`.** As `nix`, exactly `nix (Nix) 2.36.1`. As `jdix`,
    `jdix <version> (Nix 2.36 compatible)`. The compatible version is one constant.
+4. **Two faces.** One binary: the native CLI as `jdix`, and the strict Nix 2.36 shim as
+   `nix` or `jdix nix`. The native verbs are flat and shared with `mise nix <verb>`;
+   there is no `jdix shell`; `build` makes no link without `-o`; sandboxing uses
+   `--deny-net`, `--deny-write` and `--deny-all`; configuration is `jdix.toml` and
+   `$XDG_CONFIG_HOME/jdix/config.toml`, plus `nix.conf`'s caches and keys.
+5. **Trust.** One grant store with `mise trust` (jdx/jdix#479, Part 3) replaces
+   jdix's `trusted-settings.json` and the per-invocation approval flags.
