@@ -313,7 +313,7 @@ impl Observation<'_> {
         // check refuses as damage, so the next repair moves it.
         // Give the owner write access so the tree can move to another
         // parent. Needs no read access, so a root at mode 000 is reached.
-        store::set_directory_mode(&self.activity.0, name.as_ref(), Mode::RWXU)?;
+        store::set_directory_mode(self.activity.file(), name.as_ref(), Mode::RWXU)?;
         // A reinstall is a new tree. Restart its grace, as a new root would,
         // rather than let it inherit the age of the one moved aside.
         super::history::invalidate(&registry, object)?;
@@ -329,7 +329,7 @@ impl Observation<'_> {
                     .map_err(io::Error::from)
             })?;
         sync_directory(&held)?;
-        sync_directory(&self.activity.0)?;
+        sync_directory(self.activity.file())?;
         Ok(true)
     }
 }
