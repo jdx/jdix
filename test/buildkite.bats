@@ -86,3 +86,73 @@ with patch("subprocess.Popen") as start, patch("os.killpg") as kill:
     kill.assert_not_called()
 PYTHON
 }
+
+# Build a throwaway git repo with a local `origin` remote and a PR branch.
+make_pr_repo() {
+  local base="$BATS_TEST_TMPDIR/pr-test"
+  mkdir -p "$base/origin.git" "$base/work"
+  git -c init.templateDir= init --bare --quiet --initial-branch=main "$base/origin.git"
+  git -c init.templateDir= init --quiet --initial-branch=main "$base/work"
+  git -C "$base/work" config user.name Fixture
+  git -C "$base/work" config user.email fixture@example.com
+  git -C "$base/work" config core.hooksPath /dev/null
+  git -C "$base/work" remote add origin "$base/origin.git"
+  mkdir -p "$base/work/.buildkite" "$base/work/docs" "$base/work/src"
+  cp "$BATS_TEST_DIRNAME/../.buildkite/run.sh" "$base/work/.buildkite/run.sh"
+  cat > "$base/work/.buildkite/bootstrap.sh" <<'SH'
+echo "REACHED_BOOTSTRAP"
+exit 99
+SH
+  printf '# root\n' > "$base/work/README.md"
+  printf '# doc\n' > "$base/work/docs/guide.md"
+  printf '// lib\n' > "$base/work/src/lib.rs"
+  git -C "$base/work" add .
+  git -C "$base/work" commit --quiet --no-gpg-sign -m initial
+  git -C "$base/work" push --quiet origin main
+  git -C "$base/work" switch --quiet -c pr-branch
+  echo "$base/work"
+}
+
+@test "docs-only PR skips test and catalog jobs before restoring caches" {
+  work=$(make_pr_repo)
+  printf 'updated\n' >> "$work/docs/guide.md"
+  git -C "$work" commit --quiet --no-gpg-sign -am 'docs: update guide'
+  cd "$work"
+
+  for task in test test:cargo catalog:check; do
+    run -0 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
+      bash .buildkite/run.sh "$task"
+    [[ $output == *"Skipping $task on docs-only pull request"* ]]
+    [[ $output != *REACHED_BOOTSTRAP* ]]
+  done
+
+  # Non-PR builds never skip, even for a docs-only commit.
+  run -99 env BUILDKITE_PULL_REQUEST=false bash .buildkite/run.sh test
+  [[ $output == *REACHED_BOOTSTRAP* ]]
+}
+
+@test "root README PR skips catalog:check but still runs test jobs for doc-tests" {
+  work=$(make_pr_repo)
+  printf 'updated\n' >> "$work/README.md"
+  git -C "$work" commit --quiet --no-gpg-sign -am 'docs: update README'
+  cd "$work"
+
+  run -0 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
+    bash .buildkite/run.sh catalog:check
+  [[ $output == *"Skipping catalog:check on docs-only pull request"* ]]
+
+  run -99 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
+    bash .buildkite/run.sh test
+  [[ $output == *REACHED_BOOTSTRAP* ]]
+}
+
+@test "code PR does not skip test or catalog jobs" {
+  work=$(make_pr_repo)
+  printf '// change\n' >> "$work/src/lib.rs"
+  git -C "$work" commit --quiet --no-gpg-sign -am 'feat: change lib'
+  cd "$work"
+
+  run -99 env BUILDKITE_PULL_REQUEST=42 BUILDKITE_PULL_REQUEST_BASE_BRANCH=main \
+    bash .buildkite/run.sh catalog:check
+  [[ $output == *REACHED_BOOTSTRAP* ]]
+}

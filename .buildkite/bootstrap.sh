@@ -71,12 +71,12 @@ case $(uname -sm) in
     mise_checksum=05e5e54d05d5babc491f7eae3173a55d73a17101c0391d0d9102b09578db1119
     rust_target=x86_64-unknown-linux-gnu
     rustup_checksum=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
-    # arbitre uses shellcheck for workflow scripts. Native tests need
-    # pkg-config and a C toolchain. Install only what the image lacks.
+    # arbitre uses shellcheck for workflow scripts (lint only). Native tests
+    # need pkg-config and a C toolchain. Install only what the image lacks.
     packages=()
     missing cc && packages+=(build-essential)
     missing pkg-config && packages+=(pkg-config)
-    missing shellcheck && packages+=(shellcheck)
+    [[ ${task:-lint} == lint ]] && missing shellcheck && packages+=(shellcheck)
     if ((${#packages[@]})); then
       apt-get update -qq
       apt-get install -y --no-install-recommends "${packages[@]}"
@@ -138,7 +138,12 @@ install_stable() {
   rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
 }
 
-if ! rustup_verified; then
+prev_rustc=
+if rustup_verified; then
+  if "$rustup_bin/rustfmt" --version >/dev/null 2>&1 && "$rustup_bin/cargo-clippy" --version >/dev/null 2>&1; then
+    prev_rustc=$("$rustup_bin/rustc" -vV 2>/dev/null | sed -n 's/^commit-hash: //p' || true)
+  fi
+else
   [[ -e $rustup_bin/rustup ]] && echo "Cached rustup failed verification; reinstalling"
   install_rustup
 fi
@@ -147,6 +152,7 @@ export PATH="$rustup_bin:$PATH"
 # entry cannot fail every later build.
 if ! install_stable; then
   echo "Reinstalling Rust without the cached toolchain"
+  prev_rustc=
   install_rustup
   install_stable
 fi
@@ -157,11 +163,30 @@ for cmd in cargo rustc rustfmt cargo-clippy; do
     exit 1
   fi
 done
+CI_RUSTC_COMMIT=$(rustc -vV | sed -n 's/^commit-hash: //p')
+export CI_RUSTC_COMMIT
+if [[ -n $prev_rustc && $prev_rustc == "$CI_RUSTC_COMMIT" ]]; then
+  CI_RUSTUP_CHANGED=0
+else
+  CI_RUSTUP_CHANGED=1
+fi
+export CI_RUSTUP_CHANGED
 
-download "https://github.com/jdx/mise/releases/download/v$mise_version/mise-v$mise_version-$mise_platform.tar.gz" \
-  "$tmp/mise.tar.gz" "$mise_checksum"
+# Reuse the cached mise release tarball when it still matches the pinned
+# checksum, avoiding a GitHub download in every job.
+mise_cache_dir="$MISE_DATA_DIR/ci-mise"
+mise_tar="$mise_cache_dir/mise-v$mise_version-$mise_platform.tar.gz"
+if [[ -f $mise_tar && ! -L $mise_tar && $(sha256 "$mise_tar") == "$mise_checksum" ]]; then
+  echo "Using cached mise v$mise_version"
+else
+  download "https://github.com/jdx/mise/releases/download/v$mise_version/mise-v$mise_version-$mise_platform.tar.gz" \
+    "$tmp/mise.tar.gz" "$mise_checksum"
+  mkdir -p "$mise_cache_dir"
+  rm -f "$mise_cache_dir"/mise-v*.tar.gz
+  cp "$tmp/mise.tar.gz" "$mise_tar"
+fi
 mkdir -p "$ci_dir/bin"
-tar -xzf "$tmp/mise.tar.gz" -C "$tmp" mise/bin/mise
+tar -xzf "$mise_tar" -C "$tmp" mise/bin/mise
 mv "$tmp/mise/bin/mise" "$ci_dir/bin/mise"
 export PATH="$ci_dir/bin:$PATH"
 
