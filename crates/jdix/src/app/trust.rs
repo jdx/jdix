@@ -517,8 +517,14 @@ fn current_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Vec<NixCon
         )?;
         sets.extend(flake_caches(&nix_config::read(&flake))?);
     }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
     for dir in within() {
         for rel in super::settings::PROJECT_FILENAMES.iter().rev() {
+            if super::settings::is_home_dotconfig_entry(dir, rel, home.as_deref()) {
+                continue;
+            }
             let file = dir.join(rel);
             if !file.is_file() {
                 continue;

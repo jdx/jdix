@@ -297,16 +297,40 @@ pub fn xdg_config_files(env_var: impl Fn(&str) -> Option<String>) -> Vec<(PathBu
     deduped
 }
 
+/// Returns true when `dir.join(rel)` would read `$HOME/.config/jdix*.toml` via
+/// the `.config/` lookup on `$HOME` itself. `$HOME/.config` is the XDG config
+/// directory rather than a project `.config/` subdirectory, so walking up to
+/// `$HOME` from another project must not treat `$HOME/.config/jdix.toml` as a
+/// project file, while a project rooted inside `$HOME/.config` still loads its
+/// own direct `jdix.toml` / `jdix.local.toml`.
+pub(crate) fn is_home_dotconfig_entry(dir: &Path, rel: &str, home: Option<&Path>) -> bool {
+    if !rel.starts_with(".config/") {
+        return false;
+    }
+    let Some(home) = home else {
+        return false;
+    };
+    if dir == home {
+        return true;
+    }
+    match (std::fs::canonicalize(dir), std::fs::canonicalize(home)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Discover project configuration files from `start_dir` upward, returned in
 /// ascending precedence (farthest directory first, and within each directory
 /// `.config/jdix.toml` < `.config/jdix.local.toml` < `jdix.toml` < `jdix.local.toml`).
 ///
 /// Optionally stops at `ceiling` (inclusive) when `Some`. Any path matching an
-/// XDG global/system config file is excluded.
+/// XDG global/system config file is excluded, and `$HOME`'s `.config/` lookup is
+/// skipped unless `start_dir` itself is inside `$HOME/.config`.
 pub fn discover_project_files(
     start_dir: &Path,
     ceiling: Option<&Path>,
     excluded: &[PathBuf],
+    home: Option<&Path>,
 ) -> Vec<(PathBuf, PathBuf)> {
     let mut dirs: Vec<&Path> = start_dir
         .ancestors()
@@ -318,6 +342,9 @@ pub fn discover_project_files(
     let mut files = Vec::new();
     for dir in dirs {
         for rel in PROJECT_FILENAMES {
+            if is_home_dotconfig_entry(dir, rel, home) {
+                continue;
+            }
             let candidate = dir.join(rel);
             if excluded.iter().any(|ex| ex == &candidate) {
                 continue;
@@ -344,12 +371,16 @@ pub fn load_native(cli_layer: &CliLayer) -> Result<NativeResolution> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
-    let mut excluded: Vec<PathBuf> = xdg.iter().map(|(p, _)| p.clone()).collect();
-    if let Some(home) = &home {
-        excluded.push(home.join(".config/jdix.toml"));
-        excluded.push(home.join(".config/jdix.local.toml"));
-    }
-    resolve_native_with_excluded(&cwd, cli_layer, &env_layer, &xdg, &nix, &excluded)
+    let excluded: Vec<PathBuf> = xdg.iter().map(|(p, _)| p.clone()).collect();
+    resolve_native_with_excluded(
+        &cwd,
+        cli_layer,
+        &env_layer,
+        &xdg,
+        &nix,
+        &excluded,
+        home.as_deref(),
+    )
 }
 
 /// Pure, injectable native resolution entry point used by unit tests.
@@ -362,7 +393,9 @@ pub fn resolve_native(
     nix_caches: &config::NixCaches,
 ) -> Result<NativeResolution> {
     let excluded: Vec<PathBuf> = xdg_files.iter().map(|(p, _)| p.clone()).collect();
-    resolve_native_with_excluded(cwd, cli_layer, env_layer, xdg_files, nix_caches, &excluded)
+    resolve_native_with_excluded(
+        cwd, cli_layer, env_layer, xdg_files, nix_caches, &excluded, None,
+    )
 }
 
 fn resolve_native_with_excluded(
@@ -372,9 +405,10 @@ fn resolve_native_with_excluded(
     xdg_files: &[(PathBuf, FileScope)],
     nix_caches: &config::NixCaches,
     excluded: &[PathBuf],
+    home: Option<&Path>,
 ) -> Result<NativeResolution> {
     let nix_layer = NixConfLayer::from_nix(nix_caches);
-    let project_paths = discover_project_files(cwd, None, excluded);
+    let project_paths = discover_project_files(cwd, None, excluded, home);
 
     // Build file layers in descending precedence (highest first) for `Layers`.
     let project_layers: Vec<(PathBuf, PathBuf, FileLayer)> = project_paths
@@ -981,5 +1015,26 @@ mod tests {
             res.project_caches[0].substituters,
             vec!["https://untrusted-project.example"]
         );
+    }
+
+    #[test]
+    fn home_dotconfig_skipped_for_other_projects_but_loaded_for_dotconfig_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let dotconfig = home.join(".config");
+        let project = home.join("project");
+        std::fs::create_dir_all(&dotconfig).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let home_dotconfig_file = dotconfig.join("jdix.toml");
+        std::fs::write(&home_dotconfig_file, "jobs = 7\n").unwrap();
+
+        let from_project = discover_project_files(&project, Some(&home), &[], Some(&home));
+        assert!(
+            from_project.is_empty(),
+            "unrelated project under $HOME must not load $HOME/.config/jdix.toml: {from_project:?}"
+        );
+
+        let from_dotconfig = discover_project_files(&dotconfig, Some(&home), &[], Some(&home));
+        assert_eq!(from_dotconfig, vec![(dotconfig, home_dotconfig_file)]);
     }
 }
