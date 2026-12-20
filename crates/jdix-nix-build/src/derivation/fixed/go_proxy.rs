@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     jdix_store::source::{TarballLimits, nar_from_files},
-    std::io::{self, Cursor, Read},
+    std::io::{self, BufReader, Read, Seek, SeekFrom},
     zip::{
         CompressionMethod, ZipArchive,
         read::{ArchiveOffset, Config},
@@ -136,14 +136,12 @@ impl GoModule {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn nar(&self, archive: impl Read) -> io::Result<Vec<u8>> {
         let limits = TarballLimits::default();
-        let mut zip = Vec::new();
-        archive
-            .take(limits.nar_bytes as u64 + 1)
-            .read_to_end(&mut zip)?;
-        if zip.len() > limits.nar_bytes {
+        let mut zip = tempfile::tempfile()?;
+        let copied = io::copy(&mut archive.take(limits.nar_bytes as u64 + 1), &mut zip)?;
+        if copied > limits.nar_bytes as u64 {
             return Err(invalid("Go module ZIP exceeds size limit"));
         }
-        let mut archive = open_zip(&zip, limits)?;
+        let mut archive = open_zip(BufReader::new(zip), limits)?;
         let prefix = format!("{}@{}/", self.path, self.version);
         let mut files = Vec::new();
         let mut remaining = limits.nar_bytes;
@@ -209,15 +207,15 @@ impl GoModule {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_zip(bytes: &[u8], limits: TarballLimits) -> io::Result<ZipArchive<Cursor<&[u8]>>> {
-    let (entries, directory_start) = zip_directory(bytes, limits.entries)?;
+fn open_zip<R: Read + Seek>(mut reader: R, limits: TarballLimits) -> io::Result<ZipArchive<R>> {
+    let (entries, directory_start) = zip_directory(&mut reader, limits.entries)?;
     let mut archive = ZipArchive::with_config(
         Config {
             archive_offset: ArchiveOffset::Known(0),
         },
-        Cursor::new(bytes),
+        reader,
     )?;
-    if archive.len() != entries || archive.central_directory_start() != directory_start as u64 {
+    if archive.len() != entries || archive.central_directory_start() != directory_start {
         return Err(invalid("inconsistent Go module ZIP directory"));
     }
     archive.validate_header_consistency()?;
@@ -227,31 +225,48 @@ fn open_zip(bytes: &[u8], limits: TarballLimits) -> io::Result<ZipArchive<Cursor
 // Go proxy module archives use the ordinary end-of-central-directory
 // record. Bound the entry count before the ZIP reader allocates its index.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn zip_directory(bytes: &[u8], max_entries: usize) -> io::Result<(usize, usize)> {
-    let footer = bytes
-        .len()
+fn zip_directory(mut reader: impl Read + Seek, max_entries: usize) -> io::Result<(usize, u64)> {
+    let len = reader.seek(SeekFrom::End(0))?;
+    let footer = len
         .checked_sub(22)
         .ok_or_else(|| invalid("incomplete Go module ZIP"))?;
-    let end = &bytes[footer..];
+    reader.seek(SeekFrom::Start(footer))?;
+    let mut end = [0u8; 22];
+    reader.read_exact(&mut end)?;
     let word = |at| u16::from_le_bytes([end[at], end[at + 1]]);
-    let long = |at| u32::from_le_bytes([end[at], end[at + 1], end[at + 2], end[at + 3]]) as usize;
+    let long = |at| {
+        u64::from(u32::from_le_bytes([
+            end[at],
+            end[at + 1],
+            end[at + 2],
+            end[at + 3],
+        ]))
+    };
     let entries = usize::from(word(10));
     let size = long(12);
     let start = long(16);
+    let zip64 = match footer.checked_sub(20) {
+        Some(at) => {
+            reader.seek(SeekFrom::Start(at))?;
+            let mut locator = [0u8; 4];
+            reader.read_exact(&mut locator)?;
+            locator == *b"PK\x06\x07"
+        }
+        None => false,
+    };
     if !end.starts_with(b"PK\x05\x06")
         || end[4..8] != [0; 4]
         || word(8) != word(10)
         || word(20) != 0
         || entries == usize::from(u16::MAX)
         || entries > max_entries
-        || entries > size / 46
+        || entries as u64 > size / 46
         || start.checked_add(size) != Some(footer)
-        || footer
-            .checked_sub(20)
-            .is_some_and(|at| bytes[at..].starts_with(b"PK\x06\x07"))
+        || zip64
     {
         return Err(invalid("unsupported Go module ZIP directory"));
     }
+    reader.seek(SeekFrom::Start(0))?;
     Ok((entries, start))
 }
 
