@@ -508,6 +508,156 @@ fn concurrent_resolve_reports_earlier_metadata_error_before_later_budget_exhaust
 }
 
 #[test]
+fn concurrent_resolve_single_worker_stops_on_parse_error() {
+    let mut fixture = build_synthetic_fixture(12, 71, "stop-seq-1");
+    let bad_path = &fixture.order[2];
+    let bad_key = format!(
+        "{}.narinfo",
+        &bad_path["/nix/store/".len().."/nix/store/".len() + 32]
+    );
+    let corrupted = fixture
+        .narinfos
+        .get(&bad_key)
+        .unwrap()
+        .replace("NarSize: 1026", "NarSize: 9999");
+    fixture.narinfos.insert(bad_key, corrupted);
+
+    let fetched = AtomicUsize::new(0);
+    let err = fixture
+        .client
+        .resolve_concurrent(&fixture.root, 1, |key| {
+            fetched.fetch_add(1, Ordering::SeqCst);
+            fixture
+                .narinfos
+                .get(key)
+                .map(|t| io::Cursor::new(t.clone()))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, Error::Metadata { path, reason } if path == bad_path && reason.contains("signature")),
+        "expected Metadata signature error for {bad_path}, got {err:?}"
+    );
+    // Root (0), order[1], and bad order[2] only.
+    assert_eq!(fetched.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn concurrent_resolve_stops_later_fetches_after_parse_error() {
+    let mut fixture = build_synthetic_fixture(25, 72, "stop-con-1");
+    let bad_path = &fixture.order[1];
+    let bad_key = format!(
+        "{}.narinfo",
+        &bad_path["/nix/store/".len().."/nix/store/".len() + 32]
+    );
+    let corrupted = fixture
+        .narinfos
+        .get(&bad_key)
+        .unwrap()
+        .replace("NarSize: 1025", "NarSize: 9999");
+    fixture.narinfos.insert(bad_key.clone(), corrupted);
+
+    let max_in_flight = 4;
+    let fetched = AtomicUsize::new(0);
+    let err = fixture
+        .client
+        .resolve_concurrent(&fixture.root, max_in_flight, |key| {
+            fetched.fetch_add(1, Ordering::SeqCst);
+            let is_root =
+                key.starts_with(&fixture.order[0]["/nix/store/".len().."/nix/store/".len() + 32]);
+            if !is_root && key != bad_key {
+                thread::sleep(Duration::from_millis(25));
+            }
+            fixture
+                .narinfos
+                .get(key)
+                .map(|t| io::Cursor::new(t.clone()))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, Error::Metadata { path, reason } if path == bad_path && reason.contains("signature")),
+        "expected Metadata signature error for {bad_path}, got {err:?}"
+    );
+    // Only root (1) + the initial window of at most `max_in_flight` frontier items.
+    let count = fetched.load(Ordering::SeqCst);
+    assert!(
+        count <= 1 + max_in_flight,
+        "expected at most {} fetches, got {count}",
+        1 + max_in_flight
+    );
+}
+
+#[test]
+fn concurrent_resolve_stops_fetching_when_metadata_budget_exceeded() {
+    const MAX_INFO: usize = 64 * 1024;
+    let key_name = "budget-stop-1";
+    let key = SigningKey::from_bytes(&[73; 32]);
+    let pub_b64 = encode_base64(key.verifying_key().as_bytes());
+    let client = Client::new(&format!("{key_name}:{pub_b64}")).expect("valid client key");
+
+    // 300 * 64 KiB ~= 18.75 MiB, well over the 16 MiB MAX_METADATA_SIZE budget.
+    let count = 300usize;
+    let level1_paths: Vec<String> = (1..=count)
+        .map(|i| format!("/nix/store/{}-wide-{i}", synthetic_hash(i + 1)))
+        .collect();
+    let root = format!("/nix/store/{}-root", synthetic_hash(1));
+
+    let pad_to_len = |mut text: String, target: usize| {
+        let prefix = "X-Pad: ";
+        assert!(text.len() + prefix.len() < target);
+        text.push_str(prefix);
+        text.extend(std::iter::repeat_n('a', target - text.len() - 1));
+        text.push('\n');
+        assert_eq!(text.len(), target);
+        text
+    };
+
+    let mut narinfos = HashMap::new();
+    narinfos.insert(
+        format!(
+            "{}.narinfo",
+            &root["/nix/store/".len().."/nix/store/".len() + 32]
+        ),
+        make_signed_narinfo(&key, key_name, &root, &level1_paths, 1024),
+    );
+    for path in &level1_paths {
+        narinfos.insert(
+            format!(
+                "{}.narinfo",
+                &path["/nix/store/".len().."/nix/store/".len() + 32]
+            ),
+            pad_to_len(
+                make_signed_narinfo(&key, key_name, path, &[], 1024),
+                MAX_INFO,
+            ),
+        );
+    }
+
+    let max_in_flight = 4;
+    let fetched = AtomicUsize::new(0);
+    let err = client
+        .resolve_concurrent(&root, max_in_flight, |k| {
+            fetched.fetch_add(1, Ordering::SeqCst);
+            narinfos
+                .get(k)
+                .map(|t| io::Cursor::new(t.clone()))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+
+    assert!(matches!(err, Error::Limit));
+    let total_fetched = fetched.load(Ordering::SeqCst);
+    assert!(
+        total_fetched < 1 + count,
+        "expected resolver to stop before fetching entire frontier ({}), got {total_fetched}",
+        1 + count
+    );
+}
+
+#[test]
 #[ignore = "synthetic RTT benchmark"]
 fn bench_concurrent_resolve_rtt() {
     let fixture = build_synthetic_fixture(40, 42, "bench-cache-1");

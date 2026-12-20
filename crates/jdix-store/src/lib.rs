@@ -44,10 +44,9 @@ pub use store::{
 };
 
 use ed25519_dalek::VerifyingKey;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, Read};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, mpsc};
 
 // Restrict both binary substitutions and source downloads to 64 MiB windows.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -365,110 +364,235 @@ fn fetch_narinfo_shared<R: Read>(
     }))
 }
 
+struct ClosureState {
+    objects: Vec<CachedObject>,
+    seen: HashSet<String>,
+    frontier: Vec<String>,
+    metadata_size: usize,
+    file_size: u64,
+    nar_size: u64,
+}
+
+fn process_narinfo<R>(
+    roots: &[&str],
+    caches: &[SharedCacheSource<'_, R>],
+    path: String,
+    outcome: NarinfoOutcome,
+    state: &mut ClosureState,
+) -> Result<bool, Error> {
+    let Some(fetched) = outcome? else {
+        return if roots == [path.as_str()] {
+            Ok(false)
+        } else {
+            let hash = metadata::path_hash(&path).ok_or(Error::InvalidPath)?;
+            Err(missing_narinfo(format!("{hash}.narinfo")))
+        };
+    };
+    let FetchedNarinfo { cache_index, text } = fetched;
+    state.metadata_size = state
+        .metadata_size
+        .checked_add(text.len())
+        .filter(|&total| total <= MAX_METADATA_SIZE)
+        .ok_or(Error::Limit)?;
+    let object = caches[cache_index]
+        .client
+        .parse(&path, &text)
+        .map_err(|reason| Error::Metadata { path, reason })?;
+    drop(text);
+    state.file_size += object.file_size;
+    state.nar_size += object.nar_size;
+    let limit = metadata::MAX_CLOSURE_SIZE;
+    if state.file_size > limit || state.nar_size > limit {
+        return Err(Error::Limit);
+    }
+    for reference in &object.references {
+        if state.seen.insert(reference.clone()) {
+            if state.seen.len() > MAX_PATHS {
+                return Err(Error::Limit);
+            }
+            state.frontier.push(reference.clone());
+        }
+    }
+    state.objects.push(CachedObject {
+        object,
+        cache_index,
+    });
+    Ok(true)
+}
+
+struct WindowState {
+    next: usize,
+    commit: usize,
+    first_err: usize,
+    stop: bool,
+}
+
 fn resolve_caches_concurrent<R: Read>(
     roots: &[&str],
     caches: &[SharedCacheSource<'_, R>],
     max_in_flight: usize,
 ) -> Result<Option<Vec<CachedObject>>, Error> {
     let max_in_flight = max_in_flight.clamp(1, MAX_CONCURRENCY);
-    let mut frontier = Vec::new();
-    let mut seen = HashSet::new();
+    let mut state = ClosureState {
+        objects: Vec::new(),
+        seen: HashSet::new(),
+        frontier: Vec::new(),
+        metadata_size: 0,
+        file_size: 0,
+        nar_size: 0,
+    };
     for &root in roots {
         metadata::path_hash(root).ok_or(Error::InvalidPath)?;
-        if seen.insert(root.to_owned()) {
-            if seen.len() > MAX_PATHS {
+        if state.seen.insert(root.to_owned()) {
+            if state.seen.len() > MAX_PATHS {
                 return Err(Error::Limit);
             }
-            frontier.push(root.to_owned());
+            state.frontier.push(root.to_owned());
         }
     }
-    let mut objects = Vec::new();
-    let mut metadata_size = 0usize;
-    let mut file_size = 0u64;
-    let mut nar_size = 0u64;
-    while !frontier.is_empty() {
-        let batch = std::mem::take(&mut frontier);
+    while !state.frontier.is_empty() {
+        let batch = std::mem::take(&mut state.frontier);
         let workers = batch.len().min(max_in_flight);
-        let slots: Vec<OnceLock<NarinfoOutcome>> =
-            (0..batch.len()).map(|_| OnceLock::new()).collect();
-        if workers == 1 {
-            for (idx, path) in batch.iter().enumerate() {
-                let outcome = fetch_narinfo_shared(path, caches);
-                let stop = !matches!(outcome, Ok(Some(_)));
-                let _ = slots[idx].set(outcome);
-                if stop {
-                    break;
+        if workers <= 1 {
+            for path in batch {
+                let outcome = fetch_narinfo_shared(&path, caches);
+                if !process_narinfo(roots, caches, path, outcome, &mut state)? {
+                    return Ok(None);
                 }
             }
-        } else {
-            let next = AtomicUsize::new(0);
-            let first_err = AtomicUsize::new(usize::MAX);
-            let work = || {
-                loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= batch.len() || idx >= first_err.load(Ordering::Relaxed) {
+            continue;
+        }
+
+        let batch_len = batch.len();
+        let (tx, rx) = mpsc::sync_channel::<(usize, NarinfoOutcome)>(workers);
+        let window = Mutex::new(WindowState {
+            next: 0,
+            commit: 0,
+            first_err: usize::MAX,
+            stop: false,
+        });
+        let cvar = Condvar::new();
+        let early_result = std::thread::scope(|scope| {
+            let mut helpers = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let batch = &batch;
+                let window = &window;
+                let cvar = &cvar;
+                let work = move || {
+                    loop {
+                        let idx = {
+                            let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if guard.stop
+                                    || guard.next >= batch_len
+                                    || guard.next >= guard.first_err
+                                {
+                                    return;
+                                }
+                                if guard.next < guard.commit + workers {
+                                    let idx = guard.next;
+                                    guard.next += 1;
+                                    break idx;
+                                }
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let outcome = fetch_narinfo_shared(&batch[idx], caches);
+                        if !matches!(outcome, Ok(Some(_))) {
+                            let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.first_err = guard.first_err.min(idx);
+                        }
+                        if tx.send((idx, outcome)).is_err() {
+                            return;
+                        }
+                    }
+                };
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, work) {
+                    helpers.push(handle);
+                }
+            }
+            drop(tx);
+
+            let mut early: Option<Result<Option<Vec<CachedObject>>, Error>> = None;
+            if helpers.is_empty() {
+                drop(rx);
+                for path in &batch {
+                    let outcome = fetch_narinfo_shared(path, caches);
+                    match process_narinfo(roots, caches, path.clone(), outcome, &mut state) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            early = Some(Ok(None));
+                            break;
+                        }
+                        Err(err) => {
+                            early = Some(Err(err));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let mut pending: BTreeMap<usize, NarinfoOutcome> = BTreeMap::new();
+                let mut commit = 0usize;
+                while commit < batch_len {
+                    let Ok((idx, outcome)) = rx.recv() else {
+                        break;
+                    };
+                    if idx < commit {
+                        continue;
+                    }
+                    pending.insert(idx, outcome);
+                    while let Some(outcome) = pending.remove(&commit) {
+                        match process_narinfo(
+                            roots,
+                            caches,
+                            batch[commit].clone(),
+                            outcome,
+                            &mut state,
+                        ) {
+                            Ok(true) => commit += 1,
+                            Ok(false) => {
+                                early = Some(Ok(None));
+                                break;
+                            }
+                            Err(err) => {
+                                early = Some(Err(err));
+                                break;
+                            }
+                        }
+                    }
+                    {
+                        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.commit = commit;
+                        if early.is_some() {
+                            guard.stop = true;
+                        }
+                    }
+                    cvar.notify_all();
+                    if early.is_some() {
                         break;
                     }
-                    let outcome = fetch_narinfo_shared(&batch[idx], caches);
-                    if !matches!(outcome, Ok(Some(_))) {
-                        first_err.fetch_min(idx, Ordering::Relaxed);
-                    }
-                    let _ = slots[idx].set(outcome);
                 }
-            };
-            std::thread::scope(|scope| {
-                let helpers: Vec<_> = (1..workers)
-                    .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
-                    .collect();
-                work();
-                for helper in helpers {
-                    helper
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                {
+                    let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.stop = true;
                 }
-            });
-        }
-        for (path, slot) in batch.into_iter().zip(slots) {
-            let outcome = slot
-                .into_inner()
-                .expect("every frontier entry before the first error was resolved");
-            let Some(fetched) = outcome? else {
-                return if roots == [path.as_str()] {
-                    Ok(None)
-                } else {
-                    let hash = metadata::path_hash(&path).ok_or(Error::InvalidPath)?;
-                    Err(missing_narinfo(format!("{hash}.narinfo")))
-                };
-            };
-            metadata_size = metadata_size
-                .checked_add(fetched.text.len())
-                .filter(|&total| total <= MAX_METADATA_SIZE)
-                .ok_or(Error::Limit)?;
-            let object = caches[fetched.cache_index]
-                .client
-                .parse(&path, &fetched.text)
-                .map_err(|reason| Error::Metadata { path, reason })?;
-            file_size += object.file_size;
-            nar_size += object.nar_size;
-            let limit = metadata::MAX_CLOSURE_SIZE;
-            if file_size > limit || nar_size > limit {
-                return Err(Error::Limit);
+                cvar.notify_all();
+                drop(rx);
             }
-            for reference in &object.references {
-                if seen.insert(reference.clone()) {
-                    if seen.len() > MAX_PATHS {
-                        return Err(Error::Limit);
-                    }
-                    frontier.push(reference.clone());
-                }
+
+            for helper in helpers {
+                helper
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             }
-            objects.push(CachedObject {
-                object,
-                cache_index: fetched.cache_index,
-            });
+            early
+        });
+        if let Some(result) = early_result {
+            return result;
         }
     }
-    Ok(Some(objects))
+    Ok(Some(state.objects))
 }
 
 fn missing_narinfo(key: String) -> Error {
