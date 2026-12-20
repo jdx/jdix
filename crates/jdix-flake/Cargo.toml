@@ -1,0 +1,25 @@
+[package]
+name = "jdix-flake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Flake orchestration for jdix: open, fetch, resolve, realise and dev shells"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+base64 = "0.23"
+gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision"] }
+hex = "0.4"
+jdix-http = { version = "=0.0.3", path = "../jdix-http" }
+jdix-nix-build = { version = "=0.0.3", path = "../jdix-nix-build" }
+jdix-nix-eval = { version = "=0.0.3", path = "../jdix-nix-eval", features = ["verified-sources"] }
+jdix-relocate = { version = "=0.0.3", path = "../jdix-relocate" }
+jdix-store = { version = "=0.0.3", path = "../jdix-store" }
+rustix = { version = "1", features = ["fs", "process"] }
+serde.workspace = true
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[lints]
+workspace = true

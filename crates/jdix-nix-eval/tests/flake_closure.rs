@@ -1,0 +1,1570 @@
+#![cfg(feature = "verified-sources")]
+//! Locked flakes with a small nixpkgs-like input, evaluated to their
+//! complete derivation closures.
+
+#[path = "flake_closure/builtins.rs"]
+mod builtins;
+
+use jdix_nix_eval::Error;
+use jdix_nix_eval::verified::{
+    ClosureProfile, FlakeClosure, Installable, flake_closure, installable_closure,
+};
+use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+#[path = "flake_closure/copies.rs"]
+mod copies;
+#[path = "flake_closure/fetch_tree.rs"]
+mod fetch_tree;
+#[path = "flake_closure/metadata.rs"]
+mod metadata;
+#[path = "support/nar.rs"]
+mod nar;
+#[path = "flake_closure/recipes.rs"]
+mod recipes;
+#[path = "flake_closure/tails.rs"]
+mod tails;
+#[path = "flake_closure/unrealized.rs"]
+mod unrealized;
+
+const SYSTEM: &str = "x86_64-linux";
+const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+// A tiny package set shaped like nixpkgs: a flake whose legacyPackages
+// import the default.nix that `import nixpkgs { ... }` also reaches.
+const PKGS_FLAKE: &str = include_str!("fixtures/flake-closure/pkgs/flake.nix");
+
+const PKGS_DEFAULT: &str = include_str!("fixtures/flake-closure/pkgs/default.nix");
+
+struct Archive {
+    nar: Vec<u8>,
+    hash: String,
+}
+
+fn archive(files: &[(&str, &str)]) -> Archive {
+    let nar = nar_from_files(files.iter().map(|(p, t)| (*p, t.as_bytes(), false))).unwrap();
+    let hash = nar_hash(&nar);
+    Archive { nar, hash }
+}
+
+fn nixpkgs() -> Archive {
+    archive(&[
+        ("flake.nix", PKGS_FLAKE),
+        ("default.nix", PKGS_DEFAULT),
+        (
+            "setup.sh",
+            include_str!("fixtures/flake-closure/pkgs/setup.sh"),
+        ),
+        (
+            "data/value.txt",
+            include_str!("fixtures/flake-closure/pkgs/data/value.txt"),
+        ),
+    ])
+}
+
+fn github(repo: &str, hash: &str) -> Value {
+    json!({
+        "locked": {
+            "type": "github", "owner": "example", "repo": repo, "rev": REV,
+            "narHash": hash, "lastModified": 1_700_000_000
+        },
+        "original": { "type": "github", "owner": "example", "repo": repo }
+    })
+}
+
+fn lock(nodes: Value, root_inputs: Value) -> String {
+    let mut nodes = nodes;
+    nodes["root"] = json!({ "inputs": root_inputs });
+    json!({ "version": 7, "root": "root", "nodes": nodes }).to_string()
+}
+
+fn closure(
+    flake: &str,
+    lock: &str,
+    inputs: &[(&str, &Archive)],
+    package: &str,
+) -> Result<FlakeClosure, Error> {
+    let root = archive(&[("flake.nix", flake), ("flake.lock", lock)]);
+    let root_source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let verified: Vec<(String, LargeSource<'_>)> = inputs
+        .iter()
+        .map(|(label, a)| {
+            (
+                label.to_string(),
+                LargeSource::verify(&a.nar, &a.hash).unwrap(),
+            )
+        })
+        .collect();
+    let map = verified
+        .iter()
+        .map(|(l, s)| (l.clone(), s))
+        .collect::<BTreeMap<_, _>>();
+    flake_closure(lock, &root_source, &map, SYSTEM, package)
+}
+
+fn names(closure: &FlakeClosure) -> Vec<&str> {
+    let mut names: Vec<&str> = closure
+        .derivations
+        .values()
+        .map(|drv| drv.json["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn profiled(data: &Archive, profile: ClosureProfile) -> Result<FlakeClosure, Error> {
+    use jdix_nix_eval::verified::{SourceOptions, resolve_installable_at_with_sources};
+
+    let root = LargeSource::verify(&data.nar, &data.hash).unwrap();
+    Ok(resolve_installable_at_with_sources(
+        &lock(json!({}), json!({})),
+        &root,
+        "",
+        &BTreeMap::new(),
+        SYSTEM,
+        Installable::Package("default"),
+        SourceOptions {
+            profile,
+            ..Default::default()
+        },
+    )?
+    .closure)
+}
+
+#[test]
+fn extra_file_slots_require_an_explicit_closure_profile_on_each_call() {
+    // The synthetic entry point and flake.nix also occupy file slots.
+    let modules: Vec<_> = (0..2047).map(|i| format!("m{i}.nix")).collect();
+    let reads = modules
+        .iter()
+        .map(|name| format!("(import ./{name}) "))
+        .collect::<String>();
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = "large";
+            system = "x86_64-linux";
+            builder = "/never";
+            result = builtins.concatStringsSep "" [ READS ];
+        };
+    }; }"#
+        .replace("READS", &reads);
+    let mut files = vec![("flake.nix", flake.as_str())];
+    files.extend(modules.iter().map(|m| (m.as_str(), r#""x""#)));
+    let data = archive(&files);
+    let standard = || profiled(&data, ClosureProfile::default()).unwrap_err();
+    assert_eq!(standard().root(), &Error::Limit);
+    let plan = profiled(&data, ClosureProfile::Nixpkgs).unwrap();
+    assert_eq!(
+        plan.derivations[&plan.drv_path].json["env"]["result"],
+        "x".repeat(modules.len())
+    );
+    assert_eq!(standard().root(), &Error::Limit);
+}
+
+#[test]
+fn large_recipe_arrays_are_bounded_and_require_the_nixpkgs_profile() {
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = (builtins.head (builtins.fromJSON (builtins.readFile ./recipes.json))).name;
+            system = "x86_64-linux";
+            builder = "/never";
+        };
+    }; }"#;
+    let evaluate = |text: &str, profile| {
+        profiled(
+            &archive(&[("flake.nix", flake), ("recipes.json", text)]),
+            profile,
+        )
+    };
+    let mut recipes = String::from(r#"[{"name":"example"}]"#);
+    recipes.extend(std::iter::repeat_n(' ', (7 << 19) - recipes.len()));
+    assert_eq!(
+        evaluate(&recipes, ClosureProfile::Standard)
+            .unwrap_err()
+            .root(),
+        &Error::Limit
+    );
+    let plan = evaluate(&recipes, ClosureProfile::Nixpkgs).unwrap();
+    assert_eq!(names(&plan), ["example"]);
+    recipes.push(' ');
+    assert_eq!(
+        evaluate(&recipes, ClosureProfile::Nixpkgs)
+            .unwrap_err()
+            .root(),
+        &Error::Limit
+    );
+}
+
+#[test]
+fn deeper_closure_calls_still_have_a_hard_limit() {
+    let count = |n: usize, profile| {
+        let flake = r#"{ outputs = { self }: {
+            packages.x86_64-linux.default = derivation {
+                name = let go = n: if n == 0 then "ok" else go (n - 1); in go COUNT;
+                system = "x86_64-linux";
+                builder = "/never";
+            };
+        }; }"#
+            .replace("COUNT", &n.to_string());
+        profiled(&archive(&[("flake.nix", &flake)]), profile)
+    };
+    assert_eq!(
+        count(560, ClosureProfile::Standard).unwrap_err().root(),
+        &Error::Limit
+    );
+    count(560, ClosureProfile::Nixpkgs).unwrap();
+    count(2000, ClosureProfile::Nixpkgs).unwrap();
+    assert_eq!(
+        count(2100, ClosureProfile::Nixpkgs).unwrap_err().root(),
+        &Error::Limit
+    );
+}
+
+#[test]
+fn nixpkgs_closures_force_long_lazy_list_chains() {
+    // As pub2nix's pubspec-lock.nix groups a Flutter app's dependencies:
+    // each foldl' step leaves `previous ++ [ name ]` unevaluated, and the
+    // derivation forces the whole chain at once. ente-auth has 391.
+    let count = |n: usize, profile| {
+        let flake = r#"{ outputs = { self }: {
+            packages.x86_64-linux.default = derivation {
+                name = "deps-${toString (builtins.length (builtins.foldl'
+                  (acc: x: acc // { l = acc.l ++ [ x ]; }) { l = [ ]; }
+                  (builtins.genList (x: x) COUNT)).l)}";
+                system = "x86_64-linux";
+                builder = "/never";
+            };
+        }; }"#
+            .replace("COUNT", &n.to_string());
+        profiled(&archive(&[("flake.nix", &flake)]), profile)
+    };
+    let plan = count(400, ClosureProfile::Nixpkgs).unwrap();
+    assert!(
+        plan.drv_path.ends_with("-deps-400.drv"),
+        "{}",
+        plan.drv_path
+    );
+    assert_eq!(
+        count(400, ClosureProfile::Standard).unwrap_err().root(),
+        &Error::Limit
+    );
+}
+
+#[test]
+fn copying_a_flake_root_keeps_its_store_basename_and_its_verified_contents() {
+    // Nix 2.36.0, offline derivation show on this three-file flake.
+    let flake = r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = derivation {
+      name = "root-copy";
+      system = "x86_64-linux";
+      builder = "/never";
+      original = self.outPath;
+      lexical = toString ./.;
+      src = ./.;
+      interpolated = "${./.}";
+      message = builtins.readFile "${./.}/data";
+      fromOriginal = import ./where.nix;
+      fromCopy = import "${./.}/where.nix";
+      repeated = builtins.path { path = "${./.}"; };
+      explicit = builtins.path { path = "${./.}"; name = "named"; };
+    };
+  };
+}
+"#;
+    let files = archive(&[
+        ("flake.nix", flake),
+        ("data", "example"),
+        ("where.nix", "toString ./.\n"),
+    ]);
+    let root = LargeSource::verify(&files.nar, &files.hash).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let plan = flake_closure(&lock, &root, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let original = "/nix/store/r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source";
+    let copied =
+        "/nix/store/inqnss4366g60248fskvzqkh9y11jl9b-r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source";
+    assert_eq!(
+        plan.drv_path,
+        "/nix/store/dyj526zk07izybfk57p58mgl4jsc0b8p-root-copy.drv"
+    );
+    let env = &plan.derivations[&plan.drv_path].json["env"];
+    assert_eq!(env["original"], original);
+    assert_eq!(env["lexical"], original);
+    assert_eq!(env["src"], copied);
+    assert_eq!(env["interpolated"], copied);
+    assert_eq!(env["message"], "example");
+    assert_eq!(env["fromOriginal"], original);
+    assert_eq!(env["fromCopy"], copied);
+    assert_eq!(
+        env["explicit"],
+        "/nix/store/s94s63fhvpnkn9rrrkg7y6q7i2m0rci6-named"
+    );
+    assert_eq!(
+        env["repeated"],
+        "/nix/store/bjnvyz914lfyfi76y0fc0ccsmhvp0imh-inqnss4366g60248fskvzqkh9y11jl9b-r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source"
+    );
+    assert!(plan.sources.contains(copied) && plan.sources.contains(original));
+}
+
+#[test]
+fn a_copied_root_cannot_authorize_other_names_or_parent_components() {
+    let lock = lock(json!({}), json!({}));
+    for expr in [
+        r#""${./.}/../flake.nix""#,
+        r#""${./.}suffix/flake.nix""#,
+        r#""${./.}${self.outPath}/flake.nix""#,
+    ] {
+        let flake = r#"{ outputs = { self }: { packages.x86_64-linux.default = derivation {
+            name = "no-read"; system = "x86_64-linux"; builder = "/never";
+            value = builtins.readFile (EXPR);
+        }; }; }"#
+            .replace("EXPR", expr);
+        assert!(closure(&flake, &lock, &[], "default").is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn closure_exports_only_referenced_filtered_nars() {
+    let flake = r#"{
+      outputs = { self }: let
+        copy = name: builtins.path {
+          path = self.outPath;
+          inherit name;
+          filter = p: t: t == "regular" && builtins.baseNameOf p == "keep";
+        };
+      in { packages.x86_64-linux.default = builtins.seq (copy "unused") (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = copy "source";
+      }); };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[("flake.nix", flake), ("keep", "one"), ("drop", "two")]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let expected = archive(&[("keep", "one")]);
+    let path = LargeSource::verify(&expected.nar, &expected.hash)
+        .unwrap()
+        .source_path()
+        .unwrap();
+    assert_eq!(result.sources, [path.clone()].into());
+    assert_eq!(result.generated_sources, [(path, expected.nar)].into());
+}
+
+// Filtered copies are hashed during evaluation and rebuilt from the
+// recorded decisions only for the returned closure. Pruned directories,
+// kept subtrees and a regular root must come out byte for byte.
+#[test]
+fn rebuilt_filtered_nars_repeat_every_decision() {
+    let flake = r#"{
+      outputs = { self }: let
+        name = builtins.baseNameOf;
+        tree = builtins.path {
+          path = self.outPath;
+          name = "tree";
+          filter = p: t: name p != "drop" && name p != "pruned" && name p != "flake.nix";
+        };
+        file = builtins.path {
+          path = self.outPath + "/lib/keep";
+          name = "file";
+          filter = p: t: false;
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        srcs = [ tree file ];
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("drop", "zero"),
+        ("lib/keep", "one"),
+        ("lib/drop", "two"),
+        ("lib/pruned/keep", "three"),
+        ("lib/deeper/keep", "four"),
+    ]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let tree = archive(&[("lib/keep", "one"), ("lib/deeper/keep", "four")]);
+    // A regular root keeps its contents without consulting the filter.
+    let mut file = Vec::new();
+    for token in [
+        "nix-archive-1",
+        "(",
+        "type",
+        "regular",
+        "contents",
+        "one",
+        ")",
+    ] {
+        file.extend((token.len() as u64).to_le_bytes());
+        file.extend(token.as_bytes());
+        file.resize(file.len().next_multiple_of(8), 0);
+    }
+    let file_path = jdix_store::identity::nar("file", Sha256::digest(&file).into(), &[]).unwrap();
+    let tree_path = LargeSource::verify(&tree.nar, &tree.hash)
+        .unwrap()
+        .named_path_metered("", "tree", |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        result.generated_sources,
+        [(tree_path, tree.nar), (file_path, file)].into()
+    );
+}
+
+// A plain copy of a filtered copy, or of a file inside it, still exports
+// its own archive.
+#[test]
+fn plain_copies_of_filtered_copies_are_exported() {
+    let flake = r#"{
+      outputs = { self }: let
+        tree = builtins.path {
+          path = self.outPath;
+          name = "tree";
+          filter = p: t: builtins.baseNameOf p != "drop" && builtins.baseNameOf p != "flake.nix";
+        };
+        renamed = builtins.path { path = tree; name = "renamed"; };
+        file = builtins.path { path = "${tree}/lib/keep"; name = "file"; };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        srcs = [ renamed file ];
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("drop", "zero"),
+        ("lib/keep", "one"),
+        ("lib/drop", "two"),
+    ]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let tree = archive(&[("lib/keep", "one")]);
+    let renamed = LargeSource::verify(&tree.nar, &tree.hash)
+        .unwrap()
+        .named_path_metered("", "renamed", |_| Ok(()))
+        .unwrap();
+    let (file_path, file) = LargeSource::verify(&tree.nar, &tree.hash)
+        .unwrap()
+        .filtered_path("lib/keep", "file", |_, _, _| Ok(false))
+        .unwrap();
+    assert_eq!(
+        result.generated_sources,
+        [(renamed, tree.nar), (file_path, file)].into()
+    );
+}
+
+// Renamed copies of a filtered view reuse its cached digest, but the closure
+// rebuilds each one, so each new name is charged for its archive.
+#[test]
+fn renamed_copies_of_filtered_views_are_charged_for_their_archives() {
+    let flake = r#"{ outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p == "big";
+        };
+        copies = builtins.genList
+          (i: builtins.path { path = view; name = "c${toString i}"; }) COUNT;
+      in { packages.x86_64-linux.default = builtins.deepSeq copies (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/never";
+      }); }; }"#;
+    let big = "x".repeat(32 << 20);
+    let evaluate = |count: usize| {
+        let flake = flake.replace("COUNT", &count.to_string());
+        profiled(
+            &archive(&[("flake.nix", &flake), ("big", &big)]),
+            ClosureProfile::Standard,
+        )
+    };
+    evaluate(4).unwrap();
+    assert_eq!(evaluate(160).unwrap_err().root(), &Error::Limit);
+}
+
+// A filter that keeps a whole directory under its basename has the same
+// store path as an ordinary copy. When a string carries both, the ordinary
+// grant, which can copy a subdirectory, wins in either order.
+#[test]
+fn ordinary_grants_win_over_filtered_grants_for_one_store_path() {
+    let flake = r#"{
+      outputs = { self }: let
+        all = builtins.path { path = ./lib; name = "lib"; filter = p: t: true; };
+        ordinary = "${./lib}";
+        filtered = "${all}${builtins.substring 0 0 ordinary}";
+        plain = "${ordinary}${builtins.substring 0 0 "${all}"}";
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        values = VALUES;
+      }; };
+    }"#;
+    let evaluate = |values: &str| {
+        let flake = flake.replace("VALUES", values);
+        let root = archive(&[("flake.nix", &flake), ("lib/child/default.nix", "./.")]);
+        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default")
+            .map(|result| result.derivations[&result.drv_path].json["env"]["values"].clone())
+    };
+    let child = |string: &str| evaluate(&format!(r#""${{import "${{{string}}}/child"}}""#));
+    // The ordinary copy of the child directory.
+    let copied = child("ordinary").unwrap();
+    assert_eq!(child("plain").unwrap(), copied);
+    assert_eq!(child("filtered").unwrap(), copied);
+    // The filtered view alone keeps no bytes for its subdirectories.
+    assert!(child("all").is_err());
+}
+
+// Interpolating the same store path's root through a filtered view and an
+// ordinary copy keeps the ordinary grant in either order.
+#[test]
+fn ordinary_root_grants_win_within_one_interpolation() {
+    let flake = r#"{
+      outputs = { self }: let
+        all = builtins.path { path = ./lib; name = "lib"; filter = p: t: true; };
+        ordinary = import "${./lib}";
+        filtered = import "${all}";
+        first = s: builtins.substring 0 (builtins.stringLength "${ordinary}") s;
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        values = VALUES;
+      }; };
+    }"#;
+    let evaluate = |values: &str| {
+        let flake = flake.replace("VALUES", values);
+        let root = archive(&[
+            ("flake.nix", &flake),
+            ("lib/default.nix", "./."),
+            ("lib/child/default.nix", "./."),
+        ]);
+        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default")
+            .map(|result| result.derivations[&result.drv_path].json["env"]["values"].clone())
+    };
+    let child = |string: &str| evaluate(&format!(r#""${{import "${{{string}}}/child"}}""#));
+    let copied = child("ordinary").unwrap();
+    assert_eq!(child(r#"first "${ordinary}${filtered}""#).unwrap(), copied);
+    assert_eq!(child(r#"first "${filtered}${ordinary}""#).unwrap(), copied);
+    assert!(child("filtered").is_err());
+}
+
+// A module inside a filtered view of a locked input that interpolates a
+// retained file exports that file's archive, as builtins.path does.
+#[test]
+fn files_interpolated_in_filtered_views_of_inputs_are_exported() {
+    let data = archive(&[
+        ("src.nix", r#""${./keep}""#),
+        ("keep", "one"),
+        ("drop", "two"),
+    ]);
+    let mut node = github("data", &data.hash);
+    node["flake"] = json!(false);
+    let lock = lock(json!({ "data": node }), json!({ "data": "data" }));
+    let flake = r#"{
+      inputs.data = { url = "github:example/data"; flake = false; };
+      outputs = { self, data }: let
+        view = builtins.path {
+          path = data.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p != "drop";
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = import "${view}/src.nix";
+      }; };
+    }"#;
+    let result = closure(flake, &lock, &[("data", &data)], "default").unwrap();
+    let (file, nar) = LargeSource::verify(&data.nar, &data.hash)
+        .unwrap()
+        .filtered_path("keep", "keep", |_, _, _| Ok(false))
+        .unwrap();
+    assert_eq!(
+        result.derivations[&result.drv_path].json["env"]["src"],
+        file
+    );
+    assert_eq!(result.generated_sources.get(&file), Some(&nar));
+}
+
+// Nix copies a path inside a locked input to a new store path, even the
+// input's root, which becomes <hash>-<input hash>-source, as nixpkgs' `path`
+// does. No cache has these copies, so the closure exports each one it uses.
+#[test]
+fn copies_of_locked_inputs_are_exported() {
+    let data = archive(&[
+        (
+            "src.nix",
+            r#"{
+              whole = "${./.}";
+              file = "${./keep}";
+              named = builtins.path { path = ./keep; name = "named"; };
+              unused = "${./drop}";
+            }"#,
+        ),
+        ("keep", "one"),
+        ("drop", "two"),
+    ]);
+    let mut node = github("data", &data.hash);
+    node["flake"] = json!(false);
+    let lock = lock(json!({ "data": node }), json!({ "data": "data" }));
+    let flake = r#"{
+      inputs.data = { url = "github:example/data"; flake = false; };
+      outputs = { self, data }: let src = import "${data}/src.nix"; in {
+        packages.x86_64-linux.default = builtins.seq src.unused (derivation {
+          name = "fixture";
+          system = "x86_64-linux";
+          builder = "/ignore";
+          inherit (src) whole file named;
+        });
+      };
+    }"#;
+    let result = closure(flake, &lock, &[("data", &data)], "default").unwrap();
+    let source = LargeSource::verify(&data.nar, &data.hash).unwrap();
+    let root = source.source_path().unwrap();
+    let whole = source
+        .named_path_metered("", &root[11..], |_| Ok(()))
+        .unwrap();
+    let (file, keep) = source
+        .filtered_path("keep", "keep", |_, _, _| Ok(false))
+        .unwrap();
+    let named = source
+        .named_path_metered("keep", "named", |_| Ok(()))
+        .unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(env["whole"], whole);
+    assert_eq!(env["file"], file);
+    assert_eq!(env["named"], named);
+    // The whole copy has the input's own archive under the new name.
+    assert_eq!(
+        result.generated_sources,
+        [
+            (whole, data.nar.clone()),
+            (file, keep.clone()),
+            (named, keep)
+        ]
+        .into()
+    );
+}
+
+// A plain copy of a file in a filtered view needs only its identity during
+// evaluation. Its archive is built and charged only if the closure exports
+// it, so many unexported copies of a large file stay within the allowance.
+#[test]
+fn file_copies_from_filtered_views_are_charged_only_when_exported() {
+    let flake = r#"{ outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p == "big";
+        };
+        copies = builtins.genList
+          (i: builtins.path { path = "${view}/big"; name = "c${toString i}"; }) 48;
+      in { packages.x86_64-linux.default = builtins.deepSeq copies (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/never";
+        src = builtins.head copies;
+      }); }; }"#;
+    let big = "x".repeat(32 << 20);
+    let result = profiled(
+        &archive(&[("flake.nix", flake), ("big", &big)]),
+        ClosureProfile::Standard,
+    )
+    .unwrap();
+    assert_eq!(result.generated_sources.len(), 1);
+    let nar = result.generated_sources.values().next().unwrap();
+    assert!(nar.len() > big.len());
+}
+
+// Every reachable name of one filtered copy exports the same archive, which
+// the closure rebuilds once.
+#[test]
+fn names_of_one_filtered_copy_share_its_archive() {
+    let flake = r#"{
+      outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p == "keep";
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        srcs = [ view (builtins.path { path = view; name = "a"; }) (builtins.path { path = view; name = "b"; }) ];
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[("flake.nix", flake), ("keep", "one"), ("drop", "two")]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let kept = archive(&[("keep", "one")]);
+    let kept = LargeSource::verify(&kept.nar, &kept.hash).unwrap();
+    let expected: BTreeMap<_, _> = ["view", "a", "b"]
+        .into_iter()
+        .map(|name| {
+            let (path, nar) = kept.filtered_path("", name, |_, _, _| Ok(true)).unwrap();
+            (path, nar)
+        })
+        .collect();
+    assert_eq!(result.generated_sources, expected);
+}
+
+// A subdirectory grant and a root grant can name one store path: a copy of
+// ./lib's root keeps its complete basename, and ./<that basename> holds the
+// same files. The later grant applies within one interpolation, and either
+// order resolves the same child directory and file.
+#[test]
+fn root_and_subdirectory_grants_for_one_store_path_resolve_in_either_order() {
+    let lib = [("default.nix", "./."), ("child/default.nix", "./.")];
+    let alone = archive(&lib);
+    let copied = LargeSource::verify(&alone.nar, &alone.hash)
+        .unwrap()
+        .named_path_metered("", "lib", |_| Ok(()))
+        .unwrap();
+    let twin = copied.rsplit('/').next().unwrap();
+    let flake = r#"{
+      outputs = { self }: let
+        sub = ./TWIN;
+        root = import "${./lib}";
+        first = s: builtins.substring 0 (builtins.stringLength "${sub}") s;
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        values = VALUES;
+      }; };
+    }"#
+    .replace("TWIN", twin);
+    let mut files = Vec::new();
+    for (name, text) in lib {
+        files.push((format!("lib/{name}"), text));
+        files.push((format!("{twin}/{name}"), text));
+    }
+    let evaluate = |values: &str| {
+        let flake = flake.replace("VALUES", values);
+        let mut entries = vec![("flake.nix", flake.as_str())];
+        entries.extend(files.iter().map(|(name, text)| (name.as_str(), *text)));
+        let root = archive(&entries);
+        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default")
+            .map(|result| result.derivations[&result.drv_path].json["env"]["values"].clone())
+    };
+    let names = evaluate(r#"[ "${sub}" "${root}" ]"#).unwrap();
+    let names: Vec<_> = names.as_str().unwrap().split(' ').collect();
+    // Both name the copy of ./lib's copied root, not ./lib's own copy.
+    assert_eq!(names[0], names[1]);
+    assert!(names[0].ends_with(&format!("-{twin}")));
+    let child = |s: &str| {
+        evaluate(&format!(
+            r#"[ "${{import "${{{s}}}/child"}}" (builtins.readFile "${{{s}}}/./child/default.nix") ]"#
+        ))
+    };
+    let expected = child(r#""${root}""#).unwrap();
+    assert_eq!(child(r#"first "${sub}${root}""#).unwrap(), expected);
+    assert_eq!(child(r#"first "${root}${sub}""#).unwrap(), expected);
+}
+
+/// A directory archive with `keep`, a `link` to it and `src.nix`, which
+/// interpolates the link on its own.
+fn linked_source() -> Archive {
+    use nar::{file, link, tokens};
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "keep", b"one");
+    link(&mut nar, "link", b"keep");
+    file(&mut nar, "src.nix", br#""${./link}""#);
+    tokens(&mut nar, &[b")"]);
+    Archive {
+        hash: nar_hash(&nar),
+        nar,
+    }
+}
+
+const LINKED_VIEW: &str = r#"{
+  inputs.data = { url = "github:example/data"; flake = false; };
+  outputs = { self, data }: let
+    view = builtins.path { path = data.outPath; name = "view"; filter = p: t: true; };
+  in { packages.x86_64-linux.default = builtins.seq FORCE (derivation {
+    name = "fixture";
+    system = "x86_64-linux";
+    builder = "/ignore";
+    src = import "${view}/src.nix";
+  }); };
+}"#;
+
+fn linked_input_lock(data: &Archive) -> String {
+    let mut node = github("data", &data.hash);
+    node["flake"] = json!(false);
+    lock(json!({ "data": node }), json!({ "data": "data" }))
+}
+
+/// The store path of the standalone link copy that `closure` names as `src`.
+fn linked_src(closure: &FlakeClosure) -> String {
+    let src = closure.derivations[&closure.drv_path].json["env"]["src"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(src.ends_with("-link"), "{src}");
+    src
+}
+
+// A retained link copied on its own from a filtered view of a locked input
+// has no archive to export. The closure still names it as a source, so a
+// cache can supply the outputs that need it and a local build that must
+// stage it fails when it is planned.
+#[test]
+fn links_interpolated_in_filtered_views_of_inputs_are_sources_without_archives() {
+    let data = linked_source();
+    let flake = LINKED_VIEW.replace("FORCE", "null");
+    let closure = closure(
+        &flake,
+        &linked_input_lock(&data),
+        &[("data", &data)],
+        "default",
+    )
+    .unwrap();
+    let src = linked_src(&closure);
+    assert!(closure.sources.contains(&src));
+    assert!(!closure.generated_sources.contains_key(&src));
+}
+
+// The same link copied from a filtered view of the project is the project's
+// own link, which a plain `"${./link}"` already returns.
+#[test]
+fn links_interpolated_in_filtered_views_of_the_project_match_plain_copies() {
+    use nar::{file, link, tokens};
+    let evaluate = |flake: &str| {
+        let mut nar = Vec::new();
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        file(&mut nar, "flake.nix", flake.as_bytes());
+        file(&mut nar, "keep", b"one");
+        link(&mut nar, "link", b"keep");
+        file(&mut nar, "src.nix", br#""${./link}""#);
+        tokens(&mut nar, &[b")"]);
+        let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &source, &BTreeMap::new(), SYSTEM, "default").unwrap()
+    };
+    let derivation = r#"{ outputs = { self }: let
+        view = builtins.path { path = self.outPath; name = "view"; filter = p: t: true; };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = SRC;
+      }; }; }"#;
+    let plain = evaluate(&derivation.replace("SRC", "import ./src.nix"));
+    let filtered = evaluate(&derivation.replace("SRC", r#"import "${view}/src.nix""#));
+    let src =
+        |closure: &FlakeClosure| closure.derivations[&closure.drv_path].json["env"]["src"].clone();
+    assert_eq!(src(&filtered), src(&plain));
+    assert_eq!(filtered.sources, plain.sources);
+}
+
+// A module inside a filtered copy that interpolates its own root makes a
+// renamed copy of the filtered archive, which the closure exports.
+#[test]
+fn typed_roots_of_filtered_copies_are_exported() {
+    let flake = r#"{
+      outputs = { self }: let
+        tree = builtins.path {
+          path = self.outPath;
+          name = "tree";
+          filter = p: t: builtins.baseNameOf p != "drop" && builtins.baseNameOf p != "flake.nix";
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = import "${tree}/root.nix";
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("drop", "zero"),
+        ("root.nix", r#""${./.}""#),
+    ]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let tree = archive(&[("root.nix", r#""${./.}""#)]);
+    let filtered = LargeSource::verify(&tree.nar, &tree.hash).unwrap();
+    let tree_path = filtered.named_path_metered("", "tree", |_| Ok(())).unwrap();
+    // Nix copies the store path's root again under its complete basename.
+    let copied = filtered
+        .named_path_metered("", tree_path.rsplit('/').next().unwrap(), |_| Ok(()))
+        .unwrap();
+    assert_eq!(result.sources, [copied.clone()].into());
+    assert_eq!(result.generated_sources, [(copied, tree.nar)].into());
+}
+
+const ROOT: &str = include_str!("fixtures/flake-closure/app/flake.nix");
+
+fn root_lock(pkgs: &Archive) -> String {
+    lock(
+        json!({ "nixpkgs": github("pkgs", &pkgs.hash) }),
+        json!({ "nixpkgs": "nixpkgs" }),
+    )
+}
+
+// `nix derivation show --recursive` output from official Nix 2.36 for
+// these fixtures, with the same archive as a `path:` input.
+fn assert_nix_closure(closure: &FlakeClosure, oracle: &str) {
+    let official: BTreeMap<String, Value> = serde_json::from_str(oracle).unwrap();
+    let ours: BTreeMap<&String, &Value> = closure
+        .derivations
+        .iter()
+        .map(|(path, drv)| (path, &drv.json))
+        .collect();
+    assert_eq!(ours, official.iter().collect::<BTreeMap<_, _>>());
+}
+
+#[test]
+fn legacy_packages_and_import_give_the_same_closure() {
+    let pkgs = nixpkgs();
+    let lock = root_lock(&pkgs);
+    let inputs = [("nixpkgs", &pkgs)];
+    let legacy = closure(ROOT, &lock, &inputs, "default").unwrap();
+    let imported = closure(ROOT, &lock, &inputs, "imported").unwrap();
+    assert_eq!(legacy.attribute, "packages.x86_64-linux.default");
+    assert_eq!(imported.attribute, "packages.x86_64-linux.imported");
+    assert_eq!(legacy.drv_path, imported.drv_path);
+    assert_eq!(legacy.derivations, imported.derivations);
+    assert_eq!(names(&legacy), ["greet", "hello", "setup"]);
+    assert_eq!(
+        legacy.drv_path,
+        "/nix/store/fvpznrcgiiwhs1rs3chr4fr2cl3mq0dn-greet.drv"
+    );
+    assert_nix_closure(
+        &legacy,
+        include_str!("fixtures/flake-closure/nix-2.36/greet.json"),
+    );
+
+    let greet = &legacy.derivations[&legacy.drv_path];
+    let json = &greet.json;
+    assert_eq!(json["version"], 4);
+    assert_eq!(json["builder"], "/bin/sh");
+    let hello = legacy
+        .derivations
+        .iter()
+        .find(|(_, d)| d.json["name"] == "hello")
+        .unwrap();
+    let hello_out = &hello.1.outputs["out"];
+    assert_eq!(json["args"][1], format!("{hello_out} > $out"));
+    assert_eq!(json["env"]["out"], greet.outputs["out"].as_str());
+    let bare = |p: &str| p.strip_prefix("/nix/store/").unwrap().to_owned();
+    assert_eq!(
+        json["inputs"]["drvs"][bare(hello.0)],
+        json!({ "dynamicOutputs": {}, "outputs": ["out"] })
+    );
+    assert_eq!(
+        json["outputs"]["out"],
+        json!({ "path": bare(&greet.outputs["out"]) })
+    );
+    // ./data is copied whole. setup.sh only enters through the setup recipe.
+    let srcs = json["inputs"]["srcs"].as_array().unwrap();
+    assert_eq!(srcs.len(), 1);
+    assert!(srcs[0].as_str().unwrap().ends_with("-data"), "{srcs:?}");
+    assert_eq!(legacy.sources.len(), 2);
+    assert!(legacy.sources.iter().any(|p| p.ends_with("-setup.sh")));
+    assert_eq!(legacy.outputs(), &greet.outputs);
+
+    let document = legacy.to_json();
+    assert_eq!(document["version"], 4);
+    assert_eq!(document["derivations"][bare(&legacy.drv_path)], *json);
+}
+
+#[test]
+fn falls_back_to_legacy_packages_like_nix_build() {
+    let pkgs = nixpkgs();
+    let lock = root_lock(&pkgs);
+    let hello = closure(ROOT, &lock, &[("nixpkgs", &pkgs)], "hello").unwrap();
+    assert_eq!(hello.attribute, "legacyPackages.x86_64-linux.hello");
+    assert_eq!(names(&hello), ["hello"]);
+    let missing = closure(ROOT, &lock, &[("nixpkgs", &pkgs)], "absent").unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .contains("legacyPackages.x86_64-linux.absent"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn fixed_and_structured_outputs_match_nix_json() {
+    let pkgs = nixpkgs();
+    let lock = root_lock(&pkgs);
+    let result = closure(ROOT, &lock, &[("nixpkgs", &pkgs)], "structured").unwrap();
+    assert_eq!(names(&result), ["fetched.txt", "hello", "structured"]);
+    assert_nix_closure(
+        &result,
+        include_str!("fixtures/flake-closure/nix-2.36/structured.json"),
+    );
+    let fetched = result
+        .derivations
+        .values()
+        .find(|d| d.json["name"] == "fetched.txt")
+        .unwrap();
+    assert_eq!(
+        fetched.json["outputs"],
+        json!({ "out": { "hash": "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", "method": "flat" } })
+    );
+    assert_eq!(fetched.json["env"]["out"], fetched.outputs["out"].as_str());
+    let structured = &result.derivations[&result.drv_path];
+    let env = structured.json["env"].as_object().unwrap();
+    assert_eq!(env.keys().collect::<Vec<_>>(), ["doc", "out"]);
+    let attrs = &structured.json["structuredAttrs"];
+    assert_eq!(attrs["flags"], json!({ "level": 2, "strip": true }));
+    assert_eq!(attrs["deps"][1], fetched.outputs["out"].as_str());
+    assert!(attrs.get("__structuredAttrs").is_none());
+}
+
+#[test]
+fn exposes_locked_source_metadata_like_call_flake() {
+    let pkgs = nixpkgs();
+    let lock = root_lock(&pkgs);
+    let result = closure(ROOT, &lock, &[("nixpkgs", &pkgs)], "meta").unwrap();
+    let drv = &result.derivations[&result.drv_path].json;
+    // self.narHash is the hash of the root NAR that closure() builds.
+    let root = archive(&[("flake.nix", ROOT), ("flake.lock", &lock)]);
+    assert_ne!(root.hash, pkgs.hash);
+    assert_eq!(
+        drv["args"],
+        json!([
+            REV,
+            &REV[..7],
+            "20231114221320",
+            &REV[..7],
+            "1700000000",
+            pkgs.hash,
+            root.hash
+        ])
+    );
+    // The root source is a whole-archive input of the derivation.
+    let src = drv["env"]["src"].as_str().unwrap();
+    assert!(src.ends_with("-source"), "{src}");
+    assert_eq!(
+        drv["inputs"]["srcs"],
+        json!([src.strip_prefix("/nix/store/").unwrap()])
+    );
+}
+
+#[test]
+fn follows_and_source_only_inputs() {
+    let pkgs = nixpkgs();
+    let tool = archive(&[(
+        "flakes/tool/flake.nix",
+        r#"{
+              inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+              outputs = { self, nixpkgs }: {
+                packages.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.hello;
+              };
+            }"#,
+    )]);
+    let data = archive(&[
+        ("hello world.txt", "spaced\n"),
+        ("message.txt", "from data\n"),
+        ("sub/name.nix", r#""sub""#),
+        ("sub/a b.txt", "path addition\n"),
+        ("sub/spaced.nix", r#"builtins.readFile (./. + "/a b.txt")"#),
+    ]);
+    let mut nodes = json!({
+        "nixpkgs": github("pkgs", &pkgs.hash),
+        "tool": github("tool", &tool.hash),
+        "data": github("data", &data.hash),
+    });
+    nodes["tool"]["original"]["dir"] = json!("flakes/tool");
+    nodes["tool"]["locked"]["dir"] = json!("flakes/tool");
+    nodes["tool"]["inputs"] = json!({ "nixpkgs": ["nixpkgs"] });
+    nodes["data"]["flake"] = json!(false);
+    let lock = lock(
+        nodes,
+        json!({ "nixpkgs": "nixpkgs", "tool": "tool", "data": "data" }),
+    );
+    let flake = r#"{
+      inputs.nixpkgs.url = "github:example/pkgs";
+      inputs.tool.url = "github:example/tool?dir=flakes/tool";
+      inputs.tool.inputs.nixpkgs.follows = "nixpkgs";
+      inputs.data = { url = "github:example/data"; flake = false; };
+      outputs = { self, nixpkgs, tool, data }: {
+        packages.x86_64-linux.default = derivation {
+          name = "combined";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          args = [
+            (builtins.readFile (data + "/message.txt"))
+            (import "${data}/sub/name.nix")
+            (builtins.readFile "${data.outPath}/message.txt")
+            (if builtins.pathExists "${data}/missing" then "yes" else "no")
+            (builtins.concatStringsSep "," (builtins.attrNames (builtins.readDir data)))
+            (builtins.readFile "${data}/hello world.txt")
+            (import "${data}/sub/spaced.nix")
+          ];
+          tool = tool.packages.x86_64-linux.default;
+          hello = nixpkgs.legacyPackages.x86_64-linux.hello;
+        };
+      };
+    }"#;
+    let inputs = [("nixpkgs", &pkgs), ("tool", &tool), ("data", &data)];
+    let result = closure(flake, &lock, &inputs, "default").unwrap();
+    let drv = &result.derivations[&result.drv_path].json;
+    assert_eq!(
+        drv["args"],
+        json!([
+            "from data\n",
+            "sub",
+            "from data\n",
+            "no",
+            "hello world.txt,message.txt,sub",
+            "spaced\n",
+            "path addition\n"
+        ])
+    );
+    // Through follows, the tool's nixpkgs is the same value as the root's.
+    assert_eq!(drv["env"]["tool"], drv["env"]["hello"]);
+    assert_eq!(names(&result), ["combined", "hello"]);
+}
+
+#[test]
+fn empty_follows_uses_the_root_and_rejects_demanded_recursion() {
+    let child = archive(&[(
+        "flake.nix",
+        r#"{
+          inputs.dep = { url = "github:rust-lang/rust-analyzer/nightly"; flake = false; };
+          outputs = { self, dep }: {
+            value = dep.marker;
+            cyclic = dep.cyclic;
+          };
+        }"#,
+    )]);
+    let mut node = github("child", &child.hash);
+    node["inputs"] = json!({ "dep": [] });
+    let lock = lock(
+        json!({ "child": node }),
+        json!({
+            "child": "child", "alias": ["child", "dep"]
+        }),
+    );
+    let flake = r#"{
+      inputs.child.url = "github:example/child";
+      inputs.child.inputs.dep.follows = "";
+      inputs.alias.follows = "child/dep";
+      outputs = { self, child, alias }: {
+        marker = "root marker";
+        cyclic = child.cyclic;
+        packages.x86_64-linux.default = derivation {
+          name = "follows-root";
+          system = "x86_64-linux";
+          builder = "/ignore";
+          args = [ child.value alias.marker ];
+        };
+        packages.x86_64-linux.loop = derivation {
+          name = "loop";
+          system = "x86_64-linux";
+          builder = "/ignore";
+          args = [ self.cyclic ];
+        };
+      };
+    }"#;
+    let inputs = [("child", &child)];
+    let result = closure(flake, &lock, &inputs, "default").unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/am60haik4zjh962xdc8nmj627va63x64-follows-root.drv"
+    );
+    assert_eq!(
+        result.outputs()["out"],
+        "/nix/store/0gnd74as6nvgkg6bqvg58ci84rrlyasq-follows-root"
+    );
+    assert_eq!(
+        result.derivations[&result.drv_path].json["args"],
+        json!(["root marker", "root marker"])
+    );
+
+    let error = closure(flake, &lock, &inputs, "loop").unwrap_err();
+    assert!(error.to_string().contains("infinite recursion"), "{error}");
+    let mismatch = flake.replace("follows = \"\"", "follows = \"/\"");
+    assert!(matches!(
+        closure(&mismatch, &lock, &inputs, "default"),
+        Err(Error::Inputs(_))
+    ));
+}
+
+#[test]
+fn rejects_mismatched_archives_locks_and_declarations() {
+    let pkgs = nixpkgs();
+    let other = archive(&[("flake.nix", PKGS_FLAKE)]);
+    let lock = root_lock(&pkgs);
+    let wrong = closure(ROOT, &lock, &[("nixpkgs", &other)], "default").unwrap_err();
+    assert!(matches!(wrong, Error::Inputs(_)), "{wrong:?}");
+    let missing = closure(ROOT, &lock, &[], "default").unwrap_err();
+    assert!(matches!(missing, Error::Inputs(_)), "{missing:?}");
+    // The declared URL must agree with the lock.
+    let moved = ROOT.replace("example/pkgs", "example/moved");
+    let stale = closure(&moved, &lock, &[("nixpkgs", &pkgs)], "default").unwrap_err();
+    assert!(matches!(stale, Error::Inputs(_)), "{stale:?}");
+
+    // The root's own flake.lock must be the lock being evaluated.
+    let root = archive(&[("flake.nix", ROOT), ("flake.lock", "{}")]);
+    let root = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let source = LargeSource::verify(&pkgs.nar, &pkgs.hash).unwrap();
+    let inputs = BTreeMap::from([("nixpkgs".to_owned(), &source)]);
+    assert!(flake_closure(&lock, &root, &inputs, SYSTEM, "default").is_err());
+}
+
+#[test]
+fn unsupported_features_name_the_builtin_and_position() {
+    let pkgs = nixpkgs();
+    let lock = root_lock(&pkgs);
+    let flake = ROOT.replace(
+        "packages.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.greet;",
+        "packages.x86_64-linux.default = builtins.fetchMercurial { url = \"x\"; };",
+    );
+    let error = closure(&flake, &lock, &[("nixpkgs", &pkgs)], "default").unwrap_err();
+    let Error::At {
+        file, line, error, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert!(file.ends_with("-source/flake.nix"), "{file}");
+    assert_eq!(*line, 4);
+    assert_eq!(**error, Error::UnsupportedBuiltin("fetchMercurial".into()));
+    let message = closure(&flake, &lock, &[("nixpkgs", &pkgs)], "default")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("builtins.fetchMercurial") && message.contains("flake.nix:4:"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_closure_records_the_selected_output_name() {
+    let flake = r#"{
+      outputs = { self }:
+        let
+          drv = derivation {
+            name = "multi";
+            system = "x86_64-linux";
+            builder = "/bin/sh";
+            outputs = [ "out" "dev" ];
+          };
+        in {
+          packages.x86_64-linux = {
+            default = drv;
+            dev = drv.dev;
+            bare = builtins.removeAttrs drv [ "outputName" ];
+            odd = drv // { outputName = 1; };
+            thrown = drv // { outputName = throw "unused"; };
+            asserted = drv // { outputName = assert false; "out"; };
+            aborted = drv // { outputName = abort "fatal"; };
+          };
+          # nix develop never reads outputName, so even abort is unused.
+          devShells.x86_64-linux.default = drv // { outputName = abort "unused"; };
+        };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let default = closure(flake, &lock, &[], "default").unwrap();
+    assert_eq!(default.output_name.as_deref(), Some("out"));
+    assert_eq!(default.outputs().keys().collect::<Vec<_>>(), ["dev", "out"]);
+    let dev = closure(flake, &lock, &[], "dev").unwrap();
+    assert_eq!(
+        (dev.drv_path.as_str(), dev.output_name.as_deref()),
+        (default.drv_path.as_str(), Some("dev"))
+    );
+    let bare = closure(flake, &lock, &[], "bare").unwrap();
+    assert_eq!(bare.output_name.as_deref(), Some("out"));
+    // Like Nix, a non-string outputName fails only once the default output
+    // is needed, so the closure still evaluates.
+    // So does one that fails as builtins.tryEval would catch.
+    for name in ["odd", "thrown", "asserted"] {
+        let odd = closure(flake, &lock, &[], name).unwrap();
+        assert_eq!(
+            (odd.drv_path.as_str(), odd.output_name),
+            (default.drv_path.as_str(), None),
+            "{name}"
+        );
+    }
+    let error = closure(flake, &lock, &[], "aborted").unwrap_err();
+    assert!(error.to_string().contains("fatal"), "{error}");
+    let root = archive(&[("flake.nix", flake), ("flake.lock", &lock)]);
+    let root = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let shell = installable_closure(
+        &lock,
+        &root,
+        &BTreeMap::new(),
+        SYSTEM,
+        Installable::DevShell(None),
+    )
+    .unwrap();
+    assert_eq!(
+        (shell.drv_path, shell.output_name),
+        (default.drv_path, None)
+    );
+}
+
+#[test]
+fn extra_sha256_sri_padding_is_preserved_in_the_recipe_only() {
+    // Nix 2.36.0 derivation show on this synthetic fixed output.
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = "hash-probe"; system = "aarch64-darwin"; builder = "/ignore";
+            outputHash = "HASH"; outputHashMode = "recursive";
+        };
+    }; }"#;
+    let lock = lock(json!({}), json!({}));
+    let plan = |hash: &str| closure(&flake.replace("HASH", hash), &lock, &[], "default");
+    let canonical = "sha256-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    let padded = format!("{canonical}=");
+    let result = plan(&padded).unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/qf98x57x6w8dxpsy32qq49jhz4wzxpjq-hash-probe.drv"
+    );
+    let drv = &result.derivations[&result.drv_path];
+    assert_eq!(drv.json["env"]["outputHash"], padded);
+    assert_eq!(drv.json["outputs"]["out"]["hash"], canonical);
+    assert_eq!(
+        drv.outputs["out"],
+        "/nix/store/lyjr1s2x9ycq3d6j99pjmn7w2ky5dzwf-hash-probe"
+    );
+    for invalid in [
+        padded.replace("8==", "9=="), // nonzero trailing bits
+        padded.replace("8==", "=="),  // short digest
+        padded.replace("8==", "8=A"),
+        format!("{padded}="),
+    ] {
+        assert!(plan(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn filter_source_captures_the_named_nar_with_executable_metadata() {
+    let flake = r#"{
+      outputs = { self }: { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = builtins.filterSource (p: t: builtins.baseNameOf p == "keep") ./data;
+      }; };
+    }"#;
+    let root = nar_from_files([
+        ("flake.nix", flake.as_bytes(), false),
+        ("data/keep", b"one", true),
+        ("data/drop", b"two", false),
+    ])
+    .unwrap();
+    let verified = LargeSource::verify(&root, &nar_hash(&root)).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    // Independently evaluated with Nix 2.36.
+    let path = "/nix/store/j78p613av05f1g4s86xq1820za66h3ir-data";
+    let nar = nar_from_files([("keep", b"one".as_slice(), true)]).unwrap();
+    assert_eq!(result.sources, [path.to_owned()].into());
+    assert_eq!(result.generated_sources, [(path.to_owned(), nar)].into());
+}
+
+#[test]
+fn release_tarballs_require_the_pinned_nar_before_evaluation() {
+    check_release_tarball(
+        "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz",
+        "https://releases.nixos.org/nixos/unstable/nixos-26.11pre1234.0123456789ab/nixexprs.tar.xz",
+    );
+    check_release_tarball(
+        "https://channels.nixos.org/nixos-25.11/nixexprs.tar.xz",
+        "https://releases.nixos.org/nixos/25.11/nixos-25.11.12484.0123456789ab/nixexprs.tar.xz",
+    );
+}
+
+fn check_release_tarball(channel: &str, url: &str) {
+    let pkgs = nixpkgs();
+    let flake = ROOT.replace("github:example/pkgs", channel);
+    let node = json!({
+        "original":{"type":"tarball","url":channel},
+        "locked":{"type":"tarball","url":url,
+            "rev":REV,"lastModified":123,"narHash":pkgs.hash}
+    });
+    let lock = lock(json!({"nixpkgs":node}), json!({"nixpkgs":"nixpkgs"}));
+    let inputs = [("nixpkgs", &pkgs)];
+    let actual = closure(&flake, &lock, &inputs, "default").unwrap();
+    let expected = closure(ROOT, &root_lock(&pkgs), &inputs, "default").unwrap();
+    assert_eq!(actual.drv_path, expected.drv_path);
+    let changed = archive(&[("flake.nix", PKGS_FLAKE)]);
+    let wrong = closure(&flake, &lock, &[("nixpkgs", &changed)], "default").unwrap_err();
+    assert!(matches!(wrong, Error::Inputs(_)), "{wrong:?}");
+}
+
+#[test]
+fn nested_parent_follows_is_lazy_as_in_nix_2_36() {
+    let root = r#"{
+      inputs.parent.url = "github:example/parent";
+      outputs = { self, parent }: {
+        packages.x86_64-linux.default = derivation {
+          name = parent.childName;
+          builder = "/never";
+          system = "x86_64-linux";
+        };
+      };
+    }"#;
+    let parent = r#"{
+      inputs.child.url = "github:example/child";
+      inputs.child.inputs.back.follows = "";
+      outputs = { self, child }: {
+        label = "via-parent";
+        childName = child.result;
+      };
+    }"#;
+    let child = archive(&[(
+        "flake.nix",
+        r#"{
+      inputs.back.url = "github:example/parent";
+      outputs = { self, back }: { result = back.label; };
+    }"#,
+    )]);
+    let run = |source: &str| {
+        let mid = archive(&[("flake.nix", source)]);
+        let pin = |repo: &str, hash: &str, inputs: Value| {
+            json!({
+              "original":{"type":"github","owner":"example","repo":repo},
+              "locked":{"type":"github","owner":"example","repo":repo,"rev":REV,
+                        "lastModified":1700000000,"narHash":hash},
+              "inputs": inputs
+            })
+        };
+        let lock = lock(
+            json!({
+                "mid":pin("parent",&mid.hash,json!({"child":"child"})),
+                "child":pin("child",&child.hash,json!({"back":["parent"]})),
+            }),
+            json!({"parent":"mid"}),
+        );
+        closure(root, &lock, &[("mid", &mid), ("child", &child)], "default")
+    };
+    let result = run(parent).unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/rbqzwz9jkvpqrdbwi7irz13dbbzkjk7y-via-parent.drv"
+    );
+    assert_eq!(
+        result.outputs()["out"],
+        "/nix/store/396x8g628sbqay7q7pxd5f752cnyw0fc-via-parent"
+    );
+    let error = run(&parent.replace("\"via-parent\"", "child.result")).unwrap_err();
+    assert_eq!(error.root(), &Error::Recursion);
+}
+
+#[test]
+fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
+    let root = r#"{
+      inputs.nixpkgs.url = "github:example/pkgs";
+      inputs.crane.url = "github:example/crane";
+      inputs.crane.inputs.nixpkgs.follows = "nixpkgs";
+      outputs = { self, nixpkgs, crane }: {
+        packages.x86_64-linux.default = derivation {
+          name = crane.label + nixpkgs.label;
+          builder = "/never";
+          system = "x86_64-linux";
+        };
+      };
+    }"#;
+    let child = r#"{ outputs = { self, ... }@inputs: {
+        label = if inputs ? nixpkgs then "injected-" else "plain-";
+    }; }"#;
+    let run = |source: &str, child: &str| {
+        let pkgs = archive(&[(
+            "flake.nix",
+            r#"{ outputs = { self }: { label = "pkgs"; }; }"#,
+        )]);
+        let crane = archive(&[("flake.nix", child)]);
+        let lock = lock(
+            json!({
+                "mid":github("pkgs",&pkgs.hash),
+                "child":github("crane",&crane.hash),
+            }),
+            json!({"nixpkgs":"mid","crane":"child"}),
+        );
+        closure(
+            source,
+            &lock,
+            &[("mid", &pkgs), ("child", &crane)],
+            "default",
+        )
+    };
+    let result = run(root, child).unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/kc033fzi8ycm36rx67rb05bmqhrwvh32-plain-pkgs.drv"
+    );
+    assert_eq!(
+        result.outputs()["out"],
+        "/nix/store/1shk7s64x1f8bn0hdihss3cmvj1i6j1l-plain-pkgs"
+    );
+
+    for bad in [
+        root.replace("nixpkgs.follows", "unknown.follows"),
+        root.replace("follows = \"nixpkgs\"", "follows = \"crane\""),
+        root.replace("follows = \"nixpkgs\"", "follows = throw \"ignored\""),
+        root.replace("nixpkgs.follows", "nixpkgs.url"),
+    ] {
+        assert!(run(&bad, child).is_err(), "{bad}");
+    }
+    let missing = child.replace(
+        "outputs =",
+        r#"inputs.nixpkgs.url = "github:example/pkgs"; outputs ="#,
+    );
+    assert!(run(root, &missing).is_err());
+}
+
+#[test]
+fn identical_catalogs_in_different_trees_share_the_verified_allowance() {
+    let catalog = format!(
+        r#"{{"entries":{{"x":{{"name":"ok"}}}}}}{}"#,
+        " ".repeat(3 << 20)
+    );
+    let left = archive(&[("data.json", &catalog), ("pad", &" ".repeat(9 << 20))]);
+    let right = archive(&[("copy.json", &catalog)]);
+    let mut nodes = json!({"left":github("left",&left.hash),"right":github("right",&right.hash)});
+    nodes["left"]["flake"] = json!(false);
+    nodes["right"]["flake"] = json!(false);
+    let lock = lock(nodes, json!({"left":"left","right":"right"}));
+    let flake = r#"{
+      inputs.left = { url = "github:example/left"; flake = false; };
+      inputs.right = { url = "github:example/right"; flake = false; };
+      outputs = { self, left, right }: {
+        packages.x86_64-linux.default = derivation {
+          name = "duplicate"; system = "x86_64-linux"; builder = "/ignore";
+          result = let read = p: (builtins.fromJSON (builtins.readFile p)).entries.x.name;
+            in builtins.seq (builtins.readFile (left + "/pad"))
+               (read (left + "/data.json") + read (right + "/copy.json"));
+        };
+      };
+    }"#;
+    let graph = closure(
+        flake,
+        &lock,
+        &[("left", &left), ("right", &right)],
+        "default",
+    )
+    .unwrap();
+    assert_eq!(
+        graph.derivations[&graph.drv_path].json["env"]["result"],
+        "okok"
+    );
+}

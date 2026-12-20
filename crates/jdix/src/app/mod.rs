@@ -26,8 +26,8 @@ mod trust;
 #[path = "../../tests/support/watchdog.rs"]
 mod watchdog;
 
-// The orchestration lives in mise-pkg-flake; jdix formats its results.
-use mise_pkg_flake::{devenv, flakeref, realise, source, store};
+// The orchestration lives in jdix-flake; jdix formats its results.
+use jdix_flake::{devenv, flakeref, realise, source, store};
 
 use args::{Command, FlakeCommand, Globals, JdixCli, ProfileCommand, StoreCommand};
 
@@ -110,11 +110,11 @@ macro_rules! from_display {
         }
     )*};
 }
-impl From<mise_pkg_flake::Error> for Error {
-    fn from(err: mise_pkg_flake::Error) -> Self {
+impl From<jdix_flake::Error> for Error {
+    fn from(err: jdix_flake::Error) -> Self {
         match err {
-            mise_pkg_flake::Error::Msg(m) => Self::Msg(m),
-            mise_pkg_flake::Error::Unsupported(m) => Self::Unsupported(m),
+            jdix_flake::Error::Msg(m) => Self::Msg(m),
+            jdix_flake::Error::Unsupported(m) => Self::Unsupported(m),
         }
     }
 }
@@ -122,9 +122,9 @@ impl From<mise_pkg_flake::Error> for Error {
 from_display!(
     io::Error,
     serde_json::Error,
-    mise_pkg_nix_build::BuildError,
-    mise_pkg_store::Error,
-    mise_pkg_nix_eval::Error
+    jdix_nix_build::BuildError,
+    jdix_store::Error,
+    jdix_nix_eval::Error
 );
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -140,7 +140,7 @@ impl Context {
         warn(message);
     }
 
-    /// Where mise-pkg-flake's warnings and progress go.
+    /// Where jdix-flake's warnings and progress go.
     pub fn report(&self) -> Report {
         Report {
             verbosity: self.globals.verbosity,
@@ -160,7 +160,7 @@ impl Context {
     /// A session for lock commands, which apply `--override-input`
     /// themselves.
     pub fn session_for_lock(&self) -> Result<realise::Session> {
-        let settings = mise_pkg_flake::Settings {
+        let settings = jdix_flake::Settings {
             root: dirs::root()?,
             cache_dir: dirs::cache()?,
             substituters: self.config.substituters.clone(),
@@ -203,7 +203,7 @@ pub struct Report {
     verbosity: i32,
 }
 
-impl mise_pkg_flake::Reporter for Report {
+impl jdix_flake::Reporter for Report {
     fn warn(&self, message: &str) {
         warn(message);
     }
@@ -437,7 +437,7 @@ fn usage_error(err: &usage_rs::Error<'_, '_>, words: &[&std::ffi::OsStr]) -> Err
 /// `HTTPS_PROXY`, `all_proxy` or `ALL_PROXY`, first set wins, with the hosts
 /// in `no_proxy` or `NO_PROXY` reached directly. A bare `host:port` means
 /// `http://host:port`.
-fn proxy(var: impl Fn(&str) -> Option<String>) -> Option<mise_pkg_flake::http::Proxy> {
+fn proxy(var: impl Fn(&str) -> Option<String>) -> Option<jdix_flake::http::Proxy> {
     let first = |names: &[&str]| {
         names
             .iter()
@@ -460,7 +460,7 @@ fn proxy(var: impl Fn(&str) -> Option<String>) -> Option<mise_pkg_flake::http::P
                 .collect()
         })
         .unwrap_or_default();
-    Some(mise_pkg_flake::http::Proxy { url, no_proxy })
+    Some(jdix_flake::http::Proxy { url, no_proxy })
 }
 
 #[cfg(test)]

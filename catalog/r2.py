@@ -21,7 +21,7 @@ ORIGIN = "nix.jdx.dev"
 LIMIT = 16 * 1024 * 1024
 POINTER_LIMIT = 256
 SNAPSHOT_LIMIT = 4096
-# Match the client's per-level limits in mise-pkg-index.
+# Match the client's per-level limits in jdix-index.
 ROOT_LIMIT = 32 * 1024
 BUCKET_LIMIT = 1024 * 1024
 SHARD_LIMIT = 4 * 1024 * 1024

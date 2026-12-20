@@ -1,0 +1,402 @@
+//! A build that sees its inputs at their original `/nix/store` paths, with a
+//! store shebang, a reference to another input and relocation afterwards.
+#![cfg(target_os = "linux")]
+
+use jdix_nix_build::{
+    BuildCache, BuildError, BuildGraph, Input, LocalObject, StoreInputs, StoreOutput, StorePlan,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+#[path = "store/multi.rs"]
+mod multi;
+
+const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
+const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
+const DATA: &str = "/nix/store/33333333333333333333333333333333-data";
+const DRV: &str = "44444444444444444444444444444444-answer.drv";
+const OUT: &str = "/nix/store/55555555555555555555555555555555-answer";
+const BUSYBOX_DRV: &str = "66666666666666666666666666666666-busybox.drv";
+/// Assembled at build time so planning cannot see it.
+const FOREIGN: &str = "77777777777777777777777777777777-elsewhere";
+// Synthetic NAR hashes. Only their format and identity matter here.
+const HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000";
+
+const SCRIPT: &str = r#"#!/nix/store/11111111111111111111111111111111-busybox/bin/sh
+set -eu
+test ! -e /proc/self/fd/9
+test ! -e /proc/self/fd/117
+echo builder-progress
+echo builder-diagnostic >&2
+bin=/nix/store/11111111111111111111111111111111-busybox/bin
+$bin/mkdir -p "$out/bin" "$out/share"
+printf '%s\n' "$data/value" > "$out/share/ref"
+IFS= read -r value < "$data/value"
+printf '%s\n' "$value" > "$out/share/value"
+$bin/ln -s "$data" "$out/share/data"
+printf '#!%s/sh\necho hello\n' "$bin" > "$out/bin/hello"
+$bin/chmod +x "$out/bin/hello"
+printf '%s\n' "$out" > "$out/share/self"
+printf '%s\n' "$NIX_STORE/${suffix-}" > "$out/share/extra"
+printf '%s\n' "$prefix" > "$out/share/prefix"
+{
+  printf '%s\n' "$HOME" "$NIX_BUILD_TOP" "$TMPDIR" "$NIX_STORE" "$PWD" "$PATH"
+  $bin/id -un
+  $bin/id -u
+  $bin/id -g
+  $bin/hostname
+  /bin/sh -c 'echo sandbox-sh'
+} > "$out/share/env"
+"#;
+
+fn object(store_path: &str, path: PathBuf, references: &[&str]) -> LocalObject {
+    LocalObject {
+        store_path: store_path.into(),
+        nar_hash: HASH.into(),
+        path,
+        references: references.iter().map(|r| (*r).to_owned()).collect(),
+    }
+}
+
+/// Unrelocated objects laid out like jdix-store, file objects included.
+fn inputs(objects: &Path, shell: &[u8]) -> StoreInputs {
+    let name = |path: &str| objects.join(&path["/nix/store/".len()..]);
+    let busybox = name(BUSYBOX);
+    fs::create_dir_all(busybox.join("bin")).unwrap();
+    fs::write(busybox.join("bin/sh"), shell).unwrap();
+    fs::set_permissions(busybox.join("bin/sh"), fs::Permissions::from_mode(0o555)).unwrap();
+    for applet in ["mkdir", "ln", "chmod", "id", "hostname"] {
+        symlink("sh", busybox.join("bin").join(applet)).unwrap();
+    }
+    let builder = name(BUILDER).join("file");
+    fs::create_dir(name(BUILDER)).unwrap();
+    fs::write(&builder, SCRIPT).unwrap();
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o555)).unwrap();
+    let data = name(DATA);
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("value"), "42\n").unwrap();
+    StoreInputs {
+        objects: vec![
+            object(BUSYBOX, busybox, &[]),
+            object(BUILDER, builder, &[BUSYBOX]),
+            object(DATA, data, &[]),
+        ],
+        bindings: BTreeMap::from([
+            (Input::Source(BUILDER[11..].into()), BUILDER.into()),
+            (Input::Source(DATA[11..].into()), DATA.into()),
+            (
+                Input::Output {
+                    drv: BUSYBOX_DRV.into(),
+                    output: "out".into(),
+                },
+                BUSYBOX.into(),
+            ),
+        ]),
+        sandbox_paths: BTreeMap::from([("/bin/sh".into(), format!("{BUSYBOX}/bin/sh"))]),
+    }
+}
+
+fn document(extra: Option<&str>) -> Value {
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let mut env = json!({
+        "builder": BUILDER,
+        "name": "answer",
+        "system": system,
+        "outputs": "out",
+        "out": OUT,
+        "data": DATA,
+        // `builtins.placeholder "out"`, resolved when the build starts.
+        "prefix": "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9/bin",
+    });
+    if let Some(suffix) = extra {
+        env["suffix"] = json!(suffix);
+    }
+    json!({
+        "version": 4,
+        "derivations": {
+            DRV: {
+                "version": 4,
+                "name": "answer",
+                "system": system,
+                "builder": BUILDER,
+                "args": [],
+                "env": env,
+                "inputs": {
+                    "srcs": [&BUILDER[11..], &DATA[11..]],
+                    "drvs": { BUSYBOX_DRV: { "outputs": ["out"], "dynamicOutputs": {} } }
+                },
+                "outputs": { "out": { "path": &OUT[11..] } }
+            }
+        }
+    })
+}
+
+fn build(
+    builds: &Path,
+    inputs: &StoreInputs,
+    extra: Option<&str>,
+) -> Result<StoreOutput, BuildError> {
+    let json = serde_json::to_vec(&document(extra)).unwrap();
+    let mut outputs = BuildGraph::from_json(&json, DRV, builds, inputs)?
+        .execute_trusted(&mut BuildCache::default())?;
+    Ok(outputs.remove("out").unwrap())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn builder_logs_go_to_stderr() {
+    // Capture the host streams separately, as a script reading the result path would.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "builds_at_store_paths_detects_references_and_relocates",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{stdout}\n{stderr}");
+    for marker in ["builder-progress", "builder-diagnostic"] {
+        assert!(!stdout.contains(marker), "{stdout}");
+        assert!(stderr.contains(marker), "{stderr}");
+    }
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn builds_at_store_paths_detects_references_and_relocates() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+
+    let output = build(&builds, &inputs, None).unwrap();
+    let tree = &output.object.path;
+    assert_eq!(output.object.store_path, OUT);
+    assert_eq!(tree.file_name().unwrap(), &OUT[11..]);
+    // Only the output remains in its build directory.
+    let entries: Vec<_> = tree.parent().unwrap().read_dir().unwrap().collect();
+    assert_eq!(entries.len(), 1);
+    let read = |relative: &str| fs::read_to_string(tree.join(relative)).unwrap();
+    assert_eq!(read("share/ref"), format!("{DATA}/value\n"));
+    assert_eq!(read("share/value"), "42\n");
+    assert_eq!(read("share/self"), format!("{OUT}\n"));
+    assert_eq!(read("share/prefix"), format!("{OUT}/bin\n"));
+    assert_eq!(
+        read("share/env"),
+        "/homeless-shelter\n/build\n/build\n/nix/store\n/build\n/path-not-set\n\
+         nixbld\n1000\n100\nlocalhost\nsandbox-sh\n"
+    );
+    assert_eq!(
+        fs::read_link(tree.join("share/data")).unwrap(),
+        Path::new(DATA)
+    );
+    // The builder script is an input, not a reference of the output.
+    let expected: BTreeSet<_> = [BUSYBOX, DATA, OUT].map(String::from).into();
+    assert_eq!(output.object.references, expected);
+    let closure: BTreeSet<_> = output
+        .runtime_closure
+        .iter()
+        .map(|o| o.store_path.clone())
+        .collect();
+    assert_eq!(closure, expected);
+    assert_eq!(output.runtime_closure[0], output.object);
+    assert!(output.object.nar_hash.starts_with("sha256:"));
+
+    let prefix = root.join("p");
+    fs::create_dir(&prefix).unwrap();
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = output.relocate(&prefix, &prefix).unwrap();
+    assert_eq!(report.objects.len(), 3);
+    assert_eq!(report.objects[0].source.store_path, OUT);
+    let local = |store_path: &str| {
+        report
+            .objects
+            .iter()
+            .find(|o| o.source.store_path == store_path)
+            .unwrap()
+            .path
+            .clone()
+    };
+    let (answer, data, busybox) = (local(OUT), local(DATA), local(BUSYBOX));
+    assert!(answer.starts_with(&prefix));
+    let read = |relative: &str| fs::read_to_string(answer.join(relative)).unwrap();
+    assert_eq!(read("share/ref"), format!("{}/value\n", data.display()));
+    assert_eq!(read("share/self"), format!("{}\n", answer.display()));
+    assert_eq!(
+        read("bin/hello"),
+        format!("#!{}/bin/sh\necho hello\n", busybox.display())
+    );
+    assert_eq!(fs::read_link(answer.join("share/data")).unwrap(), data);
+    // Canonical modes before relocation, the relocator's modes after.
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&tree.join("bin/hello")), 0o555);
+    assert_eq!(mode(&tree.join("share/ref")), 0o444);
+    assert_eq!(mode(&answer.join("bin/hello")), 0o555);
+    assert_eq!(fs::read_to_string(data.join("value")).unwrap(), "42\n");
+    for file in ["share/ref", "share/self", "share/env", "bin/hello"] {
+        assert!(!read(file).contains("/nix/store/1"), "{file}");
+    }
+
+    // Like Nix, a path that names no input or output is text. The audit
+    // lists it without adding it to the closure, and relocation points it
+    // at a path in the prefix that never exists.
+    let foreign = format!("/nix/store/{FOREIGN}");
+    let output = build(&builds, &inputs, Some(FOREIGN)).unwrap();
+    assert_eq!(output.dangling, BTreeSet::from([foreign.clone()]));
+    assert_eq!(output.object.references, expected);
+    assert!(
+        output
+            .runtime_closure
+            .iter()
+            .all(|o| o.store_path != foreign)
+    );
+    let prefix = root.join("q");
+    fs::create_dir(&prefix).unwrap();
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = output.relocate(&prefix, &prefix).unwrap();
+    assert_eq!(report.dangling, BTreeSet::from([foreign.clone()]));
+    let extra = fs::read_to_string(report.objects[0].path.join("share/extra")).unwrap();
+    let dangling = Path::new(extra.trim_end());
+    assert_eq!(dangling.as_os_str().len(), foreign.len());
+    assert!(dangling.starts_with(&prefix) && dangling.symlink_metadata().is_err());
+
+    // An input's hash with another name is a reference to Nix that
+    // relocation cannot map. It fails the build and frees its directory.
+    let before = builds.read_dir().unwrap().count();
+    let renamed = format!("{}-other", &DATA[11..43]);
+    match build(&builds, &inputs, Some(&renamed)) {
+        Err(BuildError::Reference { reference, .. }) => {
+            assert_eq!(reference, format!("/nix/store/{renamed}"));
+        }
+        other => panic!("expected a reference error, got {other:?}"),
+    }
+    assert_eq!(builds.read_dir().unwrap().count(), before);
+}
+
+#[test]
+fn runtime_plans_do_not_depend_on_private_locations() {
+    let plan = |shell: &[u8], extra: Option<&str>| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let inputs = inputs(&root.join("objects"), shell);
+        let doc = document(extra);
+        let derivation = doc["derivations"][DRV].clone();
+        let runtime = jdix_nix_runtime::DerivationPlan {
+            drv_path: format!("/nix/store/{DRV}"),
+            outputs: BTreeMap::from([("out".into(), OUT.into())]),
+            derivation,
+        };
+        let plan = StorePlan::from_runtime(&runtime, &root, &inputs).unwrap();
+        assert_eq!(
+            plan.store_paths(),
+            BTreeMap::from([("out".into(), OUT.into())])
+        );
+        let output = plan.output_paths().remove("out").unwrap();
+        assert!(output.starts_with(&root) && output.ends_with(&OUT[11..]));
+        // Planning reserves nothing.
+        assert_eq!(root.read_dir().unwrap().count(), 1);
+        let mut unbound = inputs.clone();
+        unbound.bindings.pop_first();
+        assert!(StorePlan::from_runtime(&runtime, &root, &unbound).is_err());
+        plan.recipe_id().to_owned()
+    };
+    let id = plan(b"not executed", None);
+    assert_eq!(plan(b"not executed", None), id);
+    assert_ne!(plan(b"not executed", Some(FOREIGN)), id);
+}
+
+#[test]
+fn validates_legacy_denylists_before_planning_the_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let inputs = inputs(&root.join("objects"), b"not executed");
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let mut job = document(None);
+    for (attr, value) in [
+        ("disallowedReferences", "missing-output"),
+        ("disallowedRequisites", "/tmp/elsewhere"),
+    ] {
+        job["derivations"][DRV]["env"][attr] = json!(value);
+        let error =
+            BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs);
+        assert!(matches!(error, Err(BuildError::Invalid(message)) if message.contains(attr)));
+        job["derivations"][DRV]["env"]
+            .as_object_mut()
+            .unwrap()
+            .remove(attr);
+    }
+    job["derivations"][DRV]["env"]["disallowedReferences"] = json!(format!("{DATA}\t out"));
+    BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs).unwrap();
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn audits_legacy_direct_and_transitive_denylists() {
+    const INDIRECT: &str = "/nix/store/88888888888888888888888888888888-indirect";
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut inputs = inputs(&root.join("objects"), &shell);
+    let indirect = root.join("objects").join(&INDIRECT[11..]);
+    fs::write(&indirect, b"indirect object").unwrap();
+    inputs
+        .objects
+        .iter_mut()
+        .find(|obj| obj.store_path == DATA)
+        .unwrap()
+        .references
+        .insert(INDIRECT.into());
+    inputs.objects.push(object(INDIRECT, indirect, &[]));
+
+    for (name, attr, value, rejected) in [
+        ("direct", "disallowedReferences", DATA, Some(DATA)),
+        ("self", "disallowedReferences", "out", Some(OUT)),
+        ("indirect-only", "disallowedReferences", INDIRECT, None),
+        (
+            "transitive",
+            "disallowedRequisites",
+            INDIRECT,
+            Some(INDIRECT),
+        ),
+    ] {
+        let builds = root.join(name);
+        fs::create_dir(&builds).unwrap();
+        let mut job = document(None);
+        job["derivations"][DRV]["env"][attr] = json!(value);
+        let plan = BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs)
+            .unwrap();
+        let result = plan.execute_trusted(&mut BuildCache::default());
+        if let Some(rejected) = rejected {
+            assert!(
+                matches!(&result, Err(BuildError::Disallowed { output, paths }) if output == OUT && paths == &[rejected]),
+                "{:?}",
+                result.err()
+            );
+            assert_eq!(builds.read_dir().unwrap().count(), 0);
+        } else {
+            let outputs = result.unwrap();
+            let output = &outputs["out"];
+            assert!(!output.object.references.contains(INDIRECT));
+            assert!(
+                output
+                    .runtime_closure
+                    .iter()
+                    .any(|item| item.store_path == INDIRECT)
+            );
+        }
+    }
+}

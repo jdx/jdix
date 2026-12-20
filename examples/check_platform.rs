@@ -12,8 +12,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native {
-    use mise_pkg::nix::{Client, install};
-    use mise_pkg_index::Resolution;
+    use jdix_index::Resolution;
+    use jdix_lib::nix::{Client, install};
     use std::collections::VecDeque;
     use std::env;
     use std::fs::{self, File};
@@ -28,7 +28,7 @@ mod native {
     fn approvals(input: impl Read, system: &str) -> Result<Vec<Resolution>> {
         let mut rows: Vec<Resolution> = serde_json::from_reader(input)?;
         // Apply the publisher's validation, including duplicate rejection.
-        mise_pkg_index::check_resolutions(&rows)?;
+        jdix_index::check_resolutions(&rows)?;
         rows.retain(|row| row.system == system);
         if rows.is_empty() {
             return Err(format!("no approved outputs for {system}").into());
@@ -451,7 +451,7 @@ mod native {
                 // unlinks package symlinks without following them. It accepts
                 // a missing path, so require the prefix the check created.
                 fs::symlink_metadata(&prefix).map_err(fatal)?;
-                mise_pkg_relocate::remove_tree(&prefix).map_err(fatal)?;
+                jdix_relocate::remove_tree(&prefix).map_err(fatal)?;
                 // The receiver only goes away once every worker has returned.
                 let _ = send.send((batch * queue.stride + offset, Outcome { log, error }));
             }

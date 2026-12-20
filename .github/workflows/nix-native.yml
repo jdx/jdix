@@ -94,7 +94,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: command -v bwrap || sudo apt-get install -y bubblewrap
       - name: Build the trusted installation checker
-        run: cargo build --locked --target-dir "$RUNNER_TEMP/target" -p mise-pkg --example check_platform
+        run: cargo build --locked --target-dir "$RUNNER_TEMP/target" -p jdix-lib --example check_platform
       - name: Fetch this run's plans
         env:
           GH_TOKEN: ${{ github.token }}

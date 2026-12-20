@@ -12,5 +12,5 @@ fuzz_target!(|data: &[u8]| {
     } else {
         "x-1-0.tar.bz2"
     };
-    let _ = mise_pkg_conda::fuzzing::parse_archive(name, bytes);
+    let _ = jdix_conda::fuzzing::parse_archive(name, bytes);
 });

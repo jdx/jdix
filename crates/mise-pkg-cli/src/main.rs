@@ -4,7 +4,7 @@ mod prompt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod store;
 
-use mise_pkg_index::{
+use jdix_index::{
     SHARD_LIMIT,
     feed::Snapshot,
     tree::{BUCKET_LIMIT, ROOT_LIMIT},

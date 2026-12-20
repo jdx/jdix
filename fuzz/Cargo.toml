@@ -2,7 +2,7 @@
 # separate workspace so libFuzzer and nightly-only flags stay out of normal
 # builds. Run one with `mise run fuzz:run <target>`.
 [package]
-name = "mise-pkg-fuzz"
+name = "jdix-fuzz"
 version = "0.0.0"
 edition = "2024"
 license = "MIT"
@@ -14,11 +14,11 @@ cargo-fuzz = true
 [dependencies]
 base64 = "0.22"
 libfuzzer-sys = "0.4"
-mise-pkg-conda = { path = "../crates/mise-pkg-conda", features = ["fuzzing"] }
-mise-pkg-index = { path = "../crates/mise-pkg-index" }
-mise-pkg-nix-eval = { path = "../crates/mise-pkg-nix-eval" }
-mise-pkg-relocate = { path = "../crates/mise-pkg-relocate", features = ["fuzzing"] }
-mise-pkg-store = { path = "../crates/mise-pkg-store" }
+jdix-conda = { path = "../crates/jdix-conda", features = ["fuzzing"] }
+jdix-index = { path = "../crates/jdix-index" }
+jdix-nix-eval = { path = "../crates/jdix-nix-eval" }
+jdix-relocate = { path = "../crates/jdix-relocate", features = ["fuzzing"] }
+jdix-store = { path = "../crates/jdix-store" }
 sha2 = "0.10"
 
 [workspace]

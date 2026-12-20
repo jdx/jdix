@@ -1,8 +1,8 @@
 //! The catalog channel pointer, the only feed input read before a signature.
 #![no_main]
 
+use jdix_index::feed::Checkpoint;
 use libfuzzer_sys::fuzz_target;
-use mise_pkg_index::feed::Checkpoint;
 
 fuzz_target!(|bytes: &[u8]| {
     if let Ok(checkpoint) = Checkpoint::from_pointer(bytes) {

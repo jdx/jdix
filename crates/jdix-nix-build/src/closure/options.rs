@@ -1,0 +1,161 @@
+//! Directory and option types for planning and replaying closures.
+use crate::{
+    BuildError, FixedOutputNars, LockedFetches, PublicGoProxy, Request, ShallowGitSources,
+};
+use jdix_nix_eval::verified::FlakeClosure;
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::Path;
+
+/// Private store and build directories used to plan, build, or replay a closure.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildDirs<'a> {
+    /// Directory holding verified, verbatim store objects.
+    pub store: &'a Path,
+    /// Private directory holding local build and download scratch trees.
+    pub builds: &'a Path,
+}
+
+impl<'a> BuildDirs<'a> {
+    /// Pair the private store and build directories.
+    pub const fn new(store: &'a Path, builds: &'a Path) -> Self {
+        Self { store, builds }
+    }
+
+    pub(crate) const fn as_tuple(self) -> (&'a Path, &'a Path) {
+        (self.store, self.builds)
+    }
+}
+
+/// Optional local inputs and download approvals for [super::ClosurePlan::new]
+/// and [super::ClosurePlan::for_dev_shell].
+#[derive(Clone, Copy, Default)]
+pub struct ClosureOptions<'a> {
+    pub(crate) sources: Option<&'a BTreeMap<String, &'a [u8]>>,
+    pub(crate) fixed_nars: Option<&'a FixedOutputNars<'a>>,
+    pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
+}
+
+impl<'a> ClosureOptions<'a> {
+    /// Default options with no extra local sources, fixed NARs, or Go proxy approvals.
+    pub const fn new() -> Self {
+        Self {
+            sources: None,
+            fixed_nars: None,
+            public_go_proxy: None,
+        }
+    }
+
+    /// Supply caller-authenticated source NARs keyed by original store path.
+    ///
+    /// Only direct source edges of uncached builds use this map. Each match
+    /// is verified against its recursive SHA-256 store identity (no references)
+    /// and never falls back to a cache lookup on failure.
+    #[must_use]
+    pub const fn with_sources(mut self, sources: &'a BTreeMap<String, &'a [u8]>) -> Self {
+        self.sources = Some(sources);
+        self
+    }
+
+    /// Supply recursive fixed-output NARs to use after a definite cache miss.
+    ///
+    /// Each archive must name a declared fixed output. An invalid NAR stops planning.
+    #[must_use]
+    pub const fn with_fixed_nars(mut self, fixed_nars: &'a FixedOutputNars<'a>) -> Self {
+        self.fixed_nars = Some(fixed_nars);
+        self
+    }
+
+    /// Enable the reviewed Go-module recipe for explicitly approved public
+    /// module versions on signed-cache misses.
+    #[must_use]
+    pub const fn with_public_go_proxy(mut self, proxy: &'a PublicGoProxy) -> Self {
+        self.public_go_proxy = Some(proxy);
+        self
+    }
+}
+
+/// Type-erased source view over [LockedFetches] for [PlanOptions].
+pub(crate) trait PlanFetches {
+    fn plan_sources<'s>(
+        &'s self,
+        closure: &FlakeClosure,
+    ) -> Result<BTreeMap<String, &'s [u8]>, BuildError>;
+}
+
+impl<F, R> PlanFetches for LockedFetches<'_, F>
+where
+    F: FnMut(&Request<'_>) -> io::Result<R> + Send,
+    R: Read,
+{
+    fn plan_sources<'s>(
+        &'s self,
+        closure: &FlakeClosure,
+    ) -> Result<BTreeMap<String, &'s [u8]>, BuildError> {
+        LockedFetches::plan_sources(self, closure)
+    }
+}
+
+/// Optional evaluation-fetched trees, Go module approvals, and shallow Git
+/// sources for planning or replaying a [crate::LocalFlake] closure.
+#[derive(Clone, Copy, Default)]
+pub struct PlanOptions<'a> {
+    pub(crate) fetches: Option<&'a (dyn PlanFetches + 'a)>,
+    pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
+    pub(crate) shallow_git: Option<&'a ShallowGitSources<'a>>,
+}
+
+impl<'a> PlanOptions<'a> {
+    /// Default options with no extra fetched trees, Go proxy approvals, or shallow Git trees.
+    pub const fn new() -> Self {
+        Self {
+            fetches: None,
+            public_go_proxy: None,
+            shallow_git: None,
+        }
+    }
+
+    /// Supply the verified trees fetched while evaluating the closure.
+    ///
+    /// Supply the same trees when restoring or replaying a recorded receipt.
+    #[must_use]
+    pub fn with_fetches<'f, F, R>(mut self, fetches: &'a LockedFetches<'f, F>) -> Self
+    where
+        'f: 'a,
+        F: FnMut(&Request<'_>) -> io::Result<R> + Send + 'a,
+        R: Read + 'a,
+    {
+        self.fetches = Some(fetches);
+        self
+    }
+
+    /// Supply the host's explicit public Go module approvals.
+    ///
+    /// Receipts grant no approvals on their own; reapply current approvals on
+    /// replay or restoration.
+    #[must_use]
+    pub const fn with_public_go_proxy(mut self, proxy: &'a PublicGoProxy) -> Self {
+        self.public_go_proxy = Some(proxy);
+        self
+    }
+
+    /// Supply the demand-verified shallow Git trees authenticated by
+    /// [crate::LocalFlake::resolve_with_sources_trusted].
+    ///
+    /// Every grant must have been demanded by the unchanged selection.
+    #[must_use]
+    pub const fn with_shallow_git(mut self, git: &'a ShallowGitSources<'a>) -> Self {
+        self.shallow_git = Some(git);
+        self
+    }
+
+    pub(crate) fn plan_sources(
+        &self,
+        closure: &FlakeClosure,
+    ) -> Result<BTreeMap<String, &'a [u8]>, BuildError> {
+        match self.fetches {
+            Some(fetches) => fetches.plan_sources(closure),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+}

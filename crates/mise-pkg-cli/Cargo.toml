@@ -11,9 +11,9 @@ name = "mise-pkg"
 path = "src/main.rs"
 
 [dependencies]
-mise-pkg-catalog = { version = "=0.0.3", path = "../mise-pkg-catalog" }
-mise-pkg-index = { version = "=0.0.3", path = "../mise-pkg-index" }
-mise-pkg-store = { version = "=0.0.3", path = "../mise-pkg-store" }
+jdix-catalog = { version = "=0.0.3", path = "../jdix-catalog" }
+jdix-index = { version = "=0.0.3", path = "../jdix-index" }
+jdix-store = { version = "=0.0.3", path = "../jdix-store" }
 usage-rs = { version = "7", features = ["completions", "diagnostics"] }
 
 [dev-dependencies]

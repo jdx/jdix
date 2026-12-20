@@ -97,7 +97,7 @@ make_pr_repo() {
   git -C "$base/work" config user.email fixture@example.com
   git -C "$base/work" config core.hooksPath /dev/null
   git -C "$base/work" remote add origin "$base/origin.git"
-  mkdir -p "$base/work/.buildkite" "$base/work/docs" "$base/work/src" "$base/work/catalog" "$base/work/crates/mise-pkg-nix-eval/src"
+  mkdir -p "$base/work/.buildkite" "$base/work/docs" "$base/work/src" "$base/work/catalog" "$base/work/crates/jdix-nix-eval/src"
   cp "$BATS_TEST_DIRNAME/../.buildkite/run.sh" "$base/work/.buildkite/run.sh"
   cat > "$base/work/.buildkite/bootstrap.sh" <<'SH'
 echo "REACHED_BOOTSTRAP"
@@ -107,7 +107,7 @@ SH
   printf '# doc\n' > "$base/work/docs/guide.md"
   printf '// lib\n' > "$base/work/src/lib.rs"
   printf '{}\n' > "$base/work/catalog/review.json"
-  printf '// eval\n' > "$base/work/crates/mise-pkg-nix-eval/src/lib.rs"
+  printf '// eval\n' > "$base/work/crates/jdix-nix-eval/src/lib.rs"
   git -C "$base/work" add .
   git -C "$base/work" commit --quiet --no-gpg-sign -m initial
   git -C "$base/work" push --quiet origin main
@@ -155,7 +155,7 @@ SH
 
 @test "unrelated crate PR skips catalog:check but runs test jobs" {
   work=$(make_pr_repo)
-  printf '// change\n' >> "$work/crates/mise-pkg-nix-eval/src/lib.rs"
+  printf '// change\n' >> "$work/crates/jdix-nix-eval/src/lib.rs"
   git -C "$work" commit --quiet --no-gpg-sign -am 'feat(nix-eval): change'
   cd "$work"
 

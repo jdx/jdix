@@ -90,11 +90,11 @@ fn transitive_metadata_must_be_present_and_authentic() {
             })
             .unwrap_err();
         match error {
-            InstallError::Cache(mise_pkg_store::Error::Fetch { key, source }) if missing => {
+            InstallError::Cache(jdix_store::Error::Fetch { key, source }) if missing => {
                 assert_eq!(key, LIBIDN2);
                 assert_eq!(source.kind(), io::ErrorKind::NotFound);
             }
-            InstallError::Cache(mise_pkg_store::Error::Metadata { path, .. }) if !missing => {
+            InstallError::Cache(jdix_store::Error::Metadata { path, .. }) if !missing => {
                 assert_eq!(crate::narinfo_path(&path).unwrap(), LIBIDN2);
             }
             other => panic!("unexpected error: {other}"),

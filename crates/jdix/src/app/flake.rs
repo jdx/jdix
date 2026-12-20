@@ -4,8 +4,8 @@ use super::flakeref;
 
 use super::source::{self, Flake};
 use super::{Context, Error, Result};
-use mise_pkg_nix_eval::verified::{Attribute, AttributeRequest};
-use mise_pkg_nix_eval::{CompatibilityTarget, Expression};
+use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+use jdix_nix_eval::{CompatibilityTarget, Expression};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -42,7 +42,7 @@ fn description(flake: &Flake) -> Option<String> {
         .evaluate_printed(&expression)
         .ok()?
     {
-        mise_pkg_nix_eval::Printed::String(text) => Some(text),
+        jdix_nix_eval::Printed::String(text) => Some(text),
         _ => None,
     }
 }
@@ -84,7 +84,7 @@ fn encode(value: &str) -> String {
 /// credentials.
 fn locked_url(locked: &Value) -> String {
     let s = |key: &str| locked[key].as_str().unwrap_or_default().to_owned();
-    let url = || mise_pkg_flake::http::redact_url(&s("url"));
+    let url = || jdix_flake::http::redact_url(&s("url"));
     let mut query = Vec::new();
     let base = match locked["type"].as_str().unwrap_or_default() {
         "github" | "gitlab" | "sourcehut" => {
@@ -456,7 +456,7 @@ fn local_dir(text: Option<&str>) -> Result<PathBuf> {
 fn relock(
     ctx: &Context,
     text: Option<&str>,
-    update: impl FnOnce(mise_pkg_nix_build::FlakeLocker) -> mise_pkg_nix_build::FlakeLocker,
+    update: impl FnOnce(jdix_nix_build::FlakeLocker) -> jdix_nix_build::FlakeLocker,
 ) -> Result<()> {
     let session = ctx.session_for_lock()?;
     let dir = local_dir(text)?;
@@ -481,10 +481,7 @@ fn relock(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(Error::msg(format!("{}: {err}", lock_path.display()))),
     };
-    let mut locker = update(mise_pkg_nix_build::FlakeLocker::new(
-        &flake_nix,
-        old.as_deref(),
-    ));
+    let mut locker = update(jdix_nix_build::FlakeLocker::new(&flake_nix, old.as_deref()));
     for (input, reference) in &ctx.globals.overrides {
         locker = locker.override_input(input, reference);
     }
@@ -597,7 +594,7 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
         _ => cmd.flake.clone(),
     };
     let mut send = session.sender();
-    let prefetched = mise_pkg_nix_build::prefetch_flake(&reference, |request| send(request))?;
+    let prefetched = jdix_nix_build::prefetch_flake(&reference, |request| send(request))?;
     if cmd.json {
         println!("{}", prefetched.json());
     } else {

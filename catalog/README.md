@@ -154,7 +154,7 @@ verified their shards from the origin, and published objects are immutable
 and never deleted. The publisher reaches that root only through digests from
 the journal's pointer, and uploads every bucket if any read fails. To repair
 a lost shard, restore its exact bytes; its digest names them. See the
-[index format](../crates/mise-pkg-index/README.md).
+[index format](../crates/jdix-index/README.md).
 
 If public delivery of a reviewed object fails, restore the exact bytes at
 its digest before renewing. A missing or corrupt object blocks native checks
@@ -171,4 +171,4 @@ before retrying. Never reset the sequence for an existing key. To revert a
 package, review its earlier pins on main and publish a higher sequence.
 To rotate, bootstrap a fresh journal for the new public key and distribute
 the new key and minimum checkpoint independently before switching readers.
-See the [catalog protocol](../crates/mise-pkg-catalog/README.md).
+See the [catalog protocol](../crates/jdix-catalog/README.md).

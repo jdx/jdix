@@ -1,0 +1,812 @@
+//! Explicit development commands over already realised, unrelocated inputs.
+
+use super::store::{Context, LocalObject, Pool, StorePlan, check_sandbox_paths};
+use super::{Derivation, STORE};
+use crate::{BuildError, Input};
+#[cfg(target_os = "linux")]
+use crate::{SandboxError, check_sandbox, sandbox::Workspace};
+use BuildError::{Invalid, Unsupported};
+use jdix_nix_eval::verified::FlakeClosure;
+use jdix_store::source::{Entry, LargeSource};
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::OsStr,
+    process::{Command, ExitStatus, Output},
+};
+
+mod capture;
+mod host;
+pub use host::{DevShellLaunch, DevShellProgram, HookExports};
+#[cfg(target_os = "macos")]
+mod darwin;
+mod reuse;
+pub use capture::{DataVariables, DevShellEnv};
+mod environment;
+#[cfg(target_os = "linux")]
+mod libraries;
+pub use environment::{DevEnvironment, DevShellOutput, ShellVariable};
+#[cfg(target_os = "linux")]
+pub use libraries::DevShellLibraries;
+
+#[cfg(target_os = "linux")]
+const READ_LIBRARIES: &str = r#"
+readonly mise_pkg_config="$1" mise_cmake="$2" || exit 125
+shift 2
+"#;
+
+#[cfg(target_os = "linux")]
+const EXPORT_LIBRARIES: &str = r#"
+if [[ -n $mise_pkg_config ]]; then
+    export PKG_CONFIG_PATH="$mise_pkg_config${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" || exit 125
+fi
+if [[ -n $mise_cmake ]]; then
+    export CMAKE_PREFIX_PATH="$mise_cmake${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}" || exit 125
+fi
+"#;
+
+// Source at Bash top level so declarations survive. Keep the original argv
+// even if setup uses `set --`. Never interpolate user text into shell code.
+const SETUP: &str = r#"
+set -e
+readonly mise_dev_home="$NIX_BUILD_TOP"
+readonly mise_dev_dir="$1"
+readonly mise_dev_root="$2"
+shift 2
+readonly -a mise_dev_argv=("$@")
+set --
+# Check access under the actual sandbox identity before setup runs.
+if [[ $mise_dev_dir != "$mise_dev_home" ]] &&
+   [[ ! -r $mise_dev_root || ! -x $mise_dev_root || ! -r $mise_dev_dir || ! -x $mise_dev_dir ]]; then
+    echo "development checkout or working directory is inaccessible in the sandbox" >&2
+    exit 125
+fi
+trap 'if (( $? == 0 )); then echo "stdenv setup exited before the command" >&2; exit 125; fi' EXIT
+. "$stdenv/setup" </dev/null >&2
+mise_setup_status=$?
+if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
+export HOME="$mise_dev_home"
+builtin cd -P -- "$mise_dev_dir" || exit 125
+[[ . -ef "$mise_dev_dir" ]] || exit 125
+if [[ $mise_dev_dir != "$mise_dev_home" && $PWD != "$mise_dev_root" && $PWD != "$mise_dev_root"/* ]]; then
+    exit 125
+fi
+"#;
+
+#[cfg(target_os = "linux")]
+const HOOK: &str = r#"
+IFS= builtin read -r -d '' shellHook < /mise-shell-hook || exit 125
+# Match nix develop: a hook may exit the session, including with 0.
+# An ordinary false command does not abort unless the hook opts in.
+trap - EXIT
+set +eu
+set +o pipefail
+# nix develop starts another Bash after capturing stdenv. Do not
+# pass setup's arguments or its glob and substitution modes to hooks.
+set --
+shopt -u nullglob
+if shopt -q inherit_errexit 2>/dev/null; then shopt -u inherit_errexit; fi
+export shellHook || exit 125
+builtin eval -- "$shellHook"
+"#;
+
+/// For a capture: like `nix print-dev-env`, setup sees the hook as an
+/// exported `shellHook`, and the capture records what setup left. Nothing
+/// runs it.
+#[cfg(target_os = "linux")]
+const SETUP_HOOK: &str = r#"
+IFS= builtin read -r -d '' shellHook < /mise-shell-hook || exit 125
+export shellHook || exit 125
+"#;
+
+/// How a launch uses the prepared shell hook.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum Hook<'a> {
+    /// Run it after setup, before the command.
+    Run(&'a str),
+    /// Export it to setup as data, for a capture.
+    Setup(&'a str),
+}
+
+const EXEC: &str = r#"
+exec -- "${mise_dev_argv[@]}"
+"#;
+
+/// A development shell for a single-output stdenv derivation using Bash.
+/// Structured shell roots are unsupported. A structured stdenv input may
+/// still provide the shell used to run a conventional root.
+///
+/// Like `nix develop --command`, run the tool in the environment initialized
+/// by the shell's stdenv instead of building the shell output. This is a pure,
+/// disposable environment with no host network or inherited environment.
+/// Project files require explicit opt-in per invocation. Only Linux also
+/// supports opting into a live checkout or running the shell hook.
+pub struct DevShellPlan {
+    plan: StorePlan,
+    hook: Option<String>,
+    /// The hook with resolved placeholders. On Linux the output is
+    /// `/build/out` here, as in the rest of the environment.
+    command_hook: Option<String>,
+}
+
+/// A shell configuration that passed [DevShellPlan::preflight].
+struct Checked {
+    shell: String,
+    drv: Derivation,
+    /// The shell's output path, which Linux rewrites to /build/out here.
+    /// macOS rewrites it at execution, once the work directory is known.
+    #[cfg(target_os = "linux")]
+    out: String,
+    bindings: BTreeMap<Input, String>,
+}
+
+impl DevShellPlan {
+    /// Maximum number of non-root files, directories and links combined
+    /// in a development snapshot. Hosts can check this before staging inputs.
+    pub const MAX_SNAPSHOT_ENTRIES: usize = 16_384;
+
+    /// Plan without running anything. Supply the selected flake closure and
+    /// authenticated, immutable store objects for its direct inputs and their
+    /// transitive references, including the stdenv shell. On Linux ordinary
+    /// passAsFile values are staged in the command's private /build. The
+    /// shell hook and shell control variables cannot use file transport.
+    /// Extra objects are not mounted. No shell output, package build or host Nix is needed.
+    pub fn new(closure: &FlakeClosure, objects: &[LocalObject]) -> Result<Self, BuildError> {
+        let Checked {
+            shell,
+            drv,
+            #[cfg(target_os = "linux")]
+            out,
+            bindings,
+        } = Self::checked(closure)?;
+        let pool = Pool::new(objects)?;
+        let sandbox_paths = BTreeMap::from([("/bin/sh".into(), shell.clone())]);
+        check_sandbox_paths(&sandbox_paths, &pool)?;
+        let context = Context {
+            // Only used to derive a build directory. Development commands
+            // use a private tmpfs instead of reserving an output on the host.
+            builds: Path::new("/build"),
+            pool: &pool,
+            sandbox_paths: &sandbox_paths,
+        };
+        let mut plan = StorePlan::prepare_unbuilt(&drv, b"dev-shell", &context, &bindings)?;
+        // Never let passAsFile turn the withheld hook into a readable
+        // shellHookPath, or replace a required setup binding by a file.
+        for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
+            if drv.env.contains_key(key) && !plan.env.contains_key(key) {
+                return Err(Unsupported(format!("passAsFile for {key}")));
+            }
+        }
+        if !bindings
+            .values()
+            .any(|path| Some(path) == plan.env.get("stdenv"))
+        {
+            return Err(Invalid("stdenv is not a direct input".into()));
+        }
+        let hook = drv.env.get("shellHook").cloned();
+        plan.builder = shell;
+        plan.args = vec!["--noprofile".into(), "--norc".into(), "-c".into()];
+        // On macOS the work directory is only known at execution. Rewrite
+        // the resolved output placeholders there along with the inputs.
+        #[cfg(target_os = "linux")]
+        {
+            let output = format!("{STORE}{out}");
+            for value in plan
+                .env
+                .values_mut()
+                .chain(plan.build_files.iter_mut().map(|(_, text)| text))
+            {
+                if value.contains(&output) {
+                    *value = value.replace(&output, "/build/out");
+                }
+            }
+        }
+        plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
+        // Remove the hook before setup, after resolving output placeholders.
+        Ok(Self {
+            command_hook: plan.env.remove("shellHook"),
+            plan,
+            hook,
+        })
+    }
+
+    /// Check everything about the shell that needs no store objects, so a
+    /// planner can reject it before any of its inputs are fetched or built.
+    pub(crate) fn preflight(closure: &FlakeClosure) -> Result<(), BuildError> {
+        let Checked { drv, .. } = Self::checked(closure)?;
+        // Before anything is built, the builder must also be a store object
+        // the graph declares, and no value may hold NUL. Staging, here and
+        // in cache-only callers, checks the builder against the realized
+        // runtime closure instead, which a planner only knows afterwards.
+        let declared = |name: &str| {
+            closure
+                .derivations
+                .values()
+                .flat_map(|node| node.outputs.values())
+                .chain(&closure.sources)
+                .any(|path| path.strip_prefix(STORE) == Some(name))
+        };
+        super::store::check_references(&drv, declared)
+    }
+
+    /// [Self::preflight], returning the stdenv shell, the parsed shell
+    /// derivation with its output, and the store path of each input.
+    fn checked(closure: &FlakeClosure) -> Result<Checked, BuildError> {
+        let shell = crate::closure::dev_shell(closure)?;
+        // The shell is mounted as /bin/sh, so its path takes the sandbox
+        // path rules: no empty, `.` or `..` component below the store name.
+        super::store::check_sandbox_source(&shell)?;
+        let name = closure
+            .drv_path
+            .strip_prefix(STORE)
+            .ok_or_else(|| Invalid("expected a store derivation".into()))?;
+        let root = &closure.derivations[&closure.drv_path];
+        let drv: Derivation = serde_json::from_value(root.json.clone())?;
+        // A structured shell can supply hooks and startup settings through
+        // .attrs.sh, outside the environment checks below. Never source it.
+        if drv.structured_attrs.is_some() {
+            return Err(Unsupported(
+                "structured development shell attributes".into(),
+            ));
+        }
+        // Never built, so lists that only check its outputs do not apply.
+        drv.validate_dev_root(name)?;
+        #[cfg(target_os = "macos")]
+        let out = drv.without_build_files()?;
+        #[cfg(target_os = "linux")]
+        let out = drv.single_out()?;
+        if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
+            return Err(Invalid(format!("inconsistent shell output {out}")));
+        }
+        for key in drv.env.keys() {
+            if matches!(key.as_str(), "BASH_ENV" | "ENV" | "SHELLOPTS" | "BASHOPTS")
+                || key.starts_with("BASH_FUNC_")
+            {
+                return Err(Unsupported(format!("shell startup variable {key}")));
+            }
+        }
+        // Never let passAsFile turn the withheld hook into a readable
+        // shellHookPath, or replace a required setup binding by a file.
+        let pass_as_file: Vec<_> = drv
+            .env
+            .get("passAsFile")
+            .into_iter()
+            .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
+            .collect();
+        for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
+            if drv.env.contains_key(key) && pass_as_file.contains(&key) {
+                return Err(Unsupported(format!("passAsFile for {key}")));
+            }
+        }
+        let mut bindings = BTreeMap::new();
+        for edge in drv.inputs.required()? {
+            let path = match &edge {
+                Input::Source(src) => {
+                    let path = format!("{STORE}{src}");
+                    if !closure.sources.contains(&path) {
+                        return Err(Invalid(format!("undeclared shell source {path}")));
+                    }
+                    path
+                }
+                Input::Output { drv, output } => closure.derivations[&format!("{STORE}{drv}")]
+                    .outputs
+                    .get(output)
+                    .ok_or_else(|| Invalid(format!("missing shell input {drv}:{output}")))?
+                    .clone(),
+            };
+            bindings.insert(edge, path);
+        }
+        if !bindings
+            .values()
+            .any(|path| Some(path) == drv.env.get("stdenv"))
+        {
+            return Err(Invalid("stdenv is not a direct input".into()));
+        }
+        Ok(Checked {
+            #[cfg(target_os = "linux")]
+            out: out.to_string(),
+            shell,
+            drv,
+            bindings,
+        })
+    }
+
+    /// The derivation's original hook, for inspection only.
+    pub fn shell_hook(&self) -> Option<&str> {
+        self.hook.as_deref()
+    }
+
+    /// The verified store objects the shell uses: its inputs, the stdenv
+    /// shell and their complete reference closures, in store path order.
+    /// These are the objects the sandbox mounts, and that
+    /// [Self::relocate_inputs] relocates.
+    pub fn inputs(&self) -> impl Iterator<Item = &LocalObject> {
+        self.plan.closure.values()
+    }
+
+    /// Relocate [Self::inputs] into a private prefix with `jdix_relocate`,
+    /// for a host shell that uses a captured [DevEnvironment]. `output` and
+    /// `prefix` follow [jdix_relocate::relocate_trees]: empty, private
+    /// (0700), user-owned, exclusively held, and a prefix reserved for this
+    /// exact closure and short enough for its store paths. Publish `output`
+    /// at `prefix` only after success, and discard it on error. Each
+    /// reported object's `path` is its host path; pass the report to
+    /// [DevEnvironment::relocate]. Keep the prefix unchanged while any shell
+    /// uses it, and check it with [jdix_relocate::Report::verify_at]
+    /// before reusing it. The shell's own output is not an input and is
+    /// never relocated.
+    pub fn relocate_inputs(
+        &self,
+        output: &Path,
+        prefix: &Path,
+    ) -> Result<jdix_relocate::Report, BuildError> {
+        let trees = super::store::relocation_trees(self.inputs());
+        Ok(jdix_relocate::relocate_trees(&trees, output, prefix)?)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DevShellPlan {
+    /// Run one explicit argv with null stdin and captured stdout and stderr.
+    /// The caller must trust setup, all inputs and the command, keep the
+    /// objects immutable and impose resource limits. Every call gets a fresh /build.
+    ///
+    /// The status describes the whole sandbox invocation. A plain `exit 0`
+    /// during setup is reported as 125. Setup must return normally: it can
+    /// replace the EXIT trap or exec another program, so success alone cannot
+    /// attest that the requested command ran.
+    pub fn run_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
+        self.invoke(argv, None, None, Command::output)
+    }
+
+    /// Run stdenv setup once with no checkout, network or hook, and capture
+    /// the environment it leaves as data instead of running a command. The
+    /// variables name inputs at their original store paths, as this
+    /// sandbox mounts them. See [DevShellEnv] for what is kept. The caller
+    /// must trust setup and its inputs, as for [Self::run_trusted].
+    pub fn capture_env(&self) -> Result<DevShellEnv, BuildError> {
+        let output = self.launch(
+            None,
+            None,
+            ("", capture::CAPTURE),
+            &[] as &[&OsStr],
+            Command::output,
+        )?;
+        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
+    }
+
+    /// Run with inherited stdin, stdout and stderr, in a fresh private /build.
+    /// See [Self::run_trusted] for the trust and exit status contract. Setup
+    /// receives null stdin. This does not allocate a terminal or enable hooks.
+    pub fn status_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<ExitStatus, BuildError> {
+        self.invoke(argv, None, None, Command::status)
+    }
+
+    /// Like [Self::status_trusted], with an explicit read-only checkout.
+    ///
+    /// Supply an absolute checkout directory and a relative working directory
+    /// within it (use `.` for the root). Neither may traverse symlinks or
+    /// parent components. The entire checkout is visible at /workspace,
+    /// including untracked files, Git metadata, sockets and nested mounts.
+    /// Only supply a trusted tree safe to expose to setup and the command.
+    /// Keep it and its ancestors stable until the command exits. The sandbox
+    /// may lack host supplementary groups. It returns 125 before setup if
+    /// it cannot read and traverse the checkout root and working directory.
+    ///
+    /// Requires Linux openat2 and Bubblewrap --ro-bind-fd. Failure never
+    /// retries with a path-based mount or outside the sandbox.
+    pub fn status_trusted_in(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        checkout: &Path,
+        cwd: &Path,
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(
+            argv,
+            Some(Checkout::open(checkout, cwd)?),
+            None,
+            Command::status,
+        )
+    }
+
+    /// Run in a read-only checkout with one verified library group.
+    /// Prepend its discovery paths after setup. This never runs shellHook.
+    pub fn status_trusted_in_with_libraries(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        checkout: &Path,
+        cwd: &Path,
+        libraries: &DevShellLibraries,
+    ) -> Result<ExitStatus, BuildError> {
+        let mut checkout = Checkout::open(checkout, cwd)?;
+        checkout.libraries = Some(libraries);
+        self.invoke(argv, Some(checkout), None, Command::status)
+    }
+
+    /// Run setup with null stdin and inherited stderr in a fresh private
+    /// /build, then record the variables and functions it defined, as
+    /// `nix print-dev-env` does. Setup sees the prepared hook as the exported
+    /// variable `shellHook`, and what setup leaves there is recorded. The
+    /// hook itself never runs.
+    /// See [DevEnvironment] for what is recorded. Values name store objects
+    /// at their logical `/nix/store` paths, which exist only inside the
+    /// sandbox. Use [Self::relocate_inputs] and [DevEnvironment::relocate]
+    /// to rewrite them for the host. The shell's output is `/build/out`, as
+    /// [DevEnvironment::outputs] reports.
+    ///
+    /// Trust setup and all inputs, and impose resource limits, as for
+    /// [Self::run_trusted]. A failed setup returns [BuildError::Failed].
+    /// Setup must return normally: if it exits or replaces the shell, this
+    /// fails. Whatever setup prints, and traps it leaves until capture
+    /// clears them, goes to stderr. Capturing needs stdenv's Bash to be
+    /// 4.4 or later.
+    pub fn environment_trusted(&self) -> Result<DevEnvironment, BuildError> {
+        let output = self.launch(
+            None,
+            self.command_hook.as_deref().map(Hook::Setup),
+            (environment::KEEP_STDOUT, environment::CAPTURE),
+            &[] as &[&str],
+            |command| command.stderr(std::process::Stdio::inherit()).output(),
+        )?;
+        if !output.status.success() {
+            return Err(BuildError::Failed(output.status));
+        }
+        let mut environment = environment::parse(&output.stdout)?;
+        environment.outputs.insert(
+            "out".into(),
+            DevShellOutput {
+                store_path: format!("{STORE}{}", self.plan.outputs["out"]),
+                path: "/build/out".into(),
+            },
+        );
+        Ok(environment)
+    }
+
+    /// Like [Self::run_trusted], explicitly trusting the shell hook as Bash
+    /// code for this invocation. The hook runs after setup in the same shell
+    /// that launches the command, with access to its streams and arguments.
+    /// It can export variables, change directories, replace the command or
+    /// exit early, even with status zero. A plain `false` does not abort
+    /// unless the hook enables errexit. A missing hook is a no-op.
+    /// The prepared hook is exported as `shellHook`. Its full environment
+    /// entry including the NUL terminator must fit in 128 KiB. The combined
+    /// environment and argv remain subject to the host's exec limits.
+    pub fn run_trusted_with_hook(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
+        self.invoke(argv, None, self.command_hook.as_deref(), Command::output)
+    }
+
+    /// Like [Self::run_trusted_with_hook] with inherited standard streams.
+    /// The trusted hook can read stdin before the requested command.
+    pub fn status_trusted_with_hook(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(argv, None, self.command_hook.as_deref(), Command::status)
+    }
+
+    /// Like [Self::status_trusted_in], explicitly trusting the hook with the
+    /// entire checkout and inherited streams. The hook starts in the requested
+    /// directory. See [Self::run_trusted_with_hook] for exit status semantics.
+    pub fn status_trusted_in_with_hook(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        checkout: &Path,
+        cwd: &Path,
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(
+            argv,
+            Some(Checkout::open(checkout, cwd)?),
+            self.command_hook.as_deref(),
+            Command::status,
+        )
+    }
+
+    /// Run a command in a disposable writable copy of selected project files.
+    /// Like [Self::status_trusted_in], this does not run the shell hook.
+    ///
+    /// Pass a [LargeSource] such as [crate::LocalFlake::source] or a selected
+    /// [jdix_store::source::SourceSnapshot::index] safe to share with
+    /// setup and the command. No live checkout is mounted. Each invocation
+    /// creates a fresh /workspace in tmpfs, including any selected Git metadata.
+    /// Writes disappear on exit. Use a relative directory in the snapshot as
+    /// `cwd`, or `.` for its root. Links are not followed when choosing it.
+    ///
+    /// Limited to [Self::MAX_SNAPSHOT_ENTRIES]. Up to 512 entries use
+    /// Bubblewrap --args, one descriptor per regular
+    /// file and at most 1 MiB of metadata. Larger snapshots require Linux
+    /// openat2, a private tmpfs mounted at `/run/user/<uid>` and Bubblewrap
+    /// --tmp-overlay. Links in large snapshots must resolve within the source.
+    /// Copies serialize under `.mise-pkg-snapshots`. Staging requires room
+    /// to leave half the mount’s blocks and inodes free. Commands run unlocked.
+    /// A killed supervisor can leave a private input copy there. Check
+    /// [BuildError::snapshot_cleanup] for a reported status on cleanup failure.
+    /// Supply external memory and runtime limits as for [Self::run_trusted].
+    pub fn status_trusted_in_snapshot(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: &LargeSource<'_>,
+        cwd: &Path,
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(
+            argv,
+            Some(Checkout::snapshot(snapshot, cwd)?),
+            None,
+            Command::status,
+        )
+    }
+
+    /// Like [Self::status_trusted_in_snapshot], explicitly running the
+    /// trusted hook first. It may edit the private copy, read the command's
+    /// streams or exit before the command runs. See [Self::run_trusted_with_hook].
+    pub fn status_trusted_in_snapshot_with_hook(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: &LargeSource<'_>,
+        cwd: &Path,
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(
+            argv,
+            Some(Checkout::snapshot(snapshot, cwd)?),
+            self.command_hook.as_deref(),
+            Command::status,
+        )
+    }
+
+    fn invoke<T: CommandOutcome>(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        checkout: Option<Checkout<'_>>,
+        hook: Option<&str>,
+        run: impl FnOnce(&mut Command) -> std::io::Result<T>,
+    ) -> Result<T, BuildError> {
+        if argv.first().is_none_or(|arg| {
+            let program = arg.as_ref().as_encoded_bytes();
+            program.is_empty() || program.starts_with(b"-")
+        }) {
+            return Err(Invalid("expected a development command".into()));
+        }
+        self.launch(checkout, hook.map(Hook::Run), ("", EXEC), argv, run)
+    }
+
+    /// Like [Self::capture_env], over a durable relocated copy of the inputs
+    /// in `inputs` instead of the original store paths, so the captured
+    /// variables name paths that exist on the host. An empty `inputs`
+    /// receives a read-only relocation. A populated one is verified against
+    /// the inputs and is never changed. It skips reading every byte only when
+    /// a usable fingerprint kept beside it, as `.mise-pkg-fingerprint-<name>`
+    /// in the same private parent (see [jdix_relocate::Check]), shows the
+    /// directory unchanged since its relocation or last full check. Without
+    /// one, every byte is read. Remove that file with the directory. A
+    /// mismatch is an error and leaves the directory as found. An empty
+    /// directory that no later run could verify, such as one carrying an
+    /// SELinux label, is refused as `Unsupported` before anything is written,
+    /// and one whose relocated files the host labels is refused the same way
+    /// and emptied again, before setup runs.
+    ///
+    /// Supply a canonical, private (0700), user-owned directory dedicated
+    /// to this exact input closure, outside the inputs, and short enough
+    /// for every store path to relocate into (see
+    /// [jdix_relocate::relocate_trees]). Hold exclusive access while it
+    /// may be empty. Setup runs in Bubblewrap as for [Self::capture_env],
+    /// with only `inputs` mounted, read-only, at its own path.
+    pub fn capture_env_reused(&self, inputs: &Path) -> Result<DevShellEnv, BuildError> {
+        use super::rewrite;
+        use super::store::{private_dir, store_name};
+
+        // The sandbox's build directory is private and every value naming
+        // it is dropped, so inputs there would lose their variables.
+        if inputs.starts_with("/build") {
+            return Err(Invalid(format!(
+                "the reused inputs cannot be under /build: {}",
+                inputs.display()
+            )));
+        }
+        private_dir(inputs)?;
+        let plan = &self.plan;
+        if plan
+            .closure
+            .values()
+            .any(|object| inputs.starts_with(&object.path) || object.path.starts_with(inputs))
+        {
+            return Err(Invalid("the reused inputs overlap a shell input".into()));
+        }
+        check_sandbox()?;
+        let objects = reuse::reused_inputs(plan, inputs)?;
+        let mut names = BTreeMap::new();
+        for object in &objects {
+            names.insert(
+                store_name(&object.source.store_path)?,
+                super::physical(&object.path)?,
+            );
+        }
+        let shell = rewrite(&plan.builder, &names)?;
+        let mut env = BTreeMap::new();
+        for (key, value) in &plan.env {
+            env.insert(key.clone(), reuse::environment_value(value, &names)?);
+        }
+        env.insert("NIX_STORE".into(), super::physical(inputs)?.to_owned());
+        let mut files = Vec::with_capacity(plan.build_files.len());
+        for (name, text) in &plan.build_files {
+            files.push((name.clone(), reuse::environment_value(text, &names)?));
+        }
+        let etc = tempfile::tempdir()?;
+        StorePlan::write_etc(etc.path())?;
+        let mut command = plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files)?;
+        let output = command
+            .arg(format!("{SETUP}{}", capture::CAPTURE))
+            .arg("mise-develop")
+            .arg("/build")
+            .arg("/workspace")
+            .output()
+            .map_err(SandboxError::Launch)?;
+        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
+    }
+
+    /// Run the fixed `head` fragment, setup and then the fixed `tail`
+    /// fragment, which receives `argv`: [EXEC] for a command, or a capture
+    /// script for the environment.
+    fn launch<T: CommandOutcome>(
+        &self,
+        checkout: Option<Checkout<'_>>,
+        hook: Option<Hook<'_>>,
+        (head, tail): (&str, &str),
+        argv: &[impl AsRef<OsStr>],
+        run: impl FnOnce(&mut Command) -> std::io::Result<T>,
+    ) -> Result<T, BuildError> {
+        // Linux limits each exec string to 32 pages. Enforce the 4 KiB
+        // page bound even on larger-page hosts, before any setup or hook
+        // side effects. Use the prepared text after placeholder expansion.
+        const MAX_HOOK_BYTES: usize = 128 * 1024 - b"shellHook=\0".len();
+        let text = hook.map(|(Hook::Run(text) | Hook::Setup(text))| text);
+        if text.is_some_and(|text| text.len() > MAX_HOOK_BYTES) {
+            return Err(Unsupported(
+                "shellHook environment entry exceeds 128 KiB".into(),
+            ));
+        }
+        check_sandbox()?;
+        let etc = tempfile::tempdir()?;
+        StorePlan::write_etc(etc.path())?;
+        let (root, cwd, libraries) = match checkout {
+            Some(checkout) => (Some(checkout.root), checkout.cwd, checkout.libraries),
+            None => (None, PathBuf::from("/build"), None),
+        };
+        // Keep the private lower tree alive until the child has exited.
+        let (mut command, lower) = self.plan.dev_command(etc.path(), root, text, libraries)?;
+        // Only fixed script fragments belong in Bash source. Neither hook
+        // text nor user arguments are interpolated into it.
+        let (before, extra) = match (libraries, hook) {
+            (Some(_), _) => (READ_LIBRARIES, EXPORT_LIBRARIES),
+            (_, Some(Hook::Run(_))) => ("", HOOK),
+            (_, Some(Hook::Setup(_))) => (SETUP_HOOK, ""),
+            _ => ("", ""),
+        };
+        command
+            .arg(format!("{head}{before}{SETUP}{extra}{tail}"))
+            .arg("mise-develop");
+        if let Some(group) = libraries {
+            command.arg(&group.pkg_config).arg(&group.cmake);
+        }
+        let outcome = run(command.arg(cwd).arg("/workspace").args(argv));
+        drop(command);
+        if let Some(lower) = lower {
+            let path = lower.path().to_owned();
+            if let Err(source) = lower.close() {
+                return Err(crate::SnapshotCleanup {
+                    directory: path,
+                    outcome: outcome.map(CommandOutcome::status),
+                    source,
+                }
+                .into());
+            }
+        }
+        outcome.map_err(|err| SandboxError::Launch(err).into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+trait CommandOutcome {
+    fn status(self) -> ExitStatus;
+}
+
+#[cfg(target_os = "linux")]
+impl CommandOutcome for ExitStatus {
+    fn status(self) -> ExitStatus {
+        self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CommandOutcome for Output {
+    fn status(self) -> ExitStatus {
+        self.status
+    }
+}
+
+fn relative_directory(cwd: &Path) -> Result<PathBuf, BuildError> {
+    let mut directory = PathBuf::new();
+    for component in cwd.components() {
+        match component {
+            Component::Normal(name) => directory.push(name),
+            Component::CurDir => (),
+            _ => {
+                return Err(Invalid(
+                    "expected a checkout-relative working directory".into(),
+                ));
+            }
+        }
+    }
+    Ok(directory)
+}
+
+fn snapshot_directory(source: &LargeSource<'_>, cwd: &Path) -> Result<PathBuf, BuildError> {
+    let directory = relative_directory(cwd)?;
+    const MAX_ENTRIES: usize = DevShellPlan::MAX_SNAPSHOT_ENTRIES;
+    // The root itself is not copied. Check before allocating file descriptors.
+    if source.entries().nth(MAX_ENTRIES + 1).is_some() {
+        return Err(Unsupported(format!(
+            "development snapshot exceeds {MAX_ENTRIES} entries"
+        )));
+    }
+    if !source.entries().any(|(path, node)| {
+        path == directory.as_os_str().as_encoded_bytes() && matches!(node, Entry::Directory)
+    }) {
+        return Err(Invalid(
+            "expected a directory in the checkout snapshot".into(),
+        ));
+    }
+    Ok(directory)
+}
+
+#[cfg(target_os = "linux")]
+struct Checkout<'a> {
+    libraries: Option<&'a DevShellLibraries>,
+    root: Workspace<'a>,
+    cwd: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> Checkout<'a> {
+    fn snapshot(source: &'a LargeSource<'a>, cwd: &Path) -> Result<Self, BuildError> {
+        Ok(Self {
+            libraries: None,
+            root: Workspace::Snapshot(source),
+            cwd: Path::new("/workspace").join(snapshot_directory(source, cwd)?),
+        })
+    }
+
+    fn open(root: &Path, cwd: &Path) -> Result<Self, BuildError> {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+
+        if !root.is_absolute()
+            || root.parent().is_none()
+            || root.components().any(|c| c == Component::ParentDir)
+            || ["/proc", "/sys", "/dev"]
+                .iter()
+                .any(|p| root.starts_with(p))
+        {
+            return Err(Invalid("expected an absolute checkout directory".into()));
+        }
+        let directory = Path::new("/workspace").join(relative_directory(cwd)?);
+        // Pin the mount source without following links in any component.
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let root = openat2(CWD, root, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)
+            .map_err(|err| Invalid(format!("opening checkout: {err}")))?;
+        if !cwd.as_os_str().is_empty() {
+            openat2(
+                &root,
+                cwd,
+                flags,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+            .map_err(|err| Invalid(format!("opening checkout working directory: {err}")))?;
+        }
+        Ok(Self {
+            libraries: None,
+            root: Workspace::ReadOnly(root),
+            cwd: directory,
+        })
+    }
+}

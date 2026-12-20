@@ -2,7 +2,7 @@
 
 A ground-up, clean-room MIT reimplementation of [Nix](https://nixos.org/) in Rust — evaluator, store, binary relocator, and sandboxed builder. No daemon, no root, no `/nix`, and no Nix installation required.
 
-`jdix` is in early, pre-1.0 development. It powers [mise](https://mise.jdx.dev)'s native Nix (as well as Conda and Homebrew) package engine through the `mise-pkg` workspace crates, alongside a standalone `jdix` CLI in active development.
+`jdix` is in early, pre-1.0 development. It powers [mise](https://mise.jdx.dev)'s native Nix (as well as Conda and Homebrew) package engine through the `jdix-*` workspace crates, alongside a standalone `jdix` CLI in active development.
 
 ## Goals & Design
 
@@ -20,51 +20,51 @@ A standalone `jdix` binary is being built on top of the workspace libraries with
 - **Native `jdix` CLI** (aligned with `mise`, mirrored 1:1 under `mise nix <cmd>`): `jdix dev`, `x`, `run`, `env`, `build`, `eval`, `info`, `ls`, `lock`, `update`, `prefetch`, `store setup|status|teardown|gc|info`, `trust`, and `doctor`, backed by `jdix.toml` / `config.toml` + `nix.conf` and one shared persistent trust store.
 - **Strict Nix 2.36.x compatibility shim** (`argv[0] == "nix"` via an opt-in symlink, or `jdix nix <args...>`): drop-in compatibility for `direnv`, `devenv`, Makefiles, and CI scripts (`build`, `run`, `shell`, `develop`, `print-dev-env`, `flake metadata|show|lock|update|prefetch`, `eval`, `path-info`, `store gc`, `profile wipe-history`).
 
-The crate names `jdix`, `mise-pkg-flake`, and `mise-pkg-http` are reserved on crates.io; the existing library crates currently keep their `mise-pkg-*` names while the `mise` integration and CLI stabilize.
+The libraries are published on crates.io as `jdix-lib` (the root API) and `jdix-*` (one crate per subsystem). The `jdix` CLI crate is reserved there while it stabilizes.
 
 ## Compatibility & Parity
 
 Real-project compatibility is tracked continuously against official Nix 2.36 over 106 frozen, unchanged developer flakes (Rust, Go, Python, Haskell, C/C++, Zig, Node, Nix tooling, and more — covering `crane`, `naersk`, `rust-overlay`, `gomod2nix`, `uv2nix`, `poetry2nix`, `flake-parts`, `devenv`, and `mkShell`):
 
-- Harness & methodology: [crates/mise-pkg-nix-build/tests/real-flakes/README.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/README.md)
-- Linux (`x86_64-linux`) scoreboard: [SCOREBOARD.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/SCOREBOARD.md)
-- macOS (`aarch64-darwin`) scoreboard: [SCOREBOARD-darwin.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/SCOREBOARD-darwin.md)
-- Differential evaluator & runtime probes: [crates/mise-pkg-nix-runtime/tests/differential/README.md](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-runtime/tests/differential/README.md)
+- Harness & methodology: [crates/jdix-nix-build/tests/real-flakes/README.md](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/README.md)
+- Linux (`x86_64-linux`) scoreboard: [SCOREBOARD.md](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/SCOREBOARD.md)
+- macOS (`aarch64-darwin`) scoreboard: [SCOREBOARD-darwin.md](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/SCOREBOARD-darwin.md)
+- Differential evaluator & runtime probes: [crates/jdix-nix-runtime/tests/differential/README.md](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-runtime/tests/differential/README.md)
 
-Every selection evaluated natively is checked for exact `.drv` closure and output-path equality against upstream Nix, with zero derivation mismatches recorded in [regressions.tsv](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/regressions.tsv).
+Every selection evaluated natively is checked for exact `.drv` closure and output-path equality against upstream Nix, with zero derivation mismatches recorded in [regressions.tsv](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/regressions.tsv).
 
 ## Workspace Architecture
 
 | Crate | Role |
 |---|---|
-| `mise-pkg` (root) | Public Rust library API (`nix` installation, `group` locking/installation, `narinfo_path`) |
-| `mise-pkg-core` | Shared package request, selection, lock, and group types |
-| `mise-pkg-nix-eval` | Native lazy Nix language evaluator: builtins, overlays, flakes, lock graphs, fetchers, IFD, nixpkgs |
-| `mise-pkg-nix-build` | Derivation planning, sandboxed local builds (Bubblewrap / Seatbelt), fixed outputs, multiple outputs, `__structuredAttrs`, dev shells ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/README.md)) |
-| `mise-pkg-nix-runtime` | Flake evaluation with an explicitly trusted Nix executable, plus differential & parity tests ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-runtime/tests/differential/README.md)) |
-| `mise-pkg-store` | Binary-cache substitution & NAR verification, private rootless store, opt-in single-user `/nix/store`, deduplication, live roots, safe GC |
-| `mise-pkg-relocate` | Fixed-width store-path rewriting for binaries/scripts/bytecode, with in-place ad-hoc Mach-O signing on macOS |
-| `mise-pkg-env` | Dev-shell and library environment assembly (`pkg-config`, CMake, runtime paths) |
-| `mise-pkg-index` | Signed bucketed client feed, rollback floors, and offline verification ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-index/README.md)) |
-| `mise-pkg-catalog` | Catalog staging, verification, and promotion protocol ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-catalog/README.md)) |
-| `mise-pkg-conda` | Conda native package provider for `mise` |
-| `mise-pkg-brew` | Homebrew native package provider for `mise` |
-| `mise-pkg-compat` | Local compatibility probes for staged package trees ([README](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-compat/README.md)) |
+| `jdix-lib` (root) | Public Rust library API (`nix` installation, `group` locking/installation, `narinfo_path`) |
+| `jdix-core` | Shared package request, selection, lock, and group types |
+| `jdix-nix-eval` | Native lazy Nix language evaluator: builtins, overlays, flakes, lock graphs, fetchers, IFD, nixpkgs |
+| `jdix-nix-build` | Derivation planning, sandboxed local builds (Bubblewrap / Seatbelt), fixed outputs, multiple outputs, `__structuredAttrs`, dev shells ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/README.md)) |
+| `jdix-nix-runtime` | Flake evaluation with an explicitly trusted Nix executable, plus differential & parity tests ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-runtime/tests/differential/README.md)) |
+| `jdix-store` | Binary-cache substitution & NAR verification, private rootless store, opt-in single-user `/nix/store`, deduplication, live roots, safe GC |
+| `jdix-relocate` | Fixed-width store-path rewriting for binaries/scripts/bytecode, with in-place ad-hoc Mach-O signing on macOS |
+| `jdix-env` | Dev-shell and library environment assembly (`pkg-config`, CMake, runtime paths) |
+| `jdix-index` | Signed bucketed client feed, rollback floors, and offline verification ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-index/README.md)) |
+| `jdix-catalog` | Catalog staging, verification, and promotion protocol ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-catalog/README.md)) |
+| `jdix-conda` | Conda native package provider for `mise` |
+| `jdix-brew` | Homebrew native package provider for `mise` |
+| `jdix-compat` | Local compatibility probes for staged package trees ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-compat/README.md)) |
 | `mise-pkg-cli` | Internal maintainer CLI (`mise-pkg`, built with `usage-rs`) for catalog and system-store management |
 
-## Using the Rust Library (`mise-pkg`)
+## Using the Rust Library (`jdix-lib`)
 
 ### Rootless Nix installation
 
-On Linux and macOS, `mise_pkg::nix::install` installs an independently pinned Nix output from a binary cache without a system Nix installation. It verifies the closure, keeps the original objects in a private store, and publishes a relocated copy in a single rename without running package code.
+On Linux and macOS, `jdix_lib::nix::install` installs an independently pinned Nix output from a binary cache without a system Nix installation. It verifies the closure, keeps the original objects in a private store, and publishes a relocated copy in a single rename without running package code.
 
 Reserve an empty, short, stable directory with mode `0700` for the prefix, disjoint from the store under trusted user-owned parents (without group or world write access). The prefix filesystem must support directory locks, user extended attributes, and exclusive rename. Names starting with `@` or `.mise-pkg-install-` are reserved for staging.
 
 ```rust,no_run
 # #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 # fn example(cache: &std::path::Path, store: &std::path::Path, prefix: &std::path::Path)
-#     -> Result<(), mise_pkg::nix::InstallError> {
-use mise_pkg::nix::{Client, install};
+#     -> Result<(), jdix_lib::nix::InstallError> {
+use jdix_lib::nix::{Client, install};
 use std::fs::File;
 
 let root = "/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin";
@@ -87,13 +87,13 @@ later, whose AppArmor policy ships a profile for `/usr/bin/bwrap`. They are
 refused with the cause and a fix where user namespaces are restricted: stock
 Ubuntu 24.04, Docker or rootless Podman with their default profiles, a host
 with `user.max_user_namespaces=0`, or inside another sandbox. See
-[Linux sandbox requirements](crates/mise-pkg-nix-build/README.md#linux-sandbox-requirements).
+[Linux sandbox requirements](crates/jdix-nix-build/README.md#linux-sandbox-requirements).
 
 The caller authenticates the mapping from a package to its `root` store path (supplying `root` from a trusted source such as the signed catalog or a verified lock); cache signatures authenticate only the store objects and their closure. Keep the installation report local because its paths and digests describe the transformed files. To derive just the cache metadata key for an output, use `narinfo_path`:
 
 ```rust
 let path = "/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin";
-let key = mise_pkg::narinfo_path(path).unwrap();
+let key = jdix_lib::narinfo_path(path).unwrap();
 assert_eq!(key, "m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo");
 ```
 
@@ -101,10 +101,10 @@ assert_eq!(key, "m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo");
 
 Rootless relocation is the default. A user who wants zero-relocation performance can opt into a single-user `/nix/store` managed without a daemon:
 
-- `mise_pkg::nix::install_in_system_store` installs verified outputs verbatim at their `/nix/store` paths, with no rewritten bytes and no Mach-O re-signing.
+- `jdix_lib::nix::install_in_system_store` installs verified outputs verbatim at their `/nix/store` paths, with no rewritten bytes and no Mach-O re-signing.
 - `ClosurePlan::execute_in_system_store_trusted`, `LocalPackage::in_system_store`, and (on macOS) `DevShellPlan::run_in_system_store_trusted` operate directly against `/nix/store`.
-- `mise_pkg_store::system::SystemStore::open` verifies ownership, mode `0700`, and the `/nix/.mise-pkg-store` user marker, and refuses any sign of an existing Nix installation (`/nix/var/nix/db`, daemon socket, or `nix-daemon` service).
-- `SystemStore::claim` reserves a store path for a build that writes its output in place. While the claim lasts, every install and import refuses that path, and GC refuses to plan while anything is at it; the next claim cleans up after a holder that crashed. Every writer to the store must honor claims. The holder must stop its builder before it releases or drops the `Claim`, including during a panic, since both remove what is at the path and unlock every duplicate of the marker's descriptor. A builder that might outlive the holder's process can hold a duplicate of `Claim::as_fd()`, which keeps the claim live after that process exits without dropping it, or after `Claim::abandon()`. `Claim::move_out()` moves a finished output out of the store and ends the claim, only after checking that the claim still covers the path. See `crates/mise-pkg-store/src/store/claim.rs` for the protocol and crash recovery.
+- `jdix_store::system::SystemStore::open` verifies ownership, mode `0700`, and the `/nix/.mise-pkg-store` user marker, and refuses any sign of an existing Nix installation (`/nix/var/nix/db`, daemon socket, or `nix-daemon` service).
+- `SystemStore::claim` reserves a store path for a build that writes its output in place. While the claim lasts, every install and import refuses that path, and GC refuses to plan while anything is at it; the next claim cleans up after a holder that crashed. Every writer to the store must honor claims. The holder must stop its builder before it releases or drops the `Claim`, including during a panic, since both remove what is at the path and unlock every duplicate of the marker's descriptor. A builder that might outlive the holder's process can hold a duplicate of `Claim::as_fd()`, which keeps the claim live after that process exits without dropping it, or after `Claim::abandon()`. `Claim::move_out()` moves a finished output out of the store and ends the claim, only after checking that the claim still covers the path. See `crates/jdix-store/src/store/claim.rs` for the protocol and crash recovery.
 
 One-time setup inspects the host and builds an explicit plan of `sudo` commands (no shell) that the caller displays and confirms before running:
 
@@ -119,7 +119,7 @@ On Linux, setup creates `/nix`, the user marker, `/nix/store`, and its state dir
 
 ### Multi-provider package groups & signed catalog
 
-- **Package groups (`mise_pkg::group`):** Configure trusted sources in `group::Sources`, resolve and lock a group with `group::lock` (`GroupPolicy` + optional `GroupLock`), and install with `group::install`. Supported providers include Nix, Conda, and Homebrew; `group::install` returns `Result<Installed, Error>`, with `Installed.environment` providing the `PackageEnvironment` for `mise-pkg-env`.
+- **Package groups (`jdix_lib::group`):** Configure trusted sources in `group::Sources`, resolve and lock a group with `group::lock` (`GroupPolicy` + optional `GroupLock`), and install with `group::install`. Supported providers include Nix, Conda, and Homebrew; `group::install` returns `Result<Installed, Error>`, with `Installed.environment` providing the `PackageEnvironment` for `jdix-env`.
 - **Signed catalog (`mise-pkg catalog --help`):** See [catalog/README.md](https://github.com/jdx/jdix/blob/main/catalog/README.md) for automated discovery, rehearsal, verification, and R2 publication.
 
 ## Development

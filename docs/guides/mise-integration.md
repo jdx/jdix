@@ -5,7 +5,7 @@ description: Use the unified mise nix namespace alongside [tools], [packages], [
 
 # Using `jdix` with `mise`
 
-[mise](https://mise.jdx.dev) embeds the `jdix` engine (`mise-pkg` and `mise-pkg-flake`) directly — you do not need to install `jdix` separately. If you install both, `mise` and `jdix` share the exact same store, opt-in `/nix/store` state, and trust grants so objects and approvals are never duplicated.
+[mise](https://mise.jdx.dev) embeds the `jdix` engine (`jdix-lib` and `jdix-flake`) directly — you do not need to install `jdix` separately. If you install both, `mise` and `jdix` share the exact same store, opt-in `/nix/store` state, and trust grants so objects and approvals are never duplicated.
 
 ## One unified namespace: `mise nix`
 

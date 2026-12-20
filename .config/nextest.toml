@@ -14,5 +14,5 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 darwin-private-store = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'package(mise-pkg-nix-build) & test(/^derivation::store::darwin::tests::/)'
+filter = 'package(jdix-nix-build) & test(/^derivation::store::darwin::tests::/)'
 test-group = 'darwin-private-store'

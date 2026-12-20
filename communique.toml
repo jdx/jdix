@@ -1,5 +1,5 @@
 context = """
-mise-pkg is a pre-1.0 Rust package manager embedded in mise. Its workspace
+jdix is a pre-1.0 Rust package manager embedded in mise. Its workspace
 ships one set of release notes for all published crates. The internal CLI
 helps developers inspect the package index.
 """

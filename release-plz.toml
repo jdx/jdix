@@ -7,7 +7,7 @@ git_release_enable = false
 # Publish each crate, and create one tag and GitHub release per workspace version.
 
 [[package]]
-name = "mise-pkg"
+name = "jdix-lib"
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
 # The workflow creates the GitHub release once the notes are ready.

@@ -21,10 +21,10 @@
 //! - Conda accepts Conda version expressions such as `>=1,<2`.
 
 use crate::nix::{self, catalog};
-use mise_pkg_brew as brew;
-use mise_pkg_conda as conda;
-use mise_pkg_core::{Availability, PackageEnvironment, PackageRequest, Provider, Selection};
-pub use mise_pkg_core::{GroupPolicy, SelectionReason};
+use jdix_brew as brew;
+use jdix_conda as conda;
+use jdix_core::{Availability, PackageEnvironment, PackageRequest, Provider, Selection};
+pub use jdix_core::{GroupPolicy, SelectionReason};
 pub use rattler_conda_types::{GenericVirtualPackage, RepoDataRecord, Subdir};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -283,7 +283,7 @@ pub fn install(
                 .map_err(Error::Brew)?;
             // Consumers first, so a requested library precedes its dependency.
             let kegs = plan.iter().rev().map(|b| prefix.join("opt").join(&b.name));
-            let environment = mise_pkg_env::from_output_roots(kegs).map_err(Error::Local)?;
+            let environment = jdix_env::from_output_roots(kegs).map_err(Error::Local)?;
             Ok(Installed {
                 environment,
                 local: Local::Brew {
@@ -317,7 +317,7 @@ pub fn install(
 }
 
 /// The directory of a Nix group root that holds the group's `.pc` files,
-/// with runtime library paths. See [`mise_pkg_env::pkg_config_overlay`],
+/// with runtime library paths. See [`jdix_env::pkg_config_overlay`],
 /// which explains why it isn't named `pkgconfig`.
 /// It exists only if the group has `.pc` files that could all be copied,
 /// and then [Installed::environment] names it as the group's only
@@ -351,14 +351,13 @@ pub(crate) fn install_nix_outputs<T>(
             roots.push(output);
         }
     }
-    let environment = mise_pkg_env::from_closure_roots(
+    let environment = jdix_env::from_closure_roots(
         roots,
         reports.iter().flat_map(|r| &r.objects).map(|o| &o.path),
     )
     .map_err(Error::Local)?;
-    let environment =
-        mise_pkg_env::pkg_config_overlay(&environment, &root.join(NIX_PKG_CONFIG_DIR))
-            .map_err(Error::Local)?;
+    let environment = jdix_env::pkg_config_overlay(&environment, &root.join(NIX_PKG_CONFIG_DIR))
+        .map_err(Error::Local)?;
     Ok(Installed {
         environment,
         local: Local::Nix(reports),

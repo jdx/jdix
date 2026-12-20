@@ -1,6 +1,6 @@
 #![cfg(all(feature = "nix-eval", any(target_os = "linux", target_os = "macos")))]
 
-use mise_pkg::nix::{
+use jdix_lib::nix::{
     Client, InstallError,
     nixpkgs::{LargeSource, Record, SelectError, select, select_locked},
 };
@@ -217,7 +217,7 @@ fn verify_resolve_and_install_without_a_catalog() -> Result<(), Box<dyn std::err
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[ignore = "requires NIXPKGS_NAR and NIXPKGS_CACHE for the pinned Linux closures"]
 fn install_pinned_nixpkgs_offline() -> Result<(), Box<dyn std::error::Error>> {
-    use mise_pkg::nix::nixpkgs::{select_tool, select_tool_locked};
+    use jdix_lib::nix::nixpkgs::{select_tool, select_tool_locked};
     use std::io::Read;
     use std::path::PathBuf;
     // The private store publishes immutable directories. Make only this

@@ -180,7 +180,7 @@ fn discard(marker: &Path, tree: &Path, lock: &File) -> io::Result<()> {
 // removed without changing its mode.
 fn clear_stage(tree: &Path) -> io::Result<()> {
     for entry in tree.read_dir()? {
-        mise_pkg_relocate::remove_tree(&entry?.path())?;
+        jdix_relocate::remove_tree(&entry?.path())?;
     }
     Ok(())
 }

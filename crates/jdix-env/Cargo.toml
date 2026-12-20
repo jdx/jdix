@@ -1,0 +1,16 @@
+[package]
+name = "jdix-env"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Scoped native dependency discovery and build flags for mise"
+
+[dependencies]
+jdix-core.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

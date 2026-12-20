@@ -8,7 +8,7 @@ description: Install jdix on Linux or macOS via mise, shell installer, Cargo, or
 `jdix` ships as a single static-friendly binary for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
 
 ::: info Early development
-`jdix` is pre-1.0 and under active development. The workspace libraries (`mise-pkg-*`) are live on `main` and integrated with `mise`; the standalone `jdix` CLI crate is reserved on crates.io and rolling out in phases.
+`jdix` is pre-1.0 and under active development. The workspace libraries (`jdix-lib` and `jdix-*`) are live on `main` and integrated with `mise`; the standalone `jdix` CLI crate is reserved on crates.io and rolling out in phases.
 :::
 
 ## Install methods

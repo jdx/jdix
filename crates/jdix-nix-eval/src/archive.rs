@@ -1,0 +1,237 @@
+use crate::{CompatibilityTarget, Error, Result, Value, bundle, eval, parse};
+use jdix_store::source::LargeSource;
+
+/// Resource budgets for explicit, verified archive evaluation. A Nix
+/// expression cannot select or raise its own limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ArchiveProfile {
+    /// The default for [CompatibilityTarget::evaluate_archive].
+    Standard,
+    /// Allow deeper imports and a larger aggregate source tree. This does
+    /// not enable any additional language features or grant host access.
+    Nixpkgs,
+}
+
+pub(crate) const MAX_MANIFEST: usize = 8 << 20;
+
+pub(crate) struct Limits {
+    pub(crate) large_set: bool,
+    pub(crate) toml_bytes: usize,
+    pub(crate) json_bytes: usize,
+    stack_bytes: usize,
+    pub(crate) depth: usize,
+    pub(crate) files: usize,
+    pub(crate) paths: usize,
+    pub(crate) bytes: usize,
+    pub(crate) module_bytes: usize,
+    pub(crate) tokens: usize,
+    pub(crate) work: usize,
+}
+
+// The depth limit is what keeps a runaway recursion from overflowing the
+// worker's 64 MiB stack. Measured on x86_64 Linux, one depth unit takes at
+// most about 16 KiB of stack in a debug build and 1.3 KiB in a release
+// build, so 2,048 units leave half the stack free even in tests. nixpkgs
+// needs the depth: pub2nix builds each Flutter app's dependency list as a
+// chain of `previous ++ [ name ]` thunks, two units per package, and
+// ente-auth has 391 of them in one list.
+const NIXPKGS_DEPTH: usize = 2048;
+
+impl Limits {
+    pub(crate) fn verified_closure() -> Self {
+        // Ghostty's Linux devShell at 6f8ac8af needs 1,574 files, 2,164
+        // lookups, 11,407,094 bytes and 851,612 ordinary tokens. Its Zig
+        // overlay reads a 2,245,106-byte JSON manifest. All trees share
+        // one work budget (4.19 billion units for this shell).
+        Self {
+            large_set: true,
+            // The git-hooks.nix shell at 98ad280 imports Hackage and
+            // TeX Live. The latter uses dotted keys in a 2,672,911-byte
+            // module, so it needs the ordinary parser and shared budgets.
+            module_bytes: 3 << 20,
+            // Cap at usize::MAX on 32-bit targets.
+            work: eval::WORK_BUDGET.saturating_mul(512),
+            files: 2048,
+            paths: 3072,
+            bytes: 12 << 20,
+            tokens: 1 << 20,
+            json_bytes: 3 << 20,
+            depth: 512,
+            ..ArchiveProfile::Nixpkgs.limits()
+        }
+    }
+}
+
+/// Aggregate resource limits for one verified flake closure, shared by
+/// the root, all inputs and extra trees. Only the caller can opt in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClosureProfile {
+    /// The default limits documented on [crate::verified::flake_closure].
+    #[default]
+    Standard,
+    /// For large nixpkgs workloads, allow 6,144 files, 7,168 lookup paths,
+    /// 1 MiB per TOML document,
+    /// 40 MiB of ordinary source, 3,670,016 tokens, depth 2,048, 3.5 MiB per
+    /// ordinary JSON document and 3,072 times the basic work budget (capped
+    /// at `usize::MAX`). The scoped worker still has a 64 MiB stack. Large
+    /// evaluations can use over 2 GiB of memory. Bound concurrent evaluations
+    /// independently. A directory import caches the directory and its
+    /// default.nix file as separate paths. The Proxmox system at 42f17a57
+    /// used 4,298 paths and about 1.8 GiB of peak RSS on x86_64 Linux.
+    /// Source permissions are unchanged.
+    Nixpkgs,
+}
+
+impl ClosureProfile {
+    pub(crate) fn limits(self) -> Limits {
+        let standard = Limits::verified_closure();
+        match self {
+            Self::Standard => standard,
+            // At 42f17a57 the minimal NixOS ISO needs 3,574 files,
+            // 3,948 paths, 21,698,577 source bytes, 2,114,314 tokens, depth 549 and
+            // 11.48 billion work units. Wine alone needs 6.66 billion.
+            Self::Nixpkgs => Limits {
+                depth: NIXPKGS_DEPTH,
+                // MELPA recipes at the same pin use a 3,419,431-byte
+                // JSON array, outside the separate catalog table format.
+                json_bytes: 7 << 19,
+                // Proxmox opens 3,835 distinct files and 463 directories.
+                // Ghostty's wayland-cinnamon app at 6f8ac8af opens over
+                // 4,096 files and looks up 5,437 paths. The byte limit below
+                // still bounds what the files hold.
+                files: 6144,
+                paths: 7168,
+                // rust-overlay at d7247da5 forces all 960 release manifests
+                // (26.6 MB) for its package set: 32,621,991 source bytes and
+                // 2,942,802 tokens with nixpkgs. Official Nix reads them too.
+                bytes: 40 << 20,
+                tokens: 7 << 19,
+                // A Rust channel manifest that atuin's toolchain reads has
+                // 898,637 bytes and 180,158 tokens.
+                toml_bytes: 1 << 20,
+                // The flox crate2nix shell needs 20.7 billion units and
+                // 2.3 GiB of peak RSS. dune's packages need 18.3 billion.
+                work: eval::WORK_BUDGET.saturating_mul(3072),
+                ..standard
+            },
+        }
+    }
+}
+
+impl CompatibilityTarget {
+    /// Evaluate as in [Self::evaluate_archive] with an explicit resource profile.
+    /// [ArchiveProfile::Nixpkgs] reserves a 64 MiB worker stack per call and
+    /// allows depth 2,048, 6 MiB of aggregate input, 589,824 tokens and 144 times
+    /// the usual work budget. The expression is limited to 1 MiB and each
+    /// imported module to 2 MiB. Up to 512 files (including the expression) and
+    /// 1,024 lookup paths can be cached. Bound concurrent
+    /// calls independently. Package compatibility depends on
+    /// the language features used by the package.
+    pub fn evaluate_archive_with_profile(
+        self,
+        expression: &str,
+        source: &LargeSource<'_>,
+        profile: ArchiveProfile,
+    ) -> Result<Value> {
+        let limits = profile.limits();
+        // Parse, evaluate and drop the syntax tree on the same stack,
+        // independently of the embedding application's thread stack size.
+        on_worker(&limits, || {
+            let (bundle, expr) = bundle::Bundle::from_archive(expression, source, &limits)?;
+            eval::archive(&expr, &bundle, self, &limits)
+        })
+    }
+}
+
+impl ArchiveProfile {
+    pub(crate) fn limits(self) -> Limits {
+        match self {
+            ArchiveProfile::Standard => Limits {
+                large_set: false,
+                toml_bytes: eval::DEFAULT_TOML_BYTES,
+                json_bytes: parse::MAX_SOURCE,
+                stack_bytes: 16 << 20,
+                depth: 192,
+                files: bundle::MAX_FILES,
+                paths: 2 * bundle::MAX_FILES,
+                bytes: parse::MAX_SOURCE,
+                module_bytes: parse::MAX_SOURCE,
+                tokens: parse::MAX_TOKENS,
+                work: eval::WORK_BUDGET,
+            },
+            ArchiveProfile::Nixpkgs => Limits {
+                large_set: false,
+                toml_bytes: 512 * 1024,
+                json_bytes: parse::MAX_SOURCE,
+                stack_bytes: 64 << 20,
+                depth: NIXPKGS_DEPTH,
+                files: 4 * bundle::MAX_FILES,
+                paths: 8 * bundle::MAX_FILES,
+                bytes: 6 * parse::MAX_SOURCE,
+                module_bytes: 2 * parse::MAX_SOURCE,
+                // The pinned nixpkgs Git closure at dd3cfca uses 547,421
+                // tokens across 439 files, within the 6 MiB source budget.
+                tokens: 576 * 1024,
+                work: 144 * eval::WORK_BUDGET,
+            },
+        }
+    }
+}
+
+/// Run one evaluation on a scoped worker with the profile's stack size.
+pub(crate) fn on_worker<T: Send>(
+    limits: &Limits,
+    run: impl FnOnce() -> Result<T> + Send,
+) -> Result<T> {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .stack_size(limits.stack_bytes)
+            .spawn_scoped(scope, run)
+            .map_err(|_| Error::Limit)?;
+        worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_token_budget_is_shared_across_modules_and_stops_at_the_boundary() {
+        // Charge a list and its two brackets per module. Discard each
+        // parsed tree immediately to keep this test's peak allocation small.
+        const CHUNK: usize = 4096;
+        let module = format!("[{}]", "0 ".repeat(CHUNK - 2));
+        for (limits, tokens) in [
+            (ArchiveProfile::Standard.limits(), 131_072),
+            (ArchiveProfile::Nixpkgs.limits(), 589_824),
+            (ClosureProfile::Standard.limits(), 1_048_576),
+            (ClosureProfile::Nixpkgs.limits(), 3_670_016),
+        ] {
+            let state = parse::ParseState::archive(limits.tokens, limits.module_bytes);
+            for _ in 0..tokens / CHUNK {
+                parse::parse_module(&module, None, &state, Some("data.nix")).unwrap();
+            }
+            assert!(matches!(
+                parse::parse_module("1", None, &state, Some("next.nix")),
+                Err(Error::Limit)
+            ));
+        }
+    }
+
+    #[test]
+    fn only_the_nixpkgs_closure_profile_reads_megabyte_toml_documents() {
+        for (limits, bytes) in [
+            (ArchiveProfile::Standard.limits(), eval::DEFAULT_TOML_BYTES),
+            (ArchiveProfile::Nixpkgs.limits(), 512 * 1024),
+            (ClosureProfile::Standard.limits(), 512 * 1024),
+            (ClosureProfile::Nixpkgs.limits(), 1 << 20),
+        ] {
+            assert_eq!(limits.toml_bytes, bytes);
+        }
+    }
+}

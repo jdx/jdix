@@ -1,12 +1,12 @@
 //! `jdix trust`, and the checks that consult the shared grant store: a dev
 //! shell's `shellHook` and a project's caches. The store and its grammar
-//! live in `mise_pkg_trust`, shared with `mise trust`.
+//! live in `jdix_trust`, shared with `mise trust`.
 use super::native::Trust;
 use super::prompt::{ask, interactive};
 use super::{Context, Error, Result};
-use mise_pkg_flake::devenv::{self, Captured};
-use mise_pkg_flake::{flakeref, nix_config, source};
-use mise_pkg_trust::{
+use jdix_flake::devenv::{self, Captured};
+use jdix_flake::{flakeref, nix_config, source};
+use jdix_trust::{
     self as trust, AllowRequest, BareKind, Grant, NixConfig, ProjectGrants, Revoke, TrustStore,
 };
 use std::collections::BTreeMap;
