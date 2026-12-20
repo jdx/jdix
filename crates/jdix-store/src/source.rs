@@ -32,7 +32,7 @@ use std::io;
 
 const MAX_NAR: usize = 64 << 20;
 const MAX_PATH: usize = 4096;
-const MAX_PATH_BYTES: usize = 8 << 20;
+const MAX_PATH_BYTES: usize = 32 << 20;
 
 struct Limited {
     bytes: Vec<u8>,
@@ -77,7 +77,7 @@ pub struct Contents<'a>(Body<'a>);
 enum Body<'a> {
     // A caller's buffer, of any length.
     Bytes(&'a [u8]),
-    // A range of an indexed archive, which is at most 256 MiB.
+    // A range of an indexed archive, which is at most LargeSource::MAX_NAR.
     Indexed {
         backing: Backing<'a>,
         offset: u32,
@@ -311,9 +311,9 @@ impl<'a> VerifiedSource<'a> {
     /// the entire uncompressed NAR. Reject noncanonical archives, including
     /// duplicate entries, unordered names, nonzero padding and trailing data.
     ///
-    /// Limits are 64 MiB of NAR bytes, 100,000 nodes, 64 directory levels,
+    /// Limits are 64 MiB of NAR bytes, 400,000 nodes, 64 directory levels,
     /// 255 bytes per name, 4096 bytes per relative path or link target, and
-    /// 8 MiB total indexed path bytes. Bound incoming transfers independently.
+    /// 32 MiB total indexed path bytes. Bound incoming transfers independently.
     pub fn verify(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
         // Preserve the original bound. Targets are already part of the NAR.
         Self::verify_bounded(nar, nar_hash, MAX_NAR, nar.len())

@@ -93,17 +93,21 @@ fn signed_generated_output_needs_its_git_binding_again_offline() {
 #[test]
 fn cached_producer_skips_staging_budget_but_a_miss_counts_aliases() {
     let (pin, pack) = pack_for(&vec![0; 1 << 20]);
-    // The original and its 255 copies exceed 256 MiB including NAR framing.
-    let attrs = r#"copies = builtins.genList (i: builtins.path {
-        path = src; name = "copy-${toString i}";
-    }) 255;"#;
-    let root = fixture_root(&pin, "import producer", attrs);
+    let limit_mib = jdix_store::source::LargeSource::MAX_NAR / (1 << 20);
+    // The original and its copies exceed LargeSource::MAX_NAR including NAR framing.
+    let attrs = format!(
+        r#"copies = builtins.genList (i: builtins.path {{
+        path = src; name = "copy-${{toString i}}";
+    }}) {};"#,
+        limit_mib - 1
+    );
+    let root = fixture_root(&pin, "import producer", &attrs);
     let cache = Cache::default();
     let dirs = Dirs::new();
     let paths = dirs.build_dirs();
     let mut exercised = false;
     with_import(&root, &[pin], &cache, Some(&pack), |producer, trees| {
-        assert_eq!(producer.sources.len(), 256);
+        assert_eq!(producer.sources.len(), limit_mib);
         let output = &producer.outputs()["out"];
         let mut signed = signed(producer, b"unused".to_vec());
         let client = signed.client();

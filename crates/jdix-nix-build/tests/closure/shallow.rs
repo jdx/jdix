@@ -144,7 +144,10 @@ fn refuse_wrong_archives_conflicting_metadata_and_oversized_grants() {
         ));
     };
     oversized(512, &nar);
-    oversized(257, &vec![0; 1 << 20]);
+    let chunk = 2 << 20;
+    let over_nar = jdix_store::source::LargeSource::MAX_NAR / chunk + 1;
+    assert!(over_nar <= 511);
+    oversized(over_nar, &vec![0; chunk]);
 }
 
 #[test]
@@ -160,7 +163,8 @@ fn renamed_whole_trees_share_a_staging_budget() {
     pin.nar_hash = nar_hash(&nar);
     let index = LargeSource::verify(&nar, &pin.nar_hash).unwrap();
     let extras = ShallowGitSources::from_trusted_pins(&[(&pin, &nar)]).unwrap();
-    // 256 copies of a 1 MiB file exceed the budget once NAR framing is included.
+    // Copies of a 1 MiB file exceed LargeSource::MAX_NAR once NAR framing is included.
+    let limit_mib = LargeSource::MAX_NAR / (1 << 20);
     let path = |n| {
         index
             .named_path_metered("", &format!("copy-{n}"), |_| Ok(()))
@@ -171,14 +175,17 @@ fn renamed_whole_trees_share_a_staging_budget() {
         drv_path: String::new(),
         output_name: None,
         derivations: BTreeMap::new(),
-        sources: (0..255).map(path).collect(),
+        sources: (0..limit_mib - 1).map(path).collect(),
         generated_sources: BTreeMap::new(),
         generated_text_references: BTreeMap::new(),
         source_derivations: BTreeMap::new(),
         imported_outputs: Default::default(),
     };
-    assert_eq!(extras.plan_sources(&root, &closure).unwrap().len(), 255);
-    closure.sources.insert(path(255));
+    assert_eq!(
+        extras.plan_sources(&root, &closure).unwrap().len(),
+        limit_mib - 1
+    );
+    closure.sources.insert(path(limit_mib - 1));
     assert!(extras.plan_sources(&root, &closure).is_err());
 }
 

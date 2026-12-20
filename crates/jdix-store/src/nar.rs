@@ -50,7 +50,7 @@ pub(crate) fn sibling(target: &[u8], depth: usize) -> Option<usize> {
 }
 
 pub(crate) const MAGIC: &[u8] = b"nix-archive-1";
-pub(crate) const MAX_NODES: usize = 100_000;
+pub(crate) const MAX_NODES: usize = 400_000;
 pub(crate) const MAX_DEPTH: usize = 64;
 
 pub(crate) fn padding(len: u64) -> &'static [u8] {
