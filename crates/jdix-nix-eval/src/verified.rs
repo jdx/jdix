@@ -749,7 +749,10 @@ pub(crate) fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Met
     } else {
         revision_fields(&pin.rev, &pin.nar_hash)
     };
-    if pin.forge == locked_inputs::Forge::GithubGit {
+    if matches!(
+        pin.forge,
+        locked_inputs::Forge::GithubGit | locked_inputs::Forge::Git
+    ) {
         info.push(("submodules", Meta::Bool(false)));
     }
     if let Some(time) = pin.last_modified {

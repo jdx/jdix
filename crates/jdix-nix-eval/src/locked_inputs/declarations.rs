@@ -587,7 +587,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     let forge = match source.forge {
         Forge::Github => "github",
         Forge::Gitlab => "gitlab",
-        Forge::GithubGit => return super::git::declaration(id, node, original),
+        Forge::GithubGit | Forge::Git => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
         Forge::GithubFile => {
             return Ok(format!(

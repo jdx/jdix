@@ -807,6 +807,48 @@ fn locks_a_local_git_input_as_recorded() {
 }
 
 #[test]
+fn fetches_local_git_input_and_rejects_mismatches() {
+    use crate::sources::fetch::{FetchedSources, cache::Disabled};
+    use sha2::{Digest, Sha256};
+    let digest = |text: &str| -> [u8; 32] { Sha256::digest(text.as_bytes()).into() };
+    let repo = GitRepo::new();
+    let time = 1_797_707_685;
+    let _rev = repo.commit(&[("flake.nix", DEP_FLAKE)], time);
+    let url = format!("file://{}", repo.path().display());
+    let flake = format!(r#"{{ inputs.dep.url = "git+{url}"; outputs = _: {{ }}; }}"#);
+    let outcome = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+    let lock_text = outcome.lock();
+    let sources =
+        FetchedSources::fetch_with(lock_text, digest(lock_text), &Disabled, offline).unwrap();
+    assert!(sources.archives().unwrap().contains_key("dep"));
+
+    let mut bad_hash: Value = serde_json::from_str(lock_text).unwrap();
+    bad_hash["nodes"]["dep"]["locked"]["narHash"] =
+        serde_json::json!("sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    let bad_hash = bad_hash.to_string();
+    let err = FetchedSources::fetch_with(&bad_hash, digest(&bad_hash), &Disabled, offline)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("NAR hash mismatch"), "{err}");
+
+    let mut bad_time: Value = serde_json::from_str(lock_text).unwrap();
+    bad_time["nodes"]["dep"]["locked"]["lastModified"] = serde_json::json!(time + 1);
+    let bad_time = bad_time.to_string();
+    let err = FetchedSources::fetch_with(&bad_time, digest(&bad_time), &Disabled, offline)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("lastModified mismatch"), "{err}");
+
+    let mut bad_count: Value = serde_json::from_str(lock_text).unwrap();
+    bad_count["nodes"]["dep"]["locked"]["revCount"] = serde_json::json!(99);
+    let bad_count = bad_count.to_string();
+    let err = FetchedSources::fetch_with(&bad_count, digest(&bad_count), &Disabled, offline)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("revCount mismatch"), "{err}");
+}
+
+#[test]
 fn locks_a_path_input() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("flake.nix"), LEAF).unwrap();

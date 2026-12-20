@@ -672,7 +672,6 @@ fn rejects_unusable_pins_before_any_request() {
     let cases = [
         ("rev", json!(&hex::encode(fixture.rev)[..12]), false),
         ("url", json!("ssh://git@git.example.com/team/lib.git"), true),
-        ("url", json!("file:///srv/git/lib.git"), true),
         ("url", json!("http://git.example.com/team/lib.git"), true),
         (
             "url",

@@ -301,19 +301,31 @@ impl FetchedSources {
                         rev_count,
                         ..
                     } => {
-                        make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
-                        git::download(
-                            &mut send,
-                            &git::Pin {
-                                url,
+                        if let Some(path) = url.strip_prefix("file://") {
+                            read_local_git(
+                                path,
                                 rev,
-                                last_modified: *last_modified,
-                                rev_count: *rev_count,
-                            },
-                            nar_hash,
-                            limits,
-                            shared[0],
-                        )?
+                                *last_modified,
+                                *rev_count,
+                                nar_hash,
+                                limits,
+                                shared[0],
+                            )?
+                        } else {
+                            make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
+                            git::download(
+                                &mut send,
+                                &git::Pin {
+                                    url,
+                                    rev,
+                                    last_modified: *last_modified,
+                                    rev_count: *rev_count,
+                                },
+                                nar_hash,
+                                limits,
+                                shared[0],
+                            )?
+                        }
                     }
                     _ => {
                         let url = url.ok_or_else(|| {
@@ -649,6 +661,71 @@ fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildErro
         }
     };
     Ok(Some(key))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_local_git(
+    path: &str,
+    rev: &str,
+    last_modified: Option<u64>,
+    rev_count: Option<u64>,
+    nar_hash: &str,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<(PinnedArchive, usize), BuildError> {
+    let commit = git::local::read(
+        std::path::Path::new(path),
+        git::local::Selector::Rev(rev),
+        rev_count.is_some(),
+        limits,
+        label,
+    )?;
+    if commit.nar_hash != nar_hash {
+        return Err(BuildError::Invalid(format!(
+            "source node {label:?}: NAR hash mismatch: expected {nar_hash}, got {}",
+            commit.nar_hash
+        )));
+    }
+    if let Some(locked) = last_modified
+        && commit.last_modified != locked
+    {
+        return Err(BuildError::Invalid(format!(
+            "source node {label:?}: lastModified mismatch: locked {locked}, commit has {}",
+            commit.last_modified
+        )));
+    }
+    if let Some(locked) = rev_count {
+        match commit.rev_count {
+            Some(count) if count == locked => {}
+            Some(count) => {
+                return Err(BuildError::Invalid(format!(
+                    "source node {label:?}: revCount mismatch: locked {locked}, history has {count}"
+                )));
+            }
+            None => {
+                return Err(BuildError::Invalid(format!(
+                    "source node {label:?}: revCount mismatch: locked {locked}, repository is shallow"
+                )));
+            }
+        }
+    }
+    Ok((commit.archive, commit.entries))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
+fn read_local_git(
+    _path: &str,
+    _rev: &str,
+    _last_modified: Option<u64>,
+    _rev_count: Option<u64>,
+    _nar_hash: &str,
+    _limits: TarballLimits,
+    label: &str,
+) -> Result<(PinnedArchive, usize), BuildError> {
+    Err(BuildError::Unsupported(format!(
+        "source node {label:?}: git+file inputs are not supported on this platform"
+    )))
 }
 
 #[cfg(test)]

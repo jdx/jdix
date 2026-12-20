@@ -200,6 +200,17 @@ fn lists_git_pins() {
             ..
         }
     ));
+    let local = edit(git(), "url", json!("file:///srv/r.git")).unwrap();
+    assert!(matches!(
+        local.location,
+        Location::Git {
+            url,
+            shallow: false,
+            last_modified: Some(7),
+            rev_count: Some(3),
+            ..
+        } if url == "file:///srv/r.git"
+    ));
 }
 
 #[test]
@@ -247,7 +258,10 @@ fn rejects_unsupported_git_pins() {
             "git commit signature verification",
         ),
         ("url", json!("ssh://git@example.com/r.git"), "git URL"),
-        ("url", json!("file:///srv/r.git"), "git URL"),
+        ("url", json!("file://relative/r.git"), "git URL"),
+        ("url", json!("file://host/r.git"), "git URL"),
+        ("url", json!("file:///srv/r.git?ref=main"), "git URL"),
+        ("url", json!("file:///srv/r.git#frag"), "git URL"),
         ("url", json!("http://example.com/r.git"), "git URL"),
         ("url", json!("git@example.com:r.git"), "git URL"),
         (

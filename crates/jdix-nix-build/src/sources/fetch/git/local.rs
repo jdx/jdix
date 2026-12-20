@@ -15,6 +15,7 @@ use std::path::Path;
 /// A local commit resolved for a lock.
 pub(in crate::sources::fetch) struct LocalCommit {
     pub archive: PinnedArchive,
+    pub entries: usize,
     pub nar_hash: String,
     pub rev: String,
     /// The full reference name, when the commit was selected by one.
@@ -138,7 +139,7 @@ pub(in crate::sources::fetch) fn read(
         0,
         label,
     )?;
-    let (nar, _) = tree::nar(
+    let (nar, entries) = tree::nar(
         &objects,
         &commit.tree,
         tree::Limits {
@@ -172,6 +173,7 @@ pub(in crate::sources::fetch) fn read(
         .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?;
     Ok(LocalCommit {
         archive,
+        entries,
         nar_hash,
         rev: hex::encode(id),
         reference,

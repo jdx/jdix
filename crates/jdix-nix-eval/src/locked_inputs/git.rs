@@ -16,7 +16,11 @@ pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
     else {
         return Err(unsupported());
     };
-    let (owner, repo) = repository(&url).ok_or_else(unsupported)?;
+    let (forge, owner, repo) = if let Some((owner, repo)) = repository(&url) {
+        (Forge::GithubGit, owner.into(), repo.into())
+    } else {
+        (Forge::Git, String::new(), url)
+    };
     if locked.contains_key("dir") || locked.contains_key("allRefs") {
         return Err(unsupported());
     }
@@ -24,9 +28,9 @@ pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
         return Err(Error::InvalidSource(id.into()));
     }
     Ok(Source {
-        forge: Forge::GithubGit,
-        owner: owner.into(),
-        repo: repo.into(),
+        forge,
+        owner,
+        repo,
         rev,
         nar_hash: pin.nar_hash,
         dir: None,
@@ -83,13 +87,17 @@ fn repository(url: &str) -> Option<(&str, &str)> {
         .then_some((owner, repo))
 }
 
+fn supported_url(url: &str) -> bool {
+    (fetch::https_url(url) && !url.contains('?')) || fetch::file_url(url)
+}
+
 // A parent follows edge replaces this URL entirely. Check the same literal
 // grammar without requiring a lock record for the discarded source.
 pub(super) fn replaced_url(url: &str) -> bool {
     let Some((url, query)) = url.split_once('?') else {
-        return repository(url).is_some();
+        return supported_url(url);
     };
-    repository(url).is_some()
+    supported_url(url)
         && match query.split_once('=') {
             Some(("shallow", "1")) => true,
             Some(("ref", name)) => declarations::github_ref(name),
