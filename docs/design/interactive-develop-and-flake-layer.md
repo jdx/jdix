@@ -980,11 +980,13 @@ evaluates, fetches, builds, runs setup, or runs the hook.
     damaged. The session stores the value it last applied (a missing file
     counts as empty), and every prompt reads the file and compares its
     value with the stored one. The order matters: prepare stores the layer
-    in the `ActivationCache` before it writes the new value, and a prompt
-    that recomputes reads the file before it looks up the layer. The value
-    a session stores is then never newer than the layer it applied; a
-    prepare that finishes between the two reads costs one more recompute
-    at the next prompt, never a stale layer kept. A
+    in the `ActivationCache` before it writes the new value, and every
+    recompute reads the file before it looks up the layer, whatever started
+    it: a prompt that saw a new value, a changed watched file, or a `cd`
+    into the project (step 0 of the change path). The value a session
+    stores is then never newer than the layer it applied; a prepare that
+    finishes between the two reads costs one more recompute at the next
+    prompt, never a stale layer kept. A
     different value recomputes, even when no layer is prepared yet, so after
     a "not prepared" prompt the next prompt picks up the layer as soon as
     `mise install` finishes. This is a direct comparison, not hook-env's
@@ -1007,6 +1009,9 @@ evaluates, fetches, builds, runs setup, or runs the hook.
     entry identity and the capture digest.
   - Target: no measurable change from today's hook-env fast path.
 - **Change path (a watched file changed, or `cd` into the project).**
+  0. **Read the layer generation file** and keep its value for the session
+     to store. This comes first on every entry to this path, so the stored
+     value is never newer than the layer step 1 finds.
   1. **`ActivationCache::lookup`** (about 0.4 ms in #464) against the checkout.
      A hit's `payload` holds everything activation needs: the layer's own
      values (the captured variables, and the `PATH`/`XDG_DATA_DIRS` entries it
