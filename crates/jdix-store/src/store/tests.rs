@@ -1265,6 +1265,7 @@ fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
         store: &store,
         dependencies: HashSet::new(),
         verbatim: true,
+        check_root_reference: true,
         fingerprinted: false,
     };
     let reused_hash = nix_hash(&Sha256::digest(&reused_bytes).into());
@@ -1355,6 +1356,7 @@ fn dropping_staged_restores_sealed_dirs_before_cleanup() {
         store: &store,
         dependencies: HashSet::new(),
         verbatim: true,
+        check_root_reference: true,
         fingerprinted: false,
     };
     let staged = stage_archive(&links, NAME.len(), false, || Ok(bytes.as_slice())).unwrap();
