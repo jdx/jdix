@@ -497,6 +497,12 @@ class Nix:
                  "--strip-components=1", f"{NIX_ARCHIVE}/.reginfo"],
                 check=True,
             )
+        # Nix builds here without its own sandbox, which would give each
+        # build an /etc/hosts naming localhost: tests that serve on
+        # localhost need it.
+        self.hosts = data / "nix" / "hosts"
+        if not self.hosts.exists():
+            self.hosts.write_text("127.0.0.1 localhost\n::1 localhost\n")
 
     def __init__(self, data, system, online=False, ifd=False):
         self.system = system
@@ -543,7 +549,7 @@ class Nix:
             "--clearenv", "--ro-bind", str(project), "/project", *mounts, *network,
             "--bind", str(dirs.work), "/work", *self.store_mounts(dirs), "--chdir", "/work", "--proc", "/proc",
             "--dev", "/dev", "--setenv", "HOME", "/work/home", "--setenv", "TMPDIR", "/work/tmp",
-            "--setenv", "NIX_CONFIG", "",
+            "--setenv", "NIX_CONFIG", "", "--ro-bind", str(self.hosts), "/etc/hosts",
         ], [program, *options, *args]
 
     def run(self, dirs, project, args, out, err, extra_mounts=(), program=NIX, stdin=None):
