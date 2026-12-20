@@ -74,3 +74,35 @@ fn implied_directories_count_toward_the_nar_entry_limit() {
         "source files exceed the archive entry limit"
     );
 }
+
+#[test]
+fn accepts_more_than_100k_entries_under_raised_limits() {
+    const OLD_MAX_NODES: usize = 100_000;
+    let limits = TarballLimits::default();
+    assert_eq!(limits.nar_bytes, crate::source::LargeSource::MAX_NAR);
+    assert_eq!(limits.entries, nar::MAX_NODES);
+    assert!(limits.entries > OLD_MAX_NODES);
+
+    // 1,600 paths * 63 implied/leaf nodes + root > 100,000 entries.
+    let suffix = "d/".repeat(MAX_DEPTH - 2);
+    let paths: Vec<_> = (0..1_600)
+        .map(|prefix| format!("{prefix}/{suffix}f"))
+        .collect();
+    let nar = nar_from_files(
+        paths
+            .iter()
+            .map(|path| (path.as_str(), b"".as_slice(), false)),
+    )
+    .unwrap();
+    let archive = limits.verify_nar(nar.clone(), &sri(&nar)).unwrap();
+    assert!(archive.entries() > OLD_MAX_NODES);
+    assert!(archive.entries() <= limits.entries);
+
+    // Exceeding the configured entry limit still fails closed.
+    let tight = TarballLimits {
+        entries: archive.entries() - 1,
+        ..limits
+    };
+    let err = tight.verify_nar(nar.clone(), &sri(&nar)).unwrap_err();
+    assert_eq!(err.to_string(), "source archive exceeds entry limit");
+}

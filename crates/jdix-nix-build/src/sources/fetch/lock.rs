@@ -28,7 +28,7 @@ const MAX_FLAKE_NIX: usize = 1 << 20;
 const MAX_FLAKE_LOCK: usize = 4 << 20;
 // A single file input is never unpacked.
 const MAX_FILE: usize = 64 << 20;
-const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 
 /// Resolves a flake's inputs into a v7 `flake.lock`.
 ///

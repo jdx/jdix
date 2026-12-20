@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 // Room for a nixpkgs-sized input next to ordinary ones. Each archive is
-// further limited by LargeSource: 256 MiB and 100,000 entries.
+// further limited by LargeSource: 512 MiB and 400,000 entries.
 const MAX_NAR_BYTES: usize = 1 << 30;
 const MAX_ENTRIES: usize = 400_000;
 // Cache files kept open for on-demand reads. Further inputs are read into
@@ -115,7 +115,7 @@ impl FetchedSources {
     /// nixpkgs store paths. Unsupported input types fail before transfer. The first
     /// transport, unpacking or hash failure stops the whole set.
     ///
-    /// Each archive is limited to 256 MiB of NAR bytes and 100,000 entries,
+    /// Each archive is limited to 512 MiB of NAR bytes and 400,000 entries,
     /// which fits nixpkgs, and each transfer to its NAR limit plus a quarter
     /// and 1 MiB for archive overhead. Across all labels the limits are
     /// 1 GiB of NAR bytes and 400,000 entries. [super::FlakeSources::verify]

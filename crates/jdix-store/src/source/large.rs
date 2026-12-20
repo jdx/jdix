@@ -36,7 +36,7 @@ pub use snapshot::SourceSnapshot;
 
 impl<'a> LargeSource<'a> {
     /// Maximum uncompressed NAR size. Bound the transfer before buffering it.
-    pub const MAX_NAR: usize = 256 << 20;
+    pub const MAX_NAR: usize = 512 << 20;
 
     /// Require a caller-trusted SHA-256 SRI of the entire canonical archive.
     /// The node, depth, name and indexed path limits of [`VerifiedSource::verify`]

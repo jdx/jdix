@@ -269,8 +269,8 @@ fn repeated_prefixes_are_charged_for_every_entry() {
     for _ in 0..15 {
         nar.extend(entry(&[b'a'; 255], b"directory"));
     }
-    // Less than 512 KiB on the wire, but over 8 MiB of full path names.
-    for i in 0..2200 {
+    // Less than 2 MiB on the wire, but over 32 MiB of full path names.
+    for i in 0..8800 {
         nar.extend(entry(format!("{i:04}").as_bytes(), b"directory"));
         nar.extend(pack(&[b")", b")"]));
     }
@@ -278,7 +278,7 @@ fn repeated_prefixes_are_charged_for_every_entry() {
         nar.extend(pack(&[b")", b")"]));
     }
     nar.extend(pack(&[b")"]));
-    assert!(nar.len() < 512 * 1024);
+    assert!(nar.len() < 2 * 1024 * 1024);
     let err = VerifiedSource::verify(&nar, &pin(&nar)).err().unwrap();
     assert_eq!(err.to_string(), "source NAR paths exceed limits");
     let hash = pin(&nar);
