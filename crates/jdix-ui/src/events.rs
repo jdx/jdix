@@ -287,7 +287,7 @@ impl Sink for Shared<TextSink> {
 #[derive(Default)]
 pub struct Ui {
     jobs: Mutex<HashMap<TaskId, UiJob>>,
-    paused: Mutex<usize>,
+    paused: Mutex<Vec<crate::progress::Paused>>,
 }
 
 struct UiJob {
@@ -409,18 +409,11 @@ impl Sink for Ui {
                 }
             }
             Event::Pause => {
-                let mut paused = lock(&self.paused);
-                if *paused == 0 && !clx::progress::is_paused() {
-                    clx::progress::pause();
-                }
-                *paused += 1;
+                lock(&self.paused).push(crate::progress::Paused::new());
             }
             Event::Resume => {
-                let mut paused = lock(&self.paused);
-                *paused = paused.saturating_sub(1);
-                if *paused == 0 {
-                    clx::progress::resume();
-                }
+                let guard = lock(&self.paused).pop();
+                drop(guard);
             }
         }
     }
@@ -646,5 +639,53 @@ mod tests {
                 assert!(body(unit, total).contains("spinner()"));
             }
         }
+    }
+
+    #[test]
+    fn event_resume_preserves_concurrent_and_external_pauses() {
+        use clx::progress::{self, ProgressOutput};
+
+        let previous = progress::output();
+        progress::set_output(ProgressOutput::UI);
+        progress::resume();
+        assert!(!progress::is_paused());
+
+        let ui = Ui::default();
+
+        // A prompt pause active when Event::Pause/Event::Resume fires stays paused.
+        let prompt = crate::progress::Paused::new();
+        assert!(progress::is_paused());
+        ui.event(&Event::Pause);
+        ui.event(&Event::Resume);
+        assert!(
+            progress::is_paused(),
+            "Event::Resume must not end a prompt's pause"
+        );
+        // An unmatched Event::Resume must not end it either.
+        ui.event(&Event::Resume);
+        assert!(progress::is_paused());
+        drop(prompt);
+        assert!(!progress::is_paused());
+
+        // Reverse order: Event::Pause starts first, then a prompt overlaps and outlives Event::Resume.
+        ui.event(&Event::Pause);
+        assert!(progress::is_paused());
+        let prompt = crate::progress::Paused::new();
+        ui.event(&Event::Resume);
+        assert!(
+            progress::is_paused(),
+            "Event::Resume must not resume while an overlapping prompt is still active"
+        );
+        drop(prompt);
+        assert!(!progress::is_paused());
+
+        // A pause owned outside jdix-ui is left paused when jdix-ui's pauses end.
+        progress::pause();
+        assert!(progress::is_paused());
+        ui.event(&Event::Pause);
+        ui.event(&Event::Resume);
+        assert!(progress::is_paused());
+        progress::resume();
+        progress::set_output(previous);
     }
 }
