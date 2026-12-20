@@ -81,10 +81,37 @@ fn refusal_or_incorrect_output_stops_evaluation() {
 }
 
 #[test]
-fn stops_before_requesting_a_ninth_output() {
-    let expr = (0..9).fold(r#""start""#.to_string(), |s, _| {
-        format!("import (mk ({s}))")
-    });
+fn resolves_more_than_eight_distinct_outputs() {
+    let count = 12;
+    let expr = format!(
+        r#"let go = n: s: if n == 0 then s else go (n - 1) (import (mk s)); in go {count} "start""#
+    );
+    let root = snapshot(&expr);
+    let inputs = root.fetch(no_network).unwrap();
+    let mut calls = 0;
+    let resolved = root
+        .resolve_with_imports_trusted(&inputs, SYSTEM, Installable::Package(""), &[], |producer| {
+            calls += 1;
+            let value = if calls == count {
+                "answer".to_string()
+            } else {
+                format!("step-{calls}")
+            };
+            Ok((producer.outputs()["out"].clone(), generated(&value)))
+        })
+        .unwrap();
+    let expected = root.closure(&inputs, SYSTEM, "expected").unwrap();
+    assert_eq!(calls, count);
+    assert_eq!(resolved.closure.to_json(), expected.to_json());
+}
+
+#[test]
+fn stops_before_exceeding_the_import_output_limit() {
+    let limit = 64;
+    let expr = format!(
+        r#"let go = n: s: if n == 0 then s else go (n - 1) (import (mk s)); in go {} "start""#,
+        limit + 1
+    );
     let root = snapshot(&expr);
     let mut calls = 0;
     let error = root
@@ -103,7 +130,7 @@ fn stops_before_requesting_a_ninth_output() {
         )
         .unwrap_err();
     assert!(error.to_string().contains("limit exceeded"), "{error}");
-    assert_eq!(calls, 8);
+    assert_eq!(calls, limit);
 }
 
 #[test]

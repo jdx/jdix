@@ -105,7 +105,7 @@ enum Mode<'a> {
 /// Evaluation stays lazy: it stops at the first output a read forces,
 /// that output is realized, and evaluation restarts with it. Each attempt
 /// spends its own evaluation budget, and reads of a realized output are
-/// charged like other source reads. At most eight outputs and 256 MiB of
+/// charged like other source reads. At most 64 outputs and 512 MiB of
 /// realized archives are read per resolution. Any failure, including a
 /// signature, hash or reference check, stops evaluation. The evaluator
 /// never reads a store path it did not receive from this realizer, and the
