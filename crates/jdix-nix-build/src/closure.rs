@@ -106,6 +106,7 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) git: Option<&'a crate::ShallowGitSources<'a>>,
     pub(crate) fixed_nars: &'a FixedOutputNars<'a>,
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
+    pub(crate) sandboxed: bool,
     pub(crate) cores: Option<u32>,
 }
 
@@ -283,6 +284,7 @@ impl ClosurePlan {
                 git: None,
                 fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
                 public_go_proxy: options.public_go_proxy,
+                sandboxed: !options.without_sandbox,
                 cores: None,
             },
             fetch,
@@ -302,6 +304,7 @@ impl ClosurePlan {
             git,
             fixed_nars,
             public_go_proxy,
+            sandboxed,
             cores,
         } = inputs;
         for path in sources.keys() {
@@ -315,6 +318,9 @@ impl ClosurePlan {
         validate_imported_outputs(&closure.imported_outputs)?;
         let (store, builds) = directories;
         let system = store_dir(store)?;
+        if !sandboxed {
+            check_unsandboxed(system, matches!(goal, Goal::DevShell))?;
+        }
         private_dir(builds)?;
         let output = match goal {
             Goal::Package(output) => {
@@ -592,7 +598,7 @@ impl ClosurePlan {
                 public_go_proxy: None,
                 shell_inputs,
                 system,
-                sandboxed: true,
+                sandboxed,
             });
         };
         debug_assert!(output.is_none() || first == root);
@@ -763,7 +769,11 @@ impl ClosurePlan {
             }
         }
         // Only a sandboxed build or a development shell needs a shell.
-        let shell = match output.is_none() || local.iter().any(|drv| !fixed.contains_key(drv)) {
+        let shell = match needs_sandbox_shell(
+            output.is_none(),
+            sandboxed,
+            local.iter().any(|drv| !fixed.contains_key(drv)),
+        ) {
             true => Some(derivations.shell(root)?),
             false => None,
         };
@@ -841,7 +851,7 @@ impl ClosurePlan {
             public_go_proxy: public_go_proxy.cloned(),
             shell_inputs,
             system,
-            sandboxed: true,
+            sandboxed,
         })
     }
 
@@ -924,19 +934,7 @@ impl ClosurePlan {
     /// sandbox: a [Self::for_dev_shell] plan refuses, so its input builders
     /// always run in the sandbox.
     pub fn without_sandbox(mut self) -> Result<Self, BuildError> {
-        if !cfg!(target_os = "linux") {
-            return Err(Unsupported(
-                "building without a sandbox is supported only on Linux".into(),
-            ));
-        }
-        if self.shell_inputs.is_some() {
-            return Err(Unsupported(
-                "a development shell's inputs always build in the sandbox".into(),
-            ));
-        }
-        if !self.system {
-            return Err(Unsupported(NO_SYSTEM_STORE.into()));
-        }
+        check_unsandboxed(self.system, self.shell_inputs.is_some())?;
         self.sandboxed = false;
         Ok(self)
     }
@@ -1771,6 +1769,27 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
     }
 }
 
+fn check_unsandboxed(system: bool, dev_shell: bool) -> Result<(), BuildError> {
+    if !cfg!(target_os = "linux") {
+        return Err(Unsupported(
+            "building without a sandbox is supported only on Linux".into(),
+        ));
+    }
+    if dev_shell {
+        return Err(Unsupported(
+            "a development shell's inputs always build in the sandbox".into(),
+        ));
+    }
+    if !system {
+        return Err(Unsupported(NO_SYSTEM_STORE.into()));
+    }
+    Ok(())
+}
+
+fn needs_sandbox_shell(dev_shell: bool, sandboxed: bool, has_local_build: bool) -> bool {
+    dev_shell || (sandboxed && has_local_build)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1855,5 +1874,36 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(fetched.len(), 1);
+    }
+
+    #[test]
+    fn unsandboxed_package_plans_do_not_need_a_sandbox_shell() {
+        assert!(needs_sandbox_shell(true, true, false));
+        assert!(needs_sandbox_shell(true, false, true));
+        assert!(needs_sandbox_shell(true, false, false));
+        assert!(needs_sandbox_shell(false, true, true));
+        assert!(!needs_sandbox_shell(false, true, false));
+        assert!(!needs_sandbox_shell(false, false, true));
+        assert!(!needs_sandbox_shell(false, false, false));
+    }
+
+    #[test]
+    fn unsandboxed_checks_enforce_platform_store_and_dev_shell_rules() {
+        if cfg!(target_os = "linux") {
+            assert!(check_unsandboxed(true, false).is_ok());
+            assert!(matches!(
+                check_unsandboxed(true, true),
+                Err(Unsupported(msg)) if msg.contains("development shell")
+            ));
+            assert!(matches!(
+                check_unsandboxed(false, false),
+                Err(Unsupported(msg)) if msg == NO_SYSTEM_STORE
+            ));
+        } else {
+            assert!(matches!(
+                check_unsandboxed(true, false),
+                Err(Unsupported(msg)) if msg.contains("only on Linux")
+            ));
+        }
     }
 }

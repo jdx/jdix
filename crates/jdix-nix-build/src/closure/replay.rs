@@ -379,6 +379,7 @@ impl RecordedPlan {
                     git: options.shallow_git,
                     fixed_nars: &FixedOutputNars::default(),
                     public_go_proxy: options.public_go_proxy,
+                    sandboxed: true,
                     cores: options.cores,
                 },
                 fetch,
