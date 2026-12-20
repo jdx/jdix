@@ -510,7 +510,11 @@ impl super::Registry {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        current(&self.store.join(super::DIRECTORY), store_path, &entry)
+        let registry = self.store.join(super::DIRECTORY);
+        if inventory::has_record(&registry, store_path)? {
+            return Ok(None);
+        }
+        current(&registry, store_path, &entry)
     }
 
     /// Lease a verified store entry at `store_path` with `nar_hash` when it

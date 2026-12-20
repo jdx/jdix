@@ -488,11 +488,12 @@ fn kept_inputs(
     Ok(objects)
 }
 
-/// The object recorded at `path`, a local output's or a signed one's.
+/// The object recorded at `path`, preferring a signed proof over a local
+/// record the same way [Registry::objects] and root registration do.
 fn recorded(registry: &Registry, path: &str) -> io::Result<Option<Object>> {
-    match registry.local(path)? {
+    match registry.signed(path)? {
         Some(object) => Ok(Some(object)),
-        None => registry.signed(path),
+        None => registry.local(path),
     }
 }
 
