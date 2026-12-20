@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Run the hook, record its exports when asked, then set again what the
@@ -64,10 +64,10 @@ builtin source "$mise_dev_dir/hook"
 # names, and leaves an ordinary variable for `unset -v`. Neither changes
 # `$-`.
 if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
-    builtin unset -n mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count &&
-        builtin unset -v mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count
+    builtin unset -n mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count mise_dev_exclude mise_dev_excount mise_dev_ex mise_dev_cmd mise_dev_found mise_dev_noexec mise_dev_rest mise_dev_entry mise_dev_skip mise_dev_cand &&
+        builtin unset -v mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count mise_dev_exclude mise_dev_excount mise_dev_ex mise_dev_cmd mise_dev_found mise_dev_noexec mise_dev_rest mise_dev_entry mise_dev_skip mise_dev_cand
 else
-    builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count
+    builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count mise_dev_exclude mise_dev_excount mise_dev_ex mise_dev_cmd mise_dev_found mise_dev_noexec mise_dev_rest mise_dev_entry mise_dev_skip mise_dev_cand
 fi || {
     builtin printf 'the shell hook made a mise_dev_ variable read-only\n' >&2
     builtin exit 125
@@ -109,7 +109,7 @@ mise_dev_end=
 while IFS= builtin read -r -d '' mise_dev_set; do
     if builtin test -z "$mise_dev_set"; then
         mise_dev_end=end
-        break
+        builtin break
     fi
     mise_dev_name=${mise_dev_set%%=*}
     mise_dev_value=${mise_dev_set#*=}
@@ -191,7 +191,73 @@ mise_dev_argv=()
         mise_dev_argv+=("$mise_dev_arg")
     done
 } < "$mise_dev_dir/argv" || builtin exit 125
-builtin unset mise_dev_arg mise_dev_count mise_dev_opts
+# `exclude_dirs` starts with the number of excluded PATH directories, so a
+# read error or a file cut short stops here rather than running unfiltered.
+mise_dev_exclude=()
+{
+    IFS= builtin read -r -d '' mise_dev_excount &&
+        builtin test -n "$mise_dev_excount" && builtin test -z "${mise_dev_excount//[0-9]/}" || builtin exit 125
+    while builtin test "${#mise_dev_exclude[@]}" -lt "$mise_dev_excount"; do
+        IFS= builtin read -r -d '' mise_dev_ex || builtin exit 125
+        mise_dev_exclude+=("$mise_dev_ex")
+    done
+} < "$mise_dev_dir/exclude_dirs" || builtin exit 125
+if builtin test "$mise_dev_excount" -gt 0; then
+    mise_dev_cmd=${mise_dev_argv[0]}
+    case "$mise_dev_cmd" in
+        */*) ;;
+        *)
+            mise_dev_found=
+            mise_dev_noexec=
+            if builtin test -n "${PATH+x}"; then
+                mise_dev_rest=${PATH}:
+                while builtin test -n "$mise_dev_rest"; do
+                    mise_dev_entry=${mise_dev_rest%%:*}
+                    mise_dev_rest=${mise_dev_rest#*:}
+                    if builtin test -z "$mise_dev_entry"; then
+                        mise_dev_entry=.
+                    else
+                        while builtin test "$mise_dev_entry" != / && case "$mise_dev_entry" in */) builtin true;; *) builtin false;; esac; do
+                            mise_dev_entry=${mise_dev_entry%/}
+                        done
+                    fi
+                    mise_dev_skip=
+                    for mise_dev_ex in "${mise_dev_exclude[@]}"; do
+                        if builtin test "$mise_dev_entry" = "$mise_dev_ex" || builtin test "$mise_dev_entry" -ef "$mise_dev_ex"; then
+                            mise_dev_skip=1
+                            builtin break
+                        fi
+                    done
+                    if builtin test -n "$mise_dev_skip"; then
+                        builtin continue
+                    fi
+                    if builtin test "$mise_dev_entry" = /; then
+                        mise_dev_cand="/$mise_dev_cmd"
+                    else
+                        mise_dev_cand="$mise_dev_entry/$mise_dev_cmd"
+                    fi
+                    if builtin test -f "$mise_dev_cand"; then
+                        if builtin test -x "$mise_dev_cand"; then
+                            mise_dev_found=$mise_dev_cand
+                            builtin break
+                        elif builtin test -z "$mise_dev_noexec"; then
+                            mise_dev_noexec=$mise_dev_cand
+                        fi
+                    fi
+                done
+            fi
+            if builtin test -n "$mise_dev_found"; then
+                mise_dev_argv[0]=$mise_dev_found
+            elif builtin test -n "$mise_dev_noexec"; then
+                mise_dev_argv[0]=$mise_dev_noexec
+            else
+                builtin printf 'mise-develop: %s: command not found\n' "$mise_dev_cmd" >&2
+                builtin exit 127
+            fi
+            ;;
+    esac
+fi
+builtin unset mise_dev_arg mise_dev_count mise_dev_opts mise_dev_exclude mise_dev_excount mise_dev_ex mise_dev_cmd mise_dev_found mise_dev_noexec mise_dev_rest mise_dev_entry mise_dev_skip mise_dev_cand
 builtin exec -- "${mise_dev_argv[@]}"
 "#
 );
@@ -239,6 +305,14 @@ pub enum DevShellProgram<'a> {
     /// An executable and its arguments, such as the user's `$SHELL` or one
     /// command. Without a hook it is started directly, without Bash.
     Command(&'a [OsString]),
+    /// Like [Self::Command], but skips `exclude_dirs` when looking up a bare
+    /// command name (one without `/`) on `PATH`. The child's `PATH`
+    /// environment variable is left unchanged. With a hook, the lookup runs
+    /// after the hook and [DevShellLaunch::above] have updated `PATH`.
+    CommandExcluding {
+        argv: &'a [OsString],
+        exclude_dirs: &'a [PathBuf],
+    },
     /// An interactive Bash whose rcfile loads [DevShellLaunch::functions]
     /// and then runs the hook. The functions stay defined in the session.
     /// The user's own `~/.bashrc` is not read, as with `nix develop`. A
@@ -367,7 +441,13 @@ impl DevShellLaunch<'_> {
         // so a refused launch leaves the directory empty for a retry.
         let mut env = self.env.clone();
         let mut files: Vec<(&str, Vec<u8>)> = Vec::new();
-        if !matches!((&program, self.hook), (DevShellProgram::Command(_), None)) {
+        if !matches!(
+            (&program, self.hook),
+            (
+                DevShellProgram::Command(_) | DevShellProgram::CommandExcluding { .. },
+                None
+            )
+        ) {
             let mut restore = Vec::new();
             for name in STARTUP {
                 if let Some(value) = env.remove(OsStr::new(name))
@@ -401,7 +481,36 @@ impl DevShellLaunch<'_> {
                 command.args(args);
                 command
             }
-            (DevShellProgram::Command(argv), Some(hook)) => {
+            (DevShellProgram::CommandExcluding { argv, exclude_dirs }, None) => {
+                let (program, args) = argv
+                    .split_first()
+                    .filter(|(program, _)| !program.is_empty())
+                    .ok_or_else(|| BuildError::Invalid("expected a development command".into()))?;
+                validate_exclude_dirs(exclude_dirs)?;
+                let resolved = if exclude_dirs.is_empty() || program.as_bytes().contains(&b'/') {
+                    None
+                } else {
+                    Some(resolve_on_path(
+                        program,
+                        self.env.get(OsStr::new("PATH")),
+                        exclude_dirs,
+                    )?)
+                };
+                let mut command = match resolved {
+                    Some(path) => Command::new(path),
+                    None => Command::new(program),
+                };
+                command.args(args);
+                command
+            }
+            (
+                DevShellProgram::Command(argv) | DevShellProgram::CommandExcluding { argv, .. },
+                Some(hook),
+            ) => {
+                let exclude_dirs: &[PathBuf] = match &program {
+                    DevShellProgram::CommandExcluding { exclude_dirs, .. } => exclude_dirs,
+                    _ => &[],
+                };
                 if argv.first().is_none_or(|program| program.is_empty()) {
                     return Err(BuildError::Invalid("expected a development command".into()));
                 }
@@ -414,10 +523,12 @@ impl DevShellLaunch<'_> {
                     args.extend_from_slice(arg.as_bytes());
                     args.push(0);
                 }
+                let excluded = exclude_dirs_file(exclude_dirs)?;
                 files.push(("hook", hook.as_bytes().to_vec()));
                 files.push(("above", self.above_file()?));
                 files.push(("functions", self.functions.as_bytes().to_vec()));
                 files.push(("argv", args));
+                files.push(("exclude_dirs", excluded));
                 let record = if self.record { "record" } else { "" };
                 let mut bash_env = Vec::new();
                 if let Some(value) = env.remove(OsStr::new("BASH_ENV")) {
@@ -659,6 +770,98 @@ fn is_identifier(name: &str) -> bool {
         .next()
         .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn strip_trailing_slashes(path: &[u8]) -> &[u8] {
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    &path[..end]
+}
+
+fn validate_exclude_dirs(exclude_dirs: &[PathBuf]) -> Result<(), BuildError> {
+    for dir in exclude_dirs {
+        let bytes = dir.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return Err(BuildError::Invalid(
+                "excluded PATH directory must not be empty".into(),
+            ));
+        }
+        if bytes.contains(&0) {
+            return Err(BuildError::Invalid(format!("{dir:?} contains NUL")));
+        }
+    }
+    Ok(())
+}
+
+/// Serialize excluded PATH directories as `<count>\0<dir1>\0...`, with
+/// trailing slashes stripped (preserving `/`).
+fn exclude_dirs_file(exclude_dirs: &[PathBuf]) -> Result<Vec<u8>, BuildError> {
+    validate_exclude_dirs(exclude_dirs)?;
+    let mut out = exclude_dirs.len().to_string().into_bytes();
+    out.push(0);
+    for dir in exclude_dirs {
+        let normalized = strip_trailing_slashes(dir.as_os_str().as_bytes());
+        out.extend_from_slice(normalized);
+        out.push(0);
+    }
+    Ok(out)
+}
+
+/// Resolve a bare command name on `path_env`, skipping any directory that
+/// matches `exclude_dirs` by normalized path or filesystem identity (`dev`,
+/// `ino`). Mirrors the post-hook Bash lookup in `HOOK_THEN_EXEC`.
+fn resolve_on_path(
+    program: &OsStr,
+    path_env: Option<&OsString>,
+    exclude_dirs: &[PathBuf],
+) -> Result<PathBuf, BuildError> {
+    use std::os::unix::fs::MetadataExt;
+    let excluded: Vec<_> = exclude_dirs
+        .iter()
+        .map(|dir| {
+            let norm = strip_trailing_slashes(dir.as_os_str().as_bytes());
+            let id = fs::metadata(dir).ok().map(|m| (m.dev(), m.ino()));
+            (norm, id)
+        })
+        .collect();
+    let mut noexec: Option<PathBuf> = None;
+    if let Some(path_env) = path_env {
+        for raw in path_env.as_bytes().split(|&b| b == b':') {
+            let norm = if raw.is_empty() {
+                b".".as_slice()
+            } else {
+                strip_trailing_slashes(raw)
+            };
+            let dir_path = Path::new(OsStr::from_bytes(norm));
+            let dir_id = fs::metadata(dir_path).ok().map(|m| (m.dev(), m.ino()));
+            let is_excluded = excluded
+                .iter()
+                .any(|(ex_norm, ex_id)| norm == *ex_norm || (dir_id.is_some() && dir_id == *ex_id));
+            if is_excluded {
+                continue;
+            }
+            let cand = dir_path.join(program);
+            if let Ok(meta) = fs::metadata(&cand)
+                && meta.is_file()
+            {
+                if rustix::fs::access(&cand, rustix::fs::Access::EXEC_OK).is_ok() {
+                    return Ok(cand);
+                }
+                if noexec.is_none() {
+                    noexec = Some(cand);
+                }
+            }
+        }
+    }
+    if let Some(cand) = noexec {
+        return Ok(cand);
+    }
+    Err(BuildError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("{}: command not found", program.to_string_lossy()),
+    )))
 }
 
 /// The launcher writes and reads its files by path, and Bash opens them by
@@ -1791,5 +1994,413 @@ set -- replaced
                 .command(DevShellProgram::Command(&args))
                 .is_err()
         );
+    }
+
+    fn write_script(dir: &Path, name: &str, label: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\nprintf '%s|%s|%s' '{label}' \"$1\" \"$PATH\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn post_hook_lookup_skips_excluded_dirs_and_preserves_child_path() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let wrapper = root.join("wrapper");
+        let shims = root.join("shims");
+        let hook_bin = root.join("hook-bin");
+        let real = root.join("real");
+        write_script(&wrapper, "mytool", "wrapper");
+        write_script(&shims, "mytool", "shims");
+        write_script(&hook_bin, "mytool", "hook");
+        write_script(&real, "mytool", "real");
+
+        let base_path = format!(
+            "{}:{}:{}:/usr/bin:/bin",
+            wrapper.display(),
+            shims.display(),
+            real.display()
+        );
+        fixture.env.insert("PATH".into(), base_path.clone().into());
+        let args = argv(&["mytool", "arg1"]);
+        let exclude = vec![wrapper.clone(), shims.clone()];
+
+        // Hook leaves PATH alone: skips wrapper and shims, runs real, child keeps full PATH.
+        let output = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("real|arg1|{base_path}")
+        );
+
+        // Hook prepends hook_bin: lookup picks hook_bin after the hook runs.
+        fresh(&fixture);
+        let hook = format!("export PATH=\"{}:$PATH\"", hook_bin.display());
+        let output = launch(&fixture, Some(&hook), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("hook|arg1|{}:{base_path}", hook_bin.display())
+        );
+
+        // `above` re-prepends wrapper ahead of hook_bin: wrapper is still skipped.
+        fresh(&fixture);
+        fixture
+            .above
+            .insert("PATH".into(), wrapper.clone().into_os_string());
+        let output = launch(&fixture, Some(&hook), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "hook|arg1|{}:{}:{base_path}",
+                wrapper.display(),
+                hook_bin.display()
+            )
+        );
+    }
+
+    #[test]
+    fn post_hook_lookup_handles_trailing_slashes_symlinks_and_special_chars() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shims = root.join("shims with spaces * [1]");
+        let shims_link = root.join("shims-link");
+        let real = root.join("real dir (2)");
+        write_script(&shims, "mytool", "shims");
+        std::os::unix::fs::symlink(&shims, &shims_link).unwrap();
+        write_script(&real, "mytool", "real");
+
+        let path = format!(
+            "{}///:{}/:{}:/usr/bin:/bin",
+            shims.display(),
+            shims_link.display(),
+            real.display()
+        );
+        fixture.env.insert("PATH".into(), path.clone().into());
+        let args = argv(&["mytool", "ok"]);
+        // Pass shims with trailing slash; symlink and multiple trailing slashes still match.
+        let exclude = vec![PathBuf::from(format!("{}/", shims.display()))];
+        let output = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("real|ok|{path}")
+        );
+    }
+
+    #[test]
+    fn post_hook_lookup_skips_path_search_for_commands_with_slash() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shims = root.join("shims");
+        let shim_tool = write_script(&shims, "mytool", "shims");
+        fixture.env.insert(
+            "PATH".into(),
+            format!("{}:/usr/bin:/bin", shims.display()).into(),
+        );
+        let args = vec![shim_tool.into_os_string(), OsString::from("direct")];
+        let exclude = vec![shims];
+        let output = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .starts_with("shims|direct|")
+        );
+    }
+
+    #[test]
+    fn post_hook_lookup_reports_not_found_and_skips_non_executables_and_dirs() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shims = root.join("shims");
+        let dir_clash = root.join("dir-clash");
+        let noexec_dir = root.join("noexec-dir");
+        let real = root.join("real");
+        write_script(&shims, "mytool", "shims");
+        fs::create_dir_all(dir_clash.join("mytool")).unwrap();
+        fs::create_dir_all(&noexec_dir).unwrap();
+        fs::write(noexec_dir.join("mytool"), "#!/bin/sh\necho noexec\n").unwrap();
+        fs::set_permissions(noexec_dir.join("mytool"), fs::Permissions::from_mode(0o644)).unwrap();
+        write_script(&real, "mytool", "real");
+
+        let args = argv(&["mytool", "v"]);
+        let exclude = vec![shims.clone()];
+
+        // Only in excluded dir -> exit 127 with command not found.
+        fixture
+            .env
+            .insert("PATH".into(), shims.clone().into_os_string());
+        let output = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("mytool") && stderr.contains("command not found"),
+            "{stderr}"
+        );
+
+        // Hook unsets PATH -> exit 127.
+        fresh(&fixture);
+        let output = launch(&fixture, Some("unset PATH"), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127), "{output:?}");
+
+        // Skips directory and non-executable file, finds executable later on PATH.
+        fresh(&fixture);
+        fixture.env.insert(
+            "PATH".into(),
+            format!(
+                "{}:{}:{}:{}:/usr/bin:/bin",
+                shims.display(),
+                dir_clash.display(),
+                noexec_dir.display(),
+                real.display()
+            )
+            .into(),
+        );
+        let output = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .starts_with("real|v|")
+        );
+
+        // Non-executable file with no later executable -> exit 126 (Permission denied).
+        fresh(&fixture);
+        fixture.env.insert(
+            "PATH".into(),
+            format!("{}:{}", shims.display(), noexec_dir.display()).into(),
+        );
+        let output = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(126), "{output:?}");
+    }
+
+    #[test]
+    fn post_hook_lookup_handles_empty_path_entries_and_hook_interference() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shims = root.join("shims");
+        let cwd_ok = root.join("cwd-ok");
+        let real = root.join("real");
+        write_script(&shims, "mytool", "shims");
+        write_script(&cwd_ok, "mytool", "cwd");
+        write_script(&real, "mytool", "real");
+
+        let args = argv(&["mytool", "x"]);
+        let exclude = vec![shims.clone()];
+
+        // Empty PATH entry means `.`: when cwd is an excluded dir, it is skipped.
+        fixture.env.insert(
+            "PATH".into(),
+            format!(":{}:/usr/bin:/bin", real.display()).into(),
+        );
+        let output = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .current_dir(&shims)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .starts_with("real|x|")
+        );
+
+        // When cwd is NOT excluded, empty PATH entry resolves `./mytool`.
+        fresh(&fixture);
+        let output = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .current_dir(&cwd_ok)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .starts_with("cwd|x|")
+        );
+
+        // Hook redefining `continue`/`break` and enabling `nocasematch` cannot break lookup.
+        fresh(&fixture);
+        fixture.env.insert(
+            "PATH".into(),
+            format!("{}:{}:/usr/bin:/bin", shims.display(), real.display()).into(),
+        );
+        let hook = "continue() { echo bad; }; break() { echo bad; }; shopt -s nocasematch";
+        let output = launch(&fixture, Some(hook), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .starts_with("real|x|")
+        );
+
+        // Hook making a lookup variable readonly ends the session with 125.
+        fresh(&fixture);
+        let output = launch(&fixture, Some("readonly mise_dev_exclude="), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+    }
+
+    #[test]
+    fn exclude_dirs_validation_truncation_and_no_hook_path() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shims = root.join("shims");
+        let real = root.join("real");
+        write_script(&shims, "mytool", "shims");
+        write_script(&real, "mytool", "real");
+        let args = argv(&["mytool", "a"]);
+
+        // Empty or NUL excluded dir is refused before writing any files.
+        for bad in [
+            vec![PathBuf::new()],
+            vec![PathBuf::from(OsString::from_vec(b"/tmp/a\0b".to_vec()))],
+        ] {
+            assert!(
+                launch(&fixture, Some(":"), false)
+                    .command(DevShellProgram::CommandExcluding {
+                        argv: &args,
+                        exclude_dirs: &bad,
+                    })
+                    .is_err()
+            );
+            assert_eq!(fixture.runtime.read_dir().unwrap().count(), 0);
+        }
+
+        // Truncated exclude_dirs file exits 125 rather than running unfiltered.
+        let exclude = vec![shims.clone()];
+        let mut cmd = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap();
+        let ex_path = fixture.runtime.join("exclude_dirs");
+        let mut bytes = fs::read(&ex_path).unwrap();
+        bytes.truncate(bytes.len() - 2);
+        fs::set_permissions(&ex_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&ex_path, &bytes).unwrap();
+        assert_eq!(cmd.status().unwrap().code(), Some(125));
+
+        // Without a hook, CommandExcluding resolves on PATH skipping excluded dirs.
+        fresh(&fixture);
+        let path = format!("{}:{}:/usr/bin:/bin", shims.display(), real.display());
+        fixture.env.insert("PATH".into(), path.clone().into());
+        let output = launch(&fixture, None, false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("real|a|{path}")
+        );
+        assert_eq!(fixture.runtime.read_dir().unwrap().count(), 0);
+
+        // Without a hook, missing command when only in excluded dir returns NotFound.
+        fixture.env.insert("PATH".into(), shims.into_os_string());
+        let err = launch(&fixture, None, false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude,
+            })
+            .unwrap_err();
+        assert!(matches!(err, BuildError::Io(e) if e.kind() == io::ErrorKind::NotFound));
     }
 }
