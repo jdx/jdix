@@ -1083,9 +1083,9 @@ fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() 
                 "name": "community-mirrors.txt",
                 "system": "x86_64-linux",
                 "builder": BASH,
-                "args": ["-e", DEFAULT_BUILDER],
+                "args": ["-e", WRAPPER, DEFAULT_BUILDER],
                 "env": { "out": MIRRORS },
-                "inputs": { "drvs": {}, "srcs": [base(DEFAULT_BUILDER)] },
+                "inputs": { "drvs": {}, "srcs": [base(WRAPPER), base(DEFAULT_BUILDER)] },
                 "outputs": { "out": { "path": MIRRORS } },
                 "structuredAttrs": {
                     "buildCommand": WRITE_TEXT_CMD,

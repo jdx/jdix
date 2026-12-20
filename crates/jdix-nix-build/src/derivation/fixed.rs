@@ -1399,19 +1399,28 @@ pub(crate) fn write_text_mirrors(drv: &Value, output: &str) -> Option<Vec<u8>> {
         return None;
     }
     let args = obj.get("args").and_then(Value::as_array)?;
-    if args.len() != 2 || args[0].as_str() != Some("-e") {
-        return None;
-    }
-    let script = args[1].as_str()?.strip_prefix(STORE)?;
+    let (wrapper, script) = match args.as_slice() {
+        [flag, script] if flag.as_str() == Some("-e") => {
+            (None, script.as_str()?.strip_prefix(STORE)?)
+        }
+        [flag, wrapper, script] if flag.as_str() == Some("-e") => {
+            let wrapper = wrapper.as_str()?.strip_prefix(STORE)?;
+            if !wrapper.ends_with("-source-stdenv.sh") || check_name(wrapper).is_err() {
+                return None;
+            }
+            (Some(wrapper), script.as_str()?.strip_prefix(STORE)?)
+        }
+        _ => return None,
+    };
     if !script.ends_with("-default-builder.sh") || check_name(script).is_err() {
         return None;
     }
-    let has_script = obj
+    let srcs = obj
         .get("inputs")
         .and_then(|inputs| inputs.get("srcs"))
-        .and_then(Value::as_array)
-        .is_some_and(|srcs| srcs.iter().any(|src| src.as_str() == Some(script)));
-    if !has_script {
+        .and_then(Value::as_array)?;
+    let has_src = |name: &str| srcs.iter().any(|src| src.as_str() == Some(name));
+    if !has_src(script) || wrapper.is_some_and(|w| !has_src(w)) {
         return None;
     }
     let attrs = match obj.get("structuredAttrs") {
