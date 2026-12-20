@@ -11,7 +11,7 @@ impl<'a> Eval<'a> {
         match self.force(arg, depth)? {
             Head::Set(fields) => Ok(fields),
             #[cfg(feature = "verified-sources")]
-            Head::Builtins if self.identities.records.is_some() => self.builtin_fields(),
+            Head::Builtins if self.builtin_namespace() => self.builtin_fields(),
             Head::FlakeSelf(_) => Err(Error::Unsupported("enumerating flake self")),
             Head::Recipe(_) | Head::Builtins => {
                 Err(Error::Unsupported("enumerating derivations or builtins"))

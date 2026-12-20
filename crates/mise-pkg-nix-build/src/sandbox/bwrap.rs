@@ -6,10 +6,13 @@ use super::Workspace;
 mod snapshot;
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan, StorePlan};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub(super) const LAUNCHER: &str = "/usr/bin/bwrap";
 pub(super) const NAME: &str = "Bubblewrap";
@@ -38,18 +41,59 @@ const ISOLATION: [&str; 16] = [
 ];
 
 impl SandboxHint {
-    fn detect() -> Self {
+    /// The hint for a setup failure: its own message first, then the host.
+    fn for_failure(message: &str) -> Self {
+        if message.contains("Can't set hostname") {
+            Self::Hostname
+        } else {
+            Self::detect(message)
+        }
+    }
+
+    fn detect(stderr: &str) -> Self {
         Self::classify(
+            stderr,
             |path| Path::new(path).exists(),
             |path| fs::read_to_string(path).ok(),
         )
     }
 
-    fn classify(exists: impl Fn(&str) -> bool, read: impl Fn(&str) -> Option<String>) -> Self {
+    /// Classify a setup failure from Bubblewrap's message, this process's
+    /// AppArmor label, sysctls and container markers.
+    fn classify(
+        stderr: &str,
+        exists: impl Fn(&str) -> bool,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let sysctl = |path| read(path).map(|value| value.trim().to_owned());
+        // AppArmor labels a process that runs in a user namespace it
+        // restricted, including every process inside a Bubblewrap sandbox on
+        // Ubuntu: "unprivileged_userns (enforce)" or
+        // "bwrap//&unpriv_bwrap (enforce)". Match those profile names, not a
+        // substring, so another profile with a similar name isn't taken for
+        // them. Profile names may contain spaces, so drop only the final
+        // " (mode)".
+        let nested = sysctl("/proc/self/attr/apparmor/current").is_some_and(|label| {
+            let stack = match label.strip_suffix(')') {
+                Some(rest) => rest
+                    .rsplit_once(" (")
+                    .map_or(label.as_str(), |(stack, _)| stack),
+                None => label.as_str(),
+            };
+            stack
+                .split("//&")
+                .any(|profile| matches!(profile, "unprivileged_userns" | "unpriv_bwrap"))
+        });
+        // Bubblewrap reports ENOSPC from clone(2) this way: one of the
+        // namespace limits it needs (user, mount, pid, net, ipc, uts or
+        // cgroup) is zero or used up here, the nesting depth is reached, or a
+        // parent sandbox (bwrap --disable-userns, a nested container) allows
+        // no more.
+        let exhausted = stderr.contains("max_*_namespaces exceeded");
         // A disabled namespace sysctl blocks Bubblewrap whatever the container
         // allows, so it takes precedence over container markers.
-        if sysctl("/proc/sys/kernel/unprivileged_userns_clone").as_deref() == Some("0")
+        if exhausted
+            || sysctl("/proc/sys/kernel/unprivileged_userns_clone").as_deref() == Some("0")
             || sysctl("/proc/sys/user/max_user_namespaces").as_deref() == Some("0")
         {
             Self::UserNamespacesDisabled
@@ -57,6 +101,8 @@ impl SandboxHint {
             Self::Docker
         } else if exists("/run/.containerenv") {
             Self::Container
+        } else if nested {
+            Self::Nested
         } else if sysctl("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").as_deref()
             == Some("1")
         {
@@ -96,11 +142,237 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     match setup_failure(output.status.code(), &stderr) {
         Some(message) => Err(SandboxError::Setup {
+            hint: SandboxHint::for_failure(&message),
             message,
-            hint: SandboxHint::detect(),
         }),
         None => Ok(SandboxCheck::Unverified),
     }
+}
+
+/// Options that older Bubblewrap releases lack, with the release that added
+/// each. Every other option mise-pkg passes is in Bubblewrap 0.4.0, older
+/// than any release a supported distribution ships.
+const NEWER_OPTIONS: [(&str, &str); 7] = [
+    ("--clearenv", "0.5.0"),
+    ("--perms", "0.5.0"),
+    ("--size", "0.7.0"),
+    ("--disable-userns", "0.8.0"),
+    ("--ro-bind-fd", "0.10.0"),
+    ("--overlay-src", "0.11.0"),
+    ("--tmp-overlay", "0.11.0"),
+];
+
+/// The file [LAUNCHER] names: device, inode, size and modification time.
+type Identity = (u64, u64, u64, i64, i64);
+
+/// A launcher output, kept for as long as [LAUNCHER] is the same file.
+type Cached = Mutex<Option<(Identity, Option<String>)>>;
+
+/// What one run of the host's Bubblewrap gave.
+enum Probe {
+    /// Its standard output, or None if it could not run or took longer
+    /// than a few seconds.
+    Ran(Option<String>),
+    /// [LAUNCHER] was replaced while it ran, so the output may be either
+    /// file's: none is kept, and the caller should probe again.
+    Replaced,
+}
+
+/// Run the host's Bubblewrap with `arg`, with the identity of the file it
+/// ran. None if [LAUNCHER] is missing. The output is reused until
+/// [LAUNCHER] is replaced, so upgrading Bubblewrap needs no restart. The
+/// launch closes inherited descriptors, as every sandbox launch does.
+fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<(Identity, Probe)> {
+    let identity = launcher_identity()?;
+    let mut cached = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((seen, output)) = cached.as_ref()
+        && *seen == identity
+    {
+        return Some((identity, Probe::Ran(output.clone())));
+    }
+    let mut command = Command::new(LAUNCHER);
+    command
+        .arg(arg)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    agent_bridle_fdguard::deny_inherited_fds(&mut command);
+    let output = bounded_output(command, Duration::from_secs(5));
+    let after = launcher_identity()?;
+    if after != identity {
+        return Some((after, Probe::Replaced));
+    }
+    *cached = Some((identity, output.clone()));
+    Some((identity, Probe::Ran(output)))
+}
+
+/// The identity of [LAUNCHER], or None if it is missing.
+fn launcher_identity() -> Option<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(LAUNCHER).ok()?;
+    Some((
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    ))
+}
+
+/// The standard output of `command` if it exits successfully before
+/// `limit`; otherwise it is killed and this is None. A thread reads the
+/// output while the command runs, so help text longer than a pipe's buffer
+/// never blocks it. At most 1 MiB is kept.
+fn bounded_output(mut command: Command, limit: Duration) -> Option<String> {
+    use std::io::Read;
+    let mut child = command.stdout(Stdio::piped()).spawn().ok()?;
+    let deadline = Instant::now() + limit;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // If a process the command started keeps the pipe open past the
+    // deadline, this thread stays blocked until it closes; nothing waits
+    // for it.
+    let reader = std::thread::Builder::new().spawn(move || {
+        let mut text = Vec::new();
+        let read = (&mut stdout).take(1 << 20).read_to_end(&mut text);
+        // Drain the rest so the writer never blocks on a full pipe.
+        let _ = io::copy(&mut stdout, &mut io::sink());
+        let _ = sender.send(read.map(|_| text));
+    });
+    if reader.is_err() {
+        // No thread to read with: give up on the probe, as for a timeout.
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let text = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if text.is_ok() => break status,
+            Ok(None) if text.is_ok() && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let text = String::from_utf8(text.ok()?.ok()?).ok()?;
+    status.success().then(|| text.trim().to_owned())
+}
+
+/// Refuse a command that passes an option the host's Bubblewrap lacks,
+/// naming the release that added it, rather than let Bubblewrap fail with
+/// "Unknown option". `hidden` names options passed outside the command line,
+/// through `--args`. Options are read from `bwrap --help`, which also lists
+/// those a distribution backported. If Bubblewrap can't run, launching the
+/// command reports that.
+fn require_options(command: &Command, hidden: &[&str]) -> Result<(), SandboxError> {
+    static HELP: Cached = Mutex::new(None);
+    static VERSION: Cached = Mutex::new(None);
+    // A command that uses none of the newer options needs no probe.
+    if missing_option(command, hidden, "").is_none() {
+        return Ok(());
+    }
+    // Bubblewrap may be replaced between the two probes. Name only the
+    // version of the file whose help lacked the option; if it keeps
+    // changing, let the launch report what happens.
+    for _ in 0..3 {
+        let (identity, help) = match launcher_output("--help", &HELP) {
+            Some((identity, Probe::Ran(Some(help)))) => (identity, help),
+            Some((_, Probe::Replaced)) => continue,
+            // Bubblewrap is missing or its help can't be read: the launch
+            // reports what happens.
+            _ => return Ok(()),
+        };
+        let Some((option, since)) = missing_option(command, hidden, &help) else {
+            return Ok(());
+        };
+        match launcher_output("--version", &VERSION) {
+            Some((seen, Probe::Ran(version))) if seen == identity => {
+                return Err(SandboxError::Outdated {
+                    version: version.unwrap_or_else(|| "an unknown version".to_owned()),
+                    option,
+                    since,
+                });
+            }
+            _ => continue,
+        }
+    }
+    Ok(())
+}
+
+/// How many operands a Bubblewrap option takes, from bwrap(1) in
+/// Bubblewrap 0.11, or None for an option it doesn't have.
+fn operands(option: &str) -> Option<usize> {
+    Some(match option {
+        "--overlay" => 3,
+        "--setenv" | "--bind" | "--bind-try" | "--dev-bind" | "--dev-bind-try" | "--ro-bind"
+        | "--ro-bind-try" | "--bind-fd" | "--ro-bind-fd" | "--file" | "--bind-data"
+        | "--ro-bind-data" | "--symlink" | "--chmod" => 2,
+        "--args" | "--argv0" | "--userns" | "--userns2" | "--pidns" | "--uid" | "--gid"
+        | "--hostname" | "--chdir" | "--unsetenv" | "--lock-file" | "--sync-fd"
+        | "--remount-ro" | "--overlay-src" | "--tmp-overlay" | "--ro-overlay" | "--exec-label"
+        | "--file-label" | "--proc" | "--dev" | "--tmpfs" | "--mqueue" | "--dir" | "--seccomp"
+        | "--add-seccomp-fd" | "--block-fd" | "--userns-block-fd" | "--info-fd"
+        | "--json-status-fd" | "--cap-add" | "--cap-drop" | "--perms" | "--size" => 1,
+        "--unshare-all"
+        | "--share-net"
+        | "--unshare-user"
+        | "--unshare-user-try"
+        | "--unshare-ipc"
+        | "--unshare-pid"
+        | "--unshare-net"
+        | "--unshare-uts"
+        | "--unshare-cgroup"
+        | "--unshare-cgroup-try"
+        | "--disable-userns"
+        | "--assert-userns-disabled"
+        | "--clearenv"
+        | "--new-session"
+        | "--die-with-parent"
+        | "--as-pid-1"
+        | "--level-prefix" => 0,
+        _ => return None,
+    })
+}
+
+/// The first of [NEWER_OPTIONS] among the Bubblewrap options of `command`,
+/// or in `hidden`, that `help` does not list. A command such as
+/// `prlimit … -- bwrap …` starts Bubblewrap through another program; its
+/// arguments start after [LAUNCHER]. Each option's operands are skipped, so
+/// `--setenv FLAG --size` passes no `--size`. Options end at `--` or the
+/// sandboxed command, or at an option Bubblewrap doesn't have, whose operands
+/// can't be told apart; Bubblewrap then reports that option itself.
+fn missing_option(
+    command: &Command,
+    hidden: &[&str],
+    help: &str,
+) -> Option<(&'static str, &'static str)> {
+    let mut args = command.get_args();
+    if command.get_program() != OsStr::new(LAUNCHER) {
+        args.by_ref().find(|arg| *arg == OsStr::new(LAUNCHER))?;
+    }
+    let mut options = hidden.to_vec();
+    while let Some(option) = args.next().and_then(OsStr::to_str) {
+        let Some(count) = operands(option) else {
+            break;
+        };
+        options.push(option);
+        args.by_ref().take(count).for_each(drop);
+    }
+    let listed = |option: &str| {
+        help.lines()
+            .any(|line| line.split_whitespace().next() == Some(option))
+    };
+    options
+        .into_iter()
+        .filter_map(|arg| NEWER_OPTIONS.iter().find(|(option, _)| *option == arg))
+        .find(|(option, _)| !listed(option))
+        .copied()
 }
 
 fn sandbox_command() -> Command {
@@ -156,6 +428,7 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
         .arg("--")
         .arg(builder.get_program())
         .args(builder.get_args());
+    require_options(&sandbox, &[])?;
     Ok(sandbox)
 }
 
@@ -186,6 +459,7 @@ pub(crate) fn program_command(
     sandbox
         .args(["--remount-ro", "/", "--chdir", "/tmp", "--"])
         .arg(executable);
+    require_options(&sandbox, &[])?;
     Ok(sandbox)
 }
 
@@ -315,6 +589,7 @@ pub(crate) fn go_vendor_command(
             },
         ])
         .map_err(io::Error::other)?;
+    require_options(&sandbox, &[])?;
     Ok((
         sandbox,
         GoVendorMount {
@@ -411,7 +686,9 @@ impl StorePlan {
         sandbox.arg("--bind").arg(store).arg("/nix/store");
         self.mount_inputs(&mut sandbox);
         sandbox.arg("--bind").arg(build).arg("/build");
-        Ok(self.command(sandbox, etc))
+        let command = self.command(sandbox, etc);
+        require_options(&command, &[])?;
+        Ok(command)
     }
 
     #[cfg(target_os = "linux")]
@@ -427,6 +704,7 @@ impl StorePlan {
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
         self.mount_inputs(&mut sandbox);
         let mut mappings = Vec::new();
+        let mut hidden: &[&str] = &[];
         if let Some(code) = hook {
             // Hook and library mounts are mutually exclusive.
             mappings.push(dev_file(4, code.as_bytes(), true)?);
@@ -456,18 +734,42 @@ impl StorePlan {
             }
             // Skip the root. Keep the descriptor path for small snapshots
             // even on systems without unprivileged OverlayFS.
+            // Check the overlay options before staging the lower tree, so a
+            // refusal leaves nothing behind.
             Some(Workspace::Snapshot(source)) if source.entries().nth(512 + 1).is_some() => {
+                require_options(&Command::new(LAUNCHER), &["--overlay-src", "--tmp-overlay"])?;
                 lower = Some(snapshot::overlay(source, &mut sandbox)?);
             }
+            // A small snapshot passes --perms inside its --args blob.
             Some(Workspace::Snapshot(source)) => {
-                snapshot::mount(source, self.build_files.len(), &mut sandbox, &mut mappings)?;
+                let perms =
+                    snapshot::mount(source, self.build_files.len(), &mut sandbox, &mut mappings)?;
+                hidden = if perms { &["--perms"] } else { &[] };
             }
             None => {}
         }
         if !mappings.is_empty() {
             sandbox.fd_mappings(mappings).map_err(io::Error::other)?;
         }
-        Ok((self.command(sandbox, etc), lower))
+        let command = self.command(sandbox, etc);
+        if let Err(refusal) = require_options(&command, hidden) {
+            // Bubblewrap was replaced since the check before staging. Remove
+            // the staged tree as the caller would, and report what is left.
+            drop(command);
+            if let Some(lower) = lower {
+                let directory = lower.path().to_owned();
+                if let Err(source) = lower.close() {
+                    return Err(crate::SnapshotCleanup {
+                        directory,
+                        outcome: Err(io::Error::other(refusal.to_string())),
+                        source,
+                    }
+                    .into());
+                }
+            }
+            return Err(refusal.into());
+        }
+        Ok((command, lower))
     }
 
     /// A development command over inputs relocated into `inputs`, mounted
@@ -698,7 +1000,12 @@ mod tests {
     }
 
     fn classify(files: &[(&str, &str)]) -> SandboxHint {
+        classify_failure("", files)
+    }
+
+    fn classify_failure(stderr: &str, files: &[(&str, &str)]) -> SandboxHint {
         SandboxHint::classify(
+            stderr,
             |path| files.iter().any(|(p, _)| *p == path),
             |path| {
                 files
@@ -754,6 +1061,101 @@ mod tests {
         );
     }
 
+    /// Messages and labels recorded with Bubblewrap 0.11.1 on Ubuntu 26.04
+    /// (Linux 7.0) by tools/linux-sandbox-matrix.sh.
+    #[test]
+    fn hints_use_bubblewrap_messages_and_apparmor_labels() {
+        let apparmor = (
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "1\n",
+        );
+        let label = "/proc/self/attr/apparmor/current";
+        // Inside `bwrap --disable-userns`, the sysctl this process reads is
+        // not zero, but clone(2) fails with ENOSPC.
+        let enospc = "bwrap: Creating new namespace failed: nesting depth or \
+                      /proc/sys/user/max_*_namespaces exceeded (ENOSPC)";
+        assert_eq!(
+            classify_failure(
+                enospc,
+                &[("/proc/sys/user/max_user_namespaces", "2147483647\n")]
+            ),
+            SandboxHint::UserNamespacesDisabled
+        );
+        assert_eq!(
+            classify_failure(enospc, &[("/.dockerenv", "")]),
+            SandboxHint::UserNamespacesDisabled
+        );
+        // A bwrap without an AppArmor profile, started by an unconfined
+        // process: the namespace is created without capabilities.
+        let unprofiled = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
+        assert_eq!(
+            classify_failure(unprofiled, &[apparmor, (label, "unconfined\n")]),
+            SandboxHint::AppArmor
+        );
+        // A bwrap inside a Bubblewrap sandbox on Ubuntu.
+        let nested = "bwrap: No permissions to create a new namespace, likely because \
+                      the kernel does not allow non-privileged user namespaces.";
+        for current in [
+            "bwrap//&unpriv_bwrap (enforce)\n",
+            "unprivileged_userns (enforce)\n",
+            "unpriv_bwrap (enforce)\n",
+            "custom profile//&unpriv_bwrap (enforce)\n",
+        ] {
+            assert_eq!(
+                classify_failure(nested, &[apparmor, (label, current)]),
+                SandboxHint::Nested,
+                "{current}"
+            );
+        }
+        // Another profile whose name only contains "unpriv" is not one of
+        // them, so the kernel's restriction is the hint.
+        for current in [
+            "unpriv-dev (enforce)\n",
+            "my_unprivileged_userns (complain)\n",
+            "unpriv_bwrap helper (enforce)\n",
+        ] {
+            assert_eq!(
+                classify_failure(nested, &[apparmor, (label, current)]),
+                SandboxHint::AppArmor,
+                "{current}"
+            );
+        }
+        // Container markers still win: the runtime's policy comes first.
+        assert_eq!(
+            classify_failure(
+                nested,
+                &[
+                    ("/.dockerenv", ""),
+                    (label, "unprivileged_userns (enforce)\n")
+                ]
+            ),
+            SandboxHint::Docker
+        );
+    }
+
+    #[test]
+    fn launcher_probes_stop_at_their_deadline() {
+        let mut echo = Command::new("/bin/sh");
+        echo.args(["-c", "echo ' 0.11.1 '"]);
+        assert_eq!(
+            bounded_output(echo, Duration::from_secs(5)).as_deref(),
+            Some("0.11.1")
+        );
+        let mut hang = Command::new("/bin/sh");
+        hang.args(["-c", "sleep 30"]);
+        let start = Instant::now();
+        assert_eq!(bounded_output(hang, Duration::from_millis(100)), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let mut fail = Command::new("/bin/sh");
+        fail.args(["-c", "echo text; exit 1"]);
+        assert_eq!(bounded_output(fail, Duration::from_secs(5)), None);
+        // Output far beyond a pipe's buffer is read while the command runs.
+        let mut long = Command::new("/bin/sh");
+        long.args(["-c", "head -c 300000 /dev/zero | tr '\\0' a"]);
+        let text = bounded_output(long, Duration::from_secs(5)).unwrap();
+        assert_eq!(text.len(), 300_000);
+    }
+
     #[test]
     fn setup_errors_include_bwrap_output_and_hint() {
         let error = SandboxError::Setup {
@@ -769,18 +1171,37 @@ mod tests {
         ] {
             assert!(text.contains(flag), "{text}");
         }
+        let hostname = SandboxError::Setup {
+            message: "bwrap: Can't set hostname to localhost: Operation not permitted".into(),
+            hint: SandboxHint::for_failure(
+                "bwrap: Can't set hostname to localhost: Operation not permitted",
+            ),
+        };
+        let text = hostname.to_string();
+        assert!(
+            text.contains("seccomp filter here refuses sethostname"),
+            "{text}"
+        );
+        assert!(text.contains("must allow sethostname"), "{text}");
         for hint in [
             SandboxHint::Docker,
             SandboxHint::Container,
             SandboxHint::AppArmor,
+            SandboxHint::Nested,
             SandboxHint::UserNamespacesDisabled,
+            SandboxHint::Hostname,
         ] {
             let text = hint.to_string();
             assert!(
-                text.starts_with(". Install from a binary cache instead of building."),
+                text.starts_with(". Installs from a binary cache need no sandbox, "),
+                "{text}"
+            );
+            assert!(
+                text.ends_with("/crates/mise-pkg-nix-build#linux-sandbox-requirements"),
                 "{text}"
             );
         }
+        assert!(SandboxHint::AppArmor.to_string().contains("Ubuntu 24.04"));
         let plain = SandboxError::Setup {
             message: "bwrap exited with exit status: 1".into(),
             hint: SandboxHint::Unknown,
@@ -796,6 +1217,105 @@ mod tests {
                     "could not launch /usr/bin/bwrap for isolated build \
                      (install Bubblewrap to build locally): "
                 )
+        );
+    }
+
+    /// `bwrap --help` lines in the format of every release, without the
+    /// options `missing` names.
+    fn help_without(missing: &[&str]) -> String {
+        let mut help = String::from("usage: bwrap [OPTIONS...] [--] COMMAND [ARGS...]\n\n");
+        for option in ISOLATION
+            .iter()
+            .chain(&[
+                "--ro-bind",
+                "--bind",
+                "--remount-ro",
+                "--setenv",
+                "--ro-bind-data",
+            ])
+            .chain(NEWER_OPTIONS.iter().map(|(option, _)| option))
+        {
+            if option.starts_with("--") && !missing.contains(option) {
+                help.push_str(&format!("    {option:<28} Description\n"));
+            }
+        }
+        help
+    }
+
+    #[test]
+    fn missing_options_name_the_release_that_added_them() {
+        let mut vendor = Command::new("/usr/bin/prlimit");
+        vendor
+            .args(["--core=0", "--", LAUNCHER])
+            .args([
+                "--clearenv",
+                "--disable-userns",
+                "--size",
+                "1",
+                "--tmpfs",
+                "/tmp",
+            ])
+            .args(["--", "/nix/store/go/bin/go", "--size"]);
+        // Ubuntu 22.04 ships 0.6.1, without --size or --disable-userns.
+        let old = help_without(&["--size", "--disable-userns", "--ro-bind-fd"]);
+        assert_eq!(
+            missing_option(&vendor, &[], &old),
+            Some(("--disable-userns", "0.8.0"))
+        );
+        assert_eq!(missing_option(&vendor, &[], &help_without(&[])), None);
+        // Ubuntu 24.04 ships 0.9.0, without overlays.
+        let noble = help_without(&["--ro-bind-fd", "--overlay-src", "--tmp-overlay"]);
+        let mut shell = sandbox_command();
+        shell.args([
+            "--overlay-src",
+            "/a",
+            "--tmp-overlay",
+            "/workspace",
+            "--",
+            "true",
+        ]);
+        assert_eq!(
+            missing_option(&shell, &[], &noble),
+            Some(("--overlay-src", "0.11.0"))
+        );
+        // Arguments of the sandboxed command don't count.
+        let mut build = sandbox_command();
+        build.args(["--", "/bin/sh", "--overlay-src"]);
+        assert_eq!(missing_option(&build, &[], &noble), None);
+        // Nor do operands: a derivation may set FLAG to "--size".
+        let mut env = sandbox_command();
+        env.args(["--setenv", "FLAG", "--size", "--chdir", "--overlay-src"])
+            .args(["--", "true"]);
+        assert_eq!(missing_option(&env, &[], &old), None);
+        // Options passed through --args count once the caller names them.
+        // Bubblewrap 0.4.0, in Ubuntu 20.04, lacks --perms.
+        let focal = help_without(&["--perms", "--clearenv", "--size", "--disable-userns"]);
+        let mut snapshot = Command::new(LAUNCHER);
+        snapshot.args(["--args", "3", "--", "true"]);
+        assert_eq!(missing_option(&snapshot, &[], &focal), None);
+        assert_eq!(
+            missing_option(&snapshot, &["--perms"], &focal),
+            Some(("--perms", "0.5.0"))
+        );
+        // Neither does a program that never starts Bubblewrap.
+        let mut other = Command::new("/usr/bin/env");
+        other.arg("--size");
+        assert_eq!(missing_option(&other, &[], &old), None);
+        // A description that mentions an option doesn't list it.
+        assert_eq!(
+            missing_option(&shell, &[], "    --tmpfs DEST   see --overlay-src\n"),
+            Some(("--overlay-src", "0.11.0"))
+        );
+        let error = SandboxError::Outdated {
+            version: "bubblewrap 0.9.0".into(),
+            option: "--overlay-src",
+            since: "0.11.0",
+        };
+        assert_eq!(
+            error.to_string(),
+            "/usr/bin/bwrap is bubblewrap 0.9.0, which lacks --overlay-src (added in \
+             Bubblewrap 0.11.0). Install Bubblewrap 0.11.0 or later as /usr/bin/bwrap. \
+             Installs from a binary cache need no sandbox"
         );
     }
 

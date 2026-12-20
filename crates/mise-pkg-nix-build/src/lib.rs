@@ -36,6 +36,9 @@
 //! transport, and [FetchedSources::closure] evaluates a package from them
 //! offline into the complete derivation closure that [BuildGraph] schedules.
 //! [FlakeSources] checks the declarations of smaller input sets.
+//! On Linux and macOS, `FlakeLocker` creates and updates a flake's
+//! `flake.lock` through the same kind of transport, and `prefetch_flake`
+//! resolves one flake reference.
 //! [ClosurePlan] installs what a binary cache has from such a closure,
 //! fetches uncached fixed outputs, builds the rest as a [BuildGraph] and
 //! relocates the package.
@@ -106,7 +109,9 @@ pub use derivation::{
     StoreOutputs, StorePlan,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use derivation::{DataVariables, DevShellEnv, DevShellPlan};
+pub use derivation::{
+    DataVariables, DevEnvironment, DevShellEnv, DevShellOutput, DevShellPlan, ShellVariable,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits};
 pub use mise_pkg_nix_eval::locked_inputs::{
@@ -120,6 +125,10 @@ pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{
     BoundSource, FetchedSources, FlakeSources, GitSourceInfo, LockedFetchPolicy, LockedFetches,
     Request, SourceCache,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use sources::{
+    FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, locked_flake_url, prefetch_flake,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
@@ -197,6 +206,10 @@ pub enum BuildError {
     },
     #[error("unsupported derivation: {0}")]
     Unsupported(String),
+    /// Evaluation failed. The evaluator's error is kept as it is, so a
+    /// caller can match [mise_pkg_nix_eval::Error::MissingAttribute].
+    #[error(transparent)]
+    Eval(mise_pkg_nix_eval::Error),
     #[error("invalid build input: {0}")]
     Invalid(String),
     #[error("private build directory already exists: {0}")]

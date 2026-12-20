@@ -8,6 +8,13 @@ const HINTS: &str = r#"
         allow-import-from-derivation = false;
         extra-trusted-public-keys = [ "example.invalid:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ];
         extra-substituters = [ "https://example.invalid" ];
+        substituters = [ "https://example.invalid" ];
+        trusted-public-keys = [ ];
+        bash-prompt = "shell> ";
+        bash-prompt-prefix = "(dev) ";
+        bash-prompt-suffix = "";
+        warn-dirty = false;
+        max-jobs = 4;
     };
 "#;
 
@@ -53,9 +60,16 @@ fn config_cannot_evaluate_values_or_set_other_options() {
         r#"{ allow-import-from-derivation = true; }"#,
         r#"{ allow-import-from-derivation = "false"; }"#,
         r#"{ allow-import-from-derivation = !true; }"#,
+        r#"{ warn-dirty = !false; }"#,
+        r#"{ warn-dirty = [ false ]; }"#,
+        r#"{ max-jobs = 1 + 1; }"#,
+        r#"{ pure-eval = false; }"#,
         r#"{ allow-import-from-derivation = throw "do not evaluate"; }"#,
-        r#"{ substituters = [ "https://example.invalid" ]; }"#,
-        r#"{ trusted-public-keys = []; }"#,
+        r#"{ substituters = [ "${throw "untrusted"}" ]; }"#,
+        r#"{ trusted-public-keys = 7; }"#,
+        r#"{ bash-prompt = [ "x" ]; }"#,
+        r#"{ bash-prompt-suffix = "${throw "untrusted"}"; }"#,
+        r#"{ allow-unsafe-native-code-during-evaluation = true; }"#,
         r#"{ extra-substituters = []; builders = []; }"#,
         r#"{ extra-substituters = [ "${throw "untrusted"}" ]; }"#,
         r#"{ extra-substituters = [ ./local ]; }"#,
@@ -105,9 +119,16 @@ fn ignored_names_are_safe_to_report_and_shell_matches_nix_2_36() {
         result.ignored_nix_config,
         [
             "allow-import-from-derivation",
+            "bash-prompt",
+            "bash-prompt-prefix",
+            "bash-prompt-suffix",
             "commit-lock-file-summary",
             "extra-substituters",
-            "extra-trusted-public-keys"
+            "extra-trusted-public-keys",
+            "max-jobs",
+            "substituters",
+            "trusted-public-keys",
+            "warn-dirty"
         ]
     );
     assert_eq!(result.closure, original.closure);

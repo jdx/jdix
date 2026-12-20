@@ -63,7 +63,11 @@ fn active_publishers_prevent_snapshots_in_both_layouts() {
         } else {
             cache.client.install(ROOT, &store, fetch).unwrap();
         }
-        assert!(registry.plan(&inventory(&[]), 1, 0).is_err());
+        // With no recorded proof, the object counts as a local output:
+        // kept, and never a candidate.
+        let plan = registry.plan(&inventory(&[]), 1, 0).unwrap();
+        assert!(plan.objects.is_empty());
+        assert!(store.join(NAME).exists());
     }
 }
 
@@ -350,7 +354,7 @@ fn a_duplicated_descriptor_does_not_extend_store_activity() {
     let registry = Registry::initialize(&store).unwrap();
     let activity = private_dir(&store).unwrap();
     // Model a concurrent process spawn between fork and close-on-exec.
-    let inherited = activity.0.try_clone().unwrap();
+    let inherited = activity.file().try_clone().unwrap();
     let empty = inventory(&[]);
     assert_eq!(
         registry.plan(&empty, 1, 0).unwrap_err().kind(),
@@ -364,7 +368,7 @@ fn a_duplicated_descriptor_does_not_extend_store_activity() {
     // also let the next user in, even while a duplicate is open.
     for lock in [StoreLock::exclusive, StoreLock::try_exclusive] {
         let guard = lock(open_private(&store).unwrap()).unwrap();
-        let inherited = guard.0.try_clone().unwrap();
+        let inherited = guard.file().try_clone().unwrap();
         let next = open_private(&store).unwrap();
         assert!(matches!(
             next.try_lock_shared(),

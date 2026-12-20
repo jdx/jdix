@@ -301,3 +301,73 @@ fn a_damaged_selection_stops_reclamation_before_any_removal() -> io::Result<()> 
     assert!(!checkpoint.try_exists()?);
     Ok(())
 }
+
+#[test]
+fn a_local_output_keeps_what_it_names_and_never_stops_reclaim() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    let object = install(&registry, &library);
+    // An output built here, with no signed proof, that names the library.
+    let local = store.join("11111111111111111111111111111111-local");
+    fs::DirBuilder::new().mode(0o755).create(&local)?;
+    fs::write(local.join("run"), format!("#!/bin/sh\nexec {ROOT}/bin\n"))?;
+    let run = |now| registry.reclaim(&library.client, now, 0, 10, || Ok(vec![]));
+    assert_eq!(run(1)?.objects, 0);
+    assert_eq!(run(2)?.objects, 0);
+    assert_eq!(
+        registry.objects(&library.client)?,
+        std::slice::from_ref(&object)
+    );
+    // Once it names nothing, the library is garbage. The local output
+    // stays.
+    fs::write(local.join("run"), "#!/bin/sh\n")?;
+    let mut reclaimed = run(3)?.objects;
+    reclaimed += run(4)?.objects;
+    assert_eq!(reclaimed, 1);
+    assert!(registry.objects(&library.client)?.is_empty());
+    assert!(!store.join(NAME).exists());
+    assert!(local.join("run").is_file());
+    Ok(())
+}
+
+#[test]
+fn a_local_output_keeps_what_it_names_only_in_an_entry_name() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    let object = install(&registry, &library);
+    // Named only by an empty file's name, which is in the NAR too.
+    let local = store.join("11111111111111111111111111111111-local");
+    fs::DirBuilder::new().mode(0o755).create(&local)?;
+    fs::write(local.join(NAME), "")?;
+    let run = |now| registry.reclaim(&library.client, now, 0, 10, || Ok(vec![]));
+    for now in 1..4 {
+        assert_eq!(run(now)?.objects, 0);
+    }
+    assert_eq!(
+        registry.objects(&library.client)?,
+        std::slice::from_ref(&object)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unlisted_store_entry_of_another_type_fails_closed() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    let object = install(&registry, &library);
+    symlink(NAME, store.join("11111111111111111111111111111111-link"))?;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let error = registry.plan(&inventory(&entries), 1, 0).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(registry.observe(&inventory(&entries), 1, 0).is_err());
+    Ok(())
+}

@@ -101,7 +101,7 @@ impl<'a> Eval<'a> {
             return match self.evaluate(term, env, depth + 1)? {
                 Head::Set(fields) => Ok(fields),
                 #[cfg(feature = "verified-sources")]
-                Head::Builtins if self.identities.records.is_some() => self.builtin_fields(),
+                Head::Builtins if self.builtin_namespace() => self.builtin_fields(),
                 Head::Builtins | Head::Recipe(_) => {
                     Err(Error::Unsupported("updating builtins or derivations"))
                 }
@@ -211,9 +211,9 @@ impl<'a> Eval<'a> {
             return Err(Error::Limit);
         }
         match func {
-            Head::Closure(param, body, env) => {
-                let scope = self.bind_argument(param, arg, &env, depth)?;
-                self.evaluate(body, &scope, depth + 1)
+            Head::Closure(lambda, env) => {
+                let scope = self.bind_argument(&lambda.param, arg, &env, depth)?;
+                self.evaluate(&lambda.body, &scope, depth + 1)
             }
             Head::Primitive(op) => self.apply_primitive(op, arg, depth),
             Head::Set(fields) => {
