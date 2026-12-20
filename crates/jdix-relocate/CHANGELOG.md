@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0](https://github.com/jdx/jdix/compare/jdix-relocate-v0.0.4...jdix-relocate-v1.0.0) - 2026-12-20
+
+### Added
+
+- *(relocate)* support OpenJDK jimage module archives ([#683](https://github.com/jdx/jdix/pull/683))
+- *(relocate)* support GHC binary interface files (.hi / .dyn_hi) ([#680](https://github.com/jdx/jdix/pull/680))
+- *(relocate)* expose and enforce early prefix length checks ([#615](https://github.com/jdx/jdix/pull/615))
+- *(relocate)* support GObject introspection typelib files ([#605](https://github.com/jdx/jdix/pull/605))
+- *(relocate)* accept verified dependency-linked __pycache__ directories ([#580](https://github.com/jdx/jdix/pull/580))
+- *(relocate)* relocate ASCII-bounded references in NUL-free non-UTF-8 files ([#579](https://github.com/jdx/jdix/pull/579))
+- *(relocate)* rewrite allowlisted climbing and external symlinks as absolute ([#578](https://github.com/jdx/jdix/pull/578))
+- *(store,nix-build)* support store objects whose root is a symlink ([#586](https://github.com/jdx/jdix/pull/586))
+
+### Fixed
+
+- *(relocate,nix-build)* treat same-hash mismatched-name references as dangling ([#656](https://github.com/jdx/jdix/pull/656))
+- *(relocate)* keep stale checked CPython bytecode stale in private stores ([#651](https://github.com/jdx/jdix/pull/651))
+- *(relocate)* require name byte after Dash token in streamed zsh scan ([#612](https://github.com/jdx/jdix/pull/612))
+- *(main)* BTreeMap in install_many test and cfg-gate Paths::store ([#610](https://github.com/jdx/jdix/pull/610))
+
+### Other
+
+- *(relocate)* use 64 KiB buffer when hashing relocated trees ([#652](https://github.com/jdx/jdix/pull/652))
+- harden clone, concurrent link and Linux sync tests ([#626](https://github.com/jdx/jdix/pull/626))
+
 ## [0.0.4](https://github.com/jdx/jdix/compare/mise-pkg-relocate-v0.0.3...mise-pkg-relocate-v0.0.4) - 2026-12-20
 
 ### Added
