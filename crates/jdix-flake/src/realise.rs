@@ -18,6 +18,7 @@ use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -42,6 +43,9 @@ pub struct Session {
     pub applied: RefCell<nix_config::Applied>,
     pub root: PathBuf,
     pub cache: Cache,
+    /// Variables `builtins.getEnv` reads, as with `--impure`. `None` keeps
+    /// evaluation pure: every name reads as `""`.
+    pub environment: Option<BTreeMap<String, String>>,
 }
 
 impl Session {
@@ -70,6 +74,7 @@ impl Session {
             applied: RefCell::default(),
             root: settings.root.clone(),
             cache: Cache::open(&settings.cache_dir)?,
+            environment: None,
             settings,
             report,
             trust,
@@ -196,7 +201,13 @@ impl Session {
     ) -> Result<ResolvedInstallable> {
         let resolved = flake
             .snapshot
-            .resolve_installable_with_fetches(inputs, &self.system(), installable, fetches)
+            .resolve_installable_with_env(
+                inputs,
+                &self.system(),
+                installable,
+                fetches,
+                self.environment.as_ref(),
+            )
             .map_err(|err| self.flake_error(flake, err))?;
         Ok(resolved)
     }
