@@ -2029,6 +2029,7 @@ dependencies = [
  "console",
  "demand",
  "mise-agent-env",
+ "mise-pkg-core",
 ]
 
 [[package]]

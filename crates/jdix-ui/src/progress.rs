@@ -10,7 +10,8 @@ use crate::Situation;
 use clx::progress::{self, ProgressJob, ProgressJobBuilder, ProgressOutput, ProgressStatus};
 use std::sync::{Arc, Once};
 
-/// Choose how progress is shown for this process. Call once, early.
+/// Choose how progress is shown for this process, and show the progress
+/// events library crates report. Call once, early.
 pub fn init() {
     init_for(Situation::detect());
 }
@@ -23,6 +24,27 @@ pub fn init_for(situation: Situation) {
         // No terminal progress escapes in plain output either.
         static OSC: Once = Once::new();
         OSC.call_once(|| clx::osc::configure(false));
+    }
+    // With progress off, nothing receives the events, and a builder's
+    // output goes to stderr directly.
+    if situation.progress() {
+        mise_pkg_core::progress::set_global(crate::events::sink(output == ProgressOutput::UI));
+    }
+}
+
+/// Print `line` on stderr as is. While progress is drawn, it goes above
+/// the progress rather than through it, byte for byte the same line.
+pub fn eprintln(line: &str) {
+    use std::io::Write;
+    let drawn = progress::output() == ProgressOutput::UI
+        && progress::job_count() > 0
+        && !progress::is_paused();
+    if drawn {
+        progress::pause();
+    }
+    let _ = progress::with_terminal_lock(|| writeln!(std::io::stderr(), "{line}"));
+    if drawn {
+        progress::resume();
     }
 }
 
