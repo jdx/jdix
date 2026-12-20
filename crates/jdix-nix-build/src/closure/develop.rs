@@ -85,6 +85,24 @@ impl ClosurePlan {
         cache: &mut BuildCache,
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<DevShellInputs, BuildError> {
+        self.execute_dev_shell_with_fetcher(cache, super::execute::get_upstream(upstream))
+    }
+
+    /// Like [Self::execute_dev_shell_trusted] with a [crate::Request]
+    /// transport as for [crate::Fetcher::with_requests].
+    pub fn execute_dev_shell_trusted_with_requests<R: Read>(
+        &self,
+        cache: &mut BuildCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<DevShellInputs, BuildError> {
+        self.execute_dev_shell_with_fetcher(cache, super::execute::send_upstream(send))
+    }
+
+    fn execute_dev_shell_with_fetcher(
+        &self,
+        cache: &mut BuildCache,
+        upstream: impl super::execute::IntoFetcher,
+    ) -> Result<DevShellInputs, BuildError> {
         if self.shell_inputs.is_none() {
             return Err(Invalid("expected a development shell plan".into()));
         }
@@ -95,7 +113,7 @@ impl ClosurePlan {
                 "a development shell plan must build in the sandbox".into(),
             ));
         }
-        let result = self.realize(cache, upstream)?;
+        let result = self.realize_with_fetcher(cache, upstream)?;
         Ok(DevShellInputs {
             objects: result.closure,
             cached: result.cached,

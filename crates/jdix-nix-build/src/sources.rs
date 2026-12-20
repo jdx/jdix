@@ -8,6 +8,7 @@ mod retry;
 mod shallow;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fetch::GitDemands;
+pub(crate) use fetch::{check_fetchgit_rev, fetch_git_fixed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use retry::retry;
 

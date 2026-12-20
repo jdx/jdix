@@ -325,6 +325,196 @@ fn failure(label: &str, err: io::Error) -> BuildError {
     }
 }
 
+fn fixed_failure(drv: &str, err: io::Error) -> BuildError {
+    match err.kind() {
+        io::ErrorKind::Unsupported => {
+            BuildError::Unsupported(format!("fixed-output derivation {drv}: {err}"))
+        }
+        _ => BuildError::Fixed {
+            drv: drv.to_owned(),
+            reason: err.to_string(),
+        },
+    }
+}
+
+/// Validate a `fetchgit` `rev` attribute: either a 40-digit lowercase SHA-1
+/// object ID, an explicit `refs/...` reference, or a tag name that
+/// `nix-prefetch-git` resolves as `refs/tags/<rev>`.
+pub(crate) fn check_fetchgit_rev(rev: &str) -> Result<(), &'static str> {
+    if rev.is_empty() {
+        return Err("rev must be a nonempty string");
+    }
+    if rev == "HEAD" {
+        return Err("unpinned HEAD rev is unsupported");
+    }
+    if tree::hex_id(rev.as_bytes()).is_some() {
+        return Ok(());
+    }
+    if rev
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("abbreviated git rev is unsupported");
+    }
+    let full = if rev.starts_with("refs/") {
+        std::borrow::Cow::Borrowed(rev)
+    } else {
+        std::borrow::Cow::Owned(format!("refs/tags/{rev}"))
+    };
+    if !valid_ref(&full) {
+        return Err("invalid git rev");
+    }
+    Ok(())
+}
+
+fn valid_ref(name: &str) -> bool {
+    if name.len() > 255 || name.contains("..") || name.contains("@{") {
+        return false;
+    }
+    let mut parts = 0usize;
+    for part in name.split('/') {
+        if part.is_empty()
+            || part.starts_with('.')
+            || part.ends_with('.')
+            || part.ends_with(".lock")
+        {
+            return false;
+        }
+        parts += 1;
+    }
+    parts >= 2
+        && name
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !b"~^:?*[\\".contains(&b))
+}
+
+/// Fetch one `fetchgit` fixed-output checkout (`rev` as a 40-digit SHA-1
+/// commit/tag ID, `refs/...`, or tag name resolved as `refs/tags/<rev>`),
+/// serialize its tree as a NAR without `.git`, and verify it against
+/// `nar_hash`. When `fetch_submodules` is true, any `160000` gitlink in the
+/// tree fails closed with [BuildError::Unsupported].
+pub(crate) fn fetch_fixed<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    rev: &str,
+    fetch_submodules: bool,
+    nar_hash: &str,
+    limits: TarballLimits,
+    drv: &str,
+) -> Result<PinnedArchive, BuildError> {
+    let fail = |err| fixed_failure(drv, err);
+    check_fetchgit_rev(rev).map_err(|reason| fail(invalid(reason)))?;
+    let base = url.trim_end_matches('/');
+    let refs_url = format!("{base}/info/refs?service=git-upload-pack");
+    let advertisement = transfer_raw(
+        send,
+        &Request {
+            url: &refs_url,
+            headers: &[("Git-Protocol", "version=2")],
+            body: None,
+        },
+        MAX_ADVERTISEMENT,
+    )?
+    .map_err(fail)?;
+    let caps = capabilities(&advertisement).map_err(fail)?;
+    let upload_url = format!("{base}/git-upload-pack");
+
+    let want = if let Some(oid) = tree::hex_id(rev.as_bytes()) {
+        oid
+    } else {
+        if !caps.ls_refs {
+            return Err(fail(unsupported(
+                "git server does not offer the ls-refs command",
+            )));
+        }
+        let target_ref = if rev.starts_with("refs/") {
+            rev.to_owned()
+        } else {
+            format!("refs/tags/{rev}")
+        };
+        let mut body = Vec::new();
+        pkt::write_line(&mut body, "command=ls-refs");
+        if caps.object_format {
+            pkt::write_line(&mut body, "object-format=sha1");
+        }
+        pkt::write_delim(&mut body);
+        pkt::write_line(&mut body, "peel");
+        pkt::write_line(&mut body, &format!("ref-prefix {target_ref}"));
+        pkt::write_flush(&mut body);
+        let listing = transfer_raw(
+            send,
+            &Request {
+                url: &upload_url,
+                headers: &UPLOAD_PACK_HEADERS,
+                body: Some(&body),
+            },
+            MAX_REF_LISTING,
+        )?
+        .map_err(fail)?;
+        let entry = parse_ref_listing(&listing)
+            .map_err(fail)?
+            .into_iter()
+            .find(|entry| entry.name == target_ref && !entry.id.is_empty())
+            .ok_or_else(|| fail(invalid("git remote does not have the requested ref")))?;
+        let hex = entry.peeled.as_deref().unwrap_or(&entry.id);
+        tree::hex_id(hex.as_bytes()).ok_or_else(|| fail(invalid("invalid git ref listing")))?
+    };
+
+    let mut tree_fetch = Fetch::snapshot(
+        caps.shallow,
+        limits,
+        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20),
+    );
+    tree_fetch.limits.objects = tree_fetch.limits.objects.saturating_add(8);
+    let body = request(&caps, &want, tree_fetch);
+    let response = transfer_raw(
+        send,
+        &Request {
+            url: &upload_url,
+            headers: &UPLOAD_PACK_HEADERS,
+            body: Some(&body),
+        },
+        tree_fetch.max_transfer,
+    )?
+    .map_err(fail)?;
+    let objects = packfile(&response)
+        .and_then(|pack| pack::parse(&pack, tree_fetch.limits))
+        .map_err(fail)?;
+    drop(response);
+
+    let mut current = want;
+    let mut commit = None;
+    for _ in 0..=8 {
+        match objects.get(&current) {
+            Some((Kind::Commit, data)) => {
+                commit = Some(tree::commit(data).map_err(fail)?);
+                break;
+            }
+            Some((Kind::Tag, data)) => {
+                current = tree::peel_tag(data).map_err(fail)?;
+            }
+            Some(_) => return Err(fail(invalid("git rev is not a commit"))),
+            None => return Err(fail(invalid("git pack does not contain the locked rev"))),
+        }
+    }
+    let Some(commit) = commit else {
+        return Err(fail(invalid("git tag chain is too deep")));
+    };
+
+    let (nar, _) = tree::nar_checked(
+        &objects,
+        &commit.tree,
+        tree::Limits {
+            bytes: limits.nar_bytes,
+            entries: limits.entries,
+        },
+        fetch_submodules,
+    )
+    .map_err(fail)?;
+    drop(objects);
+    limits.verify_nar(nar, nar_hash).map_err(fail)
+}
+
 struct Remote<'a> {
     label: &'a str,
     caps: Capabilities,
@@ -470,6 +660,14 @@ fn transfer<R: Read>(
     max: usize,
     label: &str,
 ) -> Result<Vec<u8>, BuildError> {
+    transfer_raw(send, request, max)?.map_err(|e| failure(label, e))
+}
+
+fn transfer_raw<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    request: &Request<'_>,
+    max: usize,
+) -> Result<io::Result<Vec<u8>>, BuildError> {
     let mut bytes = Vec::new();
     send(request)
         .and_then(|r| r.take(max as u64 + 1).read_to_end(&mut bytes))
@@ -478,11 +676,9 @@ fn transfer<R: Read>(
             source,
         })?;
     if bytes.len() > max {
-        return Err(BuildError::Invalid(format!(
-            "source node {label:?}: git response exceeds the remaining budget"
-        )));
+        return Ok(Err(invalid("git response exceeds the remaining budget")));
     }
-    Ok(bytes)
+    Ok(Ok(bytes))
 }
 
 // Accept the v2 advertisement with or without the smart HTTP service

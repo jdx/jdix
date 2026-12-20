@@ -48,6 +48,43 @@ impl Mirror {
         key: &str,
         url: &str,
     ) -> io::Result<Cursor<Vec<u8>>> {
+        self.send(namespace, key, url, &[], None)
+    }
+
+    pub(crate) fn upstream(
+        &mut self,
+        request: &jdix_nix_build::Request<'_>,
+    ) -> io::Result<Cursor<Vec<u8>>> {
+        if request.headers.is_empty() && request.body.is_none() {
+            return self.get("upstream", request.url, request.url);
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(request.url.as_bytes());
+        hasher.update([0]);
+        for (name, value) in request.headers {
+            hasher.update(name.as_bytes());
+            hasher.update(b": ");
+            hasher.update(value.as_bytes());
+            hasher.update(b"\r\n");
+        }
+        hasher.update([0]);
+        if let Some(body) = request.body {
+            hasher.update(body);
+        }
+        let key = format!("request:{}", hex(&hasher.finalize()));
+        self.send("upstream", &key, request.url, request.headers, request.body)
+    }
+
+    fn send(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> io::Result<Cursor<Vec<u8>>> {
+        use std::io::Write;
+        use std::process::Stdio;
         self.requests += 1;
         let file = self.file(namespace, key);
         let missing = file.with_extension("404");
@@ -66,31 +103,54 @@ impl Mirror {
         let mut tries = 0;
         let (status, code) = loop {
             tries += 1;
-            let status = Command::new("curl")
-                .args([
-                    // First, so no .curlrc is read.
-                    "--disable",
-                    "-sSL",
-                    "--proto",
-                    "=https",
-                    "--proto-redir",
-                    "=https",
-                    "--max-redirs",
-                    "3",
-                    "--max-time",
-                    "1800",
-                    "--netrc-file",
-                    "/dev/null",
-                    "-w",
-                    "%{http_code}",
-                    "-o",
-                ])
-                .arg(&tmp)
-                .arg("--")
+            let mut cmd = Command::new("curl");
+            cmd.args([
+                // First, so no .curlrc is read.
+                "--disable",
+                "-sSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                "3",
+                "--max-time",
+                "1800",
+                "--netrc-file",
+                "/dev/null",
+                "--globoff",
+                "-w",
+                "%{http_code}",
+                "-o",
+            ])
+            .arg(&tmp);
+            if !headers.is_empty() || body.is_some() {
+                cmd.arg("--compressed");
+            }
+            for (name, value) in headers {
+                cmd.arg("-H").arg(format!("{name}: {value}"));
+            }
+            if body.is_some() {
+                cmd.args(["--data-binary", "@-"]);
+            }
+            cmd.arg("--")
                 .arg(url)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
-                .output()?;
+                .stdin(if body.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn()?;
+            if let Some(body) = body
+                && let Some(mut stdin) = child.stdin.take()
+            {
+                let _ = stdin.write_all(body);
+            }
+            let status = child.wait_with_output()?;
             let code = String::from_utf8_lossy(&status.stdout).to_string();
             let transient = code == "000" || code.starts_with('5') || !status.status.success();
             if !transient || code == "404" || tries == 3 {
@@ -180,7 +240,7 @@ fn cold(
         )
     };
     let (local, receipt) = plan
-        .realize_trusted_with_downloads(|url| mirror.get("upstream", url, url))
+        .realize_trusted_with_requests(|request| mirror.upstream(request))
         .map_err(failed)?;
     let report = local.relocate(&prefix, &prefix).map_err(failed)?;
     let object = &report.relocation.objects[0];
