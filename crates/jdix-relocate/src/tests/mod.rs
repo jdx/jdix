@@ -10,6 +10,7 @@ mod fingerprint;
 mod fuzz;
 mod ghc_iface;
 mod gnu_archive;
+mod jimage;
 #[cfg(target_os = "linux")]
 mod link;
 mod nixpkgs;
