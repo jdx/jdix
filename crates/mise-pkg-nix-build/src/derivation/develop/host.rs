@@ -5,7 +5,7 @@
 use super::capture::{RESERVED, SANDBOX_ONLY, list_exports, raw_records, too_long};
 use crate::BuildError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
@@ -53,7 +53,10 @@ if [[ -n $mise_dev_record ]]; then
     } > "$mise_dev_dir/exports0" || builtin exit 125
     builtin set +C
 fi
-IFS= builtin read -r -d '' shellHook < "$mise_dev_dir/hook" || builtin true
+# A hook that cannot be opened ends the session, rather than run it
+# without its hook. `read` also fails at the end of a file without a NUL,
+# so only the redirection decides.
+{ IFS= builtin read -r -d '' shellHook || builtin true; } < "$mise_dev_dir/hook" || builtin exit 125
 builtin export shellHook
 builtin source "$mise_dev_dir/hook"
 # Unset directly, not checked in a subshell, which a redirection failure
@@ -616,19 +619,23 @@ fn path_change<'a>(
         .map(|value| value.split(':').collect())
         .unwrap_or_default();
     let after: Vec<&str> = after.split(':').collect();
+    // Sets for membership, so a long PATH replaced by another costs linear
+    // time; the vectors keep the order.
+    let present: HashSet<&str> = after.iter().copied().collect();
+    let mut removed = HashSet::new();
     let mut remove = Vec::new();
     for entry in &before {
-        if !after.contains(entry) && !remove.contains(entry) {
+        if !present.contains(entry) && removed.insert(*entry) {
             remove.push(*entry);
         }
     }
     let kept: Vec<&str> = before
         .into_iter()
-        .filter(|entry| !remove.contains(entry))
+        .filter(|entry| !removed.contains(entry))
         .collect();
     let prefix = after.len().checked_sub(kept.len())?;
     let prepend = &after[..prefix];
-    (after[prefix..] == kept[..] && !prepend.contains(&"") && !remove.contains(&""))
+    (after[prefix..] == kept[..] && !prepend.contains(&"") && !removed.contains(""))
         .then(|| (prepend.to_vec(), remove))
 }
 
@@ -866,6 +873,19 @@ set -- replaced
             assert_eq!(session.recorded_exports().unwrap(), None, "{hook}");
         }
         drop(fixture);
+    }
+
+    #[test]
+    fn a_hook_file_that_cannot_be_opened_ends_the_session() {
+        let fixture = fixture();
+        let args = argv(&["/bin/sh", "-c", "exit 0"]);
+        let session = launch(&fixture, Some("export FROM_HOOK=1"), true);
+        let mut command = session.command(DevShellProgram::Command(&args)).unwrap();
+        // Prepared, then gone before Bash opens it.
+        fs::remove_file(fixture.runtime.join("hook")).unwrap();
+        let status = command.status().unwrap();
+        assert_eq!(status.code(), Some(125));
+        assert_eq!(session.recorded_exports().unwrap(), None);
     }
 
     #[test]
