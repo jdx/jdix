@@ -192,7 +192,11 @@ if builtin test "$mise_dev_excount" -gt 0; then
         *)
             mise_dev_found=
             mise_dev_noexec=
-            mise_dev_rest=${PATH-}:
+            if builtin test -n "${PATH+x}"; then
+                mise_dev_rest=$PATH:
+            else
+                mise_dev_rest=
+            fi
             while builtin test -n "$mise_dev_rest"; do
                 mise_dev_entry=${mise_dev_rest%%:*}
                 mise_dev_rest=${mise_dev_rest#*:}
@@ -2179,7 +2183,7 @@ set -- replaced
             "{stderr}"
         );
 
-        // Hook unsets PATH -> exit 127.
+        // Hook unsets PATH -> exit 127, even when `./mytool` exists in cwd.
         fresh(&fixture);
         let output = launch(&fixture, Some("unset PATH"), false)
             .command(DevShellProgram::CommandExcluding {
@@ -2187,6 +2191,7 @@ set -- replaced
                 exclude_dirs: &exclude,
             })
             .unwrap()
+            .current_dir(&real)
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(127), "{output:?}");
