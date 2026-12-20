@@ -143,6 +143,12 @@ pub(crate) fn snapshot(prefix: &Path) -> io::Result<Vec<u8>> {
     Ok(walk(prefix, false)?.bytes)
 }
 
+/// Every entry under `prefix`, the prefix included, in walk order,
+/// without following links.
+pub(crate) fn entries(prefix: &Path) -> io::Result<Vec<PathBuf>> {
+    Ok(walk(prefix, true)?.paths)
+}
+
 /// A walk of a prefix: its [snapshot], and what [settle] and the host
 /// checks need.
 struct Walk {

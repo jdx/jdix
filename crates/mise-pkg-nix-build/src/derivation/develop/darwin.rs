@@ -102,7 +102,9 @@ impl DevShellPlan {
     /// file is missing or the parent is not private, every byte is read.
     /// Remove that file with the directory. An empty `inputs` that no later
     /// run could verify, such as one carrying a provenance label, is refused
-    /// as `Unsupported` before anything is written. Only the
+    /// as `Unsupported` before anything is written, and one whose relocated
+    /// files the host labels is refused the same way and emptied again,
+    /// before setup runs. Only the
     /// command's build directory is created under `scratch` and removed.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated
