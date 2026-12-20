@@ -294,6 +294,7 @@ impl Paths {
     /// or a build-time tool named in a text file, moves with the directory
     /// too. Like a path absent from Nix's sandbox, it does not resolve, and
     /// restoring an output maps it back.
+    #[cfg(any(test, feature = "fuzzing"))]
     pub fn store(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
         Self::store_with_physical(prefix, None, closure)
     }
