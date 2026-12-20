@@ -55,7 +55,9 @@ pub(crate) const MAGIC: &[u8] = b"mise-pkg relocation fingerprint\0";
 const FORMAT: u32 = 1;
 /// Larger than the manifest of any prefix this would accept.
 const MANIFEST_LIMIT: u64 = 1 << 30;
-const MAX_DEPTH: usize = 256;
+/// Relocation allows 256 levels below each object's root, which is one
+/// level below the prefix this walk starts from.
+const MAX_DEPTH: usize = 257;
 
 /// Check an existing `prefix` that holds `closure` with `full`, or by its
 /// fingerprint when `check` allows and nothing changed since it was taken.
@@ -141,6 +143,12 @@ fn binding(prefix: &Path, closure: &[StoreObject]) -> Vec<u8> {
 /// walk order, without following links.
 pub(crate) fn snapshot(prefix: &Path) -> io::Result<Vec<u8>> {
     Ok(walk(prefix, false)?.bytes)
+}
+
+/// Every entry under `prefix`, the prefix included, in walk order,
+/// without following links.
+pub(crate) fn entries(prefix: &Path) -> io::Result<Vec<PathBuf>> {
+    Ok(walk(prefix, true)?.paths)
 }
 
 /// A walk of a prefix: its [snapshot], and what [settle] and the host

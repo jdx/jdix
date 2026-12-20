@@ -17,11 +17,16 @@ use std::{
 };
 
 mod capture;
+mod host;
+pub use host::{DevShellLaunch, DevShellProgram, HookExports};
 #[cfg(target_os = "macos")]
 mod darwin;
+mod reuse;
 pub use capture::{DataVariables, DevShellEnv};
+mod environment;
 #[cfg(target_os = "linux")]
 mod libraries;
+pub use environment::{DevEnvironment, DevShellOutput, ShellVariable};
 #[cfg(target_os = "linux")]
 pub use libraries::DevShellLibraries;
 
@@ -86,6 +91,25 @@ export shellHook || exit 125
 builtin eval -- "$shellHook"
 "#;
 
+/// For a capture: like `nix print-dev-env`, setup sees the hook as an
+/// exported `shellHook`, and the capture records what setup left. Nothing
+/// runs it.
+#[cfg(target_os = "linux")]
+const SETUP_HOOK: &str = r#"
+IFS= builtin read -r -d '' shellHook < /mise-shell-hook || exit 125
+export shellHook || exit 125
+"#;
+
+/// How a launch uses the prepared shell hook.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum Hook<'a> {
+    /// Run it after setup, before the command.
+    Run(&'a str),
+    /// Export it to setup as data, for a capture.
+    Setup(&'a str),
+}
+
 const EXEC: &str = r#"
 exec -- "${mise_dev_argv[@]}"
 "#;
@@ -102,7 +126,8 @@ exec -- "${mise_dev_argv[@]}"
 pub struct DevShellPlan {
     plan: StorePlan,
     hook: Option<String>,
-    #[cfg(target_os = "linux")]
+    /// The hook with resolved placeholders. On Linux the output is
+    /// `/build/out` here, as in the rest of the environment.
     command_hook: Option<String>,
 }
 
@@ -181,10 +206,7 @@ impl DevShellPlan {
         }
         plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
         // Remove the hook before setup, after resolving output placeholders.
-        #[cfg(target_os = "macos")]
-        plan.env.remove("shellHook");
         Ok(Self {
-            #[cfg(target_os = "linux")]
             command_hook: plan.env.remove("shellHook"),
             plan,
             hook,
@@ -296,6 +318,34 @@ impl DevShellPlan {
     pub fn shell_hook(&self) -> Option<&str> {
         self.hook.as_deref()
     }
+
+    /// The verified store objects the shell uses: its inputs, the stdenv
+    /// shell and their complete reference closures, in store path order.
+    /// These are the objects the sandbox mounts, and that
+    /// [Self::relocate_inputs] relocates.
+    pub fn inputs(&self) -> impl Iterator<Item = &LocalObject> {
+        self.plan.closure.values()
+    }
+
+    /// Relocate [Self::inputs] into a private prefix with `mise_pkg_relocate`,
+    /// for a host shell that uses a captured [DevEnvironment]. `output` and
+    /// `prefix` follow [mise_pkg_relocate::relocate_trees]: empty, private
+    /// (0700), user-owned, exclusively held, and a prefix reserved for this
+    /// exact closure and short enough for its store paths. Publish `output`
+    /// at `prefix` only after success, and discard it on error. Each
+    /// reported object's `path` is its host path; pass the report to
+    /// [DevEnvironment::relocate]. Keep the prefix unchanged while any shell
+    /// uses it, and check it with [mise_pkg_relocate::Report::verify_at]
+    /// before reusing it. The shell's own output is not an input and is
+    /// never relocated.
+    pub fn relocate_inputs(
+        &self,
+        output: &Path,
+        prefix: &Path,
+    ) -> Result<mise_pkg_relocate::Report, BuildError> {
+        let trees = super::store::relocation_trees(self.inputs());
+        Ok(mise_pkg_relocate::relocate_trees(&trees, output, prefix)?)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -319,10 +369,10 @@ impl DevShellPlan {
     /// must trust setup and its inputs, as for [Self::run_trusted].
     pub fn capture_env(&self) -> Result<DevShellEnv, BuildError> {
         let output = self.launch(
-            capture::CAPTURE,
+            None,
+            None,
+            ("", capture::CAPTURE),
             &[] as &[&OsStr],
-            None,
-            None,
             Command::output,
         )?;
         DevShellEnv::parse(output, self.hook.as_deref(), "/build")
@@ -374,6 +424,45 @@ impl DevShellPlan {
         let mut checkout = Checkout::open(checkout, cwd)?;
         checkout.libraries = Some(libraries);
         self.invoke(argv, Some(checkout), None, Command::status)
+    }
+
+    /// Run setup with null stdin and inherited stderr in a fresh private
+    /// /build, then record the variables and functions it defined, as
+    /// `nix print-dev-env` does. Setup sees the prepared hook as the exported
+    /// variable `shellHook`, and what setup leaves there is recorded. The
+    /// hook itself never runs.
+    /// See [DevEnvironment] for what is recorded. Values name store objects
+    /// at their logical `/nix/store` paths, which exist only inside the
+    /// sandbox. Use [Self::relocate_inputs] and [DevEnvironment::relocate]
+    /// to rewrite them for the host. The shell's output is `/build/out`, as
+    /// [DevEnvironment::outputs] reports.
+    ///
+    /// Trust setup and all inputs, and impose resource limits, as for
+    /// [Self::run_trusted]. A failed setup returns [BuildError::Failed].
+    /// Setup must return normally: if it exits or replaces the shell, this
+    /// fails. Whatever setup prints, and traps it leaves until capture
+    /// clears them, goes to stderr. Capturing needs stdenv's Bash to be
+    /// 4.4 or later.
+    pub fn environment_trusted(&self) -> Result<DevEnvironment, BuildError> {
+        let output = self.launch(
+            None,
+            self.command_hook.as_deref().map(Hook::Setup),
+            (environment::KEEP_STDOUT, environment::CAPTURE),
+            &[] as &[&str],
+            |command| command.stderr(std::process::Stdio::inherit()).output(),
+        )?;
+        if !output.status.success() {
+            return Err(BuildError::Failed(output.status));
+        }
+        let mut environment = environment::parse(&output.stdout)?;
+        environment.outputs.insert(
+            "out".into(),
+            DevShellOutput {
+                store_path: format!("{STORE}{}", self.plan.outputs["out"]),
+                path: "/build/out".into(),
+            },
+        );
+        Ok(environment)
     }
 
     /// Like [Self::run_trusted], explicitly trusting the shell hook as Bash
@@ -479,24 +568,102 @@ impl DevShellPlan {
         }) {
             return Err(Invalid("expected a development command".into()));
         }
-        self.launch(EXEC, argv, checkout, hook, run)
+        self.launch(checkout, hook.map(Hook::Run), ("", EXEC), argv, run)
     }
 
-    /// Run setup, then the fixed `tail` script: [EXEC] for a command or
-    /// [capture::CAPTURE] for the environment.
+    /// Like [Self::capture_env], over a durable relocated copy of the inputs
+    /// in `inputs` instead of the original store paths, so the captured
+    /// variables name paths that exist on the host. An empty `inputs`
+    /// receives a read-only relocation. A populated one is verified against
+    /// the inputs and is never changed. It skips reading every byte only when
+    /// a usable fingerprint kept beside it, as `.mise-pkg-fingerprint-<name>`
+    /// in the same private parent (see [mise_pkg_relocate::Check]), shows the
+    /// directory unchanged since its relocation or last full check. Without
+    /// one, every byte is read. Remove that file with the directory. A
+    /// mismatch is an error and leaves the directory as found. An empty
+    /// directory that no later run could verify, such as one carrying an
+    /// SELinux label, is refused as `Unsupported` before anything is written,
+    /// and one whose relocated files the host labels is refused the same way
+    /// and emptied again, before setup runs.
+    ///
+    /// Supply a canonical, private (0700), user-owned directory dedicated
+    /// to this exact input closure, outside the inputs, and short enough
+    /// for every store path to relocate into (see
+    /// [mise_pkg_relocate::relocate_trees]). Hold exclusive access while it
+    /// may be empty. Setup runs in Bubblewrap as for [Self::capture_env],
+    /// with only `inputs` mounted, read-only, at its own path.
+    pub fn capture_env_reused(&self, inputs: &Path) -> Result<DevShellEnv, BuildError> {
+        use super::rewrite;
+        use super::store::{private_dir, store_name};
+
+        // The sandbox's build directory is private and every value naming
+        // it is dropped, so inputs there would lose their variables.
+        if inputs.starts_with("/build") {
+            return Err(Invalid(format!(
+                "the reused inputs cannot be under /build: {}",
+                inputs.display()
+            )));
+        }
+        private_dir(inputs)?;
+        let plan = &self.plan;
+        if plan
+            .closure
+            .values()
+            .any(|object| inputs.starts_with(&object.path) || object.path.starts_with(inputs))
+        {
+            return Err(Invalid("the reused inputs overlap a shell input".into()));
+        }
+        check_sandbox()?;
+        let objects = reuse::reused_inputs(plan, inputs)?;
+        let mut names = BTreeMap::new();
+        for object in &objects {
+            names.insert(
+                store_name(&object.source.store_path)?,
+                super::physical(&object.path)?,
+            );
+        }
+        let shell = rewrite(&plan.builder, &names)?;
+        let mut env = BTreeMap::new();
+        for (key, value) in &plan.env {
+            env.insert(key.clone(), reuse::environment_value(value, &names)?);
+        }
+        env.insert("NIX_STORE".into(), super::physical(inputs)?.to_owned());
+        let mut files = Vec::with_capacity(plan.build_files.len());
+        for (name, text) in &plan.build_files {
+            files.push((name.clone(), reuse::environment_value(text, &names)?));
+        }
+        let etc = tempfile::tempdir()?;
+        StorePlan::write_etc(etc.path())?;
+        let mut command = plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files)?;
+        let output = command
+            .arg(format!("{SETUP}{}", capture::CAPTURE))
+            .arg("mise-develop")
+            .arg("/build")
+            .arg("/workspace")
+            .output()
+            .map_err(SandboxError::Launch)?;
+        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
+    }
+
+    /// Run the fixed `head` fragment, setup and then the fixed `tail`
+    /// fragment, which receives `argv`: [EXEC] for a command, or a capture
+    /// script for the environment. Every error raised once `run` is called
+    /// is one [BuildError::may_have_launched] reports; every earlier one is
+    /// raised before anything starts.
     fn launch<T: CommandOutcome>(
         &self,
-        tail: &str,
-        argv: &[impl AsRef<OsStr>],
         checkout: Option<Checkout<'_>>,
-        hook: Option<&str>,
+        hook: Option<Hook<'_>>,
+        (head, tail): (&str, &str),
+        argv: &[impl AsRef<OsStr>],
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
     ) -> Result<T, BuildError> {
         // Linux limits each exec string to 32 pages. Enforce the 4 KiB
         // page bound even on larger-page hosts, before any setup or hook
         // side effects. Use the prepared text after placeholder expansion.
         const MAX_HOOK_BYTES: usize = 128 * 1024 - b"shellHook=\0".len();
-        if hook.is_some_and(|text| text.len() > MAX_HOOK_BYTES) {
+        let text = hook.map(|(Hook::Run(text) | Hook::Setup(text))| text);
+        if text.is_some_and(|text| text.len() > MAX_HOOK_BYTES) {
             return Err(Unsupported(
                 "shellHook environment entry exceeds 128 KiB".into(),
             ));
@@ -509,16 +676,17 @@ impl DevShellPlan {
             None => (None, PathBuf::from("/build"), None),
         };
         // Keep the private lower tree alive until the child has exited.
-        let (mut command, lower) = self.plan.dev_command(etc.path(), root, hook, libraries)?;
+        let (mut command, lower) = self.plan.dev_command(etc.path(), root, text, libraries)?;
         // Only fixed script fragments belong in Bash source. Neither hook
         // text nor user arguments are interpolated into it.
         let (before, extra) = match (libraries, hook) {
             (Some(_), _) => (READ_LIBRARIES, EXPORT_LIBRARIES),
-            (_, Some(_)) => ("", HOOK),
+            (_, Some(Hook::Run(_))) => ("", HOOK),
+            (_, Some(Hook::Setup(_))) => (SETUP_HOOK, ""),
             _ => ("", ""),
         };
         command
-            .arg(format!("{before}{SETUP}{extra}{tail}"))
+            .arg(format!("{head}{before}{SETUP}{extra}{tail}"))
             .arg("mise-develop");
         if let Some(group) = libraries {
             command.arg(&group.pkg_config).arg(&group.cmake);
@@ -530,13 +698,14 @@ impl DevShellPlan {
             if let Err(source) = lower.close() {
                 return Err(crate::SnapshotCleanup {
                     directory: path,
+                    started: true,
                     outcome: outcome.map(CommandOutcome::status),
                     source,
                 }
                 .into());
             }
         }
-        outcome.map_err(|err| SandboxError::Launch(err).into())
+        outcome.map_err(|err| SandboxError::Command(err).into())
     }
 }
 

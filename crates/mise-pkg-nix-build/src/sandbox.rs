@@ -30,6 +30,11 @@ pub(crate) enum Workspace<'a> {
 pub enum SandboxError {
     #[error("could not launch {LAUNCHER} for isolated build{LAUNCH_ADVICE}: {0}")]
     Launch(#[source] io::Error),
+    /// A development command was started, or may have been: its sandbox
+    /// and arguments were ready, and then starting it or waiting for it
+    /// failed. Unlike [Self::Launch], it may still be running.
+    #[error("could not run or wait for the development command in {LAUNCHER}: {0}")]
+    Command(#[source] io::Error),
     /// The host's sandbox tool is too old for an option this sandbox needs.
     /// Only Linux reports it.
     #[error(
@@ -86,6 +91,9 @@ pub enum SandboxHint {
     /// up, the nesting depth is reached, or a parent sandbox
     /// (`bwrap --disable-userns`) allows no more.
     UserNamespacesDisabled,
+    /// A seccomp filter refuses `sethostname`, so builds cannot get the
+    /// host name `localhost` that Nix gives them.
+    Hostname,
     Unknown,
 }
 
@@ -125,6 +133,14 @@ impl fmt::Display for SandboxHint {
                  administrator can raise a sysctl; for a parent sandbox, run outside \
                  it or start it without --disable-userns. No container setting \
                  changes that"
+            }
+            Self::Hostname => {
+                "Install from a binary cache instead of building. A seccomp filter \
+                 here refuses sethostname, which Bubblewrap needs to give builds the \
+                 host name localhost that Nix gives them. Builds run only with that \
+                 host name, so outputs match Nix's; the container's seccomp profile \
+                 must allow sethostname (the container's own UTS namespace keeps it \
+                 from renaming the host)"
             }
             Self::Unknown => return Ok(()),
         };

@@ -2,6 +2,8 @@ min_version = "2026.12.0"
 
 [tools]
 bats = "1.14.0"
+# Runs the Rust tests with a per-test time limit (see .config/nextest.toml).
+cargo-nextest = "0.9.154"
 # arbitre lints workflow scripts with shellcheck. Pinned here, and passed to
 # arbitre by path in the lint task, so CI and local runs use this one, not the
 # host's or an unconfigured shim. Lazy, so tasks that never lint, such as the
@@ -41,7 +43,13 @@ run = [
 
 [tasks."test:cargo"]
 description = "Run the Rust workspace tests"
-run = "cargo test --workspace --all-features --locked"
+# nextest kills a test that hangs (see .config/nextest.toml) instead of letting
+# it hold the run until CI's step timeout. It doesn't run doc-tests, so cargo
+# test runs those.
+run = [
+  "cargo nextest run --workspace --all-features --locked",
+  "cargo test --workspace --all-features --locked --doc",
+]
 
 [tasks.fuzz]
 description = "Run the parser property tests with many more cases"

@@ -123,6 +123,21 @@ impl<'a> Eval<'a> {
         Ok(bytes)
     }
 
+    #[cfg(feature = "verified-sources")]
+    /// Supply an additional expression that runs with the globals alone,
+    /// as an imported file does.
+    pub(super) fn extra_expression(&mut self, expr: &'a crate::parse::Expr) -> Result<Id> {
+        let imports = self.imports.as_ref().ok_or(Error::Unsupported("import"))?;
+        let names = imports
+            .global_fields()?
+            .iter()
+            .map(|(name, _)| name.as_ref())
+            .collect();
+        validate(expr, &mut vec![names])?;
+        let globals = imports.globals.clone();
+        Ok(self.push(Thunk::Pending(expr, globals)))
+    }
+
     pub(super) fn module(&mut self, tree: TreeId, path: &str) -> Result<Id> {
         self.charge(128 + path.len())?;
         let imports = self.imports.as_mut().ok_or(Error::Unsupported("import"))?;

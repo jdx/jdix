@@ -1,0 +1,38 @@
+[package]
+name = "jdix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "jdix, a Nix-compatible command for flakes built on mise-pkg"
+
+[[bin]]
+name = "jdix"
+path = "src/main.rs"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision"] }
+base64 = "0.23"
+hex = "0.4"
+jiff = "0.2"
+jdix-ui = { version = "=0.0.3", path = "../jdix-ui" }
+mise-pkg-flake = { version = "=0.0.3", path = "../mise-pkg-flake" }
+mise-pkg-nix-build = { version = "=0.0.3", path = "../mise-pkg-nix-build" }
+mise-pkg-nix-eval = { version = "=0.0.3", path = "../mise-pkg-nix-eval", features = ["verified-sources"] }
+mise-pkg-relocate = { version = "=0.0.3", path = "../mise-pkg-relocate" }
+mise-pkg-store = { version = "=0.0.3", path = "../mise-pkg-store" }
+mise-pkg-trust = { version = "=0.0.3", path = "../mise-pkg-trust" }
+rustix = { version = "1", features = ["fs", "process"] }
+serde.workspace = true
+serde_json = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+sha2 = "0.10"
+tempfile = "3"
+usage-rs = { version = "7", features = ["completions", "diagnostics"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "3", default-features = false }
+tempfile = "3"
+
+[lints]
+workspace = true

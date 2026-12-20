@@ -100,6 +100,22 @@ impl FetchedSources {
         })
     }
 
+    pub(crate) fn evaluate_attribute_at(
+        &self,
+        root: &LargeSource<'_>,
+        root_dir: &str,
+        system: &str,
+        request: verified::AttributeRequest<'_>,
+        options: SourceOptions<'_>,
+    ) -> Result<verified::EvaluatedAttribute, BuildError> {
+        self.with_sources(|sources| {
+            verified::evaluate_attribute(
+                &self.lock, root, root_dir, sources, system, request, options,
+            )
+            .map_err(BuildError::Eval)
+        })
+    }
+
     pub(crate) fn with_sources<T>(
         &self,
         f: impl FnOnce(&BTreeMap<String, &LargeSource<'_>>) -> Result<T, BuildError>,
@@ -131,6 +147,9 @@ impl FetchedSources {
             Installable::App(_) => "app",
             _ => "installable",
         };
+        if matches!(err, mise_pkg_nix_eval::Error::MissingAttribute(_)) {
+            return BuildError::Eval(err);
+        }
         BuildError::Invalid(format!("flake {kind}: {err}"))
     }
 }

@@ -155,8 +155,9 @@ source .buildkite/bootstrap.sh
 # every tool in mise.toml first. The cargo wrapper needs mr-boxington.
 case $task in
   lint) tools=(mr-boxington cargo-deny arbitre shellcheck) ;;
-  test) tools=(mr-boxington bats) ;;
-  test:cargo | catalog:check) tools=(mr-boxington) ;;
+  test) tools=(mr-boxington bats cargo-nextest) ;;
+  test:cargo) tools=(mr-boxington cargo-nextest) ;;
+  catalog:check) tools=(mr-boxington) ;;
   *)
     echo "No CI tool list for task $task" >&2
     exit 1

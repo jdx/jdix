@@ -59,7 +59,7 @@ impl<'a> Eval<'a> {
             return Ok(self.lookup(fields, key)?.is_some());
         }
         #[cfg(feature = "verified-sources")]
-        if matches!(set, Head::Builtins) && self.identities.records.is_some() {
+        if matches!(set, Head::Builtins) && self.builtin_namespace() {
             return self.builtin_exists(key);
         }
         Ok(self.try_select(set, key, depth)?.is_some())
@@ -100,11 +100,11 @@ impl<'a> Eval<'a> {
                 .transpose(),
             Head::Builtins => Ok(Some(Head::Primitive(match name {
                 #[cfg(feature = "verified-sources")]
-                "builtins" if self.identities.records.is_some() => return Ok(Some(Head::Builtins)),
+                "builtins" if self.builtin_namespace() => return Ok(Some(Head::Builtins)),
                 #[cfg(feature = "verified-sources")]
-                "null" if self.identities.records.is_some() => return Ok(Some(Head::Null)),
+                "null" if self.builtin_namespace() => return Ok(Some(Head::Null)),
                 #[cfg(feature = "verified-sources")]
-                "true" | "false" if self.identities.records.is_some() => {
+                "true" | "false" if self.builtin_namespace() => {
                     return Ok(Some(Head::Bool(name == "true")));
                 }
                 // Only the explicit pure target defines these queries.
@@ -133,7 +133,7 @@ impl<'a> Eval<'a> {
                 "deepSeq" => Primitive::DeepSeq(None),
                 "abort" => Primitive::Abort,
                 #[cfg(feature = "verified-sources")]
-                "throw" if self.identities.records.is_some() => Primitive::Throw,
+                "throw" if self.builtin_namespace() => Primitive::Throw,
                 "typeOf" => Primitive::TypeOf,
                 "isAttrs" => Primitive::Is(Kind::Set),
                 "isBool" => Primitive::Is(Kind::Bool),
@@ -182,6 +182,9 @@ impl<'a> Eval<'a> {
                 "sub" => Primitive::Numeric(crate::parse::Arithmetic::Subtract, None),
                 "mul" => Primitive::Numeric(crate::parse::Arithmetic::Multiply, None),
                 "div" => Primitive::Numeric(crate::parse::Arithmetic::Divide, None),
+                "bitAnd" => Primitive::Bitwise(super::builtins::BitOp::And, None),
+                "bitOr" => Primitive::Bitwise(super::builtins::BitOp::Or, None),
+                "bitXor" => Primitive::Bitwise(super::builtins::BitOp::Xor, None),
                 "lessThan" => Primitive::LessThan(None),
                 #[cfg(feature = "verified-sources")]
                 "convertHash" => Primitive::ConvertHash,
@@ -243,7 +246,7 @@ impl<'a> Eval<'a> {
                 _ => match super::GLOBAL_FETCHERS.into_iter().find(|&key| key == name) {
                     Some(key) => Primitive::SourceFetcher(key),
                     #[cfg(feature = "verified-sources")]
-                    None if self.identities.records.is_some() && !self.builtin_exists(name)? => {
+                    None if self.builtin_namespace() && !self.builtin_exists(name)? => {
                         return Ok(None);
                     }
                     None => return Err(Error::UnsupportedBuiltin(name.into())),

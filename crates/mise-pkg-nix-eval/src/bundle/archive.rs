@@ -332,6 +332,22 @@ impl<'a> Bundle<'a> {
     }
 }
 
+impl Bundle<'_> {
+    /// Parse another expression string, such as a function to apply, with
+    /// this bundle's budgets. Relative paths resolve as in the root
+    /// expression. Positions name `file`, such as `«string»`.
+    pub(crate) fn parse_expression(&self, text: &str, file: &str) -> Result<parse::Expr> {
+        let archive = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let bytes = archive
+            .bytes
+            .get()
+            .checked_sub(text.len())
+            .ok_or(Error::Limit)?;
+        archive.bytes.set(bytes);
+        parse::parse_module(text, Some(Origin::root()), &self.state, Some(file))
+    }
+}
+
 impl<'a> Bundle<'a> {
     /// Mount a tree fetched during evaluation under the store path `name`
     /// gives it, normally `source`. Like an extra fetchTree input, only its

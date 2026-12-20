@@ -572,8 +572,13 @@ impl Fixed {
             })?;
             reserve(&directory)?;
             let filled = self.fill(&directory, pool, fetcher).inspect_err(|_| {
-                // Only clean a reservation this invocation created.
+                // Only clean a reservation this invocation created, with the
+                // private state a substitution into it records beside it.
                 let _ = remove_tree(&directory);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Ok(state) = mise_pkg_store::state_directory(&directory) {
+                    let _ = remove_tree(&state);
+                }
             })?;
             receipts.insert(directory, filled.clone());
             filled
