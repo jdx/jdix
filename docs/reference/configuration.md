@@ -47,6 +47,8 @@ max-jobs = 0
 | `JDIX_ROOT` | Override the root directory for the private store and prefixes (useful when `$HOME` is long) |
 | `JDIX_STORE` | Force `rootless` or `/nix/store` (defaults to `auto`) |
 | `JDIX_OFFLINE` | Set to `1` to enforce offline mode across all commands |
+| `JDIX_PROMPT` | Set to `false` to never ask a question, even on a terminal (`MISE_PROMPT=false` works too). Commands that need a confirmation fail with the `--yes` command to run instead |
+| `CI` | Any value but empty, `0` or `false` turns questions off and prints progress as plain lines |
 | `MISE_FLAKE` | Attach a flake reference to `mise` commands for the current shell |
 | `MISE_NIX_ROOT` | Override the private Nix store root when invoked through `mise` |
 | `MISE_NIX_INDEX` | Control catalog lookup mode in `mise` (`auto`, `nixpkgs`, or a custom feed URL) |

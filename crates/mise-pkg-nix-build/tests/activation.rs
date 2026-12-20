@@ -1004,6 +1004,10 @@ fn opening_the_cache_reclaims_what_interrupted_writers_left() {
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
     ActivationCache::open(&dir).unwrap();
     assert!(stale.exists());
+    // Unlocked explicitly, not by closing: a child another test forks
+    // meanwhile holds a copy of the descriptor, and with it the lock,
+    // until it execs, longer than collection's few tries wait.
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
     drop(lock);
     ActivationCache::open(&dir).unwrap();
     assert!(!stale.exists());
