@@ -459,14 +459,19 @@ fn normalize_root_name(entry: &str) -> Option<&str> {
 ///
 /// The hot path checks only `store-gc.last` in the store's sidecar state
 /// directory (and `statvfs` when `policy.min_free > 0`). If another process
-/// holds the store lock, this skips immediately with
-/// [AutoGcReport::skipped_busy] set to `true` without blocking.
+/// holds the store lock (or if `live_roots` returns [io::ErrorKind::WouldBlock]),
+/// this skips immediately with [AutoGcReport::skipped_busy] set to `true`
+/// without blocking.
 ///
 /// `live_roots` is called while holding the exclusive store lock and must
 /// return every `/nix/store/<hash>-<name>` path (or bare `<hash>-<name>`
-/// store entry name) that must be kept. Any error from `live_roots` fails
-/// closed without deleting anything. Active build claims and staging
-/// directories are never deleted.
+/// store entry name) that must be kept. Any non-`WouldBlock` error from
+/// `live_roots` fails closed without deleting anything. Active build claims
+/// and staging directories are never deleted.
+///
+/// During `min_free` disk pressure, each lock acquisition deletes at most
+/// `policy.max_deletions.max(1)` objects before releasing the store lock and
+/// re-acquiring it non-blockingly, so concurrent installers can preempt GC.
 ///
 /// Refuses stores that have a [Registry] initialized (call
 /// [Registry::auto_reclaim] instead) and refuses Nix-managed `/nix/store`.
@@ -474,7 +479,7 @@ fn normalize_root_name(entry: &str) -> Option<&str> {
 pub fn auto_collect_garbage(
     store: &Path,
     policy: &AutoGcPolicy,
-    live_roots: impl FnOnce() -> io::Result<BTreeSet<String>>,
+    live_roots: impl FnMut() -> io::Result<BTreeSet<String>>,
 ) -> io::Result<AutoGcReport> {
     auto_collect_garbage_with(store, policy, unix_now(), || None, live_roots)
 }
@@ -485,7 +490,7 @@ pub(crate) fn auto_collect_garbage_with(
     policy: &AutoGcPolicy,
     now: u64,
     mut available_override: impl FnMut() -> Option<u64>,
-    live_roots: impl FnOnce() -> io::Result<BTreeSet<String>>,
+    mut live_roots: impl FnMut() -> io::Result<BTreeSet<String>>,
 ) -> io::Result<AutoGcReport> {
     if !policy.enabled {
         return Ok(AutoGcReport {
@@ -504,115 +509,148 @@ pub(crate) fn auto_collect_garbage_with(
         });
     }
 
-    let dir = match store::open_private(&store) {
-        Ok(dir) => dir,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(AutoGcReport::default());
-        }
-        Err(err) => return Err(err),
-    };
-    let _activity = match StoreLock::try_exclusive(dir) {
-        Ok(lock) => lock,
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-            return Ok(AutoGcReport {
-                triggered_by_low_space: initial_low_space.is_some(),
-                skipped_busy: true,
-                ..AutoGcReport::default()
-            });
-        }
-        Err(err) => return Err(err),
-    };
-
-    if store.join(".mise-pkg-roots-v1").symlink_metadata().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "use Registry::auto_reclaim for a registry-managed store",
-        ));
-    }
-
-    // Re-check disk space and throttle timestamp under the exclusive lock in
-    // case a concurrent process just freed space or ran GC.
-    let low_space_target = low_space_goal(&store, policy, available_override());
-    if low_space_target.is_none() && is_throttled(&store, policy, now) {
-        return Ok(AutoGcReport {
-            skipped_throttled: true,
-            ..AutoGcReport::default()
-        });
-    }
-
-    let raw_roots = live_roots()?;
-    let live_names: BTreeSet<&str> = raw_roots
-        .iter()
-        .filter_map(|entry| normalize_root_name(entry))
-        .collect();
-
-    let claimed = store::Claimed::read(&store)?;
-    let prev_ages = load_ages(&store);
-    let mut unreferenced: Vec<(u64, String)> = Vec::new();
-    for entry in fs::read_dir(&store)? {
-        let entry = entry?;
-        let os_name = entry.file_name();
-        if store::is_stage_name(&os_name) {
-            continue;
-        }
-        let Some(name) = os_name.to_str() else {
-            continue;
-        };
-        let full = format!("{}{name}", metadata::PREFIX);
-        if metadata::path_hash(&full).is_none() {
-            continue;
-        }
-        if live_names.contains(name) {
-            continue;
-        }
-        if claimed.refuse(&store, name).is_err() {
-            continue;
-        }
-        let since = prev_ages
-            .get(name)
-            .copied()
-            .filter(|&ts| ts <= now)
-            .unwrap_or(now);
-        unreferenced.push((since, name.to_owned()));
-    }
-
-    // Evict oldest-unreferenced objects first (LRU).
-    unreferenced.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
     let mut report = AutoGcReport {
-        triggered_by_low_space: low_space_target.is_some(),
+        triggered_by_low_space: initial_low_space.is_some(),
         ..AutoGcReport::default()
     };
-    let mut remaining_ages = BTreeMap::new();
 
-    for (since, name) in unreferenced {
-        let eligible = if let Some(target_free) = low_space_target {
-            !(report.deleted > 0
-                && available_override()
-                    .or_else(|| available_bytes(&store))
-                    .is_some_and(|avail| avail >= target_free))
-        } else {
-            report.deleted < policy.max_deletions && now.saturating_sub(since) >= policy.grace_secs
+    loop {
+        let dir = match store::open_private(&store) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(report);
+            }
+            Err(err) => return Err(err),
+        };
+        let _activity = match StoreLock::try_exclusive(dir) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                report.skipped_busy = true;
+                return Ok(report);
+            }
+            Err(err) => return Err(err),
         };
 
-        if !eligible {
-            remaining_ages.insert(name, since);
-            continue;
+        if store.join(".mise-pkg-roots-v1").symlink_metadata().is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "use Registry::auto_reclaim for a registry-managed store",
+            ));
         }
 
-        let path = store.join(&name);
-        let size = tree_size(&path);
-        match remove_store_object(&path) {
-            Ok(()) => {
-                report.deleted += 1;
-                report.freed_bytes = report.freed_bytes.saturating_add(size);
+        // Re-check disk space and throttle timestamp under the exclusive lock
+        // in case a concurrent process just freed space or ran GC.
+        let low_space_target = low_space_goal(&store, policy, available_override());
+        if report.deleted == 0 {
+            report.triggered_by_low_space = low_space_target.is_some();
+            if low_space_target.is_none() && is_throttled(&store, policy, now) {
+                report.skipped_throttled = true;
+                return Ok(report);
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
         }
-    }
 
-    save_ages(&store, &remaining_ages);
-    record_last_gc(&store, now);
-    Ok(report)
+        let raw_roots = match live_roots() {
+            Ok(roots) => roots,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                report.skipped_busy = true;
+                return Ok(report);
+            }
+            Err(err) => return Err(err),
+        };
+        let live_names: BTreeSet<&str> = raw_roots
+            .iter()
+            .filter_map(|entry| normalize_root_name(entry))
+            .collect();
+
+        let claimed = store::Claimed::read(&store)?;
+        let prev_ages = load_ages(&store);
+        let mut unreferenced: Vec<(u64, String)> = Vec::new();
+        for entry in fs::read_dir(&store)? {
+            let entry = entry?;
+            let os_name = entry.file_name();
+            if store::is_stage_name(&os_name) {
+                continue;
+            }
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            let full = format!("{}{name}", metadata::PREFIX);
+            if metadata::path_hash(&full).is_none() {
+                continue;
+            }
+            if live_names.contains(name) {
+                continue;
+            }
+            if claimed.refuse(&store, name).is_err() {
+                continue;
+            }
+            let since = prev_ages
+                .get(name)
+                .copied()
+                .filter(|&ts| ts <= now)
+                .unwrap_or(now);
+            unreferenced.push((since, name.to_owned()));
+        }
+
+        // Evict oldest-unreferenced objects first (LRU).
+        unreferenced.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let batch_limit = if low_space_target.is_some() {
+            policy.max_deletions.max(1)
+        } else {
+            policy.max_deletions
+        };
+        let mut batch_deleted = 0usize;
+        let mut remaining_ages = BTreeMap::new();
+        let mut space_reached = false;
+
+        for (since, name) in unreferenced {
+            let eligible = if let Some(target_free) = low_space_target {
+                if batch_deleted >= batch_limit {
+                    false
+                } else if (report.deleted > 0 || batch_deleted > 0)
+                    && available_override()
+                        .or_else(|| available_bytes(&store))
+                        .is_some_and(|avail| avail >= target_free)
+                {
+                    space_reached = true;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                batch_deleted < batch_limit && now.saturating_sub(since) >= policy.grace_secs
+            };
+
+            if !eligible {
+                remaining_ages.insert(name, since);
+                continue;
+            }
+
+            let path = store.join(&name);
+            let size = tree_size(&path);
+            match remove_store_object(&path) {
+                Ok(()) => {
+                    batch_deleted += 1;
+                    report.deleted += 1;
+                    report.freed_bytes = report.freed_bytes.saturating_add(size);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        save_ages(&store, &remaining_ages);
+
+        let continue_low_space = low_space_target.is_some()
+            && batch_deleted > 0
+            && !space_reached
+            && !remaining_ages.is_empty();
+        if !continue_low_space {
+            record_last_gc(&store, now);
+            return Ok(report);
+        }
+        // Release `_activity` before attempting the next non-blocking batch so
+        // concurrent installers can preempt low-space collection.
+    }
 }

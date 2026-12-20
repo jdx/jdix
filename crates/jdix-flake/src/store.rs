@@ -763,7 +763,9 @@ fn collect_narinfo_store_paths(
 }
 
 fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTreeSet<String>> {
-    let _store = store_lock(root, FlockOperation::LockShared)?;
+    // Acquire the prefix-store lock non-blockingly so holding `<root>/runtime`
+    // exclusively never stalls behind a concurrent `store gc` or prefix lock.
+    let _store = store_lock(root, FlockOperation::NonBlockingLockShared)?;
     let mut live_prefix_ids = HashSet::new();
     let mut live_logical_paths = HashSet::new();
     for (dir, marker) in prefixes(root).map_err(|err| io::Error::other(err.to_string()))? {
@@ -776,6 +778,7 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
     }
 
     let mut live_roots = BTreeSet::new();
+    let mut stale_devshell_receipts: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(runtime_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -818,6 +821,14 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
             };
             if is_live {
                 collect_narinfo_store_paths(narinfos, &mut live_roots);
+            } else {
+                // `dev_shell_plan` fails closed if a saved `DevShellReceipt`
+                // references objects missing from `runtime/store`, so retire
+                // the orphaned receipt (and its stale capture record) once its
+                // capture prefix is gone so the next shell entry substitutes
+                // cleanly instead of failing.
+                stale_devshell_receipts.push(path);
+                stale_devshell_receipts.push(capture_path);
             }
         } else if obj.contains_key("env") && obj.contains_key("prefix") || obj.contains_key("pin") {
             // Captured devenv metadata or local build receipt; does not own
@@ -827,6 +838,16 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
                 io::ErrorKind::InvalidData,
                 "unrecognized runtime receipt format",
             ));
+        }
+    }
+
+    // Only retire orphaned devshell receipts after every receipt in
+    // `runtime_dir` validated cleanly.
+    for stale in stale_devshell_receipts {
+        match fs::remove_file(&stale) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
     Ok(live_roots)
@@ -1388,5 +1409,103 @@ mod tests {
         assert!(report.skipped_busy);
         assert_eq!(report.deleted, 0);
         assert!(orphan_obj.exists());
+    }
+
+    #[test]
+    fn auto_gc_store_skips_when_prefix_store_lock_is_held() {
+        let (_dir, root) = private_root();
+        let runtime_dir = root.join("runtime");
+        let runtime_store = runtime_dir.join("store");
+        crate::fs::private_dir(&runtime_dir).unwrap();
+        crate::fs::private_dir(&runtime_store).unwrap();
+
+        let orphan_name = "22222222222222222222222222222222-orphan";
+        let orphan_obj = make_runtime_store_object(&runtime_store, orphan_name, b"orphan-bytes");
+
+        // Hold the prefix-store lock exclusively (as `store gc` does).
+        let _store = store_lock(&root, FlockOperation::LockExclusive).unwrap();
+
+        let policy = AutoGcPolicy {
+            enabled: true,
+            interval_secs: 0,
+            grace_secs: 0,
+            min_free: 0,
+            max_free: 0,
+            max_deletions: 64,
+        };
+        let report = auto_gc_store(&root, &policy, true).unwrap();
+        assert!(report.skipped_busy);
+        assert_eq!(report.deleted, 0);
+        assert!(orphan_obj.exists());
+    }
+
+    #[test]
+    fn auto_gc_store_retires_orphaned_devshell_receipt_and_keeps_live_one() {
+        let (_dir, root) = private_root();
+        let runtime_dir = root.join("runtime");
+        let runtime_store = runtime_dir.join("store");
+        crate::fs::private_dir(&runtime_dir).unwrap();
+        crate::fs::private_dir(&runtime_store).unwrap();
+
+        let now = unix_now();
+        let dead_drv = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dead.drv";
+        let live_drv = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-live.drv";
+        let dead_name = "00000000000000000000000000000000-dead-shell-input";
+        let live_name = "11111111111111111111111111111111-live-shell-input";
+        let dead_obj = make_runtime_store_object(&runtime_store, dead_name, b"dead");
+        let live_obj = make_runtime_store_object(&runtime_store, live_name, b"live");
+
+        // Live devshell has its capture prefix `bb` still on disk; dead devshell's
+        // prefix `aa` was already evicted.
+        let _live_prefix = make_prefix(&root, "bb", live_drv, b"live", now);
+
+        let write_devshell = |drv: &str, store_name: &str, prefix: &str| -> (PathBuf, PathBuf) {
+            let devshell_key = hex::encode(Sha256::digest(format!("devshell:{drv}")));
+            let devshell_path = runtime_dir.join(format!("{devshell_key}.json"));
+            let mut narinfos = serde_json::Map::new();
+            narinfos.insert(
+                "00000000000000000000000000000000.narinfo".into(),
+                serde_json::Value::String(format!(
+                    "StorePath: /nix/store/{store_name}\nURL: nar/0.nar\n"
+                )),
+            );
+            let saved = serde_json::json!({
+                "receipt": {
+                    "drv_path": drv,
+                    "narinfos": narinfos,
+                }
+            });
+            fs::write(&devshell_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+            let capture_key = hex::encode(Sha256::digest(format!("devenv-v2:{drv}")));
+            let capture_path = runtime_dir.join(format!("{capture_key}.json"));
+            let captured = serde_json::json!({
+                "env": {},
+                "outputs": {},
+                "prefix": prefix,
+            });
+            fs::write(&capture_path, serde_json::to_vec(&captured).unwrap()).unwrap();
+            (devshell_path, capture_path)
+        };
+
+        let (dead_receipt, dead_capture) = write_devshell(dead_drv, dead_name, "aa");
+        let (live_receipt, live_capture) = write_devshell(live_drv, live_name, "bb");
+
+        let policy = AutoGcPolicy {
+            enabled: true,
+            interval_secs: 0,
+            grace_secs: 0,
+            min_free: 0,
+            max_free: 0,
+            max_deletions: 64,
+        };
+        let report = auto_gc_store(&root, &policy, true).unwrap();
+        assert_eq!(report.deleted, 1);
+        assert!(!dead_obj.exists());
+        assert!(!dead_receipt.exists());
+        assert!(!dead_capture.exists());
+        assert!(live_obj.exists());
+        assert!(live_receipt.exists());
+        assert!(live_capture.exists());
     }
 }

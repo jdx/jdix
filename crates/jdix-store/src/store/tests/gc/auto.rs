@@ -296,3 +296,42 @@ fn plain_store_auto_collect_garbage_throttles_skips_busy_and_preserves_roots() -
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     Ok(())
 }
+
+#[test]
+fn plain_store_low_space_batches_by_max_deletions() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    fs::create_dir(&store)?;
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+
+    let a = make_store_object(&store, "00000000000000000000000000000000-a", b"aaa");
+    let b = make_store_object(&store, "11111111111111111111111111111111-b", b"bbb");
+
+    let policy = AutoGcPolicy {
+        enabled: true,
+        interval_secs: 86_400,
+        grace_secs: 7 * 86_400,
+        min_free: 10_000,
+        max_free: 20_000,
+        max_deletions: 1,
+    };
+
+    let mut calls = 0usize;
+    let report = auto_collect_garbage_with(
+        &store,
+        &policy,
+        1_700_000_000,
+        || Some(5_000),
+        || {
+            calls += 1;
+            Ok(BTreeSet::new())
+        },
+    )?;
+    assert!(report.triggered_by_low_space);
+    assert_eq!(report.deleted, 2);
+    // With max_deletions = 1 and 2 objects, low-space collection runs in 2
+    // bounded lock acquisitions (re-evaluating live_roots per batch).
+    assert_eq!(calls, 2);
+    assert!(!a.exists() && !b.exists());
+    Ok(())
+}
