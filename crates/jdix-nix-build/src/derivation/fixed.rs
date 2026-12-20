@@ -1076,7 +1076,7 @@ impl Fixed {
 
 /// Whether the transport may be asked for `url`: HTTPS with a host and no
 /// credentials, whitespace or control characters.
-fn downloadable(url: &str) -> bool {
+pub(crate) fn downloadable(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };

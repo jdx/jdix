@@ -386,7 +386,14 @@ impl Server {
     }
 
     pub(crate) fn respond(&self, request: &Request<'_>) -> io::Result<io::Cursor<Vec<u8>>> {
-        let base = URL;
+        self.respond_at(URL, request)
+    }
+
+    pub(crate) fn respond_at(
+        &self,
+        base: &str,
+        request: &Request<'_>,
+    ) -> io::Result<io::Cursor<Vec<u8>>> {
         let mut response = Vec::new();
         if request.url == format!("{base}/info/refs?service=git-upload-pack") {
             assert_eq!(request.body, None);
@@ -1062,5 +1069,226 @@ fn fetch_fixed_resolves_commits_tags_and_submodule_policy() {
     assert!(
         matches!(&mismatch, BuildError::Fixed { drv: d, reason } if d == drv && reason.contains("mismatch")),
         "{mismatch}"
+    );
+}
+
+#[test]
+fn fetch_fixed_checks_out_recursive_and_relative_submodules() {
+    let drv = "00000000000000000000000000000000-dune-source.drv";
+    let limits = jdix_store::source::TarballLimits::default();
+
+    // Innermost submodule (resolved via `./inner.git` relative to `dep.git`).
+    let mut inner_repo = Repo::default();
+    let inner_file = inner_repo.blob(b"inner-content\n");
+    let inner_root = inner_repo.tree(&[("100644", "leaf.txt", inner_file)]);
+    let inner_commit = inner_repo.commit(inner_root, &[], 1_700_000_000);
+
+    // Mid-level submodule (resolved via `../dep.git` relative to `URL`), which
+    // itself has a nested submodule at `nested/inner`.
+    let dep_gitmodules = b"\
+[submodule \"nested/inner\"]
+\tpath = nested/inner
+\turl = ./inner.git
+";
+    let mut dep_repo = Repo::default();
+    let dep_gm = dep_repo.blob(dep_gitmodules);
+    let dep_script = dep_repo.blob(b"#!/bin/sh\necho dep\n");
+    let nested_dir = dep_repo.tree(&[("160000", "inner", inner_commit)]);
+    let dep_root = dep_repo.tree(&[
+        ("100644", ".gitmodules", dep_gm),
+        ("100755", "run.sh", dep_script),
+        ("40000", "nested", nested_dir),
+    ]);
+    let dep_commit = dep_repo.commit(dep_root, &[], 1_700_000_100);
+
+    // Direct submodule (absolute HTTPS URL).
+    let mut direct_repo = Repo::default();
+    let direct_file = direct_repo.blob(b"direct-lib\n");
+    let direct_root = direct_repo.tree(&[("100644", "lib.ml", direct_file)]);
+    let direct_commit = direct_repo.commit(direct_root, &[], 1_700_000_200);
+
+    // Root repository with:
+    // - `direct` (absolute HTTPS URL)
+    // - `vendor/dep` (relative `../dep.git` URL with its own nested submodule)
+    // - `skipped` (`update = none`, stays an empty directory)
+    let direct_url = "https://git.example.com/other/direct.git";
+    let dep_url = "https://git.example.com/team/dep.git";
+    let inner_url = "https://git.example.com/team/dep.git/inner.git";
+    let root_gitmodules = format!(
+        "[submodule \"direct\"]\n\
+         \tpath = direct\n\
+         \turl = {direct_url}\n\
+         [submodule \"dep\"]\n\
+         \tpath = vendor/dep\n\
+         \turl = ../dep.git\n\
+         [submodule \"skipped\"]\n\
+         \tpath = skipped\n\
+         \turl = ssh://git@git.example.com/team/skipped.git\n\
+         \tupdate = none\n"
+    );
+    let mut root_repo = Repo::default();
+    let root_gm = root_repo.blob(root_gitmodules.as_bytes());
+    let root_readme = root_repo.blob(b"hello dune\n");
+    let vendor_dir = root_repo.tree(&[("160000", "dep", dep_commit)]);
+    let root_tree = root_repo.tree(&[
+        ("100644", ".gitmodules", root_gm),
+        ("100644", "README.md", root_readme),
+        ("160000", "direct", direct_commit),
+        ("160000", "skipped", [0xee; 20]),
+        ("40000", "vendor", vendor_dir),
+    ]);
+    let root_commit = root_repo.commit(root_tree, &[], 1_700_000_300);
+
+    let root_server = Server::new(root_repo);
+    let direct_server = Server::new(direct_repo);
+    let dep_server = Server::new(dep_repo);
+    let inner_server = Server::new(inner_repo);
+    let route = |request: &Request<'_>| {
+        if request.url.starts_with(URL) {
+            root_server.respond_at(URL, request)
+        } else if request.url.starts_with(direct_url) {
+            direct_server.respond_at(direct_url, request)
+        } else if request.url.starts_with(inner_url) {
+            inner_server.respond_at(inner_url, request)
+        } else if request.url.starts_with(dep_url) {
+            dep_server.respond_at(dep_url, request)
+        } else {
+            panic!("unexpected request URL: {}", request.url);
+        }
+    };
+
+    // Build the expected canonical NAR containing the expanded recursive
+    // submodules and empty `skipped` directory.
+    let expected_with_submodules = {
+        let mut combined = Repo::default();
+        let gm = combined.blob(root_gitmodules.as_bytes());
+        let readme = combined.blob(b"hello dune\n");
+        let direct_b = combined.blob(b"direct-lib\n");
+        let direct_t = combined.tree(&[("100644", "lib.ml", direct_b)]);
+        let dep_gm_b = combined.blob(dep_gitmodules);
+        let dep_sh_b = combined.blob(b"#!/bin/sh\necho dep\n");
+        let inner_b = combined.blob(b"inner-content\n");
+        let inner_t = combined.tree(&[("100644", "leaf.txt", inner_b)]);
+        let nested_t = combined.tree(&[("40000", "inner", inner_t)]);
+        let dep_t = combined.tree(&[
+            ("100644", ".gitmodules", dep_gm_b),
+            ("100755", "run.sh", dep_sh_b),
+            ("40000", "nested", nested_t),
+        ]);
+        let vendor_t = combined.tree(&[("40000", "dep", dep_t)]);
+        let empty_t = combined.tree(&[]);
+        let full_root = combined.tree(&[
+            ("100644", ".gitmodules", gm),
+            ("100644", "README.md", readme),
+            ("40000", "direct", direct_t),
+            ("40000", "skipped", empty_t),
+            ("40000", "vendor", vendor_t),
+        ]);
+        let full_commit = combined.commit(full_root, &[], 0);
+        let objects = super::pack::parse(
+            &pack(&combined, &combined.snapshot(full_commit), false),
+            super::pack::Limits {
+                objects: 100,
+                inflated: 1 << 20,
+            },
+        )
+        .unwrap();
+        super::tree::nar(
+            &objects,
+            &full_root,
+            super::tree::Limits {
+                bytes: limits.nar_bytes,
+                entries: limits.entries,
+            },
+        )
+        .unwrap()
+        .0
+    };
+
+    let rev_hex = hex::encode(root_commit);
+    let pin = sri(&expected_with_submodules);
+    let mut send = route;
+    let archive = super::fetch_fixed(&mut send, URL, &rev_hex, true, &pin, limits, drv).unwrap();
+    assert_eq!(archive.nar().unwrap(), expected_with_submodules);
+    assert!(!direct_server.log.borrow().is_empty());
+    assert!(!dep_server.log.borrow().is_empty());
+    assert!(!inner_server.log.borrow().is_empty());
+
+    // When fetchSubmodules = false, no submodule server is contacted and
+    // every gitlink serializes as an empty directory.
+    direct_server.log.borrow_mut().clear();
+    dep_server.log.borrow_mut().clear();
+    inner_server.log.borrow_mut().clear();
+    let expected_without = {
+        let objects = super::pack::parse(
+            &pack(
+                &root_server.repo,
+                &root_server.repo.snapshot(root_commit),
+                false,
+            ),
+            super::pack::Limits {
+                objects: 100,
+                inflated: 1 << 20,
+            },
+        )
+        .unwrap();
+        super::tree::nar(
+            &objects,
+            &root_tree,
+            super::tree::Limits {
+                bytes: limits.nar_bytes,
+                entries: limits.entries,
+            },
+        )
+        .unwrap()
+        .0
+    };
+    let pin_without = sri(&expected_without);
+    let mut send = route;
+    let archive_without =
+        super::fetch_fixed(&mut send, URL, &rev_hex, false, &pin_without, limits, drv).unwrap();
+    assert_eq!(archive_without.nar().unwrap(), expected_without);
+    assert!(direct_server.log.borrow().is_empty());
+    assert!(dep_server.log.borrow().is_empty());
+    assert!(inner_server.log.borrow().is_empty());
+
+    // Shared entry limit applies across root + expanded submodules.
+    let tight = jdix_store::source::TarballLimits {
+        entries: 9,
+        ..limits
+    };
+    let mut send = route;
+    let over_entries = super::fetch_fixed(&mut send, URL, &rev_hex, true, &pin, tight, drv)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&over_entries, BuildError::Fixed { reason, .. } if reason.contains("entry limit")),
+        "{over_entries}"
+    );
+
+    // Non-HTTPS submodule URLs fail closed before contacting any transport.
+    let mut bad_url_repo = Repo::default();
+    let bad_gm = bad_url_repo.blob(b"[submodule \"s\"]\n\tpath = s\n\turl = ext::sh -c evil\n");
+    let bad_root = bad_url_repo.tree(&[
+        ("100644", ".gitmodules", bad_gm),
+        ("160000", "s", direct_commit),
+    ]);
+    let bad_commit = bad_url_repo.commit(bad_root, &[], 1_700_000_400);
+    let bad_server = Server::new(bad_url_repo);
+    let mut send = |request: &Request<'_>| bad_server.respond(request);
+    let err = super::fetch_fixed(
+        &mut send,
+        URL,
+        &hex::encode(bad_commit),
+        true,
+        &pin,
+        limits,
+        drv,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&err, BuildError::Unsupported(m) if m.contains("HTTPS")),
+        "{err}"
     );
 }

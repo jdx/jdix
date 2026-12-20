@@ -108,12 +108,16 @@ impl SyntheticGit {
     }
 
     fn respond(&self, request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
+        self.respond_at(REPO_URL, request)
+    }
+
+    fn respond_at(&self, base_url: &str, request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
         let write_line = |buf: &mut Vec<u8>, line: &str| {
             let len = line.len() + 5;
             buf.extend_from_slice(format!("{len:04x}{line}\n").as_bytes());
         };
         let mut out = Vec::new();
-        if request.url == format!("{REPO_URL}/info/refs?service=git-upload-pack") {
+        if request.url == format!("{base_url}/info/refs?service=git-upload-pack") {
             assert_eq!(request.body, None);
             assert_eq!(request.headers, [("Git-Protocol", "version=2")]);
             self.log.borrow_mut().push("info/refs".into());
@@ -126,7 +130,7 @@ impl SyntheticGit {
             out.extend_from_slice(b"0000");
             return Ok(Cursor::new(out));
         }
-        assert_eq!(request.url, format!("{REPO_URL}/git-upload-pack"));
+        assert_eq!(request.url, format!("{base_url}/git-upload-pack"));
         let body = std::str::from_utf8(request.body.expect("POST body")).unwrap();
         if body.contains("command=ls-refs\n") {
             self.log.borrow_mut().push("ls-refs".into());
@@ -389,6 +393,65 @@ fn realizes_and_replays_fetchgit_tag_and_commit_fixed_outputs() {
         "{sub_err:?}"
     );
     assert_eq!(dirs4.builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn realizes_fetchgit_fixed_output_with_submodules() {
+    const SUB_URL: &str = "https://git.example.invalid/tree-sitter/vendor-lib.git";
+    const SUB_FILE: &[u8] = b"let answer = 42\n";
+    let gitmodules = b"[submodule \"vendor\"]\n\tpath = vendor\n\turl = ../vendor-lib.git\n";
+
+    let mut sub_git = SyntheticGit::new();
+    let sub_blob = sub_git.blob(SUB_FILE);
+    let sub_root = sub_git.tree(&[("100644", "lib.ml", sub_blob)]);
+    let sub_commit = sub_git.commit(sub_root);
+
+    let mut main_git = SyntheticGit::new();
+    let gm_blob = main_git.blob(gitmodules);
+    let grammar_blob = main_git.blob(GRAMMAR);
+    let main_root = main_git.tree(&[
+        ("100644", ".gitmodules", gm_blob),
+        ("100644", "grammar.js", grammar_blob),
+        ("160000", "vendor", sub_commit),
+    ]);
+    let main_commit = main_git.commit(main_root);
+
+    let expected_nar = nar_from_files([
+        (".gitmodules", gitmodules.as_slice(), false),
+        ("grammar.js", GRAMMAR, false),
+        ("vendor/lib.ml", SUB_FILE, false),
+    ])
+    .unwrap();
+    let digest: [u8; 32] = Sha256::digest(&expected_nar).into();
+    let (closure, path) = fetchgit_closure(digest, &hex::encode(main_commit), |_| {});
+
+    let dirs = Dirs::new();
+    let cache = FakeCache::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    let outcome = plan
+        .execute_trusted_with_requests(
+            &mut BuildCache::default(),
+            |req| {
+                if req.url.starts_with(REPO_URL) {
+                    main_git.respond_at(REPO_URL, req)
+                } else if req.url.starts_with(SUB_URL) {
+                    sub_git.respond_at(SUB_URL, req)
+                } else {
+                    panic!("unexpected URL: {}", req.url)
+                }
+            },
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+
+    assert_eq!(outcome.origins[&path], Origin::Fetched);
+    let installed = &outcome.relocation.objects[0].path;
+    assert_eq!(fs::read(installed.join("grammar.js")).unwrap(), GRAMMAR);
+    assert_eq!(fs::read(installed.join(".gitmodules")).unwrap(), gitmodules);
+    assert_eq!(fs::read(installed.join("vendor/lib.ml")).unwrap(), SUB_FILE);
+    assert_eq!(*main_git.log.borrow(), ["info/refs", "fetch"]);
+    assert_eq!(*sub_git.log.borrow(), ["info/refs", "fetch"]);
 }
 
 #[test]
