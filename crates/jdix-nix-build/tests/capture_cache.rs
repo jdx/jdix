@@ -238,6 +238,11 @@ fn keep_across_exec_holds_shared_lock_for_child_lifetime() {
 
     let lock_path = temp.path().join("cache/l/.lock-00");
     let inherited = cap.lock.keep_across_exec().unwrap();
+    assert!(
+        !rustix::io::fcntl_getfd(&inherited)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
     let mut child = Command::new("sleep")
         .arg("30")
         .stdin(Stdio::from(inherited))

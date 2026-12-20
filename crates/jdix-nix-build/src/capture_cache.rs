@@ -333,7 +333,9 @@ impl CaptureCache {
     /// Intended for both warm `--flake` lookups and shell activation
     /// (`hook-env`). Returns `Ok(Some(capture))` only while holding the slot's
     /// shared lock with a matching [FillId] and a populated slot directory.
-    /// Any missing, refilled, emptied or damaged slot or record is a miss.
+    /// Any missing, refilled, or emptied slot, or any missing or damaged
+    /// record, is a miss. Cache-managed slot directories are assumed not to be
+    /// partially modified outside [CaptureCache].
     pub fn lookup(&self, key: CaptureKey<'_>) -> io::Result<Option<CachedCapture>> {
         let key_hex = key.digest();
         let Some(record) = self.read_record(&key_hex) else {

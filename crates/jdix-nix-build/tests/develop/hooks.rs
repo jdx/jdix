@@ -312,9 +312,12 @@ fn capture_cache_binds_linux_host_visible_inputs_to_slot_fill() {
     let plan_a = DevShellPlan::new(&closure_a, &objects_a).unwrap();
 
     let temp_b = tempfile::tempdir().unwrap();
-    let (closure_b, objects_b) = fixture(temp_b.path());
+    let (closure_b, mut objects_b) = fixture(temp_b.path());
     stage_bash(&objects_b[1]);
     fs::write(objects_b[0].path.join("setup"), "export SHELL_ID=beta\n").unwrap();
+    // Give Shell B a distinct input identity so fingerprint verification treats
+    // Shell A's slot contents as a mismatch and refills the slot.
+    objects_b[0].nar_hash = format!("sha256:{}", "1".repeat(52));
     let plan_b = DevShellPlan::new(&closure_b, &objects_b).unwrap();
 
     let cache_root = tempfile::tempdir().unwrap();
