@@ -21,8 +21,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod cargo_vendor;
+mod fetchpatch;
 mod go_proxy;
 use cargo_vendor::CargoVendorStaging;
+use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -175,6 +177,8 @@ enum Kind {
     File { executable: bool },
     /// fetchzip: unpack a tarball and strip its lone top-level directory.
     Unpack,
+    /// fetchpatch: normalize and filter a unified diff.
+    Patch(FetchPatch),
     /// fetchgit: fetch one commit or tag over smart HTTP v2.
     Git(GitCheckout),
     /// Reconstruct a module's content-pinned NAR from its Go proxy ZIP.
@@ -1004,6 +1008,22 @@ impl Fixed {
                 self.verify(&path)
                     .map_err(|_| BuildError::Output(path.clone()))?;
             }
+            Kind::Patch(patch) => {
+                let mut raw = Vec::new();
+                body.take(MAX_PATCH + 1).read_to_end(&mut raw)?;
+                if raw.len() as u64 > MAX_PATCH {
+                    return Err(self.failed("download exceeds patch limit"));
+                }
+                let normalized = patch
+                    .normalize(&raw)
+                    .map_err(|reason| self.failed(&reason))?;
+                let mut file = fs::File::create_new(&path)?;
+                file.write_all(&normalized)?;
+                file.sync_all()?;
+                drop(file);
+                set_mode(&path, 0o444)?;
+                self.verify(&path)?;
+            }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
             Kind::CargoVendorStaging(_) => {
@@ -1571,6 +1591,12 @@ fn recipe(
             return Err("fetchzip with a non-SHA-256 hash is unsupported".into());
         }
         Kind::Unpack
+    } else if !to_temp
+        && !executable
+        && method == Method::Flat
+        && let Some(patch) = FetchPatch::parse(post_fetch)
+    {
+        Kind::Patch(patch)
     } else {
         return Err("postFetch is unsupported".into());
     };
