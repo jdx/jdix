@@ -133,6 +133,7 @@ fn pass_as_file_matches_nix_and_keeps_literal_paths() {
         builds: &builds,
         pool: &Pool::new(&inputs.objects).unwrap(),
         sandbox_paths: &inputs.sandbox_paths,
+        sandboxed: true,
     };
     let prepare =
         |drv: &Derivation| StorePlan::prepare(drv, b"fixture", &context, &inputs.bindings);
@@ -180,6 +181,7 @@ fn text_right_after_a_bound_store_path_is_not_part_of_its_name() {
         builds: &builds,
         pool: &Pool::new(&inputs.objects).unwrap(),
         sandbox_paths: &inputs.sandbox_paths,
+        sandboxed: true,
     };
     let prepare = |message: String| {
         let mut doc = document();
@@ -206,6 +208,29 @@ fn text_right_after_a_bound_store_path_is_not_part_of_its_name() {
         let plan = prepare(message.clone()).unwrap_or_else(|e| panic!("{message}: {e}"));
         assert_eq!(plan.env["message"], message);
     }
+}
+
+#[test]
+fn an_unsandboxed_build_has_its_own_recipe_and_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let pool = Pool::new(&inputs.objects).unwrap();
+    let mut doc = document();
+    let drv: Derivation = serde_json::from_value(doc["derivations"][SEED].take()).unwrap();
+    let prepare = |sandboxed| {
+        let context = Context {
+            builds: &builds,
+            pool: &pool,
+            sandbox_paths: &inputs.sandbox_paths,
+            sandboxed,
+        };
+        StorePlan::prepare(&drv, b"fixture", &context, &inputs.bindings).unwrap()
+    };
+    let (sandboxed, unsandboxed) = (prepare(true), prepare(false));
+    // Neither a receipt nor a BuildCache entry of one passes for the other.
+    assert_ne!(sandboxed.recipe_id(), unsandboxed.recipe_id());
+    assert_ne!(sandboxed.directory, unsandboxed.directory);
+    assert_eq!(sandboxed.recipe_id(), prepare(true).recipe_id());
 }
 
 #[test]

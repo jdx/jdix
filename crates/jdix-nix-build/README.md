@@ -260,6 +260,37 @@ Use `.` for the selected tree root. The directory must exist in the archive with
 
 The shell must provide Bash and a self-contained `stdenv/setup`. The shell derivation's builder and `shellHook` never run. Pass a command name on the setup PATH and literal arguments. The call captures stdout and stderr with null stdin. Check the returned status, which includes setup. If final cleanup fails, inspect the command result and remaining directory in `BuildError::DevShellCleanup` before retrying. Structured shell roots, host interpreters such as `/bin/sh`, and inputs the relocator cannot rewrite are unsupported. There is no fallback to host Nix or an unsandboxed shell.
 
+## Build without a sandbox on Linux
+
+Where no sandbox can start, as in Docker with its default seccomp profile, which refuses user namespaces, a plan in the system store at `/nix/store` can build without one. The container or machine is then the only isolation. Call `ClosurePlan::without_sandbox` explicitly; nothing turns it on by itself:
+
+```rust,ignore
+let plan = ClosurePlan::new(
+    &closure,
+    Some("out"),
+    &client,
+    BuildDirs::new(Path::new("/nix/store"), &builds),
+    ClosureOptions::new(),
+    fetch,
+)?
+.without_sandbox()?;
+let report = plan.execute_in_system_store_trusted(&mut BuildCache::default(), upstream)?;
+```
+
+A plan with a private store refuses with `BuildError::Unsupported`. A build must see its inputs at `/nix/store`, and for a private store only the sandbox can mount them there. The fix is a system store (`mise-pkg store system setup`) or a host where the sandbox starts. macOS refuses too, since Seatbelt needs no privileges.
+
+Each builder then runs on the host as the current user, with the host's files, network, users and `/bin/sh` (not the stdenv shell the sandbox would mount there), and can change anything that user can, the whole system store included. Its environment is the derivation's alone, with `/build` in the derivation's build variables replaced by a fresh private build directory, which is also its working directory. When it exits, its process group and every process still holding one of its claims' descriptors (such as one that left the group with `setsid`) are killed, and the build waits until none is left. Every build prints a warning naming its outputs to stderr.
+
+Outputs go straight into `/nix/store`, so each output is claimed first through `SystemStore::claim`. Its store path must be empty, or the build is refused and the path left alone. Until the claim is released, every installation and import into the store refuses that path. A lock on `.<name>.lock` beside the build directory, a file that is never removed, decides which build owns the plan's build directory: another build holding it is refused. Holding it, a build directory with a `.lock` marker inside was left by an interrupted build and is removed, and one without the marker holds a finished build's outputs and is refused. The builder receives duplicates of the plan's lock and its output claims' locks from descriptor 3 on. Input claims stay with mise, so a large closure costs the builder no descriptors; if mise dies, a later sweep may remove an input while a surviving builder still reads it, but that build's outputs are never imported. If mise is killed, they stay locked only while some process keeps one of those descriptors open, whether or not it is still in the builder's process group. While they do, no other build or sweep touches what it is still writing. Once none does, the next build of the same plan removes the build directory and the next claim's sweep removes what was written in the store. A process the builder starts that closes those descriptors is not tracked once mise is gone, and nothing protects what it writes; with no sandbox, nothing contains it.
+
+When the builder exits, mise kills its process group and every process whose descriptor shares one of those locks, as `/proc/<pid>/fdinfo` shows, before releasing any claim. A store operation in another process that only opens a claim's marker shares no lock, and is left alone. If `/proc` doesn't show locks, the build is refused before the builder runs. If something outlives SIGKILL for ten seconds and every such process shares every one of those locks, mise closes its own descriptors without unlocking them, so the locks last exactly as long as those processes, even in a long-running program that embeds mise-pkg. If one shares fewer, or `/proc` can't be listed afterwards, the claims and the build directory stay locked until mise exits. So do they, and the build fails, if a process that may be the builder's started during the build and mise can't read its descriptors, such as a non-dumpable one. A process may be the builder's if it is in the builder's process group, in mise's session, which the builder inherits, or below the builder or mise; another login, a system service or another user's process is not. While the build runs, mise is a child subreaper, so what the builder leaves behind is reparented to mise rather than to init and is still found; mise reaps those it kills. A process that is exiting is waited for rather than failing the build: its descriptors can't be read once its memory is released, but close a moment later. In a program that embeds mise-pkg, a process the builder leaves that closed those descriptors and left the group becomes that program's child, and is not reaped.
+
+Claims only protect a path from writers that check them. Before building without a sandbox, stop or upgrade every program that writes to the system store, such as an older mise, and don't run older ones while a claim is held.
+
+After the builder succeeds, each output moves to the private build directory, and its claim is released at once. If that directory is on another file system, `Claim::move_out` copies the output instead, under the exclusive store lock and the same checks that the claim still covers its path, staged beside the target and renamed into place, and then removes it from the store. Outputs are taken from the store directory the claims were taken in, held open since then, and a build whose store was replaced at `/nix/store` in the meantime fails. The audit then runs as for a sandboxed build, and realization imports the output into the store by its NAR hash. So the store path never holds an output that was not audited and imported. A failed build removes what it wrote to the store.
+
+An input already in the store is checked by its NAR hash and used in place. Any other, such as a local output, is copied to its store path under a claim for that build alone, checked by its NAR hash, and removed when the build ends, or by the next claim if this process is killed, so a build leaves no input in the store that reclaim cannot account for. An input another build holds fails the build; retry once that build finishes. A derivation with an output that is already valid is unsupported, as the builder would overwrite it. An unsandboxed build has its own recipe ID and build directory, so neither a `BuildCache` entry nor a receipt from one is reused by a sandboxed plan. Development shells, sandboxed apps and Go vendoring still need the sandbox.
+
 ## Check the sandbox
 
 Seatbelt and Bubblewrap launches close inherited descriptors above stdin, stdout and stderr. Failure to mark the descriptors stops the launch. On macOS, avoid raising the process file descriptor limit concurrently with a launch. The guard computes its upper bound before spawning the child.

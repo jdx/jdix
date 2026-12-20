@@ -149,7 +149,7 @@ fn every_output_reaches_the_builder_and_is_audited_on_its_own() {
         }
     };
     let mut cache = BuildCache::default();
-    let nodes = outputs(graph.run_each(&mut cache, None, &mut execute));
+    let nodes = outputs(graph.run_each(&mut cache, None, true, &mut execute));
     assert_eq!(seen, ["multi", "user"]);
     let multi = &nodes[0];
     assert_eq!(multi.keys().collect::<Vec<_>>(), ["dev", "lib", "out"]);
@@ -177,21 +177,21 @@ fn every_output_reaches_the_builder_and_is_audited_on_its_own() {
     );
 
     // A receipt is rechecked for every output.
-    let again = outputs(graph.run_each(&mut cache, None, |_| panic!("cache miss")));
+    let again = outputs(graph.run_each(&mut cache, None, true, |_| panic!("cache miss")));
     assert_eq!(again[0]["lib"].object, multi["lib"].object);
     // The changed output is named, not the first one.
     let out = &multi["out"].object.path;
     fs::set_permissions(out, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(out, "tampered").unwrap();
     assert!(matches!(
-        graph.run_each(&mut cache, None, |_| panic!("cache miss")),
+        graph.run_each(&mut cache, None, true, |_| panic!("cache miss")),
         Err(BuildError::Output(path)) if path == *out
     ));
     let dev = &multi["dev"].object.path;
     fs::set_permissions(dev, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(dev, "tampered").unwrap();
     assert!(matches!(
-        graph.run_each(&mut cache, None, |_| panic!("cache miss")),
+        graph.run_each(&mut cache, None, true, |_| panic!("cache miss")),
         Err(BuildError::Output(path)) if path == *dev
     ));
 }
@@ -387,7 +387,7 @@ fn partially_cached_outputs_keep_the_valid_objects() {
     };
     inputs.bindings.insert(edge.clone(), LIB.into());
     let graph = graph(&builds, &three(), USER, &inputs);
-    let nodes = graph.run_each(&mut BuildCache::default(), None, |plan| {
+    let nodes = graph.run_each(&mut BuildCache::default(), None, true, |plan| {
         if plan.env["name"] == "user" {
             assert!(plan.closure.contains_key(&LIB[11..]));
             assert_eq!(plan.closure[&LIB[11..]], lib);

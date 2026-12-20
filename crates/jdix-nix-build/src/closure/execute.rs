@@ -150,7 +150,16 @@ impl ClosurePlan {
                 if let Some(proxy) = &self.public_go_proxy {
                     fetcher = fetcher.with_public_go_proxy(proxy);
                 }
-                let mut nodes = graph.execute_each_trusted(cache, Some(&mut fetcher))?;
+                let mut nodes = if self.sandboxed {
+                    graph.execute_each_trusted(cache, Some(&mut fetcher))?
+                } else {
+                    #[cfg(target_os = "linux")]
+                    {
+                        graph.execute_each_unsandboxed(cache, Some(&mut fetcher))?
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    unreachable!("without_sandbox refuses every other platform")
+                };
                 for (name, outputs, source) in &nodes {
                     for (output, node) in outputs {
                         let drv = format!("{STORE}{name}");
