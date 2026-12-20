@@ -1095,3 +1095,51 @@ fn store_renaming_counts_bytecode_renamed_before_a_parse_failure() {
     assert_eq!(data, expected);
     assert_eq!(report.python_bytecode_changed, 1);
 }
+
+#[test]
+fn store_relocation_preserves_allowlisted_climbing_symlinks() {
+    let source = tempfile::tempdir().unwrap();
+    let tool = source.path().join("tool");
+    fs::create_dir_all(tool.join("lib/environment.d")).unwrap();
+    symlink(
+        "../../../../../etc/environment",
+        tool.join("lib/environment.d/99-environment.conf"),
+    )
+    .unwrap();
+    let trees = vec![(object(TOOL), tool)];
+
+    let store = store_dir();
+    let report = relocate_store(&trees, store.path()).unwrap();
+    assert_eq!(report.links_changed, 0);
+    let relocated = store
+        .path()
+        .join(&TOOL["/nix/store/".len()..])
+        .join("lib/environment.d/99-environment.conf");
+    assert_eq!(
+        fs::read_link(&relocated).unwrap(),
+        Path::new("../../../../../etc/environment")
+    );
+
+    // A deeper 10-byte store path has more components than `/nix/store`, so a
+    // climbing link there still rewrites to the absolute external target.
+    let deeper = crate::paths::Paths::store(Path::new("/tmp/a/b/c"), &[object(TOOL)]).unwrap();
+    assert_eq!(
+        deeper
+            .link(Path::new("../../../../../etc/environment"), 3)
+            .unwrap(),
+        Path::new("/etc/environment")
+    );
+
+    // Disallowed climbing links are still refused in store-rename mode.
+    symlink(
+        "../../../../../var/lib/secret",
+        trees[0].1.join("lib/environment.d/bad.conf"),
+    )
+    .unwrap();
+    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(
+        error.to_string().contains("leaves the Nix store"),
+        "{error}"
+    );
+}

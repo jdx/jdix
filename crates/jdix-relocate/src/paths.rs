@@ -436,9 +436,18 @@ impl Paths {
         // at depth 3) would resolve inside the user's own directories under a
         // deeper private prefix if copied verbatim. Resolve it against
         // `/nix/store/<object>/...` and check the resulting absolute target
-        // against the external allowlist, writing it as an absolute link.
+        // against the external allowlist; keep the relative spelling only when
+        // renaming `/nix/store` to another two-component store directory.
         if let Some(resolved) = resolve_climbing(target, depth) {
-            return resolved;
+            let external = resolved?;
+            if self
+                .store
+                .as_ref()
+                .is_some_and(|store| store.components().count() == 3)
+            {
+                return Ok(target.to_path_buf());
+            }
+            return Ok(external);
         }
         // The private cache encodes absolute dependency links with exactly
         // enough parents to reach the store. Map the original object name
