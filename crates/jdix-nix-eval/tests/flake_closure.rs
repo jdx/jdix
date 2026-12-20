@@ -1356,6 +1356,128 @@ fn extra_sha256_sri_padding_is_preserved_in_the_recipe_only() {
 }
 
 #[test]
+fn trailing_whitespace_on_sri_output_hash_is_preserved_in_the_recipe_only() {
+    // Verified against Nix 2.36.0 on this synthetic fixed-output derivation.
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = "t"; system = "x86_64-linux"; builder = "/bin/sh";
+            outputHash = "HASH"; outputHashMode = "flat"; ALGO
+        };
+    }; }"#;
+    let lock = lock(json!({}), json!({}));
+    let plan = |hash: &str, algo: &str| {
+        closure(
+            &flake.replace("HASH", hash).replace("ALGO", algo),
+            &lock,
+            &[],
+            "default",
+        )
+    };
+    let canonical = "sha256-6rGUryL4Pp7c/VCoWmQ83Ha4XqkZIFQpSAK5gwZdwyQ=";
+    let unpadded = canonical.strip_suffix('=').unwrap();
+    let with_nl = format!("{canonical}\n");
+    let result = plan(&format!("{canonical}\\n"), "").unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/2w9gy16bn4y197q5lw206kprg0kbk19f-t.drv"
+    );
+    let drv = &result.derivations[&result.drv_path];
+    assert_eq!(drv.json["env"]["outputHash"], with_nl);
+    assert_eq!(drv.json["outputs"]["out"]["hash"], canonical);
+    assert_eq!(
+        drv.outputs["out"],
+        "/nix/store/4mpdrjihdavh8b0hxy640pfih6y6ncz5-t"
+    );
+    // Padded SRI accepts trailing ASCII whitespace (space, tab, CRLF, LF LF, FF).
+    for (suffix_expr, suffix_raw) in [
+        (format!("\"{canonical} \""), " "),
+        (format!("\"{canonical}\\t\""), "\t"),
+        (format!("\"{canonical}\\r\\n\""), "\r\n"),
+        (format!("\"{canonical}\\n\\n\""), "\n\n"),
+        (
+            format!("builtins.fromJSON \"\\\"{canonical}\\\\u000c\\\"\""),
+            "\x0c",
+        ),
+    ] {
+        let res = closure(
+            &flake.replace("\"HASH\"", &suffix_expr).replace("ALGO", ""),
+            &lock,
+            &[],
+            "default",
+        )
+        .unwrap();
+        let drv = &res.derivations[&res.drv_path];
+        assert_eq!(
+            drv.json["env"]["outputHash"],
+            format!("{canonical}{suffix_raw}")
+        );
+        assert_eq!(drv.json["outputs"]["out"]["hash"], canonical);
+        assert_eq!(
+            drv.outputs["out"],
+            "/nix/store/4mpdrjihdavh8b0hxy640pfih6y6ncz5-t"
+        );
+    }
+    // Unpadded SRI skips only trailing '\n'; space, tab, CRLF, and FF stay rejected.
+    for (suffix_expr, suffix_raw) in [
+        (format!("\"{unpadded}\\n\""), "\n"),
+        (format!("\"{unpadded}\\n\\n\""), "\n\n"),
+    ] {
+        let res = closure(
+            &flake.replace("\"HASH\"", &suffix_expr).replace("ALGO", ""),
+            &lock,
+            &[],
+            "default",
+        )
+        .unwrap();
+        let drv = &res.derivations[&res.drv_path];
+        assert_eq!(
+            drv.json["env"]["outputHash"],
+            format!("{unpadded}{suffix_raw}")
+        );
+        assert_eq!(drv.json["outputs"]["out"]["hash"], canonical);
+        assert_eq!(
+            drv.outputs["out"],
+            "/nix/store/4mpdrjihdavh8b0hxy640pfih6y6ncz5-t"
+        );
+    }
+    for suffix_expr in [
+        format!("\"{unpadded} \""),
+        format!("\"{unpadded}\\t\""),
+        format!("\"{unpadded}\\r\\n\""),
+        format!("builtins.fromJSON \"\\\"{unpadded}\\\\u000c\\\"\""),
+    ] {
+        assert!(
+            closure(
+                &flake.replace("\"HASH\"", &suffix_expr).replace("ALGO", ""),
+                &lock,
+                &[],
+                "default",
+            )
+            .is_err(),
+            "unpadded SRI should reject {suffix_expr}"
+        );
+    }
+    // Leading whitespace, non-SRI trailing whitespace, and sha1 stay rejected.
+    assert!(plan(&format!("\\n{canonical}"), "").is_err());
+    assert!(
+        plan(
+            "0000000000000000000000000000000000000000000000000000000000000000\\n",
+            r#"outputHashAlgo = "sha256";"#
+        )
+        .is_err()
+    );
+    assert!(
+        plan(
+            "0000000000000000000000000000000000000000000000000000\\n",
+            r#"outputHashAlgo = "sha256";"#
+        )
+        .is_err()
+    );
+    assert!(plan("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=", "").is_err());
+    assert!(plan("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=\\n", "").is_err());
+}
+
+#[test]
 fn filter_source_captures_the_named_nar_with_executable_metadata() {
     let flake = r#"{
       outputs = { self }: { packages.x86_64-linux.default = derivation {
