@@ -333,12 +333,14 @@ fn realizes_and_replays_fetchgit_tag_and_commit_fixed_outputs() {
         GRAMMAR
     );
 
-    // Pre-source-stdenv 2-arg builder shape with a 40-hex commit skips ls-refs.
+    // Pre-source-stdenv 2-arg builder shape with empty-string sparseCheckout
+    // and a 40-hex commit skips ls-refs.
     git.log.borrow_mut().clear();
     let commit_hex = hex::encode(commit);
     let (closure_2arg, _) = fetchgit_closure(digest, &commit_hex, |drv| {
         drv["args"] = json!(["-e", format!("/nix/store/{FETCHGIT_BUILDER}")]);
         drv["inputs"]["srcs"] = json!([FETCHGIT_BUILDER, PREFETCH_GIT]);
+        drv["structuredAttrs"]["sparseCheckout"] = json!("");
     });
     let dirs2 = Dirs::new();
     let plan2 = dirs2.plan_closure(&closure_2arg, &cache).unwrap();
@@ -417,6 +419,12 @@ fn rejects_unsupported_fetchgit_options_while_planning() {
         }),
         ("sparseCheckout", |d| {
             d["structuredAttrs"]["sparseCheckout"] = json!(["src"])
+        }),
+        ("sparseCheckout", |d| {
+            d["structuredAttrs"]["sparseCheckout"] = json!("src")
+        }),
+        ("sparseCheckout", |d| {
+            d["structuredAttrs"]["sparseCheckout"] = json!(123)
         }),
         ("sparseCheckout", |d| {
             d["structuredAttrs"]["sparseCheckoutText"] = json!("src")

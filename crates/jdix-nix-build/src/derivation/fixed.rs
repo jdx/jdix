@@ -1447,8 +1447,11 @@ fn fetchgit_recipe(
     match attrs.get("sparseCheckout") {
         None | Some(Value::Null) => {}
         Some(Value::Array(items)) if items.is_empty() => {}
-        Some(Value::Array(_)) => return Err("sparseCheckout is unsupported".into()),
-        Some(_) => return Err("sparseCheckout is not a list".into()),
+        Some(Value::String(text)) if text.is_empty() => {}
+        Some(Value::Array(_) | Value::String(_)) => {
+            return Err("sparseCheckout is unsupported".into());
+        }
+        Some(_) => return Err("sparseCheckout must be a list or string".into()),
     }
     if !string("sparseCheckoutText")?.is_empty() {
         return Err("sparseCheckout is unsupported".into());
