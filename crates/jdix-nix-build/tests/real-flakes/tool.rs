@@ -502,12 +502,25 @@ where
     }
 }
 
-/// The command a dev shell smoke test runs: the `REAL_FLAKES_SMOKE` script
-/// under `shell -c`, or `default`.
-pub(crate) fn smoke_command(shell: &str, default: &[&str]) -> Vec<String> {
-    match std::env::var("REAL_FLAKES_SMOKE") {
-        Ok(script) if !script.is_empty() => vec![shell.into(), "-c".into(), script],
-        _ => default.iter().map(|s| (*s).to_owned()).collect(),
+/// Parse `REAL_FLAKES_SMOKE` once: `Ok(Some(script))` for a non-empty valid
+/// UTF-8 override, `Ok(None)` when unset or empty, and `Err` otherwise.
+pub(crate) fn smoke_override() -> Result<Option<String>, String> {
+    match std::env::var_os("REAL_FLAKES_SMOKE") {
+        None => Ok(None),
+        Some(script) if script.is_empty() => Ok(None),
+        Some(script) => script
+            .into_string()
+            .map(Some)
+            .map_err(|_| "REAL_FLAKES_SMOKE is not valid UTF-8".to_owned()),
+    }
+}
+
+/// The command a dev shell smoke test runs: the parsed `REAL_FLAKES_SMOKE`
+/// script under `shell -c`, or `default`.
+pub(crate) fn smoke_command(shell: &str, default: &[&str], script: Option<&str>) -> Vec<String> {
+    match script {
+        Some(script) => vec![shell.into(), "-c".into(), script.to_owned()],
+        None => default.iter().map(|s| (*s).to_owned()).collect(),
     }
 }
 

@@ -82,6 +82,7 @@ Eval: selections that evaluate, native/Nix. Match: identical `.drv` closures. Wo
 See README.md, "Scoreboard". Official Nix evaluates the Darwin outputs on Linux x86-64:
 
 ```sh
+set -e
 bin=$(bash $tool/prepare.sh "$data")
 python3 -I $tool/scoreboard.py "$data" "$bin" enumerate --system aarch64-darwin --only 02 03 04 05 09 13 15 19 31 39 46 49 51 53 57 62 82 86 95 104 --jobs 8
 python3 -I $tool/scoreboard.py "$data" "$bin" compare --system aarch64-darwin --only 02 03 04 05 09 13 15 19 31 39 46 49 51 53 57 62 82 86 95 104 --jobs 8
@@ -90,6 +91,7 @@ python3 -I $tool/scoreboard.py "$data" "$bin" compare --system aarch64-darwin --
 Then copy `cohort.tsv`, `git/` (keeping its symbolic links), `nars/`, `fetch/` and `scoreboard-aarch64-darwin/` from the data directory to the Mac, and there build the tool and run:
 
 ```sh
+set -e
 bin=$(bash $tool/build.sh)
 python3 -I $tool/scoreboard.py "$data" "$bin" compare --recorded-nix --system aarch64-darwin --only 02 03 04 05 09 13 15 19 31 39 46 49 51 53 57 62 82 86 95 104 --jobs 1
 python3 -I $tool/scoreboard.py "$data" "$bin" native --redo --system aarch64-darwin --only 02 03 04 05 09 13 15 19 31 39 46 49 51 53 57 62 82 86 95 104 --jobs 1

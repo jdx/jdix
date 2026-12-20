@@ -36,6 +36,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -112,8 +113,18 @@ def read_selections(path):
 
 
 def quote_attr(name):
-    """Quote a single attribute name as Nix and jdix-nix-eval selectors expect."""
-    return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_'-]*", name) else json.dumps(name)
+    """Quote a single attribute name as Nix selectors expect."""
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_'-]*", name):
+        return name
+    escaped = (
+        name.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+        .replace("${", "\\${")
+    )
+    return f'"{escaped}"'
 
 
 def native_fragment(fragment):
@@ -172,6 +183,7 @@ class Context:
         self.results = self.data / name
         self.results.mkdir(parents=True, exist_ok=True)
         self.binary = self.data / "bin" / "real-flakes"
+        self.binary_sha256 = file_sha256(self.binary) if self.binary.exists() else None
         self.redo = getattr(args, "redo", False)
         self.revision = getattr(args, "revision", None)
         self.done = set()
@@ -190,6 +202,14 @@ class Context:
     def names(self, pid):
         path = self.results / "names" / f"{pid}.json"
         return json.loads(path.read_text()) if path.exists() else None
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def install_binary(data, binary):
@@ -448,7 +468,10 @@ def enumerate_project(ctx, pid):
         dirs = dirs_at(ctx.data, pid, base, True)
         dirs.make()
         nix = Nix(ctx.data, ctx.system, ifd=True, net=True, settings={"substituters": CACHE, "max-jobs": "0"})
+        h.ifd_cache(ctx.data)
         error = h.seed(nix, ctx.data, pid, dirs, missing_ok=True)
+        if error:
+            result["errors"]["seed"] = error
         for category in needs_build if not error else []:
             rc, imports = resolve_imports(ctx, dirs, project, ["eval", "--impure", "--json", "--expr",
                                                                 expressions_all[category]],
@@ -615,7 +638,7 @@ IMPORT_DRV = re.compile(r"Cannot build '(/nix/store/[0-9a-z]{32}-[^']+\.drv)'\.\
                         r"Reason: (?:local builds are disabled|\d+ dependenc(?:y|ies) failed)")
 
 
-def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None):
+def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None, deadline=None):
     """Make targets valid in an import-from-derivation store as Nix with
     cache.nixos.org would, but with no project code run while there is a
     network: substitute what the cache has by store path (asked for the
@@ -623,21 +646,45 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None):
     one target cannot be built), build the fixed-output derivations with
     the network (hash-pinned fetches) after building what they need
     offline, then, if `build`, build the rest offline."""
+    if deadline is None and timeout is not None:
+        deadline = time.monotonic() + timeout
     online = Nix(ctx.data, ctx.system, ifd=True, net=True, settings={"substituters": CACHE, "max-jobs": "0"})
     offline = Nix(ctx.data, ctx.system, ifd=True, settings={"substituters": "", **NIX_BUILD})
     summary = {}
+    fods, fod_outputs = set(), set()
+
+    def remaining(cap=PHASE_TIMEOUT):
+        if deadline is None:
+            return cap
+        left = deadline - time.monotonic()
+        return min(cap, left) if left > 0 else 0
+
+    def out_of_time():
+        summary["timed_out"] = True
+        summary["error"] = f"phase timeout exceeded after {PHASE_TIMEOUT} s"
+        summary["fod_outputs"] = sorted(fod_outputs)
+        return summary
+
+    limit = remaining()
+    if limit <= 0:
+        return out_of_time()
     online.timed(dirs, project, ["build", "--dry-run", *targets], out / f"{label}.plan.out",
-                 out / f"{label}.plan.err", PHASE_TIMEOUT)
+                 out / f"{label}.plan.err", limit)
     will_build, cached = dry_run(tail(out / f"{label}.plan.err", 10 ** 7))
     summary["substituted"] = len(cached)
     if cached:
+        limit = remaining()
+        if limit <= 0:
+            return out_of_time()
         rc, *_ = online.timed(dirs, project, ["build", "--no-link", "--keep-going", *cached],
-                              out / f"{label}.substitute.out", out / f"{label}.substitute.err", PHASE_TIMEOUT)
+                              out / f"{label}.substitute.out", out / f"{label}.substitute.err", limit)
         summary["substitute_exit"] = rc
-    fods, fod_outputs = set(), set()
     if will_build:
+        limit = remaining(600)
+        if limit <= 0:
+            return out_of_time()
         offline.timed(dirs, project, ["derivation", "show", *will_build], out / f"{label}.drvs.json",
-                      out / f"{label}.drvs.err", 600)
+                      out / f"{label}.drvs.err", limit)
         try:
             fods, fod_outputs = fixed_outputs(json.loads((out / f"{label}.drvs.json").read_text()))
         except ValueError:
@@ -645,8 +692,11 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None):
     summary["fixed_outputs"] = len(fods)
     if fods:
         wanted = [d + "^*" for d in sorted(fods)]
+        limit = remaining(600)
+        if limit <= 0:
+            return out_of_time()
         rc, *_ = offline.timed(dirs, project, ["build", "--dry-run", *wanted], out / f"{label}.fdry.out",
-                               out / f"{label}.fdry.err", 600)
+                               out / f"{label}.fdry.err", limit)
         if rc:
             # Without the whole prerequisite list, the networked fetch step
             # could build a regular derivation: only fixed-output builders
@@ -660,8 +710,11 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None):
         deps, _ = dry_run(tail(out / f"{label}.fdry.err", 10 ** 7))
         deps = sorted(set(deps) - fods)
         if deps:
+            limit = remaining()
+            if limit <= 0:
+                return out_of_time()
             rc, *_ = offline.timed(dirs, project, ["build", "--no-link", "--keep-going", *[d + "^*" for d in deps]],
-                                   out / f"{label}.deps.out", out / f"{label}.deps.err", PHASE_TIMEOUT)
+                                   out / f"{label}.deps.out", out / f"{label}.deps.err", limit)
             summary["fetcher_builds"] = len(deps)
             if rc:
                 # The fetch step has the network and no sandbox: it must
@@ -672,16 +725,22 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None):
                                     + tail(out / f"{label}.deps.err", 1500))
                 summary["fod_outputs"] = sorted(fod_outputs)
                 return summary
+        limit = remaining()
+        if limit <= 0:
+            return out_of_time()
         fetch = Nix(ctx.data, ctx.system, ifd=True, net=True,
                     settings={"substituters": "", "max-jobs": "4", "cores": "1"})
         rc, *_ = fetch.timed(dirs, project, ["build", "--no-link", "--keep-going", *wanted],
-                             out / f"{label}.fetch.out", out / f"{label}.fetch.err", PHASE_TIMEOUT)
+                             out / f"{label}.fetch.out", out / f"{label}.fetch.err", limit)
         summary["fetch_exit"] = rc
         if rc:
             summary["fetch_error"] = tail(out / f"{label}.fetch.err", 1500)
     if build and set(will_build) - fods:
+        limit = remaining()
+        if limit <= 0:
+            return out_of_time()
         rc, *_ = offline.timed(dirs, project, ["build", "--no-link", "--keep-going", *targets],
-                               out / f"{label}.build.out", out / f"{label}.build.err", timeout or PHASE_TIMEOUT)
+                               out / f"{label}.build.out", out / f"{label}.build.err", limit)
         summary["build_exit"] = rc
     summary["fod_outputs"] = sorted(fod_outputs)
     return summary
@@ -696,12 +755,20 @@ def resolve_imports(ctx, dirs, project, args, stdout, stderr, rounds=30):
         "substituters": CACHE, "max-jobs": "0", "allow-import-from-derivation": "true"})
     obtained = []
     deadline = time.monotonic() + PHASE_TIMEOUT
+    rc = 124
     for index in range(rounds):
-        rc, *_ = online.timed(dirs, project, args, stdout, stderr, PHASE_TIMEOUT)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            # Counts as Nix's own failure: building the imports took longer
+            # than a phase may.
+            with open(stderr, "a") as err:
+                err.write(f"\nerror: imports from derivation still unbuilt after {PHASE_TIMEOUT} s\n")
+            return rc, obtained
+        rc, *_ = online.timed(dirs, project, args, stdout, stderr, left)
         imports = sorted(set(IMPORT_DRV.findall(tail(stderr, 10 ** 6))) - set(obtained))
         if rc == 0 or not imports:
             return rc, obtained
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:
             # Counts as Nix's own failure: building the imports took longer
             # than a phase may.
             with open(stderr, "a") as err:
@@ -709,7 +776,7 @@ def resolve_imports(ctx, dirs, project, args, stdout, stderr, rounds=30):
             return rc, obtained
         obtained += imports
         obtain(ctx, dirs, project, [d + "^*" for d in imports], stderr.parent, f"{stderr.stem}.import{index}",
-               timeout=max(60, int(deadline - time.monotonic())))
+               deadline=deadline)
     return rc, obtained
 
 
@@ -780,7 +847,8 @@ def compare_project(ctx, pid, recorded=None):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return {}
+            return {k: dict(v, lock_busy=True) for k, v in
+                    setup_error(f"another comparison is holding ifd-state/{pid}.lock").items()}
         try:
             if ifd:
                 dirs.reset()
@@ -897,12 +965,15 @@ def stage_compare(ctx, ids, recorded_only):
     if not recorded_only and ctx.system == "x86_64-linux":
         h.ifd_cache(ctx.data)
     for pid, rows in pool_map(ctx.jobs, lambda p: compare_project(ctx, p, recorded), ids):
+        skip_publish = any(row.get("lock_busy") for row in rows.values())
         for key, row in rows.items():
             n, x = row["native"], row["nix"]
             print(f"{key:40} {row['verdict']:13} native={n.get('seconds')}s/{n.get('rss_mib')}MiB "
                   f"nix={x.get('seconds')}s/{x.get('rss_mib')}MiB", file=sys.stderr, flush=True)
-        if rows:
+        if rows and not skip_publish:
             publish(path, rows)
+        elif skip_publish:
+            print(f"{pid:40} skipped publish (ifd-state/{pid}.lock busy)", file=sys.stderr, flush=True)
 
 
 # --- native ------------------------------------------------------------------
@@ -1048,10 +1119,10 @@ def native_selection(ctx, selection, row, work_root):
     return result
 
 
-def comparison_id(selection, row, side):
+def comparison_id(selection, row, side, binary_sha256=None):
     """What a realization on `side` was realized from: the selection as
     listed (its smoke command included), the program a smoke check runs,
-    and the comparison's derivations.
+    the comparison's derivations, and (for native) the native binary digest.
     Recorded in each realization row; a row whose identity differs from the
     current comparison's is superseded, so resume redoes it and the report
     ignores it. Nix realizes from its own evaluation alone."""
@@ -1060,6 +1131,8 @@ def comparison_id(selection, row, side):
              "nix": [row["nix"].get("status"), row["nix"].get("drv_path")]}
     if side == "native":
         basis["native"] = [row.get("verdict"), row["native"].get("drv_path")]
+        if binary_sha256 is not None:
+            basis["binary"] = binary_sha256
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -1074,11 +1147,12 @@ def current(ctx, results, compared, side):
     comparison of their selection. A native row realized with another
     command, such as a Darwin shell staged from the cache only by `develop`,
     is superseded too."""
+    binary_sha256 = getattr(ctx, "binary_sha256", None) if side == "native" else None
     rows = {}
     for selections in ctx.selections.values():
         for selection in selections:
             result, row = results.get(selection.key), compared.get(selection.key)
-            if not (result and row and result.get("comparison") == comparison_id(selection, row, side)):
+            if not (result and row and result.get("comparison") == comparison_id(selection, row, side, binary_sha256)):
                 continue
             if side == "native" and result.get("command") != native_command(selection):
                 continue
@@ -1131,7 +1205,7 @@ def native_project(ctx, pid, compared):
                 continue
             result = native_selection(ctx, selection, row, work_root)
             result["started"] = time.time()
-            result["comparison"] = comparison_id(selection, row, "native")
+            result["comparison"] = comparison_id(selection, row, "native", getattr(ctx, "binary_sha256", None))
         results[selection.key] = result
     return results
 
@@ -2000,11 +2074,25 @@ def works(result, side):
     return (result.get("smoke") or {}).get("status") in ("ok", "skipped", "no-program", None)
 
 
-def record_regressions(ledger):
+def record_regressions(ledger, path=None):
+    target = path or (HERE / "regressions.tsv")
     lines = ["# id\tkind\tfragment\tstatus\tfirst differing derivation"]
     for (pid, kind, fragment), (status, first) in sorted(ledger.items()):
         lines.append("\t".join([pid, kind, fragment or "-", status, first]))
-    (HERE / "regressions.tsv").write_text("\n".join(lines) + "\n")
+    staged = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}")
+    staged.write_text("\n".join(lines) + "\n")
+    os.replace(staged, target)
+
+
+def update_regressions(ctx, compared, ids, record=False, path=None):
+    target = path or (HERE / "regressions.tsv")
+    if not record:
+        return regressions(ctx, compared, ids, path=target)
+    with open(target.with_name(target.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ledger, cases, problems = regressions(ctx, compared, ids, path=target)
+        record_regressions(ledger, path=target)
+    return ledger, cases, problems
 
 
 def stage_report(ctx, ids, output, title, record=False):
@@ -2109,9 +2197,7 @@ def stage_report(ctx, ids, output, title, record=False):
                   "selections, a fault of this harness rather than of Nix, so they count neither as Nix "
                   "failing nor among those it tried: " + "; ".join(
                       f"{md(cause)} ({n})" for cause, n in harness_causes.most_common()) + "."]
-    ledger, cases, problems = regressions(ctx, compared, ids)
-    if record:
-        record_regressions(ledger)
+    ledger, cases, problems = update_regressions(ctx, compared, ids, record=record)
     lines += ["", "## Regression cases", "",
               "Every derivation mismatch, recorded in [regressions.tsv](regressions.tsv). "
               "`report` fails when a fixed case mismatches again.", ""]
@@ -2159,6 +2245,7 @@ def rerun_section(ctx, ids):
     cold = "" if ctx.nix_cold == COLD_MODES[0] else f" --nix-cold {ctx.nix_cold}"
     if not ctx.system.endswith("darwin"):
         return ["", "## Rerun", "", "See README.md, \"Scoreboard\". In short, on Linux x86-64:", "", "```sh",
+                "set -e",
                 'bin=$(bash $tool/prepare.sh "$data")',
                 f"{run} enumerate --jobs 8",
                 f"{run} compare --jobs 8",
@@ -2172,12 +2259,16 @@ def rerun_section(ctx, ids):
     flags = f"--system {ctx.system} --only {only}"
     return ["", "## Rerun", "",
             "See README.md, \"Scoreboard\". Official Nix evaluates the Darwin outputs on Linux x86-64:", "",
-            "```sh", 'bin=$(bash $tool/prepare.sh "$data")',
+            "```sh",
+            "set -e",
+            'bin=$(bash $tool/prepare.sh "$data")',
             f"{run} enumerate {flags} --jobs 8", f"{run} compare {flags} --jobs 8", "```", "",
             "Then copy `cohort.tsv`, `git/` (keeping its symbolic links), `nars/`, `fetch/` and "
             "`scoreboard-aarch64-darwin/` from the data directory to the Mac, and there build the tool "
             "and run:", "",
-            "```sh", 'bin=$(bash $tool/build.sh)',
+            "```sh",
+            "set -e",
+            'bin=$(bash $tool/build.sh)',
             f"{run} compare --recorded-nix {flags} --jobs 1",
             f"{run} native --redo {flags} --jobs 1", f"{run} check {flags}",
             f"{run} report {flags} --revision $(git rev-parse --short HEAD) \\",
@@ -2315,14 +2406,14 @@ def write_details(ctx, selection_rows, ranked):
     (ctx.results / "buckets.json").write_text(json.dumps(buckets, indent=1))
 
 
-def regressions(ctx, compared, ids):
+def regressions(ctx, compared, ids, path=None):
     """Every derivation mismatch as a regression case. `regressions.tsv`
     records each one found (id, kind, fragment, status, first differing
     derivation): `open` until it matches, then `fixed` for good, so a
     mismatch again is a regression every time. Cases this run did not
     observe (outside `--only`, or not compared) stay as recorded. Returns
     (the updated ledger, rows for the report, problems)."""
-    path = HERE / "regressions.tsv"
+    path = path or (HERE / "regressions.tsv")
     recorded = {}
     if path.exists():
         for line in path.read_text().splitlines():
