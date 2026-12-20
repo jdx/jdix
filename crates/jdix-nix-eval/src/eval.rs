@@ -23,7 +23,7 @@ mod fields;
 mod flakes;
 mod imports;
 mod inspect;
-mod json;
+pub(crate) mod json;
 mod lists;
 mod matching;
 mod plain;

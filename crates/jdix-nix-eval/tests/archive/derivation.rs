@@ -298,6 +298,20 @@ fn fixed_decimals_in_structured_attributes_match_nix_2_36() {
             "/nix/store/9s5075swnirr4jwn0bnpvmsln923aqx5-fixed-decimals.drv".into()
         ))
     );
+    let grisu_floats = r#"
+        (derivation {
+            name = "json-floats"; system = "x86_64-linux"; builder = "/dummy";
+            __structuredAttrs = true;
+            values = [ 0.0 (builtins.fromJSON "-0.0") 0.001 0.69 52.3 10.0 1.0e-5 1.0e15 (builtins.fromJSON "1e23") (builtins.fromJSON "-0.077563") ];
+            metadata = builtins.toJSON { level = 4.9; ratio = 0.75; tiny = 0.0001; small = 1.0e-5; };
+        }).drvPath
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(grisu_floats, &source),
+        Ok(Value::String(
+            "/nix/store/4dvbp75pj76j25i5dnri8ds1s7h3lsya-json-floats.drv".into()
+        ))
+    );
 }
 
 #[test]
