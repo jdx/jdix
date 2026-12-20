@@ -53,26 +53,39 @@ pub struct Installed {
 }
 
 /// Objects that verbatim installs into one store verified, each with the
-/// signed NAR size and hash it matched. See
+/// signed NAR size and hash it matched, and the identity of its root and
+/// fingerprint manifest just after. See
 /// [Client::install_verbatim_many_checked_after].
 #[derive(Debug, Default, Clone)]
-pub struct VerifiedObjects(HashMap<String, (u64, String)>);
+pub struct VerifiedObjects(HashMap<String, (u64, String, fingerprint::Evidence)>);
 
 impl VerifiedObjects {
-    /// Add what a verbatim install into the store returned.
+    /// Add what a verbatim install into the store returned. An object
+    /// without a fingerprint manifest is left out, and checked each time.
     pub fn extend(&mut self, installed: &[Installed]) {
-        self.0.extend(installed.iter().map(|entry| {
-            let object = &entry.object;
-            let signed = (object.nar_size, object.nar_hash.clone());
-            (object.store_path.clone(), signed)
-        }));
+        for entry in installed {
+            let (Some(store), Some(name)) = (entry.path.parent(), entry.path.file_name()) else {
+                continue;
+            };
+            if let Some(evidence) = fingerprint::evidence(store, name) {
+                let object = &entry.object;
+                let verified = (object.nar_size, object.nar_hash.clone(), evidence);
+                self.0.insert(object.store_path.clone(), verified);
+            }
+        }
     }
 
-    /// Whether `object` was verified against the same signed NAR.
-    fn vouches_for(&self, object: &Object) -> bool {
+    /// Whether `object` in `store` was verified against the same signed NAR,
+    /// and its root and manifest are the ones there then.
+    fn vouches_for(&self, object: &Object, store: &Path) -> bool {
         self.0
             .get(&object.store_path)
-            .is_some_and(|(size, hash)| *size == object.nar_size && *hash == object.nar_hash)
+            .is_some_and(|(size, hash, evidence)| {
+                *size == object.nar_size
+                    && *hash == object.nar_hash
+                    && fingerprint::evidence(store, OsStr::new(&object.store_path[PREFIX.len()..]))
+                        .is_some_and(|now| now == *evidence)
+            })
     }
 }
 
@@ -325,11 +338,12 @@ impl Client {
     }
 
     /// Like [Self::install_verbatim_many_checked], reusing each object in
-    /// `verified` that is present when this install starts, and was verified
-    /// against the NAR this selection signs, without checking it again. Fill
-    /// `verified` only from installs into the same `store` moments before,
-    /// as the installs of one plan do root by root, so that the objects
-    /// their closures share are checked once.
+    /// `verified` without checking it again if it was verified against the
+    /// NAR this selection signs and its root and fingerprint manifest are
+    /// unchanged since. Fill `verified` only from installs into the same
+    /// `store` moments before, as the installs of one plan do root by root,
+    /// so that the objects their closures share are checked once. Removing
+    /// the object or [forget_verbatim_fingerprints] voids its entry.
     pub fn install_verbatim_many_checked_after<R: Read, E: From<Error>>(
         &self,
         roots: &[&str],
@@ -490,19 +504,17 @@ impl Client {
             .map(|record| (record.object.store_path.as_str(), record))
             .collect();
         // An object this install's caller verified against the same signed
-        // NAR is not checked again if it is present now, before any fetch.
-        // That is checked here: a store without a registry reports nothing
-        // missing. One absent now may be published by a writer this install
-        // has not checked, so it is checked in turn.
+        // NAR is not checked again while its root and manifest are the ones
+        // seen then, checked here before any fetch. A republished object has
+        // a new root and a reset removes the manifest, so either is checked
+        // in turn. So is one the registry found missing.
         let known: HashSet<&str> = if verbatim {
             objects
                 .iter()
                 .map(|record| &record.object)
                 .filter(|object| {
-                    let name = &object.store_path[PREFIX.len()..];
-                    trusted.vouches_for(object)
-                        && !missing.contains(name)
-                        && store.join(name).symlink_metadata().is_ok()
+                    !missing.contains(&object.store_path[PREFIX.len()..])
+                        && trusted.vouches_for(object, &store)
                 })
                 .map(|object| object.store_path.as_str())
                 .collect()

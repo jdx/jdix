@@ -818,44 +818,67 @@ fn a_fresh_closure_is_reused_without_a_full_hash() {
 }
 
 // One plan's installs pass what earlier ones returned, which is reused
-// without a check if it was verified against the same signed NAR and is
-// present when the install starts. Otherwise it is checked, or installed.
+// without a check while it was verified against the same signed NAR and its
+// root and manifest are unchanged. A reset or a republished object is
+// checked again, and a missing one installed.
 #[test]
 fn objects_the_caller_verified_are_not_checked_again() {
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");
     let (dep, root) = closure();
     let fetch = fetch_closure(&dep, &root);
-    let installed = dep.client.install_verbatim(DEP, &store, &fetch).unwrap();
-    let mut verified = VerifiedObjects::default();
-    verified.extend(&installed);
-    // The same path verified against another signed NAR vouches for nothing.
-    let mut other = installed.clone();
-    other[0].object.nar_hash = nix_hash(&[0; 32]);
-    let mut elsewhere = VerifiedObjects::default();
-    elsewhere.extend(&other);
+    let object = store.join(&DEP[PREFIX.len()..]);
+    let file = object.join("file");
+    // An edit its fingerprint would show.
+    let edit = || {
+        Fixture::settle();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&file, b"DATA").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
+        nar::normalize_mtime(&file).unwrap();
+    };
+    let remove = || {
+        make_writable(&object, 0).unwrap();
+        fs::remove_dir_all(&object).unwrap();
+    };
+    let verify = || {
+        let installed = dep.client.install_verbatim(DEP, &store, &fetch).unwrap();
+        let mut verified = VerifiedObjects::default();
+        verified.extend(&installed);
+        (installed, verified)
+    };
     let install = |verified: &VerifiedObjects| {
         root.client
             .install_verbatim_many_checked_after(&[ROOT], &store, verified, &fetch, |_| {
                 Ok::<_, Error>(())
             })
     };
-    // An edit its fingerprint would show.
-    let object = store.join(&DEP[PREFIX.len()..]);
-    let file = object.join("file");
-    Fixture::settle();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(&file, b"DATA").unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
-    nar::normalize_mtime(&file).unwrap();
-    install(&verified).unwrap();
-    for checked in [&VerifiedObjects::default(), &elsewhere] {
-        let error = install(checked).unwrap_err();
+    let refused = |verified: &VerifiedObjects| {
+        let error = install(verified).unwrap_err();
         assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
-    }
-    // Absent when the install starts, so it is installed and checked anew.
-    make_writable(&object, 0).unwrap();
-    fs::remove_dir_all(&object).unwrap();
+    };
+    let (installed, verified) = verify();
+    // The same path verified against another signed NAR vouches for nothing.
+    let mut other = installed.clone();
+    other[0].object.nar_hash = nix_hash(&[0; 32]);
+    let mut elsewhere = VerifiedObjects::default();
+    elsewhere.extend(&other);
+    edit();
+    install(&verified).unwrap();
+    refused(&VerifiedObjects::default());
+    refused(&elsewhere);
+    // A reset voids what was verified before it.
+    forget_verbatim_fingerprints(&store).unwrap();
+    refused(&verified);
+    // So does publishing the object again.
+    remove();
+    let (_, verified) = verify();
+    remove();
+    dep.client.install_verbatim(DEP, &store, &fetch).unwrap();
+    edit();
+    refused(&verified);
+    // A missing object is installed again.
+    remove();
     install(&verified).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"data");
     make_writable(&store, 0).unwrap();

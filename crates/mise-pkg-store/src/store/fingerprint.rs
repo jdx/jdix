@@ -121,6 +121,26 @@ pub(super) fn verify(
     Ok(())
 }
 
+/// What stands in for a check of an object that an install verified moments
+/// before: the device, inode and change time of the object's root and of its
+/// manifest. Removing and publishing the object again gives its root a new
+/// inode, and [forget_all] removes the manifest, so either voids it.
+pub(super) type Evidence = [(u64, u64, i64, i64); 2];
+
+/// The [Evidence] for the object `name` in `store` as it is now. None if
+/// the object or its manifest is absent.
+pub(super) fn evidence(store: &Path, name: &OsStr) -> Option<Evidence> {
+    let directory = directory(store).ok()?;
+    let identity = |path: &Path| {
+        let meta = path.symlink_metadata().ok()?;
+        Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    };
+    Some([
+        identity(&store.join(name))?,
+        identity(&directory.join(name))?,
+    ])
+}
+
 /// A freshly extracted tree's snapshot, taken before its full hash, for
 /// [record_published] to record once the tree is published.
 pub(super) struct Staged {
