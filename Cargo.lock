@@ -2450,6 +2450,7 @@ dependencies = [
  "data-encoding",
  "exacl",
  "memchr",
+ "mise-pkg-core",
  "object",
  "proptest",
  "rustix",
