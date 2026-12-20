@@ -96,8 +96,7 @@ impl<'a> Eval<'a> {
                 }
                 let mut list = Vec::with_capacity(items.len());
                 for &id in items.iter() {
-                    let item = self.force(id, depth)?;
-                    list.push(self.printed(item, seen, depth + 1, output)?);
+                    list.push(self.printed_member(id, seen, depth + 1, output)?);
                 }
                 Printed::List(list)
             }
@@ -110,7 +109,10 @@ impl<'a> Eval<'a> {
                         return self.unforced(Head::Set(fields), seen, depth);
                     }
                 }
-                if let Some(derivation) = self.printed_derivation(&fields, depth)? {
+                let mut type_error = None;
+                if let Some(derivation) =
+                    self.printed_derivation(&fields, depth, output, &mut type_error)?
+                {
                     return Ok(derivation);
                 }
                 if !fields.is_empty() {
@@ -123,11 +125,14 @@ impl<'a> Eval<'a> {
                 for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
                     let name = name.try_str()?;
-                    let item = self.force(*id, depth)?;
-                    attrs.insert(
-                        name.to_owned(),
-                        self.printed(item, seen, depth + 1, output)?,
-                    );
+                    let value = if name == "type"
+                        && let Some(message) = type_error.take()
+                    {
+                        Printed::Error(message)
+                    } else {
+                        self.printed_member(*id, seen, depth + 1, output)?
+                    };
+                    attrs.insert(name.to_owned(), value);
                 }
                 Printed::Attrs(attrs)
             }
@@ -234,17 +239,49 @@ impl<'a> Eval<'a> {
         self.unforced(value, seen, depth)
     }
 
+    fn printed_member(
+        &mut self,
+        id: super::Id,
+        seen: &mut Seen<'a>,
+        depth: usize,
+        output: Output,
+    ) -> Result<Printed> {
+        let result = self
+            .force(id, depth.saturating_sub(1))
+            .and_then(|item| self.printed(item, seen, depth, output));
+        match result {
+            Err(err) if output == Output::Display => match inline_error(&err) {
+                Some(message) => Ok(Printed::Error(message)),
+                None => Err(err),
+            },
+            other => other,
+        }
+    }
+
     // A set whose type is "derivation" prints its paths and nothing else.
     fn printed_derivation(
         &mut self,
         fields: &super::Fields<'a>,
         depth: usize,
+        output: Output,
+        type_error: &mut Option<String>,
     ) -> Result<Option<Printed>> {
         let Some(kind) = self.lookup(fields, "type")? else {
             return Ok(None);
         };
+        let kind = match self.force(kind, depth) {
+            Ok(kind) => kind,
+            Err(err) if output == Output::Display => match inline_error(&err) {
+                Some(message) => {
+                    *type_error = Some(message);
+                    return Ok(None);
+                }
+                None => return Err(err),
+            },
+            Err(err) => return Err(err),
+        };
         if !matches!(
-            self.force(kind, depth)?.without_context(),
+            kind.without_context(),
             Head::String(kind) if kind.as_ref() == "derivation"
         ) {
             return Ok(None);
@@ -265,5 +302,25 @@ impl<'a> Eval<'a> {
         let drv_path = path(self, "drvPath")?;
         let out_path = path(self, "outPath")?;
         Ok(Some(Printed::Derivation { drv_path, out_path }))
+    }
+}
+
+/// Errors that `nix eval` prints inline as `«error: ...»` inside attribute
+/// sets and lists in display mode. `abort`, evaluator limits, unsupported
+/// features, and verification/fetch failures still fail closed.
+fn inline_error(err: &Error) -> Option<String> {
+    match err.root() {
+        Error::Throw(_)
+        | Error::AssertionFailed
+        | Error::Missing(_)
+        | Error::Undefined(_)
+        | Error::Unexpected(_)
+        | Error::Type(_)
+        | Error::Index(_)
+        | Error::Overflow
+        | Error::DivisionByZero
+        | Error::Recursion
+        | Error::LookupPath(_) => Some(err.root().to_string()),
+        _ => None,
     }
 }

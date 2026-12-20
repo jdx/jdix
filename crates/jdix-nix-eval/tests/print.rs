@@ -410,12 +410,14 @@ fn select_and_apply_in_an_expression() {
 
 #[test]
 fn locate_errors_in_expression_bindings() {
-    let error = expr(r#"{ a = throw "boom"; }"#).unwrap_err();
+    let error = expr(r#"{ a = throw "boom"; }.a"#).unwrap_err();
     assert_eq!(error.root(), &Error::Throw("boom".into()));
     assert!(
         matches!(&error, Error::At { file, line: 1, column: 3, .. } if file == "«string»"),
         "{error:?}"
     );
+    // In display mode, failing attributes print inline instead of aborting.
+    assert_eq!(show(r#"{ a = throw "boom"; }"#), "{ a = «error: boom»; }");
     // Relative paths need a verified source tree.
     assert!(expr("builtins.readFile ./x").is_err());
 }
@@ -585,9 +587,20 @@ fn apply_a_classifier_to_the_outputs_without_forcing_skipped_values() {
         })
         .to_string()
     );
-    // Printing the outputs themselves forces everything.
-    let all = flake(&outputs, AttributeRequest::new(Attribute::Outputs)).unwrap_err();
-    assert!(matches!(all.root(), Error::Throw(_)), "{all:?}");
+    // Printing the outputs themselves forces everything: display mode prints
+    // failing attributes inline, while JSON mode fails on the error.
+    let all = flake(&outputs, AttributeRequest::new(Attribute::Outputs)).unwrap();
+    assert!(
+        all.value
+            .to_string()
+            .contains("legacyPackages = «error: legacy»;"),
+        "{}",
+        all.value
+    );
+    let mut json_request = AttributeRequest::new(Attribute::Outputs);
+    json_request.output = Output::Json;
+    let err = flake(&outputs, json_request).unwrap_err();
+    assert!(matches!(err.root(), Error::Throw(_)), "{err:?}");
 }
 
 #[test]
@@ -633,4 +646,54 @@ fn evaluate_through_locked_inputs_and_environment() {
     )
     .unwrap();
     assert_eq!(rev.value, Printed::String(REV.into()));
+}
+
+#[test]
+fn print_failing_members_inline_in_display_mode() {
+    assert_eq!(
+        show(r#"{ outPath = "ok"; ignored = throw "unused"; }"#),
+        r#"{ ignored = «error: unused»; outPath = "ok"; }"#
+    );
+    assert_eq!(
+        show(r#"{ a.bad = assert false; 1; a.ok = 2; }"#),
+        "{ a = { bad = «error: assertion failed»; ok = 2; }; }"
+    );
+    assert_eq!(show(r#"[ 1 (throw "bad") 3 ]"#), "[ 1 «error: bad» 3 ]");
+    assert_eq!(
+        show(r#"{ miss = ({ }).x; div = 1 / 0; ty = 1 + "a"; }"#),
+        r#"{ div = «error: division by zero»; miss = «error: missing attribute "x"»; ty = «error: expected two numbers or two strings»; }"#
+    );
+    assert_eq!(
+        show(r#"{ type = throw "bad-type"; ok = 1; }"#),
+        "{ ok = 1; type = «error: bad-type»; }"
+    );
+
+    // Top-level throw and abort inside a set still fail.
+    assert!(matches!(
+        expr(r#"throw "top""#).unwrap_err().root(),
+        Error::Throw(_)
+    ));
+    assert!(matches!(
+        expr(r#"{ a = abort "stop"; b = 1; }"#).unwrap_err().root(),
+        Error::Abort(_)
+    ));
+
+    // --json fails when a required field throws; --raw fails when coerced value throws.
+    assert!(matches!(
+        expr_for(r#"{ a = 1; ignored = throw "unused"; }"#, Output::Json)
+            .unwrap_err()
+            .root(),
+        Error::Throw(_)
+    ));
+    assert!(matches!(
+        expr_for(r#"{ outPath = throw "bad"; }"#, Output::Raw)
+            .unwrap_err()
+            .root(),
+        Error::Throw(_)
+    ));
+
+    // Direct conversion of Printed::Error fails closed.
+    let err = Printed::Error("unused".into());
+    assert_eq!(err.to_json().unwrap_err().to_string(), "unused");
+    assert_eq!(err.to_raw().unwrap_err().to_string(), "unused");
 }
