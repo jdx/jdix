@@ -93,15 +93,12 @@ impl Session {
         let tokens = parse_access_tokens(&self.settings.access_tokens);
         Box::new(move |request: &Request<'_>| {
             if let Some(token) = matching_access_token(&tokens, request.url)
-                && !request
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                && !has_auth_header(request.headers)
             {
-                let auth = format!("Bearer {token}");
+                let (name, value) = token.header();
                 let mut headers = Vec::with_capacity(request.headers.len() + 1);
                 headers.extend_from_slice(request.headers);
-                headers.push(("Authorization", auth.as_str()));
+                headers.push((name, value.as_str()));
                 return http.send(request.url, &headers, request.body);
             }
             http.send(request.url, request.headers, request.body)
@@ -824,12 +821,50 @@ pub fn select_outputs(
     Ok(names)
 }
 
+/// A parsed `access-tokens` credential value and the HTTP header it maps to.
+#[derive(Clone, PartialEq, Eq)]
+enum AccessTokenHeader {
+    Bearer(String),
+    PrivateToken(String),
+}
+
+impl AccessTokenHeader {
+    fn parse(raw: &str) -> Option<Self> {
+        let (variant, value): (fn(String) -> Self, &str) =
+            if let Some(tok) = raw.strip_prefix("PAT:") {
+                (Self::PrivateToken, tok)
+            } else if let Some(tok) = raw.strip_prefix("OAuth2:") {
+                (Self::Bearer, tok)
+            } else {
+                (Self::Bearer, raw)
+            };
+        let value = value.trim();
+        if value.is_empty() || value.bytes().any(|b| b.is_ascii_control()) {
+            return None;
+        }
+        Some(variant(value.to_owned()))
+    }
+
+    fn header(&self) -> (&'static str, String) {
+        match self {
+            Self::Bearer(tok) => ("Authorization", format!("Bearer {tok}")),
+            Self::PrivateToken(tok) => ("PRIVATE-TOKEN", tok.clone()),
+        }
+    }
+}
+
+impl std::fmt::Debug for AccessTokenHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"***\"")
+    }
+}
+
 /// A parsed `host[:port]=token` entry from `access-tokens`.
 #[derive(Clone, PartialEq, Eq)]
 struct AccessToken {
     host: String,
     port: u16,
-    token: String,
+    token: AccessTokenHeader,
 }
 
 impl std::fmt::Debug for AccessToken {
@@ -886,21 +921,16 @@ fn parse_access_tokens(entries: &[String]) -> Vec<AccessToken> {
             continue;
         };
         let scope = scope.trim();
-        let token = token.trim();
-        if token.is_empty() || token.bytes().any(|b| b.is_ascii_control()) {
+        let Some(token) = AccessTokenHeader::parse(token.trim()) else {
             continue;
-        }
+        };
         // Only plain exact `host[:port]` scopes are matched; path-scoped
         // entries such as `github.com/org=token` fail closed rather than
         // broadening to the entire host.
         let Some((host, port)) = parse_authority(scope) else {
             continue;
         };
-        parsed.push(AccessToken {
-            host,
-            port,
-            token: token.to_owned(),
-        });
+        parsed.push(AccessToken { host, port, token });
     }
     parsed
 }
@@ -918,13 +948,22 @@ fn url_authority(url: &str) -> Option<(String, u16)> {
     parse_authority(host_port)
 }
 
+fn has_auth_header(headers: &[(&str, &str)]) -> bool {
+    headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("private-token")
+    })
+}
+
 /// Return the token whose configured `(host, port)` matches `url` exactly.
-fn matching_access_token<'a>(tokens: &'a [AccessToken], url: &str) -> Option<&'a str> {
+fn matching_access_token<'a>(
+    tokens: &'a [AccessToken],
+    url: &str,
+) -> Option<&'a AccessTokenHeader> {
     let (host, port) = url_authority(url)?;
     tokens
         .iter()
         .find(|entry| entry.host == host && entry.port == port)
-        .map(|entry| entry.token.as_str())
+        .map(|entry| &entry.token)
 }
 
 #[cfg(test)]
@@ -1024,34 +1063,41 @@ mod tests {
 
         // Exact host match (including case-insensitivity and default HTTPS port).
         assert_eq!(
-            matching_access_token(&tokens, "https://github.com/org/repo"),
-            Some("gh-secret")
+            matching_access_token(&tokens, "https://github.com/org/repo")
+                .map(AccessTokenHeader::header),
+            Some(("Authorization", "Bearer gh-secret".to_owned()))
         );
         assert_eq!(
-            matching_access_token(&tokens, "https://GITHUB.COM/org/repo"),
-            Some("gh-secret")
+            matching_access_token(&tokens, "https://GITHUB.COM/org/repo")
+                .map(AccessTokenHeader::header),
+            Some(("Authorization", "Bearer gh-secret".to_owned()))
         );
         assert_eq!(
-            matching_access_token(&tokens, "https://github.com:443/org/repo"),
-            Some("gh-secret")
+            matching_access_token(&tokens, "https://github.com:443/org/repo")
+                .map(AccessTokenHeader::header),
+            Some(("Authorization", "Bearer gh-secret".to_owned()))
         );
         assert_eq!(
-            matching_access_token(&tokens, "https://github.com?ref=main"),
-            Some("gh-secret")
+            matching_access_token(&tokens, "https://github.com?ref=main")
+                .map(AccessTokenHeader::header),
+            Some(("Authorization", "Bearer gh-secret".to_owned()))
         );
         assert_eq!(
-            matching_access_token(&tokens, "https://user:pass@github.com/org/repo"),
-            Some("gh-secret")
+            matching_access_token(&tokens, "https://user:pass@github.com/org/repo")
+                .map(AccessTokenHeader::header),
+            Some(("Authorization", "Bearer gh-secret".to_owned()))
         );
 
         // Exact host + port match and IPv6 match.
         assert_eq!(
-            matching_access_token(&tokens, "https://gitlab.example:8443/a/b"),
-            Some("gl-secret")
+            matching_access_token(&tokens, "https://gitlab.example:8443/a/b")
+                .map(AccessTokenHeader::header),
+            Some(("Authorization", "Bearer gl-secret".to_owned()))
         );
         assert_eq!(
-            matching_access_token(&tokens, "https://[::1]:9443/repo"),
-            Some("v6-secret")
+            matching_access_token(&tokens, "https://[::1]:9443/repo")
+                .map(AccessTokenHeader::header),
+            Some(("Authorization", "Bearer v6-secret".to_owned()))
         );
 
         // Non-matching hosts, suffix/prefix spoofing, subdomains, wrong ports, non-HTTPS.
@@ -1082,6 +1128,58 @@ mod tests {
         assert!(!debug.contains("gl-secret"));
         assert!(!debug.contains("v6-secret"));
         assert!(!debug.contains("scoped-secret"));
+    }
+
+    #[test]
+    fn access_tokens_map_gitlab_prefixes_to_expected_headers() {
+        let tokens = parse_access_tokens(&[
+            "gitlab.example=PAT:pat-secret".to_owned(),
+            "oauth.example=OAuth2:oauth-secret".to_owned(),
+            "bare.example=bare-secret".to_owned(),
+            "empty-pat.example=PAT:".to_owned(),
+            "empty-oauth.example=OAuth2:".to_owned(),
+        ]);
+
+        assert_eq!(
+            matching_access_token(
+                &tokens,
+                "https://gitlab.example/api/v4/projects/1/repository/archive.tar.gz"
+            )
+            .map(AccessTokenHeader::header),
+            Some(("PRIVATE-TOKEN", "pat-secret".to_owned()))
+        );
+        assert_eq!(
+            matching_access_token(
+                &tokens,
+                "https://oauth.example/api/v4/projects/1/repository/archive.tar.gz"
+            )
+            .map(AccessTokenHeader::header),
+            Some(("Authorization", "Bearer oauth-secret".to_owned()))
+        );
+        assert_eq!(
+            matching_access_token(&tokens, "https://bare.example/org/repo")
+                .map(AccessTokenHeader::header),
+            Some(("Authorization", "Bearer bare-secret".to_owned()))
+        );
+        assert_eq!(
+            matching_access_token(&tokens, "https://empty-pat.example/a"),
+            None
+        );
+        assert_eq!(
+            matching_access_token(&tokens, "https://empty-oauth.example/a"),
+            None
+        );
+
+        let debug = format!("{tokens:?}");
+        assert!(!debug.contains("pat-secret"));
+        assert!(!debug.contains("oauth-secret"));
+        assert!(!debug.contains("bare-secret"));
+
+        assert!(has_auth_header(&[("Authorization", "Bearer caller")]));
+        assert!(has_auth_header(&[("authorization", "Bearer caller")]));
+        assert!(has_auth_header(&[("PRIVATE-TOKEN", "caller-pat")]));
+        assert!(has_auth_header(&[("private-token", "caller-pat")]));
+        assert!(!has_auth_header(&[("Accept", "application/json")]));
     }
 
     #[test]
