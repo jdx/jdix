@@ -352,11 +352,26 @@ fn is_redirect_stripped_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("private-token")
 }
 
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+}
+
 fn resolve_redirect_url(base: &str, location: &str) -> io::Result<String> {
     if location.is_empty() {
         return Err(download_error(base, ureq::Error::RedirectFailed));
     }
-    if location.contains("://") {
+    if has_uri_scheme(location) {
         return Ok(location.to_owned());
     }
     if location.starts_with("//") {
@@ -447,7 +462,7 @@ fn request(
                 .to_str()
                 .map_err(|_| download_error(url, ureq::Error::RedirectFailed))?;
             let target = resolve_redirect_url(url, location)?;
-            if !target.starts_with("https://") {
+            if !is_https_url(&target) {
                 return Err(io::Error::other(format!(
                     "refusing non-HTTPS URL '{}'",
                     redact_url(&target)
@@ -1113,6 +1128,61 @@ mod tests {
                 "refusing non-HTTPS URL 'http://127.0.0.1:{}/plain'",
                 downgrade.port
             )
+        );
+    }
+
+    #[test]
+    fn resolve_redirect_url_handles_relative_scheme_like_query_and_uppercase_https() {
+        assert_eq!(
+            resolve_redirect_url(
+                "https://example.invalid/a/start",
+                "/redirect?next=https://example.invalid"
+            )
+            .unwrap(),
+            "https://example.invalid/redirect?next=https://example.invalid"
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                "https://example.invalid/a/start",
+                "redirect?next=https://example.invalid"
+            )
+            .unwrap(),
+            "https://example.invalid/a/redirect?next=https://example.invalid"
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                "https://example.invalid/a/start",
+                "HTTPS://example.invalid/path"
+            )
+            .unwrap(),
+            "HTTPS://example.invalid/path"
+        );
+        assert!(is_https_url("https://example.invalid/path"));
+        assert!(is_https_url("HTTPS://example.invalid/path"));
+        assert!(!is_https_url("http://example.invalid/path"));
+        assert!(!is_https_url("https:example.invalid"));
+        assert!(!is_https_url("ht"));
+    }
+
+    #[test]
+    fn private_token_redirect_allows_relative_url_with_scheme_in_query_and_uppercase_https() {
+        let headers = [("PRIVATE-TOKEN", "glpat-top-secret")];
+        let server = Server::start(|req, port| match req.path.as_str() {
+            "/start-query" => redirect("/redirect?next=https://example.invalid".to_owned()),
+            "/redirect?next=https://example.invalid" => {
+                ok(req.header("private-token").unwrap_or("stripped"))
+            }
+            "/start-upper" => redirect(format!("HTTPS://127.0.0.1:{port}/upper-dest")),
+            "/upper-dest" => ok(req.header("private-token").unwrap_or("stripped")),
+            _ => status(404),
+        });
+        assert_eq!(
+            fetch(&server, "/start-query", &headers, None).unwrap(),
+            b"stripped"
+        );
+        assert_eq!(
+            fetch(&server, "/start-upper", &headers, None).unwrap(),
+            b"stripped"
         );
     }
 }
