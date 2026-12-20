@@ -77,9 +77,10 @@ impl<'a> Eval<'a> {
                 let mut map = serde_json::Map::new();
                 for (key, id) in fields.iter() {
                     self.charge(key.len().saturating_mul(16))?;
+                    let key = key.try_str()?;
                     let item = self.force(*id, depth)?;
                     map.insert(
-                        key.to_string(),
+                        key.to_owned(),
                         self.structured_value(item, context, depth + 1, level + 1)?,
                     );
                 }

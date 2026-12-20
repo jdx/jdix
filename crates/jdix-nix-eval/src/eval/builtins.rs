@@ -189,13 +189,13 @@ impl<'a> Eval<'a> {
             Primitive::GetEnv => {
                 // Pure Nix still forces and type-checks the name. Never
                 // consult the process environment, even for an empty name.
-                let name = self
+                let key = self
                     .force(arg, depth)?
-                    .plain_string("string argument to getEnv")?;
+                    .plain_key("string argument to getEnv")?;
                 // Only an explicitly impure caller supplies variables.
-                let value = self
-                    .environment
-                    .and_then(|vars| vars.get(name.as_ref()))
+                let value = key
+                    .as_str()
+                    .and_then(|name| self.environment.and_then(|vars| vars.get(name)))
                     .map_or("", String::as_str);
                 self.charge(value.len())?;
                 Ok(Head::String(value.into()))
@@ -260,8 +260,9 @@ impl<'a> Eval<'a> {
                     depth + 1,
                     Coercion::StringOnly,
                 )?;
-                let (message, _) = message.into_text()?;
-                Err(Error::Abort(message))
+                Err(Error::Abort(
+                    String::from_utf8_lossy(message.as_bytes()).into_owned(),
+                ))
             }
             Primitive::Floor | Primitive::Ceil => {
                 let rounded = match self.force(arg, depth)? {
@@ -302,9 +303,12 @@ impl<'a> Eval<'a> {
             Primitive::Warn(Some(message)) => {
                 // Evaluate the message first, without writing untrusted archive
                 // text to the embedding application's stderr.
-                self.force(message, depth)?
-                    .without_context()
-                    .plain_string("string warning message")?;
+                if !matches!(
+                    self.force(message, depth)?.without_context(),
+                    Head::String(_) | Head::ByteString(..)
+                ) {
+                    return Err(Error::Type("string warning message"));
+                }
                 self.force(arg, depth)
             }
             #[cfg(feature = "verified-sources")]
@@ -458,9 +462,7 @@ impl<'a> Eval<'a> {
             Primitive::HasAttr(None) => Ok(Head::Primitive(Primitive::HasAttr(Some(arg)))),
             Primitive::GetAttr(None) => Ok(Head::Primitive(Primitive::GetAttr(Some(arg)))),
             Primitive::HasAttr(Some(key)) | Primitive::GetAttr(Some(key)) => {
-                let key = self
-                    .force(key, depth)?
-                    .plain_string("string attribute name")?;
+                let key = self.force(key, depth)?.plain_key("string attribute name")?;
                 let set = self.force(arg, depth)?;
                 if matches!(op, Primitive::GetAttr(_)) {
                     return self.select(set, &key, depth);
@@ -629,13 +631,13 @@ impl<'a> Eval<'a> {
                     vec![("success".into(), success), ("value".into(), value)].into(),
                 )))
             }
-            Primitive::Throw => {
-                let message = self
-                    .force(arg, depth)?
-                    .without_context()
-                    .plain_string("string argument to throw")?;
-                Err(Error::Throw(message.to_string()))
-            }
+            Primitive::Throw => match self.force(arg, depth)?.without_context() {
+                Head::String(message) => Err(Error::Throw(message.to_string())),
+                Head::ByteString(bytes, _) => {
+                    Err(Error::Throw(String::from_utf8_lossy(&bytes).into_owned()))
+                }
+                _ => Err(Error::Type("string argument to throw")),
+            },
         }
     }
 

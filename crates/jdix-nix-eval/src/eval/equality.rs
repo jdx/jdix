@@ -253,13 +253,15 @@ impl<'a> Eval<'a> {
     pub(super) fn identifier_order<'s>(
         &mut self,
         fields: &'s Fields<'a>,
-    ) -> Result<Vec<(&'s str, Id)>> {
+    ) -> Result<Vec<(&'s [u8], Id)>> {
         let mut sorted = Vec::new();
         for (name, id) in fields.iter() {
             self.charge(64 + name.len())?;
-            sorted.push((name.as_ref(), *id));
+            sorted.push((name.as_bytes(), *id));
         }
-        sorted.sort_by_cached_key(|(name, _)| self.order.rank(name));
+        sorted.sort_by_cached_key(|(name, _)| {
+            std::str::from_utf8(name).map_or(usize::MAX, |s| self.order.rank(s))
+        });
         Ok(sorted)
     }
 

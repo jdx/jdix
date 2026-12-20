@@ -35,7 +35,7 @@ impl<'a> Eval<'a> {
             let name = self
                 .force(id, depth)?
                 .plain_string("string derivation output name")?;
-            self.charge_insert(&name, fields.len())?;
+            self.charge_insert(name.as_bytes(), fields.len())?;
             let output = self.internal_field(Thunk::Busy)?;
             fields.insert(FieldName::from(name.to_string()), output);
             outputs.push(output);
@@ -91,9 +91,9 @@ impl<'a> Eval<'a> {
             self.charge(key.len())?;
             result.push((
                 key.clone(),
-                match key.as_ref() {
-                    "outputName" => name,
-                    "outPath" => path,
+                match key.as_str() {
+                    Some("outputName") => name,
+                    Some("outPath") => path,
                     _ => *id,
                 },
             ));

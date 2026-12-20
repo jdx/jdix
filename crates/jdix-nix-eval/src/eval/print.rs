@@ -122,9 +122,10 @@ impl<'a> Eval<'a> {
                 let mut attrs = BTreeMap::new();
                 for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
+                    let name = name.try_str()?;
                     let item = self.force(*id, depth)?;
                     attrs.insert(
-                        name.to_string(),
+                        name.to_owned(),
                         self.printed(item, seen, depth + 1, output)?,
                     );
                 }
@@ -206,8 +207,9 @@ impl<'a> Eval<'a> {
                 let mut attrs = BTreeMap::new();
                 for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
+                    let name = name.try_str()?;
                     let item = self.unforced_item(*id, seen, depth + 1)?;
-                    attrs.insert(name.to_string(), item);
+                    attrs.insert(name.to_owned(), item);
                 }
                 Printed::Attrs(attrs)
             }

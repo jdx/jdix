@@ -77,15 +77,15 @@ impl<'a> Eval<'a> {
             self.charge(128)?;
             let name = self
                 .apply(func.clone(), item, depth + 1)?
-                .plain_string("string key from groupBy")?;
+                .plain_key("string key from groupBy")?;
             self.charge_insert(&name, groups.len())?;
-            groups.entry(name.text).or_insert_with(Vec::new).push(item);
+            groups.entry(name).or_insert_with(Vec::new).push(item);
         }
         let mut fields = Vec::new();
         for (name, values) in groups {
             self.charge(128 + name.len())?;
             let list = self.push(Thunk::Done(self.list(values)));
-            fields.push((name.to_string().into(), list));
+            fields.push((name, list));
         }
         Ok(Head::Set(Rc::new(fields.into())))
     }

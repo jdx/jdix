@@ -1,4 +1,4 @@
-use jdix_nix_eval::{Error, Value, evaluate, plan_locked_package};
+use jdix_nix_eval::{CompatibilityTarget, Error, Value, evaluate, plan_locked_package};
 
 #[test]
 fn substring_counts_bytes_and_clamps_to_the_end() {
@@ -140,4 +140,95 @@ fn substring_delays_arguments_then_checks_them_in_order() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn byte_strings_work_as_attribute_names_and_in_throw_abort_warn_and_getenv() {
+    let expr = r#"
+        let
+          a = builtins.substring 0 1 "é";
+          b = builtins.substring 1 1 "é";
+          set = { ${a} = 10; ok = 20; };
+          mapped = builtins.mapAttrs (k: v: if k == a then k + b else "plain") set;
+          from_list = builtins.listToAttrs [ { name = a; value = 7; } { name = "x"; value = 8; } ];
+          grouped = builtins.groupBy (n: if n == 1 then a else "even") [ 1 2 ];
+        in {
+          observe_sibling = set.ok;
+          select_byte = set.${a};
+          has_present = set ? ${a} && builtins.hasAttr a set;
+          has_absent = !({ ok = 1; } ? ${a}) && !(builtins.hasAttr a { ok = 1; });
+          fallback_absent = ({ ok = 1; }).${a} or 99;
+          removed_noop = builtins.removeAttrs { ok = 1; } [ a ];
+          removed_present = builtins.removeAttrs set [ a ];
+          cat_absent = builtins.catAttrs a [ { ok = 1; } { ok = 2; } ];
+          cat_present = builtins.catAttrs a [ set { ok = 2; } ];
+          names_rejoin = builtins.head (builtins.tail (builtins.attrNames set)) + b;
+          mapped_rejoin = mapped.${a};
+          list_lookup = builtins.getAttr a from_list;
+          grouped_lookup = grouped.${a};
+          try_throw = (builtins.tryEval (throw a)).success;
+        }
+    "#;
+    assert_eq!(
+        evaluate(expr),
+        Ok(Value::Attrs(
+            [
+                ("cat_absent".into(), Value::List(vec![])),
+                ("cat_present".into(), Value::List(vec![Value::Int(10)])),
+                ("fallback_absent".into(), Value::Int(99)),
+                ("grouped_lookup".into(), Value::List(vec![Value::Int(1)]),),
+                ("has_absent".into(), Value::Bool(true)),
+                ("has_present".into(), Value::Bool(true)),
+                ("list_lookup".into(), Value::Int(7)),
+                ("mapped_rejoin".into(), Value::String("é".into())),
+                ("names_rejoin".into(), Value::String("é".into())),
+                ("observe_sibling".into(), Value::Int(20)),
+                (
+                    "removed_noop".into(),
+                    Value::Attrs([("ok".into(), Value::Int(1))].into()),
+                ),
+                (
+                    "removed_present".into(),
+                    Value::Attrs([("ok".into(), Value::Int(20))].into()),
+                ),
+                ("select_byte".into(), Value::Int(10)),
+                ("try_throw".into(), Value::Bool(false)),
+            ]
+            .into()
+        ))
+    );
+
+    assert!(matches!(
+        evaluate(r#"throw (builtins.substring 0 1 "é")"#),
+        Err(Error::Throw(_))
+    ));
+    assert!(matches!(
+        evaluate(r#"abort (builtins.substring 0 1 "é")"#),
+        Err(Error::Abort(_))
+    ));
+    assert!(matches!(
+        evaluate(r#"abort { __toString = _: builtins.substring 0 1 "é"; }"#),
+        Err(Error::Abort(_))
+    ));
+    assert!(matches!(
+        evaluate(r#"({ ok = 1; }).${builtins.substring 0 1 "é"}"#),
+        Err(Error::Missing(_))
+    ));
+    assert_eq!(
+        evaluate(r#"{ ${builtins.substring 0 1 "é"} = 1; }"#),
+        Err(Error::Unsupported("non-UTF-8 string"))
+    );
+    assert_eq!(
+        evaluate(r#"builtins.toJSON { ${builtins.substring 0 1 "é"} = 1; }"#),
+        Err(Error::Unsupported("non-UTF-8 string"))
+    );
+    assert_eq!(
+        evaluate(r#"builtins.toXML { ${builtins.substring 0 1 "é"} = 1; }"#),
+        Err(Error::Unsupported("non-UTF-8 string"))
+    );
+
+    assert_eq!(
+        CompatibilityTarget::Nix2_36.evaluate(r#"builtins.getEnv (builtins.substring 0 1 "é")"#),
+        Ok(Value::String(String::new()))
+    );
 }

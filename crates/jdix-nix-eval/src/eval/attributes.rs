@@ -20,13 +20,13 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         for (index, name) in path.iter().enumerate() {
             let computed;
-            let key = match name {
-                Name::Static(key) => key.as_str(),
+            let key: &[u8] = match name {
+                Name::Static(key) => key.as_bytes(),
                 Name::Dynamic(expr) => {
                     computed = self
                         .evaluate(expr, env, depth + 1)?
-                        .plain_string("string attribute name")?;
-                    &computed
+                        .plain_key("string attribute name")?;
+                    computed.as_bytes()
                 }
             };
             head = match mode {
@@ -48,10 +48,19 @@ impl<'a> Eval<'a> {
         Ok(head)
     }
 
-    pub(super) fn has_field(&mut self, set: &Head<'a>, key: &str, depth: usize) -> Result<bool> {
+    pub(super) fn has_field(
+        &mut self,
+        set: &Head<'a>,
+        key: impl AsRef<[u8]>,
+        depth: usize,
+    ) -> Result<bool> {
+        let key = key.as_ref();
         if let Head::FlakeSelf(flake) = set {
             self.charge(1 + key.len())?;
-            return Ok(self.flake_field(flake, key)?.is_some());
+            return match std::str::from_utf8(key) {
+                Ok(key) => Ok(self.flake_field(flake, key)?.is_some()),
+                Err(_) => Ok(false),
+            };
         }
         if let Head::Set(fields) = set {
             self.charge(1 + key.len())?;
@@ -59,16 +68,25 @@ impl<'a> Eval<'a> {
         }
         #[cfg(feature = "verified-sources")]
         if matches!(set, Head::Builtins) && self.builtin_namespace() {
-            return self.builtin_exists(key);
+            return match std::str::from_utf8(key) {
+                Ok(key) => self.builtin_exists(key),
+                Err(_) => Ok(false),
+            };
         }
         Ok(self.try_select(set, key, depth)?.is_some())
     }
 
-    pub(super) fn select(&mut self, set: Head<'a>, name: &str, depth: usize) -> Result<Head<'a>> {
+    pub(super) fn select(
+        &mut self,
+        set: Head<'a>,
+        name: impl AsRef<[u8]>,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        let name = name.as_ref();
         self.try_select(&set, name, depth)?
             .ok_or_else(|| match set {
                 Head::Set(_) | Head::Builtins | Head::FlakeSelf(_) | Head::Raw(..) => {
-                    Error::Missing(name.to_owned())
+                    Error::Missing(String::from_utf8_lossy(name).into_owned())
                 }
                 _ => Error::Type("attribute set"),
             })
@@ -79,10 +97,36 @@ impl<'a> Eval<'a> {
     pub(super) fn try_select(
         &mut self,
         set: &Head<'a>,
-        name: &str,
+        name: impl AsRef<[u8]>,
         depth: usize,
     ) -> Result<Option<Head<'a>>> {
+        let name = name.as_ref();
         self.charge(1 + name.len())?;
+        if let Head::Set(fields) = set {
+            return self
+                .lookup(fields, name)?
+                .map(|id| self.force(id, depth))
+                .transpose();
+        }
+        if let Head::Recipe(_) = set {
+            return Err(Error::Unsupported("derivation attribute selection"));
+        }
+        let Ok(name) = std::str::from_utf8(name) else {
+            return match set {
+                Head::Raw(..) => Err(Error::Unsupported("raw source metadata")),
+                Head::FlakeSelf(_) => Ok(None),
+                Head::Builtins => {
+                    #[cfg(feature = "verified-sources")]
+                    if self.builtin_namespace() {
+                        return Ok(None);
+                    }
+                    Err(Error::UnsupportedBuiltin(
+                        String::from_utf8_lossy(name).into_owned(),
+                    ))
+                }
+                _ => Ok(None),
+            };
+        };
         match set {
             Head::Raw(tree, nar_hash) => match name {
                 "narHash" => {

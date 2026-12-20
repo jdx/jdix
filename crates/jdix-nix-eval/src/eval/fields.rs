@@ -40,8 +40,9 @@ impl<'a> Fields<'a> {
         &self,
         eval: &mut Eval<'a>,
         start: usize,
-        name: &str,
+        name: impl AsRef<[u8]>,
     ) -> Result<(usize, bool)> {
+        let name = name.as_ref();
         match self {
             Self::Flat(v) => eval.key_index(start, v.len(), name, |i| v[i].0.as_ref()),
             Self::Spans { .. } => eval.key_index(start, self.len(), name, |i| self[i].0.as_ref()),

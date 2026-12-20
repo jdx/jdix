@@ -230,6 +230,14 @@ impl<'a> Head<'a> {
             _ => Err(crate::Error::Type(expected)),
         }
     }
+
+    pub(super) fn plain_key(self, expected: &'static str) -> Result<super::FieldName<'static>> {
+        match self {
+            Self::String(text) => Ok(super::FieldName::from(text.text.as_ref())),
+            Self::ByteString(bytes, None) => Ok(super::FieldName::from(bytes.as_ref())),
+            _ => Err(crate::Error::Type(expected)),
+        }
+    }
 }
 
 impl Eval<'_> {
@@ -251,7 +259,7 @@ impl Eval<'_> {
     pub(super) fn merge_context(&mut self, dest: &mut Context, source: &Context) -> Result<()> {
         for (path, deps) in source.iter() {
             // Charge even repeated dependencies and output comparisons.
-            self.charge_insert(path, dest.len())?;
+            self.charge_insert(path.as_ref(), dest.len())?;
             let entry = dest.dependencies(path.clone());
             entry.path |= deps.path;
             // An ordinary grant can copy anything a filtered one with the
@@ -266,7 +274,7 @@ impl Eval<'_> {
             }
             entry.all_outputs |= deps.all_outputs;
             for name in &deps.outputs {
-                self.charge_insert(name, entry.outputs.len())?;
+                self.charge_insert(name.as_ref(), entry.outputs.len())?;
                 entry.outputs.insert(name.clone());
             }
         }
@@ -359,8 +367,9 @@ mod operations {
                 // Nix checks store validity even for a false path flag. The
                 // complete archives are our only verified objects, never
                 // one of their files.
-                let complete = self
-                    .archive_tree_of(path)
+                let complete = path
+                    .as_str()
+                    .and_then(|path| self.archive_tree_of(path))
                     .is_some_and(|(_, rest)| rest.is_empty());
                 if !complete {
                     return Err(Error::Unsupported("unverified string context"));
@@ -389,7 +398,8 @@ mod operations {
             let mut result = Context::new();
             for root in roots {
                 self.charge(128 + root.len())?;
-                result.dependencies(root.as_ref().into()).path = true;
+                let root = root.try_str()?;
+                result.dependencies(root.into()).path = true;
             }
             if let Some(old) = context {
                 self.merge_context(&mut result, old)?;

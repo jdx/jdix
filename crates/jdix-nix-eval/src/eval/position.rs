@@ -69,7 +69,7 @@ impl<'a> Eval<'a> {
 
         let name = self
             .force(name, depth)?
-            .plain_string("string attribute name")?;
+            .plain_key("string attribute name")?;
         let fields = match self.force(set, depth)? {
             Head::Set(fields) => fields,
             Head::Builtins => return Ok(Head::Null),

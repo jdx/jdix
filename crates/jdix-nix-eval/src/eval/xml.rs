@@ -131,6 +131,7 @@ impl<'a> Eval<'a> {
                 for (name, item) in fields.iter() {
                     self.charge(256 + 8 * xml.indent)?;
                     self.charge(name.len().saturating_mul(16))?;
+                    let name = name.try_str()?;
                     xml.start("attr name=\"")?;
                     xml.escaped(name)?;
                     xml.push("\">\n")?;

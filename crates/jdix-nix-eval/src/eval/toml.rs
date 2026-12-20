@@ -125,7 +125,7 @@ impl<'a> Eval<'a> {
                 let mut fields = BTreeMap::new();
                 for (name, value) in table {
                     let key = name.into_inner();
-                    self.charge_insert(&key, fields.len())?;
+                    self.charge_insert(key.as_bytes(), fields.len())?;
                     if key.contains('\0') {
                         return Err(Error::Unsupported("NUL in TOML key"));
                     }

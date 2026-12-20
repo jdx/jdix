@@ -573,4 +573,11 @@ fn disabled_no_chroot_is_ordinary_data_as_in_nix_2_36() {
             "{value}"
         );
     }
+    assert_eq!(
+        Nix2_36.evaluate_archive(
+            r#"builtins.warn (builtins.substring 0 1 "é") (builtins.warn (builtins.substring 0 1 "é${./lib}") 42)"#,
+            &source
+        ),
+        Ok(Value::Int(42))
+    );
 }
