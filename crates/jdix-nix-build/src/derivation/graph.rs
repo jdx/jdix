@@ -467,13 +467,17 @@ impl BuildGraph {
                 .cloned()
                 .collect();
             visited.insert(name.clone(), (deps, own));
-            check_references(drv, |name| {
-                drv.outputs.values().any(|o| o.path == name)
-                    || direct.contains(name)
-                    || closure.contains_key(name)
-                    || shared.contains_key(name)
-                    || (local && (pool.contains(name) || names.contains(name)))
-            })?;
+            check_references(
+                drv,
+                |name| {
+                    drv.outputs.values().any(|o| o.path == name)
+                        || direct.contains(name)
+                        || closure.contains_key(name)
+                        || shared.contains_key(name)
+                        || (local && (pool.contains(name) || names.contains(name)))
+                },
+                true,
+            )?;
         }
         // An alias never runs either. Its bound inputs count as used.
         for fixed in &aliased {
@@ -719,6 +723,17 @@ impl BuildGraph {
         sandboxed: bool,
         mut execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
     ) -> Result<Vec<(StoreOutputs, Option<FixedSource>)>, BuildError> {
+        if sandboxed
+            && !self.sandbox_paths.contains_key("/bin/sh")
+            && self
+                .nodes
+                .iter()
+                .any(|node| matches!(&node.recipe, Recipe::Build(drv) if drv.builder == "/bin/sh"))
+        {
+            return Err(Unsupported(
+                "builder /bin/sh requires sandbox /bin/sh".into(),
+            ));
+        }
         let mut pool = self.pool.clone();
         let mut built = BTreeMap::new();
         let mut results = Vec::with_capacity(self.nodes.len());

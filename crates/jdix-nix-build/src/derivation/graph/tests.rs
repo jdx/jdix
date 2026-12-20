@@ -486,4 +486,90 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
     ));
 }
 
+#[test]
+fn bin_sh_builder_requires_sandbox_shell_or_unsandboxed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let pool = Pool::new(&inputs.objects).unwrap();
+    let mut doc = document();
+    doc["derivations"][SEED]["builder"] = json!("/bin/sh");
+    doc["derivations"][SEED]["env"]["builder"] = json!("/bin/sh");
+    let drv: Derivation = serde_json::from_value(doc["derivations"][SEED].clone()).unwrap();
+
+    // Valid for store builds, still rejected for relocated builds and dev roots.
+    assert!(drv.validate_store_build(SEED).is_ok());
+    assert!(matches!(
+        drv.validate(SEED),
+        Err(Unsupported(s)) if s == "builder /bin/sh"
+    ));
+    assert!(matches!(
+        drv.validate_dev_root(SEED),
+        Err(Unsupported(s)) if s == "builder /bin/sh"
+    ));
+
+    // Other non-store builders remain unsupported for store builds.
+    let mut other: Derivation = serde_json::from_value(doc["derivations"][SEED].clone()).unwrap();
+    other.builder = "/bin/bash".into();
+    other.env.insert("builder".into(), "/bin/bash".into());
+    assert!(matches!(
+        other.validate_store_build(SEED),
+        Err(Unsupported(s)) if s == "builder /bin/bash"
+    ));
+
+    // Sandboxed store build without sandbox /bin/sh fails closed.
+    let no_shell = BTreeMap::new();
+    let sandboxed_no_shell = Context {
+        builds: &builds,
+        pool: &pool,
+        sandbox_paths: &no_shell,
+        sandboxed: true,
+        cores: None,
+    };
+    assert!(matches!(
+        StorePlan::prepare(&drv, b"fixture", &sandboxed_no_shell, &inputs.bindings),
+        Err(Unsupported(s)) if s.contains("sandbox /bin/sh")
+    ));
+
+    // Sandboxed store build with sandbox /bin/sh succeeds and keeps /bin/sh.
+    let with_shell = BTreeMap::from([("/bin/sh".into(), format!("{TOOL}/bin/sh"))]);
+    let sandboxed_with_shell = Context {
+        builds: &builds,
+        pool: &pool,
+        sandbox_paths: &with_shell,
+        sandboxed: true,
+        cores: None,
+    };
+    let plan =
+        StorePlan::prepare(&drv, b"fixture", &sandboxed_with_shell, &inputs.bindings).unwrap();
+    assert_eq!(plan.builder, "/bin/sh");
+    assert_eq!(plan.sandbox_paths.len(), 1);
+    assert_eq!(plan.sandbox_paths[0].0, "/bin/sh");
+
+    // Unsandboxed store build accepts /bin/sh without sandbox_paths.
+    let unsandboxed = Context {
+        builds: &builds,
+        pool: &pool,
+        sandbox_paths: &no_shell,
+        sandboxed: false,
+        cores: None,
+    };
+    let plan = StorePlan::prepare(&drv, b"fixture", &unsandboxed, &inputs.bindings).unwrap();
+    assert_eq!(plan.builder, "/bin/sh");
+
+    // A BuildGraph with a /bin/sh node fails closed before starting any node
+    // when run sandboxed without sandbox /bin/sh.
+    let graph =
+        BuildGraph::from_json(&serde_json::to_vec(&doc).unwrap(), ROOT, &builds, &inputs).unwrap();
+    let mut cache = BuildCache::default();
+    let mut ran = false;
+    let err = graph
+        .run_each("testing", &mut cache, None, true, |_| {
+            ran = true;
+            unreachable!("no builder should start")
+        })
+        .unwrap_err();
+    assert!(!ran);
+    assert!(matches!(err, Unsupported(s) if s.contains("sandbox /bin/sh")));
+}
+
 mod multi;

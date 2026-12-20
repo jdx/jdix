@@ -157,11 +157,14 @@ impl Derivation {
         if !name.ends_with(".drv") || self.version != 4 {
             return Err(Unsupported("expected v4 .drv".into()));
         }
-        if !self.builder.starts_with(STORE)
-            || Path::new(&self.builder)
+        let valid_builder = if self.builder.starts_with(STORE) {
+            !Path::new(&self.builder)
                 .components()
                 .any(|part| part == Component::ParentDir)
-        {
+        } else {
+            self.builder == "/bin/sh" && purpose == Purpose::StoreBuild
+        };
+        if !valid_builder {
             return Err(Unsupported(format!("builder {}", self.builder)));
         }
         if self.system != host_system() || !cfg!(any(target_os = "linux", target_os = "macos")) {
