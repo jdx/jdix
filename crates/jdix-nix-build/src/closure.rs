@@ -1896,17 +1896,8 @@ impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> SharedTransport<F> {
             let guard = self.narinfos.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(memo) = guard.get(key) {
                 return match memo {
-                    Some(bytes) => {
-                        let out = bytes.clone();
-                        drop(guard);
-                        self.charge(key, out.len())?;
-                        Ok(Body::Memo(Cursor::new(out)))
-                    }
-                    None => {
-                        drop(guard);
-                        self.charge(key, 0)?;
-                        Err(io::ErrorKind::NotFound.into())
-                    }
+                    Some(bytes) => Ok(Body::Memo(Cursor::new(bytes.clone()))),
+                    None => Err(io::ErrorKind::NotFound.into()),
                 };
             }
         }
@@ -1916,11 +1907,15 @@ impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> SharedTransport<F> {
         let reader = match (self.fetch)(key) {
             Ok(reader) => reader,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.narinfos
+                let inserted = self
+                    .narinfos
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key.to_owned(), None);
-                self.charge(key, 0)?;
+                    .insert(key.to_owned(), None)
+                    .is_none();
+                if inserted {
+                    self.charge(key, 0)?;
+                }
                 return Err(e);
             }
             Err(e) => {
@@ -1934,11 +1929,15 @@ impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> SharedTransport<F> {
             .read_to_end(&mut bytes)
             .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
         let len = bytes.len();
-        self.narinfos
+        let inserted = self
+            .narinfos
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.to_owned(), Some(bytes.clone()));
-        self.charge(key, len)?;
+            .insert(key.to_owned(), Some(bytes.clone()))
+            .is_none();
+        if inserted {
+            self.charge(key, len)?;
+        }
         Ok(Body::Memo(Cursor::new(bytes)))
     }
 }
@@ -2171,6 +2170,37 @@ mod tests {
                 check_unsandboxed(true, false),
                 Err(Unsupported(msg)) if msg.contains("only on Linux")
             ));
+        }
+    }
+
+    #[test]
+    fn shared_transport_charges_each_narinfo_key_once() {
+        let hit_key = "hit.narinfo";
+        let hit_body = b"StorePath: /nix/store/aaaa\n";
+        let miss_key = "miss.narinfo";
+        let exact_limit = hit_key.len() + hit_body.len() + miss_key.len();
+        let transport = SharedTransport::new(|key: &str| {
+            if key == hit_key {
+                Ok(Cursor::new(hit_body.to_vec()))
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            }
+        })
+        .with_limit(exact_limit);
+
+        // First reads consume the exact budget; repeat memoized reads must not charge again.
+        for _ in 0..3 {
+            let mut out = Vec::new();
+            transport
+                .get(hit_key)
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            assert_eq!(out, hit_body);
+            assert_eq!(
+                transport.get(miss_key).err().unwrap().kind(),
+                io::ErrorKind::NotFound
+            );
         }
     }
 }
