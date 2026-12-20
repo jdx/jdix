@@ -94,7 +94,7 @@ impl<'a> Eval<'a> {
         arg: Id,
         depth: usize,
         invalid: &'static str,
-    ) -> Result<&'a [u8]> {
+    ) -> Result<&[u8]> {
         let (tree, path) = match self.force(arg, depth)? {
             Head::Path(literal) => literal.target(),
             Head::RawPath(tree, path) => (tree, path.to_string()),

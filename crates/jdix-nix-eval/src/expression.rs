@@ -35,6 +35,13 @@ pub struct Expression<'a> {
     /// [CompatibilityTarget::evaluate_archive]. `None` grants no source
     /// tree: relative paths fail when used.
     pub root: Option<&'a LargeSource<'a>>,
+    /// An optional local directory for on-demand relative paths, imports and
+    /// `builtins.readFile` when evaluating a file (`nix eval -f`). Files are
+    /// read lazily from this directory without building a NAR, bounded by
+    /// [Expression::profile], and confined so relative paths and symlinks
+    /// cannot escape it. Paths display their real filesystem location.
+    /// Keep `None` for `--expr`.
+    pub root_dir: Option<&'a std::path::Path>,
     /// Resource budgets, [ArchiveProfile::Standard] by default.
     pub profile: ArchiveProfile,
 }
@@ -50,6 +57,7 @@ impl<'a> Expression<'a> {
             environment: None,
             output: crate::Output::Display,
             root: None,
+            root_dir: None,
             profile: ArchiveProfile::Standard,
         }
     }
@@ -78,8 +86,12 @@ impl CompatibilityTarget {
             eval::closure::components(expression.attribute)?
         };
         on_worker(&limits, || {
-            let sources = Vec::from_iter(expression.root);
-            let (bundle, root) = bundle::Bundle::from_archives("null", &sources, &limits)?;
+            let (bundle, root) = if let (None, Some(dir)) = (expression.root, expression.root_dir) {
+                bundle::Bundle::from_local_dir(dir, &limits)?
+            } else {
+                let sources = Vec::from_iter(expression.root);
+                bundle::Bundle::from_archives("null", &sources, &limits)?
+            };
             let main = bundle.parse_expression(expression.source, expression.file)?;
             let apply = expression
                 .apply

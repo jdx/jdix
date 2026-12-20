@@ -1,5 +1,7 @@
 #[cfg(feature = "verified-sources")]
 mod archive;
+#[cfg(feature = "verified-sources")]
+mod local;
 
 use crate::parse::{self, Expr};
 use crate::{Error, Result};
@@ -36,6 +38,8 @@ impl TreeId {
 pub(crate) struct Origin {
     tree: TreeId,
     path: String,
+    #[cfg(feature = "verified-sources")]
+    strict_root: bool,
 }
 
 impl Origin {
@@ -43,6 +47,26 @@ impl Origin {
         Self {
             tree: ROOT_TREE,
             path: ROOT.into(),
+            #[cfg(feature = "verified-sources")]
+            strict_root: false,
+        }
+    }
+
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn local_root() -> Self {
+        Self {
+            tree: ROOT_TREE,
+            path: ROOT.into(),
+            strict_root: true,
+        }
+    }
+
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn local_file(path: &str) -> Self {
+        Self {
+            tree: ROOT_TREE,
+            path: path.into(),
+            strict_root: true,
         }
     }
 }
@@ -55,6 +79,8 @@ struct Tree<'a> {
 pub(crate) struct Bundle<'a> {
     #[cfg(feature = "verified-sources")]
     archive: Option<archive::Archives<'a>>,
+    #[cfg(feature = "verified-sources")]
+    local: Option<local::LocalDir>,
     #[cfg(feature = "verified-sources")]
     pub(crate) ancestor_alias: Option<String>,
     trees: Vec<Tree<'a>>,
@@ -69,6 +95,8 @@ impl<'a> Bundle<'a> {
             #[cfg(feature = "verified-sources")]
             archive: None,
             #[cfg(feature = "verified-sources")]
+            local: None,
+            #[cfg(feature = "verified-sources")]
             ancestor_alias: None,
             trees: Vec::new(),
             remaining_files: MAX_FILES,
@@ -77,6 +105,35 @@ impl<'a> Bundle<'a> {
         };
         bundle.add_tree(sources, true)?;
         Ok(bundle)
+    }
+
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn from_local_dir(
+        dir: &std::path::Path,
+        limits: &crate::archive::Limits,
+    ) -> Result<(Self, parse::Expr)> {
+        let local = local::LocalDir::open(dir, limits)?;
+        let state = parse::ParseState::archive(limits.tokens, limits.module_bytes);
+        let root = parse::parse_module("null", Some(Origin::local_root()), &state, None)?;
+        let bundle = Self {
+            archive: None,
+            local: Some(local),
+            ancestor_alias: None,
+            trees: Vec::new(),
+            remaining_files: limits.files,
+            remaining_bytes: limits.bytes,
+            state,
+        };
+        Ok((bundle, root))
+    }
+
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn local_root(&self, tree: TreeId) -> Option<&str> {
+        if tree == ROOT_TREE {
+            self.local.as_ref().map(local::LocalDir::display_root)
+        } else {
+            None
+        }
     }
 
     // Charge every entry, including unused files. Commit the tree and
@@ -132,7 +189,14 @@ impl<'a> Bundle<'a> {
         tree: TreeId,
         path: &str,
         #[cfg(feature = "verified-sources")] index_catalog: impl FnOnce(&'a str) -> bool,
-    ) -> Result<&'a [u8]> {
+    ) -> Result<&[u8]> {
+        #[cfg(feature = "verified-sources")]
+        if let Some(local) = &self.local {
+            if tree != ROOT_TREE {
+                return Err(Error::InvalidSourcePath);
+            }
+            return local.read(path);
+        }
         #[cfg(feature = "verified-sources")]
         if let Some(archive) = &self.archive {
             return archive.read(tree, path, index_catalog);
@@ -153,6 +217,13 @@ impl<'a> Bundle<'a> {
     }
 
     pub(crate) fn load(&self, tree: TreeId, path: &str) -> Result<(&str, &Expr)> {
+        #[cfg(feature = "verified-sources")]
+        if let Some(local) = &self.local {
+            if tree != ROOT_TREE {
+                return Err(Error::InvalidSourcePath);
+            }
+            return local.load(path, &self.state);
+        }
         #[cfg(feature = "verified-sources")]
         if let Some(archive) = &self.archive {
             let (name, source) = archive.get(tree, path, true)?;
@@ -191,6 +262,8 @@ impl Source<'_> {
                 let origin = Origin {
                     tree,
                     path: name.into(),
+                    #[cfg(feature = "verified-sources")]
+                    strict_root: false,
                 };
                 let text = std::str::from_utf8(self.bytes)
                     .map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
@@ -287,7 +360,19 @@ impl SourcePath {
                 ".." if prefix_len > 0 => {
                     prefix_len = slashes.next().map_or(0, |(i, _)| i + 1);
                 }
-                ".." if importer.tree != ROOT_TREE => escaped = true,
+                ".." if importer.tree != ROOT_TREE || {
+                    #[cfg(feature = "verified-sources")]
+                    {
+                        importer.strict_root
+                    }
+                    #[cfg(not(feature = "verified-sources"))]
+                    {
+                        false
+                    }
+                } =>
+                {
+                    escaped = true
+                }
                 part if valid_name(part) => {
                     if !tail.is_empty() {
                         tail.push('/');
@@ -379,6 +464,7 @@ impl SourcePath {
             importer: Rc::new(Origin {
                 tree,
                 path: String::new(),
+                strict_root: false,
             }),
             prefix_len: 0,
             tail: path.into(),

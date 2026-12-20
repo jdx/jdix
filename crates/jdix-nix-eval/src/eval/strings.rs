@@ -283,9 +283,17 @@ impl<'a> Eval<'a> {
                 // or missing file. Plain text alone grants no import authority.
                 self.charge(literal.target_len() + 128)?;
                 let (tree, path) = literal.target();
-                let (_, root) = self
-                    .archive(tree)
-                    .map_err(|_| Error::Unsupported("path string coercion"))?;
+                let root = if let Some(local) = self
+                    .imports
+                    .as_ref()
+                    .and_then(|i| i.bundle.local_root(tree))
+                {
+                    local
+                } else {
+                    self.archive(tree)
+                        .map_err(|_| Error::Unsupported("path string coercion"))?
+                        .1
+                };
                 output.push_str(root);
                 if !path.is_empty() {
                     output.push('/');

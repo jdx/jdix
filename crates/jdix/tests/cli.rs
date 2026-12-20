@@ -108,17 +108,70 @@ fn eval_values() {
     fs::write(dir.path().join("main.nix"), "import ./plain.nix").unwrap();
     let file = |name: &str| dir.path().join(name).display().to_string();
     assert_eq!(eval(&["-f", &file("plain.nix"), "a"]), "1\n");
+    assert_eq!(eval(&["-f", &file("main.nix")]), "{ a = 1; }\n");
+    assert_eq!(eval(&["-f", &file("main.nix"), "a"]), "1\n");
+
+    // Subdirectory imports (default.nix), sibling relative imports, readFile, and real paths.
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/val.nix"), "7").unwrap();
+    fs::write(
+        dir.path().join("sub/default.nix"),
+        "{ v = import ./val.nix; text = builtins.readFile ../data.txt; }",
+    )
+    .unwrap();
+    fs::write(dir.path().join("data.txt"), "hello").unwrap();
+    fs::write(dir.path().join("sub-main.nix"), "import ./sub").unwrap();
+    assert_eq!(
+        eval(&["-f", &file("sub-main.nix")]),
+        "{ text = \"hello\"; v = 7; }\n"
+    );
+    fs::write(dir.path().join("path.nix"), "./plain.nix").unwrap();
+    let real_plain = fs::canonicalize(dir.path().join("plain.nix")).unwrap();
+    assert_eq!(
+        eval(&["-f", &file("path.nix")]),
+        format!("{}\n", real_plain.display())
+    );
+
+    // Relative paths cannot escape the file's directory via `..` or symlinks.
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("secret.nix"), "\"nope\"").unwrap();
+    fs::write(
+        dir.path().join("escape.nix"),
+        format!(
+            "import ../{}/secret.nix",
+            outside.path().file_name().unwrap().to_str().unwrap()
+        ),
+    )
+    .unwrap();
     let out = fx
         .shim()
-        .args(["eval", "-f", &file("main.nix")])
+        .args(["eval", "-f", &file("escape.nix")])
         .output()
         .unwrap();
-    assert_failure(
-        &out,
-        1,
-        "error: jdix does not support paths relative to an 'eval --file' file yet: \
-         jdix reads only the file itself\n",
-    );
+    assert_eq!(out.status.code(), Some(1));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.nix"),
+            dir.path().join("link.nix"),
+        )
+        .unwrap();
+        fs::write(dir.path().join("symlink.nix"), "import ./link.nix").unwrap();
+        let out = fx
+            .shim()
+            .args(["eval", "-f", &file("symlink.nix")])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+    }
+
+    // --expr remains independent of any directory.
+    let out = fx
+        .shim()
+        .args(["eval", "--expr", "import ./plain.nix"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
     let drv = eval(&["--raw", ".#hello.drvPath"]);
     assert!(
         drv.starts_with("/nix/store/") && drv.ends_with(".drv"),

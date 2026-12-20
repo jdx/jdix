@@ -301,6 +301,7 @@ impl<'a> Bundle<'a> {
                 remaining_bytes: 0,
                 state,
                 ancestor_alias: None,
+                local: None,
                 archive: Some(Archives {
                     // Bound all on-demand subdirectory indices independently
                     // from the original source set and the shared work limit.
@@ -335,6 +336,12 @@ impl Bundle<'_> {
     /// this bundle's budgets. Relative paths resolve as in the root
     /// expression. Positions name `file`, such as `«string»`.
     pub(crate) fn parse_expression(&self, text: &str, file: &str) -> Result<parse::Expr> {
+        if self.local.is_some() {
+            if text.len() > self.remaining_bytes {
+                return Err(Error::Limit);
+            }
+            return parse::parse_module(text, Some(Origin::local_root()), &self.state, Some(file));
+        }
         let archive = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         let bytes = archive
             .bytes
