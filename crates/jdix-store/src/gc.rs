@@ -13,6 +13,16 @@
 use crate::{Object, metadata};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod auto;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use auto::auto_collect_garbage;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) use auto::auto_collect_garbage_with;
+pub use auto::{
+    AutoGcPolicy, AutoGcReport, DEFAULT_AUTO_GC_GRACE_SECS, DEFAULT_AUTO_GC_INTERVAL_SECS,
+    DEFAULT_AUTO_GC_MAX_DELETIONS,
+};
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod registry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

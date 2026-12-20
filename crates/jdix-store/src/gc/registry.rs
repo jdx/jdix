@@ -156,7 +156,7 @@ pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<St
 /// Use [Self::install] to extend protection beyond [crate::Client::install]
 /// through relocation and the handoff to a receipt or another live root.
 pub struct Registry {
-    store: PathBuf,
+    pub(super) store: PathBuf,
 }
 
 // Only this guard can read the signed inventory or checkpoint a snapshot.

@@ -628,8 +628,10 @@ impl Session {
     /// `self.settings.auto_gc`. Errors are reported via debug logging and never
     /// fail the caller's command.
     pub fn maybe_auto_gc(&self) {
+        let mut evicted_prefixes = false;
         match crate::store::auto_gc(&self.root, &self.settings.auto_gc) {
             Ok(report) if report.deleted > 0 => {
+                evicted_prefixes = true;
                 let reason = if report.triggered_by_low_space {
                     " (low free space)"
                 } else {
@@ -644,6 +646,24 @@ impl Session {
             Ok(_) => {}
             Err(err) => {
                 self.report.debug(&format!("auto-gc skipped: {err}"));
+            }
+        }
+        match crate::store::auto_gc_store(&self.root, &self.settings.auto_gc, evicted_prefixes) {
+            Ok(report) if report.deleted > 0 => {
+                let reason = if report.triggered_by_low_space {
+                    " (low free space)"
+                } else {
+                    ""
+                };
+                self.report.debug(&format!(
+                    "auto-gc: deleted {} store objects, {} freed{reason}",
+                    report.deleted,
+                    crate::store::human(report.freed_bytes),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.report.debug(&format!("auto-gc store skipped: {err}"));
             }
         }
     }
@@ -692,6 +712,7 @@ impl Session {
                 Ok(report) => {
                     task.finish();
                     let path = selected(&report, &logical)?;
+                    drop(runtime);
                     self.maybe_auto_gc();
                     return Ok(Realised { path });
                 }
@@ -764,6 +785,7 @@ impl Session {
                     prefix: keep.then(|| dir.id()),
                 })?;
             }
+            drop(runtime);
             self.maybe_auto_gc();
             return Ok(Realised { path });
         }

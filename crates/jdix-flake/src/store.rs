@@ -8,8 +8,9 @@ use crate::realise::{self, MARKER, Marker, Realised};
 use crate::{Error, Result};
 use rustix::fs::FlockOperation;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::symlink;
@@ -725,6 +726,179 @@ fn auto_gc_with(
     Ok(report)
 }
 
+fn read_runtime_json(path: &Path) -> io::Result<serde_json::Value> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > realise::MAX_RECEIPT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid runtime receipt",
+        ));
+    }
+    serde_json::from_reader(file.take(realise::MAX_RECEIPT))
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn collect_narinfo_store_paths(
+    narinfos: &serde_json::Map<String, serde_json::Value>,
+    out: &mut BTreeSet<String>,
+) {
+    for body in narinfos.values() {
+        let Some(text) = body.as_str() else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some(store_path) = line.strip_prefix("StorePath:") {
+                let store_path = store_path.trim();
+                if !store_path.is_empty() {
+                    out.insert(store_path.to_owned());
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTreeSet<String>> {
+    let _store = store_lock(root, FlockOperation::LockShared)?;
+    let mut live_prefix_ids = HashSet::new();
+    let mut live_logical_paths = HashSet::new();
+    for (dir, marker) in prefixes(root).map_err(|err| io::Error::other(err.to_string()))? {
+        if let Some(id) = dir.file_name().and_then(|n| n.to_str()) {
+            live_prefix_ids.insert(id.to_owned());
+        }
+        if let Some(marker) = marker {
+            live_logical_paths.insert(marker.logical);
+        }
+    }
+
+    let mut live_roots = BTreeSet::new();
+    for entry in fs::read_dir(runtime_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let value = read_runtime_json(&path)?;
+        let Some(obj) = value.as_object() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected runtime receipt JSON",
+            ));
+        };
+        if let (Some(root_path), Some(narinfos)) = (
+            obj.get("root").and_then(|v| v.as_str()),
+            obj.get("narinfos").and_then(|v| v.as_object()),
+        ) {
+            let is_live = match obj.get("prefix").and_then(|v| v.as_str()) {
+                Some(id) => live_prefix_ids.contains(id),
+                None => live_logical_paths.contains(root_path),
+            };
+            if is_live {
+                collect_narinfo_store_paths(narinfos, &mut live_roots);
+            }
+        } else if let Some(receipt) = obj.get("receipt").and_then(|v| v.as_object())
+            && let (Some(drv_path), Some(narinfos)) = (
+                receipt.get("drv_path").and_then(|v| v.as_str()),
+                receipt.get("narinfos").and_then(|v| v.as_object()),
+            )
+        {
+            let capture_key = hex::encode(Sha256::digest(format!("devenv-v2:{drv_path}")));
+            let capture_path = runtime_dir.join(format!("{capture_key}.json"));
+            let is_live = match read_runtime_json(&capture_path) {
+                Ok(captured) => captured
+                    .get("prefix")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| live_prefix_ids.contains(id)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err),
+            };
+            if is_live {
+                collect_narinfo_store_paths(narinfos, &mut live_roots);
+            }
+        } else if obj.contains_key("env") && obj.contains_key("prefix") || obj.contains_key("pin") {
+            // Captured devenv metadata or local build receipt; does not own
+            // objects in runtime/store directly.
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unrecognized runtime receipt format",
+            ));
+        }
+    }
+    Ok(live_roots)
+}
+
+/// Opportunistically reclaim unreferenced objects in `<root>/runtime/store`
+/// according to `policy`.
+///
+/// Acquires a non-blocking exclusive lock on `<root>/runtime` before invoking
+/// [jdix_store::gc::auto_collect_garbage] on `<root>/runtime/store`. When
+/// `force_interval` is `true` (e.g. immediately after prefix auto-GC evicted
+/// one or more prefixes), the store-GC throttle interval is bypassed so newly
+/// orphaned store objects are reclaimed in the same pass.
+pub fn auto_gc_store(
+    root: &Path,
+    policy: &AutoGcPolicy,
+    force_interval: bool,
+) -> Result<jdix_store::gc::AutoGcReport> {
+    if !policy.enabled {
+        return Ok(jdix_store::gc::AutoGcReport {
+            skipped_throttled: true,
+            ..jdix_store::gc::AutoGcReport::default()
+        });
+    }
+    let runtime_dir = root.join("runtime");
+    let runtime_store = runtime_dir.join("store");
+    if !runtime_store.is_dir() {
+        return Ok(jdix_store::gc::AutoGcReport::default());
+    }
+    let runtime_lock = match File::options()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
+        .open(&runtime_dir)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(jdix_store::gc::AutoGcReport::default());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    match rustix::fs::flock(&runtime_lock, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            return Ok(jdix_store::gc::AutoGcReport {
+                skipped_busy: true,
+                ..jdix_store::gc::AutoGcReport::default()
+            });
+        }
+        Err(err) => return Err(io::Error::from(err).into()),
+    }
+
+    let store_policy = jdix_store::gc::AutoGcPolicy {
+        enabled: policy.enabled,
+        interval_secs: if force_interval {
+            0
+        } else {
+            policy.interval_secs
+        },
+        // Relocated prefixes already enforced `policy.grace_secs` before
+        // eviction; objects still referenced by any live prefix are kept in
+        // `live_runtime_store_roots`.
+        grace_secs: 0,
+        min_free: policy.min_free,
+        max_free: policy.max_free,
+        max_deletions: policy.max_deletions,
+    };
+    let report = jdix_store::gc::auto_collect_garbage(&runtime_store, &store_policy, || {
+        live_runtime_store_roots(root, &runtime_dir)
+    })?;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,5 +1228,165 @@ mod tests {
         fs::create_dir_all(leftover.join("r/out")).unwrap();
         forget_stale_roots(&root).unwrap();
         assert!(!leftover.exists());
+    }
+
+    fn make_runtime_store_object(store: &Path, name: &str, payload: &[u8]) -> PathBuf {
+        let dir = store.join(name);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/tool"), payload).unwrap();
+        dir
+    }
+
+    fn write_signed_receipt(
+        runtime_dir: &Path,
+        key: &str,
+        root_path: &str,
+        prefix: Option<&str>,
+        store_paths: &[&str],
+    ) {
+        let mut narinfos = serde_json::Map::new();
+        for (i, path) in store_paths.iter().enumerate() {
+            narinfos.insert(
+                format!("{i:032}.narinfo"),
+                serde_json::Value::String(format!("StorePath: {path}\nURL: nar/{i}.nar\n")),
+            );
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("root".into(), serde_json::Value::String(root_path.into()));
+        obj.insert("narinfos".into(), serde_json::Value::Object(narinfos));
+        obj.insert("transform_version".into(), serde_json::Value::from(1));
+        if let Some(prefix) = prefix {
+            obj.insert("prefix".into(), serde_json::Value::String(prefix.into()));
+        }
+        fs::write(
+            runtime_dir.join(format!("{key}.json")),
+            serde_json::to_vec(&obj).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn test_session(root: &Path, cache_dir: &Path, policy: AutoGcPolicy) -> realise::Session {
+        realise::Session::new(
+            crate::Settings {
+                root: root.to_path_buf(),
+                cache_dir: cache_dir.to_path_buf(),
+                substituters: Vec::new(),
+                trusted_public_keys: Vec::new(),
+                offline: true,
+                connect_timeout: 0,
+                system: None,
+                warn_dirty: false,
+                proxy: None,
+                home: None,
+                cores: None,
+                access_tokens: Vec::new(),
+                auto_gc: policy,
+            },
+            Box::new(crate::Quiet),
+            Box::new(crate::TrustNothing),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn session_maybe_auto_gc_reclaims_unreferenced_runtime_store_objects_after_eviction() {
+        let (_dir, root) = private_root();
+        let cache = tempfile::tempdir().unwrap();
+        let runtime_dir = root.join("runtime");
+        let runtime_store = runtime_dir.join("store");
+        crate::fs::private_dir(&runtime_dir).unwrap();
+        crate::fs::private_dir(&runtime_store).unwrap();
+
+        let now = unix_now();
+        let old_name = "00000000000000000000000000000000-old-pkg";
+        let live_name = "11111111111111111111111111111111-live-pkg";
+        let orphan_name = "22222222222222222222222222222222-orphan";
+        let old_path = format!("/nix/store/{old_name}");
+        let live_path = format!("/nix/store/{live_name}");
+
+        let old_prefix = make_prefix(&root, "aa", &old_path, b"old", now - 90_000);
+        let live_prefix = make_prefix(&root, "bb", &live_path, b"live", now - 10);
+
+        let old_obj = make_runtime_store_object(&runtime_store, old_name, b"old-bytes");
+        let live_obj = make_runtime_store_object(&runtime_store, live_name, b"live-bytes");
+        let orphan_obj = make_runtime_store_object(&runtime_store, orphan_name, b"orphan-bytes");
+
+        write_signed_receipt(&runtime_dir, "old", &old_path, Some("aa"), &[&old_path]);
+        write_signed_receipt(&runtime_dir, "live", &live_path, Some("bb"), &[&live_path]);
+
+        let policy = AutoGcPolicy {
+            enabled: true,
+            interval_secs: 3600,
+            grace_secs: 86_400,
+            min_free: 0,
+            max_free: 0,
+            max_deletions: 64,
+        };
+        let session = test_session(&root, cache.path(), policy);
+        session.maybe_auto_gc();
+
+        assert!(!old_prefix.exists());
+        assert!(live_prefix.exists());
+        assert!(!old_obj.exists());
+        assert!(!orphan_obj.exists());
+        assert!(live_obj.exists());
+    }
+
+    #[test]
+    fn session_maybe_auto_gc_respects_disabled_auto_gc() {
+        let (_dir, root) = private_root();
+        let cache = tempfile::tempdir().unwrap();
+        let runtime_dir = root.join("runtime");
+        let runtime_store = runtime_dir.join("store");
+        crate::fs::private_dir(&runtime_dir).unwrap();
+        crate::fs::private_dir(&runtime_store).unwrap();
+
+        let now = unix_now();
+        let old_name = "00000000000000000000000000000000-old-pkg";
+        let old_path = format!("/nix/store/{old_name}");
+        let old_prefix = make_prefix(&root, "aa", &old_path, b"old", now - 90_000);
+        let old_obj = make_runtime_store_object(&runtime_store, old_name, b"old-bytes");
+
+        let policy = AutoGcPolicy {
+            enabled: false,
+            interval_secs: 0,
+            grace_secs: 0,
+            min_free: 0,
+            max_free: 0,
+            max_deletions: 64,
+        };
+        let session = test_session(&root, cache.path(), policy);
+        session.maybe_auto_gc();
+
+        assert!(old_prefix.exists());
+        assert!(old_obj.exists());
+    }
+
+    #[test]
+    fn auto_gc_store_skips_when_runtime_lock_is_held() {
+        let (_dir, root) = private_root();
+        let runtime_dir = root.join("runtime");
+        let runtime_store = runtime_dir.join("store");
+        crate::fs::private_dir(&runtime_dir).unwrap();
+        crate::fs::private_dir(&runtime_store).unwrap();
+
+        let orphan_name = "22222222222222222222222222222222-orphan";
+        let orphan_obj = make_runtime_store_object(&runtime_store, orphan_name, b"orphan-bytes");
+
+        let lock = File::open(&runtime_dir).unwrap();
+        rustix::fs::flock(&lock, FlockOperation::LockExclusive).unwrap();
+
+        let policy = AutoGcPolicy {
+            enabled: true,
+            interval_secs: 0,
+            grace_secs: 0,
+            min_free: 0,
+            max_free: 0,
+            max_deletions: 64,
+        };
+        let report = auto_gc_store(&root, &policy, true).unwrap();
+        assert!(report.skipped_busy);
+        assert_eq!(report.deleted, 0);
+        assert!(orphan_obj.exists());
     }
 }
