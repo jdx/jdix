@@ -26,7 +26,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["display", "parse", "serde"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 usage-config = { version = "7.7", features = ["toml"] }
 usage-rs = { version = "7.7", features = ["completions", "config", "diagnostics"] }

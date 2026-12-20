@@ -12,14 +12,14 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 libfuzzer-sys = "0.4"
 jdix-conda = { path = "../crates/jdix-conda", features = ["fuzzing"] }
 jdix-index = { path = "../crates/jdix-index" }
 jdix-nix-eval = { path = "../crates/jdix-nix-eval" }
 jdix-relocate = { path = "../crates/jdix-relocate", features = ["fuzzing"] }
 jdix-store = { path = "../crates/jdix-store" }
-sha2 = "0.10"
+sha2 = "0.11"
 
 [workspace]
 members = ["."]

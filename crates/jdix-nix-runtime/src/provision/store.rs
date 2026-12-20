@@ -140,7 +140,10 @@ pub(super) fn store_digest(store: &Path) -> io::Result<String> {
                     return Err(invalid("unexpected Nix runtime file type or permissions"));
                 };
                 let mut hash = Sha256::new();
-                let len = io::copy(&mut File::open(path)?.take(remaining + 1), &mut hash)?;
+                let len = io::copy(
+                    &mut File::open(path)?.take(remaining + 1),
+                    &mut super::HashWriter(&mut hash),
+                )?;
                 if len > remaining {
                     return Err(invalid("Nix runtime too large"));
                 }
@@ -159,5 +162,5 @@ pub(super) fn store_digest(store: &Path) -> io::Result<String> {
             digest.update(hash);
         }
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(super::hex_encode(&digest.finalize()))
 }
