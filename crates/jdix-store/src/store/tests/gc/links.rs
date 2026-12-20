@@ -414,10 +414,14 @@ fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> 
             self.0.store(true, Ordering::SeqCst);
         }
     }
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<()>();
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| -> io::Result<()> {
         let stop = Stop(&done);
-        let installer = scope.spawn(|| -> io::Result<()> {
-            let registry = Registry::open(&store)?;
+        let (store, cache, done, failed, passes, prefixes) =
+            (&store, &cache, &done, &failed, &passes, &prefixes);
+        let installer = scope.spawn(move || -> io::Result<()> {
+            let registry = Registry::open(store)?;
             for round in 0..40 {
                 // As nix::install: lease, record, link, publish, release.
                 let guard = match registry.install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
@@ -427,18 +431,22 @@ fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> 
                 };
                 registry.record_links(&[guard.root()])?;
                 let prefix = prefixes.join(round.to_string());
-                link(&store, &prefix)?;
-                let seen = passes.load(Ordering::SeqCst);
+                link(store, &prefix)?;
                 drop(guard);
-                // Wait for a full collection pass while only the prefix's
-                // links retain the object.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                while passes.load(Ordering::SeqCst) == seen {
-                    if failed.load(Ordering::SeqCst) || std::time::Instant::now() > deadline {
-                        return Err(io::Error::other("no collection pass"));
-                    }
-                    std::thread::yield_now();
-                }
+                // Request a full collection pass only after releasing the
+                // lease, so only the prefix's links retain the object.
+                req_tx
+                    .send(())
+                    .map_err(|_| io::Error::other("collector stopped"))?;
+                ack_rx
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .map_err(|e| {
+                        if failed.load(Ordering::SeqCst) {
+                            io::Error::other("collector failed")
+                        } else {
+                            io::Error::other(format!("no collection pass: {e}"))
+                        }
+                    })?;
                 assert!(store.join(NAME).try_exists()?);
                 // Every other prefix is removed again, freeing its links.
                 if round % 2 == 0 {
@@ -448,19 +456,28 @@ fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> 
             done.store(true, Ordering::SeqCst);
             Ok(())
         });
-        let collector = scope.spawn(|| -> io::Result<()> {
-            let registry = Registry::open(&store)?;
+        let collector = scope.spawn(move || -> io::Result<()> {
+            let registry = Registry::open(store)?;
             let mut now = 1;
-            while !done.load(Ordering::SeqCst) {
-                now += 1;
-                match reclaim(&registry, &cache, now) {
-                    Ok(_) => {
-                        passes.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => {
-                        failed.store(true, Ordering::SeqCst);
-                        return Err(e);
+            while req_rx.recv().is_ok() {
+                if done.load(Ordering::SeqCst) {
+                    break;
+                }
+                loop {
+                    now += 1;
+                    match reclaim(&registry, cache, now) {
+                        Ok(_) => {
+                            passes.fetch_add(1, Ordering::SeqCst);
+                            let _ = ack_tx.send(());
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::yield_now();
+                        }
+                        Err(e) => {
+                            failed.store(true, Ordering::SeqCst);
+                            return Err(e);
+                        }
                     }
                 }
             }

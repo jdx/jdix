@@ -218,6 +218,42 @@ fn seal_as_store(path: &std::path::Path) {
     utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW).unwrap();
 }
 
+// Probe whether fclonefileat works between source_dir and target_dir.
+#[cfg(target_os = "macos")]
+fn supports_clone(source_dir: &std::path::Path, target_dir: &std::path::Path) -> bool {
+    use rustix::fs::{CloneFlags, Mode, OFlags, fclonefileat, open};
+    use rustix::io::Errno;
+    let probe = source_dir.join(".clone-probe");
+    fs::create_dir(&probe).unwrap();
+    let source = open(
+        &probe,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let parent = open(
+        target_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let supported = match fclonefileat(
+        &source,
+        &parent,
+        ".clone-probe-out",
+        CloneFlags::NOFOLLOW | CloneFlags::NOOWNERCOPY,
+    ) {
+        Ok(()) => {
+            fs::remove_dir(target_dir.join(".clone-probe-out")).unwrap();
+            true
+        }
+        Err(Errno::XDEV | Errno::NOTSUP | Errno::OPNOTSUPP | Errno::NOSYS) => false,
+        Err(err) => panic!("clone probe failed: {err}"),
+    };
+    fs::remove_dir(&probe).unwrap();
+    supported
+}
+
 // Cloning a whole unchanged directory of a sealed store object gives the
 // tree, report and reuse check that copying each entry gives.
 #[cfg(target_os = "macos")]
@@ -253,6 +289,7 @@ fn unchanged_store_directories_clone_whole_with_the_same_result() {
     fs::write(dependency.join("share/data"), b"dependency data").unwrap();
 
     let prefix = private();
+    let supported = supports_clone(sources.path(), prefix.path());
     let relocate_with = |clones: bool| {
         crate::tree::NO_TREE_CLONES.set(!clones);
         crate::tree::TREE_CLONES.set(0);
@@ -278,7 +315,7 @@ fn unchanged_store_directories_clone_whole_with_the_same_result() {
     // The dependency's root, share/doc, share/mixed/sub and lib, never a
     // directory holding a changed entry, and share/mixed/plain.txt beside
     // one.
-    assert_eq!(clones, 5);
+    assert_eq!(clones, if supported { 5 } else { 0 });
     assert_eq!(copied, unsealed);
     assert_eq!(cloned, copied);
     assert_eq!(cloned_tree, copied_tree);
