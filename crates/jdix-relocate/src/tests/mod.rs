@@ -20,6 +20,7 @@ mod store;
 mod support;
 mod sync;
 mod terminfo;
+mod typelib;
 mod universal;
 mod zsh;
 
