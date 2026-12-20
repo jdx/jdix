@@ -296,6 +296,9 @@ pub enum Error {
     AssertionFailed,
     Recursion,
     Limit,
+    /// Archive mount or copy-index capacity is exhausted, distinct from the
+    /// evaluator work budget ([Self::Limit]).
+    Capacity,
     /// A `builtins` attribute this evaluator does not implement, by name.
     UnsupportedBuiltin(String),
     /// An error raised while evaluating the binding defined at a source
@@ -370,6 +373,7 @@ impl fmt::Display for Error {
             Self::AssertionFailed => f.write_str("assertion failed"),
             Self::Recursion => f.write_str("infinite recursion"),
             Self::Limit => f.write_str("Nix expression exceeds evaluator limits"),
+            Self::Capacity => f.write_str("Nix archive capacity exceeds evaluator limits"),
             // Nix 2.36's message with `allow-import-from-derivation = false`.
             Self::UnrealizedOutput { drv_path, output } => write!(
                 f,
