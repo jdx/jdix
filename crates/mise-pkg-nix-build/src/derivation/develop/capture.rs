@@ -20,6 +20,9 @@ use std::process::Output;
 pub(super) const CAPTURE: &str = r#"
 # Nothing setup left may write to stderr from here on: traps, tracing and
 # verbose mode only describe how setup ran, never what it left behind.
+# Setup's aliases would replace the script's own commands, such as `exec`
+# or `exit`, from the next command Bash reads on.
+builtin shopt -u expand_aliases
 builtin trap - EXIT DEBUG RETURN ERR
 builtin set +euvx
 # Setup's own exports of the script's names are listed first, so that they
@@ -111,24 +114,35 @@ for mise_dev_name in \
         # undoes it afterwards, and after `command exec` Bash 3.2 never
         # returns from `exit`. Setup's own `exec` function would stand in the
         # way, so it is set aside and put back afterwards, and still
-        # captured.
+        # captured. A read-only one cannot be set aside: then each read
+        # redirects its own stderr to the file instead, which needs a free
+        # descriptor for every read and fails the capture without one.
         if [[ -z $mise_dev_read ]]; then
             mise_dev_value=
+            mise_dev_read=open
             if builtin declare -F exec > /dev/null; then
                 mise_dev_value=$(builtin declare -f exec) || exit 125
                 [[ -n $mise_dev_value ]] || exit 125
-                builtin unset -f exec || exit 125
+                builtin unset -f exec 2> /dev/null || mise_dev_read=each
             fi
-            exec 2>| "$NIX_BUILD_TOP/.mise-dev-read" || exit 125
-            if [[ -n $mise_dev_value ]]; then
-                builtin eval "$mise_dev_value" || exit 125
+            if [[ $mise_dev_read == open ]]; then
+                exec 2>| "$NIX_BUILD_TOP/.mise-dev-read" || exit 125
+                if [[ -n $mise_dev_value ]]; then
+                    builtin eval "$mise_dev_value" || exit 125
+                fi
+            else
+                builtin true >| "$NIX_BUILD_TOP/.mise-dev-read" || exit 125
             fi
-            mise_dev_read=open
         fi
         mise_dev_value=
         mise_dev_attrs=whole
-        { IFS= builtin read -r -d '' mise_dev_value && mise_dev_attrs=nul; builtin true; } \
-            < "${!mise_dev_name}" || exit 125
+        if [[ $mise_dev_read == open ]]; then
+            { IFS= builtin read -r -d '' mise_dev_value && mise_dev_attrs=nul; builtin true; } \
+                < "${!mise_dev_name}" || exit 125
+        else
+            { IFS= builtin read -r -d '' mise_dev_value && mise_dev_attrs=nul; builtin true; } \
+                < "${!mise_dev_name}" 2>> "$NIX_BUILD_TOP/.mise-dev-read" || exit 125
+        fi
         [[ ! -s $NIX_BUILD_TOP/.mise-dev-read ]] || exit 125
         if [[ $mise_dev_attrs == nul ]]; then
             builtin printf 'D%s\0' "$mise_dev_base" || exit 125
@@ -372,7 +386,9 @@ fn split(stdout: &[u8]) -> Result<(Records, String), BuildError> {
 /// and so is a leading compiler flag such as `-I` before an absolute path.
 /// Absolute paths compare both as written and after repeated slashes, `.`
 /// and `..` components are resolved, so `//build/lib`, `/./build` and
-/// `/x/../build` still name `/build`, and so does `/build/../etc`.
+/// `/x/../build` still name `/build`. They also compare with only repeated
+/// slashes and `.` removed, so `/build/../etc` names it too, however it is
+/// spelled, as in `/./build/../etc`.
 fn mentions(value: &str, private: &str) -> bool {
     let lexical = |path: &str| -> String {
         let mut parts = Vec::new();
@@ -392,6 +408,13 @@ fn mentions(value: &str, private: &str) -> bool {
         }
         if out.is_empty() { "/".to_owned() } else { out }
     };
+    let without_dots = |path: &str| -> String {
+        let parts: Vec<&str> = path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        format!("/{}", parts.join("/"))
+    };
     let under = |path: &str| {
         path.strip_prefix(private)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -409,7 +432,11 @@ fn mentions(value: &str, private: &str) -> bool {
                 _ => token,
             }
         })
-        .any(|path| under(&path) || (path.starts_with('/') && under(&lexical(&path))))
+        .any(|path| {
+            under(&path)
+                || (path.starts_with('/')
+                    && (under(&lexical(&path)) || under(&without_dots(&path))))
+        })
 }
 
 #[cfg(test)]
@@ -504,6 +531,7 @@ mod tests {
             "/x/../build/out",
             // Dropped as written even though it resolves elsewhere.
             "/build/../etc",
+            "/./build/../etc",
         ] {
             assert!(mentions(value, "/build"), "{value}");
         }
@@ -601,6 +629,7 @@ mod tests {
                 "-c",
                 "declare -x bare; [[ ${bare+set} ]]",
             ])
+            .env_clear()
             .status()
             .unwrap()
             .success();
@@ -623,6 +652,51 @@ mod tests {
         assert_eq!(env.variables["text"], "text");
         assert!(env.functions.contains("command ()"), "{}", env.functions);
         assert!(env.functions.contains("exec ()"), "{}", env.functions);
+    }
+
+    #[test]
+    fn a_read_only_exec_function_or_an_exec_alias_keeps_reads_checked() {
+        let top = tempfile::tempdir().unwrap();
+        let top_str = top.path().to_str().unwrap();
+        std::fs::write(top.path().join(".attr-0"), "text").unwrap();
+        let read_only = "exec() { builtin exec \"$@\"; }\nreadonly -f exec";
+        let alias = "shopt -s expand_aliases\nalias exec=': '\nalias exit=': '";
+        for prefix in [read_only, alias] {
+            let setup =
+                format!("export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\n{prefix}\n{CAPTURE}");
+            let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+            assert_eq!(env.variables["text"], "text", "{prefix}");
+        }
+        assert!(
+            DevShellEnv::parse(
+                run_capture(
+                    &format!(
+                        "export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\n{read_only}\n{CAPTURE}"
+                    ),
+                    top_str
+                ),
+                None,
+                top_str
+            )
+            .unwrap()
+            .functions
+            .contains("exec ()")
+        );
+        // A read error still fails the capture under either.
+        #[cfg(target_os = "linux")]
+        {
+            let link = top.path().join(".attr-1");
+            std::os::unix::fs::symlink("/proc/self/mem", &link).unwrap();
+            for prefix in [read_only, alias] {
+                let setup = format!(
+                    "export NIX_BUILD_TOP=\"$1\" memPath=\"$1/.attr-1\"\n{prefix}\n{CAPTURE}"
+                );
+                assert!(
+                    DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err(),
+                    "{prefix}"
+                );
+            }
+        }
     }
 
     #[test]
