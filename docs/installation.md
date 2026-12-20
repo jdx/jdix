@@ -5,7 +5,7 @@ description: Install jdix on Linux or macOS via mise, shell installer, Cargo, or
 
 # Installation
 
-`jdix` ships as a single static-friendly binary for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
+`jdix` ships as a single static-friendly binary for Linux (`x86_64`, `aarch64`) and macOS (`arm64`).
 
 ::: info Early development
 `jdix` is pre-1.0 and under active development. The workspace libraries (`jdix-lib` and `jdix-*`) are live on `main` and integrated with `mise`; the standalone `jdix` CLI crate is reserved on crates.io and rolling out in phases.
@@ -68,7 +68,7 @@ If unprivileged user namespaces are restricted by AppArmor or container seccomp 
 
 ### macOS
 
-- **Apple Silicon (`aarch64-darwin`) and Intel (`x86_64-darwin`):** Zero extra dependencies. Sandboxed local builds use macOS's built-in Seatbelt (`sandbox-exec`), and relocated Mach-O binaries are ad-hoc signed in-process without invoking Xcode or `/usr/bin/codesign` on the hot path.
+- **Apple Silicon (`aarch64-darwin`):** Zero extra dependencies. Sandboxed local builds use macOS's built-in Seatbelt (`sandbox-exec`), and relocated Mach-O binaries are ad-hoc signed in-process without invoking Xcode or `/usr/bin/codesign` on the hot path.
 - **Optional `/nix/store` for maximum speed:** Run `jdix store setup` to create a single-user APFS volume at `/nix` (automatically encrypted when FileVault is enabled). See [Rootless & `/nix/store`](/guides/system-store).
 
 ## Optional `nix` shim for `direnv` and scripts
