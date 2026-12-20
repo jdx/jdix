@@ -105,8 +105,10 @@ impl Journal {
                 };
                 let signed = live.is_some() && inventory::has_record(registry, &path)?;
                 if signed {
+                    sync_directory(store)?;
                     super::super::local::forget(registry, &path, &id, None)?;
                 } else if live.is_none() || tree::present(store, DETACHED)? {
+                    sync_directory(store)?;
                     super::super::local::forget(registry, &path, &id, live)?;
                 }
             }
