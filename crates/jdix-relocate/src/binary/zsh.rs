@@ -397,8 +397,8 @@ pub(crate) fn tokenized_reference(
     mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
 ) -> io::Result<bool> {
     const CHUNK: u64 = 1 << 20;
-    // The store directory, the hash and the token after it.
-    const SPAN: usize = STORE.len() + 33;
+    // The store directory, the hash, the Dash token and one name byte.
+    const SPAN: usize = STORE.len() + 34;
     let dir = STORE.trim_end_matches('/').as_bytes();
     let mut buffer = Vec::new();
     let mut at = 0;
@@ -416,6 +416,7 @@ pub(crate) fn tokenized_reference(
                 && tail[0] == b'/'
                 && tail[1..33].iter().all(|b| crate::paths::NIX32.contains(b))
                 && tail[33] == DASH
+                && crate::paths::name_byte(detokenize(tail[34]))
             {
                 return Ok(true);
             }

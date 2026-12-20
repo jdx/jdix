@@ -119,6 +119,7 @@ pub struct PlanOptions<'a> {
     pub(crate) fetches: Option<&'a (dyn PlanFetches + 'a)>,
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
     pub(crate) shallow_git: Option<&'a ShallowGitSources<'a>>,
+    pub(crate) cores: Option<u32>,
 }
 
 impl<'a> PlanOptions<'a> {
@@ -129,7 +130,16 @@ impl<'a> PlanOptions<'a> {
             fetches: None,
             public_go_proxy: None,
             shallow_git: None,
+            cores: None,
         }
+    }
+
+    /// Set `NIX_BUILD_CORES` for builders (`0` = every available CPU, as in
+    /// Nix). Excluded from build identity.
+    #[must_use]
+    pub const fn with_cores(mut self, cores: u32) -> Self {
+        self.cores = Some(cores);
+        self
     }
 
     /// Supply the verified locked flake inputs evaluated for the closure.

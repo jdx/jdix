@@ -72,6 +72,7 @@ impl ClosurePlan {
                 fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
                 public_go_proxy: options.public_go_proxy,
                 sandboxed: !options.without_sandbox,
+                cores: None,
             },
             fetch,
         )
@@ -157,6 +158,7 @@ impl LocalFlake {
                 fixed_nars: &FixedOutputNars::default(),
                 public_go_proxy: options.public_go_proxy,
                 sandboxed: true,
+                cores: options.cores,
             },
             fetch,
         )

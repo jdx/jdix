@@ -2,6 +2,13 @@ use super::{Archive, Archives, Bundle, Error, ErrorKind, Rc, Result, Storage, Tr
 use std::cell::{Cell, OnceCell, RefCell};
 
 impl<'a> Bundle<'a> {
+    #[cfg(test)]
+    pub(crate) fn set_copy_index_for_test(&self, remaining: usize) {
+        if let Some(archive) = &self.archive {
+            archive.copy_index.set(remaining);
+        }
+    }
+
     /// Resolve an issued copy only within its originating input. Identical
     /// root and dependency subtrees must retain separate module caches.
     /// A filtered view and an ordinary copy with the same store path stay
@@ -56,8 +63,17 @@ impl<'a> Bundle<'a> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         let original = archives.tree(tree)?;
         let source = original.storage.source();
+        let budget_exhausted = Cell::new(false);
+        let mut charge = |bytes| {
+            charge(bytes).inspect_err(|err| {
+                if err.kind() == ErrorKind::QuotaExceeded {
+                    budget_exhausted.set(true);
+                }
+            })
+        };
         let invalid = |error: std::io::Error| match error.kind() {
-            ErrorKind::QuotaExceeded => Error::Limit,
+            ErrorKind::QuotaExceeded if budget_exhausted.get() => Error::Limit,
+            ErrorKind::QuotaExceeded => Error::Capacity,
             _ => Error::InvalidSourcePath,
         };
         if path.is_empty() {
@@ -105,6 +121,14 @@ impl<'a> Bundle<'a> {
     ) -> Result<()> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         let original = archives.tree(copy.tree)?;
+        let budget_exhausted = Cell::new(false);
+        let mut charge = |bytes| {
+            charge(bytes).inspect_err(|err| {
+                if err.kind() == ErrorKind::QuotaExceeded {
+                    budget_exhausted.set(true);
+                }
+            })
+        };
         let mut remaining = archives.copy_index.get();
         let result = original.storage.source().filtered_directory_metered(
             &copy.path,
@@ -116,7 +140,8 @@ impl<'a> Bundle<'a> {
         );
         archives.copy_index.set(remaining);
         let invalid = |error: std::io::Error| match error.kind() {
-            ErrorKind::QuotaExceeded => Error::Limit,
+            ErrorKind::QuotaExceeded if budget_exhausted.get() => Error::Limit,
+            ErrorKind::QuotaExceeded => Error::Capacity,
             _ => Error::InvalidSourcePath,
         };
         let Some(directory) = result.map_err(invalid)? else {
@@ -156,7 +181,7 @@ impl<'a> Archives<'a> {
         let index = self.trees.partition_point(|slot| slot.get().is_some());
         self.trees
             .get(index)
-            .ok_or(Error::Limit)?
+            .ok_or(Error::Capacity)?
             .set(Archive {
                 source,
                 storage,
@@ -165,7 +190,7 @@ impl<'a> Archives<'a> {
                 filtered,
                 paths: RefCell::default(),
             })
-            .map_err(|_| Error::Limit)
+            .map_err(|_| Error::Capacity)
     }
 }
 #[test]
@@ -184,8 +209,15 @@ fn copied_directories_verify_identity_and_refuse_an_exhausted_shared_index() {
         Err(Error::InvalidSourcePath)
     );
     bundle.archive.as_ref().unwrap().copy_index.set(1);
-    assert_eq!(register(&path), Err(Error::Limit));
+    assert_eq!(register(&path), Err(Error::Capacity));
     assert!(bundle.archive_tree(&path).is_none());
+    let mut charged = 0;
+    let err = bundle.register_directory_copy(TreeId(0), "sub", "sub", &path, |_| {
+        charged += 1;
+        Err(ErrorKind::QuotaExceeded.into())
+    });
+    assert_eq!(err, Err(Error::Limit));
+    assert!(charged > 0);
 }
 
 #[test]

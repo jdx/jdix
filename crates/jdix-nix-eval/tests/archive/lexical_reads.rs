@@ -377,3 +377,34 @@ fn a_trailing_slash_names_the_path_itself() {
         r#"["sub",{"n":"regular"},"subn",{"n":"regular"},{"n":"regular"},"proof\n",true]"#
     );
 }
+
+// Stock Nix 2.36.0. A set whose `outPath` is a relative path literal starts
+// `+` concatenation with that path (as in flake-compat.nix:232's
+// `import (sourceInfo + (if subdir != "" then "/" else "") + subdir + "/flake.nix")`).
+#[test]
+fn a_set_with_a_path_outpath_keeps_its_origin_when_concatenated() {
+    let values = r#"value = builtins.toJSON [
+          (import ({ outPath = ./.; } + "" + "" + "/plain.nix"))
+          (import ({ outPath = ./.; } + "/" + "ok" + "/default.nix"))
+          (builtins.readFile ({ outPath = ./sub; } + "/n"))
+          (builtins.getContext ({ outPath = ./.; } + "/plain.nix"))
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(env["value"], r#"[42,42,"proof\n",{}]"#);
+    for bad in [
+        r#"import ({ outPath = ./.; } + "/../plain.nix")"#,
+        r#"import ({ outPath = ./.; } + "/outside")"#,
+        r#"import ({ outPath = "/nix/store/00000000000000000000000000000000-source"; } + "/plain.nix")"#,
+    ] {
+        let broken = flake.replace(
+            r#"(import ({ outPath = ./.; } + "" + "" + "/plain.nix"))"#,
+            &format!("({bad})"),
+        );
+        assert!(evaluate(&broken).is_err(), "{bad}");
+    }
+}

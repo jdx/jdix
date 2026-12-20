@@ -205,6 +205,9 @@ builtin set +euvx
 "#,
     list_exports!(pass_as_file),
     r#"
+builtin printf 'N' || exit 125
+builtin declare -F || exit 125
+builtin printf '\0' || exit 125
 builtin printf 'F' || exit 125
 builtin declare -f || exit 125
 builtin printf '\0' || exit 125
@@ -279,6 +282,9 @@ const NO_CERT_FILE: &str = "/no-cert-file.crt";
 pub struct DevShellEnv {
     pub variables: BTreeMap<String, String>,
     pub functions: String,
+    /// Names of the captured functions as reported by Bash (`declare -F`),
+    /// rather than scanned from [Self::functions].
+    pub function_names: Vec<String>,
     pub hook: Option<String>,
     /// Variables left out because they name the sandbox's private build
     /// directory or are setup's control variables. Callers may report them.
@@ -342,11 +348,14 @@ impl DevShellEnv {
     }
 
     /// Parse the output of [CAPTURE]. `private` is the sandbox's build
-    /// directory as the shell saw it: a value naming it is dropped.
-    pub(super) fn parse(
+    /// directory as the shell saw it: a value naming it is dropped. Every
+    /// name in `outputs` is dropped regardless of its value, so setup cannot
+    /// reassign a declared non-`out` output variable into the host capture.
+    pub(super) fn parse<'a>(
         output: Output,
         hook: Option<&str>,
         private: &str,
+        outputs: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, BuildError> {
         if !output.status.success() {
             // Setup's output is the user's own project; keep only its end.
@@ -362,7 +371,8 @@ impl DevShellEnv {
                 tail.trim_end()
             )));
         }
-        let (records, functions) = split(&output.stdout)?;
+        let output_names: Vec<&str> = outputs.into_iter().collect();
+        let (records, function_names, functions) = split(&output.stdout)?;
         let mut variables = BTreeMap::new();
         let mut dropped = Vec::new();
         for (name, value) in records {
@@ -374,6 +384,7 @@ impl DevShellEnv {
                 continue;
             };
             let sandbox_only = SANDBOX_ONLY.contains(&name.as_str())
+                || output_names.contains(&name.as_str())
                 || name.starts_with(RESERVED)
                 || (matches!(name.as_str(), "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE")
                     && value == NO_CERT_FILE)
@@ -389,6 +400,7 @@ impl DevShellEnv {
         Ok(Self {
             variables,
             functions,
+            function_names,
             hook: hook.map(str::to_owned),
             dropped,
         })
@@ -400,11 +412,38 @@ impl DevShellEnv {
 /// program with, whatever its encoding.
 type Record = (String, Option<String>);
 
-fn split(stdout: &[u8]) -> Result<(Vec<Record>, String), BuildError> {
-    match records(stdout)? {
-        (records, Some(functions)) => Ok((records, functions)),
-        (_, None) => Err(malformed()),
+fn split(stdout: &[u8]) -> Result<(Vec<Record>, Vec<String>, String), BuildError> {
+    let (raw, rest) = take_exports(stdout)?;
+    let tail = rest.strip_prefix(b"N").ok_or_else(malformed)?;
+    let sep = tail.iter().position(|&b| b == 0).ok_or_else(malformed)?;
+    let names = &tail[..sep];
+    let rest = &tail[sep + 1..];
+    let tail = rest.strip_prefix(b"F").ok_or_else(malformed)?;
+    let functions = tail.strip_suffix(b"\0").ok_or_else(malformed)?;
+    if functions.contains(&0) {
+        return Err(malformed());
     }
+    let records = decode_records(raw)?;
+    let function_names = parse_function_names(&text(names)?)?;
+    Ok((records, function_names, text(functions)?))
+}
+
+fn parse_function_names(output: &str) -> Result<Vec<String>, BuildError> {
+    let mut names = Vec::new();
+    for line in output.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        // Each line is `declare -f<attributes> <name>`.
+        let name = line
+            .strip_prefix("declare -")
+            .and_then(|rest| rest.split_once(' '))
+            .map(|(_, name)| name)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(malformed)?;
+        names.push(name.to_owned());
+    }
+    Ok(names)
 }
 
 fn malformed() -> BuildError {
@@ -416,32 +455,39 @@ fn text(bytes: &[u8]) -> Result<String, BuildError> {
         .map_err(|_| BuildError::Unsupported("non-UTF-8 development shell environment".into()))
 }
 
-/// Exported variables in order, and the functions if the stream has them.
-/// A variable has no value when no variable could carry it (see [Record]).
-pub(super) type Records = (Vec<Record>, Option<String>);
-
-/// Parse `E` and `D` records up to the end, or up to an `F` and its
-/// NUL-terminated functions.
-pub(super) fn records(stdout: &[u8]) -> Result<Records, BuildError> {
-    let (raw, functions) = raw_records(stdout)?;
-    let records = raw
-        .into_iter()
+fn decode_records(raw: Vec<(&[u8], Option<&[u8]>)>) -> Result<Vec<Record>, BuildError> {
+    raw.into_iter()
         .map(|(name, value)| {
             // Checked before decoding, so an entry too long to launch with
             // is dropped whatever its encoding.
             let value = value.filter(|value| !too_long(name, value));
             Ok((text(name)?, value.map(text).transpose()?))
         })
-        .collect::<Result<_, BuildError>>()?;
-    Ok((records, functions.map(text).transpose()?))
+        .collect()
 }
 
-/// [records] as bytes, for a listing whose values need not be UTF-8.
-pub(super) type RawRecords<'a> = (Vec<(&'a [u8], Option<&'a [u8]>)>, Option<&'a [u8]>);
+/// [raw_records] as bytes, for a listing whose values need not be UTF-8.
+pub(super) type RawExport<'a> = (&'a [u8], Option<&'a [u8]>);
+pub(super) type RawRecords<'a> = (Vec<RawExport<'a>>, Option<&'a [u8]>);
 
 /// Split a listing into its records and the functions, if any, without
 /// decoding them.
 pub(super) fn raw_records(stdout: &[u8]) -> Result<RawRecords<'_>, BuildError> {
+    let (records, rest) = take_exports(stdout)?;
+    match rest.split_first() {
+        Some((b'F', tail)) => {
+            let functions = tail.strip_suffix(b"\0").ok_or_else(malformed)?;
+            if functions.contains(&0) {
+                return Err(malformed());
+            }
+            Ok((records, Some(functions)))
+        }
+        None => Ok((records, None)),
+        _ => Err(malformed()),
+    }
+}
+
+fn take_exports(stdout: &[u8]) -> Result<(Vec<RawExport<'_>>, &[u8]), BuildError> {
     let mut records = Vec::new();
     let mut rest = stdout;
     loop {
@@ -459,15 +505,7 @@ pub(super) fn raw_records(stdout: &[u8]) -> Result<RawRecords<'_>, BuildError> {
                 rest = fields.next().ok_or_else(malformed)?;
                 records.push((name, None));
             }
-            Some((b'F', tail)) => {
-                let functions = tail.strip_suffix(b"\0").ok_or_else(malformed)?;
-                if functions.contains(&0) {
-                    return Err(malformed());
-                }
-                return Ok((records, Some(functions)));
-            }
-            None => return Ok((records, None)),
-            _ => return Err(malformed()),
+            _ => return Ok((records, rest)),
         }
     }
 }
@@ -550,8 +588,8 @@ mod tests {
         let entry = |value_len: usize, byte: u8| {
             let mut out = b"EBIG\0".to_vec();
             out.resize(out.len() + value_len, byte);
-            out.extend_from_slice(b"\0F\0");
-            DevShellEnv::parse(output(&out), None, "/build")
+            out.extend_from_slice(b"\0N\0F\0");
+            DevShellEnv::parse(output(&out), None, "/build", [])
         };
         // `BIG=` plus the value plus the NUL, at the limit and one past it.
         let env = entry(LINUX - 5, b'x').unwrap();
@@ -582,8 +620,9 @@ mod tests {
             ELEAK\0-I/build/include\0\
             EMULTI\0line one\nline two=x\0\
             EEMPTY\0\0\
+            Ndeclare -f genphase\n\0\
             Fgenphase () \n{ \n    echo hi\n}\n\0";
-        let env = DevShellEnv::parse(output(stdout), Some("echo hook"), "/build").unwrap();
+        let env = DevShellEnv::parse(output(stdout), Some("echo hook"), "/build", []).unwrap();
         assert_eq!(
             env.variables.keys().collect::<Vec<_>>(),
             [
@@ -598,11 +637,26 @@ mod tests {
         assert_eq!(env.variables["EMPTY"], "");
         assert_eq!(env.dropped, ["HOME", "out", "SSL_CERT_FILE", "LEAK"]);
         assert!(env.functions.starts_with("genphase ()"));
+        assert_eq!(env.function_names, ["genphase"]);
         assert_eq!(env.hook.as_deref(), Some("echo hook"));
-        let again = DevShellEnv::parse(output(stdout), Some("echo hook"), "/build").unwrap();
+        let again = DevShellEnv::parse(output(stdout), Some("echo hook"), "/build", []).unwrap();
         assert_eq!(env.digest(), again.digest());
-        let other = DevShellEnv::parse(output(stdout), None, "/build").unwrap();
+        let other = DevShellEnv::parse(output(stdout), None, "/build", []).unwrap();
         assert_ne!(env.digest(), other.digest());
+    }
+
+    #[test]
+    fn drops_declared_non_out_outputs_even_when_reassigned() {
+        let stdout = b"Edev\0/safe/reassigned/dev\0\
+            Ebin\0/usr/local/bin\0\
+            Edoc\0/safe/doc\0\
+            EKEEP\0value\0\
+            N\0\
+            F\0";
+        let env =
+            DevShellEnv::parse(output(stdout), None, "/build", ["out", "dev", "bin"]).unwrap();
+        assert_eq!(env.variables.keys().collect::<Vec<_>>(), ["KEEP", "doc"]);
+        assert_eq!(env.dropped, ["dev", "bin"]);
     }
 
     #[test]
@@ -663,7 +717,7 @@ mod tests {
              local=unexported\n{CAPTURE}"
         );
         let output = run_capture(&setup, top_str);
-        let env = DevShellEnv::parse(output, None, top_str).unwrap();
+        let env = DevShellEnv::parse(output, None, top_str, []).unwrap();
         assert_eq!(env.variables["text"], "a b\nc\n");
         assert_eq!(env.variables["kept"], "own");
         assert_eq!(env.variables["PLAIN"], "1");
@@ -679,7 +733,7 @@ mod tests {
             "export NIX_BUILD_TOP=\"$1\" binPath=\"$1/.attr-3\" textPath=\"$1/.attr-0\"\n\
              printf 'x\\0' >> \"$textPath\"\nexport PLAIN=1\n{CAPTURE}"
         );
-        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
         assert_eq!(env.variables["PLAIN"], "1");
         for name in ["bin", "text", "binPath", "textPath"] {
             assert!(env.dropped.contains(&name.to_owned()), "{name}: {env:?}");
@@ -707,7 +761,7 @@ mod tests {
                  export target=t\n    declare -n ref=target\nfi\n{CAPTURE}"
         );
         let output = run_capture(&setup, top_str);
-        let env = DevShellEnv::parse(output, None, top_str).unwrap();
+        let env = DevShellEnv::parse(output, None, top_str, []).unwrap();
         assert_eq!(env.variables["a"], "one");
         assert_eq!(env.variables["b"], "two");
         assert_eq!(env.variables["arr"], "three");
@@ -739,7 +793,7 @@ mod tests {
              trap 'echo debug >&2' DEBUG\nset -v\n{CAPTURE}"
         );
         let output = run_capture(&setup, top_str);
-        let env = DevShellEnv::parse(output, None, top_str).unwrap();
+        let env = DevShellEnv::parse(output, None, top_str, []).unwrap();
         assert_eq!(env.variables["text"], "text");
         assert!(env.functions.contains("command ()"), "{}", env.functions);
         assert!(env.functions.contains("exec ()"), "{}", env.functions);
@@ -760,7 +814,7 @@ mod tests {
         for prefix in [read_only, alias, trap] {
             let setup =
                 format!("export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\n{prefix}\n{CAPTURE}");
-            let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+            let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
             assert_eq!(env.variables["text"], "text", "{prefix}");
         }
         assert!(
@@ -772,7 +826,8 @@ mod tests {
                     top_str
                 ),
                 None,
-                top_str
+                top_str,
+                []
             )
             .unwrap()
             .functions
@@ -788,7 +843,7 @@ mod tests {
                     "export NIX_BUILD_TOP=\"$1\" memPath=\"$1/.attr-1\"\n{prefix}\n{CAPTURE}"
                 );
                 assert!(
-                    DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err(),
+                    DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).is_err(),
                     "{prefix}"
                 );
             }
@@ -800,8 +855,8 @@ mod tests {
         // The read-error file is opened only for a `passAsFile` read, so a
         // build directory setup left unwritable costs nothing else.
         let setup = format!("export NIX_BUILD_TOP=/nonexistent-build-top PLAIN=value\n{CAPTURE}");
-        let env =
-            DevShellEnv::parse(run_capture(&setup, "/"), None, "/nonexistent-build-top").unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, "/"), None, "/nonexistent-build-top", [])
+            .unwrap();
         assert_eq!(env.variables["PLAIN"], "value");
     }
 
@@ -825,18 +880,18 @@ mod tests {
              if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403)); then \
              declare -nx mise_dev_value=PLAIN; fi\nset -x\n{CAPTURE}"
         );
-        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
         assert_eq!(env.variables["PLAIN"], "original");
         assert_eq!(env.variables["text"], "text");
         // Setup's own declarations of the script's names are cleared, not
         // only namerefs: an integer `mise_dev_attrs` would hide every
         // variable's attributes.
         let setup = format!("export X=one\ndeclare -ix mise_dev_attrs=1\n{CAPTURE}");
-        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
         assert_eq!(env.variables["X"], "one");
         // A nameref is not an exported variable of its own.
         let setup = format!("export X=one\ndeclare -n R=X 2>/dev/null\n{CAPTURE}");
-        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
         assert_eq!(env.variables["X"], "one");
         assert!(!env.variables.contains_key("R"), "{env:?}");
     }
@@ -851,27 +906,27 @@ mod tests {
             "declare -rx mise_dev_value=theirs",
         ] {
             let setup = format!("export PLAIN=1\n{prefix}\n{CAPTURE}");
-            let error = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str)
+            let error = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, [])
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("read-only"), "{prefix}: {error}");
         }
         // A read-only reserved variable when no descriptor is left either.
         let setup = format!("export PLAIN=1\nreadonly mise_dev_name=x\nulimit -n 3\n{CAPTURE}");
-        assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err());
+        assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).is_err());
         // A passAsFile file that opens but cannot be read.
         #[cfg(target_os = "linux")]
         {
             let link = top.path().join(".attr-1");
             std::os::unix::fs::symlink("/proc/self/mem", &link).unwrap();
             let setup = format!("export NIX_BUILD_TOP=\"$1\" memPath=\"$1/.attr-1\"\n{CAPTURE}");
-            assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err());
+            assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).is_err());
         }
         // A passAsFile file that cannot be opened: no descriptor is left.
         std::fs::write(top.path().join(".attr-0"), "text").unwrap();
         let setup =
             format!("export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\nulimit -n 3\n{CAPTURE}");
-        assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err());
+        assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).is_err());
     }
 
     #[test]
@@ -889,6 +944,7 @@ mod tests {
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect(),
             functions: "genericBuild () { :; }".into(),
+            function_names: vec!["genericBuild".into()],
             hook: None,
             dropped: vec![],
         };
@@ -918,14 +974,20 @@ mod tests {
             b"X\0",
             b"Ffunctions",
             b"Fa\0b\0",
+            b"F\0",
+            b"Ndeclare -f a\n\0",
+            b"Nnot-a-declare-line\n\0F\0",
+            b"Ndeclare -f \n\0F\0",
+            b"Ndeclare -f a\n\0Ffunctions",
+            b"Ndeclare -f a\n\0Fa\0b\0",
         ] {
             assert!(
-                DevShellEnv::parse(output(stdout), None, "/build").is_err(),
+                DevShellEnv::parse(output(stdout), None, "/build", []).is_err(),
                 "{stdout:?}"
             );
         }
         assert!(matches!(
-            DevShellEnv::parse(output(b"Ebad\0\xff\0F\0"), None, "/build"),
+            DevShellEnv::parse(output(b"Ebad\0\xff\0N\0F\0"), None, "/build", []),
             Err(BuildError::Unsupported(_))
         ));
         let failed = Output {
@@ -933,7 +995,7 @@ mod tests {
             stdout: Vec::new(),
             stderr: b"setup: missing input\n".to_vec(),
         };
-        let message = DevShellEnv::parse(failed, None, "/build")
+        let message = DevShellEnv::parse(failed, None, "/build", [])
             .unwrap_err()
             .to_string();
         assert!(message.contains("setup: missing input"), "{message}");
@@ -963,12 +1025,40 @@ mod tests {
              if (( BASH_VERSINFO[0] >= 4 )); then declare -A uninit_assoc; fi\n\
              {CAPTURE}"
         );
-        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, ["out"]).unwrap();
         assert_eq!(
             env.variables,
             BTreeMap::from([("KEPT".into(), "value".into())])
         );
         assert!(env.dropped.contains(&"NIX_ATTRS_SH_FILE".to_owned()));
         assert!(env.dropped.contains(&"NIX_ATTRS_JSON_FILE".to_owned()));
+    }
+
+    #[test]
+    fn capture_reports_function_names_from_bash_not_heredoc_text() {
+        let top = tempfile::tempdir().unwrap();
+        let top_str = top.path().to_str().unwrap();
+        let setup = format!(
+            "export NIX_BUILD_TOP=\"$1\"\n\
+             real_fn() {{\n\
+                 cat <<'EOF'\n\
+fake () \n\
+function also_fake () \n\
+EOF\n\
+             }}\n\
+             {CAPTURE}"
+        );
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
+        assert_eq!(env.function_names, ["real_fn"]);
+        assert!(env.functions.contains("fake () "), "{}", env.functions);
+    }
+
+    #[test]
+    fn parse_function_names_handles_attributes_and_reserved_words() {
+        assert_eq!(
+            parse_function_names("declare -f if\ndeclare -fx do\ndeclare -ftx greet\n").unwrap(),
+            ["if", "do", "greet"]
+        );
+        assert!(parse_function_names("").unwrap().is_empty());
     }
 }

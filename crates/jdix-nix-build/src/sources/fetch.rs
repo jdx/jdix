@@ -14,6 +14,9 @@ const MAX_ENTRIES: usize = 400_000;
 // Cache files kept open for on-demand reads. Further inputs are read into
 // memory, so a large lock cannot exhaust the process's descriptors.
 const MAX_FILES: usize = 64;
+// Free descriptors kept before starting a transport call that cannot be
+// blindly retried.
+const TRANSPORT_HEADROOM: usize = 16;
 
 // At most a quarter of the soft descriptor limit, so later cache opens,
 // evaluation and builds keep room even under a low limit.
@@ -297,18 +300,21 @@ impl FetchedSources {
                         last_modified,
                         rev_count,
                         ..
-                    } => git::download(
-                        &mut send,
-                        &git::Pin {
-                            url,
-                            rev,
-                            last_modified: *last_modified,
-                            rev_count: *rev_count,
-                        },
-                        nar_hash,
-                        limits,
-                        shared[0],
-                    )?,
+                    } => {
+                        make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
+                        git::download(
+                            &mut send,
+                            &git::Pin {
+                                url,
+                                rev,
+                                last_modified: *last_modified,
+                                rev_count: *rev_count,
+                            },
+                            nar_hash,
+                            limits,
+                            shared[0],
+                        )?
+                    }
                     _ => {
                         let url = url.ok_or_else(|| {
                             BuildError::Unsupported(format!(
@@ -316,6 +322,7 @@ impl FetchedSources {
                                 shared[0]
                             ))
                         })?;
+                        make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
                         download(&mut send, &url, nar_hash, limits, shared[0], file)?
                     }
                 };
@@ -444,6 +451,57 @@ impl FetchedSources {
     }
 }
 
+// Read one retained archive into memory and close its file.
+fn release_one(nars: &mut [PinnedArchive]) -> Result<bool, BuildError> {
+    let Some(archive) = nars.iter_mut().rev().find(|nar| !nar.is_resident()) else {
+        return Ok(false);
+    };
+    // The same verified bytes, checked again against the pin.
+    let limits = TarballLimits {
+        nar_bytes: archive.nar_size(),
+        entries: archive.entries(),
+    };
+    let nar = archive.nar()?.into_owned();
+    *archive = limits.verify_nar(nar, &archive.nar_hash())?;
+    Ok(true)
+}
+
+// Remaining descriptors under the soft RLIMIT_NOFILE, when readable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn descriptor_headroom() -> Option<usize> {
+    let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile).current?;
+    let soft = usize::try_from(soft).ok()?;
+    let open = match std::fs::read_dir("/dev/fd") {
+        Ok(entries) => entries.count().saturating_sub(1),
+        Err(err) if cache::exhausted(&err) => return Some(0),
+        Err(_) => return None,
+    };
+    Some(soft.saturating_sub(open))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn descriptor_headroom() -> Option<usize> {
+    None
+}
+
+// Before a transport call that cannot be blindly retried, release retained
+// cache files while fewer than `needed` descriptors remain free.
+fn make_room(
+    nars: &mut [PinnedArchive],
+    files: &mut usize,
+    needed: usize,
+) -> Result<(), BuildError> {
+    while nars.iter().any(|nar| !nar.is_resident())
+        && descriptor_headroom().is_some_and(|free| free < needed)
+    {
+        *files = 0;
+        if !release_one(nars)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 // Run a cache operation. While it fails for lack of descriptors, read a
 // retained archive into memory, close its file and stop retaining more.
 fn with_room<T>(
@@ -455,16 +513,9 @@ fn with_room<T>(
         match op(*files) {
             Err(err) if cache::exhausted(&err) => {
                 *files = 0;
-                let Some(archive) = nars.iter_mut().rev().find(|nar| !nar.is_resident()) else {
+                if !release_one(nars)? {
                     return Err(err.into());
-                };
-                // The same verified bytes, checked again against the pin.
-                let limits = TarballLimits {
-                    nar_bytes: archive.nar_size(),
-                    entries: archive.entries(),
-                };
-                let nar = archive.nar()?.into_owned();
-                *archive = limits.verify_nar(nar, &archive.nar_hash())?;
+                }
             }
             result => return Ok(result?),
         }

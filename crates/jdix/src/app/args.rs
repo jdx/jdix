@@ -21,8 +21,7 @@ pub struct Globals {
     /// `--override-input input ref`, in order.
     pub overrides: Vec<(String, String)>,
     pub keep_going: bool,
-    /// `--cores`, or `--option cores`. Builders see `NIX_BUILD_CORES=1`
-    /// whatever it says, so only a warning uses it.
+    /// `--cores`, or `--option cores`. `0` means every available CPU, as in Nix.
     pub cores: Option<u32>,
     pub help: bool,
     pub version: bool,
