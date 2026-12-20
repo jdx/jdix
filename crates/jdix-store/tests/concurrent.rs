@@ -1,0 +1,349 @@
+use ed25519_dalek::{Signer, SigningKey};
+use jdix_store::{Client, DEFAULT_CONCURRENCY, Error, SharedCacheSource};
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const JQ_ROOT: &str = "/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin";
+const FIXTURES: &str = "tests/cache";
+const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+
+struct SignedFixture {
+    client: Client,
+    root: String,
+    narinfos: HashMap<String, String>,
+    order: Vec<String>,
+}
+
+fn synthetic_hash(index: usize) -> String {
+    let mut out = [b'0'; 32];
+    let mut n = index;
+    for slot in out.iter_mut().rev() {
+        *slot = NIX32[n % NIX32.len()];
+        n /= NIX32.len();
+        if n == 0 {
+            break;
+        }
+    }
+    String::from_utf8(out.to_vec()).expect("valid ascii")
+}
+
+fn make_signed_narinfo(
+    key: &SigningKey,
+    key_name: &str,
+    store_path: &str,
+    refs: &[String],
+    nar_size: u64,
+) -> String {
+    let nar_hash = "sha256:0000000000000000000000000000000000000000000000000000";
+    let file_hash = "sha256:1111111111111111111111111111111111111111111111111111";
+    let refs_base: Vec<&str> = refs
+        .iter()
+        .map(|p| p.strip_prefix("/nix/store/").expect("store path"))
+        .collect();
+    let fingerprint = format!("1;{store_path};{nar_hash};{nar_size};{}", refs.join(","));
+    let sig = key.sign(fingerprint.as_bytes());
+    let sig_b64 = encode_base64(&sig.to_bytes());
+    let file_hash_raw = "1111111111111111111111111111111111111111111111111111";
+    let mut text = format!(
+        "StorePath: {store_path}\n\
+         URL: nar/{file_hash_raw}.nar.zst\n\
+         Compression: zstd\n\
+         FileHash: {file_hash}\n\
+         FileSize: 100\n\
+         NarHash: {nar_hash}\n\
+         NarSize: {nar_size}\n"
+    );
+    if !refs_base.is_empty() {
+        text.push_str(&format!("References: {}\n", refs_base.join(" ")));
+    }
+    text.push_str(&format!("Sig: {key_name}:{sig_b64}\n"));
+    text
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn build_synthetic_fixture(count: usize, seed: u8, key_name: &str) -> SignedFixture {
+    assert!(count >= 1);
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    let pub_b64 = encode_base64(key.verifying_key().as_bytes());
+    let client = Client::new(&format!("{key_name}:{pub_b64}")).expect("valid client key");
+    let paths: Vec<String> = (0..count)
+        .map(|i| format!("/nix/store/{}-pkg-{i}", synthetic_hash(i + 1)))
+        .collect();
+    let mut narinfos = HashMap::new();
+    for (i, path) in paths.iter().enumerate() {
+        let refs: Vec<String> = if i == 0 {
+            // Root directly depends on all remaining packages so the frontier is wide.
+            paths[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let hash = &path["/nix/store/".len().."/nix/store/".len() + 32];
+        narinfos.insert(
+            format!("{hash}.narinfo"),
+            make_signed_narinfo(&key, key_name, path, &refs, 1024 + i as u64),
+        );
+    }
+    SignedFixture {
+        client,
+        root: paths[0].clone(),
+        narinfos,
+        order: paths,
+    }
+}
+
+#[test]
+fn concurrent_resolve_matches_sequential_on_jq_fixture() {
+    let client = Client::default();
+    let sequential = client
+        .resolve(JQ_ROOT, |key| fs::File::open(Path::new(FIXTURES).join(key)))
+        .unwrap();
+    let concurrent = client
+        .resolve_concurrent(JQ_ROOT, DEFAULT_CONCURRENCY, |key| {
+            fs::File::open(Path::new(FIXTURES).join(key))
+        })
+        .unwrap();
+    assert_eq!(concurrent, sequential);
+}
+
+#[test]
+fn concurrent_resolve_bounds_in_flight_and_preserves_bfs_order() {
+    let fixture = Arc::new(build_synthetic_fixture(40, 7, "test-cache-1"));
+    let max_in_flight = 8;
+    let in_flight = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+
+    let sequential = fixture
+        .client
+        .resolve(&fixture.root, |key| {
+            fixture
+                .narinfos
+                .get(key)
+                .map(|t| io::Cursor::new(t.clone()))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap();
+
+    let concurrent = fixture
+        .client
+        .resolve_concurrent(&fixture.root, max_in_flight, |key| {
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(5));
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            fixture
+                .narinfos
+                .get(key)
+                .map(|t| io::Cursor::new(t.clone()))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap();
+
+    assert_eq!(concurrent, sequential);
+    assert_eq!(concurrent.len(), 40);
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert!(
+        observed_peak > 1 && observed_peak <= max_in_flight,
+        "expected 1 < peak <= {max_in_flight}, got {observed_peak}"
+    );
+}
+
+#[test]
+fn concurrent_resolve_clamps_zero_and_huge_concurrency() {
+    let fixture = build_synthetic_fixture(6, 9, "test-cache-1");
+    let fetch = |key: &str| {
+        fixture
+            .narinfos
+            .get(key)
+            .map(|t| io::Cursor::new(t.clone()))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    };
+    let expected = fixture.client.resolve(&fixture.root, fetch).unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .resolve_concurrent(&fixture.root, 0, fetch)
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        fixture
+            .client
+            .resolve_concurrent(&fixture.root, usize::MAX, fetch)
+            .unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn concurrent_resolve_reports_first_bfs_error_deterministically() {
+    let mut fixture = build_synthetic_fixture(16, 11, "test-cache-1");
+    // Corrupt an earlier BFS entry (index 2) and remove a later one (index 10).
+    let bad_path = &fixture.order[2];
+    let bad_hash = &bad_path["/nix/store/".len().."/nix/store/".len() + 32];
+    let bad_key = format!("{bad_hash}.narinfo");
+    let corrupted = fixture
+        .narinfos
+        .get(&bad_key)
+        .unwrap()
+        .replace("NarSize: 1026", "NarSize: 9999");
+    fixture.narinfos.insert(bad_key, corrupted);
+
+    let miss_path = &fixture.order[10];
+    let miss_hash = &miss_path["/nix/store/".len().."/nix/store/".len() + 32];
+    fixture.narinfos.remove(&format!("{miss_hash}.narinfo"));
+
+    let err = fixture
+        .client
+        .resolve_concurrent(&fixture.root, 8, |key| {
+            // Delay the earlier error so the later missing key finishes first.
+            if key == format!("{bad_hash}.narinfo") {
+                thread::sleep(Duration::from_millis(20));
+            }
+            fixture
+                .narinfos
+                .get(key)
+                .map(|t| io::Cursor::new(t.clone()))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+
+    match err {
+        Error::Metadata { path, reason } => {
+            assert_eq!(path, *bad_path);
+            assert!(reason.contains("signature"));
+        }
+        other => panic!("expected Metadata error for earlier BFS path, got {other:?}"),
+    }
+}
+
+#[test]
+fn concurrent_resolve_from_caches_honors_precedence_and_fail_closed() {
+    let primary = build_synthetic_fixture(10, 21, "primary-1");
+    let secondary = build_synthetic_fixture(10, 22, "secondary-1");
+    let override_path = &primary.order[3];
+    let override_key = format!(
+        "{}.narinfo",
+        &override_path["/nix/store/".len().."/nix/store/".len() + 32]
+    );
+
+    let fetch_primary = |key: &str| {
+        if key == override_key {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        primary
+            .narinfos
+            .get(key)
+            .map(|t| io::Cursor::new(t.clone()))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    };
+    let fetch_secondary = |key: &str| {
+        secondary
+            .narinfos
+            .get(key)
+            .map(|t| io::Cursor::new(t.clone()))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    };
+
+    let sources = [
+        SharedCacheSource::new(&primary.client, &fetch_primary),
+        SharedCacheSource::new(&secondary.client, &fetch_secondary),
+    ];
+    let resolved =
+        Client::resolve_from_caches_concurrent(&primary.root, &sources, DEFAULT_CONCURRENCY)
+            .unwrap();
+    assert_eq!(resolved.len(), 10);
+    for (i, item) in resolved.iter().enumerate() {
+        let expected_cache = usize::from(i == 3);
+        assert_eq!(
+            item.cache_index, expected_cache,
+            "wrong cache for index {i}"
+        );
+    }
+
+    // Non-NotFound error on primary must fail closed without falling back.
+    let fail_primary = |key: &str| {
+        if key == override_key {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "network reset",
+            ));
+        }
+        primary
+            .narinfos
+            .get(key)
+            .map(|t| io::Cursor::new(t.clone()))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    };
+    let sources_fail = [
+        SharedCacheSource::new(&primary.client, &fail_primary),
+        SharedCacheSource::new(&secondary.client, &fetch_secondary),
+    ];
+    let err = Client::resolve_from_caches_concurrent(&primary.root, &sources_fail, 8).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Fetch { source, .. } if source.kind() == io::ErrorKind::ConnectionReset
+    ));
+}
+
+#[test]
+#[ignore = "synthetic RTT benchmark"]
+fn bench_concurrent_resolve_rtt() {
+    let fixture = build_synthetic_fixture(40, 42, "bench-cache-1");
+    for rtt_ms in [20u64, 50u64] {
+        let rtt = Duration::from_millis(rtt_ms);
+        let fetch = |key: &str| {
+            thread::sleep(rtt);
+            fixture
+                .narinfos
+                .get(key)
+                .map(|t| io::Cursor::new(t.clone()))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        };
+        let t0 = Instant::now();
+        let seq = fixture.client.resolve(&fixture.root, fetch).unwrap();
+        let seq_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        for concurrency in [8usize, 16usize] {
+            let t1 = Instant::now();
+            let con = fixture
+                .client
+                .resolve_concurrent(&fixture.root, concurrency, fetch)
+                .unwrap();
+            let con_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(con, seq);
+            println!(
+                "BENCH n=40 rtt={rtt_ms}ms concurrency={concurrency} seq={seq_ms:.1}ms con={con_ms:.1}ms speedup={:.2}x",
+                seq_ms / con_ms
+            );
+        }
+    }
+}

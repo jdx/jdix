@@ -46,6 +46,8 @@ pub use store::{
 use ed25519_dalek::VerifyingKey;
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // Restrict both binary substitutions and source downloads to 64 MiB windows.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -113,6 +115,24 @@ impl<'a, R> CacheSource<'a, R> {
     }
 }
 
+/// Default upper bound on in-flight cache requests for concurrent resolution.
+pub const DEFAULT_CONCURRENCY: usize = 16;
+const MAX_CONCURRENCY: usize = 64;
+
+/// One thread-safe binary cache transport paired with its independently trusted
+/// signing key. The transport receives relative keys for this cache's origin
+/// and may be invoked concurrently from bounded worker threads.
+pub struct SharedCacheSource<'a, R> {
+    client: &'a Client,
+    fetch: &'a (dyn Fn(&str) -> io::Result<R> + Sync),
+}
+
+impl<'a, R> SharedCacheSource<'a, R> {
+    pub fn new(client: &'a Client, fetch: &'a (dyn Fn(&str) -> io::Result<R> + Sync)) -> Self {
+        Self { client, fetch }
+    }
+}
+
 /// A verified narinfo and the index of its source in the caller's cache list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedObject {
@@ -170,15 +190,56 @@ impl Client {
     ) -> Result<Vec<CachedObject>, Error> {
         require_root(root, resolve_caches(&[root], caches)?)
     }
+
+    /// Like [Self::resolve], but fetches and verifies reachable narinfos
+    /// concurrently level by level with up to `max_in_flight` in-flight
+    /// requests (clamped to `1..=64`).
+    ///
+    /// Output order, signature verification, closure limits, and fail-closed
+    /// error handling match [Self::resolve].
+    pub fn resolve_concurrent<R: Read>(
+        &self,
+        root: &str,
+        max_in_flight: usize,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<Vec<Object>, Error> {
+        let caches = [SharedCacheSource::new(self, &fetch)];
+        Ok(require_root(
+            root,
+            resolve_caches_concurrent(&[root], &caches, max_in_flight)?,
+        )?
+        .into_iter()
+        .map(|record| record.object)
+        .collect())
+    }
+
+    /// Like [Self::resolve_from_caches], but fetches and verifies reachable
+    /// narinfos concurrently level by level with up to `max_in_flight`
+    /// in-flight requests (clamped to `1..=64`).
+    ///
+    /// Per-path cache lookup precedence, output order, signature verification,
+    /// closure limits, and fail-closed error handling match
+    /// [Self::resolve_from_caches].
+    pub fn resolve_from_caches_concurrent<R: Read>(
+        root: &str,
+        caches: &[SharedCacheSource<'_, R>],
+        max_in_flight: usize,
+    ) -> Result<Vec<CachedObject>, Error> {
+        require_root(
+            root,
+            resolve_caches_concurrent(&[root], caches, max_in_flight)?,
+        )
+    }
 }
 
 const MAX_INFO: u64 = 64 * 1024;
+const MAX_PATHS: usize = 4096;
+const MAX_METADATA_SIZE: usize = 16 << 20;
 
 fn resolve_caches<R: Read>(
     roots: &[&str],
     caches: &mut [CacheSource<'_, R>],
 ) -> Result<Option<Vec<CachedObject>>, Error> {
-    const MAX_PATHS: usize = 4096;
     let mut pending = VecDeque::new();
     let mut seen = HashSet::new();
     for &root in roots {
@@ -215,7 +276,7 @@ fn resolve_caches<R: Read>(
             .read_to_string(&mut text)
             .map_err(|source| Error::Fetch { key, source })?;
         metadata_size += text.len();
-        if text.len() as u64 > MAX_INFO || metadata_size > 16 << 20 {
+        if text.len() as u64 > MAX_INFO || metadata_size > MAX_METADATA_SIZE {
             return Err(Error::Limit);
         }
         let object = caches[cache]
@@ -253,6 +314,160 @@ fn open_narinfo<R>(key: &str, caches: &mut [CacheSource<'_, R>]) -> io::Result<O
         }
     }
     Ok(None)
+}
+
+fn open_narinfo_shared<R>(
+    key: &str,
+    caches: &[SharedCacheSource<'_, R>],
+) -> io::Result<Option<(usize, R)>> {
+    for (index, cache) in caches.iter().enumerate() {
+        match (cache.fetch)(key) {
+            Ok(response) => return Ok(Some((index, response))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+type NarinfoOutcome = Result<Option<(CachedObject, usize)>, Error>;
+
+fn fetch_narinfo_shared<R: Read>(
+    path: &str,
+    caches: &[SharedCacheSource<'_, R>],
+) -> NarinfoOutcome {
+    let hash = metadata::path_hash(path).ok_or(Error::InvalidPath)?;
+    let key = format!("{hash}.narinfo");
+    let Some((cache, response)) =
+        open_narinfo_shared(&key, caches).map_err(|source| Error::Fetch {
+            key: key.clone(),
+            source,
+        })?
+    else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    response
+        .take(MAX_INFO + 1)
+        .read_to_string(&mut text)
+        .map_err(|source| Error::Fetch { key, source })?;
+    if text.len() as u64 > MAX_INFO {
+        return Err(Error::Limit);
+    }
+    let len = text.len();
+    let object = caches[cache]
+        .client
+        .parse(path, &text)
+        .map_err(|reason| Error::Metadata {
+            path: path.to_owned(),
+            reason,
+        })?;
+    Ok(Some((
+        CachedObject {
+            object,
+            cache_index: cache,
+        },
+        len,
+    )))
+}
+
+fn resolve_caches_concurrent<R: Read>(
+    roots: &[&str],
+    caches: &[SharedCacheSource<'_, R>],
+    max_in_flight: usize,
+) -> Result<Option<Vec<CachedObject>>, Error> {
+    let max_in_flight = max_in_flight.clamp(1, MAX_CONCURRENCY);
+    let mut frontier = Vec::new();
+    let mut seen = HashSet::new();
+    for &root in roots {
+        metadata::path_hash(root).ok_or(Error::InvalidPath)?;
+        if seen.insert(root.to_owned()) {
+            if seen.len() > MAX_PATHS {
+                return Err(Error::Limit);
+            }
+            frontier.push(root.to_owned());
+        }
+    }
+    let mut objects = Vec::new();
+    let mut metadata_size = 0usize;
+    let mut file_size = 0u64;
+    let mut nar_size = 0u64;
+    while !frontier.is_empty() {
+        let batch = std::mem::take(&mut frontier);
+        let workers = batch.len().min(max_in_flight);
+        let slots: Vec<OnceLock<NarinfoOutcome>> =
+            (0..batch.len()).map(|_| OnceLock::new()).collect();
+        if workers == 1 {
+            for (idx, path) in batch.iter().enumerate() {
+                let outcome = fetch_narinfo_shared(path, caches);
+                let stop = !matches!(outcome, Ok(Some(_)));
+                let _ = slots[idx].set(outcome);
+                if stop {
+                    break;
+                }
+            }
+        } else {
+            let next = AtomicUsize::new(0);
+            let first_err = AtomicUsize::new(usize::MAX);
+            let work = || {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= batch.len() || idx >= first_err.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let outcome = fetch_narinfo_shared(&batch[idx], caches);
+                    if !matches!(outcome, Ok(Some(_))) {
+                        first_err.fetch_min(idx, Ordering::Relaxed);
+                    }
+                    let _ = slots[idx].set(outcome);
+                }
+            };
+            std::thread::scope(|scope| {
+                let helpers: Vec<_> = (1..workers)
+                    .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+                    .collect();
+                work();
+                for helper in helpers {
+                    helper
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                }
+            });
+        }
+        for (path, slot) in batch.into_iter().zip(slots) {
+            let outcome = slot
+                .into_inner()
+                .expect("every frontier entry before the first error was resolved");
+            let Some((record, len)) = outcome? else {
+                return if roots == [path.as_str()] {
+                    Ok(None)
+                } else {
+                    let hash = metadata::path_hash(&path).ok_or(Error::InvalidPath)?;
+                    Err(missing_narinfo(format!("{hash}.narinfo")))
+                };
+            };
+            metadata_size += len;
+            if metadata_size > MAX_METADATA_SIZE {
+                return Err(Error::Limit);
+            }
+            file_size += record.object.file_size;
+            nar_size += record.object.nar_size;
+            let limit = metadata::MAX_CLOSURE_SIZE;
+            if file_size > limit || nar_size > limit {
+                return Err(Error::Limit);
+            }
+            for reference in &record.object.references {
+                if seen.insert(reference.clone()) {
+                    if seen.len() > MAX_PATHS {
+                        return Err(Error::Limit);
+                    }
+                    frontier.push(reference.clone());
+                }
+            }
+            objects.push(record);
+        }
+    }
+    Ok(Some(objects))
 }
 
 fn missing_narinfo(key: String) -> Error {
