@@ -37,6 +37,8 @@ pub use receipt::SubstitutionReceipt;
 #[cfg(target_os = "linux")]
 pub use replay::GoVendorPackage;
 pub use replay::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
+#[cfg(all(target_os = "linux", test))]
+pub(crate) use system::publish_into as publish_in_system_store;
 
 fn local_object(entry: mise_pkg_store::Installed) -> LocalObject {
     LocalObject {
@@ -72,7 +74,16 @@ pub struct ClosurePlan {
     /// The store is the user's system store, see [mise_pkg_store::system].
     /// Realization then publishes local outputs there too.
     system: bool,
+    /// Builds run in the sandbox, unless the caller asked for
+    /// [Self::without_sandbox].
+    sandboxed: bool,
 }
+
+/// Why [ClosurePlan::without_sandbox] refuses a private store.
+const NO_SYSTEM_STORE: &str = "building without a sandbox needs the system store at /nix/store. \
+     A build must see its inputs at /nix/store, and for a private store only the sandbox \
+     can put them there. Set up the system store with `mise-pkg store system setup`, or \
+     build where the sandbox can start";
 
 /// What a plan realizes: one package output, or a development shell's inputs.
 #[derive(Clone, Copy)]
@@ -500,6 +511,7 @@ impl ClosurePlan {
                 public_go_proxy: None,
                 shell_inputs,
                 system,
+                sandboxed: true,
             });
         };
         debug_assert!(output.is_none() || first == root);
@@ -700,6 +712,7 @@ impl ClosurePlan {
             public_go_proxy: public_go_proxy.cloned(),
             shell_inputs,
             system,
+            sandboxed: true,
         })
     }
 
@@ -742,6 +755,66 @@ impl ClosurePlan {
     /// realized object ends up at its original path.
     pub fn in_system_store(&self) -> bool {
         self.system
+    }
+
+    /// Build without any sandbox, for a host where none can start and the
+    /// container or machine is itself the isolation, such as Docker with its
+    /// default profiles. Nothing turns this on but this call.
+    ///
+    /// Only Linux, and only with the system store at `/nix/store`: a build
+    /// must see its inputs at their store paths, and for a private store only
+    /// the sandbox can mount them there, so a private store refuses with
+    /// [BuildError::Unsupported] naming `mise-pkg store system setup`. macOS
+    /// needs no privileges for its sandbox and refuses too.
+    ///
+    /// Each builder then runs on the host as this user, with the host's
+    /// files, network, users and `/bin/sh`, and its outputs go straight into
+    /// `/nix/store`. It can change anything this user can, the whole system
+    /// store included. Its environment is the derivation's alone, with
+    /// `/build` replaced by a fresh private build directory. Every build
+    /// prints a warning to stderr. An output's store path must be empty
+    /// before its build, which claims it (see
+    /// [mise_pkg_store::system::SystemStore::claim]). If this process is
+    /// killed, the claim and the build directory stay locked only while some
+    /// process keeps the descriptors the builder received; one that closed
+    /// them is not tracked, in its process group or not, and the next build
+    /// and sweep may remove what it is still writing. When a builder exits,
+    /// its process group and every process sharing those locks are killed
+    /// before the claim is released; a store operation that merely opens a
+    /// claim's marker is left alone. Older programs that write to the store without checking
+    /// claims must not run meanwhile. Until the audit passes
+    /// and realization imports it by its NAR hash, the output is held in the
+    /// build directory, never at its store path. A failed build removes what
+    /// it wrote there, and the next claim removes what a killed one left.
+    /// An input the store lacks, such as a local output, is likewise copied
+    /// to its store path under a claim for that build alone and removed
+    /// when it ends, so no input stays in the store.
+    /// Unsandboxed builds have their own recipe IDs, so a sandboxed plan
+    /// never reuses their outputs.
+    /// Development shells, sandboxed apps and Go vendoring still need the
+    /// sandbox: a [Self::for_dev_shell] plan refuses, so its input builders
+    /// always run in the sandbox.
+    pub fn without_sandbox(mut self) -> Result<Self, BuildError> {
+        if !cfg!(target_os = "linux") {
+            return Err(Unsupported(
+                "building without a sandbox is supported only on Linux".into(),
+            ));
+        }
+        if self.shell_inputs.is_some() {
+            return Err(Unsupported(
+                "a development shell's inputs always build in the sandbox".into(),
+            ));
+        }
+        if !self.system {
+            return Err(Unsupported(NO_SYSTEM_STORE.into()));
+        }
+        self.sandboxed = false;
+        Ok(self)
+    }
+
+    /// Whether builds run in the sandbox, see [Self::without_sandbox].
+    pub fn is_sandboxed(&self) -> bool {
+        self.sandboxed
     }
 
     fn relocate(

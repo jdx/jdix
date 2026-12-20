@@ -278,6 +278,27 @@ fn plan_shell(
 }
 
 #[test]
+fn a_shell_plan_never_builds_without_a_sandbox() {
+    let mut cache = FakeCache::new();
+    populate(
+        &mut cache,
+        b"not executed",
+        &[BUSYBOX, BUILDER, STDENV, src()],
+    );
+    let dirs = Dirs::new();
+    let plan = plan_shell(&dirs, &cache, &closure()).unwrap();
+    let Err(error) = plan.without_sandbox() else {
+        panic!("a shell plan built its inputs without a sandbox");
+    };
+    let error = error.to_string();
+    let expected = match cfg!(target_os = "linux") {
+        true => "a development shell's inputs always build in the sandbox",
+        false => "only on Linux",
+    };
+    assert!(error.contains(expected), "{error}");
+}
+
+#[test]
 fn a_shell_plan_builds_only_uncached_inputs_and_never_the_shell() {
     let mut cache = FakeCache::new();
     populate(

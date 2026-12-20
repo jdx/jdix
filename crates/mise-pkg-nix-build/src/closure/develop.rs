@@ -88,6 +88,13 @@ impl ClosurePlan {
         if self.shell_inputs.is_none() {
             return Err(Invalid("expected a development shell plan".into()));
         }
+        // Without_sandbox refuses a shell plan; never build its inputs on
+        // the host.
+        if !self.sandboxed {
+            return Err(Invalid(
+                "a development shell plan must build in the sandbox".into(),
+            ));
+        }
         let result = self.realize(cache, upstream)?;
         Ok(DevShellInputs {
             objects: result.closure,
