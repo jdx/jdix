@@ -37,14 +37,19 @@ Every selection evaluated natively is checked for exact `.drv` closure and outpu
 
 | Crate | Role |
 |---|---|
+| `jdix` | Standalone CLI binary with two faces: native `jdix` UX + strict Nix 2.36 compat shim (`argv[0] == "nix"` / `jdix nix`) |
 | `jdix-lib` (root) | Public Rust library API (`nix` installation, `group` locking/installation, `narinfo_path`) |
 | `jdix-core` | Shared package request, selection, lock, and group types |
+| `jdix-flake` | Shared flake orchestration (`develop`, `build`, `run`, `shell`, activation cache) for `jdix` and `mise` |
+| `jdix-http` | Blocking HTTPS-only downloads with `rustls` and system root certificates |
 | `jdix-nix-eval` | Native lazy Nix language evaluator: builtins, overlays, flakes, lock graphs, fetchers, IFD, nixpkgs |
 | `jdix-nix-build` | Derivation planning, sandboxed local builds (Bubblewrap / Seatbelt), fixed outputs, multiple outputs, `__structuredAttrs`, dev shells ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/README.md)) |
 | `jdix-nix-runtime` | Flake evaluation with an explicitly trusted Nix executable, plus differential & parity tests ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-runtime/tests/differential/README.md)) |
 | `jdix-store` | Binary-cache substitution & NAR verification, private rootless store, opt-in single-user `/nix/store`, deduplication, live roots, safe GC |
 | `jdix-relocate` | Fixed-width store-path rewriting for binaries/scripts/bytecode, with in-place ad-hoc Mach-O signing on macOS |
 | `jdix-env` | Dev-shell and library environment assembly (`pkg-config`, CMake, runtime paths) |
+| `jdix-trust` | Shared persistent trust and grant store used by `jdix` and `mise` |
+| `jdix-ui` | Terminal prompts and progress output shared by the `jdix` and `mise-pkg` CLIs |
 | `jdix-index` | Signed bucketed client feed, rollback floors, and offline verification ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-index/README.md)) |
 | `jdix-catalog` | Catalog staging, verification, and promotion protocol ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-catalog/README.md)) |
 | `jdix-conda` | Conda native package provider for `mise` |
@@ -131,7 +136,7 @@ CI runs on Buildkite through `mise` tasks. Run the full suite locally:
 ```sh
 mise run ci          # fmt, clippy (-D warnings), cargo-deny, workspace & bats tests, packaging check
 mise run advisories  # RustSec audit across workspace and fuzz/
-mise run render      # regenerate mise-pkg.usage.kdl after CLI changes
+mise run render      # regenerate CLI usage specs (jdix.usage.kdl, mise-pkg.usage.kdl) and docs/cli
 ```
 
 ## License
