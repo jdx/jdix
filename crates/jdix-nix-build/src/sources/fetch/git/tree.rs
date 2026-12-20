@@ -110,6 +110,57 @@ pub(super) enum Node {
 // Deeper trees are rejected by the NAR decoder anyway. This bounds recursion.
 const MAX_DEPTH: usize = 256;
 
+/// Request passed to the submodule resolver when a `160000` gitlink is visited.
+pub(super) struct SubmoduleRequest<'a> {
+    pub repo_objects: &'a Objects,
+    pub repo_tree: &'a Oid,
+    pub repo_url: &'a str,
+    pub path: &'a [&'a [u8]],
+    pub oid: Oid,
+    pub remaining: Limits,
+    pub sub_depth: usize,
+}
+
+/// Outcome of resolving a `160000` gitlink entry during NAR serialization.
+pub(super) enum SubmoduleCheckout {
+    /// Leave the submodule as an empty directory.
+    Empty,
+    /// Expand the submodule's fetched commit tree in place.
+    Tree {
+        objects: Objects,
+        tree: Oid,
+        url: String,
+    },
+}
+
+/// Look up a regular blob named `name` directly in `tree`. Rejects
+/// non-regular entries (such as symlinks or directories) with `InvalidData`.
+pub(super) fn root_blob<'a>(
+    objects: &'a Objects,
+    tree: &Oid,
+    name: &[u8],
+    max_entries: usize,
+) -> io::Result<Option<&'a [u8]>> {
+    let data = match objects.get(tree) {
+        Some((Kind::Tree, data)) => data,
+        Some(_) => return Err(invalid("git tree entry has the wrong object type")),
+        None => return Err(invalid("git pack is missing a tree object")),
+    };
+    for (entry_name, node) in entries(data, max_entries)? {
+        if entry_name == name {
+            return match node {
+                Node::Regular(id, _) => match objects.get(&id) {
+                    Some((Kind::Blob, blob)) => Ok(Some(blob)),
+                    Some(_) => Err(invalid("git tree entry has the wrong object type")),
+                    None => Err(invalid("git pack is missing a tree object")),
+                },
+                _ => Err(invalid("expected a regular file in git tree")),
+            };
+        }
+    }
+    Ok(None)
+}
+
 /// Serialize `tree` as a canonical NAR, as Nix 2.36 does for a git input
 /// without submodules. There is no `.git` directory, entries are sorted by
 /// raw name bytes and modes are normalized as libgit2 reads them: any
@@ -117,43 +168,69 @@ const MAX_DEPTH: usize = 256;
 /// the blob and `160000` an empty directory. Return the NAR and its node
 /// count, including the root.
 pub(super) fn nar(objects: &Objects, tree: &Oid, limits: Limits) -> io::Result<(Vec<u8>, usize)> {
-    nar_checked(objects, tree, limits, false)
+    nar_with_submodules(
+        objects,
+        tree,
+        "",
+        limits,
+        |err| err,
+        |_| Ok(SubmoduleCheckout::Empty),
+    )
 }
 
-/// Like [nar], failing with [io::ErrorKind::Unsupported] on any `160000`
-/// gitlink when `forbid_submodules` is set.
-pub(super) fn nar_checked(
+/// Like [nar], resolving each `160000` gitlink via `resolve`.
+pub(super) fn nar_with_submodules<E>(
     objects: &Objects,
     tree: &Oid,
+    url: &str,
     limits: Limits,
-    forbid_submodules: bool,
-) -> io::Result<(Vec<u8>, usize)> {
+    map_io: impl FnMut(io::Error) -> E,
+    resolve: impl FnMut(SubmoduleRequest<'_>) -> Result<SubmoduleCheckout, E>,
+) -> Result<(Vec<u8>, usize), E> {
     let mut writer = Writer {
-        objects,
         out: Vec::new(),
         entries: 0,
         limits,
-        forbid_submodules,
+        map_io,
+        resolve,
     };
     writer.string(b"nix-archive-1")?;
     writer.charge(1)?;
-    writer.node(&Node::Directory(*tree), 0)?;
+    let repo = RepoFrame {
+        objects,
+        root_tree: tree,
+        url,
+        sub_depth: 0,
+    };
+    let mut path = Vec::new();
+    writer.node(&repo, &Node::Directory(*tree), 0, &mut path)?;
     Ok((writer.out, writer.entries))
 }
 
-struct Writer<'a> {
+struct RepoFrame<'a> {
     objects: &'a Objects,
+    root_tree: &'a Oid,
+    url: &'a str,
+    sub_depth: usize,
+}
+
+struct Writer<M, R> {
     out: Vec<u8>,
     entries: usize,
     limits: Limits,
-    forbid_submodules: bool,
+    map_io: M,
+    resolve: R,
 }
 
-impl<'a> Writer<'a> {
-    fn string(&mut self, bytes: &[u8]) -> io::Result<()> {
+impl<E, M, R> Writer<M, R>
+where
+    M: FnMut(io::Error) -> E,
+    R: FnMut(SubmoduleRequest<'_>) -> Result<SubmoduleCheckout, E>,
+{
+    fn string(&mut self, bytes: &[u8]) -> Result<(), E> {
         let padded = bytes.len().next_multiple_of(8);
         if self.out.len() + 8 + padded > self.limits.bytes {
-            return Err(invalid("source archive exceeds size limit"));
+            return Err((self.map_io)(invalid("source archive exceeds size limit")));
         }
         self.out
             .extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -162,31 +239,39 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn strings(&mut self, tokens: &[&[u8]]) -> io::Result<()> {
+    fn strings(&mut self, tokens: &[&[u8]]) -> Result<(), E> {
         tokens.iter().try_for_each(|token| self.string(token))
     }
 
-    fn object(&self, id: &Oid, kind: Kind) -> io::Result<&'a [u8]> {
-        match self.objects.get(id) {
+    fn object<'a>(&mut self, objects: &'a Objects, id: &Oid, kind: Kind) -> Result<&'a [u8], E> {
+        match objects.get(id) {
             Some((found, data)) if found == kind => Ok(data),
-            Some(_) => Err(invalid("git tree entry has the wrong object type")),
-            None => Err(invalid("git pack is missing a tree object")),
+            Some(_) => Err((self.map_io)(invalid(
+                "git tree entry has the wrong object type",
+            ))),
+            None => Err((self.map_io)(invalid("git pack is missing a tree object"))),
         }
     }
 
-    fn charge(&mut self, nodes: usize) -> io::Result<()> {
+    fn charge(&mut self, nodes: usize) -> Result<(), E> {
         self.entries += nodes;
         if self.entries > self.limits.entries {
-            return Err(invalid("source archive exceeds entry limit"));
+            return Err((self.map_io)(invalid("source archive exceeds entry limit")));
         }
         Ok(())
     }
 
     // The caller has already charged this node.
-    fn node(&mut self, node: &Node, depth: usize) -> io::Result<()> {
+    fn node<'a>(
+        &mut self,
+        repo: &RepoFrame<'a>,
+        node: &Node,
+        depth: usize,
+        path: &mut Vec<&'a [u8]>,
+    ) -> Result<(), E> {
         match node {
             Node::Regular(id, executable) => {
-                let contents = self.object(id, Kind::Blob)?;
+                let contents = self.object(repo.objects, id, Kind::Blob)?;
                 self.strings(&[b"(", b"type", b"regular"])?;
                 if *executable {
                     self.strings(&[b"executable", b""])?;
@@ -194,31 +279,62 @@ impl<'a> Writer<'a> {
                 self.strings(&[b"contents", contents, b")"])
             }
             Node::Symlink(id) => {
-                let target = self.object(id, Kind::Blob)?;
+                let target = self.object(repo.objects, id, Kind::Blob)?;
                 self.strings(&[b"(", b"type", b"symlink", b"target", target, b")"])
             }
-            Node::Submodule(_) if self.forbid_submodules => {
-                Err(super::unsupported("fetchgit submodules are unsupported"))
+            Node::Submodule(oid) => {
+                let req = SubmoduleRequest {
+                    repo_objects: repo.objects,
+                    repo_tree: repo.root_tree,
+                    repo_url: repo.url,
+                    path,
+                    oid: *oid,
+                    remaining: Limits {
+                        bytes: self.limits.bytes - self.out.len(),
+                        entries: self.limits.entries - self.entries,
+                    },
+                    sub_depth: repo.sub_depth,
+                };
+                match (self.resolve)(req)? {
+                    SubmoduleCheckout::Empty => self.strings(&[b"(", b"type", b"directory", b")"]),
+                    SubmoduleCheckout::Tree {
+                        objects: sub_objects,
+                        tree: sub_tree,
+                        url: sub_url,
+                    } => {
+                        let sub_repo = RepoFrame {
+                            objects: &sub_objects,
+                            root_tree: &sub_tree,
+                            url: &sub_url,
+                            sub_depth: repo.sub_depth + 1,
+                        };
+                        let mut sub_path = Vec::new();
+                        self.node(&sub_repo, &Node::Directory(sub_tree), depth, &mut sub_path)
+                    }
+                }
             }
-            Node::Submodule(_) => self.strings(&[b"(", b"type", b"directory", b")"]),
             Node::Directory(id) => {
                 if depth > MAX_DEPTH {
-                    return Err(invalid("git tree is too deep"));
+                    return Err((self.map_io)(invalid("git tree is too deep")));
                 }
                 // Charge every child as soon as it is parsed, so the lists
                 // held by all ancestors together stay within the budget.
                 // Parsing stops once a tree exceeds what remains.
                 let remaining = self.limits.entries - self.entries;
-                let mut children = entries(self.object(id, Kind::Tree)?, remaining)?;
+                let data = self.object(repo.objects, id, Kind::Tree)?;
+                let mut children = entries(data, remaining).map_err(&mut self.map_io)?;
                 self.charge(children.len())?;
                 children.sort_by(|a, b| a.0.cmp(b.0));
                 if children.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-                    return Err(invalid("duplicate git tree entry"));
+                    return Err((self.map_io)(invalid("duplicate git tree entry")));
                 }
                 self.strings(&[b"(", b"type", b"directory"])?;
                 for (name, child) in children {
                     self.strings(&[b"entry", b"(", b"name", name, b"node"])?;
-                    self.node(&child, depth + 1)?;
+                    path.push(name);
+                    let res = self.node(repo, &child, depth + 1, path);
+                    path.pop();
+                    res?;
                     self.string(b")")?;
                 }
                 self.string(b")")
