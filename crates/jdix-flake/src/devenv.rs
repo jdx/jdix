@@ -39,6 +39,8 @@ const NOT_IN_SCRIPT: &[&str] = &[
 #[cfg(target_os = "linux")]
 const SANDBOX_ONLY: &[&str] = &[
     "HOSTNAME",
+    "NIX_ATTRS_JSON_FILE",
+    "NIX_ATTRS_SH_FILE",
     "NIX_SSL_CERT_FILE",
     "OPTIND",
     "PWD",
