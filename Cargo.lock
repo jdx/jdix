@@ -2364,6 +2364,7 @@ dependencies = [
 name = "mise-pkg-http"
 version = "0.0.3"
 dependencies = [
+ "mise-pkg-core",
  "rcgen",
  "rustls",
  "rustls-native-certs",
