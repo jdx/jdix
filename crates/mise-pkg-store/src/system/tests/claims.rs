@@ -762,18 +762,101 @@ fn check_sealed_output(out: &Path) {
 
 #[test]
 fn a_copy_out_to_a_name_like_its_temporary_one_succeeds() {
+    // The same name, and names a case-insensitive file system takes for
+    // it: never made as a temporary name, so never filled in place.
+    let pid = std::process::id();
+    for name in [
+        format!(".mise-pkg-copy-{pid}-0"),
+        format!(".MISE-PKG-COPY-{pid}-0"),
+        format!(".mise-p\u{212A}g-copy-{pid}-0"),
+        format!(".mi\u{017F}e-pkg-copy-{pid}-0"),
+    ] {
+        let root = store_root();
+        let store = SystemStore::open_in(root.path()).unwrap();
+        let mut claim = store.claim(BUILT).unwrap();
+        sealed_output(&claim.path());
+        crate::store::FORCE_COPY.set(true);
+        crate::store::AFTER_MKDIR.set(|_, name| {
+            TEMPORARY.with(|names| names.borrow_mut().push(name.to_bytes().to_vec()));
+        });
+        let out = root.path().join(&name);
+        let moved = claim.move_out(&out);
+        crate::store::FORCE_COPY.set(false);
+        crate::store::AFTER_MKDIR.set(|_, _| {});
+        moved.unwrap();
+        check_sealed_output(&out);
+        let used = TEMPORARY.with(|names| names.take());
+        assert_eq!(
+            used,
+            [format!(".mise-pkg-copy-{pid}-1").into_bytes()],
+            "{name}"
+        );
+    }
+}
+
+thread_local! {
+    /// The temporary names a copy made, in order.
+    static TEMPORARY: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[test]
+fn a_copy_out_that_cannot_open_its_own_directory_leaves_nothing() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    let path = claim.path();
+    sealed_output(&path);
+    crate::store::FORCE_COPY.set(true);
+    // As a umask clearing owner read would leave it.
+    crate::store::AFTER_MKDIR.set(|parent, name| {
+        rustix::fs::chmodat(
+            parent,
+            name,
+            rustix::fs::Mode::from_raw_mode(0o300),
+            rustix::fs::AtFlags::empty(),
+        )
+        .unwrap();
+    });
+    let out = root.path().join("out");
+    let error = claim.move_out(&out).unwrap_err();
+    crate::store::AFTER_MKDIR.set(|_, _| {});
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    let left: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".mise-pkg-copy-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    // The output stays as the build left it, and moves once the umask is
+    // fixed.
+    assert_eq!(mode(&path), 0o555);
+    claim.move_out(&out).unwrap();
+    crate::store::FORCE_COPY.set(false);
+    check_sealed_output(&out);
+}
+
+#[test]
+fn a_published_copy_is_never_moved_again() {
     let root = store_root();
     let store = SystemStore::open_in(root.path()).unwrap();
     let mut claim = store.claim(BUILT).unwrap();
     sealed_output(&claim.path());
     crate::store::FORCE_COPY.set(true);
-    let out = root
-        .path()
-        .join(format!(".mise-pkg-copy-{}-0", std::process::id()));
-    let moved = claim.move_out(&out);
-    crate::store::FORCE_COPY.set(false);
-    moved.unwrap();
+    crate::store::FAIL_AFTER_PUBLISH.set(true);
+    let out = root.path().join("out");
+    let error = claim.move_out(&out).unwrap_err();
+    crate::store::FAIL_AFTER_PUBLISH.set(false);
+    assert!(error.to_string().contains("injected"), "{error}");
     check_sealed_output(&out);
+    // The store's copy keeps the modes the copy opened up, so a second
+    // destination never gets it.
+    let error = claim.move_out(&root.path().join("again")).unwrap_err();
+    crate::store::FORCE_COPY.set(false);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(error.to_string().contains("copied out already"), "{error}");
+    assert!(root.path().join("again").symlink_metadata().is_err());
+    // Releasing still works.
+    claim.release().unwrap();
 }
 
 /// Before the rename, swap the copy for a substitute, as a writer in the

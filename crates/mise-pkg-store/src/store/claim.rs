@@ -357,6 +357,9 @@ pub struct Claim {
     /// A failed copy could not seal the output again, so its modes may no
     /// longer be the ones the build left, and it is never moved.
     unsealed: bool,
+    /// A copy of the output reached its destination, so it is out, even if
+    /// what followed failed, and never moved again.
+    published: bool,
 }
 
 impl std::fmt::Debug for Claim {
@@ -455,6 +458,7 @@ pub(crate) fn take(
         claims,
         marker: Some(lock),
         unsealed: false,
+        published: false,
     })
 }
 
@@ -647,6 +651,8 @@ thread_local! {
     pub(crate) static BEFORE_COPY: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
     /// Run between making a copy's top directory and opening it, likewise.
     pub(crate) static AFTER_MKDIR: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
+    /// Fail a copy right after it is published, likewise.
+    pub(crate) static FAIL_AFTER_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Run between a copy and its rename into place, likewise.
     pub(crate) static BEFORE_RENAME: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
     /// Make [reseal] fail, as on a file system gone read-only.
@@ -714,24 +720,43 @@ fn copy_tree_at(
         return copy_entry(from, name, &stat, to, to_name, notes, &mut Vec::new());
     }
     rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
+    let first = rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).ok();
     #[cfg(test)]
     AFTER_MKDIR.get()(to, to_name);
     // No call makes a directory and opens it at once, so what is opened
     // must be one only this user could have made: this user's, closed to
     // everyone else, and empty.
-    let target = open_at(
+    let opened = open_at(
         to,
         to_name,
         OFlags::RDONLY | OFlags::DIRECTORY,
         Mode::empty(),
-    )?;
-    let top = rustix::fs::fstat(&target).map_err(errno)?;
-    if top.st_uid != rustix::process::geteuid().as_raw()
-        || mode_of(&top).intersects(Mode::RWXG | Mode::RWXO)
-        || !names(&target)?.is_empty()
-    {
-        return Err(invalid("something replaced the copy's new directory"));
-    }
+    )
+    .and_then(|target| {
+        let top = rustix::fs::fstat(&target).map_err(errno)?;
+        if top.st_uid != rustix::process::geteuid().as_raw()
+            || mode_of(&top).intersects(Mode::RWXG | Mode::RWXO)
+            || !names(&target)?.is_empty()
+        {
+            return Err(invalid("something replaced the copy's new directory"));
+        }
+        Ok((target, top))
+    });
+    let (target, top) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            // A umask that clears owner read keeps even the directory made
+            // here from being opened. Removing only an empty directory, and
+            // only this user's, never costs anyone anything.
+            if let Some(first) = first
+                && first.st_uid == rustix::process::geteuid().as_raw()
+                && same_entry(to, to_name, &first)
+            {
+                let _ = rustix::fs::unlinkat(to, to_name, AtFlags::REMOVEDIR);
+            }
+            return Err(error);
+        }
+    };
     *made = Some(top);
     loosened.push(Loosened {
         below: None,
@@ -777,6 +802,21 @@ fn copy_tree_at(
     }
     rustix::fs::fchmod(&target, mode_of(&stat)).map_err(errno)?;
     target.sync_all()
+}
+
+/// Whether `name` could be the ASCII `tmp` on a file system that ignores
+/// case: ASCII case, and the two other letters that fold to ASCII ones, the
+/// Kelvin sign and the long s.
+fn aliases(tmp: &str, name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let mut folded = name.chars().map(|c| match c {
+        '\u{212A}' => 'k',
+        '\u{017F}' => 's',
+        c => c.to_ascii_lowercase(),
+    });
+    tmp.chars().all(|c| folded.next() == Some(c)) && folded.next().is_none()
 }
 
 /// Whether `name` in `dir` is the entry whose stat was `made`.
@@ -962,6 +1002,12 @@ impl Claim {
     /// rename: `to` holds it, but may not be durable yet. If a failed copy
     /// cannot seal the output again, later moves fail with InvalidData.
     pub fn move_out(&mut self, to: &Path) -> io::Result<()> {
+        if self.published {
+            return Err(invalid(
+                "the output was copied out already, so it is never moved again: \
+                 release the claim",
+            ));
+        }
         if self.unsealed {
             return Err(invalid(
                 "a failed copy could not seal this output again, so its modes may not \
@@ -1100,8 +1146,9 @@ impl Claim {
         let mut loosened = Vec::new();
         for n in 0..1000 {
             let tmp = format!(".mise-pkg-copy-{}-{n}", std::process::id());
-            // Never the destination itself.
-            if tmp.as_bytes() == name.as_bytes() {
+            // Never the destination itself, nor a name a case-insensitive
+            // file system takes for it.
+            if aliases(&tmp, name) {
                 continue;
             }
             let tmp = c_name(tmp.as_bytes())?;
@@ -1167,6 +1214,13 @@ impl Claim {
             let _ = rustix::fs::renameat_with(parent, &to_c, parent, &copy, RenameFlags::NOREPLACE);
             self.reseal(store_lock, c, &loosened);
             return Err(replaced());
+        }
+        // The output is out. The store's copy keeps the modes the copy
+        // opened up, so nothing may move it again.
+        self.published = true;
+        #[cfg(test)]
+        if FAIL_AFTER_PUBLISH.get() {
+            return Err(io::Error::other("injected failure after publication"));
         }
         parent.sync_all().map_err(|error| {
             io::Error::new(
