@@ -117,7 +117,7 @@ const EXEC: &str = r#"
 exec -- "${mise_dev_argv[@]}"
 "#;
 
-/// A development shell for a single-output stdenv derivation using Bash.
+/// A development shell for a stdenv derivation using Bash.
 /// On Linux structured shell roots (`__structuredAttrs = true`) stage
 /// `.attrs.json` and `.attrs.sh` in `/build`; macOS relocated runs refuse
 /// structured roots. A structured stdenv input may provide the shell on both.
@@ -133,16 +133,19 @@ pub struct DevShellPlan {
     /// The hook with resolved placeholders. On Linux the output is
     /// `/build/out` here, as in the rest of the environment.
     command_hook: Option<String>,
+    /// Safe build-directory slot name for each declared output.
+    #[cfg(target_os = "linux")]
+    output_slots: BTreeMap<String, String>,
 }
 
 /// A shell configuration that passed [DevShellPlan::preflight].
 struct Checked {
     shell: String,
     drv: Derivation,
-    /// The shell's output path, which Linux rewrites to /build/out here.
-    /// macOS rewrites it at execution, once the work directory is known.
+    /// The shell's output paths, which Linux rewrites to /build/<output> here.
+    /// macOS rewrites them at execution, once the work directory is known.
     #[cfg(target_os = "linux")]
-    out: String,
+    outputs: BTreeMap<String, String>,
     bindings: BTreeMap<Input, String>,
 }
 
@@ -162,7 +165,7 @@ impl DevShellPlan {
             shell,
             drv,
             #[cfg(target_os = "linux")]
-            out,
+            outputs,
             bindings,
         } = Self::checked(closure)?;
         let pool = Pool::new(objects)?;
@@ -199,6 +202,16 @@ impl DevShellPlan {
                     ));
                 }
                 let hook = env_hook.or(top_hook);
+                let replace_placeholders = |mut text: String| {
+                    for (name, output_name) in &plan.outputs {
+                        let placeholder = super::store::placeholder(name);
+                        let out_path = format!("{STORE}{output_name}");
+                        if text.contains(&placeholder) {
+                            text = text.replace(&placeholder, &out_path);
+                        }
+                    }
+                    text
+                };
                 let has_env_hook = attrs
                     .get("env")
                     .and_then(|v| v.as_object())
@@ -212,30 +225,24 @@ impl DevShellPlan {
                         env_map.remove("shellHook");
                     }
                     let (json, sh) = super::structured::files(&without_hook, &plan.outputs);
-                    let placeholder = super::store::placeholder("out");
-                    let out_path = format!("{STORE}{}", plan.outputs["out"]);
                     plan.build_files = vec![
                         (
                             super::structured::JSON_FILE.into(),
-                            json.replace(&placeholder, &out_path),
+                            replace_placeholders(json),
                         ),
-                        (
-                            super::structured::SH_FILE.into(),
-                            sh.replace(&placeholder, &out_path),
-                        ),
+                        (super::structured::SH_FILE.into(), replace_placeholders(sh)),
                     ];
                 }
-                let command_hook = hook.as_ref().map(|text| {
-                    let placeholder = super::store::placeholder("out");
-                    let out_path = format!("{STORE}{}", plan.outputs["out"]);
-                    text.replace(&placeholder, &out_path)
-                });
+                let command_hook = hook.as_ref().map(|text| replace_placeholders(text.clone()));
                 (hook, command_hook)
             }
             None => {
                 // Never let passAsFile turn the withheld hook into a readable
                 // shellHookPath, or replace a required setup binding by a file.
-                for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
+                for key in ["shellHook", "stdenv", "IN_NIX_SHELL"]
+                    .into_iter()
+                    .chain(drv.outputs.keys().map(String::as_str))
+                {
                     if drv.env.contains_key(key) && !plan.env.contains_key(key) {
                         return Err(Unsupported(format!("passAsFile for {key}")));
                     }
@@ -259,16 +266,21 @@ impl DevShellPlan {
         #[cfg(target_os = "linux")]
         let mut command_hook = command_hook;
         #[cfg(target_os = "linux")]
+        let output_slots = output_slots(outputs.keys().cloned());
+        #[cfg(target_os = "linux")]
         {
-            let output = format!("{STORE}{out}");
-            for value in plan
-                .env
-                .values_mut()
-                .chain(plan.build_files.iter_mut().map(|(_, text)| text))
-                .chain(command_hook.iter_mut())
-            {
-                if value.contains(&output) {
-                    *value = value.replace(&output, "/build/out");
+            for (name, out) in &outputs {
+                let output = format!("{STORE}{out}");
+                let target = format!("/build/{}", output_slots[name]);
+                for value in plan
+                    .env
+                    .values_mut()
+                    .chain(plan.build_files.iter_mut().map(|(_, text)| text))
+                    .chain(command_hook.iter_mut())
+                {
+                    if value.contains(&output) {
+                        *value = value.replace(&output, &target);
+                    }
                 }
             }
         }
@@ -277,6 +289,8 @@ impl DevShellPlan {
             command_hook,
             plan,
             hook,
+            #[cfg(target_os = "linux")]
+            output_slots,
         })
     }
 
@@ -315,11 +329,27 @@ impl DevShellPlan {
         // Never built, so lists that only check its outputs do not apply.
         drv.validate_dev_root(name)?;
         #[cfg(target_os = "macos")]
-        let out = drv.without_build_files()?;
-        #[cfg(target_os = "linux")]
-        let out = drv.single_out()?;
-        if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
-            return Err(Invalid(format!("inconsistent shell output {out}")));
+        {
+            if drv.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
+                return Err(Unsupported("passAsFile".into()));
+            }
+            if drv.structured_attrs.is_some() {
+                return Err(Unsupported(
+                    "structured attributes need original store paths; use BuildGraph".into(),
+                ));
+            }
+        }
+        let outputs: BTreeMap<String, String> = drv
+            .outputs
+            .iter()
+            .map(|(name, output)| (name.clone(), output.path.clone()))
+            .collect();
+        if root.outputs.len() != outputs.len()
+            || outputs
+                .keys()
+                .any(|name| root.outputs.get(name) != drv.env.get(name))
+        {
+            return Err(Invalid("inconsistent shell outputs".into()));
         }
         match &drv.structured_attrs {
             Some(attrs) => {
@@ -370,7 +400,10 @@ impl DevShellPlan {
                     .into_iter()
                     .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
                     .collect();
-                for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
+                for key in ["shellHook", "stdenv", "IN_NIX_SHELL"]
+                    .into_iter()
+                    .chain(outputs.keys().map(String::as_str))
+                {
                     if drv.env.contains_key(key) && pass_as_file.contains(&key) {
                         return Err(Unsupported(format!("passAsFile for {key}")));
                     }
@@ -404,7 +437,7 @@ impl DevShellPlan {
         }
         Ok(Checked {
             #[cfg(target_os = "linux")]
-            out: out.to_string(),
+            outputs,
             shell,
             drv,
             bindings,
@@ -472,7 +505,12 @@ impl DevShellPlan {
             &[] as &[&OsStr],
             Command::output,
         )?;
-        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
+        DevShellEnv::parse(
+            output,
+            self.hook.as_deref(),
+            "/build",
+            self.plan.outputs.keys().map(String::as_str),
+        )
     }
 
     /// Run with inherited stdin, stdout and stderr, in a fresh private /build.
@@ -552,13 +590,15 @@ impl DevShellPlan {
             return Err(BuildError::Failed(output.status));
         }
         let mut environment = environment::parse(&output.stdout)?;
-        environment.outputs.insert(
-            "out".into(),
-            DevShellOutput {
-                store_path: format!("{STORE}{}", self.plan.outputs["out"]),
-                path: "/build/out".into(),
-            },
-        );
+        for (name, path) in &self.plan.outputs {
+            environment.outputs.insert(
+                name.clone(),
+                DevShellOutput {
+                    store_path: format!("{STORE}{path}"),
+                    path: format!("/build/{}", self.output_slots[name]),
+                },
+            );
+        }
         Ok(environment)
     }
 
@@ -739,7 +779,12 @@ impl DevShellPlan {
             .arg("/workspace")
             .output()
             .map_err(SandboxError::Launch)?;
-        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
+        DevShellEnv::parse(
+            output,
+            self.hook.as_deref(),
+            "/build",
+            self.plan.outputs.keys().map(String::as_str),
+        )
     }
 
     /// Run the fixed `head` fragment, setup and then the fixed `tail`
@@ -945,5 +990,69 @@ impl<'a> Checkout<'a> {
             root: Workspace::ReadOnly(root),
             cwd: directory,
         })
+    }
+}
+
+/// Assign each declared output a safe, unique directory name under the
+/// private build directory.
+///
+/// The `out` output keeps the name `out` for compatibility. Every other
+/// output gets a fixed-width `slot-<hex>` name so names containing `=` or `?`,
+/// relative components like `.` or `..`, or case-folded pairs like `dev`
+/// and `Dev` never fail path validation, escape the build directory, alias
+/// on case-insensitive volumes, or turn one output path into a prefix of
+/// another (for example `$out-0` vs another output's slot).
+pub(super) fn output_slots(outputs: impl IntoIterator<Item = String>) -> BTreeMap<String, String> {
+    let mut slots = BTreeMap::new();
+    let mut index = 0usize;
+    for name in outputs {
+        let slot = if name == "out" {
+            "out".to_owned()
+        } else {
+            let slot = format!("slot-{index:016x}");
+            index += 1;
+            slot
+        };
+        slots.insert(name, slot);
+    }
+    slots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_slots;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn output_slots_are_safe_unique_and_case_distinct() {
+        let mut names: Vec<String> = ["out", "Out", "dev", "Dev", "a=b", "c?d", ".", "..", "out-0"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for i in 0..16 {
+            names.push(format!("extra-{i}"));
+        }
+        let slots = output_slots(names);
+        assert_eq!(slots["out"], "out");
+        let lowered: Vec<String> = slots.values().map(|s| s.to_ascii_lowercase()).collect();
+        let unique: BTreeSet<&String> = lowered.iter().collect();
+        assert_eq!(unique.len(), slots.len());
+        for (i, a) in lowered.iter().enumerate() {
+            for (j, b) in lowered.iter().enumerate() {
+                if i != j {
+                    assert!(!b.starts_with(a), "slot {a:?} is a prefix of {b:?}");
+                }
+            }
+        }
+        for slot in slots.values() {
+            assert!(
+                slot.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "unsafe slot {slot:?}"
+            );
+            assert!(!slot.is_empty());
+        }
+        // Appending trailing text like `-0` to `out` must never collide with another slot.
+        assert!(!lowered.iter().any(|s| s == "out-0"));
     }
 }

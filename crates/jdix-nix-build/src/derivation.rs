@@ -340,7 +340,8 @@ fn output_name(name: &str) -> bool {
         && !name.starts_with("__")
         && !matches!(
             name,
-            "drvPath"
+            "." | ".."
+                | "drvPath"
                 | "builder"
                 | "system"
                 | "name"
