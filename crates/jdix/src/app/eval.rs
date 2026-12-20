@@ -38,8 +38,8 @@ fn expression(cmd: &Eval, environment: Option<&BTreeMap<String, String>>) -> Res
             "'--expr' and '--file' are mutually exclusive".into(),
         ));
     }
-    let (source, file) = match (&cmd.expr, &cmd.file) {
-        (Some(expr), _) => (expr.clone(), "«string»".to_owned()),
+    let (source, file, root_dir) = match (&cmd.expr, &cmd.file) {
+        (Some(expr), _) => (expr.clone(), "«string»".to_owned(), None),
         (None, Some(path)) => {
             let path = std::path::absolute(path)?;
             let text = std::fs::read_to_string(&path).map_err(|err| {
@@ -49,29 +49,19 @@ fn expression(cmd: &Eval, environment: Option<&BTreeMap<String, String>>) -> Res
                     super::shell::strerror(&err)
                 ))
             })?;
-            (text, path.display().to_string())
+            let dir = path.parent().map(std::path::Path::to_path_buf);
+            (text, path.display().to_string(), dir)
         }
         (None, None) => unreachable!("checked by the caller"),
     };
     let mut expression = Expression::new(&source);
     expression.file = &file;
+    expression.root_dir = root_dir.as_deref();
     expression.attribute = cmd.installable.as_deref().unwrap_or("");
     expression.apply = cmd.apply.as_deref();
     expression.environment = environment;
     expression.output = output(cmd);
-    match CompatibilityTarget::Nix2_36.evaluate_printed(&expression) {
-        // The evaluator gets the file's text, not its directory.
-        Err(err)
-            if cmd.file.is_some()
-                && matches!(err.root(), jdix_nix_eval::Error::InvalidSourcePath) =>
-        {
-            Err(Error::Unsupported(
-                "paths relative to an 'eval --file' file yet: jdix reads only the file itself"
-                    .into(),
-            ))
-        }
-        printed => Ok(printed?),
-    }
+    Ok(CompatibilityTarget::Nix2_36.evaluate_printed(&expression)?)
 }
 
 fn attribute(

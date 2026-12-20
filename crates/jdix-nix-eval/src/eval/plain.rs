@@ -58,7 +58,7 @@ impl super::Eval<'_> {
         let origin = text.origin.as_ref().ok_or(Error::InvalidSourcePath)?;
         self.charge(256 + origin.target_len() + text.len())?;
         let (tree, path) = origin.target();
-        let (_, root) = self.archive(tree)?;
+        let root = self.source_root(tree)?;
         let mut suffix = text.strip_prefix(root).ok_or(Error::InvalidSourcePath)?;
         if !path.is_empty() {
             suffix = suffix

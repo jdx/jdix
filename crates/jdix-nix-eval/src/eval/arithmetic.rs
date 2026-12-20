@@ -82,7 +82,7 @@ impl<'a> Eval<'a> {
                 | Head::Set(_)
                 | Head::Path(_)
                 | Head::LexicalPath(..)),
-            ) if self.archive_mode() => {
+            ) if self.path_mode() => {
                 let mut output = StringBuffer::default();
                 // In Nix 2.36 only a string on the left requests a store
                 // copy. A set starts concatenation with lexical paths,
@@ -112,12 +112,12 @@ impl<'a> Eval<'a> {
             ) => return Err(crate::Error::Unsupported("non-UTF-8 string")),
             #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::LexicalPath(..), Head::ByteString(_, None))
-                if self.archive_mode() =>
+                if self.path_mode() =>
             {
                 return Err(crate::Error::Unsupported("non-UTF-8 string"));
             }
             #[cfg(feature = "verified-sources")]
-            (Arithmetic::Add, Head::Path(base), Head::String(suffix)) if self.archive_mode() => {
+            (Arithmetic::Add, Head::Path(base), Head::String(suffix)) if self.path_mode() => {
                 if suffix.is_empty() {
                     Head::Path(base)
                 } else {
@@ -129,7 +129,7 @@ impl<'a> Eval<'a> {
             // ./patches + /a/b.patch names ./patches/a/b.patch.
             #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::Path(base), Head::LexicalPath(suffix, _))
-                if self.archive_mode() =>
+                if self.path_mode() =>
             {
                 if suffix.as_ref() == "/" {
                     Head::Path(base)
@@ -149,7 +149,7 @@ impl<'a> Eval<'a> {
             // back. The suffix cannot select another input or a descendant.
             #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::LexicalPath(base, origin), right)
-                if self.archive_mode()
+                if self.path_mode()
                     && matches!(
                         right,
                         Head::String(_) | Head::LexicalPath(..) | Head::Path(_)
@@ -161,7 +161,7 @@ impl<'a> Eval<'a> {
                     Head::Path(path) if base.as_ref() == "/" => return Ok(Head::Path(path)),
                     Head::Path(path) => {
                         let (tree, relative) = path.target();
-                        let (_, root) = self.archive(tree)?;
+                        let root = self.source_root(tree)?;
                         if relative.is_empty() {
                             root.into()
                         } else {
@@ -176,7 +176,7 @@ impl<'a> Eval<'a> {
                 // dirOf ./. + "/" + baseNameOf ./., which pass through /nix/store.
                 if let Some(path) = &origin {
                     let (tree, relative) = path.target();
-                    if relative.is_empty() && self.archive(tree)?.1 == joined {
+                    if relative.is_empty() && self.source_root(tree)? == joined {
                         return Ok(Head::Path(path.clone()));
                     }
                 }
@@ -247,7 +247,7 @@ impl<'a> Eval<'a> {
         if joined.len() > crate::bundle::MAX_PATH {
             return Err(error);
         }
-        let (_, root) = self.archive(tree)?;
+        let root = self.source_root(tree)?;
         let text = format!("{root}/{joined}");
         Ok(Head::LexicalPath(text.into(), None))
     }

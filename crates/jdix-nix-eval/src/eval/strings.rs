@@ -287,17 +287,37 @@ impl<'a> Eval<'a> {
                 // stay confined to the verified source tree.
                 self.charge(literal.target_len() + 128)?;
                 let (tree, path) = literal.target();
-                let (_, root) = self
-                    .archive(tree)
-                    .map_err(|_| Error::Unsupported("path string coercion"))?;
+                let root = if let Some(local) = self
+                    .imports
+                    .as_ref()
+                    .and_then(|i| i.bundle.local_root(tree))
+                {
+                    local
+                } else {
+                    self.archive(tree)
+                        .map_err(|_| Error::Unsupported("path string coercion"))?
+                        .1
+                };
                 if matches!(mode, Coercion::PathName) && output.is_empty() {
                     output.origin = Some(literal.clone());
                 }
-                output.push_str(root);
-                if !path.is_empty() {
-                    output.push('/');
-                    output.push_str(&path);
-                }
+                push_display_path(output, root, &path);
+            }
+            #[cfg(feature = "verified-sources")]
+            Head::Path(literal)
+                if self
+                    .imports
+                    .as_ref()
+                    .is_some_and(|i| i.bundle.local_root(literal.target().0).is_some()) =>
+            {
+                self.charge(literal.target_len() + 128)?;
+                let (tree, path) = literal.target();
+                let root = self
+                    .imports
+                    .as_ref()
+                    .and_then(|i| i.bundle.local_root(tree))
+                    .ok_or(Error::Unsupported("path string coercion"))?;
+                push_display_path(output, root, &path);
             }
             #[cfg(feature = "verified-sources")]
             Head::Path(literal) if self.archive_mode() => {
@@ -488,3 +508,35 @@ impl<'a> Eval<'a> {
 }
 
 type DigestFn = fn(&[u8]) -> String;
+
+#[cfg(feature = "verified-sources")]
+fn push_display_path(output: &mut StringBuffer, root: &str, path: &str) {
+    output.push_str(root);
+    if !path.is_empty() {
+        if !root.ends_with('/') {
+            output.push('/');
+        }
+        output.push_str(path);
+    }
+}
+
+#[cfg(all(test, feature = "verified-sources"))]
+mod tests {
+    use super::push_display_path;
+    use crate::eval::context::StringBuffer;
+
+    #[test]
+    fn push_display_path_avoids_double_slash_at_root() {
+        let mut buf = StringBuffer::default();
+        push_display_path(&mut buf, "/", "name");
+        assert_eq!(buf.text, "/name");
+
+        let mut buf = StringBuffer::default();
+        push_display_path(&mut buf, "/", "");
+        assert_eq!(buf.text, "/");
+
+        let mut buf = StringBuffer::default();
+        push_display_path(&mut buf, "/dir", "name");
+        assert_eq!(buf.text, "/dir/name");
+    }
+}

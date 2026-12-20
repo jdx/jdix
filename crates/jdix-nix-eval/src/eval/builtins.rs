@@ -504,16 +504,24 @@ impl<'a> Eval<'a> {
                 }
                 let value = self.force(arg, depth)?;
                 #[cfg(feature = "verified-sources")]
-                if matches!(op, Primitive::DirOf) && self.archive_mode() {
+                if matches!(op, Primitive::DirOf) && self.path_mode() {
                     match &value {
                         Head::Path(path) => {
                             self.charge(128 + path.target_len())?;
                             return Ok(match path.archive_parent() {
                                 Some(parent) => Head::Path(parent.into()),
-                                None => Head::LexicalPath(
-                                    "/nix/store".into(),
-                                    self.identities.records.as_ref().map(|_| path.clone()),
-                                ),
+                                None => {
+                                    let (tree, _) = path.target();
+                                    let parent = self
+                                        .imports
+                                        .as_ref()
+                                        .and_then(|i| i.bundle.local_root(tree))
+                                        .map_or("/nix/store", dir_of);
+                                    Head::LexicalPath(
+                                        parent.into(),
+                                        self.identities.records.as_ref().map(|_| path.clone()),
+                                    )
+                                }
                             });
                         }
                         Head::LexicalPath(path, origin) => {
