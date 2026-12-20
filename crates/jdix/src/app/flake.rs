@@ -1,0 +1,708 @@
+//! `jdix flake ...`.
+use super::args::{FlakeLock, FlakeMetadata, FlakePrefetch, FlakeShow, FlakeUpdate};
+use super::flakeref;
+
+use super::source::{self, Flake};
+use super::{Context, Error, Result};
+use mise_pkg_nix_eval::verified::{Attribute, AttributeRequest};
+use mise_pkg_nix_eval::{CompatibilityTarget, Expression};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// The directory `~/` in a flake reference names: `$HOME`, if set.
+pub(super) fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+fn open_local(ctx: &Context, text: Option<&str>) -> Result<Flake> {
+    let flake = flakeref::parse_flake(text.unwrap_or("."), home().as_deref())?;
+    Ok(source::open(&ctx.report(), ctx.config.warn_dirty, &flake)?)
+}
+
+/// The flake's top-level `description`, if it is a string.
+fn description(flake: &Flake) -> Option<String> {
+    let path = if flake.flake_dir.is_empty() {
+        "flake.nix".to_owned()
+    } else {
+        format!("{}/flake.nix", flake.flake_dir)
+    };
+    let source = flake.snapshot.source().ok()?;
+    let text = std::str::from_utf8(source.file(&path).ok()?)
+        .ok()?
+        .to_owned();
+    let mut expression = Expression::new(&text);
+    expression.file = "flake.nix";
+    expression.attribute = "description";
+    match CompatibilityTarget::Nix2_36
+        .evaluate_printed(&expression)
+        .ok()?
+    {
+        mise_pkg_nix_eval::Printed::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// The lock file of the snapshot, or an empty one.
+fn lock_file(flake: &Flake) -> Value {
+    let path = if flake.flake_dir.is_empty() {
+        "flake.lock".to_owned()
+    } else {
+        format!("{}/flake.lock", flake.flake_dir)
+    };
+    flake
+        .snapshot
+        .source()
+        .ok()
+        .and_then(|source| source.file(&path).ok().map(<[u8]>::to_vec))
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| json!({"nodes":{"root":{}},"root":"root","version":7}))
+}
+
+/// Seconds since the epoch, in local time as upstream prints it.
+fn local_time(seconds: u64) -> String {
+    let Ok(ts) = jiff::Timestamp::from_second(seconds as i64) else {
+        return seconds.to_string();
+    };
+    ts.to_zoned(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+fn encode(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace('=', "%3D")
+        .replace('&', "%26")
+}
+
+/// A locked input as upstream writes it in `flake metadata`, without URL
+/// credentials.
+fn locked_url(locked: &Value) -> String {
+    let s = |key: &str| locked[key].as_str().unwrap_or_default().to_owned();
+    let url = || mise_pkg_flake::http::redact_url(&s("url"));
+    let mut query = Vec::new();
+    let base = match locked["type"].as_str().unwrap_or_default() {
+        "github" | "gitlab" | "sourcehut" => {
+            let kind = s("type");
+            let mut base = format!("{kind}:{}/{}", s("owner"), s("repo"));
+            if let Some(rev) = locked["rev"].as_str() {
+                base += &format!("/{rev}");
+            } else if let Some(r) = locked["ref"].as_str() {
+                base += &format!("/{r}");
+            }
+            if let Some(dir) = locked["dir"].as_str() {
+                query.push(format!("dir={}", encode(dir)));
+            }
+            if let Some(hash) = locked["narHash"].as_str() {
+                query.push(format!("narHash={}", encode(hash)));
+            }
+            base
+        }
+        "git" => {
+            for key in ["dir", "ref", "rev"] {
+                if let Some(v) = locked[key].as_str() {
+                    query.push(format!("{key}={}", encode(v)));
+                }
+            }
+            format!("git+{}", url())
+        }
+        "path" => {
+            if let Some(n) = locked["lastModified"].as_u64() {
+                query.push(format!("lastModified={n}"));
+            }
+            if let Some(hash) = locked["narHash"].as_str() {
+                query.push(format!("narHash={}", encode(hash)));
+            }
+            format!("path:{}", s("path"))
+        }
+        "tarball" | "file" => {
+            if let Some(hash) = locked["narHash"].as_str() {
+                query.push(format!("narHash={}", encode(hash)));
+            }
+            url()
+        }
+        other => format!("{other}:{}", url()),
+    };
+    if query.is_empty() {
+        base
+    } else {
+        format!("{base}?{}", query.join("&"))
+    }
+}
+
+fn input_tree(
+    lock: &Value,
+    node: &str,
+    prefix: &str,
+    out: &mut String,
+    seen: &mut BTreeSet<String>,
+) {
+    let Some(inputs) = lock["nodes"][node]["inputs"].as_object() else {
+        return;
+    };
+    let count = inputs.len();
+    for (i, (name, target)) in inputs.iter().enumerate() {
+        let last = i + 1 == count;
+        let branch = if last { "└───" } else { "├───" };
+        let child = format!("{prefix}{}", if last { "    " } else { "│   " });
+        match target {
+            Value::String(key) => {
+                let locked = &lock["nodes"][key.as_str()]["locked"];
+                let date = locked["lastModified"]
+                    .as_u64()
+                    .map(|t| format!(" ({})", local_time(t)))
+                    .unwrap_or_default();
+                let _ = writeln!(out, "{prefix}{branch}{name}: {}{date}", locked_url(locked));
+                if seen.insert(key.clone()) {
+                    input_tree(lock, key, &child, out, seen);
+                    seen.remove(key);
+                }
+            }
+            Value::Array(path) => {
+                let path: Vec<&str> = path.iter().filter_map(Value::as_str).collect();
+                let _ = writeln!(
+                    out,
+                    "{prefix}{branch}{name} follows input '{}'",
+                    path.join("/")
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn metadata(ctx: &Context, cmd: FlakeMetadata) -> Result<()> {
+    let flake = open_local(ctx, cmd.flake.as_deref())?;
+    let description = description(&flake);
+    let path = flake.snapshot.source()?.source_path()?;
+    let lock = lock_file(&flake);
+    let mut out = std::io::stdout().lock();
+    if cmd.json {
+        let mut m = Map::new();
+        if let Some(d) = &description {
+            m.insert("description".into(), d.clone().into());
+        }
+        m.insert("lastModified".into(), flake.last_modified.into());
+        m.insert("locked".into(), flake.locked_json());
+        m.insert("locks".into(), lock);
+        m.insert("original".into(), flake.original_json());
+        m.insert("originalUrl".into(), flake.url().into());
+        m.insert("path".into(), path.into());
+        m.insert("resolved".into(), flake.original_json());
+        m.insert("resolvedUrl".into(), flake.url().into());
+        match &flake.git {
+            Some(git) if !git.dirty => {
+                if let Some(n) = git.rev_count {
+                    m.insert("revCount".into(), n.into());
+                }
+                m.insert("revision".into(), git.rev.clone().into());
+            }
+            Some(git) => {
+                m.insert("dirtyRevision".into(), format!("{}-dirty", git.rev).into());
+            }
+            None => {}
+        }
+        m.insert("url".into(), flake.locked_url().into());
+        writeln!(out, "{}", Value::Object(m))?;
+        return Ok(());
+    }
+    let mut text = String::new();
+    let _ = writeln!(text, "Resolved URL:  {}", flake.url());
+    let _ = writeln!(text, "Locked URL:    {}", flake.locked_url());
+    if let Some(d) = &description {
+        let _ = writeln!(text, "Description:   {d}");
+    }
+    let _ = writeln!(text, "Path:          {path}");
+    match &flake.git {
+        Some(git) if !git.dirty => {
+            let _ = writeln!(text, "Revision:      {}", git.rev);
+            if let Some(n) = git.rev_count {
+                let _ = writeln!(text, "Revisions:     {n}");
+            }
+        }
+        Some(git) => {
+            let _ = writeln!(text, "Dirty revision: {}-dirty", git.rev);
+        }
+        None => {}
+    }
+    let _ = writeln!(text, "Last modified: {}", local_time(flake.last_modified));
+    text += &inputs_text(&lock);
+    write!(out, "{text}")?;
+    Ok(())
+}
+
+/// The `Inputs:` section, from the lock's declared root, or nothing when
+/// that root has no inputs.
+fn inputs_text(lock: &Value) -> String {
+    let root = lock["root"].as_str().unwrap_or("root");
+    let mut text = String::new();
+    if lock["nodes"][root]["inputs"]
+        .as_object()
+        .is_some_and(|i| !i.is_empty())
+    {
+        text += "Inputs:\n";
+        input_tree(lock, root, "", &mut text, &mut BTreeSet::new());
+    }
+    text
+}
+
+/// Classify the outputs set in Nix, forcing only what each category needs.
+const CLASSIFIER: &str = r#"outputs:
+let
+  system = @SYSTEM@;
+  all = @ALL@;
+  legacy = @LEGACY@;
+  isDrv = v: builtins.isAttrs v && (v.type or null) == "derivation";
+  drv = v: if isDrv v then { t = "drv"; name = v.name or ""; description = v.meta.description or ""; } else { t = "unknown"; };
+  app = v: { t = "app"; description = v.meta.description or ""; };
+  set = children: { t = "set"; inherit children; };
+  named = leaf: v: set (builtins.mapAttrs (_: leaf) v);
+  systems = leaf: v: set (builtins.mapAttrs (s: per:
+    if s == system || all then named leaf per
+    else set (builtins.mapAttrs (_: _: { t = "omitted"; }) per)) v);
+  systemsDirect = leaf: v: set (builtins.mapAttrs (s: x:
+    if s == system || all then leaf x else { t = "omitted"; }) v);
+  jobs = v: if isDrv v then drv v
+    else if builtins.isAttrs v then set (builtins.mapAttrs (_: jobs) v)
+    else { t = "unknown"; };
+  classify = name: v:
+    if name == "packages" || name == "devShells" || name == "checks" then systems drv v
+    else if name == "apps" then systems app v
+    else if name == "legacyPackages" then set (builtins.mapAttrs (s: per:
+      if legacy && (s == system || all) then named drv per else { t = "legacy"; }) v)
+    else if name == "formatter" || name == "defaultPackage" || name == "devShell" then systemsDirect drv v
+    else if name == "defaultApp" then systemsDirect app v
+    else if name == "overlays" then named (_: { t = "overlay"; }) v
+    else if name == "overlay" then { t = "overlay"; }
+    else if name == "nixosModules" then named (_: { t = "module"; }) v
+    else if name == "nixosModule" then { t = "module"; }
+    else if name == "nixosConfigurations" then named (_: { t = "configuration"; }) v
+    else if name == "templates" then named (x: { t = "template"; description = x.description or ""; }) v
+    else if name == "defaultTemplate" then { t = "template"; description = v.description or ""; }
+    else if name == "hydraJobs" then jobs v
+    else { t = "unknown"; };
+in builtins.mapAttrs classify outputs
+"#;
+
+/// The text a leaf shows after its name, by top-level category.
+fn leaf_text(category: &str, node: &Value) -> String {
+    let s = |key: &str| node[key].as_str().unwrap_or_default().to_owned();
+    match node["t"].as_str().unwrap_or_default() {
+        "drv" => match category {
+            "devShells" | "devShell" => format!("development environment '{}'", s("name")),
+            "checks" | "hydraJobs" => format!("derivation '{}'", s("name")),
+            _ => format!("package '{}'", s("name")),
+        },
+        "app" => {
+            let d = s("description");
+            if d.is_empty() {
+                "app: no description".into()
+            } else {
+                format!("app: {d}")
+            }
+        }
+        "overlay" => "Nixpkgs overlay".into(),
+        "module" => "NixOS module".into(),
+        "configuration" => "NixOS configuration".into(),
+        "template" => format!("template: {}", s("description")),
+        _ => "unknown".into(),
+    }
+}
+
+fn leaf_json(node: &Value) -> Value {
+    let s = |key: &str| node[key].as_str().unwrap_or_default().to_owned();
+    match node["t"].as_str().unwrap_or_default() {
+        "drv" => json!({"description": s("description"), "name": s("name"), "type": "derivation"}),
+        "app" if s("description").is_empty() => json!({"type": "app"}),
+        "app" => json!({"description": s("description"), "type": "app"}),
+        "overlay" => json!({"type": "nixpkgs-overlay"}),
+        "module" => json!({"type": "nixos-module"}),
+        "configuration" => json!({"type": "nixos-configuration"}),
+        "template" => json!({"description": s("description"), "type": "template"}),
+        "omitted" | "legacy" => json!({}),
+        _ => json!({"type": "unknown"}),
+    }
+}
+
+struct Show {
+    text: String,
+    warnings: Vec<String>,
+}
+
+impl Show {
+    fn node(&mut self, category: &str, path: &[&str], node: &Value, prefix: &str) -> Value {
+        let name = path.last().copied().unwrap_or_default();
+        match node["t"].as_str() {
+            Some("set") => {
+                let empty = Map::new();
+                let children = node["children"].as_object().unwrap_or(&empty);
+                let mut json = Map::new();
+                let count = children.len();
+                for (i, (child, value)) in children.iter().enumerate() {
+                    // An empty set of NixOS configurations is not shown.
+                    if path.is_empty()
+                        && child == "nixosConfigurations"
+                        && value["children"].as_object().is_some_and(Map::is_empty)
+                    {
+                        continue;
+                    }
+                    let last = i + 1 == count;
+                    let branch = if last { "└───" } else { "├───" };
+                    let next = format!("{prefix}{}", if last { "    " } else { "│   " });
+                    let mut child_path = path.to_vec();
+                    child_path.push(child);
+                    let category = if path.is_empty() {
+                        child.as_str()
+                    } else {
+                        category
+                    };
+                    let label = self.label(category, &child_path, value);
+                    let _ = writeln!(self.text, "{prefix}{branch}{label}");
+                    json.insert(
+                        child.clone(),
+                        self.node(category, &child_path, value, &next),
+                    );
+                }
+                Value::Object(json)
+            }
+            _ => {
+                let _ = name;
+                leaf_json(node)
+            }
+        }
+    }
+
+    fn label(&mut self, category: &str, path: &[&str], node: &Value) -> String {
+        let name = path.last().copied().unwrap_or_default();
+        match node["t"].as_str().unwrap_or_default() {
+            "set" => name.to_owned(),
+            "omitted" => {
+                self.warnings.push(format!(
+                    "{} omitted (use '--all-systems' to show)",
+                    path.join(".")
+                ));
+                format!("{name} omitted (use '--all-systems' to show)")
+            }
+            "legacy" => {
+                self.warnings.push(format!(
+                    "{} omitted (use '--legacy' to show)",
+                    path.join(".")
+                ));
+                format!("{name} omitted (use '--legacy' to show)")
+            }
+            _ => format!("{name}: {}", leaf_text(category, node)),
+        }
+    }
+}
+
+pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
+    let session = ctx.session()?;
+    let flake = flakeref::parse_flake(cmd.flake.as_deref().unwrap_or("."), home().as_deref())?;
+    let (flake, inputs) = session.open(&flake)?;
+    let fetches = session.fetches();
+    let classifier = CLASSIFIER
+        .replace("@SYSTEM@", &format!("\"{}\"", session.system()))
+        .replace("@ALL@", if cmd.all_systems { "true" } else { "false" })
+        .replace("@LEGACY@", if cmd.legacy { "true" } else { "false" });
+    let mut request = AttributeRequest::new(Attribute::Outputs);
+    request.apply = Some(&classifier);
+    let evaluated = flake
+        .snapshot
+        .evaluate_attribute(&inputs, &session.system(), request, Some(&fetches))
+        .map_err(|err| session.flake_error(&flake, err))?;
+    let tree: Value = serde_json::from_str(
+        &evaluated
+            .value
+            .to_json()
+            .map_err(|err| Error::msg(err.to_string()))?,
+    )?;
+    let root = json!({"t": "set", "children": tree});
+    let mut show = Show {
+        text: String::new(),
+        warnings: Vec::new(),
+    };
+    let json = show.node("", &[], &root, "");
+    let mut out = std::io::stdout().lock();
+    if cmd.json {
+        for warning in &show.warnings {
+            ctx.warn(warning);
+        }
+        writeln!(out, "{json}")?;
+    } else {
+        writeln!(out, "{}", flake.locked_url())?;
+        write!(out, "{}", show.text)?;
+    }
+    Ok(())
+}
+
+/// The directory of a local flake, for its `flake.nix` and `flake.lock`.
+fn local_dir(text: Option<&str>) -> Result<PathBuf> {
+    match flakeref::parse_flake(text.unwrap_or("."), home().as_deref())? {
+        flakeref::FlakeRef::Local { path, .. } => Ok(path
+            .canonicalize()
+            .map_err(|err| Error::msg(format!("cannot open flake '{}': {err}", path.display())))?),
+        _ => Err(Error::Unsupported(
+            "locking a remote flake yet; lock a local checkout".into(),
+        )),
+    }
+}
+
+/// Resolve and, when anything changed, write `flake.lock`.
+fn relock(
+    ctx: &Context,
+    text: Option<&str>,
+    update: impl FnOnce(mise_pkg_nix_build::FlakeLocker) -> mise_pkg_nix_build::FlakeLocker,
+) -> Result<()> {
+    let session = ctx.session_for_lock()?;
+    let dir = local_dir(text)?;
+    // Held until the new lock is in place, so a concurrent lock or update
+    // of this flake waits and then starts from this one's result.
+    let guard = lock_dir(&dir)?;
+    // Opening the source warns about a dirty Git tree, as upstream does.
+    source::open(
+        &ctx.report(),
+        ctx.config.warn_dirty,
+        &flakeref::FlakeRef::Local {
+            path: dir.clone(),
+            git: None,
+            params: Default::default(),
+        },
+    )?;
+    let flake_nix = std::fs::read_to_string(dir.join("flake.nix"))
+        .map_err(|err| Error::msg(format!("{}: {err}", dir.join("flake.nix").display())))?;
+    let lock_path = dir.join("flake.lock");
+    let old = match std::fs::read_to_string(&lock_path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(Error::msg(format!("{}: {err}", lock_path.display()))),
+    };
+    let mut locker = update(mise_pkg_nix_build::FlakeLocker::new(
+        &flake_nix,
+        old.as_deref(),
+    ));
+    for (input, reference) in &ctx.globals.overrides {
+        locker = locker.override_input(input, reference);
+    }
+    let mut send = session.sender();
+    let outcome = locker.resolve(|request| send(request))?;
+    for warning in outcome.warnings() {
+        ctx.warn(warning);
+    }
+    if let Some(message) = outcome.message(&lock_path) {
+        eprint!("{message}");
+    }
+    if outcome.should_write() {
+        publish(&guard, &lock_path, old.as_deref(), outcome.lock())?;
+    }
+    Ok(())
+}
+
+/// Open `dir` and hold an exclusive `flock` on it until the file is
+/// dropped. A filesystem without `flock` leaves only [publish]'s check
+/// for a changed lock.
+fn lock_dir(dir: &Path) -> Result<std::fs::File> {
+    use rustix::fs::{FlockOperation, flock};
+    use rustix::io::Errno;
+    let file =
+        std::fs::File::open(dir).map_err(|err| Error::msg(format!("{}: {err}", dir.display())))?;
+    loop {
+        match flock(&file, FlockOperation::LockExclusive) {
+            Ok(()) | Err(Errno::NOLCK | Errno::OPNOTSUPP) => return Ok(file),
+            Err(Errno::INTR) => continue,
+            Err(err) => {
+                return Err(Error::msg(format!("locking {}: {err}", dir.display())));
+            }
+        }
+    }
+}
+
+/// Replace the lock at `path` with `text`, unless it no longer holds `old`:
+/// write a temporary file in the same directory (`dir`, opened), flush it to
+/// disk and rename it over the lock, so a failed write leaves the old lock.
+fn publish(dir: &std::fs::File, path: &Path, old: Option<&str>, text: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let context = |err: std::io::Error| Error::msg(format!("{}: {err}", path.display()));
+    let current = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(context(err)),
+    };
+    if current.as_deref() != old {
+        return Err(Error::msg(format!(
+            "{} changed while it was being resolved; run the command again",
+            path.display()
+        )));
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut temp = tempfile::Builder::new()
+        .prefix(".flake.lock.")
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(parent)
+        .map_err(context)?;
+    // Keep the old lock's mode; a new one gets the default, as a plain write
+    // would.
+    if let Ok(meta) = std::fs::metadata(path) {
+        temp.as_file()
+            .set_permissions(meta.permissions())
+            .map_err(context)?;
+    }
+    temp.write_all(text.as_bytes()).map_err(context)?;
+    temp.as_file().sync_all().map_err(context)?;
+    temp.persist(path).map_err(|err| context(err.error))?;
+    dir.sync_all().map_err(context)
+}
+
+pub fn lock(ctx: &Context, cmd: FlakeLock) -> Result<()> {
+    relock(ctx, cmd.flake.as_deref(), |locker| locker)
+}
+
+pub fn update(ctx: &Context, cmd: FlakeUpdate) -> Result<()> {
+    let inputs = cmd.inputs;
+    relock(ctx, cmd.flake.as_deref(), |locker| {
+        if inputs.is_empty() {
+            locker.update_all()
+        } else {
+            locker.update_inputs(&inputs)
+        }
+    })
+}
+
+pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
+    let session = ctx.session_for_lock()?;
+    // A local directory is a Git checkout or a plain path, as upstream reads it.
+    let reference = match flakeref::parse_flake(&cmd.flake, home().as_deref())? {
+        flakeref::FlakeRef::Local { path, git, params } => {
+            let path = path.canonicalize().map_err(|err| {
+                Error::msg(format!("cannot open flake '{}': {err}", path.display()))
+            })?;
+            let git = git.unwrap_or_else(|| path.join(".git").exists());
+            // Selectors such as `ref` and `rev` pass through as written.
+            let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            let query = if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", query.join("&"))
+            };
+            if git {
+                format!("git+file://{}{query}", path.display())
+            } else {
+                format!("path:{}{query}", path.display())
+            }
+        }
+        _ => cmd.flake.clone(),
+    };
+    let mut send = session.sender();
+    let prefetched = mise_pkg_nix_build::prefetch_flake(&reference, |request| send(request))?;
+    if cmd.json {
+        println!("{}", prefetched.json());
+    } else {
+        eprintln!("{}", prefetched.message());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_urls() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        assert_eq!(
+            locked_url(
+                &json!({"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"dd3c","narHash":"sha256-T8K=","lastModified":1})
+            ),
+            "github:NixOS/nixpkgs/dd3c?narHash=sha256-T8K%3D"
+        );
+        assert_eq!(
+            locked_url(
+                &json!({"type":"git","url":"file:///work/dep","ref":"refs/heads/main","rev":"26a6","narHash":"x"})
+            ),
+            "git+file:///work/dep?ref=refs/heads/main&rev=26a6"
+        );
+        assert_eq!(
+            locked_url(
+                &json!({"type":"git","url":"https://user:secret@example.com/r","rev":"26a6"})
+            ),
+            "git+https://***@example.com/r?rev=26a6"
+        );
+    }
+
+    #[test]
+    fn inputs_start_at_the_declared_root() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let lock = json!({
+            "nodes": {
+                "a": {"locked": {"type":"github","owner":"o","repo":"a","rev":"1"}},
+                "root": {},
+                "top": {"inputs": {"a": "a"}}
+            },
+            "root": "top", "version": 7
+        });
+        assert_eq!(inputs_text(&lock), "Inputs:\n└───a: github:o/a/1\n");
+        let empty = json!({"nodes": {"root": {}}, "root": "root", "version": 7});
+        assert_eq!(inputs_text(&empty), "");
+    }
+
+    #[test]
+    fn publishes_the_lock_atomically_and_under_a_lock() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flake.lock");
+        let guard = lock_dir(dir.path()).unwrap();
+        // Another writer waits for the guard.
+        let other = std::fs::File::open(dir.path()).unwrap();
+        assert_eq!(
+            rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+            Err(rustix::io::Errno::WOULDBLOCK)
+        );
+        publish(&guard, &path, None, "one\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        publish(&guard, &path, Some("one\n"), "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        // A lock that changed since it was read is not overwritten.
+        let err = publish(&guard, &path, Some("one\n"), "three\n").unwrap_err();
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        // Only the lock is left: no temporary files.
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["flake.lock"]);
+        drop(guard);
+        // Dropping the guard frees the lock. Wait for it rather than try
+        // once: a process another test is starting shares the guard's open
+        // file between its fork and its exec, which closes it. The
+        // watchdog bounds the wait.
+        rustix::fs::flock(&other, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    }
+
+    #[test]
+    fn follows_and_nesting() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let lock = json!({
+            "nodes": {
+                "a": {"locked": {"type":"github","owner":"o","repo":"a","rev":"1"}, "inputs": {"b": ["b"]}},
+                "b": {"locked": {"type":"github","owner":"o","repo":"b","rev":"2"}},
+                "root": {"inputs": {"a": "a", "b": "b"}}
+            },
+            "root": "root", "version": 7
+        });
+        let mut out = String::new();
+        input_tree(&lock, "root", "", &mut out, &mut BTreeSet::new());
+        assert_eq!(
+            out,
+            "├───a: github:o/a/1\n│   └───b follows input 'b'\n└───b: github:o/b/2\n"
+        );
+    }
+}

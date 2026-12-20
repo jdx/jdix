@@ -1,0 +1,549 @@
+//! The trust directory on disk: permission checks, locking and atomic
+//! rewrites.
+//!
+//! Layout under the trust directory:
+//!
+//! - `v1/lock`: the writers' exclusive `flock`.
+//! - `v1/projects/<id>.json`: one project's grants.
+//!
+//! The trust directory, `v1`, `v1/projects`, the lock and each project file
+//! are the components the store owns. Each must be owned by the effective
+//! user, grant group and others no access at all (directories 0700, files
+//! 0600 as created), and be the directory or regular file itself, not a
+//! symlink. The directories above the trust directory are not checked.
+//! Components are opened relative to their already-checked parent with
+//! `O_NOFOLLOW`, and the checks run on the open descriptor.
+use super::{Error, Grant, ProjectGrants, Result, Revoke, sha256_hex};
+use rustix::fs::{AtFlags, CWD, FileType, FlockOperation, Mode, OFlags};
+use rustix::io::Errno;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The largest project file read. Real files are a few kilobytes.
+const MAX_FILE: u64 = 4 << 20;
+
+/// The lowercase hex SHA-256 of the project root's bytes: the `<id>` in
+/// `v1/projects/<id>.json`. The root must be absolute, UTF-8 and already
+/// canonical (no `.` or `..` components, repeated or trailing slashes);
+/// canonicalizing it is the caller's job. The file records the root as
+/// JSON text, so a project under a path that is not UTF-8 cannot be trusted.
+pub fn project_id(root: &Path) -> Result<String> {
+    check_root(root)?;
+    Ok(sha256_hex(root.as_os_str().as_bytes()))
+}
+
+fn check_root(root: &Path) -> Result<()> {
+    if !root.is_absolute() {
+        return Err(Error::invalid(format!(
+            "project root must be an absolute canonical path, got {}",
+            root.display()
+        )));
+    }
+    if root.to_str().is_none() {
+        return Err(Error::invalid(format!(
+            "project root {} is not UTF-8",
+            root.display()
+        )));
+    }
+    let rebuilt: PathBuf = root.components().collect();
+    let dots = root
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir));
+    if dots || rebuilt.as_os_str() != root.as_os_str() {
+        return Err(Error::invalid(format!(
+            "project root {} is not canonical",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The trust and grant store in one trust directory. Linux and macOS only.
+#[derive(Clone, Debug)]
+pub struct TrustStore {
+    dir: PathBuf,
+}
+
+impl TrustStore {
+    /// A store in `dir`, which must be absolute and end in a directory
+    /// name. Nothing is created or checked until a call reads or writes.
+    ///
+    /// A trailing `/` or `/.` is dropped: `O_NOFOLLOW` does not apply to a
+    /// path that ends in one, so it would open a symlink's target.
+    pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir: PathBuf = dir.into();
+        if !dir.is_absolute() {
+            return Err(Error::invalid(format!(
+                "trust directory must be absolute, got {}",
+                dir.display()
+            )));
+        }
+        let normal: PathBuf = dir.components().collect();
+        if !matches!(normal.components().next_back(), Some(Component::Normal(_))) {
+            return Err(Error::invalid(format!(
+                "trust directory must end in a directory name, got {}",
+                dir.display()
+            )));
+        }
+        Ok(Self { dir: normal })
+    }
+
+    /// The store in [super::trust_dir_from_env].
+    pub fn from_env() -> Result<Self> {
+        Self::new(super::trust_dir_from_env()?)
+    }
+
+    /// The trust directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The path of a project's file, for watching it. It may not exist.
+    pub fn project_file(&self, root: &Path) -> Result<PathBuf> {
+        Ok(self.projects_path().join(file_name(&project_id(root)?)))
+    }
+
+    /// A project's grants. A missing store or file holds none. Takes no lock:
+    /// writers rename files into place, so a reader sees the old file or the
+    /// new one. Any error means no grant applies.
+    pub fn load(&self, root: &Path) -> Result<ProjectGrants> {
+        Ok(self
+            .show(root)?
+            .unwrap_or_else(|| ProjectGrants::empty(root)))
+    }
+
+    /// A project's file for `trust --show`: every entry with its `granted`
+    /// and `via`, unknown kinds included. `None` when there is no file.
+    pub fn show(&self, root: &Path) -> Result<Option<ProjectGrants>> {
+        let name = file_name(&project_id(root)?);
+        let Some(top) = open_dir(CWD, &self.dir, &self.dir)? else {
+            return Ok(None);
+        };
+        let v1_path = self.v1_path();
+        let Some(v1) = open_dir(top.as_fd(), "v1", &v1_path)? else {
+            return Ok(None);
+        };
+        let projects_path = self.projects_path();
+        let Some(projects) = open_dir(v1.as_fd(), "projects", &projects_path)? else {
+            return Ok(None);
+        };
+        read_project(&projects, &projects_path.join(&name), &name, root)
+    }
+
+    /// Validate `grant` and record it, with the current time as `granted`
+    /// and `via` (such as `jdix 0.1.0`). Creates the store as needed.
+    ///
+    /// Returns false, writing nothing, when a grant with the same pin is
+    /// already recorded. A hook grant replaces the pin for the same flake and
+    /// attribute, and a `nix-config` grant replaces the old set. Checking a
+    /// pin against the current artifact, and asking, are the caller's job.
+    pub fn allow(&self, root: &Path, grant: Grant, via: &str) -> Result<bool> {
+        let name = file_name(&project_id(root)?);
+        let grant = grant.validate()?;
+        let Some(locked) = self.lock(true)? else {
+            return Err(Error::invalid("trust store could not be created"));
+        };
+        let path = self.projects_path().join(&name);
+        let mut project = read_project(&locked.projects, &path, &name, root)?
+            .unwrap_or_else(|| ProjectGrants::empty(root));
+        if !project.add(grant, rfc3339_utc(SystemTime::now()), via) {
+            return Ok(false);
+        }
+        replace(
+            &locked.projects,
+            &self.projects_path(),
+            &name,
+            &project.to_bytes()?,
+        )?;
+        Ok(true)
+    }
+
+    /// Remove the grants `revoke` matches. Returns how many were removed;
+    /// the file is rewritten only when that is not zero.
+    pub fn revoke(&self, root: &Path, revoke: &Revoke) -> Result<usize> {
+        let name = file_name(&project_id(root)?);
+        let Some(locked) = self.lock(false)? else {
+            return Ok(0);
+        };
+        let path = self.projects_path().join(&name);
+        let Some(mut project) = read_project(&locked.projects, &path, &name, root)? else {
+            return Ok(0);
+        };
+        let removed = project.remove(revoke);
+        if removed > 0 {
+            replace(
+                &locked.projects,
+                &self.projects_path(),
+                &name,
+                &project.to_bytes()?,
+            )?;
+        }
+        Ok(removed)
+    }
+
+    /// Delete the project's file, and with it every grant, unknown kinds
+    /// included. Returns whether there was one. The file itself is not
+    /// checked first, so an unreadable or insecure file can be removed.
+    pub fn untrust(&self, root: &Path) -> Result<bool> {
+        let name = file_name(&project_id(root)?);
+        let Some(locked) = self.lock(false)? else {
+            return Ok(false);
+        };
+        let path = self.projects_path().join(&name);
+        match rustix::fs::unlinkat(&locked.projects, name.as_str(), AtFlags::empty()) {
+            Ok(()) => {}
+            Err(Errno::NOENT) => return Ok(false),
+            Err(e) => return Err(Error::io(path, e)),
+        }
+        rustix::fs::fsync(&locked.projects).map_err(|e| Error::io(self.projects_path(), e))?;
+        Ok(true)
+    }
+
+    fn v1_path(&self) -> PathBuf {
+        self.dir.join("v1")
+    }
+
+    fn projects_path(&self) -> PathBuf {
+        self.v1_path().join("projects")
+    }
+
+    /// Open the store for writing and take the exclusive lock on `v1/lock`.
+    /// With `create`, missing directories are created; without it, a missing
+    /// directory is `None`.
+    fn lock(&self, create: bool) -> Result<Option<Locked>> {
+        let top = match open_dir(CWD, &self.dir, &self.dir)? {
+            Some(top) => top,
+            None if create => create_top(&self.dir)?,
+            None => return Ok(None),
+        };
+        let v1_path = self.v1_path();
+        let Some(v1) = subdir(&top, "v1", &v1_path, create)? else {
+            return Ok(None);
+        };
+        let lock_path = v1_path.join("lock");
+        let lock = open_lock(&v1, &lock_path)?;
+        check(&lock, &lock_path, Expect::File)?;
+        loop {
+            match rustix::fs::flock(&lock, FlockOperation::LockExclusive) {
+                Ok(()) => break,
+                Err(Errno::INTR) => continue,
+                Err(e) => return Err(Error::io(&lock_path, e)),
+            }
+        }
+        let Some(projects) = subdir(&v1, "projects", &self.projects_path(), create)? else {
+            return Ok(None);
+        };
+        Ok(Some(Locked {
+            projects,
+            _lock: lock,
+        }))
+    }
+}
+
+/// An open, checked `v1/projects` while `v1/lock` is held. Dropping it
+/// releases the lock.
+struct Locked {
+    projects: File,
+    _lock: File,
+}
+
+fn file_name(id: &str) -> String {
+    format!("{id}.json")
+}
+
+#[derive(Clone, Copy)]
+enum Expect {
+    Dir,
+    File,
+}
+
+/// The ownership, mode and type checks, on an open descriptor.
+fn check(file: &File, path: &Path, expect: Expect) -> Result<()> {
+    let meta = file.metadata().map_err(|e| Error::io(path, e))?;
+    let (right_type, what, mode) = match expect {
+        Expect::Dir => (meta.is_dir(), "a directory", "0700"),
+        Expect::File => (meta.is_file(), "a regular file", "0600"),
+    };
+    if !right_type {
+        return Err(Error::insecure(path, format!("not {what}")));
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    if meta.uid() != uid {
+        return Err(Error::insecure(
+            path,
+            format!("owned by uid {}, not the current user ({uid})", meta.uid()),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(Error::insecure(
+            path,
+            format!(
+                "mode {:04o} gives group or others access; expected {mode}",
+                meta.mode() & 0o7777
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Open `v1/lock` for writing. A new lock is made 0600 whatever the umask; an
+/// existing one keeps its inode, which other writers may hold.
+fn open_lock(v1: &File, path: &Path) -> Result<File> {
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let owner = Mode::RUSR | Mode::WUSR;
+    loop {
+        match rustix::fs::openat(v1, "lock", flags, Mode::empty()) {
+            Ok(fd) => return Ok(File::from(fd)),
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(open_error(v1.as_fd(), "lock", path, e, Expect::File)),
+        }
+        match rustix::fs::openat(v1, "lock", flags | OFlags::CREATE | OFlags::EXCL, owner) {
+            Ok(fd) => {
+                let lock = File::from(fd);
+                rustix::fs::fchmod(&lock, owner).map_err(|e| Error::io(path, e))?;
+                return Ok(lock);
+            }
+            // Another writer created it first.
+            Err(Errno::EXIST) => {}
+            Err(e) => return Err(open_error(v1.as_fd(), "lock", path, e, Expect::File)),
+        }
+    }
+}
+
+/// Turn a failed `O_NOFOLLOW` open into an error, naming a symlink.
+fn open_error(dir: BorrowedFd<'_>, name: &str, path: &Path, err: Errno, expect: Expect) -> Error {
+    let stat = match err {
+        Errno::LOOP | Errno::NOTDIR => rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW),
+        _ => return Error::io(path, err),
+    };
+    match stat.map(|s| (FileType::from_raw_mode(s.st_mode), expect)) {
+        Ok((FileType::Symlink, _)) => Error::insecure(path, "is a symlink"),
+        Ok((_, Expect::Dir)) => Error::insecure(path, "not a directory"),
+        _ => Error::io(path, err),
+    }
+}
+
+/// Open and check a directory. A missing one is `None`. `name` is relative
+/// to `dir`, or absolute with [CWD].
+fn open_dir(dir: BorrowedFd<'_>, name: impl AsRef<Path>, path: &Path) -> Result<Option<File>> {
+    let name = name.as_ref();
+    match rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let file = File::from(fd);
+            check(&file, path, Expect::Dir)?;
+            Ok(Some(file))
+        }
+        Err(Errno::NOENT) => Ok(None),
+        Err(err) => Err(dir_open_error(dir, name, path, err)),
+    }
+}
+
+fn dir_open_error(dir: BorrowedFd<'_>, name: &Path, path: &Path, err: Errno) -> Error {
+    match name.to_str() {
+        Some(name) => open_error(dir, name, path, err, Expect::Dir),
+        None => Error::io(path, err),
+    }
+}
+
+/// Create the trust directory and any missing parents. The directory
+/// itself is made as [new_dir] makes one.
+fn create_top(dir: &Path) -> Result<File> {
+    if let Some(parent) = dir.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| Error::io(parent, e))?;
+    }
+    new_dir(CWD, dir, dir)
+}
+
+/// Open a subdirectory, creating it with [new_dir] when `create` is set and
+/// it is missing.
+fn subdir(parent: &File, name: &str, path: &Path, create: bool) -> Result<Option<File>> {
+    if let Some(dir) = open_dir(parent.as_fd(), name, path)? {
+        return Ok(Some(dir));
+    }
+    if !create {
+        return Ok(None);
+    }
+    new_dir(parent.as_fd(), Path::new(name), path).map(Some)
+}
+
+/// Create a directory 0700 whatever the umask, then open and check it. One
+/// another writer created first is only opened and checked. One this call
+/// created but could not make usable is removed again.
+fn new_dir(parent: BorrowedFd<'_>, name: &Path, path: &Path) -> Result<File> {
+    match rustix::fs::mkdirat(parent, name, Mode::RWXU) {
+        Ok(()) => {}
+        Err(Errno::EXIST) => {
+            return open_dir(parent, name, path)?.ok_or_else(|| Error::io(path, Errno::NOENT));
+        }
+        Err(e) => return Err(Error::io(path, e)),
+    }
+    let made = open_new_dir(parent, name, path);
+    if made.is_err() {
+        let _ = rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR);
+    }
+    made
+}
+
+/// Open a directory just created, first giving the owner access when the
+/// umask took it, and make it private.
+fn open_new_dir(parent: BorrowedFd<'_>, name: &Path, path: &Path) -> Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let opened = match rustix::fs::openat(parent, name, flags, Mode::empty()) {
+        Err(Errno::ACCESS) => {
+            chmod_unopened(parent, name, path)?;
+            rustix::fs::openat(parent, name, flags, Mode::empty())
+        }
+        opened => opened,
+    };
+    let fd = opened.map_err(|e| dir_open_error(parent, name, path, e))?;
+    make_private(File::from(fd), path)
+}
+
+/// Set a directory the owner cannot read to 0700 without opening it for
+/// reading. An `O_PATH` descriptor needs no permission on the directory,
+/// and a chmod through `/proc/self/fd` reaches the inode it opened, never a
+/// symlink put in its place.
+#[cfg(target_os = "linux")]
+fn chmod_unopened(parent: BorrowedFd<'_>, name: &Path, path: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = rustix::fs::openat(
+        parent,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| dir_open_error(parent, name, path, e))?;
+    rustix::fs::chmod(format!("/proc/self/fd/{}", fd.as_raw_fd()), Mode::RWXU)
+        .map_err(|e| Error::io(path, e))
+}
+
+/// Set a directory the owner cannot read to 0700 without opening it. With
+/// `AT_SYMLINK_NOFOLLOW`, a symlink put in its place is changed instead of
+/// its target, and the open that follows refuses it.
+#[cfg(target_os = "macos")]
+fn chmod_unopened(parent: BorrowedFd<'_>, name: &Path, path: &Path) -> Result<()> {
+    rustix::fs::chmodat(parent, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| Error::io(path, e))
+}
+
+/// Set a just-created directory we own to 0700, then check it.
+fn make_private(dir: File, path: &Path) -> Result<File> {
+    let meta = dir.metadata().map_err(|e| Error::io(path, e))?;
+    if meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw() {
+        rustix::fs::fchmod(&dir, Mode::RWXU).map_err(|e| Error::io(path, e))?;
+    }
+    check(&dir, path, Expect::Dir)?;
+    Ok(dir)
+}
+
+/// Read and check a project file in an open `v1/projects`.
+fn read_project(
+    projects: &File,
+    path: &Path,
+    name: &str,
+    root: &Path,
+) -> Result<Option<ProjectGrants>> {
+    let fd = match rustix::fs::openat(
+        projects,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(open_error(projects.as_fd(), name, path, e, Expect::File)),
+    };
+    let file = File::from(fd);
+    check(&file, path, Expect::File)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::io(path, e))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(Error::malformed(path, "larger than 4 MiB"));
+    }
+    ProjectGrants::parse(root, path, &bytes).map(Some)
+}
+
+/// Write `bytes` to a temporary file in `v1/projects`, fsync it, rename it
+/// over `name` and fsync the directory. The caller holds the lock, so one
+/// temporary name per project suffices; a stale one from a crash is removed.
+/// More than [MAX_FILE] bytes is refused, leaving the old file as it was.
+fn replace(projects: &File, dir_path: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(Error::invalid(format!(
+            "the grants for {} would be larger than 4 MiB",
+            dir_path.join(name).display()
+        )));
+    }
+    let temp = format!(".{name}.tmp");
+    let temp_path = dir_path.join(&temp);
+    match rustix::fs::unlinkat(projects, temp.as_str(), AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => return Err(Error::io(&temp_path, e)),
+    }
+    let written = (|| -> Result<()> {
+        let fd = rustix::fs::openat(
+            projects,
+            temp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| Error::io(&temp_path, e))?;
+        let mut file = File::from(fd);
+        rustix::fs::fchmod(&file, Mode::RUSR | Mode::WUSR).map_err(|e| Error::io(&temp_path, e))?;
+        file.write_all(bytes)
+            .map_err(|e| Error::io(&temp_path, e))?;
+        file.sync_all().map_err(|e| Error::io(&temp_path, e))?;
+        rustix::fs::renameat(projects, temp.as_str(), projects, name)
+            .map_err(|e| Error::io(dir_path.join(name), e))
+    })();
+    if written.is_err() {
+        let _ = rustix::fs::unlinkat(projects, temp.as_str(), AtFlags::empty());
+    }
+    written?;
+    rustix::fs::fsync(projects).map_err(|e| Error::io(dir_path, e))
+}
+
+/// `t` as RFC 3339 in UTC to the second, such as `2026-12-19T20:15:03Z`.
+/// Times before 1970 are written as the epoch.
+pub(super) fn rfc3339_utc(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (year, month, day) = civil_from_days(secs / 86_400);
+    let rem = secs % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// The proleptic Gregorian date `days` after 1970-01-01, by counting
+/// 400-year eras of 146097 days from 0000-03-01.
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}

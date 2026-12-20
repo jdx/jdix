@@ -1,0 +1,141 @@
+//! Flake orchestration over mise-pkg's evaluator, builder and store: open a
+//! flake, fetch its inputs, resolve an installable, substitute or build it,
+//! relocate it into a private prefix, keep GC roots, and capture dev-shell
+//! environments.
+//!
+//! jdix uses it today; mise's own flake pipeline is meant to move onto it.
+//! So the crate reads no configuration files or environment variables of its
+//! own, prompts for nothing and prints nothing. Callers pass [Settings], a
+//! [Reporter] for warnings and progress, and a [TrustPolicy] for a flake's
+//! `nixConfig`. Calls are blocking.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+pub mod cache;
+pub mod devenv;
+pub mod flakeref;
+pub mod fs;
+pub use mise_pkg_http as http;
+pub mod metadata;
+pub mod nix_config;
+pub mod realise;
+pub mod source;
+pub mod store;
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+pub use realise::Session;
+
+/// A failure. Messages follow upstream Nix's wording where one exists.
+#[derive(Debug)]
+pub enum Error {
+    /// Anything that went wrong.
+    Msg(String),
+    /// Something this crate refuses on purpose. The text completes
+    /// "does not support ...".
+    Unsupported(String),
+}
+
+impl Error {
+    pub fn msg(text: impl Into<String>) -> Self {
+        Self::Msg(text.into())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Msg(m) => f.write_str(m),
+            Self::Unsupported(m) => write!(f, "does not support {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+macro_rules! from_display {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Error {
+            fn from(err: $t) -> Self {
+                Self::Msg(err.to_string())
+            }
+        }
+    )*};
+}
+from_display!(
+    io::Error,
+    serde_json::Error,
+    mise_pkg_nix_build::BuildError,
+    mise_pkg_store::Error,
+    mise_pkg_nix_eval::Error
+);
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Everything the caller decides. The crate reads nothing else.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// The store root: private prefixes, roots and receipts. It must be a
+    /// private directory, and short: relocated paths must fit in the bytes of
+    /// `/nix/store/<hash>-<name>`.
+    pub root: PathBuf,
+    /// Downloaded sources. Deletable at any time.
+    pub cache_dir: PathBuf,
+    /// Binary caches, in order. `file://` caches are read directly.
+    pub substituters: Vec<String>,
+    /// `name:base64` Ed25519 keys that may sign narinfos.
+    pub trusted_public_keys: Vec<String>,
+    /// Never touch the network.
+    pub offline: bool,
+    /// Seconds.
+    pub connect_timeout: u64,
+    /// The Nix system to evaluate for; the host's when `None`.
+    pub system: Option<String>,
+    /// Report a dirty Git tree.
+    pub warn_dirty: bool,
+    /// Tunnel downloads through this proxy. The crate reads no proxy
+    /// variables itself.
+    pub proxy: Option<http::Proxy>,
+    /// The directory `~/` in a flake reference names. `None` refuses `~/`.
+    pub home: Option<PathBuf>,
+}
+
+/// Where warnings and progress go. The default discards everything.
+pub trait Reporter {
+    /// Something the user should see: a dirty tree, an ignored setting.
+    fn warn(&self, _message: &str) {}
+    /// What is about to happen: derivations to build.
+    fn progress(&self, _message: &str) {}
+    /// Detail for `-v`.
+    fn debug(&self, _message: &str) {}
+}
+
+/// Discards every report.
+pub struct Quiet;
+
+impl Reporter for Quiet {}
+
+/// Decides which of a flake's `nixConfig` settings apply. It gets the
+/// opened flake, for its project root, and every literal setting as text,
+/// and returns what to apply. The crate applies nothing on its own.
+pub trait TrustPolicy {
+    fn decide(
+        &self,
+        flake: &source::Flake,
+        settings: &std::collections::BTreeMap<String, String>,
+    ) -> Result<nix_config::Applied>;
+}
+
+/// Applies no flake setting.
+pub struct TrustNothing;
+
+impl TrustPolicy for TrustNothing {
+    fn decide(
+        &self,
+        _flake: &source::Flake,
+        _settings: &std::collections::BTreeMap<String, String>,
+    ) -> Result<nix_config::Applied> {
+        Ok(nix_config::Applied::default())
+    }
+}

@@ -242,3 +242,74 @@ echo setup-diagnostic
     assert_eq!(env.hook.as_deref(), Some(HOOK));
     assert_eq!(plan.capture_env().unwrap(), env);
 }
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn reused_capture_names_relocated_inputs_that_stay_on_the_host() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    stage_bash(&objects[1]);
+    fs::write(
+        objects[0].path.join("setup"),
+        r#"
+[[ $NIX_STORE != /nix/store && $stdenv == "$NIX_STORE"/* ]] || exit 81
+[[ ! -e /nix/store ]] || exit 82
+export PATH="$nativeBuildInputs/bin"
+export FROM_FILE="$(<"$MESSAGEPath")"
+phaseFunction() { :; }
+"#,
+    )
+    .unwrap();
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["passAsFile"] =
+        json!("MESSAGE");
+    let tool = closure
+        .derivations
+        .values()
+        .find(|drv| drv.json["name"] == "tool")
+        .unwrap()
+        .outputs["out"]
+        .clone();
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    // Relocation needs a private chain of directories.
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let inputs = temp.path().canonicalize().unwrap().join("i");
+    fs::DirBuilder::new().mode(0o700).create(&inputs).unwrap();
+    let env = plan.capture_env_reused(&inputs).unwrap();
+    let prefix = inputs.to_str().unwrap();
+    let path = &env.variables["PATH"];
+    assert!(
+        path.starts_with(prefix) && path.ends_with("/bin"),
+        "{env:?}"
+    );
+    // Relocation keeps every path the same length.
+    assert_eq!(path.len(), format!("{tool}/bin").len());
+    assert!(Path::new(path).is_dir(), "{path}");
+    assert_eq!(env.variables["NIX_STORE"], prefix);
+    assert_eq!(env.variables["FROM_FILE"], "literal $(exit 77)");
+    assert!(env.functions.contains("phaseFunction"));
+    // A second capture verifies the same inputs and leaves them alone.
+    let before: Vec<_> = walk(&inputs);
+    assert_eq!(plan.capture_env_reused(&inputs).unwrap(), env);
+    assert_eq!(walk(&inputs), before);
+    // The inputs cannot overlap a shell input.
+    assert!(matches!(
+        plan.capture_env_reused(&objects[0].path),
+        Err(BuildError::Invalid(_))
+    ));
+}
+
+fn walk(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let meta = entry.path().symlink_metadata().unwrap();
+        entries.push((entry.path(), meta.len()));
+        if meta.is_dir() {
+            entries.extend(walk(&entry.path()));
+        }
+    }
+    entries.sort();
+    entries
+}

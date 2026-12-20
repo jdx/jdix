@@ -817,8 +817,21 @@ Where this goes in the code:
   0–2, not only from layer 2: the live shell no longer has them, so a
   template must not read an inherited or outer-tool value back either.
   Layers 3–6 may still set them, as they could after any unset. The
-  launcher applies the output in the same Bash, as it applies `above`
-  today. For a command it then
+  output is a list of NUL-terminated records, in order: `name=value` sets
+  a variable, and a bare `name`, with no `=`, unsets one. For a variable
+  the launcher set from `above` that the recomposition no longer sets,
+  such as a template that reads a variable the hook removed, `__compose`
+  prints the value the base gives it (layers 0–2 with the recorded
+  exports, less the hook's removals), since setting `above` replaced that
+  value in the live shell; it prints an unset only when the base has none.
+  `__compose` already composes that base, so it needs no other input. The
+  hook's own unsets need no record, since the live shell already lacks
+  them. `PATH` is always a full value, never a
+  prefix. The launcher applies the records in the same Bash, after
+  `above`, with the same checks: each name is cleared first, a set value
+  is compared in full afterwards, and a record it cannot apply, a
+  malformed record or a non-zero exit from `__compose` ends the session
+  with status 125. For a command it then
   `exec`s the command; for `--bash` the interactive shell stays, with
   stdenv's functions. The hook runs once. This step applies only when the
   hook runs live at layer 2 (`--hook` with a persistent selection), even
@@ -960,10 +973,28 @@ evaluates, fetches, builds, runs setup, or runs the hook.
     (stored in the payload) to the session's `watch_files`.
   - **Layer generation.** Every successful prepare (`mise install`, or a
     refreshing `mise x`/`mise run`/`mise nix dev`) rewrites
-    `$MISE_STATE_DIR/flake/<project key>/generation`. The session watches it
-    even when no layer is prepared yet, so after a "not prepared" prompt the
-    next prompt recomputes as soon as `mise install` finishes. hook-env's
-    existing `latest_update` comparison is what notices the new mtime.
+    `$MISE_STATE_DIR/flake/<project key>/generation` with a new value: 128
+    random bits in hex, written to a temporary file and renamed into place
+    under the project's prepare lock. A random value, unlike a counter,
+    never repeats one a session stored, even after the file was deleted or
+    damaged. The session stores the value it last applied (a missing file
+    counts as empty), and every prompt reads the file and compares its
+    value with the stored one. The order matters: prepare stores the layer
+    in the `ActivationCache` before it writes the new value, and every
+    recompute reads the file before it looks up the layer, whatever started
+    it: a prompt that saw a new value, a changed watched file, or a `cd`
+    into the project (step 0 of the change path). The value a session
+    stores is then never newer than the layer it applied; a prepare that
+    finishes between the two reads costs one more recompute at the next
+    prompt, never a stale layer kept. A
+    different value recomputes, even when no layer is prepared yet, so after
+    a "not prepared" prompt the next prompt picks up the layer as soon as
+    `mise install` finishes. This is a direct comparison, not hook-env's
+    mtime check: `latest_update` only notices a file whose mtime is newer
+    than the newest one it saw, so a watched file with a future timestamp,
+    or a rewrite within the same millisecond, could hide the change. The
+    read is one small file per prompt; a file that cannot be read or holds
+    no valid value recomputes too.
   - **Trace size.** The trace records every path evaluation read (#464 does
     not truncate it). The session watches all of them up to
     `flake.watch_limit` (default 256 files, about 0.3 ms of `stat`s). Beyond
@@ -978,6 +1009,9 @@ evaluates, fetches, builds, runs setup, or runs the hook.
     entry identity and the capture digest.
   - Target: no measurable change from today's hook-env fast path.
 - **Change path (a watched file changed, or `cd` into the project).**
+  0. **Read the layer generation file** and keep its value for the session
+     to store. This comes first on every entry to this path, so the stored
+     value is never newer than the layer step 1 finds.
   1. **`ActivationCache::lookup`** (about 0.4 ms in #464) against the checkout.
      A hit's `payload` holds everything activation needs: the layer's own
      values (the captured variables, and the `PATH`/`XDG_DATA_DIRS` entries it
@@ -1126,7 +1160,7 @@ projects never touch the same file, and `--untrust` deletes one file.
 |---|---|---|
 | `project` | none | evaluation, realizing inputs, sandboxed setup capture, mise's tasks and `_.source` |
 | `hook` | the flake directory relative to the root, the attribute, and the hook text's SHA-256 | running that exact hook of that flake's attribute on the host. Two flakes in one project never share a grant. A new approval for the flake and attribute replaces the old pin, so going back to an old hook asks again |
-| `nix-config` | the exact substituter URLs and public keys | a flake's `nixConfig` when every substituter and key it asks for is in the grant. A new one asks for the flake's current set, and `y` replaces the grant with it. It pins nothing else. A `bash-prompt*` value applies without asking only when it is inert. One that contains `$` or a backquote, or an escape that decodes to either (`\044`, `\140`), runs code in the user's shell: it applies only for one run with `--accept-flake-config`, and is never recorded. A project's `jdix.toml` adds substituters only through this grant, like a flake's `nixConfig`. Other `nixConfig` settings follow #499's rules |
+| `nix-config` | the exact substituter URLs and public keys | a flake's `nixConfig` when every substituter and key it asks for is in the grant. A new one asks for the flake's current set, and `y` replaces the grant with it. It pins nothing else. The prompt settings are judged together, as the one `PS1` they compose: `bash-prompt-prefix`, `bash-prompt` and `bash-prompt-suffix` joined in that order, since an escape can be split across them. The composed prompt applies without asking only when it is inert: every backslash starts a display escape from a fixed list (`\u`, `\h`, `\H`, `\w`, `\W`, `\n`, `\r`, `\e`, `\a`, `\[`, `\]`, `\\`, `\t`, `\T`, `\@`, `\A`, `\d`, `\j`, `\l`, `\s`, `\v`, `\V`, `\!`, `\#`), `\$` is followed only by the end or a space, and there is no other `$` and no backquote. A piece the flake does not set (nix.conf's value, or the inherited `PS1` when there is no `bash-prompt`) joins as unknown text, never judged, so the user's own prompt never causes a refusal. The flake's pieces must then be inert next to any text: each passes on its own, one before unknown text does not end in `\$`, and one after unknown text starts with neither an octal digit, since unknown text ending in a backslash would turn it into a numeric escape (`\4` followed by `4(id)` is `$(id)`), nor `(`, `{` or `[`, since unknown text can end in `$` or `\$` (`\w\$` followed by `(id)` is `$(id)`). It may start with a backslash only for an escape whose output is fixed (`\[`, `\]`, `\e`, `\a`, `\n`, `\r`): the others insert text from the host, such as the directory, user or host name, which can itself start with `(`. Letters and the digits 8 and 9 stay allowed: `$name` and `$9` only show values. An empty flake value does not separate unknown text from the next piece. A user prompt that leaves `$(` or a backquote open is not guarded: it is broken on its own. Any other prompt, including one with a numeric escape such as `\044` or `\44`, may run code in the user's shell: it applies only for one run with `--accept-flake-config`, and is never recorded. A project's `jdix.toml` adds substituters only through this grant, like a flake's `nixConfig`. Other `nixConfig` settings follow #499's rules |
 | `go-proxy` | a `go.sum` SHA-256, or a module pattern | a proxy fetch whose `go.sum` digest is granted, or whose every module path matches a granted pattern. mise-pkg still checks each `module@version` against the list before fetching |
 | `env:<VAR>` | the name, compared without ASCII case | this project's flake layer setting that variable on data-only paths |
 
