@@ -5,7 +5,7 @@ use base64::prelude::*;
 use jdix_store::source::{TarballLimits, nar_from_files};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read};
 use zip::CompressionMethod;
 
 #[cfg(test)]
@@ -18,7 +18,7 @@ const MAX_MOD_BYTES: usize = 16 << 20;
 /// Resource bounds for preparing an offline public Go module proxy.
 #[derive(Clone, Copy, Debug)]
 pub struct GoProxyLimits {
-    /// Maximum bytes in the canonical proxy directory NAR, up to 64 MiB.
+    /// Maximum bytes in the canonical proxy directory NAR, up to 512 MiB.
     pub nar_bytes: usize,
     /// Maximum aggregate uncompressed ZIP file bytes to checksum, up to 256 MiB.
     pub zip_contents_bytes: usize,
@@ -261,7 +261,7 @@ fn zip_hash(
     limits: TarballLimits,
     remaining: &mut usize,
 ) -> io::Result<[u8; 32]> {
-    let mut archive = open_zip(bytes, limits)?;
+    let mut archive = open_zip(Cursor::new(bytes), limits)?;
     let prefix = format!("{}@{}/", module.path, module.version);
     let mut hashes = BTreeMap::new();
     for index in 0..archive.len() {
