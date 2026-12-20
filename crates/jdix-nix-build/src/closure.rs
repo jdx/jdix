@@ -1559,7 +1559,7 @@ mod tests {
                 ))
             }),
             objects: BTreeMap::new(),
-            imported_outputs: BTreeSet::new(),
+            imported_outputs: BTreeMap::new(),
             verified: VerifiedObjects::default(),
         };
         // More than the 4096-path closure resolve limit triggers Error::Limit
