@@ -15,7 +15,7 @@ Yes. By default `jdix` stores everything under `$HOME` and never touches `/nix` 
 
 ## Does `jdix` replace NixOS?
 
-No. `jdix` targets **developer workflows and CI** — flakes, dev shells, packages, apps, and native libraries on Linux and macOS. Operating-system management (`nixos-rebuild`), multi-user build daemons, and legacy `nix-env` profiles are out of scope.
+No. `jdix` targets **developer workflows and CI** — flakes, dev shells, packages, apps, and native libraries on Linux and macOS. Operating-system management (`nixos-rebuild`), multi-user build daemons, and legacy `nix-env` profiles are currently out of scope.
 
 ## Does it work with `direnv` and `devenv`?
 

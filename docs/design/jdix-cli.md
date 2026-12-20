@@ -38,7 +38,7 @@ Phase 1 covers:
 - applying a flake's `nixConfig` only after an explicit trust decision, recorded in the
   trust store that mise shares.
 
-Out of scope: the rest of `nix profile`, `nix-env`, the daemon protocol, remote builders,
+Currently out of scope: the rest of `nix profile`, `nix-env`, the daemon protocol, remote builders,
 `--store` URIs to remote stores, `nix copy` and `nixos-rebuild`. The legacy commands
 (`nix-shell -p`, `nix-build`, `nix-instantiate`, `nix-store`) come in phase 2, in the
 shim only.

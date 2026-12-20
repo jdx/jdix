@@ -61,4 +61,4 @@ Because `jdix` shares its core libraries with `mise`, you get three seamless wor
 
 ## What jdix is *not*
 
-`jdix` is built for **developer workflows and CI**, not operating-system administration. NixOS system configuration (`nixos-rebuild`), multi-user shared build daemons, and legacy `nix-env` profiles are explicitly out of scope.
+`jdix` is built for **developer workflows and CI**, not operating-system administration. NixOS system configuration (`nixos-rebuild`), multi-user shared build daemons, and legacy `nix-env` profiles are currently out of scope.
