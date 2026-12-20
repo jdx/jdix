@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 mod develop;
 mod execute;
@@ -299,6 +300,24 @@ impl ClosurePlan {
         inputs: LocalInputs<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
+        Self::for_goal_with_transport(
+            closure,
+            goal,
+            client,
+            directories,
+            inputs,
+            Transport::new(fetch),
+        )
+    }
+
+    pub(super) fn for_goal_with_transport(
+        closure: &FlakeClosure,
+        goal: Goal<'_>,
+        client: &Client,
+        directories: (&Path, &Path),
+        inputs: LocalInputs<'_>,
+        transport: impl CacheTransport,
+    ) -> Result<Self, BuildError> {
         let LocalInputs {
             mut sources,
             git,
@@ -354,7 +373,7 @@ impl ClosurePlan {
             imported_outputs: closure.imported_outputs.clone(),
             client,
             store,
-            transport: Transport::new(fetch),
+            transport,
             objects: BTreeMap::new(),
             verified: VerifiedObjects::default(),
         };
@@ -1456,18 +1475,18 @@ pub(crate) fn check_imports(
 }
 
 /// Installs objects through one transport, remembering every narinfo.
-struct Cache<'a, F> {
+struct Cache<'a, T> {
     imported_outputs: BTreeMap<String, String>,
     client: &'a Client,
     store: &'a Path,
-    transport: Transport<F>,
+    transport: T,
     objects: BTreeMap<String, LocalObject>,
     /// What this plan's installs verified. A later root reuses these
     /// without checking them again, so shared objects are checked once.
     verified: VerifiedObjects,
 }
 
-impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
+impl<T: CacheTransport> Cache<'_, T> {
     fn source(
         &mut self,
         path: &str,
@@ -1646,12 +1665,12 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         if pending.is_empty() {
             return Ok(());
         }
-        let installed = self.client.install_verbatim_many_checked_after(
+        let installed = self.transport.install_many(
+            self.client,
             &pending,
             self.store,
             &mut self.verified,
-            |key| self.transport.get(key),
-            |objects| check_imports(&self.imported_outputs, objects),
+            &self.imported_outputs,
         )?;
         for entry in installed {
             let object = local_object(entry);
@@ -1697,6 +1716,34 @@ fn is_closure_limit(err: &BuildError) -> bool {
     }
 }
 
+pub(super) trait CacheTransport {
+    type Body: Read;
+
+    fn get(&mut self, key: &str) -> io::Result<Body<Self::Body>>;
+
+    fn probe(&mut self, path: &str) -> Result<bool, BuildError> {
+        let hash = store_name(path)?
+            .split_once('-')
+            .map(|(hash, _)| hash)
+            .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
+        let key = format!("{hash}.narinfo");
+        match self.get(&key) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(BuildError::Fetch { url: key, source }),
+        }
+    }
+
+    fn install_many(
+        &mut self,
+        client: &Client,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        imported_outputs: &BTreeMap<String, String>,
+    ) -> Result<Vec<jdix_store::Installed>, BuildError>;
+}
+
 /// The caller's transport, with narinfos and definite misses remembered so
 /// each one is requested at most once.
 struct Transport<F> {
@@ -1704,7 +1751,15 @@ struct Transport<F> {
     narinfos: HashMap<String, Option<Vec<u8>>>,
 }
 
-enum Body<R> {
+/// Thread-safe counterpart to [Transport] for concurrent narinfo resolution.
+/// The mutex is never held across network I/O.
+pub(super) struct SharedTransport<F> {
+    fetch: F,
+    narinfos: Mutex<HashMap<String, Option<Vec<u8>>>>,
+    remaining: Option<Mutex<usize>>,
+}
+
+pub(super) enum Body<R> {
     Memo(Cursor<Vec<u8>>),
     Live(R),
 }
@@ -1723,19 +1778,6 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
         Self {
             fetch,
             narinfos: HashMap::new(),
-        }
-    }
-
-    fn probe(&mut self, path: &str) -> Result<bool, BuildError> {
-        let hash = store_name(path)?
-            .split_once('-')
-            .map(|(hash, _)| hash)
-            .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
-        let key = format!("{hash}.narinfo");
-        match self.get(&key) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(BuildError::Fetch { url: key, source }),
         }
     }
 
@@ -1766,6 +1808,183 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
             .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
         self.narinfos.insert(key.to_owned(), Some(bytes.clone()));
         Ok(Body::Memo(Cursor::new(bytes)))
+    }
+}
+
+impl<R: Read, F: FnMut(&str) -> io::Result<R>> CacheTransport for &mut Transport<F> {
+    type Body = R;
+
+    fn get(&mut self, key: &str) -> io::Result<Body<R>> {
+        Transport::get(self, key)
+    }
+
+    fn install_many(
+        &mut self,
+        client: &Client,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        imported_outputs: &BTreeMap<String, String>,
+    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        client.install_verbatim_many_checked_after(
+            roots,
+            store,
+            verified,
+            |key| Transport::get(self, key),
+            |objects| check_imports(imported_outputs, objects),
+        )
+    }
+}
+
+impl<R: Read, F: FnMut(&str) -> io::Result<R>> CacheTransport for Transport<F> {
+    type Body = R;
+
+    fn get(&mut self, key: &str) -> io::Result<Body<R>> {
+        Transport::get(self, key)
+    }
+
+    fn install_many(
+        &mut self,
+        client: &Client,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        imported_outputs: &BTreeMap<String, String>,
+    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        let mut this = self;
+        (&mut this).install_many(client, roots, store, verified, imported_outputs)
+    }
+}
+
+impl<F> SharedTransport<F> {
+    pub(super) fn into_raw_narinfos(self) -> HashMap<String, Option<Vec<u8>>> {
+        self.narinfos
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> SharedTransport<F> {
+    pub(super) fn new(fetch: F) -> Self {
+        Self {
+            fetch,
+            narinfos: Mutex::new(HashMap::new()),
+            remaining: None,
+        }
+    }
+
+    pub(super) fn with_limit(mut self, limit: usize) -> Self {
+        self.remaining = Some(Mutex::new(limit));
+        self
+    }
+
+    fn charge(&self, key: &str, size: usize) -> io::Result<()> {
+        if let Some(remaining) = &self.remaining {
+            let mut rem = remaining.lock().unwrap_or_else(PoisonError::into_inner);
+            *rem = rem
+                .checked_sub(key.len() + size)
+                .ok_or_else(|| io::Error::other("local receipt too large"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn get(&self, key: &str) -> io::Result<Body<R>> {
+        if !key.ends_with(".narinfo") {
+            return (self.fetch)(key).map(Body::Live);
+        }
+        {
+            let guard = self.narinfos.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(memo) = guard.get(key) {
+                return match memo {
+                    Some(bytes) => Ok(Body::Memo(Cursor::new(bytes.clone()))),
+                    None => Err(io::ErrorKind::NotFound.into()),
+                };
+            }
+        }
+        // Only the transport's own answer can be a definite miss. A failure
+        // while reading the body is a transfer error, whatever its kind.
+        // Do not hold the mutex across network I/O.
+        let reader = match (self.fetch)(key) {
+            Ok(reader) => reader,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let inserted = self
+                    .narinfos
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key.to_owned(), None)
+                    .is_none();
+                if inserted {
+                    self.charge(key, 0)?;
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                self.charge(key, 0)?;
+                return Err(e);
+            }
+        };
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_NARINFO)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
+        let len = bytes.len();
+        let inserted = self
+            .narinfos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_owned(), Some(bytes.clone()))
+            .is_none();
+        if inserted {
+            self.charge(key, len)?;
+        }
+        Ok(Body::Memo(Cursor::new(bytes)))
+    }
+}
+
+impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> CacheTransport for &SharedTransport<F> {
+    type Body = R;
+
+    fn get(&mut self, key: &str) -> io::Result<Body<R>> {
+        SharedTransport::get(self, key)
+    }
+
+    fn install_many(
+        &mut self,
+        client: &Client,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        imported_outputs: &BTreeMap<String, String>,
+    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        let this: &SharedTransport<F> = self;
+        client.install_verbatim_many_checked_after_concurrent(
+            roots,
+            store,
+            verified,
+            jdix_store::DEFAULT_CONCURRENCY,
+            |key| this.get(key),
+            |objects| check_imports(imported_outputs, objects),
+        )
+    }
+}
+
+impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> CacheTransport for SharedTransport<F> {
+    type Body = R;
+
+    fn get(&mut self, key: &str) -> io::Result<Body<R>> {
+        SharedTransport::get(self, key)
+    }
+
+    fn install_many(
+        &mut self,
+        client: &Client,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        imported_outputs: &BTreeMap<String, String>,
+    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        (&*self).install_many(client, roots, store, verified, imported_outputs)
     }
 }
 
@@ -1877,6 +2096,53 @@ mod tests {
     }
 
     #[test]
+    fn install_many_concurrent_falls_back_per_path_on_closure_limit() {
+        const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let store = tempfile::tempdir().unwrap();
+        let fetched = Mutex::new(Vec::new());
+        let client = Client::default();
+        let mut cache = Cache {
+            client: &client,
+            store: store.path(),
+            transport: SharedTransport::new(|key: &str| {
+                fetched
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(key.to_owned());
+                Err::<Cursor<Vec<u8>>, _>(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "synthetic fetch failure",
+                ))
+            }),
+            objects: BTreeMap::new(),
+            imported_outputs: BTreeMap::new(),
+            verified: VerifiedObjects::default(),
+        };
+        let paths: Vec<String> = (0..4097usize)
+            .map(|i| {
+                let mut hash = [b'0'; 32];
+                let mut n = i;
+                for slot in hash.iter_mut().rev() {
+                    *slot = ALPHABET[n % ALPHABET.len()];
+                    n /= ALPHABET.len();
+                    if n == 0 {
+                        break;
+                    }
+                }
+                format!("{STORE}{}-p{i}", std::str::from_utf8(&hash).unwrap())
+            })
+            .collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let err = cache.install_many_or_each(&refs).unwrap_err();
+        assert!(!is_closure_limit(&err), "unexpected limit error: {err}");
+        assert!(
+            matches!(err, BuildError::Cache(jdix_store::Error::Fetch { .. })),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fetched.into_inner().unwrap().len(), 1);
+    }
+
+    #[test]
     fn unsandboxed_package_plans_do_not_need_a_sandbox_shell() {
         assert!(needs_sandbox_shell(true, true, false));
         assert!(needs_sandbox_shell(true, false, true));
@@ -1904,6 +2170,37 @@ mod tests {
                 check_unsandboxed(true, false),
                 Err(Unsupported(msg)) if msg.contains("only on Linux")
             ));
+        }
+    }
+
+    #[test]
+    fn shared_transport_charges_each_narinfo_key_once() {
+        let hit_key = "hit.narinfo";
+        let hit_body = b"StorePath: /nix/store/aaaa\n";
+        let miss_key = "miss.narinfo";
+        let exact_limit = hit_key.len() + hit_body.len() + miss_key.len();
+        let transport = SharedTransport::new(|key: &str| {
+            if key == hit_key {
+                Ok(Cursor::new(hit_body.to_vec()))
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            }
+        })
+        .with_limit(exact_limit);
+
+        // First reads consume the exact budget; repeat memoized reads must not charge again.
+        for _ in 0..3 {
+            let mut out = Vec::new();
+            transport
+                .get(hit_key)
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            assert_eq!(out, hit_body);
+            assert_eq!(
+                transport.get(miss_key).err().unwrap().kind(),
+                io::ErrorKind::NotFound
+            );
         }
     }
 }

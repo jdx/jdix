@@ -165,7 +165,7 @@ impl Session {
         result
     }
 
-    fn substituter(&self) -> Substituter {
+    pub(crate) fn substituter(&self) -> Substituter {
         Substituter {
             substituters: self.substituters.borrow().clone(),
             http: self.http.clone(),
@@ -727,7 +727,8 @@ impl Session {
         if let Some(cores) = self.settings.cores {
             options = options.with_cores(cores);
         }
-        let recorded = flake.snapshot.plan_recorded(
+        let substituter = self.substituter();
+        let recorded = flake.snapshot.plan_recorded_concurrent(
             closure,
             name,
             &self.client.borrow(),
@@ -737,9 +738,11 @@ impl Session {
                 if key == missing {
                     return Err(io::ErrorKind::NotFound.into());
                 }
-                self.substitute(key)
+                substituter.get(key)
             },
-        )?;
+        );
+        substituter.flush_debug(&*self.report);
+        let recorded = recorded?;
         task.finish();
         announce(&*self.report, recorded.plan());
         let mut send = self.sender();
@@ -754,14 +757,14 @@ impl Session {
     }
 }
 
-struct Substituter {
+pub(crate) struct Substituter {
     substituters: Vec<String>,
     http: Http,
     debug: Mutex<Vec<String>>,
 }
 
 impl Substituter {
-    fn get(&self, key: &str) -> io::Result<Box<dyn Read>> {
+    pub(crate) fn get(&self, key: &str) -> io::Result<Box<dyn Read>> {
         substitute_from(&self.substituters, &self.http, key, |msg| {
             self.debug
                 .lock()
@@ -770,7 +773,7 @@ impl Substituter {
         })
     }
 
-    fn flush_debug(self, report: &dyn Reporter) {
+    pub(crate) fn flush_debug(self, report: &dyn Reporter) {
         for msg in self
             .debug
             .into_inner()

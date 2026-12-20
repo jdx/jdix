@@ -616,9 +616,15 @@ fn dev_shell_plan(
             &runtime.store,
         )?);
     }
-    match snapshot.dev_shell_recorded(closure, &session.client.borrow(), &runtime.store, |key| {
-        session.substitute(key)
-    }) {
+    let substituter = session.substituter();
+    let result = snapshot.dev_shell_recorded_concurrent(
+        closure,
+        &session.client.borrow(),
+        &runtime.store,
+        |key| substituter.get(key),
+    );
+    substituter.flush_debug(&*session.report);
+    match result {
         Ok((plan, receipt)) => {
             runtime.publish_for(&identity, &Saved { receipt })?;
             Ok(plan)
@@ -663,13 +669,16 @@ fn local_plan(
     if let Some(cores) = session.settings.cores {
         options = options.with_cores(cores);
     }
-    let recorded = snapshot.plan_dev_shell_recorded(
+    let substituter = session.substituter();
+    let recorded = snapshot.plan_dev_shell_recorded_concurrent(
         closure,
         &session.client.borrow(),
         jdix_nix_build::BuildDirs::new(&store, &builds),
         options,
-        |key: &str| session.substitute(key),
-    )?;
+        |key: &str| substituter.get(key),
+    );
+    substituter.flush_debug(&*session.report);
+    let recorded = recorded?;
     crate::realise::announce(&*session.report, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) =
