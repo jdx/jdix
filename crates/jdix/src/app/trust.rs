@@ -212,7 +212,7 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
             }
         }
         return Err(Error::msg(
-            "not running the shellHook: this dev shell has no local project to grant trust to (pass '--no-hook' to enter without running it)",
+            "not running the shellHook: this dev shell has no local project to grant trust to",
         ));
     }
     let Some((root, grant)) = hook_grant(captured)? else {
