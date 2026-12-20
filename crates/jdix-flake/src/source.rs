@@ -225,21 +225,9 @@ pub fn open_with<R: std::io::Read>(
         return open(report, warn_dirty, flake);
     };
     let fetched = jdix_nix_build::fetch_flake(&remote_url, send)?;
-    let original = match flake {
-        FlakeRef::Indirect { id, reference } => {
-            let mut m = serde_json::Map::new();
-            m.insert("id".into(), id.clone().into());
-            if let Some(r) = reference {
-                let is_rev = r.len() == 40
-                    && r.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-                m.insert(if is_rev { "rev" } else { "ref" }.into(), r.clone().into());
-            }
-            m.insert("type".into(), "indirect".into());
-            serde_json::Value::Object(m)
-        }
-        _ => fetched.original.clone(),
-    };
+    let original = flake
+        .indirect_original_json()
+        .unwrap_or_else(|| fetched.original.clone());
     let flake_dir = fetched
         .locked
         .get("dir")

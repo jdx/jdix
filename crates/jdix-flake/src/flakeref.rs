@@ -20,6 +20,7 @@ pub enum FlakeRef {
         repo: String,
         reference: Option<String>,
         params: BTreeMap<String, String>,
+        raw_query: Option<String>,
     },
     /// A registry name such as `nixpkgs`.
     Indirect {
@@ -65,7 +66,10 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
         }
     }
     if let Some(rest) = text.strip_prefix("github:") {
-        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (path, raw_query) = match rest.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (rest, None),
+        };
         let mut parts = path.splitn(3, '/');
         let owner = parts.next().unwrap_or_default();
         let repo = parts.next().unwrap_or_default();
@@ -78,7 +82,8 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
             owner: owner.into(),
             repo: repo.into(),
             reference: parts.next().map(str::to_owned),
-            params: params(query),
+            params: params(raw_query.unwrap_or_default()),
+            raw_query: raw_query.map(str::to_owned),
         });
     }
     if text.starts_with('.') || text.starts_with('/') || text.starts_with('~') {
@@ -158,18 +163,17 @@ impl FlakeRef {
                 owner,
                 repo,
                 reference,
-                params,
+                raw_query,
+                ..
             } => {
                 let mut url = format!("github:{owner}/{repo}");
                 if let Some(reference) = reference {
                     url.push('/');
                     url.push_str(reference);
                 }
-                if !params.is_empty() {
-                    let query: Vec<String> =
-                        params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                if let Some(query) = raw_query {
                     url.push('?');
-                    url.push_str(&query.join("&"));
+                    url.push_str(query);
                 }
                 Ok(Some(url))
             }
@@ -185,6 +189,24 @@ impl FlakeRef {
                 Err(Error::Unsupported(format!("the flake reference '{text}'")))
             }
         }
+    }
+
+    /// The `original` JSON object for an indirect registry reference (such as
+    /// `nixpkgs`), or `None` for non-indirect references.
+    pub fn indirect_original_json(&self) -> Option<serde_json::Value> {
+        let FlakeRef::Indirect { id, reference } = self else {
+            return None;
+        };
+        let mut m = serde_json::Map::new();
+        m.insert("id".into(), id.clone().into());
+        if let Some(r) = reference {
+            let is_rev = r.len() == 40
+                && r.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            m.insert(if is_rev { "rev" } else { "ref" }.into(), r.clone().into());
+        }
+        m.insert("type".into(), "indirect".into());
+        Some(serde_json::Value::Object(m))
     }
 }
 
@@ -333,6 +355,30 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("github:o/r/main?dir=sub")
+        );
+        assert_eq!(
+            parse_flake("github:o/r?dir=a&dir=b&flag", None)
+                .unwrap()
+                .remote_url()
+                .unwrap()
+                .as_deref(),
+            Some("github:o/r?dir=a&dir=b&flag")
+        );
+        assert_eq!(
+            parse_flake("nixpkgs", None)
+                .unwrap()
+                .indirect_original_json(),
+            Some(serde_json::json!({"id": "nixpkgs", "type": "indirect"}))
+        );
+        assert_eq!(
+            parse_flake("nixpkgs/nixos-24.11", None)
+                .unwrap()
+                .indirect_original_json(),
+            Some(serde_json::json!({
+                "id": "nixpkgs",
+                "ref": "nixos-24.11",
+                "type": "indirect"
+            }))
         );
         assert_eq!(
             parse_flake("git+https://example.com/repo.git?ref=main", None)

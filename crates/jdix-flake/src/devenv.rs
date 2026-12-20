@@ -521,7 +521,7 @@ fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Capt
     let selected = (!attr.is_empty()).then_some(attr);
     let resolved = session.resolve(&flake, &inputs, Select::DevShell(selected), &fetches)?;
     let closure = &resolved.closure;
-    let origin = Origin {
+    let origin = (!flake.is_remote()).then(|| Origin {
         root: flake.root.clone(),
         flake: if flake.flake_dir.is_empty() {
             ".".into()
@@ -531,7 +531,7 @@ fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Capt
         // As the evaluator found it, so every spelling of one shell shares
         // its hook grant.
         attribute: closure.attribute.clone(),
-    };
+    });
     let with_origin = |mut captured: Captured| {
         if let Some(var) = captured
             .env
@@ -544,7 +544,7 @@ fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Capt
                 Value::String(build_cores(session.settings.cores)),
             );
         }
-        captured.origin = Some(origin.clone());
+        captured.origin = origin.clone();
         captured
     };
 
