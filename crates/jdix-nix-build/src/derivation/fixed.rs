@@ -147,9 +147,11 @@ struct Recipe {
     fallback: bool,
 }
 
-/// A bound source that expands `mirror://` URLs.
+/// A bound source or input-derivation output that expands `mirror://` URLs.
 #[derive(Clone)]
 struct MirrorList {
+    /// The declared input (`Input::Source` or `Input::Output`).
+    input: Input,
     /// Its store base name.
     name: String,
     format: ListFormat,
@@ -218,9 +220,10 @@ pub(crate) fn fetch_input(
     drv: &str,
     json: &str,
     declared: &str,
+    input_outputs: &BTreeMap<Input, String>,
     public_go_proxy: Option<&PublicGoProxy>,
 ) -> Result<Result<Download, String>, BuildError> {
-    let fixed = planned_fixed(drv, json, declared)?;
+    let fixed = planned_fixed(drv, json, declared, input_outputs)?;
     Ok(match fixed.recipe {
         Ok(recipe) if recipe.authorized(public_go_proxy) => Ok(Download {
             drv: drv.to_owned(),
@@ -239,12 +242,17 @@ pub(crate) fn supplied_nar_hash(
     json: &str,
     declared: &str,
 ) -> Result<FixedHash, BuildError> {
-    planned_fixed(drv, json, declared)?.recursive_pin()
+    planned_fixed(drv, json, declared, &BTreeMap::new())?.recursive_pin()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn planned_fixed(drv: &str, json: &str, declared: &str) -> Result<Fixed, BuildError> {
-    let fixed = Fixed::parse(drv, json).map_err(|e| match e {
+fn planned_fixed(
+    drv: &str,
+    json: &str,
+    declared: &str,
+    input_outputs: &BTreeMap<Input, String>,
+) -> Result<Fixed, BuildError> {
+    let fixed = Fixed::parse(drv, json, input_outputs).map_err(|e| match e {
         BuildError::Json(source) => BuildError::DerivationJson {
             drv: drv.to_owned(),
             source,
@@ -269,9 +277,13 @@ pub(crate) struct Download {
 }
 
 impl Download {
-    /// Base name of the mirrors list its `mirror://` URLs need, if any.
-    pub(crate) fn mirrors(&self) -> Option<&str> {
-        self.recipe.mirrors.as_ref().map(|list| list.name.as_str())
+    /// Declared input and base name of the mirrors list its `mirror://` URLs
+    /// need, if any.
+    pub(crate) fn mirrors(&self) -> Option<(&Input, &str)> {
+        self.recipe
+            .mirrors
+            .as_ref()
+            .map(|list| (&list.input, list.name.as_str()))
     }
 
     /// Whether it has a URL the transport may be asked for, once `mirror://`
@@ -376,7 +388,11 @@ fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
 }
 
 impl Fixed {
-    pub(super) fn parse(drv: &str, text: &str) -> Result<Self, BuildError> {
+    pub(super) fn parse(
+        drv: &str,
+        text: &str,
+        input_outputs: &BTreeMap<Input, String>,
+    ) -> Result<Self, BuildError> {
         check_name(drv)?;
         let json: Json = serde_json::from_str(text)?;
         if !drv.ends_with(".drv") || json.version != 4 {
@@ -430,7 +446,7 @@ impl Fixed {
             e => e,
         })?;
         let recipe = match &json.structured_attrs {
-            Some(Attrs(attrs)) => recipe(attrs, method, hash, &inputs),
+            Some(Attrs(attrs)) => recipe(attrs, method, hash, &inputs, input_outputs),
             None => {
                 let module = (method == Method::Nar)
                     .then(|| go_proxy::recipe(&json, &inputs))
@@ -439,7 +455,7 @@ impl Fixed {
                 module
                     .or_else(|| zig_mirrors(&json, method, hash, &inputs))
                     .or_else(|| pypi_download(&json, method, &inputs))
-                    .or_else(|| unstructured_fetchurl(&json, method, hash, &inputs))
+                    .or_else(|| unstructured_fetchurl(&json, method, hash, &inputs, input_outputs))
                     .unwrap_or_else(|| {
                         Err("unsupported fetcher without structured fetchurl attributes".into())
                     })
@@ -458,10 +474,16 @@ impl Fixed {
     /// The input this realization reads, if any.
     pub(super) fn mirrors(&self) -> Option<Input> {
         let recipe = self.recipe.as_ref().ok()?;
+        recipe.mirrors.as_ref().map(|list| list.input.clone())
+    }
+
+    /// The input and expected store base name of the mirrors list, if any.
+    pub(super) fn mirrors_binding(&self) -> Option<(&Input, &str)> {
+        let recipe = self.recipe.as_ref().ok()?;
         recipe
             .mirrors
             .as_ref()
-            .map(|list| Input::Source(list.name.clone()))
+            .map(|list| (&list.input, list.name.as_str()))
     }
 
     /// Whether another ready recipe for the same output should be used
@@ -483,9 +505,11 @@ impl Fixed {
         let list = match &recipe.mirrors {
             None => None,
             Some(list) => {
+                let expected = format!("{STORE}{}", list.name);
                 let object = inputs
                     .bindings
-                    .get(&Input::Source(list.name.clone()))
+                    .get(&list.input)
+                    .filter(|path| path.as_str() == expected)
                     .and_then(|path| inputs.objects.iter().find(|o| &o.store_path == path));
                 match object.map(|object| read_list(&object.path)) {
                     Some(Ok(text)) => Some(text),
@@ -1089,6 +1113,7 @@ fn recipe(
     method: Method,
     hash: Hash,
     inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
 ) -> Result<Recipe, String> {
     let flag = |key: &str| match attrs.get(key) {
         None | Some(Value::Null) => Ok(false),
@@ -1100,7 +1125,7 @@ fn recipe(
         Some(Value::String(value)) => Ok(value.as_str()),
         Some(_) => Err(format!("{key} is not a string")),
     };
-    let urls = attrs
+    let mut urls = attrs
         .get("urls")
         .and_then(Value::as_array)
         .ok_or("unsupported fetcher without fetchurl's urls")?
@@ -1164,14 +1189,36 @@ fn recipe(
     };
     let mirrors = if urls.iter().any(|url| url.starts_with("mirror://")) {
         let list = string("mirrorsListFile")?;
-        let name = list
-            .strip_prefix(STORE)
-            .filter(|name| inputs.contains(&Input::Source((*name).to_owned())))
-            .ok_or("mirror:// URLs need mirrorsListFile among the sources")?;
-        Some(MirrorList {
-            name: name.to_owned(),
-            format: ListFormat::Nixpkgs,
-        })
+        if list.is_empty() {
+            urls.retain(|url| !url.starts_with("mirror://"));
+            if !urls.iter().any(|url| downloadable(url)) {
+                return Err("mirror:// URLs need mirrorsListFile".into());
+            }
+            None
+        } else {
+            let name = list
+                .strip_prefix(STORE)
+                .filter(|name| check_name(name).is_ok())
+                .ok_or("mirror:// URLs need mirrorsListFile among the inputs")?;
+            let source = Input::Source(name.to_owned());
+            let input = if inputs.contains(&source) {
+                source
+            } else {
+                inputs
+                    .iter()
+                    .find(|input| {
+                        matches!(input, Input::Output { .. })
+                            && input_outputs.get(*input).map(String::as_str) == Some(name)
+                    })
+                    .cloned()
+                    .ok_or("mirror:// URLs need mirrorsListFile among the inputs")?
+            };
+            Some(MirrorList {
+                input,
+                name: name.to_owned(),
+                format: ListFormat::Nixpkgs,
+            })
+        }
     } else {
         None
     };
@@ -1218,6 +1265,7 @@ fn unstructured_fetchurl(
     method: Method,
     hash: Hash,
     inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
 ) -> Option<Result<Recipe, String>> {
     stdenv_script(json, "-builder.sh", inputs)?;
     let env = &json.env;
@@ -1257,7 +1305,7 @@ fn unstructured_fetchurl(
                 attrs.insert(key.into(), Value::from(value.as_str()));
             }
         }
-        recipe(&attrs, method, hash, inputs)
+        recipe(&attrs, method, hash, inputs, input_outputs)
     })())
 }
 
@@ -1309,6 +1357,7 @@ fn zig_mirrors(
         Ok(Recipe {
             urls: vec![format!("mirror://{LINES_SITE}/{filename}{query}")],
             mirrors: Some(MirrorList {
+                input: Input::Source(name.to_owned()),
                 name: name.to_owned(),
                 format: ListFormat::Lines,
             }),

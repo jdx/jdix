@@ -161,16 +161,33 @@ impl BuildGraph {
         if doc.version != 4 {
             return Err(Unsupported("expected a v4 graph".into()));
         }
+        let mut input_outputs = BTreeMap::new();
+        for (input, path) in &inputs.bindings {
+            if matches!(input, Input::Output { .. })
+                && let Some(name) = path.strip_prefix(STORE)
+            {
+                input_outputs.insert(input.clone(), name.to_owned());
+            }
+        }
         let mut drvs = BTreeMap::new();
+        let mut raw_fixed = Vec::new();
         for (name, value) in doc.derivations {
-            let recipe = if is_fixed(value.get()) {
-                Recipe::Fixed(Fixed::parse(&name, value.get())?)
+            if is_fixed(value.get()) {
+                raw_fixed.push((name, value));
             } else {
                 let drv = Derivation::parse(&name, value.get())?;
                 drv.validate_store_build(&name)?;
-                Recipe::Build(drv)
-            };
-            drvs.insert(name, recipe);
+                for (output, out) in &drv.outputs {
+                    input_outputs
+                        .entry(edge(&name, output))
+                        .or_insert_with(|| out.path.clone());
+                }
+                drvs.insert(name, Recipe::Build(drv));
+            }
+        }
+        for (name, value) in raw_fixed {
+            let fixed = Fixed::parse(&name, value.get(), &input_outputs)?;
+            drvs.insert(name, Recipe::Fixed(fixed));
         }
         if roots.is_empty() {
             return Err(Invalid("a graph needs a root".into()));
@@ -388,8 +405,8 @@ impl BuildGraph {
                             .filter(|input| leaf_names.contains_key(input))
                             .cloned(),
                     );
-                    if let Some(input) = fixed.mirrors()
-                        && !leaf_names.contains_key(&input)
+                    if let Some((input, expected)) = fixed.mirrors_binding()
+                        && leaf_names.get(input).copied() != Some(expected)
                     {
                         return Err(Invalid(format!("missing graph input {input:?}")));
                     }
