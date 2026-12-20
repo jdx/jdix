@@ -2018,6 +2018,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "toml",
+ "usage-config",
  "usage-rs",
 ]
 
@@ -3749,10 +3750,12 @@ version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
+ "indexmap 2.15.0",
  "serde_core",
  "serde_spanned",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -3773,6 +3776,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
@@ -3918,6 +3927,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ac637f5dfd0470f9c63fa1d6e247138ccb139e3938b6ea5abcd08635e74e716"
 
 [[package]]
+name = "usage-config"
+version = "7.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1fb1d5e1345555d720416d2ae3abe9c6cd55ddd9ac58724c8c82fa1dcfee2a4"
+dependencies = [
+ "toml",
+]
+
+[[package]]
 name = "usage-derive"
 version = "7.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3935,6 +3953,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "401034445ce3a18a2e5b9035e26ec2a93e8bfddc019958e6fea3d38046153eec"
 dependencies = [
  "usage-argv",
+ "usage-config",
  "usage-derive",
  "usage-test",
 ]

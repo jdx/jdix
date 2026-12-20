@@ -168,6 +168,7 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | `jdix store gc` | Collects objects no root reaches. | `store gc` |
 | `jdix store info <path-or-ref>` | Verified narinfo metadata of a realised object, under its logical `/nix/store` path. | `path-info` |
 | `jdix trust [path]` | Grants for a project: with no flag, allows `project`; `--show [kind]` (with a kind, also the artifact as it is now and its pin), `--allow <grant>`, `--revoke <grant>`, `--untrust`. | `--accept-flake-config` (one run only) |
+| `jdix config [subcommand]`, alias `settings` | Resolved settings and provenance (`list`, `get`, `set`, `unset`, `explain`/`why`, `files`, `--json`). | `config show` |
 | `jdix doctor` | Sandbox (Bubblewrap or Seatbelt), store health, prefix length, caches and the `nix` symlink. | none |
 | `jdix nix <args...>` | The shim, without a symlink. | all |
 
@@ -177,15 +178,19 @@ in what it prints and in the `result` link. `mise nix <verb>` takes the same ver
 
 ### Configuration
 
-jdix reads, later wins:
+Settings are declared once on a `usage_rs::Config` registry and resolved with origin tracking across these layers (later wins):
 
 1. `nix.conf`, for `substituters`, `extra-substituters`, `trusted-public-keys`,
    `extra-trusted-public-keys` and `access-tokens` only, from the files the shim reads
    (see [nix.conf](#nixconf)). Tokens follow the shim's rule exactly, so a private
    source that works with `nix` works with `jdix` (gap 14);
-2. `$XDG_CONFIG_HOME/jdix/config.toml` (default `~/.config/jdix/config.toml`);
-3. `jdix.toml` in the project root;
-4. command-line flags.
+2. `$XDG_CONFIG_DIRS/jdix/config.toml` (default `/etc/xdg/jdix/config.toml`), then
+   `$XDG_CONFIG_HOME/jdix/config.toml` (default `~/.config/jdix/config.toml`);
+3. project TOML files from farthest ancestor to the current directory, and within each
+   directory `.config/jdix.toml`, `.config/jdix.local.toml`, `jdix.toml`, then
+   `jdix.local.toml`;
+4. `JDIX_*` environment variables;
+5. command-line flags.
 
 ```toml
 substituters = ["https://cache.nixos.org"]
@@ -193,7 +198,9 @@ trusted-public-keys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspc
 offline = false
 ```
 
-A project's `jdix.toml` cannot change which caches or signatures jdix trusts on its own,
+`kebab-case` is canonical and `snake_case` aliases are accepted. Global-only paths (`root`,
+`cache-dir`) are refused in project files, as are unknown keys and type mismatches.
+A project TOML file cannot change which caches or signatures jdix trusts on its own,
 exactly as a flake's `nixConfig` cannot. Its `substituters`, `extra-substituters`,
 `trusted-public-keys` and `extra-trusted-public-keys` apply only when a `nix-config`
 grant covers every URL and key they name, and then only add to the user's settings:

@@ -6,8 +6,8 @@ use super::{Context, Error, Result, dirs};
 use jdix_store::system::{self, Action, Status, Sudo};
 use std::io::Write;
 
-pub fn status(_ctx: &Context) -> Result<()> {
-    let root = dirs::root()?;
+pub fn status(ctx: &Context) -> Result<()> {
+    let root = dirs::root_from(ctx.config.root.as_deref())?;
     println!("rootless store: {}", root.display());
     let status = system::status();
     println!("system store: {status}");

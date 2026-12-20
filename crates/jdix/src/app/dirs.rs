@@ -19,8 +19,22 @@ fn xdg(var: &str, fallback: &str) -> Result<PathBuf> {
 }
 
 /// Caches that can be deleted at any time: downloaded sources and lock
-/// resolutions.
-pub fn cache() -> Result<PathBuf> {
+/// resolutions, preferring an explicit `cache-dir` setting when given and
+/// otherwise falling back to `$XDG_CACHE_HOME/jdix`.
+pub fn cache_from(configured: Option<&Path>) -> Result<PathBuf> {
+    if let Some(dir) = configured.filter(|p| !p.as_os_str().is_empty()) {
+        if !dir.is_absolute() {
+            return Err(Error::msg("cache-dir must be an absolute directory"));
+        }
+        return Ok(dir.to_path_buf());
+    }
+    if let Some(dir) = std::env::var_os("JDIX_CACHE_DIR").filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(Error::msg("JDIX_CACHE_DIR must be an absolute directory"));
+        }
+        return Ok(dir);
+    }
     Ok(xdg("XDG_CACHE_HOME", ".cache")?.join("jdix"))
 }
 
@@ -28,17 +42,32 @@ pub fn cache() -> Result<PathBuf> {
 /// `/nix/store/<hash>-<name>`, so the default is short: `~/.jdix`.
 /// `JDIX_ROOT` selects another absolute directory.
 pub fn root() -> Result<PathBuf> {
-    let root = match std::env::var_os("JDIX_ROOT") {
-        Some(root) if !root.is_empty() => {
-            let root = PathBuf::from(root);
-            if !root.is_absolute() || root.starts_with("/nix") {
-                return Err(Error::msg(
-                    "JDIX_ROOT must be an absolute directory outside /nix",
-                ));
-            }
-            root
+    root_from(None)
+}
+
+/// Store root directory, preferring an explicit `root` setting when given,
+/// then `$JDIX_ROOT`, then `~/.jdix`.
+pub fn root_from(configured: Option<&Path>) -> Result<PathBuf> {
+    let root = if let Some(root) = configured.filter(|p| !p.as_os_str().is_empty()) {
+        if !root.is_absolute() || root.starts_with("/nix") {
+            return Err(Error::msg(
+                "JDIX_ROOT must be an absolute directory outside /nix",
+            ));
         }
-        _ => home()?.canonicalize()?.join(".jdix"),
+        root.to_path_buf()
+    } else {
+        match std::env::var_os("JDIX_ROOT") {
+            Some(root) if !root.is_empty() => {
+                let root = PathBuf::from(root);
+                if !root.is_absolute() || root.starts_with("/nix") {
+                    return Err(Error::msg(
+                        "JDIX_ROOT must be an absolute directory outside /nix",
+                    ));
+                }
+                root
+            }
+            _ => home()?.canonicalize()?.join(".jdix"),
+        }
     };
     private_dir(&root)?;
     Ok(root.canonicalize()?)

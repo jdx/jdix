@@ -28,6 +28,10 @@ pub struct Config {
     pub connect_timeout: u64,
     /// `offline = true` in jdix's own configuration.
     pub offline: bool,
+    /// Private store root override from `JDIX_ROOT` or global `config.toml`.
+    pub root: Option<PathBuf>,
+    /// Source cache override from `JDIX_CACHE_DIR` or global `config.toml`.
+    pub cache_dir: Option<PathBuf>,
     /// Settings jdix read but does not use, for `-v`.
     pub ignored: BTreeSet<String>,
 }
@@ -46,6 +50,8 @@ impl Default for Config {
             bash_prompt_suffix: None,
             connect_timeout: 10,
             offline: false,
+            root: None,
+            cache_dir: None,
             ignored: BTreeSet::new(),
         }
     }
@@ -98,65 +104,6 @@ impl Config {
             }
         }
         Ok(config)
-    }
-
-    /// The native CLI's configuration: caches and keys from nix.conf, then
-    /// `$XDG_CONFIG_HOME/jdix/config.toml`, then the project's `jdix.toml`.
-    /// A project file cannot add caches or keys by itself: those need a
-    /// `nix-config` grant, so the file comes back for the caller with the
-    /// path it was read from.
-    pub fn load_native(globals: &Globals) -> Result<(Self, Option<(PathBuf, Native)>)> {
-        let nix = Self::load(&Globals::default())?;
-        let mut config = Self {
-            substituters: nix.substituters,
-            trusted_public_keys: nix.trusted_public_keys,
-            ..Self::default()
-        };
-        let user = xdg_config().map(|dir| dir.join("jdix").join("config.toml"));
-        if let Some(file) = user.as_deref().map(Native::read).transpose()?.flatten() {
-            config.apply_native(&file, true);
-        }
-        let mut project = None;
-        if let Some(path) = project_file()?
-            && let Some(file) = Native::read(&path)?
-        {
-            config.apply_native(&file, false);
-            project = Some((path, file));
-        }
-        if globals.no_warn_dirty {
-            config.warn_dirty = false;
-        }
-        if let Some(system) = &globals.system {
-            config.system = Some(system.clone());
-        }
-        Ok((config, project))
-    }
-
-    fn apply_native(&mut self, file: &Native, caches: bool) {
-        if caches {
-            if let Some(list) = &file.substituters {
-                self.substituters = list.clone();
-            }
-            self.substituters
-                .extend(file.extra_substituters.iter().cloned());
-            if let Some(list) = &file.trusted_public_keys {
-                self.trusted_public_keys = list.clone();
-            }
-            self.trusted_public_keys
-                .extend(file.extra_trusted_public_keys.iter().cloned());
-        }
-        if let Some(system) = &file.system {
-            self.system = Some(system.clone());
-        }
-        if let Some(seconds) = file.connect_timeout {
-            self.connect_timeout = seconds;
-        }
-        if let Some(warn) = file.warn_dirty {
-            self.warn_dirty = warn;
-        }
-        if let Some(offline) = file.offline {
-            self.offline = offline;
-        }
     }
 
     fn read_file(&mut self, path: &Path, optional: bool, depth: u32) -> Result<()> {
@@ -243,6 +190,152 @@ impl Config {
     }
 }
 
+/// Caches and keys read from `nix.conf` files and `NIX_CONFIG` for the native
+/// CLI, along with provenance for `jdix config explain` and `jdix config files`.
+#[derive(Clone, Debug)]
+pub struct NixCaches {
+    pub substituters: Vec<String>,
+    pub substituters_origin: Option<String>,
+    pub trusted_public_keys: Vec<String>,
+    pub trusted_public_keys_origin: Option<String>,
+    pub active_files: Vec<PathBuf>,
+}
+
+impl Default for NixCaches {
+    fn default() -> Self {
+        Self {
+            substituters: vec![DEFAULT_SUBSTITUTER.into()],
+            substituters_origin: None,
+            trusted_public_keys: vec![DEFAULT_KEY.into()],
+            trusted_public_keys_origin: None,
+            active_files: Vec::new(),
+        }
+    }
+}
+
+/// Load `substituters` and `trusted-public-keys` from `nix.conf` and
+/// `NIX_CONFIG` while tracking which file or variable set them.
+pub fn load_nix_caches() -> Result<NixCaches> {
+    let mut config = Config::default();
+    let mut out = NixCaches::default();
+    for file in files() {
+        if file.is_file() {
+            out.active_files.push(file.clone());
+        }
+        let before_subs = config.substituters.clone();
+        let before_keys = config.trusted_public_keys.clone();
+        let mut touched_subs = false;
+        let mut touched_keys = false;
+        read_file_tracked(
+            &mut config,
+            &file,
+            false,
+            0,
+            &mut touched_subs,
+            &mut touched_keys,
+        )?;
+        if touched_subs || config.substituters != before_subs {
+            out.substituters_origin = Some(format!("{}#substituters", file.display()));
+        }
+        if touched_keys || config.trusted_public_keys != before_keys {
+            out.trusted_public_keys_origin =
+                Some(format!("{}#trusted-public-keys", file.display()));
+        }
+    }
+    if let Some(text) = std::env::var_os("NIX_CONFIG") {
+        let mut touched_subs = false;
+        let mut touched_keys = false;
+        read_text_tracked(
+            &mut config,
+            &text.to_string_lossy(),
+            Path::new("."),
+            0,
+            &mut touched_subs,
+            &mut touched_keys,
+        )?;
+        if touched_subs {
+            out.substituters_origin = Some("NIX_CONFIG".to_owned());
+        }
+        if touched_keys {
+            out.trusted_public_keys_origin = Some("NIX_CONFIG".to_owned());
+        }
+    }
+    out.substituters = config.substituters;
+    out.trusted_public_keys = config.trusted_public_keys;
+    Ok(out)
+}
+
+fn read_file_tracked(
+    config: &mut Config,
+    path: &Path,
+    optional: bool,
+    depth: u32,
+    touched_subs: &mut bool,
+    touched_keys: &mut bool,
+) -> Result<()> {
+    if depth > 16 {
+        return Err(Error::msg("too many nested nix.conf includes"));
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => read_text_tracked(
+            config,
+            &text,
+            path.parent().unwrap_or(Path::new("/")),
+            depth,
+            touched_subs,
+            touched_keys,
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && optional => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && depth == 0 => Ok(()),
+        Err(err) => Err(Error::msg(format!("reading {}: {err}", path.display()))),
+    }
+}
+
+fn read_text_tracked(
+    config: &mut Config,
+    text: &str,
+    base: &Path,
+    depth: u32,
+    touched_subs: &mut bool,
+    touched_keys: &mut bool,
+) -> Result<()> {
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((file, optional)) = line
+            .strip_prefix("include ")
+            .map(|r| (r, false))
+            .or_else(|| line.strip_prefix("!include ").map(|r| (r, true)))
+        {
+            read_file_tracked(
+                config,
+                &base.join(file.trim()),
+                optional,
+                depth + 1,
+                touched_subs,
+                touched_keys,
+            )?;
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            return Err(Error::msg(format!(
+                "syntax error in configuration line '{line}'"
+            )));
+        };
+        let name = name.trim();
+        let base_name = name.strip_prefix("extra-").unwrap_or(name);
+        if base_name == "substituters" {
+            *touched_subs = true;
+        } else if base_name == "trusted-public-keys" {
+            *touched_keys = true;
+        }
+        config.set(name, value.trim())?;
+    }
+    Ok(())
+}
+
 /// Whether this command line refuses flake settings: its last word on
 /// `accept-flake-config`, where the dedicated flags win over `--option`.
 fn refused(globals: &Globals) -> bool {
@@ -283,62 +376,6 @@ fn files() -> Vec<PathBuf> {
         files.push(home.join("nix/nix.conf"));
     }
     files
-}
-
-/// `config.toml` and `jdix.toml`. Unknown keys are errors, so a typo is
-/// not silently ignored.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct Native {
-    pub substituters: Option<Vec<String>>,
-    #[serde(default)]
-    pub extra_substituters: Vec<String>,
-    pub trusted_public_keys: Option<Vec<String>>,
-    #[serde(default)]
-    pub extra_trusted_public_keys: Vec<String>,
-    pub offline: Option<bool>,
-    pub system: Option<String>,
-    pub connect_timeout: Option<u64>,
-    pub warn_dirty: Option<bool>,
-}
-
-impl Native {
-    pub fn read(path: &Path) -> Result<Option<Self>> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .map(Some)
-                .map_err(|err| Error::msg(format!("{}: {err}", path.display()))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(Error::msg(format!("reading {}: {err}", path.display()))),
-        }
-    }
-
-    /// Caches and keys the project asks for, which need a grant.
-    pub fn caches(&self) -> (Vec<String>, Vec<String>) {
-        let mut substituters = self.substituters.clone().unwrap_or_default();
-        substituters.extend(self.extra_substituters.iter().cloned());
-        let mut keys = self.trusted_public_keys.clone().unwrap_or_default();
-        keys.extend(self.extra_trusted_public_keys.iter().cloned());
-        (substituters, keys)
-    }
-}
-
-fn xdg_config() -> Option<PathBuf> {
-    match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(dir) if Path::new(&dir).is_absolute() => Some(PathBuf::from(dir)),
-        _ => std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(|home| PathBuf::from(home).join(".config")),
-    }
-}
-
-/// The nearest `jdix.toml` at or above the current directory.
-pub fn project_file() -> Result<Option<PathBuf>> {
-    let cwd = std::env::current_dir()?;
-    Ok(cwd
-        .ancestors()
-        .map(|dir| dir.join("jdix.toml"))
-        .find(|file| file.is_file()))
 }
 
 #[cfg(test)]
