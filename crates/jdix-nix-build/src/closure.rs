@@ -1276,6 +1276,32 @@ pub(crate) fn validate_imported_outputs(used: &BTreeMap<String, String>) -> Resu
     Ok(())
 }
 
+/// Find `.drv` store paths in `bytes` that are present in `closure.source_derivations`.
+fn drv_references<'a>(bytes: &[u8], closure: &'a FlakeClosure) -> Vec<&'a str> {
+    let prefix = STORE.as_bytes();
+    let mut found = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = bytes[pos..].windows(prefix.len()).position(|w| w == prefix) {
+        let start = pos + rel;
+        let name_start = start + prefix.len();
+        let mut end = name_start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || matches!(bytes[end], b'+' | b'-' | b'.' | b'_' | b'?' | b'='))
+        {
+            end += 1;
+        }
+        if let Ok(path) = std::str::from_utf8(&bytes[start..end])
+            && path.ends_with(".drv")
+            && let Some((key, _)) = closure.source_derivations.get_key_value(path)
+        {
+            found.push(key.as_str());
+        }
+        pos = name_start;
+    }
+    found
+}
+
 /// Collect the transitive `.drv` text-object closure and non-derivation source
 /// edges reachable from `roots` (bare source names in `/nix/store`).
 /// Returns `.drv` paths in postorder (dependencies first) and `(owner_drv, source_path)`
@@ -1295,6 +1321,10 @@ fn collect_source_derivations<'a>(
                 )));
             }
             pending.push((drv.as_str(), false));
+        } else if let Some(nar) = closure.generated_sources.get(&full) {
+            for drv in drv_references(nar, closure) {
+                pending.push((drv, false));
+            }
         }
     }
     let mut state: BTreeMap<&'a str, bool> = BTreeMap::new();
@@ -1351,6 +1381,13 @@ fn collect_source_derivations<'a>(
                     return Err(Invalid(format!(
                         "undeclared source {full} referenced by {drv}"
                     )));
+                }
+                if let Some(nar) = closure.generated_sources.get(&full) {
+                    for src_drv in drv_references(nar, closure) {
+                        if state.get(src_drv) != Some(&true) {
+                            pending.push((src_drv, false));
+                        }
+                    }
                 }
                 if seen_sources.insert(full.clone()) {
                     extra_sources.push((drv, full));

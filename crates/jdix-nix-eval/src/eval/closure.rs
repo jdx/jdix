@@ -420,6 +420,7 @@ impl<'a> Eval<'a> {
         let mut derivations = BTreeMap::new();
         let mut aterms = BTreeMap::new();
         let mut sources = BTreeSet::new();
+        let mut indirect_drvs = Vec::new();
         let mut pending = vec![drv_path.clone()];
         while let Some(path) = pending.pop() {
             if derivations.contains_key(&path) {
@@ -442,7 +443,12 @@ impl<'a> Eval<'a> {
             }
             while let Some(source) = indirect.pop() {
                 if records.contains_key(source.as_ref()) {
+                    if source.ends_with(".drv") {
+                        indirect_drvs.push(source.to_string());
+                    }
                     pending.push(source.to_string());
+                } else if source.ends_with(".drv") && derivations.contains_key(source.as_ref()) {
+                    indirect_drvs.push(source.to_string());
                 } else if let Some(refs) = text.remove(&source) {
                     indirect.extend(refs);
                 }
@@ -451,14 +457,15 @@ impl<'a> Eval<'a> {
             derivations.insert(path.clone(), entry);
             aterms.insert(path, aterm);
         }
-        // Retain ATerms only for recipes referenced as plain `.drv` sources and
-        // their transitive `.drv` reference closure (input derivations plus any
-        // `.drv` sources, never outputs).
+        // Retain ATerms only for recipes referenced as plain `.drv` sources
+        // (directly or via generated text sources) and their transitive `.drv`
+        // reference closure (input derivations plus any `.drv` sources, never outputs).
         let mut source_derivations = BTreeMap::new();
         let mut pending_drvs: Vec<String> = sources
             .iter()
             .filter(|source| aterms.contains_key(*source))
             .cloned()
+            .chain(indirect_drvs)
             .collect();
         while let Some(drv) = pending_drvs.pop() {
             if source_derivations.contains_key(&drv) {
