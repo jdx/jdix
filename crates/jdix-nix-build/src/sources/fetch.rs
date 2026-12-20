@@ -7,10 +7,14 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
-// Room for a nixpkgs-sized input next to ordinary ones. Each archive is
-// further limited by LargeSource: 512 MiB and 400,000 entries.
+// Room for several nixpkgs-sized inputs next to ordinary ones (matching
+// LockedFetchPolicy::default). Each archive is further limited by
+// LargeSource: 512 MiB and 400,000 entries.
+#[cfg(target_pointer_width = "64")]
+const MAX_NAR_BYTES: usize = 4 << 30;
+#[cfg(not(target_pointer_width = "64"))]
 const MAX_NAR_BYTES: usize = 1 << 30;
-const MAX_ENTRIES: usize = 400_000;
+const MAX_ENTRIES: usize = 2_000_000;
 // Cache files kept open for on-demand reads. Further inputs are read into
 // memory, so a large lock cannot exhaust the process's descriptors.
 const MAX_FILES: usize = 64;
