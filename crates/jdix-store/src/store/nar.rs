@@ -89,6 +89,7 @@ pub(crate) fn is_store_root_link(path: &Path) -> io::Result<bool> {
 /// private form starts with `../` instead.
 const SIBLING: &str = "./";
 
+#[derive(Clone)]
 pub(super) struct Links<'a> {
     pub store: &'a Path,
     pub dependencies: HashSet<&'a str>,

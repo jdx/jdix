@@ -467,32 +467,15 @@ fn transferred_bytes_count_against_the_closure_budget() {
     };
     let size = cache.file.len() as u64;
     let mut fetch = |key: &str| Ok(cache.fetch(key));
-    let mut budget = size - 1;
-    let error = install_one(
-        &object,
-        &path,
-        &links,
-        &mut fetch,
-        &mut budget,
-        None,
-        || Ok(()),
-    )
-    .err()
-    .unwrap();
+    let budget = TransferBudget::new(size - 1);
+    let error = install_one(&object, &path, &links, &mut fetch, &budget, None, || Ok(()))
+        .err()
+        .unwrap();
     assert_eq!(error.to_string(), "closure transfer limit exceeded");
     assert!(!path.exists());
-    let mut budget = size + 7;
-    install_one(
-        &object,
-        &path,
-        &links,
-        &mut fetch,
-        &mut budget,
-        None,
-        || Ok(()),
-    )
-    .unwrap();
-    assert_eq!(budget, 7);
+    let budget = TransferBudget::new(size + 7);
+    install_one(&object, &path, &links, &mut fetch, &budget, None, || Ok(())).unwrap();
+    assert_eq!(budget.remaining(), 7);
 
     let uncompressed = Object {
         compression: Compression::None,
@@ -506,14 +489,14 @@ fn transferred_bytes_count_against_the_closure_budget() {
         &path,
         &links,
         &mut never,
-        &mut budget,
+        &budget,
         None,
         || Ok(()),
     )
     .err()
     .unwrap();
     assert_eq!(error.to_string(), "size exceeded");
-    assert_eq!(budget, 7);
+    assert_eq!(budget.remaining(), 7);
 }
 
 #[test]
@@ -1772,4 +1755,152 @@ fn links_through_symlink_root_dependencies_install_and_rehash_as_signed() {
             .install(ROOT, &temp.path().join("store"), fetch)
             .is_err()
     );
+}
+
+#[test]
+fn concurrent_staging_enforces_transfer_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let _activity = install_lock(&store, false).unwrap();
+    let store_dir = File::open(&store).unwrap();
+    let batched = batched_sync(&store_dir).unwrap();
+
+    let count = 6usize;
+    let mut caches_data = Vec::with_capacity(count);
+    let mut cached_objects = Vec::with_capacity(count);
+    let mut total_bytes = 0u64;
+    for i in 0..count {
+        let store_path = format!("{PREFIX}{:0>32}-pkg-{i}", i + 1);
+        let bytes = tree(&format!("file-{i}"), ".");
+        let cache = Cache::signed(&store_path, "", &bytes, &bytes);
+        let object = cache.client.parse(&store_path, &cache.info).unwrap();
+        total_bytes += cache.file.len() as u64;
+        caches_data.push((object.url.clone(), cache.file.clone()));
+        cached_objects.push(CachedObject {
+            object,
+            cache_index: 0,
+        });
+    }
+    let client = Client::default();
+    let fetch = |key: &str| -> io::Result<io::Cursor<Vec<u8>>> {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        caches_data
+            .iter()
+            .find(|(url, _)| url == key)
+            .map(|(_, data)| io::Cursor::new(data.clone()))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    };
+    let shared_caches = [SharedCacheSource::new(&client, &fetch)];
+    let plan: Vec<PlannedObject<'_>> = cached_objects
+        .iter()
+        .map(|record| {
+            let name = &record.object.store_path[PREFIX.len()..];
+            PlannedObject {
+                record,
+                name,
+                path: store.join(name),
+                links: nar::Links {
+                    store: &store,
+                    dependencies: HashSet::new(),
+                    verbatim: true,
+                    check_root_reference: true,
+                    fingerprinted: false,
+                },
+                needs_fetch: true,
+            }
+        })
+        .collect();
+    let fetch_indices: Vec<usize> = (0..plan.len()).collect();
+    let missing = HashSet::new();
+    let install_ctx = InstallContext {
+        store: &store,
+        verbatim: true,
+        batched,
+        system: false,
+        missing: &missing,
+    };
+
+    // Tight budget (1 byte short) must fail closed and leave no leaked stage dirs.
+    let tight = TransferBudget::new(total_bytes - 1);
+    let mut trusted = VerifiedObjects::default();
+    let mut unsynced = Vec::new();
+    let mut verified = HashSet::new();
+    let mut staged_batch = Vec::new();
+    let mut check = |_: InstallEvent<'_>| Ok(());
+    let task = Task::counted("test", count as u64);
+    let mut commit = CommitState {
+        store_dir: &store_dir,
+        ctx: &install_ctx,
+        trusted: &mut trusted,
+        unsynced: &mut unsynced,
+        verified: &mut verified,
+        staged_batch: &mut staged_batch,
+        check: &mut check,
+    };
+    let err: Error = install_verbatim_plan_concurrent(
+        &plan,
+        &fetch_indices,
+        &shared_caches,
+        4,
+        &tight,
+        &task,
+        &mut commit,
+    )
+    .unwrap_err();
+    match err {
+        Error::Store { source, .. } => {
+            assert_eq!(source.to_string(), "closure transfer limit exceeded");
+        }
+        other => panic!("expected Store transfer limit error, got {other:?}"),
+    }
+    let leaked_stages: Vec<_> = fs::read_dir(&store)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| is_stage_name(&e.file_name()))
+        .collect();
+    assert!(
+        leaked_stages.is_empty(),
+        "expected no leaked stages, found {leaked_stages:?}"
+    );
+
+    // Exact budget succeeds with 0 remaining bytes.
+    let exact = TransferBudget::new(total_bytes);
+    let mut trusted = VerifiedObjects::default();
+    let mut unsynced = Vec::new();
+    let mut verified = HashSet::new();
+    let mut staged_batch = Vec::new();
+    let mut check = |_: InstallEvent<'_>| Ok(());
+    let mut commit = CommitState {
+        store_dir: &store_dir,
+        ctx: &install_ctx,
+        trusted: &mut trusted,
+        unsynced: &mut unsynced,
+        verified: &mut verified,
+        staged_batch: &mut staged_batch,
+        check: &mut check,
+    };
+    install_verbatim_plan_concurrent::<_, Error>(
+        &plan,
+        &fetch_indices,
+        &shared_caches,
+        4,
+        &exact,
+        &task,
+        &mut commit,
+    )
+    .unwrap();
+    flush_staged_batch::<Error>(
+        &mut staged_batch,
+        &store_dir,
+        &install_ctx,
+        &mut trusted,
+        &mut unsynced,
+        &mut verified,
+        &mut check,
+    )
+    .unwrap();
+    assert_eq!(exact.remaining(), 0);
+    for item in &plan {
+        assert!(item.path.exists(), "missing {}", item.path.display());
+    }
 }

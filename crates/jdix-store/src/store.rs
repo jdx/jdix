@@ -9,12 +9,14 @@ use crate::{
 use jdix_core::progress::Task;
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 
 mod claim;
 mod fingerprint;
@@ -450,12 +452,13 @@ impl Client {
     }
 
     /// Like [Self::install_verbatim_many_checked_after], but resolves and
-    /// verifies reachable narinfos concurrently level by level with up to
+    /// verifies reachable narinfos concurrently level by level and downloads,
+    /// verifies, and stages missing NAR archives concurrently with up to
     /// `max_in_flight` in-flight requests (clamped to `1..=64`).
     ///
-    /// Output order, signature verification, closure limits, fail-closed error
-    /// handling, and deterministic postorder installation match
-    /// [Self::install_verbatim_many_checked_after].
+    /// Output order, signature verification, closure limits, transfer budget
+    /// enforcement, fail-closed error handling, and deterministic postorder
+    /// installation match [Self::install_verbatim_many_checked_after].
     pub fn install_verbatim_many_checked_after_concurrent<R: Read, E: From<Error>>(
         &self,
         roots: &[&str],
@@ -535,12 +538,14 @@ impl Client {
     }
 
     /// Like [Self::install_verbatim_from_caches_checked], but resolves and
-    /// verifies reachable narinfos concurrently level by level with up to
+    /// verifies reachable narinfos concurrently level by level and downloads,
+    /// verifies, and stages missing NAR archives concurrently with up to
     /// `max_in_flight` in-flight requests (clamped to `1..=64`).
     ///
     /// Per-path cache precedence, output order, signature verification,
-    /// closure limits, fail-closed error handling, and deterministic postorder
-    /// installation match [Self::install_verbatim_from_caches_checked].
+    /// closure limits, transfer budget enforcement, fail-closed error
+    /// handling, and deterministic postorder installation match
+    /// [Self::install_verbatim_from_caches_checked].
     pub fn install_verbatim_from_caches_checked_concurrent<R: Read, E: From<Error>>(
         root: &str,
         store: &Path,
@@ -698,7 +703,7 @@ impl Client {
         let task = Task::counted("installing store paths", objects.len() as u64);
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
-        let mut transfer_budget = MAX_CLOSURE_SIZE;
+        let transfer_budget = TransferBudget::new(MAX_CLOSURE_SIZE);
         let mut pending: Vec<_> = objects.iter().rev().map(|record| (record, false)).collect();
         let batch_stage = verbatim && batched;
         let mut staged_batch: Vec<(&Object, PathBuf, nar::Links<'_>, Staged)> = Vec::new();
@@ -713,76 +718,109 @@ impl Client {
             system,
             missing: &missing,
         };
-        while let Some((record, expanded)) = pending.pop() {
-            let object = &record.object;
-            if !expanded {
-                if seen.insert(&object.store_path) {
-                    pending.push((record, true));
-                    for reference in &object.references {
-                        pending.push((by_path[reference.as_str()], false));
+        if verbatim && let InstallCaches::Concurrent(shared_caches, max_in_flight) = caches {
+            let mut order = Vec::with_capacity(objects.len());
+            let mut prior = HashSet::new();
+            let mut fetch_indices = Vec::new();
+            while let Some((record, expanded)) = pending.pop() {
+                let object = &record.object;
+                if !expanded {
+                    if seen.insert(&object.store_path) {
+                        pending.push((record, true));
+                        for reference in &object.references {
+                            pending.push((by_path[reference.as_str()], false));
+                        }
                     }
+                    continue;
                 }
-                continue;
-            }
-            let name = &object.store_path[PREFIX.len()..];
-            task.message(object.store_path.clone());
-            let path = store.join(name);
-            let links = nar::Links {
-                store: &store,
-                dependencies: object
-                    .references
-                    .iter()
-                    .filter(|r| verified.contains(r.as_str()) || staged_paths.contains(r.as_str()))
-                    .map(|r| &r[PREFIX.len()..])
-                    .collect(),
-                verbatim,
-                check_root_reference: true,
-                fingerprinted: fingerprinted.contains(object.store_path.as_str()),
-            };
-            let local = |source| Error::Store {
-                path: object.store_path.clone(),
-                source,
-            };
-            if batch_stage {
-                match check_existing(object, &path, &links, false).map_err(local)? {
-                    Some(publication) => {
-                        // Publish earlier staged dependencies before finishing a
-                        // reused dependent, preserving postorder durability.
-                        flush_staged_batch(
-                            &mut staged_batch,
-                            &store_dir,
-                            &install_ctx,
-                            trusted,
-                            &mut unsynced,
-                            &mut verified,
-                            &mut check,
-                        )?;
-                        staged_paths.clear();
-                        finish_one(
-                            object,
-                            &install_ctx,
-                            (publication, true),
-                            trusted,
-                            &mut unsynced,
-                            &mut verified,
-                            &mut check,
-                        )?;
-                        task.advance(1);
+                let name = &object.store_path[PREFIX.len()..];
+                let path = store.join(name);
+                let links = nar::Links {
+                    store: &store,
+                    dependencies: object
+                        .references
+                        .iter()
+                        .filter(|r| prior.contains(r.as_str()))
+                        .map(|r| &r[PREFIX.len()..])
+                        .collect(),
+                    verbatim: true,
+                    check_root_reference: true,
+                    fingerprinted: fingerprinted.contains(object.store_path.as_str()),
+                };
+                let needs_fetch = match path.symlink_metadata() {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        claim::refuse_claimed(&store, name).is_ok()
                     }
-                    None => {
-                        let staged = stage_one(
-                            object,
-                            name,
-                            &links,
-                            &mut |key| caches.fetch(record.cache_index, key),
-                            &mut transfer_budget,
-                            true,
-                        )
-                        .map_err(local)?;
-                        task.advance(1);
-                        staged_paths.insert(object.store_path.as_str());
-                        staged_batch.push((object, path, links, staged));
-                        if staged_batch.len() >= STAGE_BATCH {
+                    _ => false,
+                };
+                if needs_fetch {
+                    fetch_indices.push(order.len());
+                }
+                prior.insert(object.store_path.as_str());
+                order.push(PlannedObject {
+                    record,
+                    name,
+                    path,
+                    links,
+                    needs_fetch,
+                });
+            }
+            let mut commit = CommitState {
+                store_dir: &store_dir,
+                ctx: &install_ctx,
+                trusted,
+                unsynced: &mut unsynced,
+                verified: &mut verified,
+                staged_batch: &mut staged_batch,
+                check: &mut check,
+            };
+            install_verbatim_plan_concurrent(
+                &order,
+                &fetch_indices,
+                shared_caches,
+                max_in_flight,
+                &transfer_budget,
+                &task,
+                &mut commit,
+            )?;
+        } else {
+            while let Some((record, expanded)) = pending.pop() {
+                let object = &record.object;
+                if !expanded {
+                    if seen.insert(&object.store_path) {
+                        pending.push((record, true));
+                        for reference in &object.references {
+                            pending.push((by_path[reference.as_str()], false));
+                        }
+                    }
+                    continue;
+                }
+                let name = &object.store_path[PREFIX.len()..];
+                task.message(object.store_path.clone());
+                let path = store.join(name);
+                let links = nar::Links {
+                    store: &store,
+                    dependencies: object
+                        .references
+                        .iter()
+                        .filter(|r| {
+                            verified.contains(r.as_str()) || staged_paths.contains(r.as_str())
+                        })
+                        .map(|r| &r[PREFIX.len()..])
+                        .collect(),
+                    verbatim,
+                    check_root_reference: true,
+                    fingerprinted: fingerprinted.contains(object.store_path.as_str()),
+                };
+                let local = |source| Error::Store {
+                    path: object.store_path.clone(),
+                    source,
+                };
+                if batch_stage {
+                    match check_existing(object, &path, &links, false).map_err(local)? {
+                        Some(publication) => {
+                            // Publish earlier staged dependencies before finishing a
+                            // reused dependent, preserving postorder durability.
                             flush_staged_batch(
                                 &mut staged_batch,
                                 &store_dir,
@@ -793,31 +831,67 @@ impl Client {
                                 &mut check,
                             )?;
                             staged_paths.clear();
+                            finish_one(
+                                object,
+                                &install_ctx,
+                                (publication, true),
+                                trusted,
+                                &mut unsynced,
+                                &mut verified,
+                                &mut check,
+                            )?;
+                            task.advance(1);
+                        }
+                        None => {
+                            let staged = stage_one(
+                                object,
+                                name,
+                                &links,
+                                &mut |key| caches.fetch(record.cache_index, key),
+                                &transfer_budget,
+                                true,
+                            )
+                            .map_err(local)?;
+                            task.advance(1);
+                            staged_paths.insert(object.store_path.as_str());
+                            staged_batch.push((object, path, links, staged));
+                            if staged_batch.len() >= STAGE_BATCH {
+                                flush_staged_batch(
+                                    &mut staged_batch,
+                                    &store_dir,
+                                    &install_ctx,
+                                    trusted,
+                                    &mut unsynced,
+                                    &mut verified,
+                                    &mut check,
+                                )?;
+                                staged_paths.clear();
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
+                let publication = install_one(
+                    object,
+                    &path,
+                    &links,
+                    &mut |key| caches.fetch(record.cache_index, key),
+                    &transfer_budget,
+                    Some(&store_dir),
+                    || check(InstallEvent::Publishing(object)),
+                )
+                .map_err(local)?;
+                finish_one(
+                    object,
+                    &install_ctx,
+                    (publication, true),
+                    trusted,
+                    &mut unsynced,
+                    &mut verified,
+                    &mut check,
+                )?;
+                task.advance(1);
             }
-            let publication = install_one(
-                object,
-                &path,
-                &links,
-                &mut |key| caches.fetch(record.cache_index, key),
-                &mut transfer_budget,
-                Some(&store_dir),
-                || check(InstallEvent::Publishing(object)),
-            )
-            .map_err(local)?;
-            finish_one(
-                object,
-                &install_ctx,
-                (publication, true),
-                trusted,
-                &mut unsynced,
-                &mut verified,
-                &mut check,
-            )?;
-            task.advance(1);
         }
         flush_staged_batch(
             &mut staged_batch,
@@ -1102,6 +1176,342 @@ fn flush_staged_batch<'a, E: From<Error>>(
     Ok(())
 }
 
+struct PlannedObject<'a> {
+    record: &'a CachedObject,
+    name: &'a str,
+    path: PathBuf,
+    links: nar::Links<'a>,
+    needs_fetch: bool,
+}
+
+struct CommitState<'a, 'b, 'c> {
+    store_dir: &'b File,
+    ctx: &'b InstallContext<'a>,
+    trusted: &'b mut VerifiedObjects,
+    unsynced: &'b mut Vec<&'a Object>,
+    verified: &'b mut HashSet<&'a str>,
+    staged_batch: &'b mut Vec<(&'a Object, PathBuf, nar::Links<'a>, Staged)>,
+    check: &'c mut dyn FnMut(InstallEvent<'_>) -> io::Result<()>,
+}
+
+impl<'a> CommitState<'a, '_, '_> {
+    fn flush_batch<E: From<Error>>(&mut self) -> Result<(), E> {
+        flush_staged_batch(
+            self.staged_batch,
+            self.store_dir,
+            self.ctx,
+            self.trusted,
+            self.unsynced,
+            self.verified,
+            self.check,
+        )
+    }
+
+    fn finish_reused<E: From<Error>>(
+        &mut self,
+        object: &'a Object,
+        publication: Publication,
+    ) -> Result<(), E> {
+        // Publish earlier staged dependencies before finishing a reused
+        // dependent, preserving postorder durability.
+        self.flush_batch()?;
+        finish_one(
+            object,
+            self.ctx,
+            (publication, true),
+            self.trusted,
+            self.unsynced,
+            self.verified,
+            self.check,
+        )
+    }
+
+    fn commit_staged<E: From<Error>>(
+        &mut self,
+        item: &PlannedObject<'a>,
+        staged: Staged,
+    ) -> Result<(), E> {
+        let object = &item.record.object;
+        if self.ctx.batched {
+            self.staged_batch
+                .push((object, item.path.clone(), item.links.clone(), staged));
+            if self.staged_batch.len() >= STAGE_BATCH {
+                self.flush_batch()?;
+            }
+            return Ok(());
+        }
+        let local = |source| Error::Store {
+            path: object.store_path.clone(),
+            source,
+        };
+        flush_device(self.store_dir, false).map_err(local)?;
+        let publication = publish_staged(
+            staged,
+            &item.path,
+            &item.links,
+            (object.nar_size, object.nar_hash.as_str()),
+            false,
+            (self.store_dir, true),
+            || (self.check)(InstallEvent::Publishing(object)),
+        )
+        .map_err(local)?;
+        finish_one(
+            object,
+            self.ctx,
+            (publication, true),
+            self.trusted,
+            self.unsynced,
+            self.verified,
+            self.check,
+        )
+    }
+}
+
+struct StageWindow {
+    next: usize,
+    commit: usize,
+    first_err: usize,
+    stop: bool,
+    results: VecDeque<(usize, io::Result<Staged>)>,
+}
+
+struct StopStageOnPanic<'a> {
+    window: &'a Mutex<StageWindow>,
+    cvar: &'a Condvar,
+    armed: bool,
+}
+
+impl Drop for StopStageOnPanic<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.window.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stop = true;
+            self.cvar.notify_all();
+        }
+    }
+}
+
+fn commit_item_sequential<'a, R: Read, E: From<Error>>(
+    item: &PlannedObject<'a>,
+    caches: &[SharedCacheSource<'_, R>],
+    transfer_budget: &TransferBudget,
+    task: &Task,
+    commit: &mut CommitState<'a, '_, '_>,
+) -> Result<(), E> {
+    let object = &item.record.object;
+    task.message(object.store_path.clone());
+    let local = |source| Error::Store {
+        path: object.store_path.clone(),
+        source,
+    };
+    match check_existing(object, &item.path, &item.links, false).map_err(local)? {
+        Some(publication) => {
+            commit.finish_reused(object, publication)?;
+        }
+        None => {
+            let staged = stage_one(
+                object,
+                item.name,
+                &item.links,
+                &mut |key| (caches[item.record.cache_index].fetch)(key),
+                transfer_budget,
+                commit.ctx.batched,
+            )
+            .map_err(local)?;
+            commit.commit_staged(item, staged)?;
+        }
+    }
+    task.advance(1);
+    Ok(())
+}
+
+fn install_verbatim_plan_concurrent<'a, R: Read, E: From<Error>>(
+    plan: &[PlannedObject<'a>],
+    fetch_indices: &[usize],
+    caches: &[SharedCacheSource<'_, R>],
+    max_in_flight: usize,
+    transfer_budget: &TransferBudget,
+    task: &Task,
+    commit: &mut CommitState<'a, '_, '_>,
+) -> Result<(), E> {
+    let max_in_flight = max_in_flight.clamp(1, crate::MAX_CONCURRENCY);
+    let workers = fetch_indices.len().min(max_in_flight);
+    if workers <= 1 {
+        for item in plan {
+            commit_item_sequential(item, caches, transfer_budget, task, commit)?;
+        }
+        return Ok(());
+    }
+
+    let fetch_len = fetch_indices.len();
+    let batched = commit.ctx.batched;
+    let window = Mutex::new(StageWindow {
+        next: 0,
+        commit: 0,
+        first_err: usize::MAX,
+        stop: false,
+        results: VecDeque::with_capacity(workers),
+    });
+    let cvar = Condvar::new();
+    let progress = jdix_core::progress::context();
+
+    let early_result: Option<Result<(), E>> = std::thread::scope(|scope| {
+        let mut helpers = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let window = &window;
+            let cvar = &cvar;
+            let progress = progress.as_ref();
+            let work = move || {
+                jdix_core::progress::enter(progress, || {
+                    let mut stop_guard = StopStageOnPanic {
+                        window,
+                        cvar,
+                        armed: true,
+                    };
+                    loop {
+                        let fetch_pos = {
+                            let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if guard.stop
+                                    || guard.next >= fetch_len
+                                    || guard.next >= guard.first_err
+                                {
+                                    stop_guard.armed = false;
+                                    return;
+                                }
+                                if guard.next < guard.commit + workers {
+                                    let pos = guard.next;
+                                    guard.next += 1;
+                                    break pos;
+                                }
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let item = &plan[fetch_indices[fetch_pos]];
+                        let outcome = stage_one(
+                            &item.record.object,
+                            item.name,
+                            &item.links,
+                            &mut |key| (caches[item.record.cache_index].fetch)(key),
+                            transfer_budget,
+                            batched,
+                        );
+                        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                        if outcome.is_err() {
+                            guard.first_err = guard.first_err.min(fetch_pos);
+                        }
+                        if guard.stop {
+                            stop_guard.armed = false;
+                            return;
+                        }
+                        guard.results.push_back((fetch_pos, outcome));
+                        cvar.notify_all();
+                    }
+                });
+            };
+            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, work) {
+                helpers.push(handle);
+            }
+        }
+
+        let mut early: Option<Result<(), E>> = None;
+        if helpers.is_empty() {
+            for item in plan {
+                if let Err(err) =
+                    commit_item_sequential(item, caches, transfer_budget, task, commit)
+                {
+                    early = Some(Err(err));
+                    break;
+                }
+            }
+        } else {
+            let mut pending_staged: BTreeMap<usize, io::Result<Staged>> = BTreeMap::new();
+            let mut commit_fetch = 0usize;
+            for item in plan {
+                if !item.needs_fetch {
+                    if let Err(err) =
+                        commit_item_sequential(item, caches, transfer_budget, task, commit)
+                    {
+                        early = Some(Err(err));
+                        break;
+                    }
+                    continue;
+                }
+                let object = &item.record.object;
+                task.message(object.store_path.clone());
+                let local = |source| Error::Store {
+                    path: object.store_path.clone(),
+                    source,
+                };
+                let outcome = loop {
+                    if let Some(outcome) = pending_staged.remove(&commit_fetch) {
+                        break Some(outcome);
+                    }
+                    let next = {
+                        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if guard.stop {
+                                break None;
+                            }
+                            if let Some(res) = guard.results.pop_front() {
+                                break Some(res);
+                            }
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some((pos, outcome)) = next else {
+                        break None;
+                    };
+                    if pos >= commit_fetch {
+                        pending_staged.insert(pos, outcome);
+                    }
+                };
+                let Some(outcome) = outcome else {
+                    break;
+                };
+                commit_fetch += 1;
+                {
+                    let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.commit = commit_fetch;
+                    cvar.notify_all();
+                }
+                let staged = match outcome {
+                    Ok(staged) => staged,
+                    Err(err) => {
+                        early = Some(Err(local(err).into()));
+                        break;
+                    }
+                };
+                if let Err(err) = commit.commit_staged(item, staged) {
+                    early = Some(Err(err));
+                    break;
+                }
+                task.advance(1);
+            }
+            {
+                let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                guard.stop = true;
+                guard.results.clear();
+                cvar.notify_all();
+            }
+            drop(pending_staged);
+        }
+
+        for helper in helpers {
+            helper
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+        early
+    });
+
+    if let Some(result) = early_result {
+        commit.staged_batch.clear();
+        return result;
+    }
+    Ok(())
+}
+
 struct InstallContext<'a> {
     store: &'a Path,
     verbatim: bool,
@@ -1216,7 +1626,7 @@ fn open_verified<R: Read>(
     object: &Object,
     store: &Path,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
-    budget: &mut u64,
+    budget: &TransferBudget,
 ) -> io::Result<BufReader<File>> {
     // FileHash and FileSize are outside the signature, and a cache may
     // recompress an archive without updating them: cache.nixos.org serves
@@ -1287,7 +1697,7 @@ fn stage_one<R: Read>(
     basename: &str,
     links: &nar::Links,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
-    budget: &mut u64,
+    budget: &TransferBudget,
     batched: bool,
 ) -> io::Result<Staged> {
     let open = || open_verified(object, links.store, fetch, budget);
@@ -1389,7 +1799,7 @@ fn install_one<R: Read>(
     path: &Path,
     links: &nar::Links,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
-    budget: &mut u64,
+    budget: &TransferBudget,
     store_dir: Option<&File>,
     admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Publication> {
@@ -1641,19 +2051,50 @@ fn verify_existing(
     hash.finish(nar_hash)
 }
 
+// Shared closure transfer budget enforced across sequential or concurrent
+// archive transfers.
+struct TransferBudget(AtomicU64);
+
+impl TransferBudget {
+    fn new(limit: u64) -> Self {
+        Self(AtomicU64::new(limit))
+    }
+
+    fn consume(&self, bytes: u64) -> io::Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut current = self.0.load(Ordering::Relaxed);
+        loop {
+            let next = current
+                .checked_sub(bytes)
+                .ok_or_else(|| invalid("closure transfer limit exceeded"))?;
+            match self
+                .0
+                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn remaining(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 // Counts the bytes actually read from one closure's archive transfers.
 struct Metered<'a, R> {
     inner: R,
-    budget: &'a mut u64,
+    budget: &'a TransferBudget,
 }
 
 impl<R: Read> Read for Metered<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buf)?;
-        *self.budget = self
-            .budget
-            .checked_sub(read as u64)
-            .ok_or_else(|| invalid("closure transfer limit exceeded"))?;
+        self.budget.consume(read as u64)?;
         Ok(read)
     }
 }
