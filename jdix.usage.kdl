@@ -125,6 +125,10 @@ cmd store help="Manage jdix's store" subcommand_required=#true {
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[REFS]..." help="Flake references or store paths"
     }
+    cmd forget-receipt help="Discard a recorded signed receipt so the next run re-verifies afresh" {
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <SELECTION> help="Receipt selection (store path, `devshell:<drv>`, or `output:<path>`)"
+    }
 }
 cmd trust help="Show, grant or revoke trust for a project" {
     flag --show help="List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin" value_optional=#true {

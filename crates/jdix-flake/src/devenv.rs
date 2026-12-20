@@ -609,12 +609,10 @@ fn dev_shell_plan(
     }
     let identity = format!("devshell:{}", closure.drv_path);
     if let Some(saved) = runtime.read_for::<Saved>(&identity)? {
-        return Ok(saved.receipt.replay(
-            snapshot,
-            closure,
-            &session.client.borrow(),
-            &runtime.store,
-        )?);
+        return saved
+            .receipt
+            .replay(snapshot, closure, &session.client.borrow(), &runtime.store)
+            .map_err(|err| crate::realise::receipt_replay_error(&closure.drv_path, err));
     }
     let substituter = session.substituter();
     let result = snapshot.dev_shell_recorded_concurrent(

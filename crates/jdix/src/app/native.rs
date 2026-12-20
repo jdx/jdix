@@ -282,6 +282,14 @@ pub enum StoreVerb {
     Teardown(StoreTeardown),
     Gc(StoreGc),
     Info(StoreInfo),
+    ForgetReceipt(StoreForgetReceipt),
+}
+
+/// Discard a recorded signed receipt so the next run re-verifies afresh
+#[derive(Args)]
+pub struct StoreForgetReceipt {
+    /// Receipt selection (store path, `devshell:<drv>`, or `output:<path>`)
+    pub selection: String,
 }
 
 /// Set up the opt-in single-user /nix/store (runs root commands with sudo)
@@ -541,6 +549,12 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             StoreVerb::Setup(cmd) => super::system::setup(&ctx, cmd.yes),
             StoreVerb::Status(_) => super::system::status(&ctx),
             StoreVerb::Teardown(cmd) => super::system::teardown(&ctx, cmd.yes),
+            StoreVerb::ForgetReceipt(cmd) => gc::forget_receipt(
+                &ctx,
+                args::StoreForgetReceipt {
+                    selection: cmd.selection,
+                },
+            ),
         },
         Verb::Trust(cmd) => super::trust::trust(&ctx, cmd),
         Verb::Config(cmd) => settings_cli::run(cmd, &resolved, &active_files),
