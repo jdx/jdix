@@ -330,11 +330,28 @@ fn open_narinfo_shared<R>(
     Ok(None)
 }
 
-type NarinfoOutcome = Result<Option<(CachedObject, usize)>, Error>;
+type NarinfoOutcome = Result<Option<CachedObject>, Error>;
+
+fn reserve_metadata_budget(budget: &AtomicUsize, len: usize) -> bool {
+    let mut used = budget.load(Ordering::Relaxed);
+    loop {
+        let Some(total) = used
+            .checked_add(len)
+            .filter(|&total| total <= MAX_METADATA_SIZE)
+        else {
+            return false;
+        };
+        match budget.compare_exchange_weak(used, total, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(current) => used = current,
+        }
+    }
+}
 
 fn fetch_narinfo_shared<R: Read>(
     path: &str,
     caches: &[SharedCacheSource<'_, R>],
+    metadata_budget: &AtomicUsize,
 ) -> NarinfoOutcome {
     let hash = metadata::path_hash(path).ok_or(Error::InvalidPath)?;
     let key = format!("{hash}.narinfo");
@@ -351,10 +368,10 @@ fn fetch_narinfo_shared<R: Read>(
         .take(MAX_INFO + 1)
         .read_to_string(&mut text)
         .map_err(|source| Error::Fetch { key, source })?;
-    if text.len() as u64 > MAX_INFO {
+    let len = text.len();
+    if len as u64 > MAX_INFO || !reserve_metadata_budget(metadata_budget, len) {
         return Err(Error::Limit);
     }
-    let len = text.len();
     let object = caches[cache]
         .client
         .parse(path, &text)
@@ -362,13 +379,10 @@ fn fetch_narinfo_shared<R: Read>(
             path: path.to_owned(),
             reason,
         })?;
-    Ok(Some((
-        CachedObject {
-            object,
-            cache_index: cache,
-        },
-        len,
-    )))
+    Ok(Some(CachedObject {
+        object,
+        cache_index: cache,
+    }))
 }
 
 fn resolve_caches_concurrent<R: Read>(
@@ -389,7 +403,7 @@ fn resolve_caches_concurrent<R: Read>(
         }
     }
     let mut objects = Vec::new();
-    let mut metadata_size = 0usize;
+    let metadata_budget = AtomicUsize::new(0);
     let mut file_size = 0u64;
     let mut nar_size = 0u64;
     while !frontier.is_empty() {
@@ -399,7 +413,7 @@ fn resolve_caches_concurrent<R: Read>(
             (0..batch.len()).map(|_| OnceLock::new()).collect();
         if workers == 1 {
             for (idx, path) in batch.iter().enumerate() {
-                let outcome = fetch_narinfo_shared(path, caches);
+                let outcome = fetch_narinfo_shared(path, caches, &metadata_budget);
                 let stop = !matches!(outcome, Ok(Some(_)));
                 let _ = slots[idx].set(outcome);
                 if stop {
@@ -415,7 +429,7 @@ fn resolve_caches_concurrent<R: Read>(
                     if idx >= batch.len() || idx >= first_err.load(Ordering::Relaxed) {
                         break;
                     }
-                    let outcome = fetch_narinfo_shared(&batch[idx], caches);
+                    let outcome = fetch_narinfo_shared(&batch[idx], caches, &metadata_budget);
                     if !matches!(outcome, Ok(Some(_))) {
                         first_err.fetch_min(idx, Ordering::Relaxed);
                     }
@@ -438,7 +452,7 @@ fn resolve_caches_concurrent<R: Read>(
             let outcome = slot
                 .into_inner()
                 .expect("every frontier entry before the first error was resolved");
-            let Some((record, len)) = outcome? else {
+            let Some(record) = outcome? else {
                 return if roots == [path.as_str()] {
                     Ok(None)
                 } else {
@@ -446,10 +460,6 @@ fn resolve_caches_concurrent<R: Read>(
                     Err(missing_narinfo(format!("{hash}.narinfo")))
                 };
             };
-            metadata_size += len;
-            if metadata_size > MAX_METADATA_SIZE {
-                return Err(Error::Limit);
-            }
             file_size += record.object.file_size;
             nar_size += record.object.nar_size;
             let limit = metadata::MAX_CLOSURE_SIZE;

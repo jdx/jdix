@@ -315,6 +315,96 @@ fn concurrent_resolve_from_caches_honors_precedence_and_fail_closed() {
 }
 
 #[test]
+fn concurrent_resolve_rejects_invalid_narinfo_crossing_metadata_budget_with_limit() {
+    const MAX_INFO: usize = 64 * 1024;
+    const MAX_METADATA_SIZE: usize = 16 << 20;
+    let key_name = "budget-cache-1";
+    let key = SigningKey::from_bytes(&[55; 32]);
+    let pub_b64 = encode_base64(key.verifying_key().as_bytes());
+    let client = Client::new(&format!("{key_name}:{pub_b64}")).expect("valid client key");
+
+    let count = 256usize;
+    let level1_paths: Vec<String> = (1..=count)
+        .map(|i| format!("/nix/store/{}-pad-{i}", synthetic_hash(i + 1)))
+        .collect();
+    let root = format!("/nix/store/{}-root", synthetic_hash(1));
+    let invalid_leaf = format!("/nix/store/{}-invalid", synthetic_hash(count + 2));
+
+    let pad_to_len = |mut text: String, target: usize| {
+        let prefix = "X-Pad: ";
+        assert!(text.len() + prefix.len() < target);
+        text.push_str(prefix);
+        text.extend(std::iter::repeat_n('a', target - text.len() - 1));
+        text.push('\n');
+        assert_eq!(text.len(), target);
+        text
+    };
+
+    let mut narinfos = HashMap::new();
+    let root_text = make_signed_narinfo(&key, key_name, &root, &level1_paths, 1024);
+    let root_len = root_text.len();
+    narinfos.insert(
+        format!(
+            "{}.narinfo",
+            &root["/nix/store/".len().."/nix/store/".len() + 32]
+        ),
+        root_text,
+    );
+
+    // Leave strictly less than MAX_INFO bytes remaining after level 1.
+    let target_per_entry = MAX_INFO - 100;
+    let mut total_before_leaf = root_len;
+    for (i, path) in level1_paths.iter().enumerate() {
+        let refs = if i == 0 {
+            std::slice::from_ref(&invalid_leaf)
+        } else {
+            &[]
+        };
+        let text = pad_to_len(
+            make_signed_narinfo(&key, key_name, path, refs, 1024),
+            target_per_entry,
+        );
+        total_before_leaf += text.len();
+        narinfos.insert(
+            format!(
+                "{}.narinfo",
+                &path["/nix/store/".len().."/nix/store/".len() + 32]
+            ),
+            text,
+        );
+    }
+    assert!(total_before_leaf < MAX_METADATA_SIZE);
+    assert!(total_before_leaf + MAX_INFO > MAX_METADATA_SIZE);
+
+    // Malformed narinfo whose raw length pushes cumulative metadata past 16 MiB.
+    let invalid_key = format!(
+        "{}.narinfo",
+        &invalid_leaf["/nix/store/".len().."/nix/store/".len() + 32]
+    );
+    let invalid_text = "not a valid narinfo\n".to_owned() + &"x".repeat(MAX_INFO - 20);
+    assert_eq!(invalid_text.len(), MAX_INFO);
+    narinfos.insert(invalid_key, invalid_text);
+
+    let fetch = |key: &str| {
+        narinfos
+            .get(key)
+            .map(|t| io::Cursor::new(t.clone()))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    };
+
+    assert!(matches!(client.resolve(&root, fetch), Err(Error::Limit)));
+    assert!(matches!(
+        client.resolve_concurrent(&root, 8, fetch),
+        Err(Error::Limit)
+    ));
+    let sources = [SharedCacheSource::new(&client, &fetch)];
+    assert!(matches!(
+        Client::resolve_from_caches_concurrent(&root, &sources, 8),
+        Err(Error::Limit)
+    ));
+}
+
+#[test]
 #[ignore = "synthetic RTT benchmark"]
 fn bench_concurrent_resolve_rtt() {
     let fixture = build_synthetic_fixture(40, 42, "bench-cache-1");
