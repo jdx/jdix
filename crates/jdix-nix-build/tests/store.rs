@@ -584,6 +584,9 @@ fn builds_and_stages_symlink_root_outputs_in_bubblewrap() {
 
 #[test]
 fn discards_stray_builder_entries_in_store_without_promoting_them() {
+    if jdix_nix_build::check_sandbox().is_err() {
+        return;
+    }
     let tmp = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()
