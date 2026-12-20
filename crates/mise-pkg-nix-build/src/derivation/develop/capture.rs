@@ -215,8 +215,9 @@ const NO_CERT_FILE: &str = "/no-cert-file.crt";
 ///
 /// Variables are the exported scalar variables after setup, minus host
 /// identity, the sandbox's private directories and the shell's own outputs.
-/// Store paths appear as the sandbox saw them: the original store paths on
-/// Linux, the reused relocated inputs on macOS.
+/// Store paths appear as the sandbox saw them: the original store paths
+/// from `capture_env` on Linux, and the reused relocated inputs from
+/// `capture_env_reused` on Linux and from macOS captures.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DevShellEnv {
     pub variables: BTreeMap<String, String>,
