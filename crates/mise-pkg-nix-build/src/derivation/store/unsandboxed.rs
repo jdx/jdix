@@ -404,17 +404,27 @@ fn registry(system: &SystemStore) -> Result<Option<Registry>, BuildError> {
 fn local_inputs(
     registry: Option<&Registry>,
     store: &HeldStore,
-    in_place: &[String],
+    in_place: &[&LocalObject],
 ) -> Result<Vec<Object>, BuildError> {
     let Some(registry) = registry else {
         return Ok(Vec::new());
     };
     let mut objects = Vec::new();
-    for path in in_place {
-        if let Some(object) = registry.local(path)? {
+    for expected in in_place {
+        if let Some(object) = registry.local(&expected.store_path)? {
+            if object.nar_hash != expected.nar_hash {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} in the system store does not have the input's NAR hash {}",
+                        expected.store_path, expected.nar_hash
+                    ),
+                )
+                .into());
+            }
             objects.push(object);
-        } else if store.entry(&path[STORE.len()..]).is_none() {
-            return Err(gone(path));
+        } else if store.entry(&expected.store_path[STORE.len()..]).is_none() {
+            return Err(gone(&expected.store_path));
         }
     }
     Ok(objects)
@@ -463,22 +473,22 @@ fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
 /// after this process dies, removes the copy, so an unsandboxed build adds
 /// no object to the store that reclaim can't account for. An input another
 /// build has claimed fails this one.
-/// Returns the claims and the store paths of the inputs used in place.
+/// Returns the claims and the inputs used in place.
 fn claim_inputs<'a>(
     system: &SystemStore,
     store: &HeldStore,
     closure: impl IntoIterator<Item = &'a LocalObject>,
-) -> Result<(Vec<Claim>, Vec<String>), BuildError> {
+) -> Result<(Vec<Claim>, Vec<&'a LocalObject>), BuildError> {
     let mut claims = Vec::new();
     let mut in_place = Vec::new();
     for object in closure {
         if object.path.as_os_str() == object.store_path.as_str() {
-            in_place.push(object.store_path.clone());
+            in_place.push(object);
             continue;
         }
         match claim_input(system, store, object) {
             Ok(Some(claim)) => claims.push(claim),
-            Ok(None) => in_place.push(object.store_path.clone()),
+            Ok(None) => in_place.push(object),
             Err(error) => {
                 release_inputs(claims)?;
                 return Err(error);

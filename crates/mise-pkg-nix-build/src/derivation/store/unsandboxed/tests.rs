@@ -624,6 +624,39 @@ fn an_input_used_in_place_survives_reclaim_while_the_build_runs() {
     assert!(fixture.store.join(INPUT).exists());
     assert_eq!(reclaim(211).unwrap().objects, 1);
     assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
+
+    // If another local output replaces the path with different bytes before the
+    // build leases it, an in-place input whose recorded NAR hash differs from
+    // the plan's expected hash is refused rather than leased.
+    let other = Fixture::new();
+    let mut replacement = private_input(&other);
+    fs::set_permissions(&replacement.path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        replacement.path.join("data"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fs::write(replacement.path.join("data"), "replaced").unwrap();
+    crate::output::canonicalize(&replacement.path, 0).unwrap();
+    let digest = crate::output::nar_digest::<sha2::Sha256>(&replacement.path).unwrap();
+    replacement.nar_hash = crate::derivation::store::nix32(&digest.into());
+    crate::closure::publish_in_system_store(vec![replacement], &fixture.open().unwrap()).unwrap();
+    let mut in_place_expected = input.clone();
+    in_place_expected.path = PathBuf::from(&input.store_path);
+    let mut second = fixture.plan(r#"mkdir -p "$out""#);
+    second.directory = fixture.builds.join("fixture-replaced");
+    second
+        .closure
+        .insert(in_place_expected.store_path.clone(), in_place_expected);
+    let error = second
+        .execute_unsandboxed_in(&|| fixture.open())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not have the input's NAR hash"),
+        "{error}"
+    );
 }
 
 #[test]
