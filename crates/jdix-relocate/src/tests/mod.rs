@@ -337,6 +337,66 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
 }
 
 #[test]
+fn non_utf8_data_without_nuls_relocates_only_when_references_have_ascii_boundaries() {
+    let objects = &jq()[..2];
+    let dep = &objects[0].store_path;
+    let out = &objects[1].store_path;
+
+    // A synthetic non-UTF-8 derivation fixture: invalid UTF-8 away from store
+    // references, no NUL bytes, and ASCII quotes/slashes around every path.
+    let mut fixture = Vec::new();
+    fixture.extend_from_slice(b"Derive([(\"out\",\"");
+    fixture.extend_from_slice(out.as_bytes());
+    fixture.extend_from_slice(b"\",\"\",\"\")],[],[],\"x86_64-linux\",\"");
+    fixture.extend_from_slice(dep.as_bytes());
+    fixture.extend_from_slice(b"/bin/sh\",[\"-c\",\"echo \xff\xfe\"],[(\"out\",\"");
+    fixture.extend_from_slice(out.as_bytes());
+    fixture.extend_from_slice(b"\")])\n");
+
+    let source = private();
+    fs::create_dir(input(source.path(), &objects[0])).unwrap();
+    let root = input(source.path(), &objects[1]);
+    fs::create_dir_all(root.join("tests/fixtures")).unwrap();
+    fs::write(root.join("tests/fixtures/non-utf8-1.drv"), &fixture).unwrap();
+
+    let prefix = private();
+    let report = relocate(source.path(), prefix.path(), prefix.path(), objects).unwrap();
+    assert_eq!(report.text_files_changed, 1);
+    report.verify_at(prefix.path()).unwrap();
+    assert_eq!(
+        crate::verify_relocated(source.path(), prefix.path(), objects).unwrap(),
+        report
+    );
+    let rewritten = fs::read(report.objects[1].path.join("tests/fixtures/non-utf8-1.drv")).unwrap();
+    assert_eq!(rewritten.len(), fixture.len());
+    assert!(
+        rewritten
+            .windows(b"echo \xff\xfe".len())
+            .any(|w| w == b"echo \xff\xfe")
+    );
+    assert!(!rewritten.windows(dep.len()).any(|w| w == dep.as_bytes()));
+
+    // Works with a non-ASCII UTF-8 prefix as well, while still refusing NULs,
+    // binary magics, and non-ASCII bytes directly abutting a store reference.
+    let unicode = Paths::new(Path::new("/home/é/.p"), objects).unwrap();
+    let mut copy = fixture.clone();
+    assert!(!binary::rewrite(&mut copy, &unicode, &mut Report::default()).unwrap());
+    assert_eq!(copy.len(), fixture.len());
+
+    let paths = Paths::new(Path::new("/home/user/.p"), objects).unwrap();
+    for bad in [
+        [b"\xff".as_slice(), dep.as_bytes()].concat(),
+        [dep.as_bytes(), b"\xff".as_slice()].concat(),
+        [b"\xff\0\n".as_slice(), dep.as_bytes()].concat(),
+        [b"\xca\xfe\xba\xbe ".as_slice(), dep.as_bytes()].concat(),
+    ] {
+        let mut data = bad;
+        let err = binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+    }
+}
+
+#[test]
 fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     let objects = jq();
     let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();

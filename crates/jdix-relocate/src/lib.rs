@@ -108,7 +108,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 16;
+pub const TRANSFORM_VERSION: u32 = 17;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -244,7 +244,9 @@ impl Report {
 /// names can change with closure membership. Use the full source identities
 /// in the report for comparisons.
 ///
-/// This version handles UTF-8 text, classic terminfo tabset paths, strings in
+/// This version handles UTF-8 text (and NUL-free non-UTF-8 text whose store
+/// references sit between ASCII boundaries), classic terminfo tabset paths,
+/// strings in
 /// hash-based CPython 3.11 to 3.15 bytecode (checked files record the
 /// relocated source's hash and must match the original source; a source
 /// that relocates may be reached through one relative link to a file of its
