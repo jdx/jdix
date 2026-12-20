@@ -824,8 +824,9 @@ impl StorePlan {
         remove_tree(&build)?;
         remove_tree(&etc)?;
         // Bubblewrap leaves an empty mount point for every bind-mounted object
-        // and a symlink for every symlink-root input. Anything else besides the
-        // outputs was written by the builder.
+        // and a symlink for every symlink-root input. Discard any stray entries
+        // the builder wrote into `/nix/store` (such as `/nix/store/.links` from
+        // nested Nix tools), matching Nix's ephemeral chroot `/nix/store`.
         let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
         let mut seen_inputs = 0;
         for entry in fs::read_dir(&store)? {
@@ -837,7 +838,8 @@ impl StorePlan {
             let path = entry.path();
             let meta = path.symlink_metadata()?;
             let Some(object) = name.to_str().and_then(|n| self.closure.get(n)) else {
-                return Err(BuildError::Output(path));
+                remove_tree(&path)?;
+                continue;
             };
             let source_is_link = object.path.symlink_metadata()?.is_symlink();
             let ok = if source_is_link {
