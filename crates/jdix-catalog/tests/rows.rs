@@ -28,7 +28,7 @@ fn sha(bytes: &[u8]) -> String {
 }
 
 fn run(command: &str, paths: &[&Path]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"))
+    Command::new(env!("CARGO_BIN_EXE_jdix-catalog"))
         .arg(command)
         .args(paths)
         .output()
@@ -281,7 +281,7 @@ fn verified_rows_fail_if_stdout_cannot_be_flushed() {
         .write(true)
         .open("/dev/full")
         .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"))
+    let result = Command::new(env!("CARGO_BIN_EXE_jdix-catalog"))
         .arg("verify-rows")
         .arg(review)
         .arg(dir.path())

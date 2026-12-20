@@ -31,7 +31,7 @@ fn stage(dest: &Path, sequence: &str, rows: &[PathBuf]) -> Output {
     let (input, mut writer) = std::io::pipe().unwrap();
     writer.write_all(&[7; 32]).unwrap();
     drop(writer);
-    Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"))
+    Command::new(env!("CARGO_BIN_EXE_jdix-catalog"))
         .arg("stage-install")
         .arg(dest)
         .args([sequence, "100", "200"])
@@ -115,7 +115,7 @@ fn stage_is_reproducible_and_resolves_jq() {
 }
 
 fn verify(dest: &Path, now: &str, checkpoint: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"))
+    Command::new(env!("CARGO_BIN_EXE_jdix-catalog"))
         .arg("verify")
         .arg(dest.join("catalog"))
         .arg(dest.join("public.key"))
@@ -144,7 +144,7 @@ fn standalone_catalog_accepts_dash_prefixed_paths() {
     fs::copy(fixture(), dir.path().join("--help")).unwrap();
 
     let cli = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jdix-catalog"));
         command.current_dir(dir.path());
         command
     };

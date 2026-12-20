@@ -48,6 +48,8 @@ git grep -lzI -i -e 'mise[-_]pkg' -- . ':!*CHANGELOG.md' ':!Cargo.lock' \
     # agents, and the mise_pkg_store key in scoreboard.py.
     s{(?<![.\w])mise-pkg-($alt)(?![-\w]|/["\d]| v\d)}{jdix-$1}g;
     s{(?<![\w"])mise_pkg_($alt_rs)(?![\w"])}{jdix_$1}g;
+    # Cargo names the path variable of a binary target after it.
+    s{CARGO_BIN_EXE_mise-pkg-($alt)(?![-\w])}{CARGO_BIN_EXE_jdix-$1}g;
     s{\bmise-pkg-fuzz\b}{jdix-fuzz}g;
     # The root package, mise-pkg -> jdix-lib.
     s{\bmise_pkg(?=::)}{jdix_lib}g;

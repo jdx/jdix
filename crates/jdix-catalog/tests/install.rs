@@ -41,7 +41,7 @@ fn stage(dest: &Path, cache: &Path) -> std::process::Output {
     let (input, mut writer) = std::io::pipe().unwrap();
     writer.write_all(&[7; 32]).unwrap();
     drop(writer);
-    Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"))
+    Command::new(env!("CARGO_BIN_EXE_jdix-catalog"))
         .arg("stage-install")
         .arg(dest)
         .args(["1", "100", "200"])
@@ -136,7 +136,7 @@ fn preflight_rejects_a_valid_but_different_transport_record() {
     assert!(staged.status.success());
 
     let preflight = |cache: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"))
+        Command::new(env!("CARGO_BIN_EXE_jdix-catalog"))
             .arg("verify-install")
             .arg(dest.join("catalog"))
             .arg(dest.join("public.key"))

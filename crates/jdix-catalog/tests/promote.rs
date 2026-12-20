@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"))
+    Command::new(env!("CARGO_BIN_EXE_jdix-catalog"))
 }
 
 fn fixture() -> PathBuf {
