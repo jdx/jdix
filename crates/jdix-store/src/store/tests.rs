@@ -1904,3 +1904,46 @@ fn concurrent_staging_enforces_transfer_budget() {
         assert!(item.path.exists(), "missing {}", item.path.display());
     }
 }
+
+#[test]
+fn install_source_verbatim_preserves_interior_links_and_rejects_root_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("sources");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let identity =
+        |nar: &[u8]| crate::identity::nar("demo-src", Sha256::digest(nar).into(), &[]).unwrap();
+
+    for target in ["../escape", "../../escape", "/absolute"] {
+        let bytes = tree("bin", target);
+        let path = identity(&bytes);
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+
+        // Non-verbatim install_source still rejects escaping/external links.
+        assert!(install_source(&store, &path, &bytes).is_err(), "{target}");
+
+        let installed = install_source_verbatim(&store, &path, &bytes).unwrap();
+        assert_eq!(
+            fs::read_link(installed.path.join("link")).unwrap(),
+            Path::new(target)
+        );
+        // Reuse succeeds on the same verbatim source and via install_fixed_nar_verbatim.
+        assert_eq!(
+            install_source_verbatim(&store, &path, &bytes).unwrap(),
+            installed
+        );
+        assert_eq!(
+            install_fixed_nar_verbatim(&store, &path, FixedHash::Nar(digest), &bytes).unwrap(),
+            installed
+        );
+    }
+
+    // Reference-free source NARs still reject a symlink root even when verbatim.
+    let root_link = nar(&["(", "type", "symlink", "target", DEP, ")"]);
+    let digest: [u8; 32] = Sha256::digest(&root_link).into();
+    let fixed = crate::identity::FixedOutput::from_hash("link", FixedHash::Nar(digest)).unwrap();
+    assert!(install_source_verbatim(&store, &fixed.path, &root_link).is_err());
+    assert!(
+        install_fixed_nar_verbatim(&store, &fixed.path, FixedHash::Nar(digest), &root_link)
+            .is_err()
+    );
+}

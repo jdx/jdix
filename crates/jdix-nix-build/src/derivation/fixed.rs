@@ -917,7 +917,7 @@ impl Fixed {
                         .nar(body)
                         .map_err(|err| self.failed(&err.to_string()))?;
                     let store_path = self.store_path();
-                    let installed = jdix_store::install_fixed_nar(
+                    let installed = jdix_store::install_fixed_nar_verbatim(
                         directory,
                         &store_path,
                         self.recursive_pin()?,

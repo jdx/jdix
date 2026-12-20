@@ -1540,7 +1540,7 @@ impl<T: CacheTransport> Cache<'_, T> {
         // satisfy a probe for /bin/sh, a derivation output or a cache reference.
         let mut local_sources = BTreeSet::new();
         for path in required_sources {
-            let installed = jdix_store::install_source(self.store, &path, sources[&path])
+            let installed = jdix_store::install_source_verbatim(self.store, &path, sources[&path])
                 .map_err(|e| Invalid(format!("local source {path}: {e}")))?;
             self.add_local_source(path, installed, &mut local_sources)?;
         }
@@ -1553,7 +1553,7 @@ impl<T: CacheTransport> Cache<'_, T> {
         local_sources: &mut BTreeSet<String>,
     ) -> Result<(), BuildError> {
         for (path, (hash, nar)) in supplied {
-            let installed = jdix_store::install_fixed_nar(self.store, path, hash, nar)
+            let installed = jdix_store::install_fixed_nar_verbatim(self.store, path, hash, nar)
                 .map_err(|e| Invalid(format!("supplied fixed output NAR {path}: {e}")))?;
             self.add_local_source(path.to_owned(), installed, local_sources)?;
         }
