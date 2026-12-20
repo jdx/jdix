@@ -574,6 +574,19 @@ fn match_posix_class(name: &[u8], ch: u8) -> Option<bool> {
     })
 }
 
+/// Advance past the right endpoint of a bracket range whose left endpoint is a
+/// POSIX bracket element (e.g. `[[:digit:]-z]`). Returns `None` if a trailing
+/// backslash leaves the bracket expression unclosed.
+fn skip_bracket_range_end(pattern: &[u8], i: usize) -> Option<usize> {
+    if let Some((_, _, after)) = parse_posix_bracket_elem(pattern, i) {
+        Some(after)
+    } else if pattern[i] == b'\\' {
+        (i + 1 < pattern.len()).then_some(i + 2)
+    } else {
+        Some(i + 1)
+    }
+}
+
 /// Returns `false` if `pattern` uses POSIX bracket features not supported by
 /// `glob_match` (collating symbols `[.a.]`, equivalence classes `[=a=]`,
 /// unknown `[:...:]` classes, or ranges whose endpoint is a POSIX bracket
@@ -609,6 +622,13 @@ fn is_supported_glob(pattern: &[u8]) -> bool {
                             has_unsupported = true;
                         }
                         j = after;
+                        if j + 1 < pattern.len() && pattern[j] == b'-' && pattern[j + 1] != b']' {
+                            has_unsupported = true;
+                            let Some(next) = skip_bracket_range_end(pattern, j + 1) else {
+                                break;
+                            };
+                            j = next;
+                        }
                         continue;
                     }
 
@@ -665,10 +685,13 @@ fn match_bracket(pattern: &[u8], start: usize, ch: u8) -> BracketMatch {
         false
     };
     let mut matched = false;
+    let mut has_unsupported = false;
     let mut first = true;
     while i < pattern.len() {
         if !first && pattern[i] == b']' {
-            return if matched != negate {
+            return if has_unsupported {
+                BracketMatch::NotMatched
+            } else if matched != negate {
                 BracketMatch::Matched(i + 1)
             } else {
                 BracketMatch::NotMatched
@@ -683,10 +706,18 @@ fn match_bracket(pattern: &[u8], start: usize, ch: u8) -> BracketMatch {
                 if class_match {
                     matched = true;
                 }
-                i = after;
-                continue;
+            } else {
+                has_unsupported = true;
             }
-            return BracketMatch::NotMatched;
+            i = after;
+            if i + 1 < pattern.len() && pattern[i] == b'-' && pattern[i + 1] != b']' {
+                has_unsupported = true;
+                let Some(next) = skip_bracket_range_end(pattern, i + 1) else {
+                    return BracketMatch::Unclosed;
+                };
+                i = next;
+            }
+            continue;
         }
 
         let lo = if pattern[i] == b'\\' {
@@ -706,8 +737,10 @@ fn match_bracket(pattern: &[u8], start: usize, ch: u8) -> BracketMatch {
 
         if i + 1 < pattern.len() && pattern[i] == b'-' && pattern[i + 1] != b']' {
             i += 1;
-            if parse_posix_bracket_elem(pattern, i).is_some() {
-                return BracketMatch::NotMatched;
+            if let Some((_, _, after)) = parse_posix_bracket_elem(pattern, i) {
+                has_unsupported = true;
+                i = after;
+                continue;
             }
             let hi = if pattern[i] == b'\\' {
                 if i + 1 < pattern.len() {
@@ -1009,11 +1042,26 @@ index 3333333..4444444 100644
         assert!(glob_match(b"[[:cntrl:]]", b"\x1f"));
         assert!(!glob_match(b"[[:cntrl:]]", b" "));
 
-        // Unsupported POSIX bracket elements do not falsely match
+        // Trailing literal `-` after a POSIX class is valid; non-final `-` starts a range
+        assert!(glob_match(b"[[:digit:]-]", b"5"));
+        assert!(glob_match(b"[[:digit:]-]", b"-"));
+        assert!(!glob_match(b"[[:digit:]-]", b"a"));
+
+        // Unsupported POSIX bracket elements and class ranges do not falsely match
         assert!(!glob_match(b"[[.a.]]", b"a"));
         assert!(!glob_match(b"[[=a=]]", b"a"));
         assert!(!glob_match(b"[[:unknown:]]", b"a"));
         assert!(!glob_match(b"[![.a.]]", b"b"));
+        assert!(!glob_match(b"[[:digit:]-z]", b"5"));
+        assert!(!glob_match(b"[[:digit:]-z]", b"-"));
+        assert!(!glob_match(b"[![:digit:]-z]", b"a"));
+
+        // Unclosed brackets containing POSIX elements fall back to literal `[`
+        assert!(glob_match(b"[[:bogus:]", b"[b"));
+        assert!(glob_match(b"[[.a.]", b"[a"));
+        assert!(glob_match(b"[[=a=]", b"[a"));
+        assert!(glob_match(b"[a-[:digit:]", b"[a-d"));
+        assert!(glob_match(b"[[:digit:]-z", b"[d-z"));
     }
 
     #[test]
@@ -1025,9 +1073,14 @@ index 3333333..4444444 100644
         };
         assert!(FetchPatch::parse(&with_include("[[:digit:]].txt")).is_some());
         assert!(FetchPatch::parse(&with_include("[[:alpha:]_]*")).is_some());
+        assert!(FetchPatch::parse(&with_include("[[:digit:]-].txt")).is_some());
+        assert!(FetchPatch::parse(&with_include("[[:bogus:]")).is_some());
         assert!(FetchPatch::parse(&with_include("[[.a.]].txt")).is_none());
         assert!(FetchPatch::parse(&with_include("[[=a=]].txt")).is_none());
         assert!(FetchPatch::parse(&with_include("[[:bogus:]].txt")).is_none());
         assert!(FetchPatch::parse(&with_include("[a-[:digit:]].txt")).is_none());
+        assert!(FetchPatch::parse(&with_include("[[:digit:]-z].txt")).is_none());
+        assert!(FetchPatch::parse(&with_include("[[:digit:]-[:alpha:]].txt")).is_none());
+        assert!(FetchPatch::parse(&with_include("[[:digit:]--].txt")).is_none());
     }
 }
