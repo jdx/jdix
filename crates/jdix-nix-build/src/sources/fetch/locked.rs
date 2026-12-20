@@ -51,6 +51,7 @@ struct Fetched {
     request: LockedFetch,
     archive: PinnedArchive,
     nar_hash: String,
+    flat_digest: Option<[u8; 32]>,
     last_modified: u64,
 }
 
@@ -143,22 +144,25 @@ where
         &self,
         closure: &FlakeClosure,
     ) -> Result<BTreeMap<String, &[u8]>, BuildError> {
-        let digests: Vec<([u8; 32], &[u8])> = self
+        let digests: Vec<_> = self
             .slots
             .iter()
             .map_while(OnceLock::get)
             .map(|fetched| {
                 let nar = fetched.nar();
-                (Sha256::digest(nar).into(), nar)
+                let digest: [u8; 32] = Sha256::digest(nar).into();
+                (digest, fetched.flat_digest, nar)
             })
             .collect();
         let mut sources = BTreeMap::new();
-        // A store path fixes both the name and the NAR digest, so check
-        // each source by its own name.
+        // A store path fixes both the name and the NAR (or flat file) digest,
+        // so check each source by its own name.
         for path in &closure.sources {
             let name = &store_name(path)?[33..];
-            for (digest, nar) in &digests {
-                if identity::nar(name, *digest, &[])? == *path {
+            for (digest, flat, nar) in &digests {
+                if identity::nar(name, *digest, &[])? == *path
+                    || flat.is_some_and(|f| identity::flat(name, f).is_ok_and(|p| p == *path))
+                {
                     sources.insert(path.clone(), *nar);
                     break;
                 }
@@ -266,12 +270,35 @@ where
             &nar_hash,
             limits,
             &request.to_string(),
-            matches!(request, LockedFetch::File { .. }),
+            matches!(request, LockedFetch::File { .. } | LockedFetch::Url { .. }),
         )?;
+        let flat_digest = if let LockedFetch::Url { sha256, .. } = request {
+            let nar = archive
+                .resident_nar()
+                .ok_or_else(|| BuildError::Invalid(format!("cached {request} is not resident")))?;
+            let source = LargeSource::verify_file(nar, &nar_hash)
+                .map_err(|err| BuildError::Invalid(format!("{request}: {err}")))?;
+            let bytes = source
+                .file("")
+                .map_err(|err| BuildError::Invalid(format!("{request}: {err}")))?;
+            let digest: [u8; 32] = Sha256::digest(bytes).into();
+            let actual = jdix_store::derivation::FixedHash::Flat(digest)
+                .encode("sri")
+                .map_err(|_| BuildError::Invalid(format!("{request}: invalid SHA-256")))?;
+            if actual != *sha256 {
+                return Err(BuildError::Invalid(format!(
+                    "cached record for {request} SHA-256 mismatch: expected {sha256}, got {actual}"
+                )));
+            }
+            Some(digest)
+        } else {
+            None
+        };
         Ok(Some(Fetched {
             request: request.clone(),
             archive,
             nar_hash,
+            flat_digest,
             last_modified,
         }))
     }
@@ -324,6 +351,7 @@ fn download<R: Read>(
             request: request.clone(),
             archive,
             nar_hash,
+            flat_digest: None,
             last_modified,
         });
     }
@@ -361,6 +389,18 @@ fn download<R: Read>(
             request: request.clone(),
             archive,
             nar_hash: nar_hash.clone(),
+            flat_digest: None,
+            last_modified: 0,
+        });
+    }
+    if let LockedFetch::Url { sha256, .. } = request {
+        let (archive, nar_hash, flat_digest) =
+            limits.pin_flat_file(&bytes, sha256).map_err(failed)?;
+        return Ok(Fetched {
+            request: request.clone(),
+            archive,
+            nar_hash,
+            flat_digest: Some(flat_digest),
             last_modified: 0,
         });
     }
@@ -373,6 +413,7 @@ fn download<R: Read>(
         request: request.clone(),
         archive: nar.archive,
         nar_hash,
+        flat_digest: None,
         last_modified: nar.last_modified,
     })
 }
@@ -380,7 +421,13 @@ fn download<R: Read>(
 // Keyed by the fetch, which names its kind, and the pinned hash, never by
 // a label. A Git commit and a tarball at one URL never share a record.
 fn key(request: &LockedFetch) -> String {
-    format!("{RECORD} {request} {}", request.nar_hash().unwrap_or("-"))
+    format!(
+        "{RECORD} {request} {}",
+        request
+            .nar_hash()
+            .or_else(|| request.flat_hash())
+            .unwrap_or("-")
+    )
 }
 
 fn poisoned() -> BuildError {
@@ -406,9 +453,15 @@ mod tests {
         };
         let file = LockedFetch::File {
             url: url.into(),
-            nar_hash: hash,
+            nar_hash: hash.clone(),
+        };
+        let url_fetch = LockedFetch::Url {
+            url: url.into(),
+            sha256: hash,
         };
         assert_ne!(key(&git), key(&tarball));
         assert_ne!(key(&file), key(&tarball));
+        assert_ne!(key(&url_fetch), key(&file));
+        assert_ne!(key(&url_fetch), key(&tarball));
     }
 }

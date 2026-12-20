@@ -495,3 +495,90 @@ fn subpath_and_filtered_copies_of_fetched_trees_are_exported() {
         Some(&expected_filtered)
     );
 }
+
+#[test]
+fn fetchurl_downloads_caches_plans_and_installs_flat_file() {
+    use jdix_store::derivation::FixedHash;
+    use sha2::{Digest, Sha256};
+
+    const FILE: &str = "https://example.com/tree-sitter.json";
+    const FILE_BODY: &str = r#"{"metadata":{"version":"4.2.0"}}"#;
+
+    let flat_digest: [u8; 32] = Sha256::digest(FILE_BODY.as_bytes()).into();
+    let flat_sri = FixedHash::Flat(flat_digest).encode("sri").unwrap();
+    let expected_path = jdix_store::identity::flat("tree-sitter.json", flat_digest).unwrap();
+    let (_dir, root) = snapshot(&format!(
+        r#"{{
+  outputs = {{ self }}: let
+    file = builtins.fetchurl {{
+      url = "{FILE}";
+      sha256 = "{flat_sri}";
+    }};
+    version = (builtins.fromJSON (builtins.readFile file)).metadata.version;
+  in {{
+    packages.x86_64-linux.default = derivation {{
+      name = "url-${{version}}";
+      builder = "/bin/sh";
+      system = "x86_64-linux";
+      inherit file;
+    }};
+  }};
+}}"#
+    ));
+
+    let cache = Cache::default();
+    let body = Mutex::new(FILE_BODY.to_owned());
+    let transport = |request: &Request<'_>| {
+        assert_eq!(request.url, FILE);
+        Ok(Cursor::new(body.lock().unwrap().clone().into_bytes()))
+    };
+
+    // Tampered bytes fail closed and are never cached.
+    *body.lock().unwrap() = "{}".into();
+    let tampered = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
+    let err = resolve(&root, &tampered).unwrap_err();
+    assert!(err.contains(&format!("url+{FILE}")), "{err}");
+    assert!(cache.nars.lock().unwrap().is_empty());
+
+    // Valid bytes download, verify, cache, and plan under the flat store path.
+    *body.lock().unwrap() = FILE_BODY.into();
+    let online = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
+    let closure = resolve(&root, &online).unwrap();
+    assert_eq!(online.downloads(), 1);
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    assert_eq!(env["name"], "url-4.2.0");
+    assert_eq!(env["file"], expected_path);
+    let request = LockedFetch::Url {
+        url: FILE.into(),
+        sha256: flat_sri.clone(),
+    };
+    let nars: BTreeMap<_, _> = online.fetched().collect();
+    let planned = online.plan_sources(&closure).unwrap();
+    assert_eq!(
+        planned,
+        BTreeMap::from([(expected_path.clone(), nars[&request])])
+    );
+
+    // Installing the planned source into a private store succeeds and matches the raw bytes.
+    let store = tempfile::tempdir().unwrap();
+    let store_path = store.path().canonicalize().unwrap().join("store");
+    std::fs::create_dir(&store_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let installed =
+        jdix_store::install_source(&store_path, &expected_path, planned[&expected_path]).unwrap();
+    assert_eq!(
+        std::fs::read(&installed.path).unwrap(),
+        FILE_BODY.as_bytes()
+    );
+
+    // Warm evaluation hits the cache without network access.
+    let cached = LockedFetches::new(&cache, LockedFetchPolicy::default(), offline);
+    let again = resolve(&root, &cached).unwrap();
+    assert_eq!(again.drv_path, closure.drv_path);
+    assert_eq!(cached.downloads(), 0);
+    assert_eq!(cached.plan_sources(&again).unwrap(), planned);
+}

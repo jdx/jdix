@@ -1,6 +1,8 @@
 use super::{LargeSource, MAX_LINK_BYTES, VerifiedSource};
 use crate::nar;
 use crate::source::{Backing, Node, RootPolicy, Scan, TarballLimits};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::io;
 
@@ -61,20 +63,39 @@ impl TarballLimits {
         if bytes.len() > max {
             return Err(nar::invalid("file exceeds NAR budget"));
         }
-        let mut out = Vec::with_capacity(bytes.len() + 128);
-        for part in [
-            nar::MAGIC,
-            b"(",
-            b"type",
-            b"regular",
-            b"contents",
-            bytes,
-            b")",
-        ] {
-            nar::write_string(&mut out, part)?;
-        }
+        let out = encode_file_nar(bytes)?;
         let digest = VerifiedSource::check_digest(&out, nar_hash, max)?;
         self.checked_archive(out, digest, RootPolicy::File)
+    }
+
+    /// Verify raw bytes against a flat SHA-256 SRI hash (as `builtins.fetchurl`
+    /// pins), then encode them as one non-executable regular NAR root.
+    /// Returns the archive, its NAR SHA-256 SRI, and the flat SHA-256 digest.
+    pub fn pin_flat_file(
+        self,
+        bytes: &[u8],
+        sha256: &str,
+    ) -> io::Result<(PinnedArchive, String, [u8; 32])> {
+        let max = self.nar_bytes.min(super::super::MAX_NAR);
+        if bytes.len() > max {
+            return Err(nar::invalid("file exceeds NAR budget"));
+        }
+        let flat_digest: [u8; 32] = Sha256::digest(bytes).into();
+        let actual = BASE64_STANDARD.encode(flat_digest);
+        if sha256.strip_prefix("sha256-") != Some(&actual) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file SHA-256 mismatch: got sha256-{actual}"),
+            ));
+        }
+        let out = encode_file_nar(bytes)?;
+        if out.len() > max {
+            return Err(nar::invalid("file exceeds NAR budget"));
+        }
+        let nar_digest: [u8; 32] = Sha256::digest(&out).into();
+        let nar_hash = format!("sha256-{}", BASE64_STANDARD.encode(nar_digest));
+        let archive = self.checked_archive(out, nar_digest, RootPolicy::File)?;
+        Ok((archive, nar_hash, flat_digest))
     }
 
     // The caller has checked the size against LargeSource::MAX_NAR.
@@ -112,6 +133,22 @@ impl TarballLimits {
             link_bytes: scan.link_bytes_used,
         })
     }
+}
+
+fn encode_file_nar(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(bytes.len() + 128);
+    for part in [
+        nar::MAGIC,
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        bytes,
+        b")",
+    ] {
+        nar::write_string(&mut out, part)?;
+    }
+    Ok(out)
 }
 
 impl PinnedArchive {
