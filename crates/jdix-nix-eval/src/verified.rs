@@ -684,6 +684,7 @@ fn run_locked(
             root: &graph.root,
             extras: options.fetch_trees,
             fetcher: options.fetcher,
+            environment: options.environment,
         };
         let (installable, plan_imports) = match job {
             Job::Closure {
@@ -699,7 +700,7 @@ fn run_locked(
                 let printing = closure::Printing {
                     attribute: request.attribute,
                     apply: apply.as_ref(),
-                    environment: request.environment,
+                    environment: request.environment.or(options.environment),
                     output: request.output,
                 };
                 let (attribute, value) =

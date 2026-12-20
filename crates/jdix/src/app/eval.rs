@@ -27,7 +27,9 @@ pub fn eval(ctx: &Context, cmd: Eval) -> Result<()> {
 /// What `builtins.getEnv` reads with `--impure`. Nix strings here are
 /// UTF-8, so a variable whose name or value is not reads as unset, and the
 /// other variables still work.
-fn environment(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<String, String> {
+pub(super) fn environment(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> BTreeMap<String, String> {
     vars.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect()
 }

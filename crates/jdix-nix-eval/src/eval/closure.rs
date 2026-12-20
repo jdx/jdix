@@ -62,6 +62,7 @@ pub(crate) struct Inputs<'s, 'a> {
     pub root: &'s str,
     pub extras: &'s [crate::verified::FetchTree<'s>],
     pub fetcher: Option<&'a dyn crate::verified::LockedFetcher>,
+    pub environment: Option<&'a BTreeMap<String, String>>,
 }
 
 pub(crate) enum Selection {
@@ -82,6 +83,7 @@ pub(crate) fn evaluate<'a>(
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
     eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
+    eval.environment = inputs.environment;
     // Extras follow the graph archives in the bundle. Register only their
     // sourceInfo, without adding names, inputs or callable flakes.
     for (offset, extra) in inputs.extras.iter().enumerate() {

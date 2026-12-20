@@ -5,7 +5,7 @@ use super::{LocalGitRevision, Meta};
 use crate::locked_inputs::{FetchPin, Forge, Graph, MAX_NODES, Source};
 use crate::{Error, Result};
 use jdix_store::source::LargeSource;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A caller-authenticated archive for non-flake `builtins.fetchTree`
 /// requests. Supplying it grants access to the whole tree for this evaluation.
@@ -113,6 +113,10 @@ pub struct SourceOptions<'a> {
     /// no verified tree matches and evaluation forces the call. `None`
     /// refuses every such fetch.
     pub fetcher: Option<&'a dyn super::LockedFetcher>,
+    /// Variables `builtins.getEnv` returns, as with `--impure`. `None`,
+    /// the default, keeps evaluation pure: every name reads as `""`. The
+    /// evaluator never reads the process environment itself.
+    pub environment: Option<&'a BTreeMap<String, String>>,
 }
 
 impl SourceOptions<'_> {
