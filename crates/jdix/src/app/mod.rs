@@ -18,7 +18,6 @@ mod native;
 mod nix_config;
 mod path_info;
 mod profile;
-mod prompt;
 mod shell;
 mod system;
 mod trust;
@@ -121,6 +120,7 @@ impl From<jdix_flake::Error> for Error {
 
 from_display!(
     io::Error,
+    jdix_ui::prompt::Error,
     serde_json::Error,
     jdix_nix_build::BuildError,
     jdix_store::Error,
@@ -194,6 +194,16 @@ impl Context {
     }
 }
 
+/// Who answers jdix's questions. A unit test never asks the terminal it
+/// runs in.
+pub fn prompter() -> jdix_ui::prompt::Prompter {
+    if cfg!(test) {
+        jdix_ui::prompt::Prompter::unattended()
+    } else {
+        jdix_ui::prompt::Prompter::from_env()
+    }
+}
+
 pub fn warn(message: &str) {
     let _ = writeln!(io::stderr(), "warning: {message}");
 }
@@ -227,6 +237,7 @@ pub fn main() -> ExitCode {
     if argv.get(1).is_some_and(|arg| arg == hold::ARG) {
         return hold::main(&argv[2..]);
     }
+    jdix_ui::progress::init();
     let program = match Program::from_argv0(&argv[0]) {
         Ok(program) => program,
         Err(name) => {
@@ -250,6 +261,7 @@ pub fn main() -> ExitCode {
         }
         None => (Program::Jdix, native::run(&argv[1..])),
     };
+    jdix_ui::progress::stop();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Exit(code)) => ExitCode::from(code),

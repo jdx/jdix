@@ -90,7 +90,7 @@ for mise_dev_name in \
     # `${!name@a}` reports the attributes of the variable it names. `test`,
     # not `[[`, because Bash 3.2 rejects `-R` while parsing.
     if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then
-        ! builtin test -R "$mise_dev_name" || continue
+        ! builtin test -R "$mise_dev_name" || builtin continue
         mise_dev_attrs=${!mise_dev_name@a}
     else
         mise_dev_attrs=$(builtin declare -p "$mise_dev_name" 2>/dev/null)
@@ -100,7 +100,7 @@ for mise_dev_name in \
         mise_dev_attrs=${mise_dev_attrs#declare -}
         mise_dev_attrs=${mise_dev_attrs%% *}
     fi
-    [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aAn]* ]] || continue
+    [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aAn]* ]] || builtin continue
     builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || builtin exit 125
 "#
     };
@@ -126,7 +126,7 @@ for mise_dev_name in \
             mise_dev_attrs=${mise_dev_attrs#declare -}
             mise_dev_attrs=${mise_dev_attrs%% *}
         fi
-        [[ $mise_dev_attrs != *x* || $mise_dev_attrs == *[aAn]* ]] || continue
+        [[ $mise_dev_attrs != *x* || $mise_dev_attrs == *[aAn]* ]] || builtin continue
         # A file that cannot be opened or read fails the capture. `read`
         # returns 1 both at the end of a file without a NUL and on a read
         # error, which it reports only on stderr: anything written there
@@ -195,11 +195,12 @@ pub(super) const CAPTURE: &str = concat!(
     r#"
 # Nothing setup left may write to stderr from here on: traps, tracing and
 # verbose mode only describe how setup ran, never what it left behind.
+builtin trap - EXIT DEBUG RETURN ERR
 # Setup's aliases would replace the script's own commands, such as `exec`,
 # from the next command Bash reads on. Only here: a hook's session keeps
-# its aliases.
+# its aliases. Only after the traps are gone: a `DEBUG` trap runs before
+# every command and could turn them back on, which Bash 3.2 then applies.
 builtin shopt -u expand_aliases
-builtin trap - EXIT DEBUG RETURN ERR
 builtin set +euvx
 "#,
     list_exports!(pass_as_file),
@@ -749,7 +750,12 @@ mod tests {
         std::fs::write(top.path().join(".attr-0"), "text").unwrap();
         let read_only = "exec() { builtin exec \"$@\"; }\nreadonly -f exec";
         let alias = "shopt -s expand_aliases\nalias exec=': '\nalias exit=': '";
-        for prefix in [read_only, alias] {
+        // A `DEBUG` trap runs before each command until the traps are
+        // cleared, and could turn aliases back on. This `exec` would
+        // corrupt the records.
+        let trap = "alias exec='builtin printf X;'\nalias exit=': '\n\
+                    trap 'builtin shopt -s expand_aliases' DEBUG";
+        for prefix in [read_only, alias, trap] {
             let setup =
                 format!("export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\n{prefix}\n{CAPTURE}");
             let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
@@ -775,7 +781,7 @@ mod tests {
         {
             let link = top.path().join(".attr-1");
             std::os::unix::fs::symlink("/proc/self/mem", &link).unwrap();
-            for prefix in [read_only, alias] {
+            for prefix in [read_only, alias, trap] {
                 let setup = format!(
                     "export NIX_BUILD_TOP=\"$1\" memPath=\"$1/.attr-1\"\n{prefix}\n{CAPTURE}"
                 );

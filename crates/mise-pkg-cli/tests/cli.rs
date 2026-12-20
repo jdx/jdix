@@ -222,14 +222,21 @@ fn a_terminal_outside_ci_is_asked() {
     let Some(mut command) = in_a_terminal() else {
         return;
     };
-    let out = bounded(command.env_remove("CI"), b"n\n");
+    // Only a person is asked: no CI, and no AI agent's variables from
+    // whatever runs the tests.
+    command.env_clear();
+    for name in ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "TERM"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let out = bounded(&mut command, b"n\n");
     let text = String::from_utf8_lossy(&out.stdout);
     if !offered_a_plan(&text) {
         return;
     }
-    assert!(
-        text.contains("Run the remaining steps as root? [y/N]"),
-        "{text}"
-    );
+    // `demand` draws the question; the `n` key answers it.
+    assert!(text.contains("Run the remaining steps as root?"), "{text}");
+    assert!(!text.contains("[y/N]"), "{text}");
     assert!(text.contains("cancelled. Nothing was changed"), "{text}");
 }

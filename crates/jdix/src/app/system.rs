@@ -47,13 +47,13 @@ fn change(action: Action, yes: bool) -> Result<()> {
         eprintln!("     {}", step.command);
     }
     notes(&mut std::io::stderr().lock(), &plan.notes)?;
-    if !yes && !super::prompt::ask("Run them?")? {
+    let command = match action {
+        Action::Setup => "jdix store setup",
+        Action::Teardown => "jdix store teardown",
+    };
+    if !super::prompter().confirm_destructive("Run them?", yes, command)? {
         return Err(Error::msg(format!(
-            "nothing changed; run 'jdix store {}' in a terminal and answer y, or pass --yes",
-            match action {
-                Action::Setup => "setup",
-                Action::Teardown => "teardown",
-            }
+            "cancelled; nothing was changed. To go ahead, run: {command} --yes"
         )));
     }
     plan.run(&mut Sudo)

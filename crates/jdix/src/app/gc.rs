@@ -1,6 +1,7 @@
 //! `jdix store gc`: collection is jdix-flake's, the output upstream's.
 use super::args::StoreGc;
 use super::{Context, Error, Result, dirs, store};
+use jdix_ui::progress::Status;
 
 pub fn gc(_ctx: &Context, cmd: StoreGc) -> Result<()> {
     let max = match &cmd.max {
@@ -11,8 +12,10 @@ pub fn gc(_ctx: &Context, cmd: StoreGc) -> Result<()> {
         None => None,
     };
     let root = dirs::root()?;
-    eprintln!("finding garbage collector roots...");
+    // Plain output keeps upstream's lines; a terminal gets spinners.
+    let scan = Status::start("finding garbage collector roots...");
     let dead = store::garbage(&root)?;
+    scan.done();
     if cmd.dry_run {
         for garbage in &dead {
             if let Some(logical) = &garbage.logical {
@@ -22,30 +25,35 @@ pub fn gc(_ctx: &Context, cmd: StoreGc) -> Result<()> {
         println!("{} store paths would be deleted", dead.len());
         return Ok(());
     }
-    eprintln!("deleting garbage...");
+    let deleting = Status::counted("deleting garbage...", dead.len());
     let mut freed = 0u64;
     let mut count = 0usize;
     for garbage in dead {
         if let Some(max) = max
             && freed >= max
         {
-            eprintln!("deleted more than {max} bytes; stopping");
+            deleting.println(&format!("deleted more than {max} bytes; stopping"));
             break;
         }
         // A root registered since the scan keeps its prefix.
-        let Some(size) = store::delete(&garbage)? else {
+        let deleted = store::delete(&garbage)?;
+        deleting.advance();
+        let Some(size) = deleted else {
             continue;
         };
         let name = garbage
             .logical
             .clone()
             .unwrap_or_else(|| garbage.dir.display().to_string());
-        eprintln!("deleting '{name}'");
+        deleting.println(&format!("deleting '{name}'"));
         freed += size;
         count += 1;
     }
-    eprintln!("deleting unused links...");
+    deleting.done();
+    let links = Status::start("deleting unused links...");
     store::forget_stale_roots(&root)?;
+    links.done();
+    jdix_ui::progress::stop();
     println!("{count} store paths deleted, {} freed", store::human(freed));
     Ok(())
 }

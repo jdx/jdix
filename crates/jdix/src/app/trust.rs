@@ -2,7 +2,6 @@
 //! shell's `shellHook` and a project's caches. The store and its grammar
 //! live in `jdix_trust`, shared with `mise trust`.
 use super::native::Trust;
-use super::prompt::{ask, interactive};
 use super::{Context, Error, Result};
 use jdix_flake::devenv::{self, Captured};
 use jdix_flake::{flakeref, nix_config, source};
@@ -136,15 +135,22 @@ pub fn caches_allowed(root: &Path, what: &str, requested: &NixConfig) -> Result<
     if grants.nix_config(requested).is_some() {
         return Ok(true);
     }
-    let mut question = format!("{what} asks to use these caches and keys:\n");
+    let prompter = super::prompter();
+    if !prompter.can_ask() {
+        return Ok(false);
+    }
+    let mut list = format!("{what} asks to use these caches and keys:\n");
     for url in requested.substituters() {
-        question += &format!("  substituter {url}\n");
+        list += &format!("  substituter {url}\n");
     }
     for key in requested.trusted_public_keys() {
-        question += &format!("  trusted-public-key {key}\n");
+        list += &format!("  trusted-public-key {key}\n");
     }
-    question += "Allow them for this project?";
-    if !ask(&question)? {
+    eprint!("{}", visible(&list));
+    if !prompter
+        .confirm_trust("Allow them for this project?", false)?
+        .is_yes()
+    {
         return Ok(false);
     }
     let grant = Grant::NixConfig(requested.clone());
@@ -197,13 +203,17 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
         return Ok(true);
     }
     let hook = captured.shell_hook().unwrap_or_default();
-    if interactive() {
+    let prompter = super::prompter();
+    if prompter.can_ask() {
         eprintln!(
             "{}#{attribute} has a shellHook that jdix has not been allowed to run:\n{}\n",
             root.display(),
             visible(hook.trim_end())
         );
-        if ask("Allow it for this project?")? {
+        if prompter
+            .confirm_trust("Allow it for this project?", false)?
+            .is_yes()
+        {
             record(store, &root, grant, grants.project().is_some())?;
             return Ok(true);
         }
@@ -378,7 +388,8 @@ fn check_pin(ctx: &Context, root: &Path, grant: Grant) -> Result<Grant> {
 /// Show the current artifact of a bare kind and pin it after `y`. The grant
 /// is built from the very artifact shown.
 fn bare(ctx: &Context, root: &Path, start: &Path, kind: BareKind) -> Result<Option<Grant>> {
-    if !interactive() {
+    let prompter = super::prompter();
+    if !prompter.can_ask() {
         return Err(Error::msg(
             "a bare grant needs a terminal to confirm it; pass the pinned form instead",
         ));
@@ -391,7 +402,8 @@ fn bare(ctx: &Context, root: &Path, start: &Path, kind: BareKind) -> Result<Opti
     }
     let (text, grant) = current.remove(0);
     eprintln!("{text}\n");
-    Ok(ask(&format!("Allow {grant}?"))?.then_some(grant))
+    let answer = prompter.confirm_trust(&format!("Allow {grant}?"), false)?;
+    Ok(answer.is_yes().then_some(grant))
 }
 
 /// The current artifacts of a kind for the project at `start`, each as the

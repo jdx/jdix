@@ -73,13 +73,17 @@ fi || {
     builtin exit 125
 }
 mise_dev_opts=$-
-builtin set +euaxC
+builtin set +euaxCET
 if [[ -n $mise_dev_record ]]; then
-    {
+    # A `DEBUG`, `ERR` or `RETURN` trap the hook left would run during the
+    # listing and could write into the record. A subshell runs none of them
+    # without `set -E` or `set -T`, which an interactive session gets back
+    # with the hook's other options.
+    (
 "#,
             list_exports!(),
             r#"
-    } > "$mise_dev_dir/exports" || builtin exit 125
+    ) > "$mise_dev_dir/exports" || builtin exit 125
     builtin true > "$mise_dev_dir/complete" || builtin exit 125
 fi
 "#,
@@ -218,6 +222,8 @@ fi
 [[ $mise_dev_opts != *u* ]] || builtin set -u
 [[ $mise_dev_opts != *a* ]] || builtin set -a
 [[ $mise_dev_opts != *C* ]] || builtin set -C
+[[ $mise_dev_opts != *E* ]] || builtin set -E
+[[ $mise_dev_opts != *T* ]] || builtin set -T
 [[ $mise_dev_opts != *%* ]] || builtin shopt -s nocasematch
 if [[ $mise_dev_opts == *x* ]]; then
     builtin unset mise_dev_opts
@@ -235,7 +241,11 @@ pub enum DevShellProgram<'a> {
     Command(&'a [OsString]),
     /// An interactive Bash whose rcfile loads [DevShellLaunch::functions]
     /// and then runs the hook. The functions stay defined in the session.
-    /// The user's own `~/.bashrc` is not read, as with `nix develop`.
+    /// The user's own `~/.bashrc` is not read, as with `nix develop`. A
+    /// Bash built to read a system bashrc, such as Debian's
+    /// `/etc/bash.bashrc`, reads it first, as it does for every interactive
+    /// shell; `--norc` would skip the rcfile too. The values in
+    /// [DevShellLaunch::above] are set again after it and the hook.
     Bash,
 }
 
@@ -1579,6 +1589,46 @@ set -- replaced
                 .is_err()
         );
         assert_eq!(fixture.runtime.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_hooks_traps_and_functions_stay_out_of_its_record() {
+        // Traps that print, inherited everywhere, and a `continue` that
+        // prints instead of skipping the exported array.
+        let recorded = fixture();
+        let exports = run_recorded(
+            &recorded,
+            "trap 'builtin printf JUNK' DEBUG ERR RETURN; set -ET\n\
+             continue() { builtin printf JUNK; }\n\
+             declare -ax ARR=(a b); export FROM_HOOK=1",
+        );
+        assert_eq!(exports.variables["FROM_HOOK"], "1");
+        assert!(!exports.variables.contains_key("ARR"), "{exports:?}");
+        // An interactive session keeps the hook's trap and options.
+        let fixture = fixture();
+        let launcher = launch(&fixture, Some("trap ': mark' DEBUG; set -ET"), true);
+        let mut child = launcher
+            .command(DevShellProgram::Bash)
+            .map(detached)
+            .unwrap()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"trap -p DEBUG; echo \"$-\"\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        let mut lines = stdout.lines();
+        assert_eq!(lines.next(), Some("trap -- ': mark' DEBUG"), "{output:?}");
+        let flags = lines.next().unwrap();
+        assert!(flags.contains('E') && flags.contains('T'), "{output:?}");
+        assert!(launcher.recorded_exports().unwrap().is_some());
     }
 
     #[test]
