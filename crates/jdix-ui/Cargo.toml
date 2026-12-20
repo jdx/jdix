@@ -13,6 +13,7 @@ clx = "3"
 console = "0.16"
 demand = "2.4"
 mise-agent-env = "2026.12"
+mise-pkg-core.workspace = true
 
 [lints]
 workspace = true

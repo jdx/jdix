@@ -135,10 +135,13 @@ pub fn plan_locked_package_graph(
 const PLAN_STACK_BYTES: usize = 16 << 20;
 
 fn on_stack<T: Send>(run: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    let progress = mise_pkg_core::progress::context();
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(PLAN_STACK_BYTES)
-            .spawn_scoped(scope, run)
+            .spawn_scoped(scope, || {
+                mise_pkg_core::progress::enter(progress.as_ref(), run)
+            })
             .map_err(|_| Error::Limit)?
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))

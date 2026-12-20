@@ -9,6 +9,10 @@ use std::io::IsTerminal;
 /// variable counts as well.
 pub const PROMPT_VARS: [&str; 2] = ["JDIX_PROMPT", "MISE_PROMPT"];
 
+/// The variable that turns progress off when set to a false value, for
+/// scripts that read stderr.
+pub const PROGRESS_VAR: &str = "JDIX_PROGRESS";
+
 /// What the process knows about whoever would answer a question.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Situation {
@@ -22,6 +26,8 @@ pub struct Situation {
     pub prompts_disabled: bool,
     /// An AI coding agent runs the command.
     pub agent: bool,
+    /// `JDIX_PROGRESS` is set to a false value.
+    pub progress_disabled: bool,
 }
 
 impl Situation {
@@ -46,6 +52,7 @@ impl Situation {
             ci: ci_value(env("CI").as_deref()),
             prompts_disabled: prompt_opt_out(&env),
             agent: mise_agent_env::detect_with_env(&env).is_some(),
+            progress_disabled: env(PROGRESS_VAR).is_some_and(|value| is_false(&value)),
         }
     }
 
@@ -62,7 +69,13 @@ impl Situation {
     /// pseudo-terminal for colors and then log every spinner frame as a
     /// row, and an agent reads the output as text, so both get plain lines.
     pub fn progress_ui(&self) -> bool {
-        self.stderr_tty && !self.ci && !self.agent
+        self.stderr_tty && !self.ci && !self.agent && !self.progress_disabled
+    }
+
+    /// Whether to show progress at all, as plain lines if not
+    /// [Self::progress_ui]. Only `JDIX_PROGRESS` turns it off.
+    pub fn progress(&self) -> bool {
+        !self.progress_disabled
     }
 }
 
@@ -185,6 +198,21 @@ pub(crate) mod tests {
                 assert!(situation.can_ask(), "{name}={on}");
             }
         }
+    }
+
+    #[test]
+    fn progress_can_be_turned_off() {
+        for off in ["false", "0", "no", "off"] {
+            let situation = Situation::detect_with(true, true, env(&[(PROGRESS_VAR, off)]));
+            assert!(!situation.progress() && !situation.progress_ui(), "{off}");
+        }
+        for on in ["true", "1", ""] {
+            let situation = Situation::detect_with(true, true, env(&[(PROGRESS_VAR, on)]));
+            assert!(situation.progress() && situation.progress_ui(), "{on}");
+        }
+        // CI and agents get plain progress, not none.
+        let ci = Situation::detect_with(false, false, env(&[("CI", "true")]));
+        assert!(ci.progress() && !ci.progress_ui());
     }
 
     #[test]

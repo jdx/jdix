@@ -982,6 +982,31 @@ fn what_an_exited_builder_leaves_is_still_found() {
     assert!(process_stat(left).is_none_or(|stat| stat.parent != me));
 }
 
+#[test]
+fn reports_builder_output_to_progress() {
+    use mise_pkg_core::progress::{Event, Outcome, Recorder, outcomes};
+
+    let fixture = Fixture::new();
+    let (built, events) = Recorder::record(|| {
+        fixture
+            .build(r#"echo compiling; echo linking >&2; mkdir -p "$out" && echo ok > "$out/ok""#)
+            .unwrap()
+    });
+    assert!(built.outputs.contains_key("out"));
+    let logs: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Log { line, .. } => Some(line.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logs, ["compiling", "linking"]);
+    assert_eq!(
+        outcomes(&events),
+        [("building out".to_owned(), Outcome::Done)]
+    );
+}
+
 /// A lock on a file, held by a `flock` child. Held in a process of its own
 /// rather than this one: a process another test forks shares this one's
 /// descriptors until it execs, which could keep a lock dropped here alive

@@ -171,12 +171,15 @@ fn dry_run(session: &Session, texts: &[String], as_json: bool) -> Result<()> {
     }
     if !to_build.is_empty() {
         if to_build.len() == 1 {
-            eprintln!("this derivation will be built:");
+            jdix_ui::progress::eprintln("this derivation will be built:");
         } else {
-            eprintln!("these {} derivations will be built:", to_build.len());
+            jdix_ui::progress::eprintln(&format!(
+                "these {} derivations will be built:",
+                to_build.len()
+            ));
         }
         for drv in &to_build {
-            eprintln!("  {drv}");
+            jdix_ui::progress::eprintln(&format!("  {drv}"));
         }
     }
     if as_json {
