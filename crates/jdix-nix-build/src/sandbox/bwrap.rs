@@ -691,12 +691,13 @@ impl StorePlan {
     ) -> Result<Command, BuildError> {
         let mut sandbox = sandbox_command();
         sandbox.arg("--bind").arg(store).arg("/nix/store");
+        // Provide a private writable /tmp before mounting sandbox_paths so
+        // any caller-configured path under /tmp mounts on top of it, matching
+        // Nix's Linux sandbox and preventing ENOENT for builders/tests that
+        // hardcode /tmp instead of $TMPDIR.
+        sandbox.args(["--tmpfs", "/tmp"]);
         self.mount_inputs(&mut sandbox)?;
         sandbox.arg("--bind").arg(build).arg("/build");
-        // Provide a private writable /tmp, matching Nix's Linux sandbox.
-        // Builders and test suites that hardcode /tmp instead of $TMPDIR
-        // fail with ENOENT otherwise.
-        sandbox.args(["--tmpfs", "/tmp"]);
         let command = self.command(sandbox, etc);
         require_options(&command, &[])?;
         Ok(command)
@@ -992,10 +993,10 @@ mod tests {
             ["--uid", "1000", "--gid"].as_slice(),
             &["--gid", "100", "--hostname", "localhost"],
             &["--bind", "/private/builds/fixture/store", "/nix/store"],
+            &["--tmpfs", "/tmp"],
             &["--ro-bind", "/private/objects/tool", &tool],
             &["--ro-bind", "/private/objects/tool/bin/sh", "/bin/sh"],
             &["--bind", "/private/builds/fixture/build", "/build"],
-            &["--tmpfs", "/tmp"],
             &[
                 "--ro-bind",
                 "/private/builds/fixture/etc/passwd",
