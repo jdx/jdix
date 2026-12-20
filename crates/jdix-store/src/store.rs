@@ -304,7 +304,7 @@ pub(crate) fn import_verbatim<R: Read>(
         check_root_reference: false,
         fingerprinted: false,
     };
-    let open = || Ok(BufReader::new(nar));
+    let open = || Ok(BufReader::with_capacity(COPY_BUF_LEN, nar));
     // A stale record goes under the name's publication lock, held until
     // the new record is written below.
     let admit = || crate::gc::clear_local(store, store_path);
@@ -1247,7 +1247,7 @@ fn open_verified<R: Read>(
         }
         Compression::None => verified_file(store, transfer, size, hash)?,
     };
-    Ok(BufReader::new(archive))
+    Ok(BufReader::with_capacity(COPY_BUF_LEN, archive))
 }
 
 fn check_existing(
@@ -1661,8 +1661,9 @@ impl<R: Read> Read for Metered<'_, R> {
 const COPY_BUF_LEN: usize = 64 * 1024;
 
 // Copy with a larger fixed buffer than `io::copy`'s 8 KiB default to cut
-// syscall and hashing overhead when spooling multi-MiB archives.
-fn copy_buffered(mut reader: impl Read, mut writer: impl Write) -> io::Result<u64> {
+// syscall and hashing overhead when spooling and verifying multi-MiB archives.
+#[inline(never)]
+pub(super) fn copy_buffered(mut reader: impl Read, mut writer: impl Write) -> io::Result<u64> {
     let mut buf = [0u8; COPY_BUF_LEN];
     let mut total = 0u64;
     loop {

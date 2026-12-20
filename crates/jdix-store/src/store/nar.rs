@@ -438,7 +438,7 @@ fn encode_node(
         }
         string(out, b"contents")?;
         out.write_all(&meta.len().to_le_bytes())?;
-        io::copy(&mut File::open(path)?, out)?;
+        super::copy_buffered(File::open(path)?, &mut *out)?;
         out.write_all(padding(meta.len()))?;
     } else if meta.is_symlink() {
         let target = links.upstream(&fs::read_link(path)?, depth)?;
