@@ -782,10 +782,12 @@ impl Fixed {
                 return Err(self.failed("cached output has references"));
             }
             // jdix-store keeps a file object below its directory.
-            let file = item.path.join("file");
             let mut candidates = vec![item.path.clone()];
-            if file.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                candidates.insert(0, file);
+            if !item.path.symlink_metadata()?.is_symlink() {
+                let file = item.path.join("file");
+                if file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    candidates.insert(0, file);
+                }
             }
             for path in candidates {
                 if nix32(&nar_digest::<Sha256>(&path)?.into()) != item.object.nar_hash {

@@ -186,8 +186,9 @@ pub(super) fn stage(
 ///
 /// The rename sets the root's change time, so the root alone may differ
 /// in that. It must be a directory, whose contents are its names, which
-/// the walk lists: a file root's change time would also hide an edit of
-/// its bytes, so a file root records nothing. The root's new change time
+/// the walk lists, or a symlink, whose target the walk records: a file
+/// root's change time would also hide an edit of its bytes, so a file
+/// root records nothing. The root's new change time
 /// is later than the settle before the hash, so settle again and walk once
 /// more: a change since the walk then either shows in this walk or gets a
 /// later change time than the one recorded.
@@ -218,20 +219,22 @@ pub(super) fn record_published(staged: Staged, path: &Path) {
 }
 
 /// Whether the snapshot `after` equals `before` but for the root's change
-/// time, and the root is a directory.
+/// time, and the root is a directory or symlink.
 pub(super) fn renamed_only(before: &[u8], after: &[u8]) -> bool {
     let (Some(before), Some(after)) = (entries(before), entries(after)) else {
         return false;
     };
     // The root's path is empty: its length, its type, then the fields, of
-    // which the change time is the last two.
+    // which the change time is the last two, followed by any link target.
     const TYPE: usize = 8;
     const CTIME: usize = TYPE + 1 + 9 * 8;
+    const END_CTIME: usize = CTIME + 2 * 8;
     let (root, rest) = (&before[0].bytes, &after[0].bytes);
     before.len() == after.len()
-        && root[TYPE] == b'd'
+        && matches!(root[TYPE], b'd' | b'l')
         && root.len() == rest.len()
         && root[..CTIME] == rest[..CTIME]
+        && root[END_CTIME..] == rest[END_CTIME..]
         && before[1..]
             .iter()
             .zip(&after[1..])
