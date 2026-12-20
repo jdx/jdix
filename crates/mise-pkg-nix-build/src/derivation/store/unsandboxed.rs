@@ -414,7 +414,10 @@ struct InputLeases<'a> {
 }
 
 enum KeptInput {
-    Recorded(Object),
+    Recorded {
+        object: Object,
+        refreshed: Option<Object>,
+    },
     Unrecorded {
         store_path: String,
         nar_hash: String,
@@ -422,7 +425,15 @@ enum KeptInput {
         /// Populated only if a concurrent writer records the entry before
         /// `Registry::lease_unrecorded` runs.
         promoted: Option<Object>,
+        refreshed: Option<Object>,
     },
+}
+
+fn same_identity(a: &Object, b: &Object) -> bool {
+    a.store_path == b.store_path
+        && a.nar_hash == b.nar_hash
+        && a.nar_size == b.nar_size
+        && a.references == b.references
 }
 
 fn check_nar_hash(store_path: &str, actual: &str, expected: &str) -> Result<(), BuildError> {
@@ -461,6 +472,7 @@ fn verify_unrecorded(store: &HeldStore, expected: &LocalObject) -> Result<KeptIn
         nar_hash: expected.nar_hash.clone(),
         inode: after.st_ino,
         promoted: None,
+        refreshed: None,
     })
 }
 
@@ -480,7 +492,10 @@ fn kept_inputs(
     for expected in in_place {
         if let Some(object) = recorded(registry, &expected.store_path)? {
             check_nar_hash(&expected.store_path, &object.nar_hash, &expected.nar_hash)?;
-            objects.push(KeptInput::Recorded(object));
+            objects.push(KeptInput::Recorded {
+                object,
+                refreshed: None,
+            });
         } else {
             objects.push(verify_unrecorded(store, expected)?);
         }
@@ -495,6 +510,43 @@ fn recorded(registry: &Registry, path: &str) -> io::Result<Option<Object>> {
         Some(object) => Ok(Some(object)),
         None => registry.local(path),
     }
+}
+
+fn lease_recorded<'a>(
+    registry: &'a Registry,
+    initial: &'a Object,
+    refreshed: &'a mut Option<Object>,
+) -> Result<Lease<'a>, BuildError> {
+    let target = match registry.lease(initial) {
+        Ok(lease) => {
+            if !recorded(registry, &initial.store_path)?
+                .as_ref()
+                .is_some_and(|current| same_identity(current, initial))
+            {
+                return Err(gone(&initial.store_path));
+            }
+            return Ok(lease);
+        }
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            let Some(current) = recorded(registry, &initial.store_path)? else {
+                return Err(error.into());
+            };
+            if same_identity(&current, initial) {
+                return Err(error.into());
+            }
+            check_nar_hash(&initial.store_path, &current.nar_hash, &initial.nar_hash)?;
+            refreshed.insert(current)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let lease = registry.lease(target)?;
+    if !recorded(registry, &target.store_path)?
+        .as_ref()
+        .is_some_and(|current| same_identity(current, target))
+    {
+        return Err(gone(&target.store_path));
+    }
+    Ok(lease)
 }
 
 /// Lease each object, then check it is still the one at its path, as
@@ -515,13 +567,16 @@ fn lease_inputs<'a>(
     let mut recorded_leases = Vec::new();
     let mut unrecorded_leases = Vec::new();
     for item in objects.iter_mut() {
-        let target = match item {
-            KeptInput::Recorded(object) => object,
+        let lease = match item {
+            KeptInput::Recorded { object, refreshed } => {
+                lease_recorded(registry, object, refreshed)?
+            }
             KeptInput::Unrecorded {
                 store_path,
                 nar_hash,
                 inode,
                 promoted,
+                refreshed,
             } => match registry.lease_unrecorded(store_path, nar_hash) {
                 Ok(Some(lease)) => {
                     let name = &store_path[STORE.len()..];
@@ -536,7 +591,7 @@ fn lease_inputs<'a>(
                         return Err(gone(store_path));
                     };
                     check_nar_hash(store_path, &current.nar_hash, nar_hash)?;
-                    promoted.insert(current)
+                    lease_recorded(registry, promoted.insert(current), refreshed)?
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Err(gone(store_path));
@@ -544,10 +599,6 @@ fn lease_inputs<'a>(
                 Err(error) => return Err(error.into()),
             },
         };
-        let lease = registry.lease(target)?;
-        if recorded(registry, &target.store_path)?.as_ref() != Some(target) {
-            return Err(gone(&target.store_path));
-        }
         recorded_leases.push(lease);
     }
     Ok(InputLeases {
