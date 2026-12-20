@@ -1374,6 +1374,7 @@ fn trailing_whitespace_on_sri_output_hash_is_preserved_in_the_recipe_only() {
         )
     };
     let canonical = "sha256-6rGUryL4Pp7c/VCoWmQ83Ha4XqkZIFQpSAK5gwZdwyQ=";
+    let unpadded = canonical.strip_suffix('=').unwrap();
     let with_nl = format!("{canonical}\n");
     let result = plan(&format!("{canonical}\\n"), "").unwrap();
     assert_eq!(
@@ -1387,13 +1388,24 @@ fn trailing_whitespace_on_sri_output_hash_is_preserved_in_the_recipe_only() {
         drv.outputs["out"],
         "/nix/store/4mpdrjihdavh8b0hxy640pfih6y6ncz5-t"
     );
-    for (suffix_escaped, suffix_raw) in [
-        (" ", " "),
-        ("\\t", "\t"),
-        ("\\r\\n", "\r\n"),
-        ("\\n\\n", "\n\n"),
+    // Padded SRI accepts trailing ASCII whitespace (space, tab, CRLF, LF LF, FF).
+    for (suffix_expr, suffix_raw) in [
+        (format!("\"{canonical} \""), " "),
+        (format!("\"{canonical}\\t\""), "\t"),
+        (format!("\"{canonical}\\r\\n\""), "\r\n"),
+        (format!("\"{canonical}\\n\\n\""), "\n\n"),
+        (
+            format!("builtins.fromJSON \"\\\"{canonical}\\\\u000c\\\"\""),
+            "\x0c",
+        ),
     ] {
-        let res = plan(&format!("{canonical}{suffix_escaped}"), "").unwrap();
+        let res = closure(
+            &flake.replace("\"HASH\"", &suffix_expr).replace("ALGO", ""),
+            &lock,
+            &[],
+            "default",
+        )
+        .unwrap();
         let drv = &res.derivations[&res.drv_path];
         assert_eq!(
             drv.json["env"]["outputHash"],
@@ -1403,6 +1415,46 @@ fn trailing_whitespace_on_sri_output_hash_is_preserved_in_the_recipe_only() {
         assert_eq!(
             drv.outputs["out"],
             "/nix/store/4mpdrjihdavh8b0hxy640pfih6y6ncz5-t"
+        );
+    }
+    // Unpadded SRI skips only trailing '\n'; space, tab, CRLF, and FF stay rejected.
+    for (suffix_expr, suffix_raw) in [
+        (format!("\"{unpadded}\\n\""), "\n"),
+        (format!("\"{unpadded}\\n\\n\""), "\n\n"),
+    ] {
+        let res = closure(
+            &flake.replace("\"HASH\"", &suffix_expr).replace("ALGO", ""),
+            &lock,
+            &[],
+            "default",
+        )
+        .unwrap();
+        let drv = &res.derivations[&res.drv_path];
+        assert_eq!(
+            drv.json["env"]["outputHash"],
+            format!("{unpadded}{suffix_raw}")
+        );
+        assert_eq!(drv.json["outputs"]["out"]["hash"], canonical);
+        assert_eq!(
+            drv.outputs["out"],
+            "/nix/store/4mpdrjihdavh8b0hxy640pfih6y6ncz5-t"
+        );
+    }
+    for suffix_expr in [
+        format!("\"{unpadded} \""),
+        format!("\"{unpadded}\\t\""),
+        format!("\"{unpadded}\\r\\n\""),
+        format!("builtins.fromJSON \"\\\"{unpadded}\\\\u000c\\\"\""),
+    ] {
+        assert!(
+            closure(
+                &flake.replace("\"HASH\"", &suffix_expr).replace("ALGO", ""),
+                &lock,
+                &[],
+                "default",
+            )
+            .is_err(),
+            "unpadded SRI should reject {suffix_expr}"
         );
     }
     // Leading whitespace, non-SRI trailing whitespace, and sha1 stay rejected.

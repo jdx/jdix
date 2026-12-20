@@ -392,12 +392,18 @@ impl<'a> Eval<'a> {
         let mode = env.get("outputHashMode").map(String::as_str);
         let structured = structured.then_some(json);
         if let Some(hash) = env.get("outputHash") {
-            // Nix accepts trailing ASCII whitespace on SRI hashes (for example
-            // devbox's trailing '\n') and one extra '=' in SHA-256 SRI (for
-            // example nixpkgs' Python 3.13.16). Keep the original spelling in
-            // the recipe. Only the output digest uses the canonical form.
+            // Nix skips only '\n' on unpadded SRI hashes (for example devbox's
+            // trailing '\n'), and on padded SRI hashes accepts trailing ASCII
+            // whitespace as well as one extra '=' in SHA-256 SRI (for example
+            // nixpkgs' Python 3.13.16). Keep the original spelling in the
+            // recipe. Only the output digest uses the canonical form.
             let digest = if hash.starts_with("sha256-") || hash.starts_with("sha512-") {
-                hash.trim_end_matches(|c: char| c.is_ascii_whitespace())
+                let trimmed = hash.trim_end_matches(|c: char| c.is_ascii_whitespace());
+                if trimmed.ends_with('=') {
+                    trimmed
+                } else {
+                    hash.trim_end_matches('\n')
+                }
             } else {
                 hash.as_str()
             };
