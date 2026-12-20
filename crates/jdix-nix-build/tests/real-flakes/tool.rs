@@ -163,6 +163,16 @@ impl Drop for Curl {
     }
 }
 
+/// The one part of the caller's environment that curl keeps: an HTTP
+/// proxy, which is a sandboxed test box's only way out.
+pub(crate) fn proxy_env() -> Vec<(String, String)> {
+    ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+        .into_iter()
+        .flat_map(|name| [name.to_owned(), name.to_uppercase()])
+        .filter_map(|name| std::env::var(&name).ok().map(|value| (name, value)))
+        .collect()
+}
+
 /// HTTPS only, no credentials, redirects only to HTTPS.
 fn curl(request: &Request<'_>) -> io::Result<Response> {
     let mut cmd = Command::new("curl");
@@ -192,7 +202,9 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
         cmd.args(["--data-binary", "@-"]);
     }
     cmd.arg("--").arg(request.url);
-    cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs(proxy_env());
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("piped");
