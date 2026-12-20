@@ -11,6 +11,8 @@ name = "jdix"
 path = "src/main.rs"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+console = "0.16"
+flate2 = "1"
 gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision"] }
 base64 = "0.23"
 hex = "0.4"
@@ -25,6 +27,7 @@ jdix-trust = { version = "=0.0.4", path = "../jdix-trust" }
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json = "1"
+tar = { version = "0.4", default-features = false }
 toml = { version = "1", default-features = false, features = ["display", "parse", "serde"] }
 sha2 = "0.11"
 tempfile = "3"

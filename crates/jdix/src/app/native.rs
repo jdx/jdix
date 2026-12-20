@@ -6,14 +6,16 @@ use super::settings::{self, ProjectCaches};
 use super::shell::{self, DevShell, Enter, Hook};
 use super::{Context, Error, Result, eval, flake, gc, path_info, settings_cli};
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::path::PathBuf;
-use usage_rs::{Args, Cli, Subcommands};
+use usage_rs::{Args, Cli, Subcommands, complete::Shell};
 
 /// Build and run flakes without Nix
 #[derive(Cli)]
 #[usage(
     name = "jdix",
     bin = "jdix",
+    completion = true,
     unknown_flags = "error",
     config = super::settings::Settings
 )]
@@ -27,6 +29,9 @@ pub struct Native {
     /// More detail on stderr; repeat for more
     #[usage(short = 'v', long, count, global)]
     pub verbose: u8,
+    /// Suppress warnings and progress output on stderr
+    #[usage(short = 'q', long, global)]
+    pub quiet: bool,
     /// Do not warn about a dirty Git tree
     #[usage(
         long = "no-warn-dirty",
@@ -54,13 +59,19 @@ pub enum Verb {
     Update(Update),
     Prefetch(Prefetch),
     Store(Store),
+    Shim(Shim),
     Trust(Trust),
     #[usage(alias = "settings")]
     Config(settings_cli::ConfigCmd),
+    Schema(Schema),
     Doctor(Doctor),
+    Sponsors(Sponsors),
+    SelfUpdate(SelfUpdate),
+    Mcp(Mcp),
+    Completion(Completion),
     Nix(Nix),
     /// Print the CLI specification
-    #[usage(hide)]
+    #[usage(hide, effect = "read")]
     Usage,
 }
 
@@ -97,6 +108,49 @@ impl Deny {
     }
 }
 
+/// Build and evaluation flags shared by `build`, `x`, and `run`
+#[derive(Args, Default)]
+pub struct BuildFlags {
+    /// Stream builder logs to stderr
+    #[usage(short = 'L', long)]
+    pub print_build_logs: bool,
+    /// Substitute from binary caches only; fail rather than building locally
+    #[usage(long)]
+    pub no_build: bool,
+    /// Override a flake input for this command
+    #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
+    pub override_input: Vec<String>,
+}
+
+impl BuildFlags {
+    fn apply(&self, ctx: &mut Context) -> Result<()> {
+        if self.print_build_logs {
+            ctx.globals.print_build_logs = true;
+            jdix_ui::events::show_build_logs(true);
+        }
+        if self.no_build {
+            ctx.globals.no_build = true;
+        }
+        ctx.globals
+            .overrides
+            .extend(pair_overrides(&self.override_input)?);
+        Ok(())
+    }
+}
+
+fn pair_overrides(values: &[String]) -> Result<Vec<(String, String)>> {
+    let (pairs, rem) = values.as_chunks::<2>();
+    if !rem.is_empty() {
+        return Err(Error::Usage(
+            "--override-input requires an input name and a flake reference".into(),
+        ));
+    }
+    Ok(pairs
+        .iter()
+        .map(|[input, reference]| (input.clone(), reference.clone()))
+        .collect())
+}
+
 /// Enter a flake's development shell
 #[derive(Args)]
 #[usage(alias = "develop")]
@@ -104,6 +158,9 @@ pub struct Dev {
     /// Start Bash with stdenv's functions instead of $SHELL
     #[usage(long)]
     pub bash: bool,
+    /// Do not run the dev shell's shellHook
+    #[usage(long)]
+    pub no_hook: bool,
     #[usage(flatten)]
     pub deny: Deny,
     /// Flake reference with an optional attribute path
@@ -122,6 +179,8 @@ pub struct X {
     #[usage(long)]
     pub hook: bool,
     #[usage(flatten)]
+    pub build: BuildFlags,
+    #[usage(flatten)]
     pub deny: Deny,
     /// Packages to put on PATH; with none, the dev shell of the flake here
     #[usage(arg)]
@@ -135,6 +194,8 @@ pub struct X {
 #[derive(Args)]
 pub struct Run {
     #[usage(flatten)]
+    pub build: BuildFlags,
+    #[usage(flatten)]
     pub deny: Deny,
     /// Flake reference with an optional attribute path
     #[usage(arg)]
@@ -146,6 +207,7 @@ pub struct Run {
 
 /// Print a dev shell's environment as shell code or JSON
 #[derive(Args)]
+#[usage(effect = "read")]
 pub struct Env {
     /// Bash, with stdenv's functions (the default)
     #[usage(long)]
@@ -169,6 +231,7 @@ pub struct Env {
 
 /// Build outputs and print their paths
 #[derive(Args)]
+#[usage(effect = "write")]
 pub struct Build {
     /// Link the output here
     #[usage(short = 'o', long)]
@@ -182,6 +245,8 @@ pub struct Build {
     /// Continue after a failed build
     #[usage(short = 'k', long)]
     pub keep_going: bool,
+    #[usage(flatten)]
+    pub build: BuildFlags,
     /// Flake references with optional attribute paths and ^outputs
     #[usage(arg)]
     pub refs: Vec<String>,
@@ -189,6 +254,7 @@ pub struct Build {
 
 /// Evaluate a flake attribute or an expression
 #[derive(Args)]
+#[usage(effect = "read")]
 pub struct Eval {
     /// Print a string without quotes
     #[usage(long)]
@@ -215,6 +281,7 @@ pub struct Eval {
 
 /// Show a flake's description, locked source and inputs
 #[derive(Args)]
+#[usage(effect = "read")]
 pub struct Info {
     /// Print JSON
     #[usage(long)]
@@ -226,6 +293,7 @@ pub struct Info {
 
 /// List a flake's outputs
 #[derive(Args)]
+#[usage(effect = "read")]
 pub struct Ls {
     /// Print JSON
     #[usage(long)]
@@ -240,7 +308,11 @@ pub struct Ls {
 
 /// Create or complete flake.lock
 #[derive(Args)]
+#[usage(effect = "write")]
 pub struct Lock {
+    /// Override a flake input when writing flake.lock
+    #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
+    pub override_input: Vec<String>,
     /// Flake reference
     #[usage(arg)]
     pub flake: Option<String>,
@@ -248,10 +320,14 @@ pub struct Lock {
 
 /// Update inputs in flake.lock
 #[derive(Args)]
+#[usage(effect = "write")]
 pub struct Update {
     /// The flake (default: the one here)
     #[usage(long)]
     pub flake: Option<String>,
+    /// Override a flake input when updating flake.lock
+    #[usage(long, num_args = 2, value_names = ["INPUT", "REF"])]
+    pub override_input: Vec<String>,
     /// Inputs to update; all when none
     #[usage(arg)]
     pub inputs: Vec<String>,
@@ -259,6 +335,7 @@ pub struct Update {
 
 /// Fetch a source and print its locked reference and hash
 #[derive(Args)]
+#[usage(effect = "write")]
 pub struct Prefetch {
     /// Print JSON
     #[usage(long)]
@@ -287,6 +364,7 @@ pub enum StoreVerb {
 
 /// Discard a recorded signed receipt so the next run re-verifies afresh
 #[derive(Args)]
+#[usage(effect = "write")]
 pub struct StoreForgetReceipt {
     /// Receipt selection (store path, `devshell:<drv>`, or `output:<path>`)
     pub selection: String,
@@ -294,26 +372,36 @@ pub struct StoreForgetReceipt {
 
 /// Set up the opt-in single-user /nix/store (runs root commands with sudo)
 #[derive(Args)]
+#[usage(effect = "write")]
 pub struct StoreSetup {
-    /// Run the root commands without asking
+    /// Print the plan without running it
     #[usage(long)]
+    pub dry_run: bool,
+    /// Run the root commands without asking
+    #[usage(long, effect = "destructive")]
     pub yes: bool,
 }
 
 /// Show which store jdix uses and its health
 #[derive(Args)]
+#[usage(effect = "read")]
 pub struct StoreStatus {}
 
 /// Remove the opt-in /nix/store (runs root commands with sudo)
 #[derive(Args)]
+#[usage(effect = "destructive")]
 pub struct StoreTeardown {
-    /// Run the root commands without asking
+    /// Print the plan without running it
     #[usage(long)]
+    pub dry_run: bool,
+    /// Run the root commands without asking
+    #[usage(long, effect = "destructive")]
     pub yes: bool,
 }
 
 /// Remove objects no root reaches
 #[derive(Args)]
+#[usage(effect = "write")]
 pub struct StoreGc {
     /// Show what would be removed
     #[usage(long)]
@@ -325,6 +413,7 @@ pub struct StoreGc {
 
 /// Show verified metadata of realised objects
 #[derive(Args)]
+#[usage(effect = "read")]
 pub struct StoreInfo {
     /// Include the closure
     #[usage(short = 'r', long)]
@@ -337,8 +426,32 @@ pub struct StoreInfo {
     pub refs: Vec<String>,
 }
 
+/// Manage the optional `nix` symlink next to `jdix`
+#[derive(Args)]
+pub struct Shim {
+    #[usage(subcommand)]
+    pub command: ShimVerb,
+}
+
+#[derive(Subcommands)]
+pub enum ShimVerb {
+    Install(ShimInstall),
+    Remove(ShimRemove),
+}
+
+/// Symlink `nix` alongside `jdix` for direnv and scripts
+#[derive(Args)]
+#[usage(effect = "write")]
+pub struct ShimInstall {}
+
+/// Remove the `nix` symlink alongside `jdix`
+#[derive(Args)]
+#[usage(effect = "destructive")]
+pub struct ShimRemove {}
+
 /// Show, grant or revoke trust for a project
 #[derive(Args)]
+#[usage(effect = "write")]
 pub struct Trust {
     /// List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin
     #[usage(long, value_name = "KIND")]
@@ -350,16 +463,63 @@ pub struct Trust {
     #[usage(long, var)]
     pub revoke: Vec<String>,
     /// Remove every grant for the project
-    #[usage(long)]
+    #[usage(long, effect = "destructive")]
     pub untrust: bool,
     /// The project (default: the one here)
     #[usage(arg)]
     pub path: Option<PathBuf>,
 }
 
+/// Emit JSON Schema for jdix.toml and config.toml
+#[derive(Args)]
+#[usage(effect = "read")]
+pub struct Schema {}
+
 /// Check the sandbox, store, caches and the nix symlink
 #[derive(Args)]
-pub struct Doctor {}
+#[usage(effect = "read")]
+pub struct Doctor {
+    /// Print JSON
+    #[usage(long)]
+    pub json: bool,
+}
+
+/// Show sponsors supporting jdix and jdx.dev
+#[derive(Args)]
+#[usage(effect = "read")]
+pub struct Sponsors {}
+
+/// Download and install the latest jdix release
+#[derive(Args)]
+#[usage(effect = "write")]
+pub struct SelfUpdate {
+    /// Install a specific version (e.g. 0.1.0 or v0.1.0)
+    #[usage(long)]
+    pub version: Option<String>,
+    /// Check for an available update without installing
+    #[usage(long)]
+    pub check: bool,
+    /// Skip the confirmation prompt
+    #[usage(short = 'y', long)]
+    pub yes: bool,
+}
+
+/// Run a read-only MCP server over standard input/output
+#[derive(Args)]
+#[usage(effect = "read")]
+pub struct Mcp {}
+
+/// Generate a self-contained shell completion script
+#[derive(Args)]
+#[usage(effect = "read")]
+pub struct Completion {
+    /// Shell to generate completions for
+    #[usage(
+        arg,
+        choices("bash", "elvish", "zsh", "fish", "nu", "nushell", "powershell", "pwsh")
+    )]
+    pub shell: String,
+}
 
 /// Run the Nix-compatible shim: jdix nix build .#hello
 #[derive(Args)]
@@ -373,11 +533,25 @@ fn words(args: &[OsString]) -> Vec<&std::ffi::OsStr> {
     args.iter().map(OsString::as_os_str).collect()
 }
 
+fn use_rich_diagnostics() -> bool {
+    std::io::stderr().is_terminal()
+        && !jdix_ui::Situation::detect().ci
+        && std::env::var_os("NO_COLOR").is_none()
+}
+
 pub fn run(argv: &[OsString]) -> Result<()> {
+    if let Some(answer) = Native::completion_request(argv) {
+        print!("{answer}");
+        return Ok(());
+    }
     // With no arguments, show help rather than an error.
     let help = [OsString::from("--help")];
     let argv = if argv.is_empty() { &help[..] } else { argv };
     let refs = words(argv);
+    if let Some(answer) = Native::spec_request(&refs) {
+        print!("{answer}");
+        return Ok(());
+    }
     let (cli, cli_layer) = match Native::parse_from_with_settings(&refs) {
         Ok(parsed) => parsed,
         Err(usage_rs::Error::Help { cmd, long }) => {
@@ -387,28 +561,69 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             return Ok(());
         }
         Err(err) => {
-            let rendered = usage_rs::render_failure_plain(Native::spec(), &refs, &err);
-            let first = rendered.lines().next().unwrap_or_default();
-            return Err(Error::Usage(first.trim_start_matches("error: ").to_owned()));
+            let rendered = if use_rich_diagnostics() {
+                usage_rs::render_failure(Native::spec(), &refs, &err)
+            } else {
+                usage_rs::render_failure_plain(Native::spec(), &refs, &err)
+            };
+            eprintln!("{}", rendered.trim_end());
+            return Err(Error::Exit(1));
         }
     };
+    if cli.quiet {
+        jdix_ui::progress::disable();
+    }
+    // Metadata-only commands need no settings resolution or trust checks.
+    match &cli.command {
+        Verb::Usage => {
+            print!("{}", Native::to_kdl());
+            return Ok(());
+        }
+        Verb::Completion(cmd) => {
+            let shell = Shell::from_name(&cmd.shell)
+                .ok_or_else(|| Error::Usage(format!("unsupported shell '{}'", cmd.shell)))?;
+            print!("{}", Native::completion_script(shell));
+            return Ok(());
+        }
+        Verb::Schema(_) => return super::schema::run(),
+        Verb::Sponsors(_) => return super::sponsors::run(),
+        Verb::Shim(shim) => {
+            return match shim.command {
+                ShimVerb::Install(_) => super::shim::install(),
+                ShimVerb::Remove(_) => super::shim::remove(),
+            };
+        }
+        _ => {}
+    }
+
     let settings::NativeResolution {
         config,
         mut resolved,
         project_caches: requested_project_caches,
         active_files,
     } = settings::load_native(&cli_layer)?;
+    let verbosity = if cli.quiet {
+        -1
+    } else {
+        i32::from(cli.verbose)
+    };
     let globals = Globals {
         offline: config.offline,
         system: config.system.clone(),
-        verbosity: i32::from(cli.verbose),
+        verbosity,
         no_warn_dirty: !config.warn_dirty,
         ..Globals::default()
     };
     let mut ctx = Context { globals, config };
     // Untrusting reads no grants, so an unreadable project file can go.
-    // `jdix config` inspects grants passively without prompting to modify them.
-    if !matches!(&cli.command, Verb::Trust(trust) if trust.untrust) {
+    // Passive commands inspect state without prompting to modify grants.
+    if !matches!(
+        &cli.command,
+        Verb::Trust(trust) if trust.untrust
+    ) && !matches!(
+        &cli.command,
+        Verb::Doctor(_) | Verb::Mcp(_) | Verb::SelfUpdate(_)
+    ) {
         let prompt = !matches!(&cli.command, Verb::Config(_));
         let granted = project_caches(&mut ctx, &requested_project_caches, prompt)?;
         settings::record_granted_caches(
@@ -423,7 +638,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             cmd.deny.check()?;
             let enter = Enter {
                 installable: cmd.flake,
-                hook: Hook::Check,
+                hook: if cmd.no_hook { Hook::Skip } else { Hook::Check },
                 shell: if cmd.bash {
                     DevShell::Bash
                 } else {
@@ -437,6 +652,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         }
         Verb::X(cmd) => {
             cmd.deny.check()?;
+            cmd.build.apply(&mut ctx)?;
             if cmd.command.is_empty() {
                 return Err(Error::Usage("jdix x needs a command after '--'".into()));
             }
@@ -464,6 +680,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         }
         Verb::Run(cmd) => {
             cmd.deny.check()?;
+            cmd.build.apply(&mut ctx)?;
             let run = args::Run {
                 installable: cmd.flake,
                 args: cmd.args,
@@ -473,6 +690,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         Verb::Env(cmd) => shell::env(&ctx, cmd),
         Verb::Build(cmd) => {
             ctx.globals.keep_going = cmd.keep_going;
+            cmd.build.apply(&mut ctx)?;
             let build = args::Build {
                 no_link: cmd.out_link.is_none(),
                 out_link: cmd.out_link,
@@ -511,14 +729,24 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                 flake: cmd.flake,
             },
         ),
-        Verb::Lock(cmd) => flake::lock(&ctx, args::FlakeLock { flake: cmd.flake }),
-        Verb::Update(cmd) => flake::update(
-            &ctx,
-            args::FlakeUpdate {
-                flake: cmd.flake,
-                inputs: cmd.inputs,
-            },
-        ),
+        Verb::Lock(cmd) => {
+            ctx.globals
+                .overrides
+                .extend(pair_overrides(&cmd.override_input)?);
+            flake::lock(&ctx, args::FlakeLock { flake: cmd.flake })
+        }
+        Verb::Update(cmd) => {
+            ctx.globals
+                .overrides
+                .extend(pair_overrides(&cmd.override_input)?);
+            flake::update(
+                &ctx,
+                args::FlakeUpdate {
+                    flake: cmd.flake,
+                    inputs: cmd.inputs,
+                },
+            )
+        }
         Verb::Prefetch(cmd) => flake::prefetch(
             &ctx,
             args::FlakePrefetch {
@@ -546,9 +774,9 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                     installables: cmd.refs,
                 },
             ),
-            StoreVerb::Setup(cmd) => super::system::setup(&ctx, cmd.yes),
+            StoreVerb::Setup(cmd) => super::system::setup(&ctx, cmd.dry_run, cmd.yes),
             StoreVerb::Status(_) => super::system::status(&ctx),
-            StoreVerb::Teardown(cmd) => super::system::teardown(&ctx, cmd.yes),
+            StoreVerb::Teardown(cmd) => super::system::teardown(&ctx, cmd.dry_run, cmd.yes),
             StoreVerb::ForgetReceipt(cmd) => gc::forget_receipt(
                 &ctx,
                 args::StoreForgetReceipt {
@@ -558,15 +786,18 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         },
         Verb::Trust(cmd) => super::trust::trust(&ctx, cmd),
         Verb::Config(cmd) => settings_cli::run(cmd, &resolved, &active_files),
-        Verb::Doctor(_) => super::doctor::doctor(&ctx),
+        Verb::Doctor(cmd) => super::doctor::doctor(&ctx, cmd.json),
+        Verb::SelfUpdate(cmd) => {
+            super::self_update::run(&ctx, cmd.version.as_deref(), cmd.check, cmd.yes)
+        }
+        Verb::Mcp(_) => super::mcp::run(&ctx),
         // Dispatch hands `jdix [flags] nix ...` to the shim before parsing,
         // so only an unusual spelling reaches here.
         Verb::Nix(_) => Err(Error::Usage(
-            "put only --offline, --system, -v or --no-warn-dirty before 'nix'".into(),
+            "put only --offline, --system, -v, -q or --no-warn-dirty before 'nix'".into(),
         )),
-        Verb::Usage => {
-            print!("{}", Native::to_kdl());
-            Ok(())
+        Verb::Usage | Verb::Completion(_) | Verb::Schema(_) | Verb::Sponsors(_) | Verb::Shim(_) => {
+            unreachable!("handled before settings resolution")
         }
     }
 }
@@ -611,7 +842,7 @@ fn project_caches(
             }
         } else if allow_prompt {
             let grants = super::trust::grants(&root)?;
-            super::warn(&format!(
+            ctx.warn(&format!(
                 "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",
                 project.file.display(),
                 // The command looks for project config files at or above its path.
@@ -628,4 +859,162 @@ fn project_caches(
 
 fn command(words: Vec<String>) -> Option<Vec<OsString>> {
     (!words.is_empty()).then(|| words.into_iter().map(OsString::from).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn parse(args: &[&str]) -> Native {
+        let refs: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        Native::parse_from(&refs).expect("valid native CLI args")
+    }
+
+    #[test]
+    fn parses_new_flags_and_subcommands() {
+        let cli = parse(&["-q", "dev", "--no-hook", ".#shell"]);
+        assert!(cli.quiet);
+        let Verb::Dev(dev) = cli.command else {
+            panic!("expected dev");
+        };
+        assert!(dev.no_hook);
+        assert_eq!(dev.flake.as_deref(), Some(".#shell"));
+
+        let cli = parse(&[
+            "build",
+            "-L",
+            "--no-build",
+            "--override-input",
+            "nixpkgs",
+            "github:NixOS/nixpkgs/nixos-unstable",
+            ".#hello",
+        ]);
+        let Verb::Build(build) = cli.command else {
+            panic!("expected build");
+        };
+        assert!(build.build.print_build_logs);
+        assert!(build.build.no_build);
+        assert_eq!(
+            pair_overrides(&build.build.override_input).unwrap(),
+            vec![(
+                "nixpkgs".to_owned(),
+                "github:NixOS/nixpkgs/nixos-unstable".to_owned()
+            )]
+        );
+        assert_eq!(build.refs, [".#hello"]);
+
+        let cli = parse(&["store", "setup", "--dry-run"]);
+        let Verb::Store(store) = cli.command else {
+            panic!("expected store");
+        };
+        let StoreVerb::Setup(setup) = store.command else {
+            panic!("expected setup");
+        };
+        assert!(setup.dry_run);
+
+        let cli = parse(&["doctor", "--json"]);
+        let Verb::Doctor(doc) = cli.command else {
+            panic!("expected doctor");
+        };
+        assert!(doc.json);
+    }
+
+    #[test]
+    fn completion_script_and_dynamic_completion_work() {
+        let script = Native::completion_script(Shell::Bash);
+        assert!(script.contains("__complete_word__"));
+        assert!(script.contains("jdix"));
+
+        let argv: Vec<OsString> = ["__complete_word__", "--shell", "bash", "--line", "jdix do"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let answer = Native::completion_request(&argv).expect("completion answer");
+        assert!(answer.contains("doctor"), "got: {answer}");
+    }
+
+    #[test]
+    fn command_effects_leave_code_runners_unclassified() {
+        fn find<'a>(
+            cmd: &'a usage_rs::spec::CommandMeta<'a>,
+            path: &[&str],
+        ) -> &'a usage_rs::spec::CommandMeta<'a> {
+            let mut cur = cmd;
+            for part in path {
+                cur = cur
+                    .subcommands
+                    .iter()
+                    .find(|sub| sub.cmd.name == *part)
+                    .unwrap_or_else(|| panic!("missing command '{part}'"));
+            }
+            cur
+        }
+
+        let root = Native::spec().root;
+        // Arbitrary-code-running commands stay unclassified so agents ask by default.
+        for path in [&["dev"][..], &["x"], &["run"], &["nix"]] {
+            assert_eq!(
+                find(root, path).effect(),
+                None,
+                "{path:?} must remain unclassified"
+            );
+        }
+        // Spot-check read, write, and destructive classifications.
+        for path in [
+            &["doctor"][..],
+            &["eval"],
+            &["info"],
+            &["ls"],
+            &["env"],
+            &["schema"],
+            &["sponsors"],
+            &["completion"],
+            &["mcp"],
+            &["usage"],
+            &["store", "status"],
+            &["store", "info"],
+            &["config"],
+            &["config", "list"],
+            &["config", "get"],
+            &["config", "explain"],
+            &["config", "files"],
+        ] {
+            assert_eq!(
+                find(root, path).effect(),
+                Some(usage_rs::spec::Effect::Read),
+                "{path:?} should be read"
+            );
+        }
+        for path in [
+            &["build"][..],
+            &["lock"],
+            &["update"],
+            &["prefetch"],
+            &["trust"],
+            &["self-update"],
+            &["store", "setup"],
+            &["store", "gc"],
+            &["store", "forget-receipt"],
+            &["shim", "install"],
+            &["config", "set"],
+        ] {
+            assert_eq!(
+                find(root, path).effect(),
+                Some(usage_rs::spec::Effect::Write),
+                "{path:?} should be write"
+            );
+        }
+        for path in [
+            &["store", "teardown"][..],
+            &["shim", "remove"],
+            &["config", "unset"],
+        ] {
+            assert_eq!(
+                find(root, path).effect(),
+                Some(usage_rs::spec::Effect::Destructive),
+                "{path:?} should be destructive"
+            );
+        }
+    }
 }

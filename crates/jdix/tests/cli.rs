@@ -2230,3 +2230,318 @@ fn build_and_path_info_read_environment_only_with_impure() {
         stderr(&info)
     );
 }
+
+#[test]
+fn native_completion_schema_sponsors_and_doctor_json() {
+    let fx = Fixture::new();
+
+    // Shell completion script and dynamic __complete_word__
+    let comp = fx.jdix().args(["completion", "bash"]).output().unwrap();
+    assert_success(&comp);
+    assert!(stdout(&comp).contains("__complete_word__"));
+
+    let dyn_comp = fx
+        .jdix()
+        .args(["__complete_word__", "--shell", "bash", "--line", "jdix sch"])
+        .output()
+        .unwrap();
+    assert_success(&dyn_comp);
+    assert!(
+        stdout(&dyn_comp).contains("schema"),
+        "{}",
+        stdout(&dyn_comp)
+    );
+
+    // JSON Schema
+    let schema_out = fx.jdix().arg("schema").output().unwrap();
+    assert_success(&schema_out);
+    let schema: serde_json::Value = serde_json::from_str(&stdout(&schema_out)).unwrap();
+    assert_eq!(
+        schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert!(schema["properties"]["substituters"].is_object());
+    assert!(schema["properties"]["offline"].is_object());
+
+    // Sponsors
+    let sponsors = fx.jdix().arg("sponsors").output().unwrap();
+    assert_success(&sponsors);
+    assert!(stdout(&sponsors).contains("https://jdx.dev/sponsors.html"));
+
+    // Doctor --json
+    let doctor = fx.jdix().args(["doctor", "--json"]).output().unwrap();
+    let doc_json: serde_json::Value = serde_json::from_str(&stdout(&doctor)).unwrap();
+    assert!(doc_json["healthy"].is_boolean());
+    assert_eq!(doc_json["checks"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn native_build_no_build_substitutes_or_fails_closed() {
+    let fx = Fixture::cached();
+
+    // Cached package succeeds with --no-build.
+    let ok = fx
+        .jdix()
+        .args(["build", "--no-build", ".#hello"])
+        .output()
+        .unwrap();
+    assert_success(&ok);
+    assert!(!stdout(&ok).trim().is_empty());
+
+    // With no binary caches, an unbuilt derivation fails closed under --no-build.
+    let fx_empty = Fixture::new();
+    let fail = fx_empty
+        .jdix()
+        .args(["build", "--no-build", ".#hello"])
+        .output()
+        .unwrap();
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(
+        stderr(&fail).contains("--no-build"),
+        "stderr: {}",
+        stderr(&fail)
+    );
+
+    // Fixed-output derivations are fetched by pinned hash, so --no-build does
+    // not reject them as local builds (offline mode reaches the fetcher).
+    more_packages(&fx_empty);
+    let fod = fx_empty
+        .jdix()
+        .args(["--offline", "build", "--no-build", ".#src"])
+        .output()
+        .unwrap();
+    assert_eq!(fod.status.code(), Some(1));
+    assert!(
+        !stderr(&fod).contains("--no-build"),
+        "expected fixed-output fetch rather than --no-build refusal; stderr: {}",
+        stderr(&fod)
+    );
+    assert!(
+        stderr(&fod).contains("cannot download 'https://example.invalid/src' in offline mode"),
+        "stderr: {}",
+        stderr(&fod)
+    );
+}
+
+#[test]
+fn native_build_override_input_applies_in_memory_without_rewriting_lock() {
+    let fx = Fixture::new();
+    let sys = system();
+
+    let init_dep = |dir: &Path, tag: &str| {
+        fs::create_dir(dir).unwrap();
+        fs::write(
+            dir.join("flake.nix"),
+            format!(r#"{{ outputs = {{ self }}: {{ tag = "{tag}"; }}; }}"#),
+        )
+        .unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "user.name", "Test"],
+            &["add", "flake.nix"],
+            &["commit", "-q", "-m", "init"],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+    };
+
+    let dep_a = fx.base.join("dep-a");
+    let dep_b = fx.base.join("dep-b");
+    let app = fx.base.join("app-flake");
+    init_dep(&dep_a, "from-a");
+    init_dep(&dep_b, "from-b");
+    fs::create_dir(&app).unwrap();
+
+    fs::write(
+        app.join("flake.nix"),
+        format!(
+            r#"{{
+  inputs.dep.url = "git+file://{}";
+  outputs = {{ self, dep }}: {{
+    packages.{sys}.default = derivation {{
+      name = "pkg-" + dep.tag;
+      system = "{sys}";
+      builder = "/never";
+    }};
+  }};
+}}"#,
+            dep_a.display()
+        ),
+    )
+    .unwrap();
+
+    // Lock the flake against dep-a first.
+    let lock = fx.jdix().current_dir(&app).args(["lock"]).output().unwrap();
+    assert_success(&lock);
+    let lock_before = fs::read_to_string(app.join("flake.lock")).unwrap();
+
+    // Without override, dry-run resolves pkg-from-a.drv.
+    let base = fx
+        .jdix()
+        .current_dir(&app)
+        .args(["build", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&base);
+    let base_json: serde_json::Value = serde_json::from_str(&stdout(&base)).unwrap();
+    assert!(
+        base_json[0]["drvPath"]
+            .as_str()
+            .unwrap()
+            .ends_with("-pkg-from-a.drv"),
+        "{base_json}"
+    );
+
+    // With --override-input dep git+file://<dep_b>, dry-run resolves pkg-from-b.drv
+    // and leaves flake.lock unchanged on disk.
+    let overridden = fx
+        .jdix()
+        .current_dir(&app)
+        .args([
+            "build",
+            "--dry-run",
+            "--json",
+            "--override-input",
+            "dep",
+            &format!("git+file://{}", dep_b.display()),
+        ])
+        .output()
+        .unwrap();
+    assert_success(&overridden);
+    let ov_json: serde_json::Value = serde_json::from_str(&stdout(&overridden)).unwrap();
+    assert!(
+        ov_json[0]["drvPath"]
+            .as_str()
+            .unwrap()
+            .ends_with("-pkg-from-b.drv"),
+        "{ov_json}"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("flake.lock")).unwrap(),
+        lock_before
+    );
+
+    // Also verify --override-input works when flake.nix declares inputs using
+    // attribute-style fields (type/owner/repo) and `follows`.
+    let attr_app = fx.base.join("attr-app-flake");
+    fs::create_dir(&attr_app).unwrap();
+    fs::write(
+        attr_app.join("flake.nix"),
+        format!(
+            r#"{{
+  inputs = {{
+    base = {{
+      type = "github";
+      owner = "example";
+      repo = "unused";
+    }};
+    dep.follows = "base";
+  }};
+  outputs = {{ self, base, dep }}: {{
+    packages.{sys}.default = derivation {{
+      name = "pkg-" + base.tag + "-" + dep.tag;
+      system = "{sys}";
+      builder = "/never";
+    }};
+  }};
+}}"#
+        ),
+    )
+    .unwrap();
+    let attr_override = fx
+        .jdix()
+        .current_dir(&attr_app)
+        .args([
+            "build",
+            "--dry-run",
+            "--json",
+            "--override-input",
+            "base",
+            &format!("git+file://{}", dep_b.display()),
+            "--override-input",
+            "dep",
+            &format!("git+file://{}", dep_b.display()),
+        ])
+        .output()
+        .unwrap();
+    assert_success(&attr_override);
+    let attr_json: serde_json::Value = serde_json::from_str(&stdout(&attr_override)).unwrap();
+    assert!(
+        attr_json[0]["drvPath"]
+            .as_str()
+            .unwrap()
+            .ends_with("-pkg-from-b-from-b.drv"),
+        "{attr_json}"
+    );
+    assert!(!attr_app.join("flake.lock").exists());
+}
+
+#[test]
+fn native_self_update_offline_fails_closed() {
+    let fx = Fixture::new();
+    let out = fx
+        .jdix()
+        .args(["--offline", "self-update", "--check"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("offline"), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn native_mcp_stdio_round_trip() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let fx = Fixture::new();
+    let mut child = fx
+        .jdix()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"eval","arguments":{{"expr":"1 + 2"}}}}}}"#
+        )
+        .unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert_success(&output);
+    let out = stdout(&output);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "unexpected MCP stdout:\n{out}");
+
+    let init: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "jdix");
+
+    let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+
+    let eval: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(eval["result"]["isError"], false);
+    assert_eq!(eval["result"]["content"][0]["text"], "3");
+}

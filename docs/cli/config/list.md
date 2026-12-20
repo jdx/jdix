@@ -3,6 +3,7 @@
 
 - **Usage:** `jdix config list [--json]`
 - **Aliases:** `ls`
+- **Effect:** read-only
 
 List every setting and its resolved value
 

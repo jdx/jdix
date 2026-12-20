@@ -8,16 +8,25 @@ flagset deny {
     flag --deny-write help="Block writes except temporary and device paths"
     flag --deny-all help="Block reads, writes, network and inherited environment"
 }
+flagset build-flags {
+    flag "-L --print-build-logs" help="Stream builder logs to stderr"
+    flag --no-build help="Substitute from binary caches only; fail rather than building locally"
+    flag --override-input help="Override a flake input for this command" {
+        arg "<INPUT> <REF>" var_min=2 var_max=2
+    }
+}
 flag --offline help="Never use the network" global=#true
 flag --system help="Evaluate for this system" global=#true {
     arg <SYSTEM>
 }
 flag "-v --verbose" help="More detail on stderr; repeat for more" global=#true count=#true var=#true
+flag "-q --quiet" help="Suppress warnings and progress output on stderr" global=#true
 flag no-warn-dirty: help="Do not warn about a dirty Git tree" global=#true negate=--no-warn-dirty default="true"
 flag "-h --help" help="Print help" action=help builtin=#true
 cmd dev help="Enter a flake's development shell" {
     alias develop
     flag --bash help="Start Bash with stdenv's functions instead of $SHELL"
+    flag --no-hook help="Do not run the dev shell's shellHook"
     use deny
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[FLAKE]" help="Flake reference with an optional attribute path"
@@ -26,18 +35,20 @@ cmd dev help="Enter a flake's development shell" {
 cmd x help="Run a command with a dev shell, or packages, on PATH" {
     alias exec
     flag --hook help="Run the dev shell's shellHook first"
+    use build-flags
     use deny
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[REFS]..." help="Packages to put on PATH; with none, the dev shell of the flake here"
     arg "[COMMAND]..." help="The command" double_dash=required
 }
 cmd run help="Run a flake app or a package's main program" {
+    use build-flags
     use deny
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[FLAKE]" help="Flake reference with an optional attribute path"
     arg "[ARGS]..." help="Arguments for the program" double_dash=required
 }
-cmd env help="Print a dev shell's environment as shell code or JSON" {
+cmd env help="Print a dev shell's environment as shell code or JSON" effect=read {
     flag --bash help="Bash, with stdenv's functions (the default)"
     flag --zsh help="zsh exports"
     flag --fish help="fish exports"
@@ -46,17 +57,18 @@ cmd env help="Print a dev shell's environment as shell code or JSON" {
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[FLAKE]" help="Flake reference with an optional attribute path"
 }
-cmd build help="Build outputs and print their paths" {
+cmd build help="Build outputs and print their paths" effect=write {
     flag "-o --out-link" help="Link the output here" {
         arg <OUT_LINK>
     }
     flag --json help="Print JSON"
     flag --dry-run help="Show what would be built"
     flag "-k --keep-going" help="Continue after a failed build"
+    use build-flags
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[REFS]..." help="Flake references with optional attribute paths and ^outputs"
 }
-cmd eval help="Evaluate a flake attribute or an expression" {
+cmd eval help="Evaluate a flake attribute or an expression" effect=read {
     flag --raw help="Print a string without quotes"
     flag --json help="Print JSON"
     flag --expr help="Evaluate this expression" {
@@ -72,65 +84,82 @@ cmd eval help="Evaluate a flake attribute or an expression" {
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[TARGET]" help="Flake reference with an attribute path, or an attribute with --expr/--file"
 }
-cmd info help="Show a flake's description, locked source and inputs" {
+cmd info help="Show a flake's description, locked source and inputs" effect=read {
     flag --json help="Print JSON"
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[FLAKE]" help="Flake reference"
 }
-cmd ls help="List a flake's outputs" {
+cmd ls help="List a flake's outputs" effect=read {
     flag --json help="Print JSON"
     flag --all-systems help="Every system, not only this one"
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[FLAKE]" help="Flake reference"
 }
-cmd lock help="Create or complete flake.lock" {
+cmd lock help="Create or complete flake.lock" effect=write {
+    flag --override-input help="Override a flake input when writing flake.lock" {
+        arg "<INPUT> <REF>" var_min=2 var_max=2
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[FLAKE]" help="Flake reference"
 }
-cmd update help="Update inputs in flake.lock" {
+cmd update help="Update inputs in flake.lock" effect=write {
     flag --flake help="The flake (default: the one here)" {
         arg <FLAKE>
+    }
+    flag --override-input help="Override a flake input when updating flake.lock" {
+        arg "<INPUT> <REF>" var_min=2 var_max=2
     }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[INPUTS]..." help="Inputs to update; all when none"
 }
-cmd prefetch help="Fetch a source and print its locked reference and hash" {
+cmd prefetch help="Fetch a source and print its locked reference and hash" effect=write {
     flag --json help="Print JSON"
     flag "-h --help" help="Print help" action=help builtin=#true
     arg <FLAKE> help="Flake reference"
 }
 cmd store help="Manage jdix's store" subcommand_required=#true {
     flag "-h --help" help="Print help" action=help builtin=#true
-    cmd setup help="Set up the opt-in single-user /nix/store (runs root commands with sudo)" {
-        flag --yes help="Run the root commands without asking"
+    cmd setup help="Set up the opt-in single-user /nix/store (runs root commands with sudo)" effect=write {
+        flag --dry-run help="Print the plan without running it"
+        flag --yes help="Run the root commands without asking" effect=destructive
         flag "-h --help" help="Print help" action=help builtin=#true
     }
-    cmd status help="Show which store jdix uses and its health" {
+    cmd status help="Show which store jdix uses and its health" effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
-    cmd teardown help="Remove the opt-in /nix/store (runs root commands with sudo)" {
-        flag --yes help="Run the root commands without asking"
+    cmd teardown help="Remove the opt-in /nix/store (runs root commands with sudo)" effect=destructive {
+        flag --dry-run help="Print the plan without running it"
+        flag --yes help="Run the root commands without asking" effect=destructive
         flag "-h --help" help="Print help" action=help builtin=#true
     }
-    cmd gc help="Remove objects no root reaches" {
+    cmd gc help="Remove objects no root reaches" effect=write {
         flag --dry-run help="Show what would be removed"
         flag --max help="Stop after freeing this many bytes" {
             arg <MAX>
         }
         flag "-h --help" help="Print help" action=help builtin=#true
     }
-    cmd info help="Show verified metadata of realised objects" {
+    cmd info help="Show verified metadata of realised objects" effect=read {
         flag "-r --recursive" help="Include the closure"
         flag --json help="Print JSON"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[REFS]..." help="Flake references or store paths"
     }
-    cmd forget-receipt help="Discard a recorded signed receipt so the next run re-verifies afresh" {
+    cmd forget-receipt help="Discard a recorded signed receipt so the next run re-verifies afresh" effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <SELECTION> help="Receipt selection (store path, `devshell:<drv>`, or `output:<path>`)"
     }
 }
-cmd trust help="Show, grant or revoke trust for a project" {
+cmd shim help="Manage the optional `nix` symlink next to `jdix`" subcommand_required=#true {
+    flag "-h --help" help="Print help" action=help builtin=#true
+    cmd install help="Symlink `nix` alongside `jdix` for direnv and scripts" effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd remove help="Remove the `nix` symlink alongside `jdix`" effect=destructive {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+}
+cmd trust help="Show, grant or revoke trust for a project" effect=write {
     flag --show help="List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin" value_optional=#true {
         arg "[KIND]" var_min=0 var_max=1 required=#false
     }
@@ -140,25 +169,25 @@ cmd trust help="Show, grant or revoke trust for a project" {
     flag --revoke help="Remove matching grants" var=#true {
         arg <REVOKE>
     }
-    flag --untrust help="Remove every grant for the project"
+    flag --untrust help="Remove every grant for the project" effect=destructive
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[PATH]" help="The project (default: the one here)"
 }
-cmd config help="Inspect, explain, and modify jdix configuration" args_conflicts_with_subcommands=#true {
+cmd config help="Inspect, explain, and modify jdix configuration" effect=read args_conflicts_with_subcommands=#true {
     alias settings
     flag --json help="Print JSON"
     flag "-h --help" help="Print help" action=help builtin=#true
-    cmd list help="List every setting and its resolved value" {
+    cmd list help="List every setting and its resolved value" effect=read {
         alias ls
         flag --json help="Print JSON"
         flag "-h --help" help="Print help" action=help builtin=#true
     }
-    cmd get help="Print the resolved value of one setting" {
+    cmd get help="Print the resolved value of one setting" effect=read {
         flag --json help="Print JSON"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <KEY> help="Setting key (e.g. offline, substituters, connect-timeout)"
     }
-    cmd set help="Set a setting in a TOML configuration file" {
+    cmd set help="Set a setting in a TOML configuration file" effect=write {
         flag --global help="Write to the user's global config ($XDG_CONFIG_HOME/jdix/config.toml)"
         flag --local help="Write to a local override file (jdix.local.toml or .config/jdix.local.toml)"
         flag --project help="Write to the project file (jdix.toml or .config/jdix.toml; the default)"
@@ -166,31 +195,55 @@ cmd config help="Inspect, explain, and modify jdix configuration" args_conflicts
         arg <KEY> help="Setting key"
         arg <VALUE> help="Value to write (comma-separated for list settings)"
     }
-    cmd unset help="Remove a setting from a TOML configuration file" {
+    cmd unset help="Remove a setting from a TOML configuration file" effect=destructive {
         flag --global help="Edit the user's global config ($XDG_CONFIG_HOME/jdix/config.toml)"
         flag --local help="Edit the local override file (jdix.local.toml or .config/jdix.local.toml)"
         flag --project help="Edit the project file (jdix.toml or .config/jdix.toml; the default)"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <KEY> help="Setting key"
     }
-    cmd explain help="Show where a setting's value came from and what else was considered" {
+    cmd explain help="Show where a setting's value came from and what else was considered" effect=read {
         alias why
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <KEY> help="Setting key"
     }
-    cmd files help="List active configuration files in load order (lowest to highest precedence)" {
+    cmd files help="List active configuration files in load order (lowest to highest precedence)" effect=read {
         flag --json help="Print JSON"
         flag "-h --help" help="Print help" action=help builtin=#true
     }
 }
-cmd doctor help="Check the sandbox, store, caches and the nix symlink" {
+cmd schema help="Emit JSON Schema for jdix.toml and config.toml" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
+}
+cmd doctor help="Check the sandbox, store, caches and the nix symlink" effect=read {
+    flag --json help="Print JSON"
+    flag "-h --help" help="Print help" action=help builtin=#true
+}
+cmd sponsors help="Show sponsors supporting jdix and jdx.dev" effect=read {
+    flag "-h --help" help="Print help" action=help builtin=#true
+}
+cmd self-update help="Download and install the latest jdix release" effect=write {
+    flag --version help="Install a specific version (e.g. 0.1.0 or v0.1.0)" {
+        arg <VERSION>
+    }
+    flag --check help="Check for an available update without installing"
+    flag "-y --yes" help="Skip the confirmation prompt"
+    flag "-h --help" help="Print help" action=help builtin=#true
+}
+cmd mcp help="Run a read-only MCP server over standard input/output" effect=read {
+    flag "-h --help" help="Print help" action=help builtin=#true
+}
+cmd completion help="Generate a self-contained shell completion script" effect=read {
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg <SHELL> help="Shell to generate completions for" {
+        choices bash elvish zsh fish nu nushell powershell pwsh
+    }
 }
 cmd nix help="Run the Nix-compatible shim: jdix nix build .#hello" {
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[ARGS]..." help="Arguments exactly as for nix" double_dash=automatic
 }
-cmd usage help="Print the CLI specification" hide=#true {
+cmd usage help="Print the CLI specification" hide=#true effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
 }
 config {

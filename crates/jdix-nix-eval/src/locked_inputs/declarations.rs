@@ -211,7 +211,11 @@ pub(super) fn check_inputs(
                     }
                     children.insert(id.clone(), replaced);
                 }
-                direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
+                if overridden.contains(name) {
+                    overridden_declaration_valid(declaration)?
+                } else {
+                    direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
+                }
             }
             // The parent already checked this exact edge. Its replacement
             // has a pin, but the child's original URL does not.
@@ -240,6 +244,36 @@ fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<boo
     } else {
         prefix.chain(value.split('/')).eq(path)
     })
+}
+
+// An input overridden via `--override-input` may originally have been declared
+// with `url`, `follows`, or attribute-style fields (`type`/`owner`/`repo`/etc.).
+// Validate that every field is a static literal without requiring a specific URL
+// shape or matching the replaced lock node.
+fn overridden_declaration_valid(declaration: &Fields) -> Result<bool, Error> {
+    if declaration.is_empty() {
+        return Ok(false);
+    }
+    for (key, binding) in declaration {
+        let expr = value(binding)?;
+        match key.as_str() {
+            "flake" | "shallow" | "submodules" => match expr {
+                Expr::Var(flag, _) if flag == "true" || flag == "false" => {}
+                _ => return Ok(false),
+            },
+            "inputs" => {
+                if !replaced_overrides(expr)? {
+                    return Ok(false);
+                }
+            }
+            "url" | "follows" | "type" | "owner" | "repo" | "ref" | "rev" | "dir" | "host"
+            | "id" | "path" | "narHash" => {
+                let _ = literal(declaration, key)?;
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 // The parent already validated the exact replacement edge. The child's

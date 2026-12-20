@@ -17,6 +17,7 @@ const EMPTY_LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{"inputs"
 pub struct LocalFlake {
     snapshot: SourceSnapshot,
     lock: String,
+    overridden_inputs: Vec<String>,
     flake_dir: String,
     git: Option<LocalGitRevision>,
     last_modified: Option<u64>,
@@ -109,6 +110,7 @@ impl LocalFlake {
         Ok(Self {
             snapshot,
             lock,
+            overridden_inputs: Vec::new(),
             flake_dir: flake_dir.to_owned(),
             git: None,
             last_modified: None,
@@ -151,8 +153,15 @@ impl LocalFlake {
         self.profile
     }
 
-    pub(crate) fn lock(&self) -> &str {
+    pub fn lock(&self) -> &str {
         &self.lock
+    }
+
+    /// Replace the lock used to fetch and evaluate inputs in memory without
+    /// modifying the flake's source snapshot or writing `flake.lock` on disk.
+    pub fn set_lock_override(&mut self, lock: String, overridden_inputs: Vec<String>) {
+        self.lock = lock;
+        self.overridden_inputs = overridden_inputs;
     }
 
     fn source_options(&self) -> SourceOptions<'_> {
@@ -160,6 +169,7 @@ impl LocalFlake {
             git: self.git.as_ref(),
             last_modified: self.last_modified,
             profile: self.profile,
+            overridden_inputs: &self.overridden_inputs,
             ..Default::default()
         }
     }
@@ -309,7 +319,12 @@ impl LocalFlake {
         } else {
             format!("{}/flake.nix", self.flake_dir)
         };
-        FetchedSources::inspect_declarations(&self.lock, root.file(&path)?, cache)
+        FetchedSources::inspect_declarations(
+            &self.lock,
+            root.file(&path)?,
+            cache,
+            &self.overridden_inputs,
+        )
     }
 
     /// Evaluate one package from this snapshot and its verified inputs.

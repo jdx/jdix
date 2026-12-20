@@ -3,6 +3,7 @@
 
 - **Usage:** `jdix config [--json] [SUBCOMMAND]`
 - **Aliases:** `settings`
+- **Effect:** read-only
 
 Inspect, explain, and modify jdix configuration
 

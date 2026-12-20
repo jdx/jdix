@@ -1,7 +1,11 @@
 //! `jdix doctor`: what jdix needs from this machine, one line per check.
 //! Fails when a check that every build depends on fails.
-use super::{Context, Error, Result, dirs};
+use super::{Context, Error, Result, dirs, update_check};
+use console::Style;
 use jdix_nix_build::{SandboxCheck, check_sandbox};
+use jdix_ui::Situation;
+use serde::Serialize;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 /// The bytes before a store object's name in `/nix/store/<hash>-<name>`.
@@ -12,78 +16,91 @@ const STORE_PREFIX_BYTES: usize = "/nix/store/".len() + 32 + 1;
 /// The `<id>/r/` jdix adds below the root.
 const PREFIX_SUFFIX_BYTES: usize = "/xx/r/".len();
 
-enum Status {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
     Ok,
     Warn,
     Fail,
 }
 
-fn line(status: Status, check: &str, detail: &str) -> bool {
-    let mark = match status {
-        Status::Ok => "ok",
-        Status::Warn => "warn",
-        Status::Fail => "FAIL",
-    };
-    println!("{mark:>4}  {check}: {detail}");
-    !matches!(status, Status::Fail)
+#[derive(Debug, Clone, Serialize)]
+pub struct Check {
+    pub check: String,
+    pub status: Status,
+    pub detail: String,
 }
 
-pub fn doctor(ctx: &Context) -> Result<()> {
-    let mut healthy = true;
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub healthy: bool,
+    pub checks: Vec<Check>,
+}
 
-    healthy &= match check_sandbox() {
-        Ok(SandboxCheck::Verified) => line(Status::Ok, "build sandbox", "verified"),
-        Ok(SandboxCheck::Unverified) => line(
-            Status::Warn,
-            "build sandbox",
-            "started, but the probe did not run; builds may fail",
-        ),
-        Err(err) => line(Status::Fail, "build sandbox", &err.to_string()),
+/// Collect all doctor checks without printing.
+pub fn collect(ctx: &Context) -> DoctorReport {
+    let mut checks = Vec::new();
+    let mut push = |status: Status, check: &str, detail: String| {
+        checks.push(Check {
+            check: check.to_owned(),
+            status,
+            detail,
+        });
     };
 
-    healthy &= match dirs::root_from(ctx.config.root.as_deref()) {
+    match check_sandbox() {
+        Ok(SandboxCheck::Verified) => push(Status::Ok, "build sandbox", "verified".into()),
+        Ok(SandboxCheck::Unverified) => push(
+            Status::Warn,
+            "build sandbox",
+            "started, but the probe did not run; builds may fail".into(),
+        ),
+        Err(err) => push(Status::Fail, "build sandbox", err.to_string()),
+    }
+
+    match dirs::root_from(ctx.config.root.as_deref()) {
         Ok(root) => {
             let used = root.as_os_str().len() + PREFIX_SUFFIX_BYTES;
             if used >= STORE_PREFIX_BYTES {
-                line(
+                push(
                     Status::Fail,
                     "store root",
-                    &format!(
+                    format!(
                         "{} is too long: relocated paths need {used} of {STORE_PREFIX_BYTES} bytes before the alias; set JDIX_ROOT to a shorter directory",
                         root.display()
                     ),
-                )
+                );
             } else {
-                line(
+                push(
                     Status::Ok,
                     "store root",
-                    &format!(
+                    format!(
                         "{} ({used} of {STORE_PREFIX_BYTES} prefix bytes)",
                         root.display()
                     ),
-                )
+                );
             }
         }
-        Err(err) => line(Status::Fail, "store root", &err.to_string()),
-    };
+        Err(err) => push(Status::Fail, "store root", err.to_string()),
+    }
 
-    healthy &= match dirs::cache_from(ctx.config.cache_dir.as_deref()) {
-        Ok(cache) => line(Status::Ok, "source cache", &cache.display().to_string()),
-        Err(err) => line(Status::Fail, "source cache", &err.to_string()),
-    };
+    match dirs::cache_from(ctx.config.cache_dir.as_deref()) {
+        Ok(cache) => push(Status::Ok, "source cache", cache.display().to_string()),
+        Err(err) => push(Status::Fail, "source cache", err.to_string()),
+    }
 
     let caches = ctx.config.substituters.join(" ");
     if ctx.config.substituters.is_empty() {
-        line(
+        push(
             Status::Warn,
             "substituters",
-            "none; every package builds locally",
+            "none; every package builds locally".into(),
         );
     } else {
-        line(
+        push(
             Status::Ok,
             "substituters",
-            &format!(
+            format!(
                 "{caches} ({} trusted keys)",
                 ctx.config.trusted_public_keys.len()
             ),
@@ -91,27 +108,65 @@ pub fn doctor(ctx: &Context) -> Result<()> {
     }
 
     match nix_on_path() {
-        Some((path, Some(target))) if is_jdix(&target) => line(
+        Some((path, Some(target))) if is_jdix(&target) => push(
             Status::Ok,
             "nix symlink",
-            &format!("{} -> {}", path.display(), target.display()),
+            format!("{} -> {}", path.display(), target.display()),
         ),
-        Some((path, _)) => line(
+        Some((path, _)) => push(
             Status::Warn,
             "nix symlink",
-            &format!(
+            format!(
                 "{} is another nix, not jdix; the shim is still available as 'jdix nix'",
                 path.display()
             ),
         ),
-        None => line(
+        None => push(
             Status::Ok,
             "nix symlink",
-            "none; use 'jdix nix', or link nix to jdix for direnv and scripts",
+            "none; use 'jdix nix', or run 'jdix shim install' for direnv and scripts".into(),
         ),
-    };
+    }
 
-    if healthy { Ok(()) } else { Err(Error::Exit(1)) }
+    let healthy = checks.iter().all(|c| c.status != Status::Fail);
+    DoctorReport { healthy, checks }
+}
+
+pub fn doctor(ctx: &Context, json: bool) -> Result<()> {
+    let report = collect(ctx);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let color = use_color();
+        for item in &report.checks {
+            println!("{}", format_line(item, color));
+        }
+        update_check::check_and_notify(
+            ctx.config.cache_dir.as_deref(),
+            ctx.globals.offline,
+            ctx.globals.verbosity < 0,
+        );
+    }
+    if report.healthy {
+        Ok(())
+    } else {
+        Err(Error::Exit(1))
+    }
+}
+
+fn use_color() -> bool {
+    std::io::stdout().is_terminal()
+        && !Situation::detect().ci
+        && std::env::var_os("NO_COLOR").is_none()
+}
+
+fn format_line(item: &Check, color: bool) -> String {
+    let (raw, style) = match item.status {
+        Status::Ok => ("  ok", Style::new().green().force_styling(color)),
+        Status::Warn => ("warn", Style::new().yellow().force_styling(color)),
+        Status::Fail => ("FAIL", Style::new().red().bold().force_styling(color)),
+    };
+    format!("{}  {}: {}", style.apply_to(raw), item.check, item.detail)
 }
 
 /// The first `nix` on PATH and what it resolves to.
@@ -130,4 +185,48 @@ fn is_jdix(target: &Path) -> bool {
     let current = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     current.as_deref() == Some(target)
         || target.file_name().and_then(|n| n.to_str()) == Some("jdix")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::args::Globals;
+    use crate::app::config::Config;
+
+    #[test]
+    fn format_line_plain_matches_column_layout() {
+        let ok = Check {
+            check: "source cache".into(),
+            status: Status::Ok,
+            detail: "/tmp/cache".into(),
+        };
+        assert_eq!(format_line(&ok, false), "  ok  source cache: /tmp/cache");
+        let warn = Check {
+            check: "substituters".into(),
+            status: Status::Warn,
+            detail: "none".into(),
+        };
+        assert_eq!(format_line(&warn, false), "warn  substituters: none");
+        let fail = Check {
+            check: "store root".into(),
+            status: Status::Fail,
+            detail: "too long".into(),
+        };
+        assert_eq!(format_line(&fail, false), "FAIL  store root: too long");
+        // Colored output includes ANSI escapes.
+        assert!(format_line(&fail, true).contains("\x1b["));
+    }
+
+    #[test]
+    fn collect_produces_structured_json_report() {
+        let ctx = Context {
+            globals: Globals::default(),
+            config: Config::default(),
+        };
+        let report = collect(&ctx);
+        assert_eq!(report.checks.len(), 5);
+        let value = serde_json::to_value(&report).unwrap();
+        assert!(value["healthy"].is_boolean());
+        assert_eq!(value["checks"].as_array().unwrap().len(), 5);
+    }
 }

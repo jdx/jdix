@@ -38,7 +38,7 @@ pub use source::{Forge, Source};
 pub(crate) use trees::Prepared;
 #[cfg(feature = "verified-sources")]
 pub(crate) use trees::check_archives;
-pub use trees::{FlakeInput, reconcile_all};
+pub use trees::{FlakeInput, reconcile_all, reconcile_all_with_overrides};
 
 /// Labels are local to this lock. Two edges to one label share a single node.
 #[derive(Debug, Clone, PartialEq, Eq)]

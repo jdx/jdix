@@ -58,6 +58,10 @@ run = [
   "usage generate json -f jdix.usage.kdl > docs/cli/commands.json",
 ]
 
+[tasks."render:check"]
+description = "Fail when checked-in CLI usage specs are stale"
+run = "bash scripts/check-usage-specs.sh"
+
 [tasks.test]
 description = "Run the Rust and Bats suites"
 # Cargo tests build both executables. Finish that build before Bats reads them.
@@ -109,6 +113,7 @@ run = [
   "bash scripts/check-workspace-lints.sh",
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
+  "bash scripts/check-usage-specs.sh",
   "mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings bans licenses sources",
   # fuzz/ is a separate workspace. Check it builds against the current APIs.
   "cargo fmt --manifest-path fuzz/Cargo.toml --check",

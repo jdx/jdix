@@ -12,6 +12,9 @@ Run a command with a dev shell, or packages, on PATH
 
 ## Flags
 - **`--hook`** — Run the dev shell's shellHook first
+- **`-L --print-build-logs`** — Stream builder logs to stderr
+- **`--no-build`** — Substitute from binary caches only; fail rather than building locally
+- **`--override-input <INPUT> <REF>`** — Override a flake input for this command
 - **`--deny-net`** — Block all network access
 - **`--deny-write`** — Block writes except temporary and device paths
 - **`--deny-all`** — Block reads, writes, network and inherited environment

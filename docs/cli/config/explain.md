@@ -3,6 +3,7 @@
 
 - **Usage:** `jdix config explain <KEY>`
 - **Aliases:** `why`
+- **Effect:** read-only
 
 Show where a setting's value came from and what else was considered
 

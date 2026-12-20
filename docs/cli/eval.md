@@ -2,6 +2,7 @@
 # `jdix eval`
 
 - **Usage:** `jdix eval [FLAGS] [TARGET]`
+- **Effect:** read-only
 
 Evaluate a flake attribute or an expression
 

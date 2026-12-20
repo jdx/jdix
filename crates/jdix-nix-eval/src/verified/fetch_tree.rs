@@ -120,6 +120,10 @@ pub struct SourceOptions<'a> {
     /// the default, keeps evaluation pure: every name reads as `""`. The
     /// evaluator never reads the process environment itself.
     pub environment: Option<&'a BTreeMap<String, String>>,
+    /// Root input names overridden in memory via `--override-input`, allowing
+    /// the caller-supplied lock to differ from `flake.lock` on disk and from
+    /// those inputs' declarations in `flake.nix` without rewriting `self`.
+    pub overridden_inputs: &'a [String],
 }
 
 impl SourceOptions<'_> {

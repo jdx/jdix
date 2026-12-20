@@ -2,6 +2,7 @@
 # `jdix config get`
 
 - **Usage:** `jdix config get [--json] <KEY>`
+- **Effect:** read-only
 
 Print the resolved value of one setting
 

@@ -643,6 +643,12 @@ fn local_plan(
     closure: &jdix_nix_build::FlakeClosure,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
 ) -> Result<DevShellPlan> {
+    if session.no_build {
+        return Err(Error::msg(format!(
+            "refusing to build '{}' locally (--no-build) and no binary cache substituted it",
+            closure.drv_path
+        )));
+    }
     match check_sandbox() {
         Ok(jdix_nix_build::SandboxCheck::Verified) => {}
         Ok(_) => return Err(Error::msg("could not verify the build sandbox")),

@@ -2,6 +2,7 @@
 # `jdix store gc`
 
 - **Usage:** `jdix store gc [--dry-run] [--max <MAX>]`
+- **Effect:** modifies state
 
 Remove objects no root reaches
 

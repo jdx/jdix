@@ -2,6 +2,7 @@
 # `jdix info`
 
 - **Usage:** `jdix info [--json] [FLAKE]`
+- **Effect:** read-only
 
 Show a flake's description, locked source and inputs
 

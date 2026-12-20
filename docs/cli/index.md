@@ -7,6 +7,7 @@
 - **`--offline`** — Never use the network
 - **`--system <SYSTEM>`** — Evaluate for this system
 - **`-v --verbose`** — More detail on stderr; repeat for more
+- **`-q --quiet`** — Suppress warnings and progress output on stderr
 - **`--no-warn-dirty`** — Do not warn about a dirty Git tree
 
   **Default:** `true`
@@ -24,15 +25,19 @@
 - [`jdix eval [FLAGS] [TARGET]`](/cli/eval)
 - [`jdix info [--json] [FLAKE]`](/cli/info)
 - [`jdix ls [--json] [--all-systems] [FLAKE]`](/cli/ls)
-- [`jdix lock [FLAKE]`](/cli/lock)
-- [`jdix update [--flake <FLAKE>] [INPUTS]…`](/cli/update)
+- [`jdix lock [--override-input <INPUT> <REF>] [FLAKE]`](/cli/lock)
+- [`jdix update [--flake <FLAKE>] [--override-input <INPUT> <REF>] [INPUTS]…`](/cli/update)
 - [`jdix prefetch [--json] <FLAKE>`](/cli/prefetch)
 - [`jdix store <SUBCOMMAND>`](/cli/store)
-- [`jdix store setup [--yes]`](/cli/store/setup)
+- [`jdix store setup [--dry-run] [--yes]`](/cli/store/setup)
 - [`jdix store status`](/cli/store/status)
-- [`jdix store teardown [--yes]`](/cli/store/teardown)
+- [`jdix store teardown [--dry-run] [--yes]`](/cli/store/teardown)
 - [`jdix store gc [--dry-run] [--max <MAX>]`](/cli/store/gc)
 - [`jdix store info [-r --recursive] [--json] [REFS]…`](/cli/store/info)
+- [`jdix store forget-receipt <SELECTION>`](/cli/store/forget-receipt)
+- [`jdix shim <SUBCOMMAND>`](/cli/shim)
+- [`jdix shim install`](/cli/shim/install)
+- [`jdix shim remove`](/cli/shim/remove)
 - [`jdix trust [FLAGS] [PATH]`](/cli/trust)
 - [`jdix config [--json] [SUBCOMMAND]`](/cli/config)
 - [`jdix config list [--json]`](/cli/config/list)
@@ -41,7 +46,12 @@
 - [`jdix config unset [FLAGS] <KEY>`](/cli/config/unset)
 - [`jdix config explain <KEY>`](/cli/config/explain)
 - [`jdix config files [--json]`](/cli/config/files)
-- [`jdix doctor`](/cli/doctor)
+- [`jdix schema`](/cli/schema)
+- [`jdix doctor [--json]`](/cli/doctor)
+- [`jdix sponsors`](/cli/sponsors)
+- [`jdix self-update [FLAGS]`](/cli/self-update)
+- [`jdix mcp`](/cli/mcp)
+- [`jdix completion <SHELL>`](/cli/completion)
 - [`jdix nix [ARGS]…`](/cli/nix)
 
 ## Configuration

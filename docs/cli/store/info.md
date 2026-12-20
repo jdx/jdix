@@ -2,6 +2,7 @@
 # `jdix store info`
 
 - **Usage:** `jdix store info [-r --recursive] [--json] [REFS]…`
+- **Effect:** read-only
 
 Show verified metadata of realised objects
 

@@ -2,6 +2,7 @@
 # `jdix store status`
 
 - **Usage:** `jdix store status`
+- **Effect:** read-only
 
 Show which store jdix uses and its health
 

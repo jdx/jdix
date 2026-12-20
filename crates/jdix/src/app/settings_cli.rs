@@ -9,7 +9,7 @@ use usage_rs::{Args, Subcommands};
 
 /// Inspect, explain, and modify jdix configuration
 #[derive(Args, Debug)]
-#[usage(args_conflicts_with_subcommands = true)]
+#[usage(args_conflicts_with_subcommands = true, effect = "read")]
 pub struct ConfigCmd {
     #[usage(subcommand)]
     pub command: Option<ConfigVerb>,
@@ -39,6 +39,7 @@ pub enum ConfigVerb {
 
 /// List every setting and its resolved value
 #[derive(Args, Debug)]
+#[usage(effect = "read")]
 pub struct ListCmd {
     /// Print JSON
     #[usage(long)]
@@ -47,6 +48,7 @@ pub struct ListCmd {
 
 /// Print the resolved value of one setting
 #[derive(Args, Debug)]
+#[usage(effect = "read")]
 pub struct GetCmd {
     /// Print JSON
     #[usage(long)]
@@ -58,6 +60,7 @@ pub struct GetCmd {
 
 /// Set a setting in a TOML configuration file
 #[derive(Args, Debug)]
+#[usage(effect = "write")]
 pub struct SetCmd {
     /// Write to the user's global config ($XDG_CONFIG_HOME/jdix/config.toml)
     #[usage(long)]
@@ -78,6 +81,7 @@ pub struct SetCmd {
 
 /// Remove a setting from a TOML configuration file
 #[derive(Args, Debug)]
+#[usage(effect = "destructive")]
 pub struct UnsetCmd {
     /// Edit the user's global config ($XDG_CONFIG_HOME/jdix/config.toml)
     #[usage(long)]
@@ -95,6 +99,7 @@ pub struct UnsetCmd {
 
 /// Show where a setting's value came from and what else was considered
 #[derive(Args, Debug)]
+#[usage(effect = "read")]
 pub struct ExplainCmd {
     /// Setting key
     #[usage(arg)]
@@ -103,6 +108,7 @@ pub struct ExplainCmd {
 
 /// List active configuration files in load order (lowest to highest precedence)
 #[derive(Args, Debug)]
+#[usage(effect = "read")]
 pub struct FilesCmd {
     /// Print JSON
     #[usage(long)]
