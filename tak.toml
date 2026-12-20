@@ -1,0 +1,30 @@
+# Instruction-counted benchmarks, measured by tak (https://github.com/jdx/tak).
+#
+# Everything here is pure CPU against no external state: no network, no store
+# writes, no clock. Cachegrind counts retired instructions to ~0.02% where wall
+# clock on the same hardware moves 4-20%.
+
+# Fixed cost of any invocation: process start, dynamic linking, and CLI dispatch.
+[bench.version]
+cmd = ["./target/release/jdix", "--version"]
+
+# Full command-tree help rendering.
+[bench.help]
+cmd = ["./target/release/jdix", "--help"]
+runs = 10
+
+# Minimal Nix expression evaluation (startup + parser + evaluator baseline).
+[bench.eval_simple]
+cmd = ["./target/release/jdix", "eval", "--offline", "--expr", "1 + 1"]
+runs = 10
+
+# Pure-CPU evaluator workload: allocate and count a 1000-element thunked list.
+[bench.eval_list]
+cmd = [
+  "./target/release/jdix",
+  "eval",
+  "--offline",
+  "--expr",
+  "builtins.length (builtins.genList (x: x) 1000)",
+]
+runs = 10

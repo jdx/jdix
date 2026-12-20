@@ -3,6 +3,7 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/aube-lock.yml': []
     '.github/workflows/auto-merge-release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/comment-release-fixes.yml': []
@@ -20,6 +21,7 @@ workflows:
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca'
     '.github/workflows/link-discussions.yml': []
+    '.github/workflows/mise-lock.yml': []
     '.github/workflows/nix-discovery.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
@@ -30,6 +32,21 @@ workflows:
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
     '.github/workflows/nix-propose.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+    '.github/workflows/notify-docs-failure.yml': []
+    '.github/workflows/notify-release-failure.yml': []
+    '.github/workflows/perf-pr-preflight.yml': []
+    '.github/workflows/perf-pr.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
+        - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+        - 'jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca'
+    '.github/workflows/perf.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
+        - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+        - 'jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca'
+    '.github/workflows/pr-closer.yml':
+        - 'jdx/pr-closer@cfa2025cb55ac202d3e329fc4cc412449de884e2'
     '.github/workflows/release-fuzz-lock.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/release-plz.yml':
@@ -110,6 +127,11 @@ dependencies:
         repo_id: 1356006409
         uses:
             - 'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8'
+    'jdx/pr-closer@cfa2025cb55ac202d3e329fc4cc412449de884e2':
+        ref: 'v1.3.0'
+        commit: 'sha1-cfa2025cb55ac202d3e329fc4cc412449de884e2'
+        owner_id: 216188
+        repo_id: 1259594900
     'release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b':
         ref: 'v0.5.149'
         commit: 'sha1-9e6a522cd311cdbedafbbb111a9aa82d2f97f90b'
