@@ -15,7 +15,11 @@ pub(crate) const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// [next_reference] decides a reference within its first bytes: the store
 /// directory, a 32-character hash part, a dash and one name byte.
-pub(super) const SHORTEST_REFERENCE: usize = STORE.len() + 34;
+pub(crate) const SHORTEST_REFERENCE: usize = STORE.len() + 34;
+
+/// Maximum byte length of a relocation prefix guaranteed to fit every valid
+/// store path, including any dangling reference (`/nix/store/<32>-x`).
+pub(crate) const MAX_PREFIX_LEN: usize = SHORTEST_REFERENCE - 2;
 
 // Keep existing hash aliases stable across the introduction of compact names.
 const HASH_ALIAS_VERSION: u32 = 1;
@@ -260,7 +264,7 @@ impl Paths {
         let len = key.len().saturating_sub(dangling.prefix.len() + 1);
         if len == 0 {
             return Err(unsupported(format!(
-                "prefix cannot fit dangling store reference {key} (maximum {} bytes)",
+                "prefix cannot fit dangling store reference {key} (maximum {} bytes; at most {MAX_PREFIX_LEN} bytes fits every store path), use a shorter prefix",
                 key.len() - 2
             )));
         }

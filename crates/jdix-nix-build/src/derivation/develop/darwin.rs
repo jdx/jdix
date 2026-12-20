@@ -287,6 +287,28 @@ impl DevShellPlan {
         }) {
             return Err(Invalid("scratch overlaps a shell input".into()));
         }
+        // Reject a prefix that cannot fit the closure or dangling references
+        // before creating scratch directories, staging snapshots, or copying.
+        match source {
+            Inputs::Reused(inputs) => {
+                jdix_relocate::check_prefix_len(
+                    inputs,
+                    plan.closure
+                        .values()
+                        .map(|object| object.store_path.as_str()),
+                )?;
+            }
+            Inputs::Scratch => {
+                let projected = scratch.join("dXXXXXX/s");
+                jdix_relocate::check_prefix_len(
+                    &projected,
+                    plan.closure
+                        .values()
+                        .map(|object| object.store_path.as_str()),
+                )?;
+            }
+            Inputs::System => {}
+        }
         check_sandbox()?;
         let temp = tempfile::Builder::new()
             .prefix("d")

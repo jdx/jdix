@@ -154,6 +154,17 @@ impl DevShellPlan {
     /// in a development snapshot. Hosts can check this before staging inputs.
     pub const MAX_SNAPSHOT_ENTRIES: usize = 16_384;
 
+    /// Fixed byte overhead appended to `scratch` for a relocated development
+    /// shell prefix (`<scratch>/dXXXXXX/s`).
+    pub const SCRATCH_PREFIX_OVERHEAD: usize = 10;
+
+    /// Maximum byte length of a `scratch` directory guaranteed to fit every
+    /// valid store reference (including dangling references) after adding
+    /// [Self::SCRATCH_PREFIX_OVERHEAD].
+    pub const fn max_scratch_len() -> usize {
+        jdix_relocate::MAX_PREFIX_LEN - Self::SCRATCH_PREFIX_OVERHEAD
+    }
+
     /// Plan without running anything. Supply the selected flake closure and
     /// authenticated, immutable store objects for its direct inputs and their
     /// transitive references, including the stdenv shell. On Linux ordinary

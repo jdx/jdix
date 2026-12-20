@@ -47,8 +47,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::Builder::new()
+            .prefix("s")
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in("/tmp")
             .unwrap();
         let dir = tmp.path().canonicalize().unwrap();
         fs::write(dir.join("flake.nix"), FLAKE).unwrap();
