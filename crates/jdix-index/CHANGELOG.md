@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/jdx/jdix/compare/mise-pkg-index-v0.0.3...mise-pkg-index-v0.0.4) - 2026-12-20
+
+### Added
+
+- show progress for fetches, substitution, builds, evaluation and store work ([#571](https://github.com/jdx/jdix/pull/571))
+- *(index)* [**breaking**] sign one snapshot over a bucketed, content-addressed index tree ([#460](https://github.com/jdx/jdix/pull/460))
+
+### Fixed
+
+- share one explicitly unlocked file lock across crates ([#540](https://github.com/jdx/jdix/pull/540))
+
 ## [0.0.3](https://github.com/jdx/mise-pkg/compare/mise-pkg-index-v0.0.2...mise-pkg-index-v0.0.3) - 2026-12-19
 
 ### Added
