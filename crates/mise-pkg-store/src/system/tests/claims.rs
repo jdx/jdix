@@ -145,6 +145,27 @@ fn a_live_claim_survives_sweeps_and_refuses_everyone_else() {
     import(&store).unwrap();
 }
 
+/// One build of [BUILT], as [sweeps_never_take_a_live_claim_or_an_object]
+/// runs it: `between` runs between each step that holds the store lock.
+fn build(store: &SystemStore, marker: &Path, valid: bool, between: &mut dyn FnMut()) {
+    match store.claim(BUILT) {
+        Ok(claim) => {
+            assert!(!valid);
+            between();
+            fs::create_dir(claim.path()).unwrap();
+            between();
+            assert_eq!(fs::read_to_string(marker).unwrap(), CONFIRMED);
+            assert!(claim.path().exists());
+            claim.release().unwrap();
+        }
+        Err(error) => {
+            assert!(valid);
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        }
+    }
+    between();
+}
+
 #[test]
 fn sweeps_never_take_a_live_claim_or_an_object() {
     for valid in [false, true] {
@@ -153,27 +174,23 @@ fn sweeps_never_take_a_live_claim_or_an_object() {
         if valid {
             import(&store).unwrap();
         }
+        let marker = marker(root.path());
+        // Taking, releasing and sweeping claims all hold the store lock, so
+        // a sweep lands only between those steps. First a sweep at each
+        // point in turn: before the claim, while it is held before and
+        // after its output exists, and after it is released.
+        sweep(&store);
+        build(&store, &marker, valid, &mut || sweep(&store));
+        // Then both run freely, so each also waits on the other's lock.
         let builder = {
-            let (store, marker) = (store.clone(), marker(root.path()));
+            let (store, marker) = (store.clone(), marker.clone());
             thread::spawn(move || {
-                for _ in 0..200 {
-                    match store.claim(BUILT) {
-                        Ok(claim) => {
-                            assert!(!valid);
-                            fs::create_dir(claim.path()).unwrap();
-                            assert_eq!(fs::read_to_string(&marker).unwrap(), CONFIRMED);
-                            assert!(claim.path().exists());
-                            claim.release().unwrap();
-                        }
-                        Err(error) => {
-                            assert!(valid);
-                            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
-                        }
-                    }
+                for _ in 0..10 {
+                    build(&store, &marker, valid, &mut || {});
                 }
             })
         };
-        for _ in 0..200 {
+        for _ in 0..10 {
             sweep(&store);
         }
         builder.join().unwrap();
@@ -182,7 +199,7 @@ fn sweeps_never_take_a_live_claim_or_an_object() {
         } else {
             assert!(!store.path().join(name()).exists());
         }
-        assert!(!marker(root.path()).exists());
+        assert!(!marker.exists());
     }
 }
 
