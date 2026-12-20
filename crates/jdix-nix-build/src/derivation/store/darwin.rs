@@ -527,7 +527,7 @@ impl StorePlan {
             let meta = built
                 .symlink_metadata()
                 .map_err(|_| BuildError::Output(target.clone()))?;
-            if !(meta.is_dir() || meta.is_file()) {
+            if !(meta.is_dir() || meta.is_file() || meta.is_symlink()) {
                 return Err(BuildError::Output(target));
             }
             jdix_relocate::restore_store(&built, &target, store, &objects).map_err(|error| {

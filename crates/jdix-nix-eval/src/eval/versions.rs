@@ -1,5 +1,5 @@
 use super::{Eval, Head, Id, Thunk};
-use crate::{Error, Result};
+use crate::Result;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -73,25 +73,21 @@ impl<'a> Eval<'a> {
         right: Id,
         depth: usize,
     ) -> Result<Head<'a>> {
-        let Head::String(left) = self.force(left, depth)? else {
-            return Err(Error::Type(
-                "context-free string argument to compareVersions",
-            ));
-        };
-        let Head::String(right) = self.force(right, depth)? else {
-            return Err(Error::Type(
-                "context-free string argument to compareVersions",
-            ));
-        };
+        let left = self
+            .force(left, depth)?
+            .plain_string("context-free string argument to compareVersions")?;
+        let right = self
+            .force(right, depth)?
+            .plain_string("context-free string argument to compareVersions")?;
         self.charge(left.len())?;
         self.charge(right.len())?;
         Ok(Head::Int(compare(&left, &right) as i64))
     }
 
     pub(super) fn parse_drv_name(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let Head::String(text) = self.force(arg, depth)? else {
-            return Err(Error::Type("context-free string argument to parseDrvName"));
-        };
+        let text = self
+            .force(arg, depth)?
+            .plain_string("context-free string argument to parseDrvName")?;
         // Pay for scanning the input, copying both parts and their thunks.
         self.charge(2 * text.len() + 2 * 128)?;
         let (name, version) = split_drv_name(&text);
@@ -111,9 +107,9 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn split_version(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let Head::String(text) = self.force(arg, depth)? else {
-            return Err(Error::Type("context-free string argument to splitVersion"));
-        };
+        let text = self
+            .force(arg, depth)?
+            .plain_string("context-free string argument to splitVersion")?;
         self.charge(text.len())?;
         let mut ids = Vec::new();
         for item in components(&text) {

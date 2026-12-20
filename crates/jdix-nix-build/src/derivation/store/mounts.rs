@@ -109,13 +109,10 @@ pub(super) fn resolve(
             ".." => {
                 logical.pop().ok_or_else(fail)?;
             }
-            _ if logical.is_empty() => {
-                if !closure.contains_key(&part) {
+            _ => {
+                if logical.is_empty() && !closure.contains_key(&part) {
                     return Err(fail());
                 }
-                logical.push(part);
-            }
-            _ => {
                 logical.push(part);
                 let path = host(&logical);
                 if !path.symlink_metadata().map_err(|_| fail())?.is_symlink() {
@@ -205,6 +202,26 @@ mod tests {
             busybox
         );
         assert_eq!(resolve(a, &closure).unwrap(), root.join("a"));
+        // Symlink-root objects in the closure resolve both directly and with suffixes.
+        let root_sub = "/nix/store/ffffffffffffffffffffffffffffffff-sub-link";
+        let root_whole = "/nix/store/gggggggggggggggggggggggggggggggg-whole-link";
+        symlink(format!("{b}/bin/busybox"), root.join("sub-link")).unwrap();
+        symlink(b, root.join("whole-link")).unwrap();
+        let link_pool = Pool::new(&[
+            object(root_sub, root.join("sub-link"), &[b]),
+            object(root_whole, root.join("whole-link"), &[b]),
+            object(b, root.join("b"), &[]),
+        ])
+        .unwrap();
+        let link_closure = link_pool
+            .closure([&root_sub[11..], &root_whole[11..]])
+            .unwrap();
+        assert_eq!(resolve(root_sub, &link_closure).unwrap(), busybox);
+        assert_eq!(
+            resolve(&format!("{root_whole}/bin/busybox"), &link_closure).unwrap(),
+            busybox
+        );
+        assert_eq!(resolve(root_whole, &link_closure).unwrap(), root.join("b"));
         // Absolute links match `/nix/store` by components, as the kernel does.
         let busybox_name = &b[11..];
         for (link, target) in [

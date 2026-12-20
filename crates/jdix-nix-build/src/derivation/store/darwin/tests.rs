@@ -82,6 +82,7 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  char cwd[1024];\n\
                  return !getcwd(cwd, sizeof cwd) || puts(cwd) < 0;\n\
                }}\n\
+               if (argc == 4 && !strcmp(argv[1], \"-ln\")) return symlink(argv[2], argv[3]) != 0;\n\
                if (argc == 2)\n\
                  return fstat(1, &out) || fstat(2, &err) || !S_ISFIFO(out.st_mode) || !S_ISFIFO(err.st_mode);\n\
                if (argc == 3) {{\n\
@@ -1212,4 +1213,111 @@ fn builder_output_is_reported_line_by_line() {
         })
         .collect();
     assert_eq!(lines, ["one", "two", "three"]);
+}
+
+#[test]
+fn builds_and_stages_symlink_root_outputs() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (builds, inputs) = fixture(&root);
+
+    let mut doc = document("");
+    // First node produces a subpath symlink root (`out`) and a whole-object
+    // symlink root (`dev`). Second node consumes both and produces a symlink root.
+    doc["derivations"][MULTI]["args"][2] = json!(
+        r#"
+        "$probe/bin/probe" -ln "$tool/data" "$out"
+        "$probe/bin/probe" -ln "$tool" "$dev"
+        "#
+    );
+    doc["derivations"][ATTRS]["structuredAttrs"] = serde_json::Value::Null;
+    doc["derivations"][ATTRS]["args"][2] = json!(
+        r#"
+        read -r line < "$multi"
+        test "$line" = tool
+        read -r line < "$dev/data"
+        test "$line" = tool
+        "$probe/bin/probe" -ln "$dev/data" "$out"
+        "#
+    );
+    doc["derivations"][ATTRS]["env"] = json!({
+        "builder": format!("{TOOL}/bin/sh"),
+        "name": "attrs",
+        "system": host_system(),
+        "outputs": "out",
+        "out": ATTRS_OUT,
+        "multi": OUT,
+        "dev": DEV,
+        "probe": PROBE,
+    });
+    doc["derivations"][ATTRS]["inputs"]["drvs"][PROBE_DRV] =
+        json!({ "outputs": ["out"], "dynamicOutputs": {} });
+
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, ATTRS, &builds, &inputs).unwrap();
+    let nodes = graph
+        .execute_each_trusted(&mut BuildCache::default(), None)
+        .unwrap();
+    let [(_, multi, _), (_, attrs, _)] = &nodes[..] else {
+        panic!("expected two nodes")
+    };
+    assert_eq!(
+        fs::read_link(&multi["out"].object.path).unwrap(),
+        Path::new(&format!("{TOOL}/data"))
+    );
+    assert_eq!(
+        fs::read_link(&multi["dev"].object.path).unwrap(),
+        Path::new(TOOL)
+    );
+    assert_eq!(
+        multi["out"].object.references,
+        [TOOL].map(String::from).into()
+    );
+    assert_eq!(
+        multi["dev"].object.references,
+        [TOOL].map(String::from).into()
+    );
+    let final_out = &attrs["out"];
+    assert_eq!(
+        fs::read_link(&final_out.object.path).unwrap(),
+        Path::new(&format!("{DEV}/data"))
+    );
+    let prefix = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
+        .unwrap();
+    let relocated = final_out.relocate(prefix.path(), prefix.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(&relocated.objects[0].path).unwrap(),
+        "tool\n"
+    );
+    let _ = jdix_relocate::remove_tree(prefix.path());
+
+    // External and relative root symlinks fail closed.
+    for bad in [
+        r#""$probe/bin/probe" -ln /bin/sh "$out"; "$probe/bin/probe" -ln "$tool" "$dev""#,
+        r#""$probe/bin/probe" -ln bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/data "$out"; "$probe/bin/probe" -ln "$tool" "$dev""#,
+    ] {
+        let fail_builds = root.join(format!("fail-{}", bad.len()));
+        fs::create_dir(&fail_builds).unwrap();
+        let mut bad_doc = document("");
+        bad_doc["derivations"]
+            .as_object_mut()
+            .unwrap()
+            .remove(ATTRS);
+        bad_doc["derivations"][MULTI]["args"][2] = json!(bad);
+        let plan = BuildGraph::from_json(
+            &serde_json::to_vec(&bad_doc).unwrap(),
+            MULTI,
+            &fail_builds,
+            &inputs,
+        )
+        .unwrap();
+        assert!(
+            plan.execute_trusted(&mut BuildCache::default()).is_err(),
+            "{bad}"
+        );
+    }
 }

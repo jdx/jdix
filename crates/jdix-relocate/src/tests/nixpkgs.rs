@@ -244,3 +244,87 @@ fn a_binary_literal_outside_the_closure_dangles_instead_of_failing() {
         report.verify_at(prefix.path()).unwrap();
     }
 }
+
+#[test]
+fn root_symlinks_relocate_and_verify_from_private_and_verbatim_trees() {
+    let objects = jq();
+    let (dep, root_obj) = (&objects[3], &objects[5]);
+    let dep_name = dep.store_path.strip_prefix("/nix/store/").unwrap();
+    let closure = [dep.clone(), root_obj.clone()];
+
+    for (verbatim, with_suffix) in [(false, true), (false, false), (true, true), (true, false)] {
+        let source = private();
+        let dep_tree = input(source.path(), dep);
+        fs::create_dir_all(dep_tree.join("lib")).unwrap();
+        fs::write(dep_tree.join(LOADER), "loader").unwrap();
+        let root_tree = input(source.path(), root_obj);
+        let link_target = match (verbatim, with_suffix) {
+            (true, true) => format!("{}/{LOADER}", dep.store_path),
+            (true, false) => dep.store_path.clone(),
+            (false, true) => format!("{dep_name}/{LOADER}"),
+            (false, false) => dep_name.to_owned(),
+        };
+        symlink(&link_target, &root_tree).unwrap();
+
+        // Shared store relocation and full + fingerprint verification.
+        let prefix = private();
+        let report = relocate(source.path(), prefix.path(), prefix.path(), &closure).unwrap();
+        let relocated_dep = &report.objects[0].path;
+        let relocated_root = &report.objects[1].path;
+        assert!(relocated_root.symlink_metadata().unwrap().is_symlink());
+        let expected = if with_suffix {
+            relocated_dep.join(LOADER)
+        } else {
+            relocated_dep.clone()
+        };
+        assert_eq!(fs::read_link(relocated_root).unwrap(), expected);
+        crate::verify_relocated(source.path(), prefix.path(), &closure).unwrap();
+        let fp_dir = private();
+        let manifest = fp_dir.path().join("manifest");
+        crate::record_fingerprint(prefix.path(), &report, &manifest).unwrap();
+        crate::verify_relocated_with(
+            source.path(),
+            prefix.path(),
+            &closure,
+            crate::Check::Fingerprint(&manifest),
+        )
+        .unwrap();
+
+        // Separate-tree relocation (`relocate_trees` / `verify_relocated_trees`).
+        let trees = vec![(dep.clone(), dep_tree), (root_obj.clone(), root_tree)];
+        let prefix2 = private();
+        let report2 = crate::relocate_trees(&trees, prefix2.path(), prefix2.path()).unwrap();
+        assert_eq!(
+            fs::read_link(&report2.objects[1].path).unwrap(),
+            if with_suffix {
+                report2.objects[0].path.join(LOADER)
+            } else {
+                report2.objects[0].path.clone()
+            }
+        );
+        crate::verify_relocated_trees(&trees, prefix2.path()).unwrap();
+    }
+
+    // Refuse external, relative and unmapped root symlinks.
+    let paths = Paths::new(Path::new("/home/user/.p"), &closure).unwrap();
+    for (bad, kind) in [
+        ("/etc/passwd", ErrorKind::Unsupported),
+        ("bin/jq", ErrorKind::Unsupported),
+        ("./bin/jq", ErrorKind::Unsupported),
+        ("../escape", ErrorKind::Unsupported),
+        (
+            "/nix/store/zhl06xkpkjr8mwnzkgh5xlz0hjxcrwg6-hello-2.12.1/bin",
+            ErrorKind::InvalidData,
+        ),
+        (
+            "zhl06xkpkjr8mwnzkgh5xlz0hjxcrwg6-hello-2.12.1/bin",
+            ErrorKind::InvalidData,
+        ),
+    ] {
+        assert_eq!(
+            paths.link(Path::new(bad), 0).unwrap_err().kind(),
+            kind,
+            "{bad}"
+        );
+    }
+}

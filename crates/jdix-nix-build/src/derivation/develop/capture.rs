@@ -214,7 +214,7 @@ exit 0
 
 /// Host identity, the sandbox's private directories and setup's own
 /// control variables. None of them describes the shell's inputs.
-pub(super) const SANDBOX_ONLY: [&str; 21] = [
+pub(super) const SANDBOX_ONLY: [&str; 23] = [
     "HOME",
     "USER",
     "LOGNAME",
@@ -229,6 +229,8 @@ pub(super) const SANDBOX_ONLY: [&str; 21] = [
     "TEMP",
     "TEMPDIR",
     "NIX_BUILD_TOP",
+    "NIX_ATTRS_JSON_FILE",
+    "NIX_ATTRS_SH_FILE",
     "NIX_LOG_FD",
     "IN_NIX_SHELL",
     "shellHook",
@@ -935,5 +937,38 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(message.contains("setup: missing input"), "{message}");
+    }
+
+    #[test]
+    fn structured_array_and_associative_array_declarations_do_not_break_capture() {
+        let top = tempfile::tempdir().unwrap();
+        let top_str = top.path().to_str().unwrap();
+        let attrs_sh = top.path().join(".attrs.sh");
+        std::fs::write(
+            &attrs_sh,
+            "declare -a arr=('a b' '' $'c\\nd' )\n\
+             declare -a empty_arr=()\n\
+             declare -A outputs=(['out']='/build/out' )\n\
+             declare -A assoc=(['@']='at' ['k']='v' )\n\
+             declare -A empty_assoc=()\n\
+             declare -Ax exported_assoc=(['k']='exported' )\n\
+             declare -ax exported_arr=('x' 'y' )\n",
+        )
+        .unwrap();
+        let setup = format!(
+            "export NIX_BUILD_TOP=\"$1\" NIX_ATTRS_SH_FILE=\"$1/.attrs.sh\" \
+             NIX_ATTRS_JSON_FILE=\"$1/.attrs.json\" KEPT=value\n\
+             . \"$NIX_ATTRS_SH_FILE\"\n\
+             declare -a uninit_arr\n\
+             if (( BASH_VERSINFO[0] >= 4 )); then declare -A uninit_assoc; fi\n\
+             {CAPTURE}"
+        );
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        assert_eq!(
+            env.variables,
+            BTreeMap::from([("KEPT".into(), "value".into())])
+        );
+        assert!(env.dropped.contains(&"NIX_ATTRS_SH_FILE".to_owned()));
+        assert!(env.dropped.contains(&"NIX_ATTRS_JSON_FILE".to_owned()));
     }
 }

@@ -161,8 +161,8 @@ pub fn develop(args: &[String]) -> Value {
     let plan_seconds = start.elapsed().as_secs_f64();
     let summary = plan_json(planned.plan());
     let realized =
-        planned.realize_dev_shell_trusted_with_downloads(&closure, |url| {
-            mirror.get("upstream", url, url)
+        planned.realize_dev_shell_trusted_with_requests(&closure, |request| {
+            mirror.upstream(request)
         });
     let realize_seconds = start.elapsed().as_secs_f64();
     let (shell, receipt) = match realized {

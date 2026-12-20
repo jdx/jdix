@@ -11,6 +11,9 @@ mod develop;
 #[path = "closure/directory.rs"]
 mod directory;
 #[cfg(target_os = "linux")]
+#[path = "closure/fetchgit.rs"]
+mod fetchgit;
+#[cfg(target_os = "linux")]
 #[path = "closure/fixed.rs"]
 mod fixed;
 #[cfg(target_os = "linux")]

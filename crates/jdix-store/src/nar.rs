@@ -83,6 +83,7 @@ pub(crate) trait Sink<R> {
 pub(crate) enum Root {
     Directory,
     File,
+    Symlink,
 }
 
 struct Archive<R> {
@@ -104,6 +105,7 @@ pub(crate) fn decode<R: Read, S: Sink<R>>(
     let mut sink = start(match kind {
         b"regular" => Root::File,
         b"directory" => Root::Directory,
+        b"symlink" => Root::Symlink,
         _ => return Err(invalid("unsupported NAR root")),
     })?;
     archive.node(kind, &mut Vec::new(), 0, &mut sink)?;

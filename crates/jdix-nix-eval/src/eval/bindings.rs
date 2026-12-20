@@ -69,14 +69,15 @@ impl<'a> Eval<'a> {
         for (key, value, pos) in &fields.dynamic {
             let name = match self.evaluate(key, &scope, depth + 1)? {
                 Head::Null => continue,
-                Head::String(name) => name,
-                _ => return Err(Error::Type("string or null attribute name")),
+                other => other.plain_key("string or null attribute name")?,
             };
             self.charge_insert(&name, all.len())?;
             self.note_position(pos)?;
             let id = self.push(Thunk::Pending(value, scope.clone()));
-            if all.insert(FieldName::from(name.to_string()), id).is_some() {
-                return Err(Error::Duplicate(name.to_string()));
+            if all.insert(name.clone(), id).is_some() {
+                return Err(Error::Duplicate(
+                    String::from_utf8_lossy(&name).into_owned(),
+                ));
             }
         }
         Ok(Rc::new(all.into_iter().collect()))

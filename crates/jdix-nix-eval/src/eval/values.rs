@@ -81,6 +81,7 @@ impl<'a> Eval<'a> {
                 self.charge(s.len())?;
                 Ok(Value::String(s.to_string()))
             }
+            Head::ByteString(..) => Err(Error::Unsupported("non-UTF-8 string")),
             Head::List(items) => {
                 if ancestors
                     .iter()
@@ -111,6 +112,7 @@ impl<'a> Eval<'a> {
                 let mut result = BTreeMap::new();
                 for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
+                    let name = name.try_str()?;
                     let value = self.force(*id, depth)?;
                     // Only members of the selected derivation's args list
                     // permit numeric coercion. Keep all other fields strict.
@@ -124,7 +126,7 @@ impl<'a> Eval<'a> {
                         Target::Data
                     };
                     result.insert(
-                        name.to_string(),
+                        name.to_owned(),
                         self.materialize_as(value, ancestors, child)?,
                     );
                 }

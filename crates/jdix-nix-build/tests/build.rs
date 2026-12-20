@@ -190,6 +190,15 @@ fn hashes_contents_and_accepts_links_into_staged_inputs() {
     assert_ne!(build("one"), build("two"));
     let f = Fixture::new(r#"/bin/mkdir "$out"; /bin/ln -s "$DEP/bin/sh" "$out/tool""#);
     f.plan().unwrap().execute_trusted().unwrap();
+    drop(f);
+    for script in [
+        r#"/bin/ln -s "$DEP/bin/sh" "$out""#,
+        r#"/bin/ln -s "$DEP" "$out""#,
+    ] {
+        let f = Fixture::new(script);
+        let built = f.plan().unwrap().execute_trusted().unwrap();
+        assert!(built.path.symlink_metadata().unwrap().is_symlink());
+    }
 }
 
 #[test]
@@ -198,7 +207,8 @@ fn failures_never_publish_or_keep_partial_results() {
         r#"echo partial > "$out"; exit 7"#,
         ":",
         r#"/bin/mkdir "$out"; /bin/ln -s /bin/sh "$out/escape""#,
-        r#"/bin/ln -s "$DEP" "$out""#,
+        r#"/bin/ln -s /bin/sh "$out""#,
+        r#"/bin/ln -s ../tool/bin/sh "$out""#,
         r#"printf '%s' "$NIX_BUILD_TOP/file" > "$out""#,
         r#"printf '%s' '/nix/store/unavailable' > "$out""#,
     ] {

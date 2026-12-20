@@ -71,6 +71,14 @@ impl Repo {
         self.add(Kind::Commit, text.into_bytes())
     }
 
+    fn tag(&mut self, target: Oid, kind: &str, name: &str) -> Oid {
+        let text = format!(
+            "object {}\ntype {kind}\ntag {name}\ntagger T A Gger <t@example.com> 1700000000 +0000\n\nrelease {name}\n",
+            hex::encode(target)
+        );
+        self.add(Kind::Tag, text.into_bytes())
+    }
+
     fn get(&self, id: &Oid) -> &(Kind, Vec<u8>) {
         &self.objects[id]
     }
@@ -360,6 +368,7 @@ pub(crate) enum Mode {
 
 pub(crate) struct Server {
     pub repo: Repo,
+    pub refs: BTreeMap<String, (Oid, Option<Oid>)>,
     pub mode: Mode,
     pub deltas: bool,
     pub log: RefCell<Vec<String>>,
@@ -369,6 +378,7 @@ impl Server {
     pub(crate) fn new(repo: Repo) -> Self {
         Self {
             repo,
+            refs: BTreeMap::new(),
             mode: Mode::Normal,
             deltas: false,
             log: RefCell::default(),
@@ -414,6 +424,29 @@ impl Server {
                 args.push(String::from_utf8(pkt::text(data).unwrap().to_vec()).unwrap());
             }
         }
+        if args.first().map(String::as_str) == Some("command=ls-refs") {
+            assert_eq!(args.get(1).map(String::as_str), Some("object-format=sha1"));
+            let peel = args[2..].iter().any(|arg| arg == "peel");
+            let prefixes: Vec<&str> = args[2..]
+                .iter()
+                .filter_map(|arg| arg.strip_prefix("ref-prefix "))
+                .collect();
+            self.log
+                .borrow_mut()
+                .push(format!("ls-refs {}", args[2..].join(",")));
+            for (name, (id, peeled)) in &self.refs {
+                if !prefixes.is_empty() && !prefixes.iter().any(|p| name.starts_with(p)) {
+                    continue;
+                }
+                let mut line = format!("{} {name}", hex::encode(id));
+                if peel && let Some(peeled) = peeled {
+                    line.push_str(&format!(" peeled:{}", hex::encode(peeled)));
+                }
+                pkt::write_line(&mut response, &line);
+            }
+            pkt::write_flush(&mut response);
+            return Ok(io::Cursor::new(response));
+        }
         assert_eq!(args[..2], ["command=fetch", "object-format=sha1"]);
         assert_eq!(args.last().map(String::as_str), Some("done"));
         let want: Oid = hex::decode(
@@ -432,14 +465,22 @@ impl Server {
             pkt::write_line(&mut response, "ERR filter 'tree' not supported");
             return Ok(io::Cursor::new(response));
         }
+        let mut tag_ids = Vec::new();
+        let mut target = want;
+        while let (Kind::Tag, data) = self.repo.get(&target) {
+            if !matches!(self.mode, Mode::OmitRev) || target != want {
+                tag_ids.push(target);
+            }
+            target = super::tree::peel_tag(data).unwrap();
+        }
         let commits = if deepen {
-            vec![want]
+            vec![target]
         } else {
-            self.repo.history(want)
+            self.repo.history(target)
         };
-        let mut ids = Vec::new();
+        let mut ids = tag_ids;
         for commit in commits {
-            if matches!(self.mode, Mode::OmitRev) && commit == want {
+            if matches!(self.mode, Mode::OmitRev) && commit == target {
                 continue;
             }
             ids.push(commit);
@@ -932,4 +973,95 @@ fn snapshots_an_unpinned_commit_for_a_locked_fetch() {
     let wrong = sri(b"other");
     assert!(super::snapshot(&mut send, URL, &rev, Some(&wrong), limits, "fetchTree").is_err());
     assert!(super::snapshot(&mut send, URL, "abc", None, limits, "fetchTree").is_err());
+}
+
+#[test]
+fn fetch_fixed_resolves_commits_tags_and_submodule_policy() {
+    for bad in [
+        "",
+        "HEAD",
+        "deadbeef",
+        "bad..ref",
+        "refs/tags/.hidden",
+        "v1\nx",
+    ] {
+        assert!(super::check_fetchgit_rev(bad).is_err(), "{bad}");
+    }
+    for good in [
+        "0123456789abcdef0123456789abcdef01234567",
+        "v0.24.8",
+        "refs/tags/v0.24.8",
+        "refs/heads/release/1.0",
+    ] {
+        assert!(super::check_fetchgit_rev(good).is_ok(), "{good}");
+    }
+
+    let limits = jdix_store::source::TarballLimits::default();
+    let drv = "00000000000000000000000000000000-source.drv";
+
+    // The standard fixture contains a 160000 `vendor` gitlink: allowed as an
+    // empty directory when fetchSubmodules = false, refused when true.
+    let sub = fixture();
+    let rev_hex = hex::encode(sub.rev);
+    let sub_hash = sri(&expected_nar());
+    let server = Server::new(sub.repo);
+    let mut send = |request: &Request<'_>| server.respond(request);
+    let archive =
+        super::fetch_fixed(&mut send, URL, &rev_hex, false, &sub_hash, limits, drv).unwrap();
+    assert_eq!(archive.nar().unwrap(), expected_nar());
+    let err = super::fetch_fixed(&mut send, URL, &rev_hex, true, &sub_hash, limits, drv)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, BuildError::Unsupported(m) if m.contains(drv) && m.contains("submodules")),
+        "{err}"
+    );
+
+    // A submodule-free repository succeeds with fetchSubmodules = true across
+    // bare tag names (`v0.24.8`), explicit `refs/tags/...`, and 40-hex tag IDs.
+    let mut repo = Repo::default();
+    let grammar = repo.blob(b"module.exports = grammar({});\n");
+    let root = repo.tree(&[("100644", "grammar.js", grammar)]);
+    let commit = repo.commit(root, &[], 1_700_000_000);
+    let annotated = repo.tag(commit, "commit", "v0.24.8");
+    let expected = jdix_store::source::nar_from_files([(
+        "grammar.js",
+        b"module.exports = grammar({});\n".as_slice(),
+        false,
+    )])
+    .unwrap();
+    let pin_hash = sri(&expected);
+    let mut server = Server::new(repo);
+    server
+        .refs
+        .insert("refs/tags/v0.24.8".into(), (annotated, Some(commit)));
+    for rev in [
+        "v0.24.8",
+        "refs/tags/v0.24.8",
+        &hex::encode(commit),
+        &hex::encode(annotated),
+    ] {
+        let mut send = |request: &Request<'_>| server.respond(request);
+        let archive =
+            super::fetch_fixed(&mut send, URL, rev, true, &pin_hash, limits, drv).unwrap();
+        assert_eq!(archive.nar().unwrap(), expected, "{rev}");
+    }
+
+    // Missing refs and NAR hash mismatches fail closed with BuildError::Fixed.
+    let mut send = |request: &Request<'_>| server.respond(request);
+    let missing = super::fetch_fixed(&mut send, URL, "v9.9.9", true, &pin_hash, limits, drv)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&missing, BuildError::Fixed { drv: d, reason } if d == drv && reason.contains("requested ref")),
+        "{missing}"
+    );
+    let wrong = sri(b"tampered");
+    let mismatch = super::fetch_fixed(&mut send, URL, "v0.24.8", true, &wrong, limits, drv)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&mismatch, BuildError::Fixed { drv: d, reason } if d == drv && reason.contains("mismatch")),
+        "{mismatch}"
+    );
 }

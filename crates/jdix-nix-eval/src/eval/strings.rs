@@ -1,5 +1,5 @@
 use super::builtins::Coercion;
-use super::context::{StringBuffer, contextual};
+use super::context::{StringBuffer, contextual, contextual_bytes};
 use super::{Eval, Head, Id, Thunk};
 use crate::{Error, Result};
 use std::rc::Rc;
@@ -38,6 +38,7 @@ impl<'a> Eval<'a> {
                 let path = crate::parse::canonical_absolute(&text);
                 return Ok(Head::LexicalPath(path.into(), None));
             }
+            Head::ByteString(..) => return Err(Error::Unsupported("non-UTF-8 string")),
             _ => None,
         };
         let Some(base) = base else {
@@ -45,7 +46,11 @@ impl<'a> Eval<'a> {
         };
         let mut suffix = String::new();
         for part in rest {
-            let Head::String(piece) = self.evaluate(part, env, depth)? else {
+            let piece = self.evaluate(part, env, depth)?;
+            if matches!(piece, Head::ByteString(..)) {
+                return Err(Error::Unsupported("non-UTF-8 string"));
+            }
+            let Head::String(piece) = piece else {
                 return Err(Error::InvalidSourcePath);
             };
             if suffix.len() + piece.len() > crate::bundle::MAX_PATH {
@@ -71,32 +76,49 @@ impl<'a> Eval<'a> {
         output: &mut StringBuffer,
         value: Head<'a>,
     ) -> Result<()> {
-        let text = match value {
+        match value {
             Head::String(text) => {
                 #[cfg(feature = "verified-sources")]
-                if output.text.is_empty() {
+                if output.is_empty() {
                     output.origin = text.origin;
                 }
-                text.text
+                self.charge(text.text.len())?;
+                output.push_str(&text.text);
             }
             Head::ContextString(text, context) => {
                 self.merge_context(&mut output.context, &context)?;
-                text
+                self.charge(text.len())?;
+                output.push_str(&text);
+            }
+            Head::ByteString(bytes, context) => {
+                if let Some(context) = context {
+                    self.merge_context(&mut output.context, &context)?;
+                }
+                self.charge(bytes.len())?;
+                output.push_bytes(&bytes);
             }
             _ => return Err(Error::Type("string")),
-        };
-        self.charge(text.len())?;
-        output.text.push_str(&text);
+        }
         Ok(())
     }
 
     pub(super) fn join(&mut self, separator: Id, list: Id, depth: usize) -> Result<Head<'a>> {
         let mut output = StringBuffer::default();
+        enum Sep {
+            Utf8(Rc<str>),
+            Bytes(Rc<[u8]>),
+        }
         let sep = match self.force(separator, depth)? {
-            Head::String(s) => s.text,
+            Head::String(s) => Sep::Utf8(s.text),
             Head::ContextString(s, context) => {
                 self.merge_context(&mut output.context, &context)?;
-                s
+                Sep::Utf8(s)
+            }
+            Head::ByteString(bytes, context) => {
+                if let Some(context) = context {
+                    self.merge_context(&mut output.context, &context)?;
+                }
+                Sep::Bytes(bytes)
             }
             _ => return Err(Error::Type("string separator")),
         };
@@ -106,8 +128,16 @@ impl<'a> Eval<'a> {
         let mut ancestors = Vec::new();
         for (index, &id) in items.iter().enumerate() {
             if index > 0 {
-                self.charge(sep.len())?;
-                output.text.push_str(&sep);
+                match &sep {
+                    Sep::Utf8(sep) => {
+                        self.charge(sep.len())?;
+                        output.push_str(sep);
+                    }
+                    Sep::Bytes(sep) => {
+                        self.charge(sep.len())?;
+                        output.push_bytes(sep);
+                    }
+                }
             }
             let item = self.force(id, depth)?;
             self.stringify(
@@ -153,20 +183,23 @@ impl<'a> Eval<'a> {
             depth + 1,
             Coercion::StringOnly,
         )?;
-        let StringBuffer { text, context, .. } = text;
         // Offsets count bytes. Negative lengths take the rest of the string.
-        let start = usize::try_from(start).unwrap_or(usize::MAX).min(text.len());
+        let bytes = text.as_bytes();
+        let start = usize::try_from(start)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
         let count = usize::try_from(length)
             .unwrap_or(usize::MAX)
-            .min(text.len() - start);
+            .min(bytes.len() - start);
         if count == 0 {
-            return Ok(contextual("".into(), context));
+            return Ok(contextual("".into(), text.context));
         }
-        let part = text
-            .get(start..start + count)
-            .ok_or(Error::Unsupported("non-UTF-8 substring"))?;
         self.charge(count)?;
-        Ok(contextual(part.into(), context))
+        let part = &bytes[start..start + count];
+        Ok(match std::str::from_utf8(part) {
+            Ok(utf8) => contextual(utf8.into(), text.context),
+            Err(_) => contextual_bytes(Rc::from(part), text.context),
+        })
     }
 
     // Append directly into one bounded buffer, even for deeply nested lists.
@@ -190,10 +223,12 @@ impl<'a> Eval<'a> {
                 return Err(Error::Type("string or string-coercible set"));
             }
             Head::Null | Head::Bool(false) => {}
-            Head::Bool(true) => output.text.push('1'),
-            Head::Int(n) => output.text.push_str(&n.to_string()),
-            Head::Float(n) => output.text.push_str(&self.float_text(n)?),
-            v @ (Head::String(_) | Head::ContextString(..)) => self.append_string(output, v)?,
+            Head::Bool(true) => output.push('1'),
+            Head::Int(n) => output.push_str(&n.to_string()),
+            Head::Float(n) => output.push_str(&self.float_text(n)?),
+            v @ (Head::String(_) | Head::ContextString(..) | Head::ByteString(..)) => {
+                self.append_string(output, v)?
+            }
             Head::List(items) => {
                 if ancestors
                     .iter()
@@ -209,7 +244,7 @@ impl<'a> Eval<'a> {
                     let empty = matches!(&item, Head::List(xs) if xs.is_empty());
                     self.stringify(item, output, ancestors, depth + 1, mode)?;
                     if !empty && i + 1 < items.len() {
-                        output.text.push(' ');
+                        output.push(' ');
                     }
                 }
                 ancestors.pop();
@@ -240,7 +275,7 @@ impl<'a> Eval<'a> {
                 if matches!(mode, Coercion::Explicit | Coercion::PathName) =>
             {
                 self.charge(path.len())?;
-                output.text.push_str(&path);
+                output.push_str(&path);
             }
             #[cfg(feature = "verified-sources")]
             Head::Path(literal) if matches!(mode, Coercion::Explicit | Coercion::PathName) => {
@@ -251,10 +286,10 @@ impl<'a> Eval<'a> {
                 let (_, root) = self
                     .archive(tree)
                     .map_err(|_| Error::Unsupported("path string coercion"))?;
-                output.text.push_str(root);
+                output.push_str(root);
                 if !path.is_empty() {
-                    output.text.push('/');
-                    output.text.push_str(&path);
+                    output.push('/');
+                    output.push_str(&path);
                 }
             }
             #[cfg(feature = "verified-sources")]
@@ -329,7 +364,7 @@ impl<'a> Eval<'a> {
                         self.identities.record_copy(&copied, tree, path, locked);
                     }
                 }
-                output.text.push_str(&copied);
+                output.push_str(&copied);
                 let deps = output.context.dependencies(copied.into());
                 deps.path = true;
                 let grant = if literal.target_len() == 0 {
@@ -368,11 +403,17 @@ impl<'a> Eval<'a> {
             "context-free algorithm for hashString",
             "hashString algorithm",
         )?;
-        let Head::String(text) = self.force(value, depth)?.without_context() else {
-            return Err(Error::Type("string argument to hashString"));
-        };
-        self.charge(128 + text.len())?;
-        Ok(Head::String(digest(text.as_bytes()).into()))
+        match self.force(value, depth)?.without_context() {
+            Head::String(text) => {
+                self.charge(128 + text.len())?;
+                Ok(Head::String(digest(text.as_bytes()).into()))
+            }
+            Head::ByteString(bytes, _) => {
+                self.charge(128 + bytes.len())?;
+                Ok(Head::String(digest(&bytes).into()))
+            }
+            _ => Err(Error::Type("string argument to hashString")),
+        }
     }
 
     pub(super) fn hash_file(&mut self, algorithm: Id, value: Id, depth: usize) -> Result<Head<'a>> {
@@ -396,9 +437,9 @@ impl<'a> Eval<'a> {
             let Some(id) = self.lookup(&fields, name)? else {
                 return Ok(None);
             };
-            let Head::String(value) = self.force(id, depth)? else {
-                return Err(Error::Type("context-free string for convertHash"));
-            };
+            let value = self
+                .force(id, depth)?
+                .plain_string("context-free string for convertHash")?;
             self.charge(128 + value.len())?;
             Ok(Some(value))
         };

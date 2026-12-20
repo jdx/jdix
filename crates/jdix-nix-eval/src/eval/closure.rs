@@ -386,7 +386,7 @@ impl<'a> Eval<'a> {
         let module = self.force(entry, depth + 1)?;
         let outputs = self.select(module, "outputs", depth + 1)?;
         let mut args = call.inputs.iter().cloned().collect::<Vec<_>>();
-        let at = args.partition_point(|(key, _)| key.as_ref() < "self");
+        let at = args.partition_point(|(key, _)| key.as_bytes() < b"self".as_slice());
         if args.get(at).is_some_and(|(key, _)| key == "self") {
             return Err(Error::Duplicate("self".into()));
         }

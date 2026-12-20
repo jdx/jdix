@@ -83,6 +83,7 @@ impl<'a> Eval<'a> {
                 }
                 Ok(text)
             }
+            Head::ByteString(..) => Err(Error::Unsupported("non-UTF-8 string")),
             _ => Err(Error::Type("replaceStrings string argument")),
         }
     }

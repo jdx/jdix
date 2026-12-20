@@ -55,11 +55,11 @@ impl<'a> Eval<'a> {
         // lookup, including names already seen, before comparing strings.
         let mut removed = BTreeSet::new();
         for &id in items.iter() {
-            let Head::String(name) = self.force(id, depth)? else {
-                return Err(Error::Type("string name in removeAttrs"));
-            };
+            let name = self
+                .force(id, depth)?
+                .plain_key("string name in removeAttrs")?;
             self.charge_insert(&name, removed.len())?;
-            removed.insert(name.text);
+            removed.insert(name);
         }
         if removed.is_empty() {
             return Ok(Head::Set(fields));
@@ -67,7 +67,7 @@ impl<'a> Eval<'a> {
         let mut kept = Vec::new();
         for (name, value) in fields.iter() {
             self.charge_insert(name, removed.len())?;
-            if !removed.contains(name.as_ref()) {
+            if !removed.contains(name.as_bytes()) {
                 kept.push((name.clone(), *value));
             }
         }
@@ -106,7 +106,7 @@ impl<'a> Eval<'a> {
         let mut names = Vec::new();
         for (name, _) in fields.iter() {
             self.charge(128 + name.len())?;
-            names.push(self.push(Thunk::Done(Head::String(name.as_ref().into()))));
+            names.push(self.push(Thunk::Done(name.to_head())));
         }
         Ok(self.list(names))
     }
@@ -121,13 +121,11 @@ impl<'a> Eval<'a> {
             let name_id = self
                 .lookup(&fields, "name")?
                 .ok_or_else(|| Error::Missing("name".into()))?;
-            let Head::String(name) = self.force(name_id, depth)? else {
-                return Err(Error::Type("string name in listToAttrs"));
-            };
+            let name = self
+                .force(name_id, depth)?
+                .plain_key("string name in listToAttrs")?;
             self.charge_insert(&name, result.len())?;
-            result
-                .entry(FieldName::from(name.to_string()))
-                .or_insert(fields);
+            result.entry(name).or_insert(fields);
         }
         // Nix demands all names before checking that each winning record
         // contains a value. A later duplicate need not even provide one.
