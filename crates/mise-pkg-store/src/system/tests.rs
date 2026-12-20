@@ -324,7 +324,30 @@ fn setup_runs_only_what_is_left_and_then_nothing() {
     assert!(!reboot);
 
     let mut runner = FakeRoot::new(root.path());
-    plan.run_with(&mut runner, || Ok(host.clone())).unwrap();
+    let ((), events) = mise_pkg_core::progress::Recorder::record(|| {
+        plan.run_with(&mut runner, || Ok(host.clone())).unwrap()
+    });
+    // One counted task, through every step, done or not.
+    assert!(matches!(
+        &events[0],
+        mise_pkg_core::progress::Event::Start { label, total: Some(11), .. }
+            if label == "setting up the system store"
+    ));
+    let advanced: u64 = events
+        .iter()
+        .map(|event| match event {
+            mise_pkg_core::progress::Event::Advance { by, .. } => *by,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(advanced, 11);
+    assert_eq!(
+        mise_pkg_core::progress::outcomes(&events),
+        [(
+            "setting up the system store".to_owned(),
+            mise_pkg_core::progress::Outcome::Done
+        )]
+    );
     // The chown had nothing to do, since the test user owns the store.
     assert_eq!(
         runner.ran,
