@@ -41,6 +41,11 @@ pub fn state_directory(store: &Path) -> io::Result<PathBuf> {
     state.push(name);
     Ok(parent.join(state))
 }
+#[cfg(test)]
+pub(crate) use claim::{
+    AFTER_MKDIR, BEFORE_COPY, BEFORE_RENAME, FAIL_AFTER_PUBLISH, FAIL_RESEAL, FAIL_TOP_OPEN,
+    FORCE_COPY,
+};
 pub(crate) use claim::{Claimed, take as claim};
 pub use replay::VerifiedGroup;
 

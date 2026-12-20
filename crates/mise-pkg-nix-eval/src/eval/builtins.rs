@@ -2,6 +2,14 @@ use super::context::{StringBuffer, contextual};
 use super::{Eval, Head, Id, Kind};
 use crate::{Error, Result};
 
+/// `builtins.bitAnd`, `bitOr` and `bitXor`.
+#[derive(Clone, Copy)]
+pub(super) enum BitOp {
+    And,
+    Or,
+    Xor,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Primitive {
     SourceFetcher(&'static str),
@@ -14,6 +22,7 @@ pub(super) enum Primitive {
     ParseDrvName,
     SplitVersion,
     Numeric(crate::parse::Arithmetic, Option<Id>),
+    Bitwise(BitOp, Option<Id>),
     Match(Option<Id>),
     Split(Option<Id>),
     Substring(Option<Id>),
@@ -205,6 +214,22 @@ impl<'a> Eval<'a> {
                 let lhs = self.force(left, depth)?;
                 let rhs = self.force(arg, depth)?;
                 super::arithmetic::numeric(lhs, &op, rhs)
+            }
+            Primitive::Bitwise(op, None) => Ok(Head::Primitive(Primitive::Bitwise(op, Some(arg)))),
+            Primitive::Bitwise(op, Some(left)) => {
+                // Like Nix, each argument must be an integer as it is forced:
+                // no float coercion, and the left one is checked first.
+                let Head::Int(x) = self.force(left, depth)? else {
+                    return Err(Error::Type("integer argument to a bitwise builtin"));
+                };
+                let Head::Int(y) = self.force(arg, depth)? else {
+                    return Err(Error::Type("integer argument to a bitwise builtin"));
+                };
+                Ok(Head::Int(match op {
+                    BitOp::And => x & y,
+                    BitOp::Or => x | y,
+                    BitOp::Xor => x ^ y,
+                }))
             }
             Primitive::Substring(None) => Ok(Head::Primitive(Primitive::Substring(Some(arg)))),
             Primitive::Substring(Some(start)) => {
