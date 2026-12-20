@@ -543,7 +543,12 @@ impl Prefix {
         }
         let dir = root.join(id);
         crate::store::hold(&dir).ok()?;
-        dir.join("r").is_dir().then_some(Self { dir, keep: true })
+        if dir.join("r").is_dir() {
+            crate::store::touch_prefix(&dir);
+            Some(Self { dir, keep: true })
+        } else {
+            None
+        }
     }
 
     pub fn path(&self) -> PathBuf {
@@ -619,6 +624,30 @@ pub enum Purpose<'a> {
 }
 
 impl Session {
+    /// Run opportunistic automatic garbage collection according to
+    /// `self.settings.auto_gc`. Errors are reported via debug logging and never
+    /// fail the caller's command.
+    pub fn maybe_auto_gc(&self) {
+        match crate::store::auto_gc(&self.root, &self.settings.auto_gc) {
+            Ok(report) if report.deleted > 0 => {
+                let reason = if report.triggered_by_low_space {
+                    " (low free space)"
+                } else {
+                    ""
+                };
+                self.report.debug(&format!(
+                    "auto-gc: deleted {} store paths, {} freed{reason}",
+                    report.deleted,
+                    crate::store::human(report.freed_bytes),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.report.debug(&format!("auto-gc skipped: {err}"));
+            }
+        }
+    }
+
     /// Realise `name` of a resolved package.
     pub fn realise(
         &self,
@@ -663,6 +692,7 @@ impl Session {
                 Ok(report) => {
                     task.finish();
                     let path = selected(&report, &logical)?;
+                    self.maybe_auto_gc();
                     return Ok(Realised { path });
                 }
                 Err(err) => {
@@ -734,6 +764,7 @@ impl Session {
                     prefix: keep.then(|| dir.id()),
                 })?;
             }
+            self.maybe_auto_gc();
             return Ok(Realised { path });
         }
         drop(runtime);
@@ -751,6 +782,7 @@ impl Session {
         };
         // A program runs from this prefix too; keep it until `store gc`.
         dir.retain(&logical, &path)?;
+        self.maybe_auto_gc();
         Ok(Realised { path })
     }
 
@@ -1226,6 +1258,7 @@ mod tests {
                 home: None,
                 cores: None,
                 access_tokens: Vec::new(),
+                auto_gc: crate::store::AutoGcPolicy::default(),
             },
             Box::new(crate::Quiet),
             Box::new(crate::TrustNothing),
@@ -1645,6 +1678,7 @@ mod tests {
             home: None,
             cores: None,
             access_tokens: Vec::new(),
+            auto_gc: crate::store::AutoGcPolicy::default(),
         };
         let mut session = Session::new(
             settings,

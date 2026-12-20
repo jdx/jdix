@@ -155,6 +155,63 @@ pub struct Settings {
         default_note = "$XDG_CACHE_HOME/jdix"
     )]
     pub cache_dir: Option<PathBuf>,
+
+    /// Automatically reclaim unrooted store prefixes past the grace period or when free disk space drops below `min-free`.
+    ///
+    /// Global/operator only.
+    #[usage(
+        scope = "global",
+        default = true,
+        alias("auto_gc"),
+        env = "JDIX_AUTO_GC"
+    )]
+    pub auto_gc: bool,
+
+    /// Days to keep unrooted store prefixes since last use before routine automatic GC removes them.
+    ///
+    /// Global/operator only.
+    #[usage(
+        scope = "global",
+        default = 7,
+        alias("gc_grace_days"),
+        env = "JDIX_GC_GRACE_DAYS"
+    )]
+    pub gc_grace_days: u64,
+
+    /// Minimum hours between routine automatic GC checks.
+    ///
+    /// Global/operator only.
+    #[usage(
+        scope = "global",
+        default = 24,
+        alias("gc_interval_hours"),
+        env = "JDIX_GC_INTERVAL_HOURS"
+    )]
+    pub gc_interval_hours: u64,
+
+    /// Minimum free bytes on the store filesystem before automatic GC evicts oldest unrooted prefixes (`0` disables).
+    ///
+    /// Global/operator only. Inherited from `nix.conf` `min-free`.
+    #[usage(
+        scope = "global",
+        default = 0,
+        alias("min_free"),
+        env = "JDIX_MIN_FREE",
+        source("nix-conf", "min-free")
+    )]
+    pub min_free: u64,
+
+    /// Target free bytes when `min-free` triggers automatic GC (`0` frees up to `min-free`).
+    ///
+    /// Global/operator only. Inherited from `nix.conf` `max-free`.
+    #[usage(
+        scope = "global",
+        default = 0,
+        alias("max_free"),
+        env = "JDIX_MAX_FREE",
+        source("nix-conf", "max-free")
+    )]
+    pub max_free: u64,
 }
 
 impl Default for Settings {
@@ -195,11 +252,12 @@ pub struct NativeResolution {
     pub active_files: Vec<DiscoveredFile>,
 }
 
-/// Custom layer carrying the `substituters` and `trusted-public-keys` computed
-/// from `nix.conf` and `NIX_CONFIG`.
+/// Custom layer carrying settings inherited from `nix.conf` and `NIX_CONFIG`.
 pub struct NixConfLayer {
     substituters: Option<(Vec<String>, String)>,
     trusted_public_keys: Option<(Vec<String>, String)>,
+    min_free: Option<(u64, String)>,
+    max_free: Option<(u64, String)>,
 }
 
 impl NixConfLayer {
@@ -213,6 +271,8 @@ impl NixConfLayer {
                 .trusted_public_keys_origin
                 .as_ref()
                 .map(|origin| (nix.trusted_public_keys.clone(), origin.clone())),
+            min_free: nix.min_free.clone(),
+            max_free: nix.max_free.clone(),
         }
     }
 }
@@ -232,6 +292,16 @@ impl Layer for NixConfLayer {
                 && let Some(found) = ctx.prop(key)
             {
                 let value = Value::List(items.iter().cloned().map(Value::String).collect());
+                let origin =
+                    Origin::new(NIX_CONF_SOURCE, source.clone()).trusted_as(Trust::Operator);
+                out.push(Entry::new(found.id, value, origin));
+            }
+        }
+        for (key, slot) in [("min-free", &self.min_free), ("max-free", &self.max_free)] {
+            if let Some((bytes, source)) = slot
+                && let Some(found) = ctx.prop(key)
+            {
+                let value = Value::Int(i64::try_from(*bytes).unwrap_or(i64::MAX));
                 let origin =
                     Origin::new(NIX_CONF_SOURCE, source.clone()).trusted_as(Trust::Operator);
                 out.push(Entry::new(found.id, value, origin));
@@ -543,6 +613,11 @@ fn resolve_native_with_excluded(
         offline: settings.offline,
         root: settings.root,
         cache_dir: settings.cache_dir,
+        auto_gc: settings.auto_gc,
+        gc_grace_days: settings.gc_grace_days,
+        gc_interval_hours: settings.gc_interval_hours,
+        min_free: settings.min_free,
+        max_free: settings.max_free,
         ..Config::default()
     };
 
@@ -568,6 +643,92 @@ pub fn read_project_caches(path: &Path) -> Result<(Vec<String>, Vec<String>)> {
         "extra-trusted-public-keys",
     );
     Ok((subs, keys))
+}
+
+/// Explicitly configured global automatic-GC overrides from XDG
+/// `jdix/config.toml` and `JDIX_*` environment variables, used by the `nix`
+/// shim so opt-outs and thresholds apply consistently across both CLIs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalGcOverrides {
+    pub auto_gc: Option<bool>,
+    pub gc_grace_days: Option<u64>,
+    pub gc_interval_hours: Option<u64>,
+    pub min_free: Option<u64>,
+    pub max_free: Option<u64>,
+}
+
+pub fn load_global_gc_overrides() -> GlobalGcOverrides {
+    let env_layer = process_env_layer();
+    let xdg_files = xdg_config_files(|name| std::env::var(name).ok());
+    load_global_gc_overrides_with(&env_layer, &xdg_files)
+}
+
+fn extract_explicit_gc(resolved: &Resolved) -> Option<GlobalGcOverrides> {
+    let settings = Settings::read(resolved).ok()?;
+    let is_explicit = |key: &str| {
+        resolved
+            .origin_key(key)
+            .is_some_and(|origin| origin.kind != SourceKind::DEFAULTS)
+    };
+    Some(GlobalGcOverrides {
+        auto_gc: is_explicit("auto-gc").then_some(settings.auto_gc),
+        gc_grace_days: is_explicit("gc-grace-days").then_some(settings.gc_grace_days),
+        gc_interval_hours: is_explicit("gc-interval-hours").then_some(settings.gc_interval_hours),
+        min_free: is_explicit("min-free").then_some(settings.min_free),
+        max_free: is_explicit("max-free").then_some(settings.max_free),
+    })
+}
+
+pub(crate) fn load_global_gc_overrides_with(
+    env_layer: &EnvLayer,
+    xdg_files: &[(PathBuf, FileScope)],
+) -> GlobalGcOverrides {
+    // Resolve XDG config files and JDIX_* env vars independently so a
+    // malformed or unreadable config.toml never discards an explicit env
+    // override such as `JDIX_AUTO_GC=false`.
+    let mut out = GlobalGcOverrides::default();
+    for (path, scope) in xdg_files {
+        let layer = FileLayer::at(path.clone(), *scope);
+        if let Ok(resolved) = resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(&layer))
+            && let Some(file_gc) = extract_explicit_gc(&resolved)
+        {
+            if file_gc.auto_gc.is_some() {
+                out.auto_gc = file_gc.auto_gc;
+            }
+            if file_gc.gc_grace_days.is_some() {
+                out.gc_grace_days = file_gc.gc_grace_days;
+            }
+            if file_gc.gc_interval_hours.is_some() {
+                out.gc_interval_hours = file_gc.gc_interval_hours;
+            }
+            if file_gc.min_free.is_some() {
+                out.min_free = file_gc.min_free;
+            }
+            if file_gc.max_free.is_some() {
+                out.max_free = file_gc.max_free;
+            }
+        }
+    }
+    if let Ok(resolved) = resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(env_layer))
+        && let Some(env_gc) = extract_explicit_gc(&resolved)
+    {
+        if env_gc.auto_gc.is_some() {
+            out.auto_gc = env_gc.auto_gc;
+        }
+        if env_gc.gc_grace_days.is_some() {
+            out.gc_grace_days = env_gc.gc_grace_days;
+        }
+        if env_gc.gc_interval_hours.is_some() {
+            out.gc_interval_hours = env_gc.gc_interval_hours;
+        }
+        if env_gc.min_free.is_some() {
+            out.min_free = env_gc.min_free;
+        }
+        if env_gc.max_free.is_some() {
+            out.max_free = env_gc.max_free;
+        }
+    }
+    out
 }
 
 /// Record granted project caches onto `resolved` so `jdix config` / `explain`
@@ -1038,5 +1199,20 @@ mod tests {
 
         let from_dotconfig = discover_project_files(&dotconfig, Some(&home), &[], Some(&home));
         assert_eq!(from_dotconfig, vec![(dotconfig, home_dotconfig_file)]);
+    }
+
+    #[test]
+    fn global_gc_env_overrides_survive_malformed_config_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("config.toml");
+        std::fs::write(&broken, "this is not = [valid toml\n").unwrap();
+        let env = EnvLayer::new([
+            ("JDIX_AUTO_GC".to_owned(), "false".to_owned()),
+            ("JDIX_GC_GRACE_DAYS".to_owned(), "3".to_owned()),
+        ]);
+        let overrides = load_global_gc_overrides_with(&env, &[(broken, FileScope::Global)]);
+        assert_eq!(overrides.auto_gc, Some(false));
+        assert_eq!(overrides.gc_grace_days, Some(3));
+        assert_eq!(overrides.min_free, None);
     }
 }

@@ -107,6 +107,8 @@ pub struct Settings {
     /// port, when given) matches exactly. Never logged, forwarded on a
     /// redirect, or written to a lock or cache.
     pub access_tokens: Vec<String>,
+    /// Policy for opportunistic automatic garbage collection of unrooted prefixes.
+    pub auto_gc: store::AutoGcPolicy,
 }
 
 /// Where warnings and progress go. The default discards everything.

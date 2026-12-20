@@ -25,7 +25,7 @@ Most developers just want to clone a repo and run its tools. Requiring `sudo` be
 
 ### 2. No daemon, no build users
 
-Developer laptops are single-user machines. Dropping `nix-daemon` and multi-user build pools removes an entire class of installation, upgrade, and cross-platform failure modes. Builds run as your user inside a strict sandbox (Bubblewrap on Linux, Seatbelt on macOS), with atomic publication and live-root garbage collection.
+Developer laptops are single-user machines. Dropping `nix-daemon` and multi-user build pools removes an entire class of installation, upgrade, and cross-platform failure modes. Builds run as your user inside a strict sandbox (Bubblewrap on Linux, Seatbelt on macOS), with atomic publication and **automatic live-root garbage collection** — reclaiming stale unrooted outputs after a 7-day grace period (or sooner under `min-free`/`max-free` disk pressure) without ever touching active shells, builds, or `result` links.
 
 ### 3. Clean-room MIT Rust with zero `unsafe`
 
@@ -38,7 +38,7 @@ Every layer of `jdix` — lexer, parser, lazy evaluator, NAR/narinfo codec, bina
 
 Developers rarely live in a 100% Nix world. Teams adopt Nix flakes alongside `mise.toml` tasks, Node/Python/Rust version pins, and project-scoped C/C++ libraries.
 
-Because `jdix` shares its core libraries with `mise`, you get three seamless workflows:
+Because `jdix` shares its core libraries, store, and automatic garbage collector with `mise`, you get three seamless workflows (while keeping active `mise` tool installs, `[packages]` libraries, and live flake roots protected automatically):
 
 1. **Flake-only projects** — zero `mise.toml`, zero checkout edits, zero lockfile drift.
 2. **`mise` projects** — `nix:` tools and `[packages]` libraries locked reproducibly in `mise.lock` alongside Conda and Homebrew.

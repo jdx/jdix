@@ -37,6 +37,18 @@ pub struct Config {
     pub root: Option<PathBuf>,
     /// Source cache override from `JDIX_CACHE_DIR` or global `config.toml`.
     pub cache_dir: Option<PathBuf>,
+    /// Enable opportunistic automatic garbage collection of unrooted prefixes.
+    pub auto_gc: bool,
+    /// Days to keep unrooted prefixes since last use before routine auto-GC.
+    pub gc_grace_days: u64,
+    /// Minimum hours between routine auto-GC checks.
+    pub gc_interval_hours: u64,
+    /// Minimum free bytes on the store filesystem before auto-GC evicts oldest
+    /// unrooted prefixes (`0` disables). Mirrors `nix.conf` `min-free`.
+    pub min_free: u64,
+    /// Target free bytes for a `min-free` collection (`0` frees up to
+    /// `min-free`). Mirrors `nix.conf` `max-free`.
+    pub max_free: u64,
     /// Settings jdix read but does not use, for `-v`.
     pub ignored: BTreeSet<String>,
 }
@@ -59,6 +71,11 @@ impl Default for Config {
             offline: false,
             root: None,
             cache_dir: None,
+            auto_gc: true,
+            gc_grace_days: 7,
+            gc_interval_hours: 24,
+            min_free: 0,
+            max_free: 0,
             ignored: BTreeSet::new(),
         }
     }
@@ -78,6 +95,37 @@ fn boolean(name: &str, value: &str) -> Result<bool> {
     }
 }
 
+/// Parse a Nix byte-size setting (`min-free`, `max-free`), supporting plain
+/// integers, binary unit suffixes (`K`/`M`/`G`/`T` and `KiB`/`MiB`/`GiB`/`TiB`),
+/// and `-1` (unlimited, `u64::MAX`) when `allow_unlimited` is true.
+fn parse_nix_bytes(name: &str, value: &str, allow_unlimited: bool) -> Result<u64> {
+    let trimmed = value.trim();
+    if allow_unlimited && trimmed == "-1" {
+        return Ok(u64::MAX);
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (digits, suffix) = trimmed.split_at(split);
+    let base: u64 = digits
+        .parse()
+        .map_err(|_| Error::msg(format!("invalid value '{value}' for setting '{name}'")))?;
+    let multiplier: u64 = match suffix.to_ascii_lowercase().as_str() {
+        "" => 1,
+        "k" | "kib" => 1 << 10,
+        "m" | "mib" => 1 << 20,
+        "g" | "gib" => 1 << 30,
+        "t" | "tib" => 1 << 40,
+        _ => {
+            return Err(Error::msg(format!(
+                "invalid value '{value}' for setting '{name}'"
+            )));
+        }
+    };
+    base.checked_mul(multiplier)
+        .ok_or_else(|| Error::msg(format!("invalid value '{value}' for setting '{name}'")))
+}
+
 impl Config {
     pub fn load(globals: &Globals) -> Result<Self> {
         let mut config = Self::default();
@@ -86,6 +134,22 @@ impl Config {
         }
         if let Some(text) = std::env::var_os("NIX_CONFIG") {
             config.read_text(&text.to_string_lossy(), Path::new("."), 0)?;
+        }
+        let gc = super::settings::load_global_gc_overrides();
+        if let Some(v) = gc.auto_gc {
+            config.auto_gc = v;
+        }
+        if let Some(v) = gc.gc_grace_days {
+            config.gc_grace_days = v;
+        }
+        if let Some(v) = gc.gc_interval_hours {
+            config.gc_interval_hours = v;
+        }
+        if let Some(v) = gc.min_free {
+            config.min_free = v;
+        }
+        if let Some(v) = gc.max_free {
+            config.max_free = v;
         }
         for (name, value) in &globals.options {
             config.set(name, value)?;
@@ -192,6 +256,8 @@ impl Config {
                     Error::msg(format!("invalid value '{value}' for setting '{name}'"))
                 })?)
             }
+            "min-free" => self.min_free = parse_nix_bytes(name, value, false)?,
+            "max-free" => self.max_free = parse_nix_bytes(name, value, true)?,
             "experimental-features" => {}
             _ => {
                 self.ignored.insert(name.to_owned());
@@ -211,6 +277,8 @@ pub struct NixCaches {
     pub trusted_public_keys_origin: Option<String>,
     pub cores: Option<u32>,
     pub access_tokens: Vec<String>,
+    pub min_free: Option<(u64, String)>,
+    pub max_free: Option<(u64, String)>,
     pub active_files: Vec<PathBuf>,
 }
 
@@ -223,13 +291,23 @@ impl Default for NixCaches {
             trusted_public_keys_origin: None,
             cores: None,
             access_tokens: Vec::new(),
+            min_free: None,
+            max_free: None,
             active_files: Vec::new(),
         }
     }
 }
 
-/// Load `substituters` and `trusted-public-keys` from `nix.conf` and
-/// `NIX_CONFIG` while tracking which file or variable set them.
+#[derive(Default)]
+struct TrackedNixKeys {
+    subs: bool,
+    keys: bool,
+    min_free: bool,
+    max_free: bool,
+}
+
+/// Load `substituters`, `trusted-public-keys`, `min-free`, and `max-free` from
+/// `nix.conf` and `NIX_CONFIG` while tracking which file or variable set them.
 pub fn load_nix_caches() -> Result<NixCaches> {
     let mut config = Config::default();
     let mut out = NixCaches::default();
@@ -239,40 +317,42 @@ pub fn load_nix_caches() -> Result<NixCaches> {
         }
         let before_subs = config.substituters.clone();
         let before_keys = config.trusted_public_keys.clone();
-        let mut touched_subs = false;
-        let mut touched_keys = false;
-        read_file_tracked(
-            &mut config,
-            &file,
-            false,
-            0,
-            &mut touched_subs,
-            &mut touched_keys,
-        )?;
-        if touched_subs || config.substituters != before_subs {
+        let mut tracked = TrackedNixKeys::default();
+        read_file_tracked(&mut config, &file, false, 0, &mut tracked)?;
+        if tracked.subs || config.substituters != before_subs {
             out.substituters_origin = Some(format!("{}#substituters", file.display()));
         }
-        if touched_keys || config.trusted_public_keys != before_keys {
+        if tracked.keys || config.trusted_public_keys != before_keys {
             out.trusted_public_keys_origin =
                 Some(format!("{}#trusted-public-keys", file.display()));
         }
+        if tracked.min_free {
+            out.min_free = Some((config.min_free, format!("{}#min-free", file.display())));
+        }
+        if tracked.max_free {
+            out.max_free = Some((config.max_free, format!("{}#max-free", file.display())));
+        }
     }
     if let Some(text) = std::env::var_os("NIX_CONFIG") {
-        let mut touched_subs = false;
-        let mut touched_keys = false;
+        let mut tracked = TrackedNixKeys::default();
         read_text_tracked(
             &mut config,
             &text.to_string_lossy(),
             Path::new("."),
             0,
-            &mut touched_subs,
-            &mut touched_keys,
+            &mut tracked,
         )?;
-        if touched_subs {
+        if tracked.subs {
             out.substituters_origin = Some("NIX_CONFIG".to_owned());
         }
-        if touched_keys {
+        if tracked.keys {
             out.trusted_public_keys_origin = Some("NIX_CONFIG".to_owned());
+        }
+        if tracked.min_free {
+            out.min_free = Some((config.min_free, "NIX_CONFIG".to_owned()));
+        }
+        if tracked.max_free {
+            out.max_free = Some((config.max_free, "NIX_CONFIG".to_owned()));
         }
     }
     out.substituters = config.substituters;
@@ -287,8 +367,7 @@ fn read_file_tracked(
     path: &Path,
     optional: bool,
     depth: u32,
-    touched_subs: &mut bool,
-    touched_keys: &mut bool,
+    tracked: &mut TrackedNixKeys,
 ) -> Result<()> {
     if depth > 16 {
         return Err(Error::msg("too many nested nix.conf includes"));
@@ -299,8 +378,7 @@ fn read_file_tracked(
             &text,
             path.parent().unwrap_or(Path::new("/")),
             depth,
-            touched_subs,
-            touched_keys,
+            tracked,
         ),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && optional => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && depth == 0 => Ok(()),
@@ -313,8 +391,7 @@ fn read_text_tracked(
     text: &str,
     base: &Path,
     depth: u32,
-    touched_subs: &mut bool,
-    touched_keys: &mut bool,
+    tracked: &mut TrackedNixKeys,
 ) -> Result<()> {
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -331,8 +408,7 @@ fn read_text_tracked(
                 &base.join(file.trim()),
                 optional,
                 depth + 1,
-                touched_subs,
-                touched_keys,
+                tracked,
             )?;
             continue;
         }
@@ -343,10 +419,12 @@ fn read_text_tracked(
         };
         let name = name.trim();
         let base_name = name.strip_prefix("extra-").unwrap_or(name);
-        if base_name == "substituters" {
-            *touched_subs = true;
-        } else if base_name == "trusted-public-keys" {
-            *touched_keys = true;
+        match base_name {
+            "substituters" => tracked.subs = true,
+            "trusted-public-keys" => tracked.keys = true,
+            "min-free" => tracked.min_free = true,
+            "max-free" => tracked.max_free = true,
+            _ => {}
         }
         config.set(name, value.trim())?;
     }
@@ -483,5 +561,35 @@ mod tests {
         assert!(!c.ignored.contains("access-tokens"));
         assert!(!c.ignored.contains("extra-access-tokens"));
         assert!(c.ignored.contains("netrc-file"));
+    }
+
+    #[test]
+    fn min_free_and_max_free_are_parsed_and_not_ignored() {
+        let mut c = Config::default();
+        c.read_text(
+            "min-free = 1073741824\nmax-free = 4294967296\n",
+            Path::new("/"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(c.min_free, 1_073_741_824);
+        assert_eq!(c.max_free, 4_294_967_296);
+        assert!(!c.ignored.contains("min-free"));
+        assert!(!c.ignored.contains("max-free"));
+
+        c.set("min-free", "512M").unwrap();
+        assert_eq!(c.min_free, 512 << 20);
+        c.set("min-free", "2G").unwrap();
+        assert_eq!(c.min_free, 2 << 30);
+        c.set("min-free", "1024KiB").unwrap();
+        assert_eq!(c.min_free, 1024 << 10);
+        c.set("max-free", "1T").unwrap();
+        assert_eq!(c.max_free, 1 << 40);
+        c.set("max-free", "-1").unwrap();
+        assert_eq!(c.max_free, u64::MAX);
+
+        assert!(c.set("min-free", "-1").is_err());
+        assert!(c.set("min-free", "lots").is_err());
+        assert!(c.set("max-free", "5Z").is_err());
     }
 }

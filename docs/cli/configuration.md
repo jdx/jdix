@@ -11,6 +11,18 @@ Read from, in ascending precedence — the last one that names a setting wins:
 - `jdix.local.toml` — and in every parent directory, toml
 
 
+## `auto-gc`
+
+- **Type:** `bool`
+- **Aliases:** `auto_gc`
+- **Default:** `true`
+- **Scope:** only from your own configuration, never from a project file
+- **Set with:** `JDIX_AUTO_GC`
+
+Automatically reclaim unrooted store prefixes past the grace period or when free disk space drops below `min-free`.
+
+Global/operator only.
+
 ## `cache-dir`
 
 - **Type:** `option<path>`
@@ -54,6 +66,54 @@ In a project file, caches require a `nix-config` trust grant before they are add
 Additional Ed25519 public keys (`name:base64`) appended after `trusted-public-keys`.
 
 In a project file, keys require a `nix-config` trust grant before they are added.
+
+## `gc-grace-days`
+
+- **Type:** `uint`
+- **Aliases:** `gc_grace_days`
+- **Default:** `7`
+- **Scope:** only from your own configuration, never from a project file
+- **Set with:** `JDIX_GC_GRACE_DAYS`
+
+Days to keep unrooted store prefixes since last use before routine automatic GC removes them.
+
+Global/operator only.
+
+## `gc-interval-hours`
+
+- **Type:** `uint`
+- **Aliases:** `gc_interval_hours`
+- **Default:** `24`
+- **Scope:** only from your own configuration, never from a project file
+- **Set with:** `JDIX_GC_INTERVAL_HOURS`
+
+Minimum hours between routine automatic GC checks.
+
+Global/operator only.
+
+## `max-free`
+
+- **Type:** `uint`
+- **Aliases:** `max_free`
+- **Default:** `0`
+- **Scope:** only from your own configuration, never from a project file
+- **Set with:** `JDIX_MAX_FREE`, nix.conf `max-free`
+
+Target free bytes when `min-free` triggers automatic GC (`0` frees up to `min-free`).
+
+Global/operator only. Inherited from `nix.conf` `max-free`.
+
+## `min-free`
+
+- **Type:** `uint`
+- **Aliases:** `min_free`
+- **Default:** `0`
+- **Scope:** only from your own configuration, never from a project file
+- **Set with:** `JDIX_MIN_FREE`, nix.conf `min-free`
+
+Minimum free bytes on the store filesystem before automatic GC evicts oldest unrooted prefixes (`0` disables).
+
+Global/operator only. Inherited from `nix.conf` `min-free`.
 
 ## `offline`
 

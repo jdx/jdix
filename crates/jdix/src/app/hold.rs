@@ -23,7 +23,7 @@ pub fn before_exec() {
     }
     if start(&held).is_err() {
         super::warn(
-            "could not keep the prefixes this program uses locked; `store gc` may remove them while it runs",
+            "could not keep the prefixes this program uses locked; garbage collection may remove them while it runs",
         );
     }
 }
@@ -100,5 +100,8 @@ fn hold(pid: rustix::process::Pid, prefixes: &[OsString]) -> std::io::Result<()>
     ) {
         std::thread::sleep(Duration::from_secs(1));
     }
+    // Refresh last-used timestamps on exit so a long-running shell or command
+    // still gets a full grace window before routine automatic GC reclaims it.
+    store::touch_prefixes(&prefixes);
     Ok(())
 }

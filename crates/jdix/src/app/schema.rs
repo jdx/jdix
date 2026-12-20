@@ -177,6 +177,11 @@ mod tests {
             "warn-dirty",
             "root",
             "cache-dir",
+            "auto-gc",
+            "gc-grace-days",
+            "gc-interval-hours",
+            "min-free",
+            "max-free",
         ] {
             assert!(props.contains_key(key), "missing property '{key}'");
         }

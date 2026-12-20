@@ -74,10 +74,19 @@ jdix run --offline .#app -- --version
 
 ## Garbage collection & live roots
 
-`jdix` tracks every active prefix, build result, and running shell/app with **shared leases and live roots**, so garbage collection never deletes objects in use by another terminal or background build:
+`jdix` tracks every active prefix, build result, and running shell/app with **shared leases and live roots**, so garbage collection never deletes objects in use by another terminal or background build.
+
+**Automatic garbage collection** is enabled by default across both standalone `jdix` and `mise`:
+
+- **Throttled & non-blocking:** Routine collection checks at most once every 24 hours (`gc-interval-hours`) and skips silently if another process is using the store. Low-space collection triggered when free space drops below `min-free` bypasses `gc-interval-hours`.
+- **Grace period (LRU):** Keeps unrooted outputs for 7 days since last use (`gc-grace-days`) so recently reused `jdix run`, `jdix x`, and `jdix dev` closures stay warm.
+- **Disk-space thresholds:** Honors `min-free` and `max-free` (from `config.toml` or `nix.conf`), evicting oldest unrooted outputs when free space drops below `min-free`.
+- **Opt-out:** Set `auto-gc = false` in `$XDG_CONFIG_HOME/jdix/config.toml` or export `JDIX_AUTO_GC=false`.
+
+You can also run collection manually at any time:
 
 ```sh
-# Reclaim unreferenced store objects past the grace period
+# Reclaim unreferenced store objects immediately
 jdix store gc
 
 # Preview what would be removed without deleting anything
@@ -87,4 +96,4 @@ jdix store gc --dry-run
 jdix store info .#default
 ```
 
-When used through `mise`, `mise prune` and `mise nix store gc` operate on the same shared store while preserving active tool installs, `[packages]` library groups, and live flake roots.
+When used through `mise`, automatic GC, `mise prune`, and `mise nix store gc` operate on the same shared store while preserving active tool installs, `[packages]` library groups, and live flake roots.

@@ -12,7 +12,7 @@ description: Configure jdix via config.toml, jdix.toml, jdix.local.toml, nix.con
 Settings resolve from lowest to highest precedence (later wins):
 
 1. Built-in defaults
-2. `nix.conf` (`substituters`, `extra-substituters`, `trusted-public-keys`, and `extra-trusted-public-keys`)
+2. `nix.conf` (`substituters`, `extra-substituters`, `trusted-public-keys`, `extra-trusted-public-keys`, `min-free`, and `max-free`)
 3. System XDG config: `$XDG_CONFIG_DIRS/jdix/config.toml` (default `/etc/xdg/jdix/config.toml`)
 4. User global config: `$XDG_CONFIG_HOME/jdix/config.toml` (default `~/.config/jdix/config.toml`)
 5. Project TOML files from farthest ancestor to the current directory, and within each directory:
@@ -42,9 +42,14 @@ connect-timeout = 10
 warn-dirty = true
 # system = "aarch64-linux"
 
-# Global-only paths ($XDG_CONFIG_HOME/jdix/config.toml only; refused in project files)
+# Global-only paths and automatic GC ($XDG_CONFIG_HOME/jdix/config.toml only; refused in project files)
 # root = "/Users/me/.jdix"
 # cache-dir = "/Users/me/.cache/jdix"
+# auto-gc = true
+# gc-grace-days = 7
+# gc-interval-hours = 24
+# min-free = 0
+# max-free = 0
 ```
 
 ### Settings reference
@@ -70,7 +75,7 @@ jdix config unset offline --local             # remove a setting from a file
 
 ## `nix.conf` compatibility
 
-The native `jdix` CLI inherits `substituters`, `extra-substituters`, `trusted-public-keys`, and `extra-trusted-public-keys` from `nix.conf` before overlaying TOML settings. The `nix` shim (`jdix nix ...` or a `nix` symlink) additionally reads `accept-flake-config`, `warn-dirty`, `system`, `connect-timeout`, and `bash-prompt*` from:
+The native `jdix` CLI inherits `substituters`, `extra-substituters`, `trusted-public-keys`, `extra-trusted-public-keys`, `min-free`, and `max-free` from `nix.conf` before overlaying TOML settings. The `nix` shim (`jdix nix ...` or a `nix` symlink) additionally reads `accept-flake-config`, `warn-dirty`, `system`, `connect-timeout`, and `bash-prompt*` from:
 
 1. `$NIX_CONF_DIR/nix.conf` (default `/etc/nix/nix.conf`)
 2. `$XDG_CONFIG_DIRS/nix/nix.conf` (default `/etc/xdg/nix/nix.conf`) and `$XDG_CONFIG_HOME/nix/nix.conf` (or `$NIX_USER_CONF_FILES`)
@@ -87,6 +92,11 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 |---|---|
 | `JDIX_ROOT` | Override the root directory for the private store and prefixes (useful when `$HOME` is long) |
 | `JDIX_CACHE_DIR` | Override the directory for downloaded sources and lock resolutions |
+| `JDIX_AUTO_GC` | Set to `false` or `0` to disable automatic garbage collection |
+| `JDIX_GC_GRACE_DAYS` | Days to keep unrooted store prefixes since last use before routine auto-GC (default `7`) |
+| `JDIX_GC_INTERVAL_HOURS` | Minimum hours between routine auto-GC checks (default `24`) |
+| `JDIX_MIN_FREE` | Minimum free bytes on the store filesystem before auto-GC evicts oldest unrooted prefixes (`0` disables) |
+| `JDIX_MAX_FREE` | Target free bytes when `min-free` triggers auto-GC (`0` frees up to `min-free`) |
 | `JDIX_OFFLINE` | Set to `1` or `true` to enforce offline mode across all commands |
 | `JDIX_SYSTEM` | Default Nix system triple to evaluate for |
 | `JDIX_CONNECT_TIMEOUT` | Connection timeout in seconds for binary cache and source fetches |
