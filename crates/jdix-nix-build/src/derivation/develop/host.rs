@@ -155,30 +155,13 @@ macro_rules! restore {
 const STARTUP: [&str; 3] = ["SHELLOPTS", "BASHOPTS", "POSIXLY_CORRECT"];
 const NOT_RESTORED: [&str; 2] = ["SHELLOPTS", "BASHOPTS"];
 
-/// Load stdenv's functions, run the hook, optionally record what it
-/// exported, set the layers above the shell again, then replace Bash with
-/// the command. `$1` is the launcher's directory and `$2` is `record` or
-/// empty. `BASH_ENV` is kept out of Bash's own environment, so its file is
-/// not sourced before the hook, and exported again here from the private
-/// `bash_env` file, never from an argument another process could list. Like `nix develop`, a hook may end the session, even
-/// with status 0, and an ordinary false command does not abort unless the
-/// hook opts in. The functions are not exported, so the command never sees
-/// them. The command's arguments are read from `argv` only after the hook,
-/// so they are never in the hook's shell variables. This keeps them out of
-/// the hook's way; it is not isolation from the hook, which is trusted
-/// code on the host.
-const HOOK_THEN_EXEC: &str = concat!(
-    r#"
-readonly mise_dev_dir="$1" mise_dev_record="$2"
-set --
-"#,
-    set_again!("bash_env"),
-    r#"
-builtin source "$mise_dev_dir/functions" || builtin exit 125
-"#,
-    hook_body!(),
-    restore!(),
-    r#"
+/// Read `argv` and `exclude_dirs`, resolve a bare command name on `PATH`
+/// (or Bash's default search path when `PATH` was absent from the
+/// environment) skipping excluded directories while leaving the child's
+/// `PATH` unchanged, then replace Bash with the command.
+macro_rules! lookup_and_exec {
+    () => {
+        r#"
 # `argv` starts with the number of arguments, so a read error or a file cut
 # short stops here rather than running a shorter command.
 mise_dev_argv=()
@@ -209,43 +192,41 @@ if builtin test "$mise_dev_excount" -gt 0; then
         *)
             mise_dev_found=
             mise_dev_noexec=
-            if builtin test -n "${PATH+x}"; then
-                mise_dev_rest=${PATH}:
-                while builtin test -n "$mise_dev_rest"; do
-                    mise_dev_entry=${mise_dev_rest%%:*}
-                    mise_dev_rest=${mise_dev_rest#*:}
-                    if builtin test -z "$mise_dev_entry"; then
-                        mise_dev_entry=.
-                    else
-                        while builtin test "$mise_dev_entry" != / && case "$mise_dev_entry" in */) builtin true;; *) builtin false;; esac; do
-                            mise_dev_entry=${mise_dev_entry%/}
-                        done
-                    fi
-                    mise_dev_skip=
-                    for mise_dev_ex in "${mise_dev_exclude[@]}"; do
-                        if builtin test "$mise_dev_entry" = "$mise_dev_ex" || builtin test "$mise_dev_entry" -ef "$mise_dev_ex"; then
-                            mise_dev_skip=1
-                            builtin break
-                        fi
+            mise_dev_rest=${PATH-}:
+            while builtin test -n "$mise_dev_rest"; do
+                mise_dev_entry=${mise_dev_rest%%:*}
+                mise_dev_rest=${mise_dev_rest#*:}
+                if builtin test -z "$mise_dev_entry"; then
+                    mise_dev_entry=.
+                else
+                    while builtin test "$mise_dev_entry" != / && case "$mise_dev_entry" in */) builtin true;; *) builtin false;; esac; do
+                        mise_dev_entry=${mise_dev_entry%/}
                     done
-                    if builtin test -n "$mise_dev_skip"; then
-                        builtin continue
-                    fi
-                    if builtin test "$mise_dev_entry" = /; then
-                        mise_dev_cand="/$mise_dev_cmd"
-                    else
-                        mise_dev_cand="$mise_dev_entry/$mise_dev_cmd"
-                    fi
-                    if builtin test -f "$mise_dev_cand"; then
-                        if builtin test -x "$mise_dev_cand"; then
-                            mise_dev_found=$mise_dev_cand
-                            builtin break
-                        elif builtin test -z "$mise_dev_noexec"; then
-                            mise_dev_noexec=$mise_dev_cand
-                        fi
+                fi
+                mise_dev_skip=
+                for mise_dev_ex in "${mise_dev_exclude[@]}"; do
+                    if builtin test "$mise_dev_entry" = "$mise_dev_ex" || builtin test "$mise_dev_entry" -ef "$mise_dev_ex"; then
+                        mise_dev_skip=1
+                        builtin break
                     fi
                 done
-            fi
+                if builtin test -n "$mise_dev_skip"; then
+                    builtin continue
+                fi
+                if builtin test "$mise_dev_entry" = /; then
+                    mise_dev_cand="/$mise_dev_cmd"
+                else
+                    mise_dev_cand="$mise_dev_entry/$mise_dev_cmd"
+                fi
+                if builtin test -f "$mise_dev_cand"; then
+                    if builtin test -x "$mise_dev_cand"; then
+                        mise_dev_found=$mise_dev_cand
+                        builtin break
+                    elif builtin test -z "$mise_dev_noexec"; then
+                        mise_dev_noexec=$mise_dev_cand
+                    fi
+                fi
+            done
             if builtin test -n "$mise_dev_found"; then
                 mise_dev_argv[0]=$mise_dev_found
             elif builtin test -n "$mise_dev_noexec"; then
@@ -260,6 +241,48 @@ fi
 builtin unset mise_dev_arg mise_dev_count mise_dev_opts mise_dev_exclude mise_dev_excount mise_dev_ex mise_dev_cmd mise_dev_found mise_dev_noexec mise_dev_rest mise_dev_entry mise_dev_skip mise_dev_cand
 builtin exec -- "${mise_dev_argv[@]}"
 "#
+    };
+}
+
+/// Load stdenv's functions, run the hook, optionally record what it
+/// exported, set the layers above the shell again, then replace Bash with
+/// the command. `$1` is the launcher's directory and `$2` is `record` or
+/// empty. `BASH_ENV` is kept out of Bash's own environment, so its file is
+/// not sourced before the hook, and exported again here from the private
+/// `bash_env` file, never from an argument another process could list. Like `nix develop`, a hook may end the session, even
+/// with status 0, and an ordinary false command does not abort unless the
+/// hook opts in. The functions are not exported, so the command never sees
+/// them. The command's arguments are read from `argv` only after the hook,
+/// so they are never in the hook's shell variables. This keeps them out of
+/// the hook's way; it is not isolation from the hook, which is trusted
+/// code on the host.
+const HOOK_THEN_EXEC: &str = concat!(
+    r#"
+readonly mise_dev_dir="$1" mise_dev_record="$2"
+set --
+"#,
+    set_again!("bash_env"),
+    r#"
+builtin source "$mise_dev_dir/functions" || builtin exit 125
+"#,
+    hook_body!(),
+    restore!(),
+    lookup_and_exec!(),
+);
+
+/// Restore `BASH_ENV` and `POSIXLY_CORRECT`, look up a bare command in the
+/// session's working directory skipping `exclude_dirs`, and replace Bash
+/// with it. Used when no hook is configured so the lookup runs after the
+/// caller's working directory is applied and honors Bash's default search
+/// path when `PATH` is absent.
+const LOOKUP_THEN_EXEC: &str = concat!(
+    r#"
+readonly mise_dev_dir="$1"
+set --
+"#,
+    set_again!("bash_env"),
+    restore!(),
+    lookup_and_exec!(),
 );
 
 /// The start of an interactive Bash rcfile's own part, after the functions.
@@ -306,9 +329,12 @@ pub enum DevShellProgram<'a> {
     /// command. Without a hook it is started directly, without Bash.
     Command(&'a [OsString]),
     /// Like [Self::Command], but skips `exclude_dirs` when looking up a bare
-    /// command name (one without `/`) on `PATH`. The child's `PATH`
-    /// environment variable is left unchanged. With a hook, the lookup runs
-    /// after the hook and [DevShellLaunch::above] have updated `PATH`.
+    /// command name (one without `/`) on `PATH` in the session's working
+    /// directory. The child's `PATH` environment variable is left unchanged.
+    /// With a hook, the lookup runs after the hook and [DevShellLaunch::above]
+    /// have updated `PATH`; without a hook, a bare command with non-empty
+    /// `exclude_dirs` still uses [DevShellLaunch::bash] so the lookup runs
+    /// after the caller's working directory is applied.
     CommandExcluding {
         argv: &'a [OsString],
         exclude_dirs: &'a [PathBuf],
@@ -441,13 +467,17 @@ impl DevShellLaunch<'_> {
         // so a refused launch leaves the directory empty for a retry.
         let mut env = self.env.clone();
         let mut files: Vec<(&str, Vec<u8>)> = Vec::new();
-        if !matches!(
-            (&program, self.hook),
-            (
-                DevShellProgram::Command(_) | DevShellProgram::CommandExcluding { .. },
-                None
-            )
-        ) {
+        let needs_bash = match (&program, self.hook) {
+            (DevShellProgram::Bash, _) | (_, Some(_)) => true,
+            (DevShellProgram::CommandExcluding { argv, exclude_dirs }, None) => {
+                !exclude_dirs.is_empty()
+                    && argv
+                        .first()
+                        .is_some_and(|p| !p.is_empty() && !p.as_bytes().contains(&b'/'))
+            }
+            (DevShellProgram::Command(_), None) => false,
+        };
+        if needs_bash {
             let mut restore = Vec::new();
             for name in STARTUP {
                 if let Some(value) = env.remove(OsStr::new(name))
@@ -464,11 +494,13 @@ impl DevShellLaunch<'_> {
             }
             restore.push(0);
             files.push(("restore", restore));
-            // A captured function replaces an inherited one of the same
-            // name, but Bash would keep the inherited one's export, and so
-            // pass the captured code to every command.
-            for name in self.function_names {
-                env.remove(OsStr::new(&format!("BASH_FUNC_{name}%%")));
+            if self.hook.is_some() || matches!(program, DevShellProgram::Bash) {
+                // A captured function replaces an inherited one of the same
+                // name, but Bash would keep the inherited one's export, and so
+                // pass the captured code to every command.
+                for name in self.function_names {
+                    env.remove(OsStr::new(&format!("BASH_FUNC_{name}%%")));
+                }
             }
         }
         let mut command = match (&program, self.hook) {
@@ -486,22 +518,27 @@ impl DevShellLaunch<'_> {
                     .split_first()
                     .filter(|(program, _)| !program.is_empty())
                     .ok_or_else(|| BuildError::Invalid("expected a development command".into()))?;
-                validate_exclude_dirs(exclude_dirs)?;
-                let resolved = if exclude_dirs.is_empty() || program.as_bytes().contains(&b'/') {
-                    None
+                let excluded = exclude_dirs_file(exclude_dirs)?;
+                if !needs_bash {
+                    let mut command = Command::new(program);
+                    command.args(args);
+                    command
                 } else {
-                    Some(resolve_on_path(
-                        program,
-                        self.env.get(OsStr::new("PATH")),
-                        exclude_dirs,
-                    )?)
-                };
-                let mut command = match resolved {
-                    Some(path) => Command::new(path),
-                    None => Command::new(program),
-                };
-                command.args(args);
-                command
+                    files.push(("argv", argv_file(argv)?));
+                    files.push(("exclude_dirs", excluded));
+                    files.push(("bash_env", bash_env_file(&mut env)));
+                    let mut command = Command::new(self.bash);
+                    command
+                        .args([
+                            "--noprofile",
+                            "--norc",
+                            "-c",
+                            LOOKUP_THEN_EXEC,
+                            "mise-develop",
+                        ])
+                        .arg(runtime);
+                    command
+                }
             }
             (
                 DevShellProgram::Command(argv) | DevShellProgram::CommandExcluding { argv, .. },
@@ -514,15 +551,7 @@ impl DevShellLaunch<'_> {
                 if argv.first().is_none_or(|program| program.is_empty()) {
                     return Err(BuildError::Invalid("expected a development command".into()));
                 }
-                let mut args = argv.len().to_string().into_bytes();
-                args.push(0);
-                for arg in *argv {
-                    if arg.as_bytes().contains(&0) {
-                        return Err(BuildError::Invalid(format!("{arg:?} contains NUL")));
-                    }
-                    args.extend_from_slice(arg.as_bytes());
-                    args.push(0);
-                }
+                let args = argv_file(argv)?;
                 let excluded = exclude_dirs_file(exclude_dirs)?;
                 files.push(("hook", hook.as_bytes().to_vec()));
                 files.push(("above", self.above_file()?));
@@ -530,14 +559,7 @@ impl DevShellLaunch<'_> {
                 files.push(("argv", args));
                 files.push(("exclude_dirs", excluded));
                 let record = if self.record { "record" } else { "" };
-                let mut bash_env = Vec::new();
-                if let Some(value) = env.remove(OsStr::new("BASH_ENV")) {
-                    bash_env.extend_from_slice(b"BASH_ENV=");
-                    bash_env.extend_from_slice(value.as_bytes());
-                    bash_env.push(0);
-                }
-                bash_env.push(0);
-                files.push(("bash_env", bash_env));
+                files.push(("bash_env", bash_env_file(&mut env)));
                 let mut command = Command::new(self.bash);
                 command
                     .args([
@@ -795,6 +817,30 @@ fn validate_exclude_dirs(exclude_dirs: &[PathBuf]) -> Result<(), BuildError> {
     Ok(())
 }
 
+fn argv_file(argv: &[OsString]) -> Result<Vec<u8>, BuildError> {
+    let mut args = argv.len().to_string().into_bytes();
+    args.push(0);
+    for arg in argv {
+        if arg.as_bytes().contains(&0) {
+            return Err(BuildError::Invalid(format!("{arg:?} contains NUL")));
+        }
+        args.extend_from_slice(arg.as_bytes());
+        args.push(0);
+    }
+    Ok(args)
+}
+
+fn bash_env_file(env: &mut BTreeMap<OsString, OsString>) -> Vec<u8> {
+    let mut bash_env = Vec::new();
+    if let Some(value) = env.remove(OsStr::new("BASH_ENV")) {
+        bash_env.extend_from_slice(b"BASH_ENV=");
+        bash_env.extend_from_slice(value.as_bytes());
+        bash_env.push(0);
+    }
+    bash_env.push(0);
+    bash_env
+}
+
 /// Serialize excluded PATH directories as `<count>\0<dir1>\0...`, with
 /// trailing slashes stripped (preserving `/`).
 fn exclude_dirs_file(exclude_dirs: &[PathBuf]) -> Result<Vec<u8>, BuildError> {
@@ -807,61 +853,6 @@ fn exclude_dirs_file(exclude_dirs: &[PathBuf]) -> Result<Vec<u8>, BuildError> {
         out.push(0);
     }
     Ok(out)
-}
-
-/// Resolve a bare command name on `path_env`, skipping any directory that
-/// matches `exclude_dirs` by normalized path or filesystem identity (`dev`,
-/// `ino`). Mirrors the post-hook Bash lookup in `HOOK_THEN_EXEC`.
-fn resolve_on_path(
-    program: &OsStr,
-    path_env: Option<&OsString>,
-    exclude_dirs: &[PathBuf],
-) -> Result<PathBuf, BuildError> {
-    use std::os::unix::fs::MetadataExt;
-    let excluded: Vec<_> = exclude_dirs
-        .iter()
-        .map(|dir| {
-            let norm = strip_trailing_slashes(dir.as_os_str().as_bytes());
-            let id = fs::metadata(dir).ok().map(|m| (m.dev(), m.ino()));
-            (norm, id)
-        })
-        .collect();
-    let mut noexec: Option<PathBuf> = None;
-    if let Some(path_env) = path_env {
-        for raw in path_env.as_bytes().split(|&b| b == b':') {
-            let norm = if raw.is_empty() {
-                b".".as_slice()
-            } else {
-                strip_trailing_slashes(raw)
-            };
-            let dir_path = Path::new(OsStr::from_bytes(norm));
-            let dir_id = fs::metadata(dir_path).ok().map(|m| (m.dev(), m.ino()));
-            let is_excluded = excluded
-                .iter()
-                .any(|(ex_norm, ex_id)| norm == *ex_norm || (dir_id.is_some() && dir_id == *ex_id));
-            if is_excluded {
-                continue;
-            }
-            let cand = dir_path.join(program);
-            if let Ok(meta) = fs::metadata(&cand)
-                && meta.is_file()
-            {
-                if rustix::fs::access(&cand, rustix::fs::Access::EXEC_OK).is_ok() {
-                    return Ok(cand);
-                }
-                if noexec.is_none() {
-                    noexec = Some(cand);
-                }
-            }
-        }
-    }
-    if let Some(cand) = noexec {
-        return Ok(cand);
-    }
-    Err(BuildError::Io(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("{}: command not found", program.to_string_lossy()),
-    )))
 }
 
 /// The launcher writes and reads its files by path, and Bash opens them by
@@ -2391,16 +2382,109 @@ set -- replaced
             String::from_utf8(output.stdout).unwrap(),
             format!("real|a|{path}")
         );
+
+        // Without a hook, relative PATH entries and relative exclude_dirs are
+        // evaluated in the session's `current_dir`, not the launcher process's cwd.
+        fresh(&fixture);
+        let session = root.join("session");
+        write_script(&session.join("rel-shims"), "mytool", "rel-shims");
+        write_script(&session.join("rel-real"), "mytool", "rel-real");
+        fixture
+            .env
+            .insert("PATH".into(), "rel-shims:rel-real:/usr/bin:/bin".into());
+        let rel_exclude = vec![PathBuf::from("rel-shims")];
+        let output = launch(&fixture, None, false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &rel_exclude,
+            })
+            .unwrap()
+            .current_dir(&session)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "rel-real|a|rel-shims:rel-real:/usr/bin:/bin"
+        );
+
+        // Without a hook, a command with `/` still runs directly without writing runtime files.
+        fresh(&fixture);
+        let direct = vec![real.join("mytool").into_os_string(), OsString::from("dir")];
+        let output = launch(&fixture, None, false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &direct,
+                exclude_dirs: &exclude,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .starts_with("real|dir|")
+        );
         assert_eq!(fixture.runtime.read_dir().unwrap().count(), 0);
 
-        // Without a hook, missing command when only in excluded dir returns NotFound.
+        // Without a hook, missing command when only in excluded dir exits 127.
+        fresh(&fixture);
         fixture.env.insert("PATH".into(), shims.into_os_string());
-        let err = launch(&fixture, None, false)
+        let output = launch(&fixture, None, false)
             .command(DevShellProgram::CommandExcluding {
                 argv: &args,
                 exclude_dirs: &exclude,
             })
-            .unwrap_err();
-        assert!(matches!(err, BuildError::Io(e) if e.kind() == io::ErrorKind::NotFound));
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127), "{output:?}");
+    }
+
+    #[test]
+    fn missing_path_uses_default_search_path_without_exporting_path() {
+        let mut fixture = fixture();
+        fixture.env.remove(OsStr::new("PATH"));
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shims = root.join("shims");
+        fs::create_dir_all(&shims).unwrap();
+        let exclude = vec![shims];
+        // `env`, not a shell: `/bin/sh` supplies its own non-exported `PATH`.
+        let args = argv(&["env"]);
+
+        // Both with and without a hook, absent PATH still finds `env` on the
+        // system default search path while leaving `PATH` unset in the child.
+        for hook in [None, Some(":")] {
+            fresh(&fixture);
+            let output = launch(&fixture, hook, false)
+                .command(DevShellProgram::CommandExcluding {
+                    argv: &args,
+                    exclude_dirs: &exclude,
+                })
+                .unwrap()
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{hook:?}: {output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert!(lines.contains(&"KEEP=same"), "{hook:?}: {lines:?}");
+            assert!(
+                !lines.iter().any(|line| line.starts_with("PATH=")),
+                "{hook:?}: {lines:?}"
+            );
+        }
+
+        // Excluding the system bin dirs makes `env` not found (exit 127).
+        fresh(&fixture);
+        let exclude_sys = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+        let output = launch(&fixture, None, false)
+            .command(DevShellProgram::CommandExcluding {
+                argv: &args,
+                exclude_dirs: &exclude_sys,
+            })
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127), "{output:?}");
     }
 }
