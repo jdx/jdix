@@ -56,7 +56,7 @@ Because `jdix` shares its core libraries with `mise`, you get three seamless wor
 |---|---|---|---|---|
 | **Nix** | C++ | LGPL-2.1 | Required | Upstream reference implementation & NixOS |
 | **Lix** | C++ (Nix fork) | LGPL-2.1 | Required | Community fork focused on Nix correctness & UX |
-| **Tvix / Snix** | Rust | MIT / Apache-2.0 | Custom stores / daemons | Modular Nix evaluator & build infrastructure |
+| **Tvix / Snix** | Rust | GPL-3.0 (protocol definitions MIT) | Custom stores / daemons | Modular Nix evaluator & build infrastructure |
 | **jdix** | Clean-room Rust | MIT | Rootless default; opt-in single-user `/nix/store` | Practical Nix replacement for developer workflows & `mise` |
 
 ## What jdix is *not*
