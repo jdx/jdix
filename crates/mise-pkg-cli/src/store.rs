@@ -1,6 +1,6 @@
+use crate::prompt;
 use mise_pkg_store::system::{self, Action, Plan, Status, Sudo};
 use std::error::Error;
-use std::io::{self, BufRead, IsTerminal, Write};
 use usage_rs::{Args, Run, Subcommands};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -120,14 +120,17 @@ fn apply(action: Action, dry_run: bool, yes: bool) -> Result<()> {
         return Ok(());
     }
     if !yes {
-        if !io::stdin().is_terminal() {
-            return Err("no terminal to confirm on. Pass --yes to run the plan".into());
+        if !prompt::interactive() {
+            let verb = match action {
+                Action::Setup => "setup",
+                Action::Teardown => "teardown",
+            };
+            return Err(format!(
+                "nothing was changed: confirming needs a terminal on stdin and stderr, outside CI. To run the plan, run: mise-pkg store system {verb} --yes"
+            )
+            .into());
         }
-        print!("Run the remaining steps as root? [y/N] ");
-        io::stdout().flush()?;
-        let mut answer = String::new();
-        io::stdin().lock().read_line(&mut answer)?;
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+        if !prompt::ask("Run the remaining steps as root?")? {
             return Err("cancelled. Nothing was changed".into());
         }
     }

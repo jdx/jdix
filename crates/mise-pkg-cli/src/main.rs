@@ -1,5 +1,7 @@
 mod catalog;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod prompt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod store;
 
 use mise_pkg_index::{
