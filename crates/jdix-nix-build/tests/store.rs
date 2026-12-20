@@ -581,3 +581,141 @@ fn builds_and_stages_symlink_root_outputs_in_bubblewrap() {
         );
     }
 }
+
+#[test]
+fn discards_stray_builder_entries_in_store_without_promoting_them() {
+    if jdix_nix_build::check_sandbox().is_err() {
+        return;
+    }
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let helper_c = root.join("helper.c");
+    fs::write(
+        &helper_c,
+        r#"
+        #include <fcntl.h>
+        #include <string.h>
+        #include <sys/stat.h>
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            if (argc != 3) return 1;
+            if (mkdir("/nix/store/.links", 0755) != 0) return 2;
+            if (mkdir("/nix/store/.links/sub", 0755) != 0) return 3;
+            int fd = open("/nix/store/.links/sub/item", O_WRONLY | O_CREAT | O_TRUNC, 0444);
+            if (fd < 0 || write(fd, "stray\n", 6) != 6 || close(fd) != 0) return 4;
+            if (chmod("/nix/store/.links/sub", 0555) != 0) return 5;
+            if (chmod("/nix/store/.links", 0555) != 0) return 6;
+            fd = open("/nix/store/stray-file", O_WRONLY | O_CREAT | O_TRUNC, 0444);
+            if (fd < 0 || write(fd, "tmp\n", 4) != 4 || close(fd) != 0) return 7;
+            if (symlink("/etc/passwd", "/nix/store/stray-link") != 0) return 8;
+            if (!strcmp(argv[1], "ok")) {
+                fd = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (fd < 0 || write(fd, "ok\n", 3) != 3 || close(fd) != 0) return 9;
+                return 0;
+            }
+            if (!strcmp(argv[1], "link-to-stray")) {
+                return symlink("/nix/store/.links", argv[2]) != 0;
+            }
+            return 10;
+        }
+        "#,
+    )
+    .unwrap();
+    let tool_dir = root.join("objects").join(&BUSYBOX[11..]);
+    fs::create_dir_all(tool_dir.join("bin")).unwrap();
+    let helper_bin = tool_dir.join("bin/helper");
+    let status = std::process::Command::new("cc")
+        .args(["-static", "-O2"])
+        .arg(&helper_c)
+        .arg("-o")
+        .arg(&helper_bin)
+        .status();
+    if !status.is_ok_and(|s| s.success()) {
+        return;
+    }
+    fs::set_permissions(&helper_bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let inputs = StoreInputs {
+        objects: vec![object(BUSYBOX, tool_dir, &[])],
+        bindings: BTreeMap::from([(
+            Input::Output {
+                drv: BUSYBOX_DRV.into(),
+                output: "out".into(),
+            },
+            BUSYBOX.into(),
+        )]),
+        sandbox_paths: BTreeMap::new(),
+        cores: None,
+    };
+
+    const STRAY_DRV: &str = "cccccccccccccccccccccccccccccccc-stray.drv";
+    const STRAY_OUT: &str = "/nix/store/dddddddddddddddddddddddddddddddd-stray";
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let helper = format!("{BUSYBOX}/bin/helper");
+    let make_job = |mode: &str| {
+        json!({
+            "version": 4,
+            "derivations": {
+                STRAY_DRV: {
+                    "version": 4,
+                    "name": "stray",
+                    "system": system,
+                    "builder": helper,
+                    "args": [mode, STRAY_OUT],
+                    "env": {
+                        "builder": helper,
+                        "name": "stray",
+                        "system": system,
+                        "outputs": "out",
+                        "out": STRAY_OUT,
+                    },
+                    "inputs": {
+                        "srcs": [],
+                        "drvs": { BUSYBOX_DRV: { "outputs": ["out"], "dynamicOutputs": {} } }
+                    },
+                    "outputs": { "out": { "path": &STRAY_OUT[11..] } }
+                }
+            }
+        })
+    };
+
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let outputs = BuildGraph::from_json(
+        &serde_json::to_vec(&make_job("ok")).unwrap(),
+        STRAY_DRV,
+        &builds,
+        &inputs,
+    )
+    .unwrap()
+    .execute_trusted(&mut BuildCache::default())
+    .unwrap();
+    let out = &outputs["out"];
+    assert_eq!(fs::read_to_string(&out.object.path).unwrap(), "ok\n");
+    let build_dir = out.object.path.parent().unwrap();
+    for stray in [".links", "stray-file", "stray-link", "store"] {
+        assert!(
+            !build_dir.join(stray).exists(),
+            "{stray} leaked into build dir"
+        );
+    }
+    assert_eq!(out.runtime_closure.len(), 1);
+    assert_eq!(out.runtime_closure[0].store_path, STRAY_OUT);
+
+    // An output linking to a stray entry in /nix/store still fails closed.
+    let bad_builds = root.join("bad-builds");
+    fs::create_dir(&bad_builds).unwrap();
+    let err = BuildGraph::from_json(
+        &serde_json::to_vec(&make_job("link-to-stray")).unwrap(),
+        STRAY_DRV,
+        &bad_builds,
+        &inputs,
+    )
+    .unwrap()
+    .execute_trusted(&mut BuildCache::default())
+    .unwrap_err();
+    assert!(matches!(err, BuildError::Output(_)), "{err:?}");
+}
