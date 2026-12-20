@@ -818,7 +818,8 @@ fn a_fresh_closure_is_reused_without_a_full_hash() {
 }
 
 // One plan's installs pass what earlier ones returned, which is reused
-// without a check. An object that has gone missing is installed again.
+// without a check if it was verified against the same signed NAR and is
+// present when the install starts. Otherwise it is checked, or installed.
 #[test]
 fn objects_the_caller_verified_are_not_checked_again() {
     let temp = tempfile::tempdir().unwrap();
@@ -826,11 +827,14 @@ fn objects_the_caller_verified_are_not_checked_again() {
     let (dep, root) = closure();
     let fetch = fetch_closure(&dep, &root);
     let installed = dep.client.install_verbatim(DEP, &store, &fetch).unwrap();
-    let verified: HashSet<String> = installed
-        .iter()
-        .map(|entry| entry.object.store_path.clone())
-        .collect();
-    let install = |verified: &HashSet<String>| {
+    let mut verified = VerifiedObjects::default();
+    verified.extend(&installed);
+    // The same path verified against another signed NAR vouches for nothing.
+    let mut other = installed.clone();
+    other[0].object.nar_hash = nix_hash(&[0; 32]);
+    let mut elsewhere = VerifiedObjects::default();
+    elsewhere.extend(&other);
+    let install = |verified: &VerifiedObjects| {
         root.client
             .install_verbatim_many_checked_after(&[ROOT], &store, verified, &fetch, |_| {
                 Ok::<_, Error>(())
@@ -845,8 +849,11 @@ fn objects_the_caller_verified_are_not_checked_again() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
     nar::normalize_mtime(&file).unwrap();
     install(&verified).unwrap();
-    let error = install(&HashSet::new()).unwrap_err();
-    assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
+    for checked in [&VerifiedObjects::default(), &elsewhere] {
+        let error = install(checked).unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
+    }
+    // Absent when the install starts, so it is installed and checked anew.
     make_writable(&object, 0).unwrap();
     fs::remove_dir_all(&object).unwrap();
     install(&verified).unwrap();

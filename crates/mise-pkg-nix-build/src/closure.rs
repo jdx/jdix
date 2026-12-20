@@ -6,11 +6,13 @@ use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInpu
 use BuildError::{Invalid, Unsupported};
 use execute::Realization;
 use mise_pkg_nix_eval::verified::FlakeClosure;
-use mise_pkg_store::{Client, InstalledSource, derivation::FixedHash, source::LargeSource};
+use mise_pkg_store::{
+    Client, InstalledSource, VerifiedObjects, derivation::FixedHash, source::LargeSource,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
 use std::path::Path;
 
@@ -316,7 +318,7 @@ impl ClosurePlan {
             store,
             transport: Transport::new(fetch),
             objects: BTreeMap::new(),
-            verified: HashSet::new(),
+            verified: VerifiedObjects::default(),
         };
 
         // Parents come first, so every consumer has added the outputs it
@@ -1089,7 +1091,7 @@ struct Cache<'a, F> {
     objects: BTreeMap<String, LocalObject>,
     /// What this plan's installs returned. A later root reuses these
     /// without checking them again, so shared objects are checked once.
-    verified: HashSet<String>,
+    verified: VerifiedObjects,
 }
 
 impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
@@ -1207,11 +1209,7 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
             |key| self.transport.get(key),
             |objects| check_imports(&self.imported_outputs, objects),
         )?;
-        self.verified.extend(
-            installed
-                .iter()
-                .map(|entry| entry.object.store_path.clone()),
-        );
+        self.verified.extend(&installed);
         for entry in installed {
             let object = local_object(entry);
             self.objects.insert(object.store_path.clone(), object);

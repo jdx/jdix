@@ -52,6 +52,30 @@ pub struct Installed {
     pub path: PathBuf,
 }
 
+/// Objects that verbatim installs into one store verified, each with the
+/// signed NAR size and hash it matched. See
+/// [Client::install_verbatim_many_checked_after].
+#[derive(Debug, Default, Clone)]
+pub struct VerifiedObjects(HashMap<String, (u64, String)>);
+
+impl VerifiedObjects {
+    /// Add what a verbatim install into the store returned.
+    pub fn extend(&mut self, installed: &[Installed]) {
+        self.0.extend(installed.iter().map(|entry| {
+            let object = &entry.object;
+            let signed = (object.nar_size, object.nar_hash.clone());
+            (object.store_path.clone(), signed)
+        }));
+    }
+
+    /// Whether `object` was verified against the same signed NAR.
+    fn vouches_for(&self, object: &Object) -> bool {
+        self.0
+            .get(&object.store_path)
+            .is_some_and(|(size, hash)| *size == object.nar_size && *hash == object.nar_hash)
+    }
+}
+
 /// An immutable local source verified against its recursive Nix store path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledSource {
@@ -296,19 +320,21 @@ impl Client {
         fetch: impl FnMut(&str) -> io::Result<R>,
         validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
     ) -> Result<Vec<Installed>, E> {
-        self.install_verbatim_many_checked_after(roots, store, &HashSet::new(), fetch, validate)
+        let verified = VerifiedObjects::default();
+        self.install_verbatim_many_checked_after(roots, store, &verified, fetch, validate)
     }
 
     /// Like [Self::install_verbatim_many_checked], reusing each object in
-    /// `verified` that is still present without checking it again. Pass only
-    /// store paths that an install into the same `store` returned moments
-    /// before, as the installs of one plan do root by root, so that the
-    /// objects their closures share are checked once.
+    /// `verified` that is present when this install starts, and was verified
+    /// against the NAR this selection signs, without checking it again. Fill
+    /// `verified` only from installs into the same `store` moments before,
+    /// as the installs of one plan do root by root, so that the objects
+    /// their closures share are checked once.
     pub fn install_verbatim_many_checked_after<R: Read, E: From<Error>>(
         &self,
         roots: &[&str],
         store: &Path,
-        verified: &HashSet<String>,
+        verified: &VerifiedObjects,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
         validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
     ) -> Result<Vec<Installed>, E> {
@@ -339,7 +365,7 @@ impl Client {
                 roots,
                 store,
                 &mut caches,
-                (verbatim, &HashSet::new()),
+                (verbatim, &VerifiedObjects::default()),
                 |_| Ok(()),
                 check,
             )?,
@@ -375,7 +401,7 @@ impl Client {
             &[root],
             store,
             caches,
-            (true, &HashSet::new()),
+            (true, &VerifiedObjects::default()),
             validate,
             |_| Ok(()),
         )
@@ -388,7 +414,7 @@ impl Client {
         roots: &[&str],
         store: &Path,
         caches: &mut [CacheSource<'_, R>],
-        (verbatim, trusted): (bool, &HashSet<String>),
+        (verbatim, trusted): (bool, &VerifiedObjects),
         validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
         mut check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
     ) -> Result<Option<Vec<Installed>>, E> {
@@ -463,14 +489,22 @@ impl Client {
             .iter()
             .map(|record| (record.object.store_path.as_str(), record))
             .collect();
-        // An object this install's caller verified before is not checked
-        // again, unless it was missing then and so may have been published
-        // since by a writer this install has not checked.
+        // An object this install's caller verified against the same signed
+        // NAR is not checked again if it is present now, before any fetch.
+        // That is checked here: a store without a registry reports nothing
+        // missing. One absent now may be published by a writer this install
+        // has not checked, so it is checked in turn.
         let known: HashSet<&str> = if verbatim {
             objects
                 .iter()
-                .map(|record| record.object.store_path.as_str())
-                .filter(|path| trusted.contains(*path) && !missing.contains(&path[PREFIX.len()..]))
+                .map(|record| &record.object)
+                .filter(|object| {
+                    let name = &object.store_path[PREFIX.len()..];
+                    trusted.vouches_for(object)
+                        && !missing.contains(name)
+                        && store.join(name).symlink_metadata().is_ok()
+                })
+                .map(|object| object.store_path.as_str())
                 .collect()
         } else {
             HashSet::new()
