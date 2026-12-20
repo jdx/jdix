@@ -198,12 +198,23 @@ struct Recipe {
 /// A bound source or input-derivation output that expands `mirror://` URLs.
 #[derive(Clone)]
 struct MirrorList {
-    /// The declared input (`Input::Source` or `Input::Output`).
-    input: Input,
+    source: MirrorSource,
     /// Its store base name.
     name: String,
     format: ListFormat,
 }
+
+#[derive(Clone)]
+enum MirrorSource {
+    /// A declared input (`Input::Source` or `Input::Output`) bound in the pool.
+    Input(Input),
+    /// Static text extracted from a pure nixpkgs `writeText` input derivation.
+    Inline(Vec<u8>),
+}
+
+/// Inline mirrors list contents keyed by the declared input, with its expected
+/// store base name.
+pub(crate) type InlineMirrors = BTreeMap<Input, (String, Vec<u8>)>;
 
 #[derive(Clone, Copy)]
 enum ListFormat {
@@ -317,13 +328,14 @@ fn planned_fixed(
     declared: &str,
     input_outputs: &BTreeMap<Input, String>,
 ) -> Result<Fixed, BuildError> {
-    let fixed = Fixed::parse(drv, json, input_outputs).map_err(|e| match e {
-        BuildError::Json(source) => BuildError::DerivationJson {
-            drv: drv.to_owned(),
-            source,
-        },
-        e => e,
-    })?;
+    let fixed =
+        Fixed::parse(drv, json, input_outputs, &InlineMirrors::new()).map_err(|e| match e {
+            BuildError::Json(source) => BuildError::DerivationJson {
+                drv: drv.to_owned(),
+                source,
+            },
+            e => e,
+        })?;
     // The authenticated derivation's pin must produce the path the planner
     // requested from the cache and binds to dependent builds.
     let pinned = fixed.store_path();
@@ -345,10 +357,11 @@ impl Download {
     /// Declared input and base name of the mirrors list its `mirror://` URLs
     /// need, if any.
     pub(crate) fn mirrors(&self) -> Option<(&Input, &str)> {
-        self.recipe
-            .mirrors
-            .as_ref()
-            .map(|list| (&list.input, list.name.as_str()))
+        let list = self.recipe.mirrors.as_ref()?;
+        match &list.source {
+            MirrorSource::Input(input) => Some((input, list.name.as_str())),
+            MirrorSource::Inline(_) => None,
+        }
     }
 
     /// Declared `src` input and store base name of a `fetchCargoVendor`
@@ -472,6 +485,7 @@ impl Fixed {
         drv: &str,
         text: &str,
         input_outputs: &BTreeMap<Input, String>,
+        inline_mirrors: &InlineMirrors,
     ) -> Result<Self, BuildError> {
         check_name(drv)?;
         let json: Json = serde_json::from_str(text)?;
@@ -528,7 +542,7 @@ impl Fixed {
         let recipe = match &json.structured_attrs {
             Some(Attrs(attrs)) => {
                 if attrs.contains_key("urls") {
-                    recipe(attrs, method, hash, &inputs, input_outputs)
+                    recipe(attrs, method, hash, &inputs, input_outputs, inline_mirrors)
                 } else if is_fetchgit_builder(&json, attrs, &inputs) {
                     fetchgit_recipe(&json, attrs, method, hash)
                 } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
@@ -543,9 +557,20 @@ impl Fixed {
                     .flatten()
                     .map(Ok);
                 module
-                    .or_else(|| zig_mirrors(&json, method, hash, &inputs))
+                    .or_else(|| {
+                        zig_mirrors(&json, method, hash, &inputs, input_outputs, inline_mirrors)
+                    })
                     .or_else(|| pypi_download(&json, method, &inputs))
-                    .or_else(|| unstructured_fetchurl(&json, method, hash, &inputs, input_outputs))
+                    .or_else(|| {
+                        unstructured_fetchurl(
+                            &json,
+                            method,
+                            hash,
+                            &inputs,
+                            input_outputs,
+                            inline_mirrors,
+                        )
+                    })
                     .or_else(|| inline_shell_file(&json, method, &inputs))
                     .unwrap_or_else(|| {
                         Err("unsupported fetcher without structured fetchurl attributes".into())
@@ -567,7 +592,10 @@ impl Fixed {
     pub(super) fn required_input(&self) -> Option<(&Input, &str)> {
         let recipe = self.recipe.as_ref().ok()?;
         if let Some(list) = recipe.mirrors.as_ref() {
-            return Some((&list.input, list.name.as_str()));
+            if let MirrorSource::Input(input) = &list.source {
+                return Some((input, list.name.as_str()));
+            }
+            return None;
         }
         if let Kind::CargoVendorStaging(staging) = &recipe.kind {
             return Some((&staging.src_input, staging.src_name.as_str()));
@@ -612,18 +640,21 @@ impl Fixed {
         }
         let list = match &recipe.mirrors {
             None => None,
-            Some(list) => {
-                let expected = format!("{STORE}{}", list.name);
-                let object = inputs
-                    .bindings
-                    .get(&list.input)
-                    .filter(|path| path.as_str() == expected)
-                    .and_then(|path| inputs.objects.iter().find(|o| &o.store_path == path));
-                match object.map(|object| read_list(&object.path)) {
-                    Some(Ok(text)) => Some(text),
-                    _ => return false,
+            Some(list) => match &list.source {
+                MirrorSource::Inline(text) => Some(text.clone()),
+                MirrorSource::Input(input) => {
+                    let expected = format!("{STORE}{}", list.name);
+                    let object = inputs
+                        .bindings
+                        .get(input)
+                        .filter(|path| path.as_str() == expected)
+                        .and_then(|path| inputs.objects.iter().find(|o| &o.store_path == path));
+                    match object.map(|object| read_list(&object.path)) {
+                        Some(Ok(text)) => Some(text),
+                        _ => return false,
+                    }
                 }
-            }
+            },
         };
         recipe.has_url(&self.drv, list.as_deref()).unwrap_or(false)
     }
@@ -764,7 +795,10 @@ impl Fixed {
             ));
         }
         let mirrors = match &recipe.mirrors {
-            Some(list) => mirror_list(pool, list)?,
+            Some(list) => match &list.source {
+                MirrorSource::Inline(text) => parse_mirrors(text, list)?,
+                MirrorSource::Input(_) => mirror_list(pool, list)?,
+            },
             None => BTreeMap::new(),
         };
         let mut urls = recipe.urls(&self.drv, &mirrors)?;
@@ -1331,6 +1365,133 @@ fn is_fetchzip(script: &str) -> bool {
         })
 }
 
+/// Exact `buildCommand` written by nixpkgs' `writeTextFile` (`writeText`),
+/// with `printf` (current nixpkgs) or `echo -n` (older nixpkgs).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const WRITE_TEXT_BUILD_COMMANDS: &[&str] = &[
+    "target=$out$destination\nmkdir -p \"$(dirname \"$target\")\"\n\nif [ -e \"$textPath\" ]; then\n  mv \"$textPath\" \"$target\"\nelse\n  printf \"%s\" \"$text\" > \"$target\"\nfi\n\nif [ -n \"$executable\" ]; then\n  chmod +x \"$target\"\nfi\n\neval \"$checkPhase\"\n",
+    "target=$out$destination\nmkdir -p \"$(dirname \"$target\")\"\n\nif [ -e \"$textPath\" ]; then\n  mv \"$textPath\" \"$target\"\nelse\n  echo -n \"$text\" > \"$target\"\nfi\n\nif [ -n \"$executable\" ]; then\n  chmod +x \"$target\"\nfi\n\neval \"$checkPhase\"\n",
+];
+
+/// Extract the static file contents of a pure nixpkgs `writeText` derivation
+/// (`writeTextFile` with empty `destination`, non-executable, empty `checkPhase`)
+/// without running a builder. Only used to read candidate mirror URLs for a
+/// hash-pinned fixed-output derivation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn write_text_mirrors(drv: &Value, output: &str) -> Option<Vec<u8>> {
+    if output != "out" {
+        return None;
+    }
+    let obj = drv.as_object()?;
+    if obj.get("version").and_then(Value::as_u64) != Some(4) {
+        return None;
+    }
+    let outputs = obj.get("outputs").and_then(Value::as_object)?;
+    if outputs.len() != 1 || !outputs.contains_key("out") {
+        return None;
+    }
+    let builder = obj.get("builder").and_then(Value::as_str)?;
+    let shell = builder.strip_prefix(STORE).and_then(|rest| {
+        rest.strip_suffix("/bin/bash")
+            .or_else(|| rest.strip_suffix("/bin/sh"))
+    })?;
+    if check_name(shell).is_err() {
+        return None;
+    }
+    let args = obj.get("args").and_then(Value::as_array)?;
+    let (wrapper, script) = match args.as_slice() {
+        [flag, script] if flag.as_str() == Some("-e") => {
+            (None, script.as_str()?.strip_prefix(STORE)?)
+        }
+        [flag, wrapper, script] if flag.as_str() == Some("-e") => {
+            let wrapper = wrapper.as_str()?.strip_prefix(STORE)?;
+            if !wrapper.ends_with("-source-stdenv.sh") || check_name(wrapper).is_err() {
+                return None;
+            }
+            (Some(wrapper), script.as_str()?.strip_prefix(STORE)?)
+        }
+        _ => return None,
+    };
+    if !script.ends_with("-default-builder.sh") || check_name(script).is_err() {
+        return None;
+    }
+    let srcs = obj
+        .get("inputs")
+        .and_then(|inputs| inputs.get("srcs"))
+        .and_then(Value::as_array)?;
+    let has_src = |name: &str| srcs.iter().any(|src| src.as_str() == Some(name));
+    if !has_src(script) || wrapper.is_some_and(|w| !has_src(w)) {
+        return None;
+    }
+    let attrs = match obj.get("structuredAttrs") {
+        Some(Value::Object(attrs)) => attrs,
+        Some(Value::Null) | None => obj.get("env").and_then(Value::as_object)?,
+        Some(_) => return None,
+    };
+    let build_command = attrs.get("buildCommand").and_then(Value::as_str)?;
+    if !WRITE_TEXT_BUILD_COMMANDS.contains(&build_command) {
+        return None;
+    }
+    let is_empty_str = |key: &str| match attrs.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    };
+    let is_false = |key: &str| match attrs.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    };
+    if !is_empty_str("destination")
+        || !is_false("executable")
+        || !is_empty_str("checkPhase")
+        || !is_empty_str("textPath")
+        || !is_empty_str("buildCommandPath")
+    {
+        return None;
+    }
+    let text = attrs.get("text").and_then(Value::as_str)?;
+    if text.len() as u64 > MAX_MIRRORS {
+        return None;
+    }
+    Some(text.as_bytes().to_vec())
+}
+
+/// Resolve a mirrors list path to a declared `Input::Source` or `Input::Output`,
+/// using pre-extracted inline text when provided.
+fn resolve_mirror_list(
+    list_path: &str,
+    format: ListFormat,
+    inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
+    inline_mirrors: &InlineMirrors,
+) -> Option<MirrorList> {
+    let name = list_path
+        .strip_prefix(STORE)
+        .filter(|name| check_name(name).is_ok())?;
+    let source = Input::Source(name.to_owned());
+    let input = if inputs.contains(&source) {
+        source
+    } else {
+        inputs
+            .iter()
+            .find(|input| {
+                matches!(input, Input::Output { .. })
+                    && input_outputs.get(*input).map(String::as_str) == Some(name)
+            })
+            .cloned()?
+    };
+    let source = match inline_mirrors.get(&input) {
+        Some((expected, bytes)) if expected == name => MirrorSource::Inline(bytes.clone()),
+        _ => MirrorSource::Input(input),
+    };
+    Some(MirrorList {
+        source,
+        name: name.to_owned(),
+        format,
+    })
+}
+
 /// Recognize nixpkgs' `fetchurl` and `fetchzip` from their structured
 /// attributes. Anything that could change what is downloaded is unsupported.
 fn recipe(
@@ -1339,6 +1500,7 @@ fn recipe(
     hash: Hash,
     inputs: &BTreeSet<Input>,
     input_outputs: &BTreeMap<Input, String>,
+    inline_mirrors: &InlineMirrors,
 ) -> Result<Recipe, String> {
     let flag = |key: &str| match attrs.get(key) {
         None | Some(Value::Null) => Ok(false),
@@ -1425,28 +1587,10 @@ fn recipe(
             }
             None
         } else {
-            let name = list
-                .strip_prefix(STORE)
-                .filter(|name| check_name(name).is_ok())
-                .ok_or_else(|| format!("mirror:// URLs need {attr_name} among the inputs"))?;
-            let source = Input::Source(name.to_owned());
-            let input = if inputs.contains(&source) {
-                source
-            } else {
-                inputs
-                    .iter()
-                    .find(|input| {
-                        matches!(input, Input::Output { .. })
-                            && input_outputs.get(*input).map(String::as_str) == Some(name)
-                    })
-                    .cloned()
-                    .ok_or_else(|| format!("mirror:// URLs need {attr_name} among the inputs"))?
-            };
-            Some(MirrorList {
-                input,
-                name: name.to_owned(),
-                format,
-            })
+            Some(
+                resolve_mirror_list(list, format, inputs, input_outputs, inline_mirrors)
+                    .ok_or_else(|| format!("mirror:// URLs need {attr_name} among the inputs"))?,
+            )
         }
     } else {
         None
@@ -1668,6 +1812,7 @@ fn unstructured_fetchurl(
     hash: Hash,
     inputs: &BTreeSet<Input>,
     input_outputs: &BTreeMap<Input, String>,
+    inline_mirrors: &InlineMirrors,
 ) -> Option<Result<Recipe, String>> {
     stdenv_script(json, "-builder.sh", inputs)?;
     let env = &json.env;
@@ -1707,29 +1852,47 @@ fn unstructured_fetchurl(
                 attrs.insert(key.into(), Value::from(value.as_str()));
             }
         }
-        recipe(&attrs, method, hash, inputs, input_outputs)
+        recipe(&attrs, method, hash, inputs, input_outputs, inline_mirrors)
     })())
 }
 
-/// The reviewed `fetch_builder.sh` of silversquirl/zig-flake, by its store
-/// base name, which fixes its contents.
-const ZIG_FETCH_SCRIPTS: &[&str] = &["b1j0yslwwprn0lcgln9ccf4xmbw97g4g-fetch_builder.sh"];
+/// The reviewed `fetch_builder.sh` scripts that download `<mirror>/<filename><urlQuery>`
+/// from a line-per-mirror `mirrorFile`, by their store base names, which fix
+/// their contents:
+/// - silversquirl/zig-flake `fetch_builder.sh`
+/// - Cloudef/zig2nix `src/zig/fetch_builder.sh`
+const ZIG_MIRROR_FETCH_SCRIPTS: &[&str] = &[
+    "b1j0yslwwprn0lcgln9ccf4xmbw97g4g-fetch_builder.sh",
+    "09pncg31a52zh34vb6kl13yjpbf5n1f9-fetch_builder.sh",
+];
 
-/// Recognize zig-flake's Zig download. Its script tries
-/// `<mirror>/<filename><urlQuery>` for each line of a mirrors list, after
-/// checking a minisign signature that the pinned hash makes redundant. It
-/// first downloads a newer list from `mirrorUrl`. Natively, only the bound
-/// `mirrorFile` is read, so no request depends on a live list.
+/// The reviewed `src/zls/fetch_builder.sh` of Cloudef/zig2nix, by its store
+/// base name, which fixes its contents. It downloads directly from
+/// `https://builds.zigtools.org/<filename><urlQuery>` without a `mirrorFile`.
+const ZLS_FETCH_SCRIPTS: &[&str] = &["0x5m23rzagc9px28ks917lyzpxilam4y-fetch_builder.sh"];
+
+/// Recognize zig-flake and zig2nix Zig/ZLS downloads. Their scripts try
+/// `<mirror>/<filename><urlQuery>` for each line of a mirrors list (or
+/// `https://builds.zigtools.org/<filename><urlQuery>` for ZLS), after
+/// checking a minisign signature that the pinned hash makes redundant.
+/// zig-flake also downloads a newer list from `mirrorUrl`; natively, only the
+/// bound `mirrorFile` is read, so no request depends on a live list.
 fn zig_mirrors(
     json: &Json,
     method: Method,
     hash: Hash,
     inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
+    inline_mirrors: &InlineMirrors,
 ) -> Option<Result<Recipe, String>> {
     let script = stdenv_script(json, "-fetch_builder.sh", inputs)?;
-    if !ZIG_FETCH_SCRIPTS.contains(&script) {
+    let is_zls = if ZIG_MIRROR_FETCH_SCRIPTS.contains(&script) {
+        false
+    } else if ZLS_FETCH_SCRIPTS.contains(&script) {
+        true
+    } else {
         return None;
-    }
+    };
     let env = &json.env;
     Some((|| {
         if method != Method::Flat || !matches!(hash, Hash::Sha256(_)) {
@@ -1751,18 +1914,29 @@ fn zig_mirrors(
         if !(query.is_empty() || plain_query) {
             return Err("unsupported zig-flake urlQuery".into());
         }
-        let name = env
+        if is_zls {
+            return Ok(Recipe {
+                urls: vec![format!("https://builds.zigtools.org/{filename}{query}")],
+                mirrors: None,
+                kind: Kind::File { executable: false },
+                fallback: false,
+            });
+        }
+        let list_path = env
             .get("mirrorFile")
-            .and_then(|list| list.strip_prefix(STORE))
-            .filter(|name| inputs.contains(&Input::Source((*name).to_owned())))
-            .ok_or("zig-flake needs mirrorFile among the sources")?;
+            .map(String::as_str)
+            .ok_or("zig-flake needs mirrorFile among the inputs")?;
+        let mirrors = resolve_mirror_list(
+            list_path,
+            ListFormat::Lines,
+            inputs,
+            input_outputs,
+            inline_mirrors,
+        )
+        .ok_or("zig-flake needs mirrorFile among the inputs")?;
         Ok(Recipe {
             urls: vec![format!("mirror://{LINES_SITE}/{filename}{query}")],
-            mirrors: Some(MirrorList {
-                input: Input::Source(name.to_owned()),
-                name: name.to_owned(),
-                format: ListFormat::Lines,
-            }),
+            mirrors: Some(mirrors),
             kind: Kind::File { executable: false },
             fallback: false,
         })

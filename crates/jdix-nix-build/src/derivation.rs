@@ -24,7 +24,8 @@ mod structured;
 pub(crate) use fixed::downloadable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fixed::{
-    Download, FixedSource, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash,
+    Download, FixedSource, InlineMirrors, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash,
+    write_text_mirrors,
 };
 pub use fixed::{Fetcher, PublicGoProxy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

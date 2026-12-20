@@ -103,7 +103,13 @@ fn output<'a>(drv: &'a ClosureDerivation, name: &str, key: &str) -> Result<&'a s
     let matches = if declared.get("hash").is_some() {
         key == "out"
             && drv.outputs.len() == 1
-            && Fixed::parse(name, &serde_json::to_string(&drv.json)?, &BTreeMap::new())?.out == path
+            && Fixed::parse(
+                name,
+                &serde_json::to_string(&drv.json)?,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )?
+            .out == path
     } else {
         declared["path"].as_str() == Some(path)
     };
