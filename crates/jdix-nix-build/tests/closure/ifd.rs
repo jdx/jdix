@@ -484,3 +484,522 @@ fn replay_uses_the_first_receipt_that_still_verifies() {
         .unwrap_err();
     assert!(error.to_string().contains("signature"), "{error}");
 }
+
+#[test]
+fn a_build_cannot_choose_another_realization_of_an_import() {
+    use super::{
+        BOOT, BUILDER, BUSYBOX, SRC_TEXT, SRC_URL, STDENV, Upstream, base, node_nar_hash, populate,
+        src,
+    };
+    use jdix_nix_build::{BuildError, ClosureOptions, ClosurePlan, dev_shell_inputs};
+    use std::collections::BTreeMap;
+
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }: let
+        system = "SYSTEM";
+        boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+        shell = "${boot}/bin/sh";
+        stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+        generated = derivation { name = "generated"; inherit system; builder = "/never"; };
+      in {
+        packages.SYSTEM.default = derivation {
+          name = import generated;
+          src = generated;
+          inherit system stdenv;
+          builder = shell;
+        };
+        devShells.SYSTEM.default = derivation {
+          name = "nix-shell";
+          src = generated;
+          imported = import generated;
+          inherit system stdenv;
+          builder = shell;
+        };
+      };
+    }"#
+    .replace("SYSTEM", &system);
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("flake.nix"), flake).unwrap();
+    let root = LocalFlake::snapshot(tmp.path(), |_| true).unwrap();
+    let sources = root.fetch::<io::Empty>(|_| panic!("no inputs")).unwrap();
+    let producer = producer(&root, &sources, &system);
+    let generated_out = producer.outputs()["out"].clone();
+    let evaluated_node = || Node::File(br#""answer""#.to_vec(), false);
+    let evaluated_hash = node_nar_hash(&evaluated_node());
+
+    let mut cache = FakeCache::new();
+    cache.add(&generated_out, evaluated_node(), &[]);
+    let eval_dirs = Dirs::new();
+    let client = cache.client();
+    let eval_tuple = (eval_dirs.store.as_path(), eval_dirs.builds.as_path());
+
+    let mut imports =
+        DerivationImports::realize(&client, eval_tuple, |key| cache.fetch(key), no_upstream);
+    let resolved = root
+        .resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut imports)
+        .unwrap();
+    assert!(
+        resolved
+            .closure
+            .derivations
+            .contains_key(&producer.drv_path)
+    );
+    assert_eq!(
+        resolved.closure.imported_outputs,
+        BTreeMap::from([(generated_out.clone(), evaluated_hash.clone())])
+    );
+    let receipts = imports.into_receipts();
+    let mut replay = DerivationImports::replay(&client, eval_tuple, &receipts);
+    let replayed = root
+        .resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut replay)
+        .unwrap();
+    assert_eq!(replayed.closure, resolved.closure);
+
+    let mut shell_imports =
+        DerivationImports::realize(&client, eval_tuple, |key| cache.fetch(key), no_upstream);
+    let shell_resolved = root
+        .resolve_with_derivation_imports(
+            &sources,
+            &system,
+            Installable::DevShell(None),
+            &mut shell_imports,
+        )
+        .unwrap();
+    drop(shell_imports);
+    assert_eq!(
+        shell_resolved.closure.imported_outputs,
+        BTreeMap::from([(generated_out.clone(), evaluated_hash.clone())])
+    );
+
+    let env = &resolved.closure.derivations[&resolved.closure.drv_path].json["env"];
+    let boot = env["builder"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("/bin/sh")
+        .unwrap()
+        .to_owned();
+    let stdenv = env["stdenv"].as_str().unwrap().to_owned();
+    let consumer_out = resolved.closure.outputs()["out"].clone();
+    let add_env = |target: &mut FakeCache| {
+        target.add(
+            &boot,
+            Node::Dir(vec![(
+                "bin",
+                Node::Dir(vec![("sh", Node::File(b"sh".to_vec(), true))]),
+            )]),
+            &[],
+        );
+        target.add(
+            &stdenv,
+            Node::Dir(vec![("setup", Node::File(b"".to_vec(), false))]),
+            &[&boot],
+        );
+    };
+    add_env(&mut cache);
+
+    // Matching NAR bytes in the cache let a local build plan, a dev shell and
+    // a cached substitution reuse the imported output.
+    let plan_dirs = Dirs::new();
+    let planned = root
+        .plan(
+            &resolved.closure,
+            None,
+            &client,
+            plan_dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    assert_eq!(planned.builds(), [resolved.closure.drv_path.as_str()]);
+    assert!(
+        planned
+            .cached()
+            .iter()
+            .any(|c| c.store_path == generated_out)
+    );
+
+    let shell_dirs = Dirs::new();
+    let staged = dev_shell_inputs(
+        &shell_resolved.closure,
+        &client,
+        &shell_dirs.store,
+        &BTreeMap::new(),
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert!(staged.iter().any(|o| o.store_path == generated_out));
+    ClosurePlan::for_dev_shell(
+        &shell_resolved.closure,
+        &client,
+        shell_dirs.build_dirs(),
+        ClosureOptions::new(),
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+
+    cache.add(
+        &consumer_out,
+        Node::File(format!("built from {generated_out}").into_bytes(), false),
+        &[&generated_out],
+    );
+    let sub_dirs = Dirs::new();
+    let (report, sub_receipt) = ClosurePlan::substitute_recorded(
+        &resolved.closure,
+        "out",
+        &client,
+        &sub_dirs.store,
+        &sub_dirs.prefix,
+        &sub_dirs.prefix,
+        |key| cache.fetch(key),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.objects.len(), 2);
+    let replay_prefix = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let replay_path = replay_prefix.path().canonicalize().unwrap();
+    let mut sub_receipt = sub_receipt;
+    sub_receipt
+        .replay(
+            &resolved.closure,
+            "out",
+            &client,
+            &sub_dirs.store,
+            &replay_path,
+            &replay_path,
+        )
+        .unwrap();
+
+    let exec_dirs = Dirs::new();
+    let cached_plan = root
+        .plan(
+            &resolved.closure,
+            None,
+            &client,
+            exec_dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    let exec_report = cached_plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            no_upstream,
+            &exec_dirs.prefix,
+            &exec_dirs.prefix,
+        )
+        .unwrap();
+    assert_eq!(exec_report.relocation.objects.len(), 2);
+
+    // A binary cache serving different bytes at the same input-addressed path
+    // fails closed across build planning, substitution, offline receipt replay
+    // and development shell staging before installing archives.
+    let mut different = FakeCache::new();
+    add_env(&mut different);
+    different.add(
+        &generated_out,
+        Node::File(br#""different""#.to_vec(), false),
+        &[],
+    );
+    let bad_dirs = Dirs::new();
+    let err = root
+        .plan(
+            &resolved.closure,
+            None,
+            &different.client(),
+            bad_dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| different.fetch(key),
+        )
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, BuildError::Invalid(msg) if msg.contains(&generated_out)),
+        "{err}"
+    );
+    assert!(!bad_dirs.store.join(base(&generated_out)).exists());
+
+    let bad_shell_dirs = Dirs::new();
+    let err = dev_shell_inputs(
+        &shell_resolved.closure,
+        &different.client(),
+        &bad_shell_dirs.store,
+        &BTreeMap::new(),
+        |key| different.fetch(key),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, BuildError::Invalid(msg) if msg.contains(&generated_out)),
+        "{err}"
+    );
+    assert!(matches!(
+        ClosurePlan::for_dev_shell(
+            &shell_resolved.closure,
+            &different.client(),
+            bad_shell_dirs.build_dirs(),
+            ClosureOptions::new(),
+            |key| different.fetch(key),
+        ),
+        Err(BuildError::Invalid(msg)) if msg.contains(&generated_out)
+    ));
+
+    different.add(
+        &consumer_out,
+        Node::File(format!("built from {generated_out}").into_bytes(), false),
+        &[&generated_out],
+    );
+    let bad_sub = Dirs::new();
+    let err = ClosurePlan::substitute(
+        &resolved.closure,
+        "out",
+        &different.client(),
+        &bad_sub.store,
+        &bad_sub.prefix,
+        &bad_sub.prefix,
+        |key| different.fetch(key),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, BuildError::Invalid(msg) if msg.contains(&generated_out)),
+        "{err}"
+    );
+    assert!(!bad_sub.store.join(base(&generated_out)).exists());
+
+    // Replaying an authenticated receipt under a closure that bound a
+    // different evaluated digest for that path also fails closed.
+    let mut mismatched_closure = resolved.closure.clone();
+    mismatched_closure.imported_outputs.insert(
+        generated_out.clone(),
+        node_nar_hash(&Node::File(br#""other""#.to_vec(), false)),
+    );
+    let replay_mismatch = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let replay_mismatch_path = replay_mismatch.path().canonicalize().unwrap();
+    assert!(matches!(
+        sub_receipt.replay(
+            &mismatched_closure,
+            "out",
+            &client,
+            &sub_dirs.store,
+            &replay_mismatch_path,
+            &replay_mismatch_path,
+        ),
+        Err(BuildError::Invalid(msg)) if msg.contains(&generated_out)
+    ));
+
+    // Malformed digests in FlakeClosure.imported_outputs fail closed up front.
+    let mut malformed = resolved.closure.clone();
+    malformed
+        .imported_outputs
+        .insert(generated_out.clone(), "sha256:not-a-valid-nix32".into());
+    let malformed_dirs = Dirs::new();
+    assert!(matches!(
+        ClosurePlan::new(
+            &malformed,
+            None,
+            &client,
+            malformed_dirs.build_dirs(),
+            ClosureOptions::new(),
+            |key| cache.fetch(key),
+        ),
+        Err(BuildError::Invalid(_))
+    ));
+
+    // BuildGraph execution checks non-substituted realizations against
+    // imported_outputs too, failing closed on any digest mismatch.
+    let mut fetch_shell = super::closure();
+    let mut fetch_cache = FakeCache::new();
+    populate(
+        &mut fetch_cache,
+        b"sh",
+        &[BUSYBOX, BUILDER, BOOT, STDENV, super::TOOL],
+    );
+    let src_hash = node_nar_hash(&Node::File(SRC_TEXT.to_vec(), false));
+    fetch_shell
+        .imported_outputs
+        .insert(src().to_owned(), src_hash);
+    let ok_fetch_dirs = Dirs::new();
+    let ok_fetch_plan = ClosurePlan::for_dev_shell(
+        &fetch_shell,
+        &fetch_cache.client(),
+        ok_fetch_dirs.build_dirs(),
+        ClosureOptions::new(),
+        |key| fetch_cache.fetch(key),
+    )
+    .unwrap();
+    let upstream = Upstream::new(SRC_URL, SRC_TEXT);
+    let realized = ok_fetch_plan
+        .execute_dev_shell_trusted(&mut BuildCache::default(), |url| upstream.get(url))
+        .unwrap();
+    assert!(realized.objects.iter().any(|o| o.store_path == src()));
+
+    fetch_shell.imported_outputs.insert(
+        src().to_owned(),
+        node_nar_hash(&Node::File(b"other-evaluated-bytes".to_vec(), false)),
+    );
+    let bad_fetch_dirs = Dirs::new();
+    let bad_fetch_plan = ClosurePlan::for_dev_shell(
+        &fetch_shell,
+        &fetch_cache.client(),
+        bad_fetch_dirs.build_dirs(),
+        ClosureOptions::new(),
+        |key| fetch_cache.fetch(key),
+    )
+    .unwrap();
+    let upstream = Upstream::new(SRC_URL, SRC_TEXT);
+    let err = bad_fetch_plan
+        .execute_dev_shell_trusted(&mut BuildCache::default(), |url| upstream.get(url))
+        .unwrap_err();
+    assert!(
+        matches!(&err, BuildError::Invalid(msg) if msg.contains(src())),
+        "{err}"
+    );
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_local_build_reuses_an_imported_output_and_rejects_a_different_realization() {
+    use super::node_nar_hash;
+    use jdix_nix_build::BuildError;
+
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }: let
+        system = "SYSTEM";
+        boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+        shell = "${boot}/bin/sh";
+        stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+        generated = derivation {
+          name = "generated";
+          inherit system stdenv;
+          builder = shell;
+          args = [ "-ec" ''echo '"answer"' > "$out"'' ];
+        };
+      in {
+        packages.SYSTEM.default = derivation {
+          name = import generated;
+          src = generated;
+          inherit system stdenv;
+          builder = shell;
+          args = [ "-ec" ''read -r line < "$src"; echo "$line" > "$out"'' ];
+        };
+      };
+    }"#
+    .replace("SYSTEM", &system);
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("flake.nix"), flake).unwrap();
+    let snapshot = LocalFlake::snapshot(tmp.path(), |_| true).unwrap();
+    let sources = snapshot
+        .fetch::<io::Empty>(|_| panic!("no inputs"))
+        .unwrap();
+    let producer = producer(&snapshot, &sources, &system);
+    let generated_out = producer.outputs()["out"].clone();
+    let env = &producer.derivations[&producer.drv_path].json["env"];
+    let boot = env["builder"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("/bin/sh")
+        .unwrap();
+    let mut cache = FakeCache::new();
+    cache.add(
+        boot,
+        Node::Dir(vec![(
+            "bin",
+            Node::Dir(vec![("sh", Node::File(shell, true))]),
+        )]),
+        &[],
+    );
+    cache.add(
+        env["stdenv"].as_str().unwrap(),
+        Node::Dir(vec![("setup", Node::File(b"exit 1".to_vec(), false))]),
+        &[boot],
+    );
+    let client = cache.client();
+
+    let eval_dirs = Dirs::new();
+    let mut imports = DerivationImports::realize(
+        &client,
+        (&eval_dirs.store, &eval_dirs.builds),
+        |key| cache.fetch(key),
+        no_upstream,
+    );
+    let resolved = snapshot
+        .resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut imports)
+        .unwrap();
+    assert!(
+        resolved
+            .closure
+            .imported_outputs
+            .contains_key(&generated_out)
+    );
+
+    // Matching local build realization succeeds end-to-end and replays offline.
+    let build_dirs = Dirs::new();
+    let recorded = snapshot
+        .plan_recorded(
+            &resolved.closure,
+            "out",
+            &client,
+            build_dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    let (report, receipt) = recorded
+        .execute_trusted(&build_dirs.prefix, &build_dirs.prefix)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&report.relocation.objects[0].path).unwrap(),
+        "\"answer\"\n"
+    );
+    let replay_prefix = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let replay_path = replay_prefix.path().canonicalize().unwrap();
+    receipt
+        .replay(
+            &snapshot,
+            (&resolved.closure, "out"),
+            &client,
+            build_dirs.build_dirs(),
+            PlanOptions::new(),
+            (&replay_path, &replay_path),
+        )
+        .unwrap();
+
+    // If evaluation read different bytes than the local builder produces,
+    // BuildGraph fails closed before running the consumer's builder.
+    let mut mismatched = resolved.closure.clone();
+    mismatched.imported_outputs.insert(
+        generated_out.clone(),
+        node_nar_hash(&Node::File(b"\"other\"\n".to_vec(), false)),
+    );
+    let mismatch_dirs = Dirs::new();
+    let bad_plan = snapshot
+        .plan_recorded(
+            &mismatched,
+            "out",
+            &client,
+            mismatch_dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    let err = bad_plan
+        .execute_trusted(&mismatch_dirs.prefix, &mismatch_dirs.prefix)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, BuildError::Invalid(msg) if msg.contains(&generated_out)),
+        "{err}"
+    );
+    // Only the producer's build directory was created; the consumer never ran.
+    assert_eq!(mismatch_dirs.builds.read_dir().unwrap().count(), 1);
+}

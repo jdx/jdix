@@ -9,9 +9,9 @@ const NON_UTF8: Error = Error::Unsupported("non-UTF-8 split capture");
 
 impl<'a> Eval<'a> {
     pub(super) fn split(&mut self, pattern: Id, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let Head::String(pattern) = self.force(pattern, depth)? else {
-            return Err(Error::Type("string pattern for split"));
-        };
+        let pattern = self
+            .force(pattern, depth)?
+            .plain_string("string pattern for split")?;
         self.charge(pattern.len())?;
         // A literal delimiter, or one ASCII byte or bracket set with an
         // optional `+`, optionally in one capture group, needs no search
@@ -23,6 +23,9 @@ impl<'a> Eval<'a> {
             None => Some(self.regex(&pattern, true)?),
         };
         let input = self.force(arg, depth)?;
+        if matches!(input, Head::ByteString(..)) {
+            return Err(Error::Unsupported("non-UTF-8 string"));
+        }
         let (Head::String(super::Plain { text, .. }) | Head::ContextString(text, _)) = &input
         else {
             return Err(Error::Type("string argument to split"));

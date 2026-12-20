@@ -491,6 +491,7 @@ impl Session {
     pub fn realise(
         &self,
         flake: &Flake,
+        inputs: &FetchedSources,
         resolved: &ResolvedInstallable,
         purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
@@ -605,7 +606,7 @@ impl Session {
             return Ok(Realised { path });
         }
         drop(runtime);
-        let report = self.build_locally(flake, resolved, name, fetches, &prefix)?;
+        let report = self.build_locally(flake, inputs, resolved, name, fetches, &prefix)?;
         let path = match purpose {
             Purpose::Run(app) => app.path(&report, &prefix)?,
             Purpose::Build(_) => selected(&report, &logical)?,
@@ -629,6 +630,7 @@ impl Session {
     fn build_locally(
         &self,
         flake: &Flake,
+        inputs: &FetchedSources,
         resolved: &ResolvedInstallable,
         name: &str,
         fetches: &LockedFetches<'_, Send>,
@@ -678,7 +680,9 @@ impl Session {
                 name,
                 &self.client.borrow(),
                 jdix_nix_build::BuildDirs::new(&store, &builds),
-                jdix_nix_build::PlanOptions::new().with_fetches(fetches),
+                jdix_nix_build::PlanOptions::new()
+                    .with_inputs(inputs)
+                    .with_fetches(fetches),
             )?;
             Ok(Some(package))
         });
@@ -714,7 +718,9 @@ impl Session {
             name,
             &self.client.borrow(),
             jdix_nix_build::BuildDirs::new(&store, &builds),
-            jdix_nix_build::PlanOptions::new().with_fetches(fetches),
+            jdix_nix_build::PlanOptions::new()
+                .with_inputs(inputs)
+                .with_fetches(fetches),
             |key: &str| {
                 if key == missing {
                     return Err(io::ErrorKind::NotFound.into());
@@ -724,9 +730,8 @@ impl Session {
         )?;
         task.finish();
         announce(&*self.report, recorded.plan());
-        let http = self.http.clone();
-        let (package, receipt) =
-            recorded.realize_trusted_with_downloads(|url: &str| http.get(url))?;
+        let mut send = self.sender();
+        let (package, receipt) = recorded.realize_trusted_with_requests(|request| send(request))?;
         let report = relocate(package)?;
         let pin = receipt.publish(&receipt_path)?;
         runtime.publish(&Local {

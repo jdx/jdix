@@ -1,6 +1,8 @@
 mod encode;
 #[cfg(feature = "verified-sources")]
 mod manifest;
+pub(crate) mod to_chars;
+pub(in crate::eval) use encode::encode_object;
 #[cfg(feature = "verified-sources")]
 pub(super) use manifest::Manifest;
 
@@ -14,9 +16,9 @@ use std::rc::Rc;
 
 impl<'a> Eval<'a> {
     pub(super) fn decode_json(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let Head::String(text) = self.force(arg, depth)? else {
-            return Err(Error::Type("string argument to fromJSON"));
-        };
+        let text = self
+            .force(arg, depth)?
+            .plain_string("string argument to fromJSON")?;
         self.charge(text.len())?;
         #[cfg(feature = "verified-sources")]
         if let Some(value) = self.manifest.lookup(&text) {

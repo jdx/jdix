@@ -1207,3 +1207,43 @@ fn store_relocation_preserves_allowlisted_climbing_symlinks() {
         "{error}"
     );
 }
+
+#[test]
+fn store_relocation_and_restore_handle_symlink_root_objects() {
+    const WRAPPER: &str = "/nix/store/0000000000000000000000000000000d-wrapper";
+    let source = tempfile::tempdir().unwrap();
+    let mut trees = sources(source.path());
+    let wrapper = source.path().join("wrapper");
+    symlink(format!("{TOOL}/bin/run"), &wrapper).unwrap();
+    trees.push((object(WRAPPER), wrapper));
+
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    let name = |path: &str| path.strip_prefix("/nix/store/").unwrap().to_owned();
+    let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
+    assert_eq!(
+        fs::read_link(&report.objects[2].path).unwrap(),
+        Path::new(&format!("{}/bin/run", local(TOOL)))
+    );
+
+    // Built outputs whose root is a symlink (with suffix and whole-object).
+    for (suffix, built_name) in [("/bin/run", "built-sub"), ("", "built-whole")] {
+        let built = dir.join(built_name);
+        symlink(format!("{}{suffix}", local(TOOL)), &built).unwrap();
+        let target = source.path().join(built_name);
+        let restored = restore_store(&built, &target, dir, &[&name(TOOL)]).unwrap();
+        assert_eq!(
+            restored,
+            Restored {
+                files_changed: 0,
+                links_changed: 1,
+                macho_files_signed: 0,
+            }
+        );
+        assert_eq!(
+            fs::read_link(&target).unwrap(),
+            Path::new(&format!("{TOOL}{suffix}"))
+        );
+    }
+}

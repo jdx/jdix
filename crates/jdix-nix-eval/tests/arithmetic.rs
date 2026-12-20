@@ -300,11 +300,18 @@ fn bitwise_builtins_are_curried_two_complement_integer_operations() {
 
 #[test]
 fn builtin_add_preserves_negative_zero_while_infix_add_starts_at_positive_zero() {
-    // A negative literal uses unary subtraction. JSON preserves the sign.
+    // Unary minus subtracts from positive zero, while multiplication,
+    // division, subtraction of +0.0, and builtins.add preserve -0.0 in JSON.
     let source = r#"let z = builtins.fromJSON "-0.0"; in
         builtins.toJSON (builtins.add z z) == "-0.0"
         && builtins.toJSON (__add z z) == "-0.0"
         && builtins.toJSON (builtins.add z 0) == "0.0"
-        && builtins.toJSON (z + z) == "0.0""#;
+        && builtins.toJSON (z + z) == "0.0"
+        && builtins.toJSON (-0.0) == "0.0"
+        && builtins.toJSON (-z) == "0.0"
+        && builtins.toJSON (0 * (-1.25)) == "-0.0"
+        && builtins.toJSON (z * 1.0) == "-0.0"
+        && builtins.toJSON (0.0 / (-2.0)) == "-0.0"
+        && builtins.toJSON (z - 0.0) == "-0.0""#;
     assert_eq!(evaluate(source), Ok(Value::Bool(true)));
 }

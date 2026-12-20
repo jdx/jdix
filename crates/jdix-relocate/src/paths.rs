@@ -109,6 +109,17 @@ pub(crate) fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)
 }
 
+fn is_store_object_name(name: &str) -> bool {
+    let Some((hash, rest)) = name.split_once('-') else {
+        return false;
+    };
+    hash.len() == 32
+        && hash.bytes().all(|b| NIX32.contains(&b))
+        && !rest.is_empty()
+        && rest.len() <= 211
+        && rest.bytes().all(name_byte)
+}
+
 /// Validate the prefix and the closure's identities. Maps each store path
 /// to its NAR hash.
 fn sources<'a>(
@@ -131,15 +142,13 @@ fn sources<'a>(
     let mut sources = BTreeMap::new();
     for object in closure {
         let path = &object.store_path;
-        let Some((hash, name)) = path.strip_prefix(STORE).and_then(|s| s.split_once('-')) else {
+        let Some(basename) = path.strip_prefix(STORE) else {
             return Err(invalid("invalid store path"));
         };
-        if hash.len() != 32
-            || !hash.bytes().all(|b| NIX32.contains(&b))
-            || name.is_empty()
-            || name.len() > 211
-            || !name.bytes().all(name_byte)
-        {
+        if !basename.contains('-') {
+            return Err(invalid("invalid store path"));
+        }
+        if !is_store_object_name(basename) {
             return Err(invalid(format!("invalid store path {path}")));
         }
         let nar = object.nar_hash.strip_prefix("sha256:").unwrap_or_default();
@@ -487,6 +496,24 @@ impl Paths {
             if !path.contains('/')
                 || path.ends_with("/.")
                 || path.split('/').any(|c| matches!(c, "" | ".."))
+            {
+                return Err(unsupported("invalid dependency symlink"));
+            }
+            return self.link(Path::new(&format!("{STORE}{path}")), depth);
+        }
+        if depth == 0
+            && !target.is_absolute()
+            && let Some(path) = target.to_str()
+            && let (name, suffix) = match path.split_once('/') {
+                Some((name, suffix)) => (name, Some(suffix)),
+                None => (path, None),
+            }
+            && is_store_object_name(name)
+        {
+            if let Some(suffix) = suffix
+                && (suffix == "."
+                    || suffix.ends_with("/.")
+                    || suffix.split('/').any(|c| matches!(c, "" | "..")))
             {
                 return Err(unsupported("invalid dependency symlink"));
             }

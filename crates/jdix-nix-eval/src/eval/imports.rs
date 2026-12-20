@@ -131,7 +131,7 @@ impl<'a> Eval<'a> {
         let names = imports
             .global_fields()?
             .iter()
-            .map(|(name, _)| name.as_ref())
+            .filter_map(|(name, _)| name.as_str())
             .collect();
         validate(expr, &mut vec![names])?;
         let globals = imports.globals.clone();
@@ -151,7 +151,7 @@ impl<'a> Eval<'a> {
         let names = imports
             .global_fields()?
             .iter()
-            .map(|(name, _)| name.as_ref())
+            .filter_map(|(name, _)| name.as_str())
             .collect();
         validate(expr, &mut vec![names])?;
         // Publish the thunk before forcing it. Strict cycles hit Busy,

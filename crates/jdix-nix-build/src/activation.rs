@@ -1295,7 +1295,7 @@ impl StoredResult {
                 derivations,
                 sources: self.sources.clone(),
                 generated_sources: generated,
-                imported_outputs: BTreeSet::new(),
+                imported_outputs: BTreeMap::new(),
             },
             program: self.program.clone(),
             ignored_nix_config,

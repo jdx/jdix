@@ -50,6 +50,10 @@ pub(crate) use claim::{Claimed, take as claim};
 pub use replay::VerifiedGroup;
 
 const STAGE_PREFIX: &str = ".mise-pkg-stage-";
+/// Maximum number of missing verbatim objects staged together before one
+/// `syncfs` makes all of them durable prior to publication. Bounds open
+/// stage lock descriptors while eliminating per-object filesystem flushes.
+const STAGE_BATCH: usize = 64;
 
 /// The authenticated upstream object and the path to its verified local tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +184,7 @@ fn install_recursive_nar(
         store,
         dependencies: HashSet::new(),
         verbatim,
+        check_root_reference: true,
         fingerprinted: false,
     };
     let expected = (nar.len() as u64, nar_hash.as_str());
@@ -239,6 +244,7 @@ pub(crate) fn import_verbatim<R: Read>(
         store,
         dependencies: HashSet::new(),
         verbatim: true,
+        check_root_reference: false,
         fingerprinted: false,
     };
     let open = || Ok(BufReader::new(nar));
@@ -290,10 +296,11 @@ impl Client {
     /// store directory and continue into a verified direct dependency, like
     /// glibc-bin's `bin/ld.so -> ../../<glibc>/lib/ld-linux-x86-64.so.2`.
     /// Absolute Nix links into verified direct dependencies are stored
-    /// relatively, and links into a dependency that are relative already are
+    /// relatively, including root symlinks to a whole dependency or a path
+    /// inside one, and links into a dependency that are relative already are
     /// stored with a leading `./` to tell the two apart. Targets can be real
     /// directories, regular files or a single alias to a regular sibling file.
-    /// Root symlinks, links through symlinked dependency directories and
+    /// Relative root symlinks, links through symlinked dependency directories and
     /// targets containing `..` after a named component are unsupported.
     /// Earlier releases refuse relative links into a dependency, so they
     /// cannot verify, reuse or collect a store that holds such an object.
@@ -584,6 +591,15 @@ impl Client {
         let mut verified = HashSet::new();
         let mut transfer_budget = MAX_CLOSURE_SIZE;
         let mut pending: Vec<_> = objects.iter().rev().map(|record| (record, false)).collect();
+        let batch_stage = verbatim && batched;
+        let mut staged_batch: Vec<(&Object, PathBuf, nar::Links<'_>, Staged)> = Vec::new();
+        let install_ctx = InstallContext {
+            store: &store,
+            verbatim,
+            batched,
+            system,
+            missing: &missing,
+        };
         while let Some((record, expanded)) = pending.pop() {
             let object = &record.object;
             if !expanded {
@@ -607,12 +623,65 @@ impl Client {
                     .map(|r| &r[PREFIX.len()..])
                     .collect(),
                 verbatim,
+                check_root_reference: true,
                 fingerprinted: fingerprinted.contains(object.store_path.as_str()),
             };
             let local = |source| Error::Store {
                 path: object.store_path.clone(),
                 source,
             };
+            if batch_stage {
+                match check_existing(object, &path, &links, false).map_err(local)? {
+                    Some(publication) => {
+                        // Publish earlier staged dependencies before finishing a
+                        // reused dependent, preserving postorder durability.
+                        flush_staged_batch(
+                            &mut staged_batch,
+                            &store_dir,
+                            &install_ctx,
+                            trusted,
+                            &mut unsynced,
+                            &mut verified,
+                            &mut check,
+                        )?;
+                        finish_one(
+                            object,
+                            &install_ctx,
+                            (publication, true),
+                            trusted,
+                            &mut unsynced,
+                            &mut verified,
+                            &mut check,
+                        )?;
+                        task.advance(1);
+                    }
+                    None => {
+                        let staged = stage_one(
+                            object,
+                            name,
+                            &links,
+                            &mut caches[record.cache_index].fetch,
+                            &mut transfer_budget,
+                            true,
+                        )
+                        .map_err(local)?;
+                        task.advance(1);
+                        staged_batch.push((object, path, links, staged));
+                        if staged_batch.len() >= STAGE_BATCH {
+                            flush_staged_batch(
+                                &mut staged_batch,
+                                &store_dir,
+                                &install_ctx,
+                                trusted,
+                                &mut unsynced,
+                                &mut verified,
+                                &mut check,
+                            )?;
+                        }
+                    }
+                }
+                continue;
+            }
             let publication = install_one(
                 object,
                 &path,
@@ -623,71 +692,33 @@ impl Client {
                 || check(InstallEvent::Publishing(object)),
             )
             .map_err(local)?;
-            // Read while this install holds the store, which removing an
-            // object or resetting fingerprints must hold alone, so the
-            // identity is that of the object just verified.
-            if verbatim {
-                trusted.record(object, &store);
-            }
-            let mut report = |object: &Object, lock: Option<&StoreLock>| {
-                check(InstallEvent::Verified(object, lock)).map_err(|source| Error::Store {
-                    path: object.store_path.clone(),
-                    source,
-                })
-            };
-            let (lock, wait, covered) = match publication {
-                Publication::Reused => {
-                    if missing.contains(name) {
-                        // A concurrent writer won since preflight. Matching bytes
-                        // alone cannot distinguish a case-folded path alias.
-                        crate::gc::check_reuse(&store, name).map_err(local)?;
-                    }
-                    // The system store syncs every reuse: its earlier writer
-                    // may have stopped before syncing its rename.
-                    (None, batched || system || !unsynced.is_empty(), Vec::new())
-                }
-                // Publishing synced the filesystem before its rename, or the
-                // store directory after it. Either covers every earlier rename
-                // into the store.
-                Publication::Published {
-                    lock,
-                    unsynced: own,
-                } => (lock, own, std::mem::take(&mut unsynced)),
-            };
-            // A deferred report never runs under a publication lock: the
-            // registry takes that lock again to record a reused object. So
-            // an object reported with its lock goes first.
-            if lock.is_none() {
-                for earlier in covered {
-                    report(earlier, None)?;
-                }
-                if wait {
-                    unsynced.push(object);
-                } else {
-                    report(object, None)?;
-                }
-            } else {
-                report(object, lock.as_ref())?;
-                drop(lock);
-                for earlier in covered {
-                    report(earlier, None)?;
-                }
-            }
-            // A dependent's own sync precedes its rename, so it can never
-            // be durable without this object.
-            verified.insert(object.store_path.as_str());
+            finish_one(
+                object,
+                &install_ctx,
+                (publication, true),
+                trusted,
+                &mut unsynced,
+                &mut verified,
+                &mut check,
+            )?;
             task.advance(1);
         }
+        flush_staged_batch(
+            &mut staged_batch,
+            &store_dir,
+            &install_ctx,
+            trusted,
+            &mut unsynced,
+            &mut verified,
+            &mut check,
+        )?;
         // Each object's contents were synced before its rename, so syncing
         // the store directory, which holds every rename, covers them all.
         // With nothing left to write back it costs next to nothing.
         if !unsynced.is_empty() {
             sync_store(&store_dir).map_err(store_error)?;
             for object in unsynced {
-                check(InstallEvent::Verified(object, None)).map_err(|source| Error::Store {
-                    path: object.store_path.clone(),
-                    source,
-                })?;
+                report_verified(object, None, &mut check)?;
             }
         }
         task.finish();
@@ -871,6 +902,348 @@ enum Publication {
     },
 }
 
+fn report_verified<E: From<Error>>(
+    object: &Object,
+    lock: Option<&StoreLock>,
+    check: &mut dyn FnMut(InstallEvent<'_>) -> io::Result<()>,
+) -> Result<(), E> {
+    check(InstallEvent::Verified(object, lock)).map_err(|source| {
+        Error::Store {
+            path: object.store_path.clone(),
+            source,
+        }
+        .into()
+    })
+}
+
+fn flush_staged_batch<'a, E: From<Error>>(
+    batch: &mut Vec<(&'a Object, PathBuf, nar::Links<'_>, Staged)>,
+    store_dir: &File,
+    ctx: &InstallContext<'_>,
+    trusted: &mut VerifiedObjects,
+    unsynced: &mut Vec<&'a Object>,
+    verified: &mut HashSet<&'a str>,
+    check: &mut dyn FnMut(InstallEvent<'_>) -> io::Result<()>,
+) -> Result<(), E> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    flush_device(store_dir, true).map_err(|source| Error::Store {
+        path: ctx.store.display().to_string(),
+        source,
+    })?;
+    for (index, (object, path, links, staged)) in batch.drain(..).enumerate() {
+        let local = |source| Error::Store {
+            path: object.store_path.clone(),
+            source,
+        };
+        let publication = publish_staged(
+            staged,
+            &path,
+            &links,
+            (object.nar_size, object.nar_hash.as_str()),
+            false,
+            (store_dir, true),
+            || check(InstallEvent::Publishing(object)),
+        )
+        .map_err(local)?;
+        // Only the first object's rename follows the batch's syncfs directly;
+        // later objects in the batch share that sync and do not cover each other.
+        finish_one(
+            object,
+            ctx,
+            (publication, index == 0),
+            trusted,
+            unsynced,
+            verified,
+            check,
+        )?;
+    }
+    Ok(())
+}
+
+struct InstallContext<'a> {
+    store: &'a Path,
+    verbatim: bool,
+    batched: bool,
+    system: bool,
+    missing: &'a HashSet<&'a str>,
+}
+
+fn finish_one<'a, E: From<Error>>(
+    object: &'a Object,
+    ctx: &InstallContext<'_>,
+    (publication, synced_before): (Publication, bool),
+    trusted: &mut VerifiedObjects,
+    unsynced: &mut Vec<&'a Object>,
+    verified: &mut HashSet<&'a str>,
+    check: &mut dyn FnMut(InstallEvent<'_>) -> io::Result<()>,
+) -> Result<(), E> {
+    let name = &object.store_path[PREFIX.len()..];
+    let local = |source| Error::Store {
+        path: object.store_path.clone(),
+        source,
+    };
+    // Read while this install holds the store, which removing an
+    // object or resetting fingerprints must hold alone, so the
+    // identity is that of the object just verified.
+    if ctx.verbatim {
+        trusted.record(object, ctx.store);
+    }
+    let (lock, wait, covered) = match publication {
+        Publication::Reused => {
+            if ctx.missing.contains(name) {
+                // A concurrent writer won since preflight. Matching bytes
+                // alone cannot distinguish a case-folded path alias.
+                crate::gc::check_reuse(ctx.store, name).map_err(local)?;
+            }
+            // The system store syncs every reuse: its earlier writer
+            // may have stopped before syncing its rename.
+            (
+                None,
+                ctx.batched || ctx.system || !unsynced.is_empty(),
+                Vec::new(),
+            )
+        }
+        // Publishing synced the filesystem before its rename, or the
+        // store directory after it. Either covers every earlier rename
+        // into the store. When several staged objects share one sync,
+        // only the first covers earlier renames; later ones wait too.
+        Publication::Published {
+            lock,
+            unsynced: own,
+        } => {
+            let covered = if synced_before || !own {
+                std::mem::take(unsynced)
+            } else {
+                Vec::new()
+            };
+            (lock, own, covered)
+        }
+    };
+    // A deferred report never runs under a publication lock: the
+    // registry takes that lock again to record a reused object. So
+    // an object reported with its lock goes first.
+    if lock.is_none() {
+        for earlier in covered {
+            report_verified(earlier, None, check)?;
+        }
+        if wait {
+            unsynced.push(object);
+        } else {
+            report_verified(object, None, check)?;
+        }
+    } else {
+        report_verified(object, lock.as_ref(), check)?;
+        drop(lock);
+        for earlier in covered {
+            report_verified(earlier, None, check)?;
+        }
+    }
+    // A dependent's own sync precedes its rename, so it can never
+    // be durable without this object.
+    verified.insert(object.store_path.as_str());
+    Ok(())
+}
+
+/// Sealed staging directories in postorder. Restored to writable on drop
+/// unless cleared after publication moved them to their final path.
+struct SealedDirs(Vec<PathBuf>);
+
+impl Drop for SealedDirs {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let _ = restore_writable(&self.0);
+        }
+    }
+}
+
+struct Staged {
+    // Restore sealed directories to writable before `stage` removes the tree.
+    directories: SealedDirs,
+    stage: Stage,
+    tree: PathBuf,
+}
+
+fn restore_writable(directories: &[PathBuf]) -> io::Result<()> {
+    for dir in directories {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn open_verified<R: Read>(
+    object: &Object,
+    store: &Path,
+    fetch: &mut impl FnMut(&str) -> io::Result<R>,
+    budget: &mut u64,
+) -> io::Result<BufReader<File>> {
+    // FileHash and FileSize are outside the signature, and a cache may
+    // recompress an archive without updating them: cache.nixos.org serves
+    // glibc-2.42-67's .nar.zst with a different size and hash than its
+    // narinfo states. As in Nix, only the signed NarHash and NarSize
+    // authenticate the decoded archive. The transfer is still spooled,
+    // within the per-object bound, before anything decodes it, and its
+    // actual bytes count against the closure's transfer budget.
+    let (size, hash) = (object.nar_size, &object.nar_hash);
+    if object.compression == Compression::None && size > MAX_FILE_SIZE {
+        return Err(invalid("size exceeded"));
+    }
+    let transfer = Metered {
+        inner: fetch(&object.url)?,
+        budget,
+    };
+    let archive = match object.compression {
+        Compression::Zstd => {
+            let transfer = spooled_file(store, transfer, MAX_FILE_SIZE)?;
+            let mut decoder = zstd::Decoder::new(transfer)?;
+            decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
+            verified_file(store, decoder, size, hash)?
+        }
+        Compression::Xz => {
+            let transfer = spooled_file(store, transfer, MAX_FILE_SIZE)?;
+            let decoder = lzma_rust2::XzReader::new_mem_limit(transfer, true, crate::XZ_MEMORY_KIB);
+            verified_file(store, decoder, size, hash)?
+        }
+        Compression::None => verified_file(store, transfer, size, hash)?,
+    };
+    Ok(BufReader::new(archive))
+}
+
+fn check_existing(
+    object: &Object,
+    path: &Path,
+    links: &nar::Links,
+    shared: bool,
+) -> io::Result<Option<Publication>> {
+    let basename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("invalid store name"))?;
+    // A build writing this name in place owns whatever is there. The
+    // caller's store lock keeps claims from changing until this returns.
+    claim::refuse_claimed(links.store, basename)?;
+    let (nar_size, nar_hash) = (object.nar_size, object.nar_hash.as_str());
+    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
+    match path.symlink_metadata() {
+        // Prefixes never link a verbatim object, so its fingerprint covers
+        // every link to its files. One that matched before the walk is
+        // reused at once.
+        Ok(_) if links.verbatim && links.fingerprinted => Ok(Some(Publication::Reused)),
+        Ok(_) if links.verbatim => {
+            fingerprint::verify(links.store, path, (nar_size, nar_hash), || verify(path))
+                .map(|()| Some(Publication::Reused))
+        }
+        Ok(_) => verify(path)
+            .map(|()| Some(Publication::Reused))
+            .map_err(|e| damaged(path, shared, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn stage_one<R: Read>(
+    object: &Object,
+    basename: &str,
+    links: &nar::Links,
+    fetch: &mut impl FnMut(&str) -> io::Result<R>,
+    budget: &mut u64,
+    batched: bool,
+) -> io::Result<Staged> {
+    let open = || open_verified(object, links.store, fetch, budget);
+    stage_archive(links, basename.len(), batched, open)
+}
+
+fn stage_archive<R: Read>(
+    links: &nar::Links,
+    basename_len: usize,
+    batched: bool,
+    open: impl FnOnce() -> io::Result<R>,
+) -> io::Result<Staged> {
+    let mut directories = Vec::new();
+    let (stage, tree) = nar::extract(open()?, links, basename_len, &mut directories, batched)?;
+    let staged = Staged {
+        directories: SealedDirs(directories),
+        stage,
+        tree,
+    };
+    for dir in &staged.directories.0 {
+        // Extraction records directories in postorder. Seal them after the
+        // files and children, before publishing the root.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
+        nar::normalize_mtime(dir)?;
+        sync_directory(dir, batched)?;
+    }
+    Ok(staged)
+}
+
+fn publish_staged(
+    mut staged: Staged,
+    path: &Path,
+    links: &nar::Links,
+    (nar_size, nar_hash): (u64, &str),
+    shared: bool,
+    (store_dir, defer): (&File, bool),
+    admit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Publication> {
+    let basename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("invalid store name"))?;
+    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
+    let mut publication = None;
+    // A verbatim object's fingerprint is taken before its full hash, so its
+    // first reuse need not hash it again.
+    let mut fp = None;
+    let published = (|| {
+        // Check what the filesystem retained, including filename bytes on
+        // filesystems that normalize Unicode, before exposing the final path.
+        if links.verbatim {
+            fp = fingerprint::stage(
+                links.store,
+                &staged.tree,
+                OsStr::new(basename),
+                (nar_size, nar_hash),
+            );
+        }
+        verify(&staged.tree)?;
+        publication = crate::gc::lock_publication(links.store, basename)?;
+        admit()?;
+        renameat_with(CWD, &staged.tree, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    })();
+    if let Err(error) = published {
+        drop(publication);
+        restore_writable(&staged.directories.0)?;
+        staged.directories.0.clear();
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            // A concurrent installer won publication. Verify its tree too.
+            return verify(path).map(|()| Publication::Reused);
+        }
+        return Err(error);
+    }
+    staged.directories.0.clear();
+    if staged.tree == staged.stage.dir.path() {
+        let _ = staged.stage.dir.keep();
+    }
+    if let Some(fp) = fp {
+        fingerprint::record_published(fp, path);
+    }
+    #[cfg(test)]
+    tests::SYNC_LOG.with(|log| log.borrow_mut().push(format!("rename {basename}")));
+    // A batched rename can be left to the caller's next sync. A registry
+    // lock is held through the caller's report, so it cannot wait for the
+    // next object's publication: sync the rename now.
+    let batched = batched_sync(store_dir)?;
+    let unsynced = defer && batched && publication.is_none();
+    if !unsynced {
+        sync_store(store_dir)?;
+    }
+    Ok(Publication::Published {
+        lock: publication,
+        unsynced,
+    })
+}
+
 fn install_one<R: Read>(
     object: &Object,
     path: &Path,
@@ -880,40 +1253,7 @@ fn install_one<R: Read>(
     store_dir: Option<&File>,
     admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Publication> {
-    // FileHash and FileSize are outside the signature, and a cache may
-    // recompress an archive without updating them: cache.nixos.org serves
-    // glibc-2.42-67's .nar.zst with a different size and hash than its
-    // narinfo states. As in Nix, only the signed NarHash and NarSize
-    // authenticate the decoded archive. The transfer is still spooled,
-    // within the per-object bound, before anything decodes it, and its
-    // actual bytes count against the closure's transfer budget.
-    let open = || {
-        let store = links.store;
-        let (size, hash) = (object.nar_size, &object.nar_hash);
-        if object.compression == Compression::None && size > MAX_FILE_SIZE {
-            return Err(invalid("size exceeded"));
-        }
-        let transfer = Metered {
-            inner: fetch(&object.url)?,
-            budget,
-        };
-        let archive = match object.compression {
-            Compression::Zstd => {
-                let transfer = spooled_file(store, transfer, MAX_FILE_SIZE)?;
-                let mut decoder = zstd::Decoder::new(transfer)?;
-                decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
-                verified_file(store, decoder, size, hash)?
-            }
-            Compression::Xz => {
-                let transfer = spooled_file(store, transfer, MAX_FILE_SIZE)?;
-                let decoder =
-                    lzma_rust2::XzReader::new_mem_limit(transfer, true, crate::XZ_MEMORY_KIB);
-                verified_file(store, decoder, size, hash)?
-            }
-            Compression::None => verified_file(store, transfer, size, hash)?,
-        };
-        Ok(BufReader::new(archive))
-    };
+    let open = || open_verified(object, links.store, fetch, budget);
     // Only a regular store records objects that managed prefixes link.
     let shared = !links.verbatim && crate::gc::linked(links.store, object)?;
     let expected = (object.nar_size, object.nar_hash.as_str());
@@ -970,75 +1310,18 @@ fn install_archive<R: Read>(
         }
     };
     let batched = batched_sync(store_dir)?;
-    let mut directories = Vec::new();
-    let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories, batched)?;
-    let mut publication = None;
-    // A verbatim object's fingerprint is taken before its full hash, so its
-    // first reuse need not hash it again.
-    let mut staged = None;
-    let published = directories
-        .iter()
-        // Extraction records directories in postorder. Seal them after the
-        // files and children, before publishing the root.
-        .try_for_each(|dir| {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
-            nar::normalize_mtime(dir)?;
-            sync_directory(dir, batched)
-        })
-        // Make the whole object durable before the rename can publish it.
-        .and_then(|()| flush_device(store_dir, batched))
-        // Check what the filesystem retained, including filename bytes on
-        // filesystems that normalize Unicode, before exposing the final path.
-        .and_then(|()| {
-            if links.verbatim {
-                staged = fingerprint::stage(
-                    links.store,
-                    &tree,
-                    OsStr::new(basename),
-                    (nar_size, nar_hash),
-                );
-            }
-            verify(&tree)
-        })
-        .and_then(|()| {
-            publication = crate::gc::lock_publication(links.store, basename)?;
-            admit()?;
-            renameat_with(CWD, &tree, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
-        });
-    if let Err(error) = published {
-        drop(publication);
-        // Restore writable staging directories so TempDir can remove the tree.
-        for dir in directories {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            // A concurrent installer won publication. Verify its tree too.
-            return verify(path).map(|()| Publication::Reused);
-        }
-        return Err(error);
-    }
-    if tree == stage.dir.path() {
-        let _ = stage.dir.keep();
-    } else {
-        // A regular-file root leaves the empty staging directory behind.
-        drop(stage);
-    }
-    if let Some(staged) = staged {
-        fingerprint::record_published(staged, path);
-    }
-    #[cfg(test)]
-    tests::SYNC_LOG.with(|log| log.borrow_mut().push(format!("rename {basename}")));
-    // A batched rename can be left to the caller's next sync. A registry
-    // lock is held through the caller's report, so it cannot wait for the
-    // next object's publication: sync the rename now.
-    let unsynced = defer && batched && publication.is_none();
-    if !unsynced {
-        sync_store(store_dir)?;
-    }
-    Ok(Publication::Published {
-        lock: publication,
-        unsynced,
-    })
+    let staged = stage_archive(links, basename.len(), batched, open)?;
+    // Make the whole object durable before the rename can publish it.
+    flush_device(store_dir, batched)?;
+    publish_staged(
+        staged,
+        path,
+        links,
+        (nar_size, nar_hash),
+        shared,
+        (store_dir, defer),
+        admit,
+    )
 }
 
 /// Persist the entries of the store directory, renames included.
@@ -1156,6 +1439,7 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
             .collect(),
         // The system store keeps every link as signed.
         verbatim: crate::system::is_system_store(store),
+        check_root_reference: true,
         fingerprinted: false,
     };
     let path = store.join(&object.store_path[PREFIX.len()..]);
@@ -1179,6 +1463,7 @@ fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
     )
 }
 
+pub(crate) use nar::{is_local_root_link, is_store_root_link};
 pub(crate) use owner::{Ownership, set_directory_mode};
 
 // Who owns this installed object's tree, by metadata alone. See

@@ -21,6 +21,18 @@ impl ClosurePlan {
         let result = self.realize(cache, upstream)?;
         self.system_report(result)
     }
+
+    /// Like [Self::execute_in_system_store_trusted] with a [crate::Request]
+    /// transport as for [crate::Fetcher::with_requests].
+    pub fn execute_in_system_store_trusted_with_requests<R: Read>(
+        &self,
+        cache: &mut BuildCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<SystemReport, BuildError> {
+        self.require_package()?;
+        let result = self.realize_with_requests(cache, send)?;
+        self.system_report(result)
+    }
 }
 
 /// Publish every object of `closure` that is not yet at its original path,

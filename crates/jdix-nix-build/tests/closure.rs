@@ -11,6 +11,9 @@ mod develop;
 #[path = "closure/directory.rs"]
 mod directory;
 #[cfg(target_os = "linux")]
+#[path = "closure/fetchgit.rs"]
+mod fetchgit;
+#[cfg(target_os = "linux")]
 #[path = "closure/fixed.rs"]
 mod fixed;
 #[cfg(target_os = "linux")]
@@ -185,6 +188,13 @@ fn nix32(digest: &[u8]) -> String {
             ALPHABET[usize::from((low | high) & 31)] as char
         })
         .collect()
+}
+
+fn node_nar_hash(node: &Node) -> String {
+    let mut nar = Vec::new();
+    token(&mut nar, b"nix-archive-1");
+    encode(&mut nar, node);
+    format!("sha256:{}", nix32(&Sha256::digest(&nar)))
 }
 
 /// A signed cache in memory that records every request. Absent keys are
@@ -410,7 +420,7 @@ fn closure() -> FlakeClosure {
         derivations,
         sources: [BUILDER, BOOT].map(String::from).into(),
         generated_sources: BTreeMap::new(),
-        imported_outputs: BTreeSet::new(),
+        imported_outputs: BTreeMap::new(),
     }
 }
 
@@ -490,7 +500,10 @@ fn store_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str
 fn a_signed_transitive_reference_cannot_replace_an_evaluated_import() {
     let mut selected = closure();
     let imported = "/nix/store/12345678901234567890123456789012-generated";
-    selected.imported_outputs.insert(imported.into());
+    let evaluated = node_nar_hash(&Node::File(b"evaluated".to_vec(), false));
+    selected
+        .imported_outputs
+        .insert(imported.into(), evaluated.clone());
     for root in [TOOL, OUT] {
         let mut cache = FakeCache::new();
         populate(&mut cache, b"", &[BUILDER, BOOT, STDENV, src(), root]);
@@ -500,10 +513,15 @@ fn a_signed_transitive_reference_cannot_replace_an_evaluated_import() {
         cache.add(imported, Node::File(b"different".to_vec(), false), &[]);
         let dirs = Dirs::new();
         assert!(matches!(dirs.plan_closure(&selected, &cache),
-            Err(BuildError::Unsupported(reason)) if reason.contains(imported)));
+            Err(BuildError::Invalid(reason)) if reason.contains(imported)));
         for path in [root, BUSYBOX, imported] {
             assert!(!dirs.store.join(base(path)).try_exists().unwrap(), "{path}");
         }
+
+        // Serving the exact NAR bytes evaluation read is accepted.
+        cache.add(imported, Node::File(b"evaluated".to_vec(), false), &[]);
+        dirs.plan_closure(&selected, &cache).unwrap();
+        assert!(dirs.store.join(base(imported)).try_exists().unwrap());
     }
 }
 
@@ -1163,6 +1181,236 @@ fn src_self_binds_the_verified_root_without_a_cache_request() {
     assert!(matches!(plan(&path, &nar), Err(BuildError::Invalid(_))));
     assert!(!cache.requested(&path));
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
+struct FlakeInputFixture {
+    root: jdix_nix_build::LocalFlake,
+    inputs: jdix_nix_build::FetchedSources,
+    package: FlakeClosure,
+    dev_shell: FlakeClosure,
+    cache: FakeCache,
+    data_path: String,
+    data_nar: Vec<u8>,
+}
+
+fn flake_with_data_input(shell: &[u8]) -> FlakeInputFixture {
+    use jdix_nix_build::{Installable, LocalFlake};
+    use jdix_store::source::{nar_from_files, nar_hash};
+
+    let system = format!("{}-{OS}", std::env::consts::ARCH);
+    let data_body = b"from-flake-input\n";
+    let data_nar = nar_from_files([("greeting.txt", data_body.as_slice(), false)]).unwrap();
+    let data_hash = nar_hash(&data_nar);
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_bytes);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data_body.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "root/greeting.txt", &data_body[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let url = format!("https://github.com/example/data/archive/{rev}.tar.gz");
+    let lock = json!({
+        "version": 7,
+        "root": "root",
+        "nodes": {
+            "root": { "inputs": { "data": "data" } },
+            "data": {
+                "flake": false,
+                "locked": {
+                    "type": "github",
+                    "owner": "example",
+                    "repo": "data",
+                    "rev": rev,
+                    "narHash": data_hash,
+                },
+                "original": {
+                    "type": "github",
+                    "owner": "example",
+                    "repo": "data",
+                },
+            },
+        },
+    })
+    .to_string();
+    let flake = r#"{
+      inputs.data = { url = "github:example/data"; flake = false; };
+      outputs = { self, data }:
+        let
+          system = "SYSTEM";
+          boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+          shell = "${boot}/bin/sh";
+          stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+        in {
+          packages.SYSTEM.default = derivation {
+            name = "uses-input-tree"; inherit system stdenv;
+            builder = shell;
+            hook = "${data}";
+            args = [ "-ec" ''
+              IFS= read -r line < "$hook/greeting.txt"
+              echo "$line $hook" > "$out"
+            '' ];
+          };
+          devShells.SYSTEM.default = derivation {
+            name = "dev-with-input"; inherit system stdenv;
+            builder = shell;
+            NIX_PATH = "data=${data}";
+            shellHook = "test -f ${data}/greeting.txt";
+          };
+        };
+    }"#
+    .replace("SYSTEM", &system);
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("flake.nix"), flake).unwrap();
+    fs::write(dir.path().join("flake.lock"), &lock).unwrap();
+    let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
+    let inputs = root
+        .fetch(|requested| {
+            assert_eq!(requested, url);
+            Ok(Cursor::new(tar_bytes.clone()))
+        })
+        .unwrap();
+    let data_path = inputs.source("data").unwrap().source_path().unwrap();
+    let package = root.closure(&inputs, &system, "default").unwrap();
+    let dev_shell = root
+        .installable_closure(&inputs, &system, Installable::DevShell(None))
+        .unwrap();
+    assert_eq!(package.sources, BTreeSet::from([data_path.clone()]));
+    assert!(package.generated_sources.is_empty());
+    assert_eq!(dev_shell.sources, BTreeSet::from([data_path.clone()]));
+    assert!(dev_shell.generated_sources.is_empty());
+
+    let output = |name: &str| {
+        &package
+            .derivations
+            .values()
+            .find(|drv| drv.json["name"] == name)
+            .unwrap()
+            .outputs["out"]
+    };
+    let mut cache = FakeCache::new();
+    let bin = Node::Dir(vec![("sh", Node::File(shell.to_vec(), true))]);
+    cache.add(output("boot"), Node::Dir(vec![("bin", bin)]), &[]);
+    cache.add(output("stdenv"), Node::Dir(vec![]), &[output("boot")]);
+    FlakeInputFixture {
+        root,
+        inputs,
+        package,
+        dev_shell,
+        cache,
+        data_path,
+        data_nar,
+    }
+}
+
+#[test]
+fn whole_flake_input_tree_binds_without_a_cache_request() {
+    let f = flake_with_data_input(b"not executed");
+    let client = f.cache.client();
+    let dirs = Dirs::new();
+
+    // Without with_inputs, planning looks up the uncached `-source` path and fails.
+    assert!(matches!(
+        f.root.plan(
+            &f.package,
+            None,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| f.cache.fetch(key),
+        ),
+        Err(BuildError::Unsupported(_))
+    ));
+    assert!(f.cache.requested(&f.data_path));
+    f.cache.requests.borrow_mut().clear();
+
+    assert!(matches!(
+        f.root.plan_dev_shell(
+            &f.dev_shell,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| f.cache.fetch(key),
+        ),
+        Err(BuildError::Unsupported(_))
+    ));
+    assert!(f.cache.requested(&f.data_path));
+    f.cache.requests.borrow_mut().clear();
+
+    // Inputs fetched for a different lock are rejected before any cache request.
+    let other_lock = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}"#;
+    let wrong_inputs = jdix_nix_build::FetchedSources::fetch(
+        other_lock,
+        Sha256::digest(other_lock).into(),
+        |_| -> io::Result<io::Empty> { panic!() },
+    )
+    .unwrap();
+    assert!(matches!(
+        f.root.plan(
+            &f.package,
+            None,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new().with_inputs(&wrong_inputs),
+            |key| f.cache.fetch(key),
+        ),
+        Err(BuildError::Invalid(_))
+    ));
+    assert!(f.cache.requests.borrow().is_empty());
+
+    let planned = f
+        .root
+        .plan(
+            &f.package,
+            None,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new().with_inputs(&f.inputs),
+            |key| f.cache.fetch(key),
+        )
+        .unwrap();
+    assert!(!f.cache.requested(&f.data_path));
+    assert_eq!(planned.builds(), [f.package.drv_path.as_str()]);
+    let staged = planned
+        .objects()
+        .find(|o| o.store_path == f.data_path)
+        .unwrap();
+    assert_eq!(
+        staged.nar_hash,
+        format!("sha256:{}", nix32(&Sha256::digest(&f.data_nar)))
+    );
+    assert_eq!(
+        fs::read(staged.path.join("greeting.txt")).unwrap(),
+        b"from-flake-input\n"
+    );
+
+    let shell_dirs = Dirs::new();
+    f.cache.requests.borrow_mut().clear();
+    let shell_plan = f
+        .root
+        .plan_dev_shell(
+            &f.dev_shell,
+            &client,
+            shell_dirs.build_dirs(),
+            PlanOptions::new().with_inputs(&f.inputs),
+            |key| f.cache.fetch(key),
+        )
+        .unwrap();
+    assert!(!f.cache.requested(&f.data_path));
+    assert!(shell_plan.builds().is_empty());
+    let shell_staged = shell_plan
+        .objects()
+        .find(|o| o.store_path == f.data_path)
+        .unwrap();
+    assert_eq!(
+        fs::read(shell_staged.path.join("greeting.txt")).unwrap(),
+        b"from-flake-input\n"
+    );
 }
 
 /// A BusyBox applet on Linux. macOS has no multi-call shell, so use a signed

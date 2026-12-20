@@ -5,7 +5,7 @@ use super::{
 use crate::eval::closure::{Evaluated, Selection};
 use crate::{Error, Result};
 use jdix_store::source::LargeSource;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The first action needed when evaluating a locked flake. Neither
 /// variant authorizes a build, substitution or access to the host store.
@@ -30,9 +30,9 @@ pub enum EvaluationStep {
 /// caller must authenticate the root, lock and supplied sources as for that
 /// function. Only caller-supplied imported outputs are readable. Pass the
 /// same inputs with the additional authenticated output to retry. Nothing
-/// is built or fetched here. As with [super::resolve_installable_at_with_sources],
-/// a graph that needs an output read during evaluation is unsupported.
-/// This applies to intermediate producer graphs as well as the final selection.
+/// is built or fetched here. Outputs read during evaluation are recorded in
+/// [FlakeClosure::imported_outputs] with their verified NAR digests, for
+/// intermediate producer graphs as well as the final selection.
 pub fn plan_installable_at(
     lock: &str,
     root: &LargeSource<'_>,
@@ -49,7 +49,7 @@ impl EvaluationStep {
     pub(super) fn from_selection(
         found: Selection,
         ignored_nix_config: Vec<&'static str>,
-        imported_outputs: BTreeSet<String>,
+        imported_outputs: BTreeMap<String, String>,
     ) -> Self {
         match found {
             Selection::Ready(found) => {
@@ -69,7 +69,10 @@ impl EvaluationStep {
     }
 }
 
-fn unpack(found: Evaluated, imported_outputs: BTreeSet<String>) -> (FlakeClosure, Option<String>) {
+fn unpack(
+    found: Evaluated,
+    imported_outputs: BTreeMap<String, String>,
+) -> (FlakeClosure, Option<String>) {
     let closure = FlakeClosure {
         imported_outputs,
         attribute: found.attribute,

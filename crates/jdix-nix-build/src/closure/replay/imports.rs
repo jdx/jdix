@@ -1,8 +1,8 @@
 //! Import from derivation: realize each derivation output evaluation reads.
 use super::{LocalBuildReceipt, RecordedPlan, Resolved, Target};
 use crate::{
-    BuildCache, BuildDirs, BuildError, LocalFlake, LockedFetcher, LockedFetches, PlanOptions,
-    Request,
+    BuildCache, BuildDirs, BuildError, FetchedSources, LocalFlake, LockedFetcher, LockedFetches,
+    PlanOptions, Request,
 };
 use jdix_nix_eval::verified::{FetchedArchive, FlakeClosure, LockedFetch};
 use jdix_store::{Client, source::SourceSnapshot};
@@ -11,6 +11,12 @@ use std::io::{self, Read};
 use std::path::Path;
 
 type Get<'a> = Box<dyn FnMut(&str) -> io::Result<Box<dyn Read + 'a>> + 'a>;
+type SendRequest<'a> = Box<dyn FnMut(&Request<'_>) -> io::Result<Box<dyn Read + 'a>> + 'a>;
+
+enum Upstream<'a> {
+    Get(Get<'a>),
+    Send(SendRequest<'a>),
+}
 
 // Trees fetched during evaluation, with the NARs a producer plan needs.
 trait Fetched: Sync {
@@ -70,7 +76,7 @@ enum Mode<'a> {
     Realize {
         store: Store<'a>,
         cache: Get<'a>,
-        upstream: Get<'a>,
+        upstream: Upstream<'a>,
         // Shared by every producer, so one reuses another's builds.
         builds: BuildCache,
     },
@@ -135,7 +141,32 @@ impl<'a> DerivationImports<'a> {
                 builds,
             },
             cache: Box::new(move |key| cache(key).map(|r| Box::new(r) as Box<dyn Read + 'a>)),
-            upstream: Box::new(move |url| upstream(url).map(|r| Box::new(r) as Box<dyn Read + 'a>)),
+            upstream: Upstream::Get(Box::new(move |url| {
+                upstream(url).map(|r| Box::new(r) as Box<dyn Read + 'a>)
+            })),
+            builds: BuildCache::default(),
+        })
+    }
+
+    /// Like [Self::realize] with a [Request] transport as for
+    /// [RecordedPlan::execute_trusted_with_requests], so producers can also
+    /// fetch `fetchgit` fixed-output derivations.
+    pub fn realize_with_requests<R: Read + 'a, T: Read + 'a>(
+        client: &'a Client,
+        (store, builds): (&'a Path, &'a Path),
+        mut cache: impl FnMut(&str) -> io::Result<R> + 'a,
+        mut send: impl FnMut(&Request<'_>) -> io::Result<T> + 'a,
+    ) -> Self {
+        Self::new(Mode::Realize {
+            store: Store {
+                client,
+                store,
+                builds,
+            },
+            cache: Box::new(move |key| cache(key).map(|r| Box::new(r) as Box<dyn Read + 'a>)),
+            upstream: Upstream::Send(Box::new(move |request| {
+                send(request).map(|r| Box::new(r) as Box<dyn Read + 'a>)
+            })),
             builds: BuildCache::default(),
         })
     }
@@ -214,12 +245,18 @@ impl<'a> DerivationImports<'a> {
     pub(crate) fn realize_output(
         &mut self,
         root: &LocalFlake,
+        inputs: &FetchedSources,
         producer: &FlakeClosure,
     ) -> Result<(String, SourceSnapshot), BuildError> {
-        let fetched = match self.fetches {
-            Some(fetches) => fetches.sources(producer)?,
-            None => BTreeMap::new(),
-        };
+        let owned = PlanOptions::new()
+            .with_inputs(inputs)
+            .plan_sources(root, producer)?;
+        let mut fetched = super::borrow_fetched(&owned);
+        if let Some(fetches) = self.fetches {
+            for (path, nar) in fetches.sources(producer)? {
+                fetched.entry(path).or_insert(nar);
+            }
+        }
         let target = Target::source(producer)?;
         match &mut self.mode {
             Mode::Disabled => Err(BuildError::Invalid(
@@ -243,8 +280,14 @@ impl<'a> DerivationImports<'a> {
                     },
                     |key| cache(key),
                 )?;
-                let (snapshot, receipt) =
-                    plan.execute_source_with_cache(builds, |url| upstream(url))?;
+                let (snapshot, receipt) = match upstream {
+                    Upstream::Get(upstream) => {
+                        plan.execute_source_with_cache(builds, |url| upstream(url))?
+                    }
+                    Upstream::Send(send) => {
+                        plan.execute_source_with_cache_requests(builds, |request| send(request))?
+                    }
+                };
                 let path = receipt.store_path().to_owned();
                 self.receipts.push(receipt);
                 Ok((path, snapshot))

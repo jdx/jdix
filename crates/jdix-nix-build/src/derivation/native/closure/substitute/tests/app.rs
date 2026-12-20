@@ -189,7 +189,10 @@ fn sandboxed_app_checks_generated_imports_before_staging_and_on_replay() {
     fixture.add_root(RUNTIME.as_bytes(), true);
     fixture.add(RUNTIME, "", b"signed runtime", false);
     let mut resolved = fixture.app();
-    resolved.closure.imported_outputs.insert(RUNTIME.to_owned());
+    resolved
+        .closure
+        .imported_outputs
+        .insert(RUNTIME.to_owned(), format!("sha256:{}", "0".repeat(52)));
     let clients = [&fixture.client];
     let stage = |app: &AppProgram<'_>| {
         app.stage_recorded(&fixture.store, &clients, |_, key| {
@@ -201,7 +204,7 @@ fn sandboxed_app_checks_generated_imports_before_staging_and_on_replay() {
         })
     };
     let blocked = AppProgram::new(&resolved).unwrap();
-    assert!(matches!(stage(&blocked), Err(BuildError::Unsupported(msg)) if msg.contains(RUNTIME)));
+    assert!(matches!(stage(&blocked), Err(BuildError::Invalid(msg)) if msg.contains(RUNTIME)));
     assert!(fixture.store.read_dir().unwrap().next().is_none());
 
     // A valid receipt for the same executable under a different evaluation
@@ -214,6 +217,25 @@ fn sandboxed_app_checks_generated_imports_before_staging_and_on_replay() {
         .unwrap();
     allowed.replay(&receipt, &fixture.store, &clients).unwrap();
     assert!(
-        matches!(blocked.replay(&receipt, &fixture.store, &clients), Err(BuildError::Unsupported(msg)) if msg.contains(RUNTIME))
+        matches!(blocked.replay(&receipt, &fixture.store, &clients), Err(BuildError::Invalid(msg)) if msg.contains(RUNTIME))
     );
+
+    // Matching the evaluated NAR digest permits both staging and offline replay.
+    let runtime_narinfo = fixture
+        .client
+        .resolve(RUNTIME, |key| fixture.fetch(key))
+        .unwrap();
+    let mut matching = fixture.app();
+    matching
+        .closure
+        .imported_outputs
+        .insert(RUNTIME.to_owned(), runtime_narinfo[0].nar_hash.clone());
+    let matching_app = AppProgram::new(&matching).unwrap();
+    matching_app
+        .stage_recorded(&fixture.store, &clients, |_, key| fixture.fetch(key))
+        .unwrap()
+        .unwrap();
+    matching_app
+        .replay(&receipt, &fixture.store, &clients)
+        .unwrap();
 }

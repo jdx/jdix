@@ -9,7 +9,12 @@ fn frames<'s, 'a>(env: &'s Env<'a>) -> impl Iterator<Item = &'s Scope<'a>> {
 }
 
 impl<'a> Eval<'a> {
-    pub(super) fn lookup(&mut self, fields: &Fields<'a>, name: &str) -> Result<Option<Id>> {
+    pub(super) fn lookup(
+        &mut self,
+        fields: &Fields<'a>,
+        name: impl AsRef<[u8]>,
+    ) -> Result<Option<Id>> {
+        let name = name.as_ref();
         match fields {
             Fields::Flat(v) => {
                 let (index, found) = self.field_index(v, name)?;
@@ -26,10 +31,10 @@ impl<'a> Eval<'a> {
     // Return the insertion index and whether the key exists.
     pub(super) fn field_index<T>(
         &mut self,
-        fields: &[(impl AsRef<str>, T)],
-        name: &str,
+        fields: &[(impl AsRef<[u8]>, T)],
+        name: impl AsRef<[u8]>,
     ) -> Result<(usize, bool)> {
-        self.key_index(0, fields.len(), name, |i| fields[i].0.as_ref())
+        self.key_index(0, fields.len(), name.as_ref(), |i| fields[i].0.as_ref())
     }
 
     #[inline]
@@ -37,8 +42,8 @@ impl<'a> Eval<'a> {
         &mut self,
         mut start: usize,
         mut end: usize,
-        name: &str,
-        at: impl Fn(usize) -> &'s str,
+        name: &[u8],
+        at: impl Fn(usize) -> &'s [u8],
     ) -> Result<(usize, bool)> {
         while start < end {
             let mid = start.midpoint(end);

@@ -261,7 +261,10 @@ fn vendor_toolchain_cannot_replace_an_import_before_fetching_modules() {
     let (root, mut closure, go, _) = select("package", &approved_sum());
     // This is only a runtime reference in the signed toolchain, so the
     // derivation graph alone cannot rule out the overlap.
-    closure.imported_outputs.insert(BUSYBOX.into());
+    closure.imported_outputs.insert(
+        BUSYBOX.into(),
+        crate::node_nar_hash(&Node::File(b"evaluated".to_vec(), false)),
+    );
     let policy = approved();
     let request =
         GoVendorPackage::new(&root, (&closure, "out"), vendor(&closure), &go, &policy).unwrap();
@@ -276,6 +279,6 @@ fn vendor_toolchain_cannot_replace_an_import_before_fetching_modules() {
         |key| cache.fetch(key),
         |_| -> io::Result<io::Empty> { panic!("no module requests") },
     );
-    assert!(matches!(result, Err(BuildError::Unsupported(msg)) if msg.contains(BUSYBOX)));
+    assert!(matches!(result, Err(BuildError::Invalid(msg)) if msg.contains(BUSYBOX)));
     assert!(dirs.store.read_dir().unwrap().next().is_none());
 }

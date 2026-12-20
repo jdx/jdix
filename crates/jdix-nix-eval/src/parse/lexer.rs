@@ -12,9 +12,43 @@ fn component_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-._".contains(&b)
 }
 
+fn uri_scheme_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"+-.".contains(&b)
+}
+
+fn uri_body_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!$%&'*+,-./:=?@_~".contains(&b)
+}
+
+// Return the byte length of an unquoted URI (RFC 2396 scheme followed by ':'
+// and at least one body byte), or zero if bytes do not start one.
+fn uri_len(bytes: &[u8]) -> usize {
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        return 0;
+    }
+    let scheme = bytes.iter().take_while(|&&b| uri_scheme_byte(b)).count();
+    if bytes.get(scheme) != Some(&b':') || !bytes.get(scheme + 1).is_some_and(|&b| uri_body_byte(b))
+    {
+        return 0;
+    }
+    scheme
+        + 1
+        + bytes[scheme + 1..]
+            .iter()
+            .take_while(|&&b| uri_body_byte(b))
+            .count()
+}
+
+pub(super) fn uri_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty() && uri_len(bytes) == bytes.len()
+}
+
 // Only called on whole tokens. Quoted text and // also can contain slashes.
 pub(super) fn relative_path(text: &str) -> bool {
-    text.as_bytes().first().copied().is_some_and(component_byte) && text.contains('/')
+    text.as_bytes().first().copied().is_some_and(component_byte)
+        && text.contains('/')
+        && !uri_token(text)
 }
 
 pub(super) fn absolute_path(text: &str) -> bool {
@@ -75,6 +109,7 @@ pub(super) fn tokenize<'a>(
     let mut tokens = Vec::new();
     let mut rest = source;
     let mut scanned = 0;
+    let mut scanned_uri = 0;
     // Each open interpolation tracks its own unmatched expression braces.
     // String segments include their delimiters, so offsets stay source-relative.
     let mut interpolations = Vec::<(Quote, usize)>::new();
@@ -132,20 +167,28 @@ pub(super) fn tokenize<'a>(
                 continue;
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                let len = bytes
-                    .iter()
-                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'\''))
-                    .count();
-                // An unquoted URI such as x:x takes precedence over a lambda.
-                if bytes.get(len) == Some(&b':')
-                    && !rest[..len].contains(['_', '\''])
-                    && bytes.get(len + 1).is_some_and(|b| {
-                        b.is_ascii_alphanumeric() || b"!$%&'*+,-./:=?@_~".contains(b)
-                    })
-                {
-                    return Err(Error::Unsupported("unquoted URI"));
+                // An unquoted URI such as x:x or git+https://... takes precedence over
+                // identifiers, operators in the scheme, and lambdas.
+                let uri = if offset >= scanned_uri && bytes[0].is_ascii_alphabetic() {
+                    let uri = uri_len(bytes);
+                    if uri == 0 {
+                        scanned_uri =
+                            offset + bytes.iter().take_while(|&&b| uri_scheme_byte(b)).count();
+                    }
+                    uri
+                } else {
+                    0
+                };
+                if uri > 0 {
+                    uri
+                } else {
+                    bytes
+                        .iter()
+                        .take_while(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'\'')
+                        })
+                        .count()
                 }
-                len
             }
             _ if super::number::starts(bytes) => super::number::token_len(bytes),
             b'$' if !rest.starts_with("${") => return Err(Error::Unsupported("bare dollar")),
@@ -225,6 +268,7 @@ pub(super) fn identifier(text: &str) -> bool {
         text.as_bytes().first(),
         Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
     ) && !relative_path(text)
+        && !uri_token(text)
         && !matches!(
             text,
             "let" | "in" | "rec" | "if" | "then" | "else" | "with" | "assert" | "inherit" | "or"
