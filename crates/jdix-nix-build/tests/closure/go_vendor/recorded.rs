@@ -282,3 +282,148 @@ fn vendor_toolchain_cannot_replace_an_import_before_fetching_modules() {
     assert!(matches!(result, Err(BuildError::Invalid(msg)) if msg.contains(BUSYBOX)));
     assert!(dirs.store.read_dir().unwrap().next().is_none());
 }
+
+#[test]
+fn accepts_filtered_root_sources_that_retain_regular_go_mod_and_go_sum() {
+    let sums = approved_sum();
+    let output = nar_from_files([("modules.txt", MODULES, false)]).unwrap();
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let arch = if std::env::consts::ARCH == "aarch64" {
+        "arm64"
+    } else {
+        "amd64"
+    };
+    let flake = r#"{
+      outputs = { self }: let
+          go = derivation { name = "go-fixture"; system = "SYSTEM"; builder = "/unused"; };
+          boot = derivation { name = "boot"; system = "SYSTEM"; builder = "/unused"; };
+          shell = "${boot}/bin/sh";
+          stdenv = derivation { name = "stdenv"; system = "SYSTEM"; inherit shell; builder = shell; };
+          mk = src: let
+            goModules = derivation {
+              name = "example-go-modules";
+              system = "SYSTEM";
+              builder = "/unused";
+              inherit src;
+              outputHash = "HASH";
+              outputHashMode = "recursive";
+              outputHashAlgo = "sha256";
+              nativeBuildInputs = [ go ];
+              modRoot = "./";
+              CGO_ENABLED = "0";
+              GOOS = "linux";
+              GOARCH = "__ARCH__";
+              buildPhase = "go mod vendor";
+            };
+          in derivation {
+            name = "example";
+            system = "SYSTEM";
+            inherit goModules src stdenv;
+            builder = shell;
+            args = [ "-ec" "cp $goModules/modules.txt $out" ];
+          };
+          keep = drop: builtins.filterSource (path: _: !(builtins.elem (baseNameOf path) drop)) ./.;
+        in {
+          packages.SYSTEM.filtered = mk (keep [ "README.md" "flake.nix" "sub" ]);
+          packages.SYSTEM.missingMod = mk (keep [ "README.md" "go.mod" ]);
+          packages.SYSTEM.missingSum = mk (keep [ "README.md" "go.sum" ]);
+          packages.SYSTEM.subdir = mk ./sub;
+        };
+    }"#
+    .replace("SYSTEM", &system)
+    .replace("__ARCH__", arch)
+    .replace("HASH", &nar_hash(&output));
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("flake.nix"), flake).unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.org/root\n\ngo 1.24\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("go.sum"), &sums).unwrap();
+    fs::write(dir.path().join("main.go"), "package main\n").unwrap();
+    fs::write(dir.path().join("README.md"), "filtered out\n").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(
+        dir.path().join("sub/go.mod"),
+        "module example.org/sub\n\ngo 1.24\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("sub/go.sum"), &sums).unwrap();
+
+    let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
+    let sources = root
+        .fetch::<io::Empty>(|_| panic!("no flake inputs"))
+        .unwrap();
+    let policy = approved();
+    let eval = |attr: &str| {
+        let closure = root.closure(&sources, &system, attr).unwrap();
+        let go = closure
+            .derivations
+            .values()
+            .find(|node| node.json["name"] == "go-fixture")
+            .unwrap()
+            .outputs["out"]
+            .clone();
+        (closure, go)
+    };
+
+    for rejected in ["missingMod", "missingSum", "subdir"] {
+        let (closure, go) = eval(rejected);
+        let drv = vendor(&closure);
+        assert!(
+            matches!(
+                GoVendorPackage::new(&root, (&closure, "out"), drv, &go, &policy),
+                Err(BuildError::Unsupported(_))
+            ),
+            "{rejected} should be rejected"
+        );
+    }
+
+    let (closure, go) = eval("filtered");
+    let drv = vendor(&closure);
+    let src_path = closure.derivations[drv].json["env"]["src"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(closure.generated_sources[&src_path], root.nar());
+
+    // Any divergence in retained file bytes or executable mode fails closed.
+    for (contents, executable) in [
+        (&b"package tampered\n"[..], false),
+        (&b"package main\n"[..], true),
+    ] {
+        let mut tampered = closure.clone();
+        let altered = nar_from_files([
+            (
+                "go.mod",
+                b"module example.org/root\n\ngo 1.24\n".as_slice(),
+                false,
+            ),
+            ("go.sum", sums.as_bytes(), false),
+            ("main.go", contents, executable),
+        ])
+        .unwrap();
+        tampered.generated_sources.insert(src_path.clone(), altered);
+        assert!(matches!(
+            GoVendorPackage::new(&root, (&tampered, "out"), drv, &go, &policy),
+            Err(BuildError::Unsupported(_))
+        ));
+    }
+
+    let request = GoVendorPackage::new(&root, (&closure, "out"), drv, &go, &policy).unwrap();
+    let dirs = Dirs::new();
+    let mut cache = package_cache(&closure, b"not run");
+    cache.add_nar(&closure.derivations[drv].outputs["out"], output, &[]);
+    let recorded = request
+        .plan_trusted(
+            &cache.client(),
+            (&dirs.store, &dirs.builds),
+            Default::default(),
+            |key| cache.fetch(key),
+            |_| -> io::Result<io::Empty> { panic!("no module requests on vendor hit") },
+        )
+        .unwrap();
+    assert_eq!(recorded.plan().builds(), [closure.drv_path]);
+}

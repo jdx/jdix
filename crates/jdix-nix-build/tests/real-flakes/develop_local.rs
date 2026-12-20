@@ -87,6 +87,10 @@ pub fn develop(args: &[String]) -> Value {
         Ok(root) => root,
         Err(err) => return super::error_json("snapshot", &err),
     };
+    let go_proxy = match super::reviewed_go_proxy(&root, git) {
+        Ok(proxy) => proxy,
+        Err(err) => return super::error_json("go-proxy", &err),
+    };
     let inputs = match root.fetch_with(&nars, offline) {
         Ok(inputs) => inputs,
         Err(err) => return super::error_json("inputs", &err),
@@ -145,7 +149,10 @@ pub fn develop(args: &[String]) -> Value {
         (Err(err), _) | (_, Err(err)) => return super::error_json("directories", &err),
     };
     let dirs = BuildDirs::new(&store, &builds);
-    let options = PlanOptions::new().with_inputs(&inputs).with_fetches(&fetches);
+    let mut options = PlanOptions::new().with_inputs(&inputs).with_fetches(&fetches);
+    if let Some(proxy) = &go_proxy {
+        options = options.with_public_go_proxy(proxy);
+    }
     let start = Instant::now();
     let planned = match root.plan_dev_shell_recorded(&closure, &client, dirs, options, |key| {
         mirror.get("cache", key, &format!("{CACHE}{key}"))

@@ -342,17 +342,14 @@ impl RecordedPlan {
         };
         let mut git = None;
         let plan = if matches!(target, Target::GoVendor { .. }) {
-            if !fetched.is_empty()
-                || options.public_go_proxy.is_some()
-                || options.shallow_git.is_some()
-            {
+            if options.public_go_proxy.is_some() || options.shallow_git.is_some() {
                 return Err(Unsupported(
                     "vendored Go modules with extra plan options".into(),
                 ));
             }
             #[cfg(target_os = "linux")]
             {
-                target.plan_with_vendor(root, closure, client, dirs, fetch)?
+                target.plan_with_vendor(root, closure, client, dirs, fetched, fetch)?
             }
             #[cfg(not(target_os = "linux"))]
             {
