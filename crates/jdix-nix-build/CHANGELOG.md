@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.0.0...jdix-nix-build-v1.1.0) - 2026-12-20
+
+### Other
+
+- *(real-flakes)* forward HTTP proxy env vars to curl in sandboxed runs ([#707](https://github.com/jdx/jdix/pull/707))
+
 ## [1.0.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v0.0.4...jdix-nix-build-v1.0.0) - 2026-12-20
 
 ### Added
