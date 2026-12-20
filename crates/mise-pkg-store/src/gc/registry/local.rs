@@ -263,8 +263,10 @@ pub(super) fn resolve(signed: &[Object], mut locals: Vec<Object>) -> (Vec<Object
 /// complete set the caller authenticated, with every store entry its files
 /// name too. One not in the store yet keeps the output as if unrecorded
 /// until it is, so the order of imports never matters. A record already
-/// current for the entry stays, so a warm import never changes what roots
-/// registered against it. The caller holds the store's shared lock, so no
+/// current for the entry stays when it lists every reference declared now,
+/// so a warm import never changes what roots registered against it.
+/// Otherwise it is rewritten with them all: a root registered against the
+/// old record then fails closed rather than let GC remove a reference. The caller holds the store's shared lock, so no
 /// GC pass runs until the record is in place. A crash before that leaves
 /// the output unrecorded, so kept.
 pub(crate) fn record(
@@ -289,12 +291,15 @@ pub(crate) fn record(
     let path = store.join(name);
     let meta = path.symlink_metadata()?;
     let inode = meta.ino();
-    if current(&registry, store_path, &meta)?.is_some() {
-        return Ok(());
+    let mut references: BTreeSet<_> = references.iter().cloned().collect();
+    if let Some(current) = current(&registry, store_path, &meta)? {
+        if references.iter().all(|r| current.references.contains(r)) {
+            return Ok(());
+        }
+        references.extend(current.references);
     }
     let entries = entries(store)?;
     let hashes = entries.keys().copied().collect();
-    let mut references: BTreeSet<_> = references.iter().cloned().collect();
     references.extend(
         scan_tree(&path, &hashes)?
             .iter()

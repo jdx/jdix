@@ -551,12 +551,25 @@ fn an_output_imported_before_what_it_references_keeps_it() -> io::Result<()> {
     let objects = registry.objects(&library.client)?;
     let top_object = objects.iter().find(|o| o.store_path == LOCAL_TOP).unwrap();
     assert_eq!(top_object.references, [LOCAL_DEP]);
+    // An import that declares a reference the record lacks, as after a
+    // first import that declared none, adds it.
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    import_local_with(&store, LOCAL_UNUSED, "unused", &[LOCAL_DEP.to_owned()])?;
+    let objects = registry.objects(&library.client)?;
+    let unused = objects
+        .iter()
+        .find(|o| o.store_path == LOCAL_UNUSED)
+        .unwrap();
+    assert_eq!(unused.references, [LOCAL_DEP]);
+    let objects = registry.objects(&library.client)?;
+    let top_object = objects.iter().find(|o| o.store_path == LOCAL_TOP).unwrap();
     // A warm import never rewrites the record roots were taken against.
     let lease = registry.lease(top_object)?;
     import_local_with(&store, LOCAL_TOP, "top", &[])?;
     assert_eq!(
         reclaim_all(&registry, &library.client, &mut now, &[root])?,
-        0
+        1,
+        "only the unrooted one goes"
     );
     drop(lease);
     assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 2);

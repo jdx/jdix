@@ -121,6 +121,16 @@ pub(crate) fn check_reuse(store: &Path, name: &str) -> io::Result<()> {
 }
 
 // Only opted-in stores need to serialize the name check and rename.
+/// The lock [lock_publication] takes, for an import that found its object
+/// published already and records it: it waits for a publishing import of
+/// the same name to finish its record.
+pub(crate) fn lock_reuse(store: &Path) -> io::Result<Option<StoreLock>> {
+    let Some(directory) = open_registry(store)? else {
+        return Ok(None);
+    };
+    StoreLock::exclusive(directory).map(Some)
+}
+
 pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<StoreLock>> {
     let Some(directory) = open_registry(store)? else {
         return Ok(None);

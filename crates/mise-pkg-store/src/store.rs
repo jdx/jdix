@@ -208,7 +208,12 @@ pub(crate) fn import_verbatim<R: Read>(
     }
     // The object verified against `expected`, so record it for GC. Still
     // under the store's shared lock, so no GC pass sees it unrecorded but
-    // after a crash.
+    // after a crash. A publication holds its name's lock through this; a
+    // reuse takes the same lock, so it records after the publisher does.
+    let _reuse = match &publication {
+        Publication::Reused => crate::gc::lock_reuse(store)?,
+        Publication::Published { .. } => None,
+    };
     crate::gc::record_local(store, store_path, expected, references)?;
     Ok(path)
 }
