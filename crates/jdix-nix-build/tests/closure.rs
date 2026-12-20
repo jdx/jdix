@@ -420,6 +420,8 @@ fn closure() -> FlakeClosure {
         derivations,
         sources: [BUILDER, BOOT].map(String::from).into(),
         generated_sources: BTreeMap::new(),
+        generated_text_references: BTreeMap::new(),
+        source_derivations: BTreeMap::new(),
         imported_outputs: BTreeMap::new(),
     }
 }
@@ -1536,6 +1538,516 @@ fn local_sources_never_replace_signed_cache_references_or_the_shell() {
     assert!(hit.builds().is_empty());
     assert!(!cache.requested(&path));
     assert!(!dirs.store.join(base(&path)).exists());
+}
+
+#[test]
+fn discarded_output_dependency_stages_drv_closure_without_cache_entries() {
+    use jdix_nix_build::{Installable, LocalFlake, dev_shell_inputs};
+
+    let system = format!("{}-{OS}", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }: let
+        system = "SYSTEM";
+        boot = derivation { name = "boot"; inherit system; builder = "/never-run"; };
+        shell = "${boot}/bin/sh";
+        stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+        dep = derivation {
+          name = "dep";
+          inherit system;
+          builder = "/never-run";
+          src = ./dep-src.txt;
+        };
+        fixture = derivation {
+          name = "build-fail";
+          inherit system dep;
+          builder = "/never-run";
+          src = ./fixture.txt;
+        };
+      in {
+        packages.SYSTEM.default = derivation {
+          name = "consumer";
+          inherit system stdenv;
+          builder = shell;
+          fixture = builtins.unsafeDiscardOutputDependency fixture.drvPath;
+        };
+        devShells.SYSTEM.default = derivation {
+          name = "nix-shell";
+          inherit system stdenv;
+          builder = shell;
+          fixture = builtins.unsafeDiscardOutputDependency fixture.drvPath;
+        };
+      };
+    }"#
+    .replace("SYSTEM", &system);
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("flake.nix"), flake).unwrap();
+    fs::write(tmp.path().join("dep-src.txt"), "dep-data\n").unwrap();
+    fs::write(tmp.path().join("fixture.txt"), "fixture-data\n").unwrap();
+    let root = LocalFlake::snapshot(tmp.path(), |_| true).unwrap();
+    let sources = root
+        .fetch::<io::Empty>(|_| panic!("no flake inputs"))
+        .unwrap();
+    let pkg = root.closure(&sources, &system, "default").unwrap();
+    let shell_closure = root
+        .resolve_installable(&sources, &system, Installable::DevShell(None))
+        .unwrap()
+        .closure;
+
+    let env = &pkg.derivations[&pkg.drv_path].json["env"];
+    let fixture_drv = env["fixture"].as_str().unwrap().to_owned();
+    let dep_drv = pkg.derivations[&fixture_drv].json["inputs"]["drvs"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .map(|k| format!("/nix/store/{k}"))
+        .unwrap();
+    assert!(pkg.source_derivations.contains_key(&fixture_drv));
+    assert!(pkg.source_derivations.contains_key(&dep_drv));
+
+    let boot_out = env["builder"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("/bin/sh")
+        .unwrap()
+        .to_owned();
+    let stdenv_out = env["stdenv"].as_str().unwrap().to_owned();
+    let mut cache = FakeCache::new();
+    cache.add(
+        &boot_out,
+        Node::Dir(vec![(
+            "bin",
+            Node::Dir(vec![("sh", Node::File(b"sh".to_vec(), true))]),
+        )]),
+        &[],
+    );
+    cache.add(
+        &stdenv_out,
+        Node::Dir(vec![("setup", Node::File(b"".to_vec(), false))]),
+        &[&boot_out],
+    );
+    let client = cache.client();
+
+    // Package planning materializes both `fixture.drv` and its `inputDrv`
+    // `dep.drv` plus their `inputSrcs`, without probing the cache for `.drv`
+    // files or building/probing `fixture` or `dep`'s outputs.
+    let dirs = Dirs::new();
+    let plan = root
+        .plan(
+            &pkg,
+            None,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    assert_eq!(plan.builds(), [pkg.drv_path.as_str()]);
+    assert!(!cache.requested(&fixture_drv));
+    assert!(!cache.requested(&dep_drv));
+    assert!(!cache.requested(&pkg.derivations[&fixture_drv].outputs["out"]));
+    assert!(!cache.requested(&pkg.derivations[&dep_drv].outputs["out"]));
+
+    let fixture_obj = plan
+        .objects()
+        .find(|o| o.store_path == fixture_drv)
+        .unwrap();
+    let dep_obj = plan.objects().find(|o| o.store_path == dep_drv).unwrap();
+    assert_eq!(
+        fs::read_to_string(&fixture_obj.path).unwrap(),
+        pkg.source_derivations[&fixture_drv]
+    );
+    assert_eq!(
+        fs::read_to_string(&dep_obj.path).unwrap(),
+        pkg.source_derivations[&dep_drv]
+    );
+    assert!(fixture_obj.references.contains(&dep_drv));
+    assert_eq!(fixture_obj.references.len(), 2);
+    assert_eq!(dep_obj.references.len(), 1);
+
+    // Development shells (staged, recorded + replayed, and planned) also stage
+    // the full `.drv` + source closure without cache entries for `.drv` files.
+    let shell_dirs = Dirs::new();
+    let local_sources: BTreeMap<String, &[u8]> = shell_closure
+        .generated_sources
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_slice()))
+        .collect();
+    let staged = dev_shell_inputs(
+        &shell_closure,
+        &client,
+        &shell_dirs.store,
+        &local_sources,
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert!(staged.iter().any(|o| o.store_path == fixture_drv));
+    assert!(staged.iter().any(|o| o.store_path == dep_drv));
+
+    let rec_dirs = Dirs::new();
+    let (_, receipt) = root
+        .dev_shell_recorded(&shell_closure, &client, &rec_dirs.store, |key| {
+            cache.fetch(key)
+        })
+        .unwrap();
+    receipt
+        .replay(&root, &shell_closure, &client, &rec_dirs.store)
+        .unwrap();
+    root.plan_dev_shell(
+        &shell_closure,
+        &client,
+        rec_dirs.build_dirs(),
+        PlanOptions::new(),
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+
+    // Tampered ATerms or missing `.drv` entries fail closed during planning.
+    let mut tampered = pkg.clone();
+    tampered
+        .source_derivations
+        .insert(fixture_drv.clone(), "Derive()".into());
+    let bad_dirs = Dirs::new();
+    assert!(matches!(
+        root.plan(
+            &tampered,
+            None,
+            &client,
+            bad_dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        ),
+        Err(BuildError::Invalid(msg)) if msg.contains(&fixture_drv)
+    ));
+
+    let mut stripped = pkg.clone();
+    stripped.source_derivations.remove(&dep_drv);
+    assert!(matches!(
+        root.plan(
+            &stripped,
+            None,
+            &client,
+            bad_dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        ),
+        Err(BuildError::Invalid(msg)) if msg.contains(&dep_drv)
+    ));
+}
+
+#[test]
+fn to_file_referencing_discarded_drv_stages_drv_closure() {
+    use jdix_nix_build::LocalFlake;
+
+    let system = format!("{}-{OS}", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }: let
+        system = "SYSTEM";
+        boot = derivation { name = "boot"; inherit system; builder = "/never-run"; };
+        shell = "${boot}/bin/sh";
+        stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+        dep = derivation {
+          name = "dep";
+          inherit system;
+          builder = "/never-run";
+          src = ./dep-src.txt;
+        };
+        fixture = derivation {
+          name = "build-fail";
+          inherit system dep;
+          builder = "/never-run";
+          src = ./fixture.txt;
+        };
+        refFile = builtins.toFile "drv-ref.txt" (builtins.unsafeDiscardOutputDependency fixture.drvPath);
+      in {
+        packages.SYSTEM.default = derivation {
+          name = "consumer";
+          inherit system stdenv refFile;
+          builder = shell;
+        };
+      };
+    }"#
+    .replace("SYSTEM", &system);
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("flake.nix"), flake).unwrap();
+    fs::write(tmp.path().join("dep-src.txt"), "dep-data\n").unwrap();
+    fs::write(tmp.path().join("fixture.txt"), "fixture-data\n").unwrap();
+    let root = LocalFlake::snapshot(tmp.path(), |_| true).unwrap();
+    let sources = root
+        .fetch::<io::Empty>(|_| panic!("no flake inputs"))
+        .unwrap();
+    let mut pkg = root.closure(&sources, &system, "default").unwrap();
+
+    let env = &pkg.derivations[&pkg.drv_path].json["env"];
+    let ref_file = env["refFile"].as_str().unwrap().to_owned();
+    let boot_out = env["builder"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("/bin/sh")
+        .unwrap()
+        .to_owned();
+    let stdenv_out = env["stdenv"].as_str().unwrap().to_owned();
+
+    // Verify `jdix-nix-eval` retained both `fixture.drv` and its `inputDrv`
+    // `dep.drv` through `builtins.toFile`.
+    let fixture_drv = pkg
+        .source_derivations
+        .keys()
+        .find(|path| path.ends_with("-build-fail.drv"))
+        .cloned()
+        .expect("expected build-fail.drv in source_derivations");
+    let dep_drv = pkg.derivations[&fixture_drv].json["inputs"]["drvs"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .map(|k| format!("/nix/store/{k}"))
+        .unwrap();
+    assert!(pkg.source_derivations.contains_key(&dep_drv));
+    assert!(
+        pkg.generated_text_references
+            .get(&ref_file)
+            .is_some_and(|refs| refs.contains(&fixture_drv)),
+        "expected generated_text_references for {ref_file} to contain {fixture_drv}"
+    );
+
+    // Also verify `collect_source_derivations` follows `.drv` paths inside a
+    // generated source NAR even when the `.drv` is not a direct `inputSrcs` edge.
+    let mut ref_nar = Vec::new();
+    token(&mut ref_nar, b"nix-archive-1");
+    encode(
+        &mut ref_nar,
+        &Node::File(fixture_drv.as_bytes().to_vec(), false),
+    );
+    let ref_hash: [u8; 32] = sha2::Sha256::digest(&ref_nar).into();
+    let generated_path = jdix_store::identity::nar("drv-ref.txt", ref_hash, &[]).unwrap();
+    let generated_name = generated_path
+        .strip_prefix("/nix/store/")
+        .unwrap()
+        .to_owned();
+    let old_name = ref_file.strip_prefix("/nix/store/").unwrap().to_owned();
+    let mut copied_pkg = pkg.clone();
+    copied_pkg.sources.remove(&ref_file);
+    copied_pkg.sources.insert(generated_path.clone());
+    copied_pkg.generated_text_references.remove(&ref_file);
+    let root_drv = copied_pkg.drv_path.clone();
+    let srcs = copied_pkg.derivations.get_mut(&root_drv).unwrap().json["inputs"]["srcs"]
+        .as_array_mut()
+        .unwrap();
+    for src in srcs.iter_mut() {
+        if src.as_str() == Some(old_name.as_str()) {
+            *src = serde_json::json!(generated_name);
+        }
+    }
+    copied_pkg
+        .generated_sources
+        .insert(generated_path.clone(), ref_nar);
+
+    // A copied/filtered NAR in `generated_sources` (NOT in
+    // `generated_text_references`) that merely contains a retained `.drv`
+    // path string must NOT stage that recipe or its dependencies.
+    let mut copied_cache = FakeCache::new();
+    copied_cache.add(
+        &boot_out,
+        Node::Dir(vec![(
+            "bin",
+            Node::Dir(vec![("sh", Node::File(b"sh".to_vec(), true))]),
+        )]),
+        &[],
+    );
+    copied_cache.add(
+        &stdenv_out,
+        Node::Dir(vec![("setup", Node::File(b"".to_vec(), false))]),
+        &[&boot_out],
+    );
+    let copied_client = copied_cache.client();
+    let copied_dirs = Dirs::new();
+    let copied_plan = root
+        .plan(
+            &copied_pkg,
+            None,
+            &copied_client,
+            copied_dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| copied_cache.fetch(key),
+        )
+        .unwrap();
+    assert!(!copied_cache.requested(&fixture_drv));
+    assert!(!copied_cache.requested(&dep_drv));
+    assert!(
+        copied_plan
+            .objects()
+            .all(|o| o.store_path != fixture_drv && o.store_path != dep_drv),
+        "reference-free copied file must not stage retained .drv recipes"
+    );
+
+    // When `generated_text_references` records the real `.drv` reference,
+    // `collect_source_derivations` stages both `fixture.drv` and `dep.drv`.
+    pkg = copied_pkg;
+    pkg.generated_text_references
+        .insert(generated_path, [fixture_drv.clone()].into_iter().collect());
+
+    let mut cache = FakeCache::new();
+    cache.add(
+        &boot_out,
+        Node::Dir(vec![(
+            "bin",
+            Node::Dir(vec![("sh", Node::File(b"sh".to_vec(), true))]),
+        )]),
+        &[],
+    );
+    cache.add(
+        &stdenv_out,
+        Node::Dir(vec![("setup", Node::File(b"".to_vec(), false))]),
+        &[&boot_out],
+    );
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let plan = root
+        .plan(
+            &pkg,
+            None,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+
+    assert!(!cache.requested(&fixture_drv));
+    assert!(!cache.requested(&dep_drv));
+    let fixture_obj = plan
+        .objects()
+        .find(|o| o.store_path == fixture_drv)
+        .expect("expected fixture.drv to be staged");
+    let dep_obj = plan
+        .objects()
+        .find(|o| o.store_path == dep_drv)
+        .expect("expected dep.drv to be staged");
+    assert_eq!(
+        fs::read_to_string(&fixture_obj.path).unwrap(),
+        pkg.source_derivations[&fixture_drv]
+    );
+    assert_eq!(
+        fs::read_to_string(&dep_obj.path).unwrap(),
+        pkg.source_derivations[&dep_drv]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn sandboxed_build_reads_discarded_drv_source_closure_and_replays_offline() {
+    use jdix_nix_build::LocalFlake;
+
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }: let
+        system = "SYSTEM";
+        boot = derivation { name = "boot"; inherit system; builder = "/never-run"; };
+        sh = "${boot}/bin/sh";
+        stdenv = derivation { name = "stdenv"; inherit system; shell = sh; builder = sh; };
+        dep = derivation {
+          name = "dep";
+          inherit system;
+          builder = "/never-run";
+          src = ./dep-src.txt;
+        };
+        fixture = derivation {
+          name = "build-fail";
+          inherit system dep;
+          builder = "/never-run";
+          src = ./fixture.txt;
+        };
+      in {
+        packages.SYSTEM.default = derivation {
+          name = "consumer";
+          inherit system stdenv;
+          builder = sh;
+          fixture = builtins.unsafeDiscardOutputDependency fixture.drvPath;
+          depDrv = builtins.unsafeDiscardStringContext dep.drvPath;
+          fixtureSrc = builtins.unsafeDiscardStringContext "${./fixture.txt}";
+          depSrc = builtins.unsafeDiscardStringContext "${./dep-src.txt}";
+          args = [ "-ec" ''
+            test -f "$fixture"
+            test -f "$depDrv"
+            read -r a < "$fixtureSrc"
+            read -r b < "$depSrc"
+            printf '%s:%s\n' "$a" "$b" > "$out"
+          '' ];
+        };
+      };
+    }"#
+    .replace("SYSTEM", &system);
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("flake.nix"), flake).unwrap();
+    fs::write(tmp.path().join("dep-src.txt"), "dep-ok\n").unwrap();
+    fs::write(tmp.path().join("fixture.txt"), "fixture-ok\n").unwrap();
+    let root = LocalFlake::snapshot(tmp.path(), |_| true).unwrap();
+    let sources = root
+        .fetch::<io::Empty>(|_| panic!("no flake inputs"))
+        .unwrap();
+    let pkg = root.closure(&sources, &system, "default").unwrap();
+    let env = &pkg.derivations[&pkg.drv_path].json["env"];
+    let boot_out = env["builder"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("/bin/sh")
+        .unwrap();
+    let mut cache = FakeCache::new();
+    cache.add(
+        boot_out,
+        Node::Dir(vec![(
+            "bin",
+            Node::Dir(vec![("sh", Node::File(shell, true))]),
+        )]),
+        &[],
+    );
+    cache.add(
+        env["stdenv"].as_str().unwrap(),
+        Node::Dir(vec![("setup", Node::File(b"exit 1".to_vec(), false))]),
+        &[boot_out],
+    );
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let recorded = root
+        .plan_recorded(
+            &pkg,
+            "out",
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    let (report, receipt) = recorded
+        .execute_trusted(&dirs.prefix, &dirs.prefix)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&report.relocation.objects[0].path).unwrap(),
+        "fixture-ok:dep-ok\n"
+    );
+
+    let replay_prefix = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let replay_path = replay_prefix.path().canonicalize().unwrap();
+    let replayed = receipt
+        .replay(
+            &root,
+            (&pkg, "out"),
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            (&replay_path, &replay_path),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&replayed.relocation.objects[0].path).unwrap(),
+        "fixture-ok:dep-ok\n"
+    );
 }
 
 #[cfg(target_os = "linux")]

@@ -81,6 +81,7 @@ pub(in crate::eval) struct Recorded {
     pub(in crate::eval) outputs: Rc<BTreeMap<String, String>>,
     inputs: Vec<(String, Vec<serde_json::Value>)>,
     pub(in crate::eval) sources: Vec<String>,
+    aterm: String,
 }
 
 fn bare(path: &str) -> &str {
@@ -92,7 +93,7 @@ impl Recorded {
         self,
         pending: &mut Vec<String>,
         sources: &mut BTreeSet<String>,
-    ) -> (BTreeMap<String, String>, serde_json::Value) {
+    ) -> ((BTreeMap<String, String>, serde_json::Value), String) {
         use serde_json::{Map, Value, json};
         let mut drvs = Map::new();
         for (path, outputs) in self.inputs {
@@ -127,7 +128,7 @@ impl Recorded {
         if let Some(attrs) = self.structured {
             json["structuredAttrs"] = Value::Object(attrs);
         }
-        (Rc::unwrap_or_clone(self.outputs), json)
+        ((Rc::unwrap_or_clone(self.outputs), json), self.aterm)
     }
 
     // Version 4 names store objects by their base names. Structured
@@ -137,6 +138,7 @@ impl Recorded {
         structured: Option<serde_json::Map<String, serde_json::Value>>,
         outputs: Rc<BTreeMap<String, String>>,
         fixed: Option<FixedHash>,
+        aterm: String,
     ) -> Self {
         use serde_json::Value;
         let env = match structured {
@@ -175,6 +177,7 @@ impl Recorded {
                 .iter()
                 .map(|path| (*path).to_owned())
                 .collect(),
+            aterm,
         }
     }
 }
@@ -411,7 +414,13 @@ impl<'a> Eval<'a> {
                     .ok_or(Error::Limit)?;
                 records.insert(
                     fixed.drv_path.clone(),
-                    Recorded::new(&recipe, structured, outputs.clone(), Some(hash)),
+                    Recorded::new(
+                        &recipe,
+                        structured,
+                        outputs.clone(),
+                        Some(hash),
+                        fixed.aterm,
+                    ),
                 );
             }
             Ok(Computed {
@@ -434,7 +443,7 @@ impl<'a> Eval<'a> {
                     .ok_or(Error::Limit)?;
                 records.insert(
                     ordinary.drv_path.clone(),
-                    Recorded::new(&recipe, structured, outputs.clone(), None),
+                    Recorded::new(&recipe, structured, outputs.clone(), None, ordinary.aterm),
                 );
             }
             Ok(Computed {

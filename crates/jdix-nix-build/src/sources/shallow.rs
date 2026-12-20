@@ -224,6 +224,16 @@ impl ShallowGitSources<'_> {
                 &("source", path, hex::encode(Sha256::digest(nar))),
             )?;
         }
+        for (path, aterm) in &graph.source_derivations {
+            serde_json::to_writer(
+                &mut digest,
+                &(
+                    "source-drv",
+                    path,
+                    hex::encode(Sha256::digest(aterm.as_bytes())),
+                ),
+            )?;
+        }
         for (path, drv) in &graph.derivations {
             serde_json::to_writer(&mut digest, &("drv", path, &drv.outputs, &drv.json))?;
         }

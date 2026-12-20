@@ -233,8 +233,9 @@ pub struct ClosureDerivation {
 /// computes it. A deep `.drvPath` dependency includes the referenced
 /// recipes, all their outputs and their transitive sources. A reference
 /// converted by `unsafeDiscardOutputDependency` lists the recipe as a
-/// source without requesting its outputs. These logical identities do
-/// not supply recipe bytes, realise outputs or authorize a builder.
+/// source without requesting its outputs. Recipes referenced as sources carry
+/// their ATerms in [Self::source_derivations]; these logical identities do
+/// not realise outputs or authorize a builder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlakeClosure {
     /// The selected attribute, such as `packages.x86_64-linux.default`,
@@ -262,6 +263,16 @@ pub struct FlakeClosure {
     /// symlink cannot be used as a standalone source. Use `builtins.path`
     /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
+    /// Real `.drv` recipe references carried by generated text sources
+    /// (such as `builtins.toFile`), keyed by the generated source's full
+    /// store path. Filtered copies and input copies are absent because they
+    /// are reference-free even if their file contents mention a `.drv` path.
+    pub generated_text_references: BTreeMap<String, BTreeSet<String>>,
+    /// Evaluated ATerm text for `.drv` recipes referenced as plain sources
+    /// (such as via `builtins.unsafeDiscardOutputDependency x.drvPath`), plus
+    /// their recursive input `.drv` files, keyed by full `.drv` store path.
+    /// Empty when no derivation references a `.drv` recipe among its sources.
+    pub source_derivations: BTreeMap<String, String>,
     /// Logical output store paths read during evaluation, mapped to the
     /// `sha256:<base32>` NAR digest of the verified archive the evaluator read.
     /// Any build, substitution or runtime closure that requires one of these
@@ -496,7 +507,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
     };
     match run_locked(lock, root, root_dir, inputs, system, job, options)? {
         (Outcome::Closure(found, imported_outputs), ignored_nix_config) => Ok(
-            EvaluationStep::from_selection(found, ignored_nix_config, imported_outputs),
+            EvaluationStep::from_selection(*found, ignored_nix_config, imported_outputs),
         ),
         (Outcome::Printed(..), _) => unreachable!("a closure job prints nothing"),
     }
@@ -535,7 +546,7 @@ impl Job<'_> {
 }
 
 enum Outcome {
-    Closure(closure::Selection, BTreeMap<String, String>),
+    Closure(Box<closure::Selection>, BTreeMap<String, String>),
     Printed(Option<String>, crate::Printed),
 }
 
@@ -718,7 +729,10 @@ fn run_locked(
                     .map_err(|_| Error::Unsupported("generated source with unconfined links"))?;
             }
         }
-        Ok((Outcome::Closure(result, imported_outputs), ignored))
+        Ok((
+            Outcome::Closure(Box::new(result), imported_outputs),
+            ignored,
+        ))
     });
     if result.is_ok() {
         task.finish();

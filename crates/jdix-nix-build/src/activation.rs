@@ -1206,6 +1206,10 @@ struct StoredResult {
     sources: BTreeSet<String>,
     // Bodies follow the JSON document in this order.
     generated_sources: Vec<String>,
+    #[serde(default)]
+    generated_text_references: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    source_derivations: BTreeMap<String, String>,
     program: Option<String>,
     ignored_nix_config: Vec<String>,
 }
@@ -1224,6 +1228,8 @@ impl From<&ResolvedInstallable> for StoredResult {
                 .collect(),
             sources: closure.sources.clone(),
             generated_sources: closure.generated_sources.keys().cloned().collect(),
+            generated_text_references: closure.generated_text_references.clone(),
+            source_derivations: closure.source_derivations.clone(),
             program: resolved.program.clone(),
             ignored_nix_config: resolved
                 .ignored_nix_config
@@ -1287,6 +1293,26 @@ impl StoredResult {
         if !derivations.contains_key(&self.drv_path) {
             return None;
         }
+        for (path, aterm) in &self.source_derivations {
+            let drv = derivations.get(path)?;
+            let name = path
+                .strip_prefix("/nix/store/")?
+                .split_once('-')
+                .map(|(_, name)| name)?;
+            let inputs = drv.json.get("inputs")?;
+            let mut refs = Vec::new();
+            for input in inputs.get("drvs")?.as_object()?.keys() {
+                refs.push(format!("/nix/store/{input}"));
+            }
+            for src in inputs.get("srcs")?.as_array()? {
+                refs.push(format!("/nix/store/{}", src.as_str()?));
+            }
+            let ref_slices: Vec<&str> = refs.iter().map(String::as_str).collect();
+            let expected = jdix_store::identity::text(name, aterm.as_bytes(), &ref_slices).ok()?;
+            if expected != *path {
+                return None;
+            }
+        }
         Some(ResolvedInstallable {
             closure: FlakeClosure {
                 attribute: self.attribute.clone(),
@@ -1295,6 +1321,8 @@ impl StoredResult {
                 derivations,
                 sources: self.sources.clone(),
                 generated_sources: generated,
+                generated_text_references: self.generated_text_references.clone(),
+                source_derivations: self.source_derivations.clone(),
                 imported_outputs: BTreeMap::new(),
             },
             program: self.program.clone(),

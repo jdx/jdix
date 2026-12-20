@@ -138,6 +138,53 @@ pub fn install_fixed_nar(
     install_recursive_nar(store, store_path, nar, Some(hash))
 }
 
+/// Maximum byte size of a single materialized store text object, such as a `.drv`.
+pub const MAX_TEXT: usize = 16 << 20;
+
+/// Materialize one Nix text store object, such as an evaluated `.drv` recipe,
+/// as a sealed regular file in a private or system store.
+///
+/// Recomputes [crate::identity::text] from the object's store name, `contents`
+/// SHA-256 and `references` (excluding self-references) before publishing or
+/// reusing `<store>/<hash>-<name>`. The caller must also materialize every
+/// store object in `references` before mounting the closure.
+pub fn install_text(
+    store: &Path,
+    store_path: &str,
+    contents: &[u8],
+    references: &[&str],
+) -> io::Result<InstalledSource> {
+    let bad_path = || invalid("invalid text object store path");
+    crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
+    if contents.len() > MAX_TEXT {
+        return Err(invalid("text object exceeds size limit"));
+    }
+    if references.contains(&store_path) {
+        return Err(invalid("text object cannot reference itself"));
+    }
+    let basename = &store_path[PREFIX.len()..];
+    let (_, name) = basename.split_once('-').ok_or_else(bad_path)?;
+    let expected_path = crate::identity::text(name, contents, references)
+        .map_err(|_| invalid("invalid text object name or reference"))?;
+    if expected_path != store_path {
+        return Err(invalid("text object does not match its store path"));
+    }
+    let mut nar = Vec::with_capacity(contents.len() + 128);
+    for token in [
+        crate::nar::MAGIC,
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        contents,
+        b")",
+    ] {
+        crate::nar::write_string(&mut nar, token)?;
+    }
+    let digest: [u8; 32] = Sha256::digest(&nar).into();
+    publish_verified_nar(store, basename, &nar, digest)
+}
+
 fn install_recursive_nar(
     store: &Path,
     store_path: &str,
@@ -172,6 +219,15 @@ fn install_recursive_nar(
     {
         return Err(invalid("source NAR does not match its store path"));
     }
+    publish_verified_nar(store, basename, nar, digest)
+}
+
+fn publish_verified_nar(
+    store: &Path,
+    basename: &str,
+    nar: &[u8],
+    digest: [u8; 32],
+) -> io::Result<InstalledSource> {
     // The system store keeps links verbatim, as at their original paths.
     let verbatim = crate::system::guard(store)?;
     if store.canonicalize()?.as_os_str() != store.as_os_str() {

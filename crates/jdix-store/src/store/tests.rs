@@ -1472,6 +1472,117 @@ fn a_refused_store_keeps_its_stages_and_is_never_created() {
 }
 
 #[test]
+fn install_text_checks_name_contents_and_references_before_publishing() {
+    use crate::derivation::{Derivation, Input};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("store");
+    private_dir(&store).unwrap();
+
+    let src = crate::identity::text("fixture.txt", b"hello\n", &[]).unwrap();
+    let dep = Derivation {
+        name: "dep",
+        system: "x86_64-linux",
+        builder: "/bin/sh",
+        outputs: BTreeSet::from(["out"]),
+        args: vec![],
+        env: BTreeMap::from([
+            ("builder", "/bin/sh"),
+            ("name", "dep"),
+            ("system", "x86_64-linux"),
+        ]),
+        inputs: BTreeMap::new(),
+        sources: BTreeSet::from([src.as_str()]),
+    }
+    .compute()
+    .unwrap();
+    let drv = Derivation {
+        name: "fixture",
+        system: "x86_64-linux",
+        builder: "/bin/sh",
+        outputs: BTreeSet::from(["out"]),
+        args: vec![],
+        env: BTreeMap::from([
+            ("builder", "/bin/sh"),
+            ("name", "fixture"),
+            ("system", "x86_64-linux"),
+        ]),
+        inputs: BTreeMap::from([(
+            dep.drv_path.as_str(),
+            Input {
+                input_hash: dep.input_hash,
+                outputs: BTreeSet::from(["out"]),
+            },
+        )]),
+        sources: BTreeSet::from([src.as_str()]),
+    }
+    .compute()
+    .unwrap();
+
+    // Tampered contents, missing/extra references, wrong name, or self-reference fail closed.
+    assert!(
+        super::install_text(&store, &drv.drv_path, b"Derive()", &[&dep.drv_path, &src]).is_err()
+    );
+    assert!(
+        super::install_text(
+            &store,
+            &drv.drv_path,
+            drv.aterm.as_bytes(),
+            &[&dep.drv_path]
+        )
+        .is_err()
+    );
+    assert!(
+        super::install_text(
+            &store,
+            &drv.drv_path,
+            drv.aterm.as_bytes(),
+            &[&dep.drv_path, &src, &drv.outputs["out"]],
+        )
+        .is_err()
+    );
+    assert!(
+        super::install_text(
+            &store,
+            &drv.drv_path,
+            drv.aterm.as_bytes(),
+            &[&dep.drv_path, &src, &drv.drv_path],
+        )
+        .is_err()
+    );
+    let renamed = format!("{}-other.drv", &drv.drv_path[.."/nix/store/".len() + 32]);
+    assert!(
+        super::install_text(
+            &store,
+            &renamed,
+            drv.aterm.as_bytes(),
+            &[&dep.drv_path, &src]
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+
+    let first = super::install_text(
+        &store,
+        &drv.drv_path,
+        drv.aterm.as_bytes(),
+        &[&dep.drv_path, &src],
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&first.path).unwrap(), drv.aterm);
+    assert!(first.path.metadata().unwrap().permissions().readonly());
+    let reused = super::install_text(
+        &store,
+        &drv.drv_path,
+        drv.aterm.as_bytes(),
+        &[&src, &dep.drv_path],
+    )
+    .unwrap();
+    assert_eq!(reused, first);
+}
+
+#[test]
 fn root_symlinks_into_verified_dependencies_install_and_rehash_as_signed() {
     let dep_name = &DEP[PREFIX.len()..];
     let dep_bytes = tree("file", ".");

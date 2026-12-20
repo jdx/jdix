@@ -202,6 +202,7 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
     store_dir(store)?;
     let root = closure.drv_path.as_str();
     let graph = Derivations::new(closure)?;
+    super::validate_source_derivations(closure, &graph.edges)?;
     let edges = &graph.edges[root];
     if let Some(input) = &edges.dynamic {
         return Err(Unsupported(format!(
@@ -210,10 +211,21 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
     }
     let shell = graph.shell(root)?;
     for path in sources.keys() {
-        if !closure.sources.contains(path) {
+        if !closure.sources.contains(path)
+            || closure.derivations.contains_key(path)
+            || closure.source_derivations.contains_key(path)
+        {
             return Err(Invalid(format!("undeclared local source {path}")));
         }
     }
+    let super::SourceDerivations {
+        drvs: needed_drvs,
+        extra_sources,
+    } = super::collect_source_derivations(
+        closure,
+        &graph.edges,
+        edges.srcs.iter().map(String::as_str),
+    )?;
     super::validate_imported_outputs(&closure.imported_outputs)?;
 
     let mut cache = Cache {
@@ -242,10 +254,22 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
         if !closure.sources.contains(&path) {
             return Err(Invalid(format!("undeclared shell source {path}")));
         }
+        if closure.derivations.contains_key(&path) {
+            continue;
+        }
         if sources.contains_key(&path) {
             local.insert(path);
         } else {
             roots.insert(path.clone(), format!("source {path} of {root}"));
+        }
+    }
+    for (owner, src_path) in extra_sources {
+        if sources.contains_key(&src_path) {
+            local.insert(src_path);
+        } else {
+            roots
+                .entry(src_path.clone())
+                .or_insert_with(|| format!("source {src_path} of {owner}"));
         }
     }
     let shell_object = format!("{STORE}{}", object_name(&shell)?);
@@ -265,6 +289,7 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
         }
         error
     })?;
-    cache.install_sources(local, sources)?;
+    let mut local_sources = cache.install_sources(local, sources)?;
+    cache.install_source_derivations(&needed_drvs, closure, &graph.edges, &mut local_sources)?;
     Ok(cache)
 }

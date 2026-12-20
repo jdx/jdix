@@ -1568,3 +1568,109 @@ fn identical_catalogs_in_different_trees_share_the_verified_allowance() {
         "okok"
     );
 }
+
+#[test]
+fn discarded_output_dependency_keeps_verified_aterms_for_the_recipe_closure_only() {
+    let flake = r#"{
+      outputs = { self }: let
+        system = "x86_64-linux";
+        boot = derivation {
+          name = "boot";
+          inherit system;
+          builder = "/bin/sh";
+          src = ./boot.txt;
+        };
+        helper = derivation {
+          name = "helper";
+          inherit system;
+          builder = "/bin/sh";
+        };
+        fixture = derivation {
+          name = "build-fail";
+          inherit system;
+          builder = "${boot}/bin/sh";
+          extra = ./extra.txt;
+          nested = builtins.unsafeDiscardOutputDependency helper.drvPath;
+        };
+        unrelated = derivation {
+          name = "output-only";
+          inherit system;
+          builder = "/bin/sh";
+        };
+      in {
+        packages.x86_64-linux.plain = unrelated;
+        packages.x86_64-linux.default = derivation {
+          name = "consumer";
+          inherit system unrelated;
+          builder = "/bin/sh";
+          fixture = builtins.unsafeDiscardOutputDependency fixture.drvPath;
+        };
+      };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("flake.lock", &lock),
+        ("boot.txt", "boot\n"),
+        ("extra.txt", "extra\n"),
+    ]);
+    let root_source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+
+    let plain = flake_closure(&lock, &root_source, &BTreeMap::new(), SYSTEM, "plain").unwrap();
+    assert!(plain.source_derivations.is_empty());
+
+    let graph = flake_closure(&lock, &root_source, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let fixture_drv = graph.derivations[&graph.drv_path].json["env"]["fixture"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let helper_drv = graph.derivations[&fixture_drv].json["env"]["nested"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let boot_drv = graph
+        .derivations
+        .iter()
+        .find_map(|(path, drv)| (drv.json["name"] == "boot").then(|| path.clone()))
+        .unwrap();
+    let unrelated_drv = plain.drv_path;
+
+    // Only the `.drv` referenced as a source and its recursive `.drv` closure
+    // (`boot` via `inputDrvs` and `helper` via `.drv` `inputSrcs`) carry ATerms;
+    // the consumer itself and ordinary output-only dependencies do not.
+    assert_eq!(
+        graph.source_derivations.keys().cloned().collect::<Vec<_>>(),
+        {
+            let mut expected = vec![fixture_drv.clone(), helper_drv.clone(), boot_drv.clone()];
+            expected.sort();
+            expected
+        }
+    );
+    assert!(!graph.source_derivations.contains_key(&graph.drv_path));
+    assert!(!graph.source_derivations.contains_key(&unrelated_drv));
+
+    // Every retained ATerm hashes with its declared `.drv` + source references
+    // to its exact store path, without referencing derivation outputs.
+    for (drv_path, aterm) in &graph.source_derivations {
+        let name = &drv_path["/nix/store/".len() + 33..];
+        let inputs = &graph.derivations[drv_path].json["inputs"];
+        let mut refs: Vec<String> = inputs["drvs"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|d| format!("/nix/store/{d}"))
+            .collect();
+        refs.extend(
+            inputs["srcs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| format!("/nix/store/{}", s.as_str().unwrap())),
+        );
+        let ref_slices: Vec<&str> = refs.iter().map(String::as_str).collect();
+        assert_eq!(
+            jdix_store::identity::text(name, aterm.as_bytes(), &ref_slices).unwrap(),
+            *drv_path
+        );
+    }
+}
