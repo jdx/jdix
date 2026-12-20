@@ -87,13 +87,14 @@ fn only_references_to_no_object_of_the_closure_dangle() {
     assert!(paths.rewrite(&mut text).unwrap());
     assert!(text.starts_with(b"/home/user/.p/_"));
     assert_eq!(paths.dangling(), BTreeSet::from([HELLO.to_owned()]));
-    // A path that shares an object's hash names that object to Nix. Unless
-    // it continues that object's path, it names nothing relocation maps.
-    let mut renamed = format!("{}-extra", &objects[0].store_path[..43]).into_bytes();
-    assert_eq!(
-        paths.rewrite(&mut renamed).unwrap_err().kind(),
-        ErrorKind::InvalidData
-    );
+    // A path that shares an object's hash without matching or extending that
+    // object's path maps to the reserved dangling namespace of the same length.
+    let renamed_path = format!("{}-extra", &objects[0].store_path[..43]);
+    let mut renamed = renamed_path.as_bytes().to_vec();
+    assert!(paths.rewrite(&mut renamed).unwrap());
+    assert_eq!(renamed.len(), renamed_path.len());
+    assert!(renamed.starts_with(b"/home/user/.p/_"));
+    assert!(paths.dangling().contains(&renamed_path));
     // A dangling path needs room for an alias like any object. Without it,
     // relocation fails instead of writing a path that could resolve.
     let long = format!("/{}", "x".repeat(SOURCE.len() - 2));

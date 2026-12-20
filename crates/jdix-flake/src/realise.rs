@@ -18,6 +18,7 @@ use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -42,6 +43,9 @@ pub struct Session {
     pub applied: RefCell<nix_config::Applied>,
     pub root: PathBuf,
     pub cache: Cache,
+    /// Variables `builtins.getEnv` reads, as with `--impure`. `None` keeps
+    /// evaluation pure: every name reads as `""`.
+    pub environment: Option<BTreeMap<String, String>>,
 }
 
 impl Session {
@@ -70,6 +74,7 @@ impl Session {
             applied: RefCell::default(),
             root: settings.root.clone(),
             cache: Cache::open(&settings.cache_dir)?,
+            environment: None,
             settings,
             report,
             trust,
@@ -196,7 +201,13 @@ impl Session {
     ) -> Result<ResolvedInstallable> {
         let resolved = flake
             .snapshot
-            .resolve_installable_with_fetches(inputs, &self.system(), installable, fetches)
+            .resolve_installable_with_env(
+                inputs,
+                &self.system(),
+                installable,
+                fetches,
+                self.environment.as_ref(),
+            )
             .map_err(|err| self.flake_error(flake, err))?;
         Ok(resolved)
     }
@@ -653,10 +664,7 @@ impl Session {
         }
         // A fixed output is never substituted as a root. The local planner
         // fetches it by its pinned hash.
-        let fixed = closure
-            .derivations
-            .get(&closure.drv_path)
-            .is_some_and(|drv| drv.json["outputs"][name].get("hash").is_some());
+        let fixed = is_fixed_output(closure, name);
         if substituted.is_none() && !fixed {
             let task = Task::start(format!("substituting {}", short_name(&logical)));
             let substituter = self.substituter();
@@ -785,14 +793,8 @@ impl Session {
                 closure.drv_path
             )));
         }
-        match check_sandbox() {
-            Ok(SandboxCheck::Verified) => {}
-            Ok(_) => return Err(Error::msg("could not verify the build sandbox")),
-            Err(err) => {
-                return Err(Error::msg(format!(
-                    "the build sandbox is unavailable: {err}"
-                )));
-            }
+        if !is_fixed_output(closure, name) {
+            require_sandbox()?;
         }
         // Fresh state: an earlier failed attempt leaves nothing to trust.
         remove_tree(&work)?;
@@ -824,6 +826,7 @@ impl Session {
         substituter.flush_debug(&*self.report);
         let recorded = recorded?;
         task.finish();
+        check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
         announce(&*self.report, recorded.plan());
         let mut send = self.sender();
         let (package, receipt) = recorded.realize_trusted_with_requests(|request| send(request))?;
@@ -835,6 +838,30 @@ impl Session {
         })?;
         Ok(report)
     }
+}
+
+fn is_fixed_output(closure: &jdix_nix_eval::verified::FlakeClosure, name: &str) -> bool {
+    closure
+        .derivations
+        .get(&closure.drv_path)
+        .is_some_and(|drv| drv.json["outputs"][name].get("hash").is_some())
+}
+
+fn require_sandbox() -> Result<()> {
+    match check_sandbox() {
+        Ok(SandboxCheck::Verified) => Ok(()),
+        Ok(_) => Err(Error::msg("could not verify the build sandbox")),
+        Err(err) => Err(Error::msg(format!(
+            "the build sandbox is unavailable: {err}"
+        ))),
+    }
+}
+
+fn check_sandbox_for_plan(builds: &[String], probe: impl FnOnce() -> Result<()>) -> Result<()> {
+    if builds.is_empty() {
+        return Ok(());
+    }
+    probe()
 }
 
 pub(crate) struct Substituter {
@@ -1469,5 +1496,33 @@ mod tests {
             let runtime = Runtime::open(&root, &format!("output:{out_b}")).unwrap();
             assert_eq!(runtime.read::<String>().unwrap(), None);
         }
+    }
+
+    #[test]
+    fn sandbox_check_is_skipped_when_plan_has_no_builds() {
+        let mut probed = false;
+        let result = check_sandbox_for_plan(&[], || {
+            probed = true;
+            Err(Error::msg("sandbox unavailable"))
+        });
+        assert!(result.is_ok());
+        assert!(!probed);
+    }
+
+    #[test]
+    fn sandbox_check_fails_closed_when_plan_has_builds() {
+        let mut probed = false;
+        let builds = vec!["/nix/store/00000000000000000000000000000000-pkg.drv".to_owned()];
+        let result = check_sandbox_for_plan(&builds, || {
+            probed = true;
+            Err(Error::msg("sandbox unavailable"))
+        });
+        assert!(probed);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("sandbox unavailable")
+        );
     }
 }

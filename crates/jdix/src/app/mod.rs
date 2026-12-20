@@ -156,7 +156,11 @@ impl Context {
                 "--override-input yet, except with 'flake lock' and 'flake update'".into(),
             ));
         }
-        self.session_for_lock()
+        let mut session = self.session_for_lock()?;
+        if self.globals.impure {
+            session.environment = Some(eval::environment(std::env::vars_os()));
+        }
+        Ok(session)
     }
 
     /// A session for lock commands, which apply `--override-input`
@@ -351,11 +355,26 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         return Err(Error::Usage("no subcommand specified".into()));
     }
     let cli = parse(&split.words)?;
-    // Only `eval` passes the environment to the evaluator. Elsewhere
-    // `builtins.getEnv` would read "" without saying so.
-    if split.globals.impure && !matches!(cli.command, Command::Eval(_)) {
+    // Only evaluating commands forward the environment. Elsewhere
+    // `builtins.getEnv` is never consulted, so refuse `--impure` explicitly.
+    if split.globals.impure
+        && !matches!(
+            cli.command,
+            Command::Build(_)
+                | Command::Run(_)
+                | Command::Shell(_)
+                | Command::Develop(_)
+                | Command::PrintDevEnv(_)
+                | Command::Eval(_)
+                | Command::PathInfo(_)
+                | Command::Flake(args::Flake {
+                    command: FlakeCommand::Show(_),
+                    ..
+                })
+        )
+    {
         return Err(Error::Unsupported(
-            "'--impure' outside 'eval' yet: other commands always evaluate purely".into(),
+            "'--impure' for this command yet: only evaluating commands read the environment".into(),
         ));
     }
     jdix_ui::events::show_build_logs(split.globals.print_build_logs);

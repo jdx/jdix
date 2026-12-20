@@ -164,6 +164,56 @@ fn extra_file_slots_require_an_explicit_closure_profile_on_each_call() {
 }
 
 #[test]
+fn resolve_reads_environment_only_when_supplied() {
+    use jdix_nix_eval::verified::{SourceOptions, resolve_installable_at_with_sources};
+
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = "env-" + (let v = builtins.getEnv "JDIX_TEST_TAG"; in if v == "" then "pure" else v);
+            system = "x86_64-linux";
+            builder = "/never";
+        };
+    }; }"#;
+    let data = archive(&[("flake.nix", flake)]);
+    let root = LargeSource::verify(&data.nar, &data.hash).unwrap();
+    let lock_json = lock(json!({}), json!({}));
+
+    let pure = resolve_installable_at_with_sources(
+        &lock_json,
+        &root,
+        "",
+        &BTreeMap::new(),
+        SYSTEM,
+        Installable::Package("default"),
+        SourceOptions::default(),
+    )
+    .unwrap()
+    .closure;
+    assert_eq!(pure.derivations[&pure.drv_path].json["name"], "env-pure");
+
+    let env = BTreeMap::from([("JDIX_TEST_TAG".to_owned(), "impure".to_owned())]);
+    let impure = resolve_installable_at_with_sources(
+        &lock_json,
+        &root,
+        "",
+        &BTreeMap::new(),
+        SYSTEM,
+        Installable::Package("default"),
+        SourceOptions {
+            environment: Some(&env),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .closure;
+    assert_eq!(
+        impure.derivations[&impure.drv_path].json["name"],
+        "env-impure"
+    );
+    assert_ne!(pure.drv_path, impure.drv_path);
+}
+
+#[test]
 fn large_recipe_arrays_are_bounded_and_require_the_nixpkgs_profile() {
     let flake = r#"{ outputs = { self }: {
         packages.x86_64-linux.default = derivation {

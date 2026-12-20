@@ -336,5 +336,220 @@ class ScoreboardFixesTest(unittest.TestCase):
         )
 
 
+class DrvContextTest(unittest.TestCase):
+    def test_failing_drv_context_extracts_v4_and_legacy_metadata(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            results = tmp_path / "results"
+            compare_dir = results / "compare" / "66" / "shell.-"
+            compare_dir.mkdir(parents=True)
+            pypi_drv = "5rj6drsq9kgvg8klgpc2cispflz7dz1g-levenshtein-0.27.3.whl.drv"
+            fixed_drv = "b5fp44kdp69c5dwk2nnh41zp0l77r1cg-cli-128-fixed-empty.drv"
+            (compare_dir / "shell.native.json").write_text(json.dumps({
+                "derivations": {
+                    pypi_drv: {
+                        "builder": "/nix/store/bash/bin/bash",
+                        "args": ["-e", "/nix/store/cpvmgsf60c4x7wy7zqyh590pihg47ndd-fetch-from-pypi.sh"],
+                        "outputs": {"out": {"method": "flat", "hash": "sha256-abc"}},
+                        "inputs": {
+                            "srcs": ["/nix/store/cpvmgsf60c4x7wy7zqyh590pihg47ndd-fetch-from-pypi.sh"],
+                            "drvs": {"dep.drv": {"outputs": ["out"]}},
+                        },
+                        "env": {
+                            "predictedURL": "https://files.pythonhosted.org/packages/foo.whl",
+                            "big": "x" * 1000,
+                        },
+                    }
+                }
+            }))
+            (compare_dir / "shell.nix.json").write_text(json.dumps({
+                "derivations": {
+                    fixed_drv: {
+                        "builder": "/nix/store/bash/bin/bash",
+                        "args": ["-c", "echo hi"],
+                        "outputs": {"out": {"method": "flat", "hash": "sha256-def"}},
+                        "inputSrcs": ["/nix/store/src-helper.sh"],
+                        "inputDrvs": {"other.drv": ["out"]},
+                        "env": {"outputHashMode": "flat"},
+                    }
+                }
+            }))
+            ctx = types.SimpleNamespace(results=results)
+            sel = scoreboard.Selection("66", "shell", "", "-", True)
+            value = {
+                "status": "error",
+                "error": f"unsupported derivation: /nix/store/{pypi_drv} is not in the binary cache",
+                "runs": [{"error": f"failed planning /nix/store/{fixed_drv}"}],
+            }
+            got = scoreboard.failing_drv_context(ctx, sel, value)
+            self.assertEqual(set(got.keys()), {pypi_drv, fixed_drv})
+            self.assertEqual(
+                got[pypi_drv]["inputs"]["srcs"],
+                ["/nix/store/cpvmgsf60c4x7wy7zqyh590pihg47ndd-fetch-from-pypi.sh"],
+            )
+            self.assertEqual(got[pypi_drv]["inputs"]["drvs"], ["dep.drv"])
+            self.assertTrue(got[pypi_drv]["env"]["big"].endswith("...[truncated]"))
+            self.assertEqual(got[fixed_drv]["inputs"]["srcs"], ["/nix/store/src-helper.sh"])
+            self.assertEqual(got[fixed_drv]["inputs"]["drvs"], ["other.drv"])
+
+    def test_native_selection_attaches_drv_context_on_failure(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            git_dir = tmp_path / "git"
+            git_dir.mkdir()
+            (git_dir / "42.meta").write_text("deadbeef 0\n")
+            results = tmp_path / "results"
+            compare_dir = results / "compare" / "42" / "shell.-"
+            compare_dir.mkdir(parents=True)
+            drv_name = "b5fp44kdp69c5dwk2nnh41zp0l77r1cg-cli-128-fixed-empty.drv"
+            (compare_dir / "shell.native.json").write_text(json.dumps({
+                "derivations": {
+                    drv_name: {
+                        "builder": "/bin/sh",
+                        "args": ["-c", "true"],
+                        "outputs": {"out": {"method": "flat"}},
+                        "inputs": {"srcs": [], "drvs": {}},
+                        "env": {"name": "cli-128-fixed-empty"},
+                    }
+                }
+            }))
+            ctx = types.SimpleNamespace(
+                data=tmp_path,
+                results=results,
+                binary=tmp_path / "real-flakes",
+                system="x86_64-linux",
+            )
+            sel = scoreboard.Selection("42", "shell", "", "-", True)
+            row = {"native": {"drv_path": "/nix/store/root.drv"}}
+            err_msg = f"unsupported derivation: /nix/store/{drv_name} is not in the binary cache"
+
+            def fake_run_limited(cmd, timeout, grace, stdout, stderr, stdin, env):
+                stdout.write(json.dumps({
+                    "status": "error",
+                    "stage": "plan",
+                    "error": err_msg,
+                }).encode() + b"\n")
+                return 0
+
+            with (
+                mock.patch.object(scoreboard.h, "run_limited", side_effect=fake_run_limited),
+                mock.patch.object(scoreboard.h, "time_command", return_value=[]),
+                mock.patch.object(scoreboard.h, "read_time", return_value=(0.1, 10)),
+                mock.patch.object(scoreboard.h, "disk_mib", return_value={}),
+                mock.patch.object(scoreboard, "audit", return_value={}),
+            ):
+                res = scoreboard.native_selection(ctx, sel, row, tmp_path / "work")
+
+            self.assertEqual(res["online"]["error"], err_msg)
+            self.assertIn(drv_name, res["online"]["drv_context"])
+            self.assertEqual(res["online"]["drv_context"][drv_name]["builder"], "/bin/sh")
+
+    def test_error_drv_paths_scans_nested_warm_and_smoke_errors(self):
+        d1 = "/nix/store/11111111111111111111111111111111-warm.drv"
+        d2 = "/nix/store/22222222222222222222222222222222-smoke.drv"
+        d3 = "/nix/store/33333333333333333333333333333333-warm-smoke.drv"
+        d4 = "/nix/store/44444444444444444444444444444444-run-smoke.drv"
+        value = {
+            "status": "error",
+            "warm": {"error": f"warm failed on {d1}", "smoke": {"error": f"warm smoke failed on {d3}"}},
+            "smoke": {"error": f"smoke failed on {d2}"},
+            "runs": [{"smoke": {"error": f"run smoke failed on {d4}"}}],
+        }
+        self.assertEqual(scoreboard._error_drv_paths(value), [d1, d3, d2, d4])
+
+    def test_summarize_drv_prioritizes_fetcher_env_keys_before_cap(self):
+        env = {f"aaa_{i:02d}": f"v{i}" for i in range(scoreboard.DRV_CONTEXT_ENV_KEYS + 10)}
+        env.update({
+            "outputHash": "sha256-deadbeef",
+            "outputHashMode": "flat",
+            "predictedURL": "https://example.invalid/a.tar.gz",
+            "url": "https://example.invalid/b.tar.gz",
+            "urls": "https://example.invalid/c.tar.gz",
+            "pname": "example",
+            "version": "1.2.3",
+            "src": "/nix/store/src",
+            "builder": "/bin/sh",
+        })
+        summary = scoreboard._summarize_drv({"env": env})
+        self.assertEqual(len(summary["env"]), scoreboard.DRV_CONTEXT_ENV_KEYS)
+        for key in (
+            "outputHash",
+            "outputHashMode",
+            "predictedURL",
+            "url",
+            "urls",
+            "pname",
+            "version",
+            "src",
+            "builder",
+        ):
+            self.assertIn(key, summary["env"])
+
+    def test_native_selection_attaches_drv_context_on_selection_mismatch(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            git_dir = tmp_path / "git"
+            git_dir.mkdir()
+            (git_dir / "42.meta").write_text("deadbeef 0\n")
+            results = tmp_path / "results"
+            compare_dir = results / "compare" / "42" / "package.default"
+            compare_dir.mkdir(parents=True)
+            realized_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-realized.drv"
+            matched_name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-matched.drv"
+            (compare_dir / "package.native.json").write_text(json.dumps({
+                "derivations": {
+                    realized_name: {
+                        "builder": "/bin/sh",
+                        "args": [],
+                        "outputs": {},
+                        "inputs": {"srcs": [], "drvs": {}},
+                        "env": {"name": "realized"},
+                    },
+                    matched_name: {
+                        "builder": "/bin/sh",
+                        "args": [],
+                        "outputs": {},
+                        "inputs": {"srcs": [], "drvs": {}},
+                        "env": {"name": "matched"},
+                    },
+                }
+            }))
+            ctx = types.SimpleNamespace(
+                data=tmp_path,
+                results=results,
+                binary=tmp_path / "real-flakes",
+                system="x86_64-linux",
+            )
+            sel = scoreboard.Selection("42", "package", "default", "-", True)
+            row = {"native": {"drv_path": f"/nix/store/{matched_name}"}}
+
+            def fake_run_limited(cmd, timeout, grace, stdout, stderr, stdin, env):
+                stdout.write(json.dumps({
+                    "status": "ok",
+                    "drv_path": f"/nix/store/{realized_name}",
+                }).encode() + b"\n")
+                return 0
+
+            with (
+                mock.patch.object(scoreboard.h, "run_limited", side_effect=fake_run_limited),
+                mock.patch.object(scoreboard.h, "time_command", return_value=[]),
+                mock.patch.object(scoreboard.h, "read_time", return_value=(0.1, 10)),
+                mock.patch.object(scoreboard.h, "disk_mib", return_value={}),
+                mock.patch.object(scoreboard, "audit", return_value={}),
+            ):
+                res = scoreboard.native_selection(ctx, sel, row, tmp_path / "work")
+
+            self.assertEqual(res["online"]["status"], "error")
+            self.assertEqual(res["online"]["stage"], "selection")
+            self.assertIn(realized_name, res["online"]["drv_context"])
+            self.assertIn(matched_name, res["online"]["drv_context"])
+
+
 if __name__ == "__main__":
     unittest.main()

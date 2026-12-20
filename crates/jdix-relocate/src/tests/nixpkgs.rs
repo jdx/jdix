@@ -65,10 +65,11 @@ fn a_suffix_maps_through_the_longest_object_and_never_onto_another() {
     assert!(paths.rewrite(&mut text).unwrap());
     assert_eq!(text, format!("{local}-bin-extra").as_bytes());
     let other = format!("{}-other", &jq[..43]);
-    assert_eq!(
-        paths.rewrite(&mut other.into_bytes()).unwrap_err().kind(),
-        ErrorKind::InvalidData
-    );
+    let mut other_bytes = other.as_bytes().to_vec();
+    assert!(paths.rewrite(&mut other_bytes).unwrap());
+    assert_eq!(other_bytes.len(), other.len());
+    assert!(other_bytes.starts_with(b"/home/user/.p/_"));
+    assert!(paths.dangling().contains(&other));
     // Under a 50-byte prefix, jq-1.8.2's alias is `A` and jq-1.8.2-bin's is
     // `AAAAA`. `A` and a suffix `AAAA` would spell the second, so refuse,
     // in either case, as macOS volumes ignore it.

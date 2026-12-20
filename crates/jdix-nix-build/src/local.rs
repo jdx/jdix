@@ -337,6 +337,20 @@ impl LocalFlake {
         installable: Installable<'_>,
         fetcher: &dyn crate::LockedFetcher,
     ) -> Result<ResolvedInstallable, BuildError> {
+        self.resolve_installable_with_env(inputs, system, installable, fetcher, None)
+    }
+
+    /// Like [Self::resolve_installable_with_fetches], supplying variables
+    /// that `builtins.getEnv` may read (as with `--impure`). `None` keeps
+    /// evaluation pure: every name reads as `""`.
+    pub fn resolve_installable_with_env(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        fetcher: &dyn crate::LockedFetcher,
+        environment: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<ResolvedInstallable, BuildError> {
         let root = self.bound_source(inputs)?;
         inputs.resolve_installable_at(
             &root,
@@ -345,6 +359,7 @@ impl LocalFlake {
             installable,
             SourceOptions {
                 fetcher: Some(fetcher),
+                environment,
                 ..self.source_options()
             },
         )

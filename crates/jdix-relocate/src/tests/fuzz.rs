@@ -77,9 +77,11 @@ fn overlapping_store_mentions_still_rewrite_the_reference() {
     assert!(memchr::memmem::find(&bytes, closure[0].as_bytes()).is_none());
     assert!(bytes.starts_with(b"#!/nix/store/"));
 
-    let mut unmapped = format!("/nix/store{}-x", &closure[0][..43]).into_bytes();
-    let err = paths.rewrite(&mut unmapped).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let dangling_path = format!("{}-x", &closure[0][..43]);
+    let mut unmapped = format!("/nix/store{dangling_path}").into_bytes();
+    assert!(paths.rewrite(&mut unmapped).unwrap());
+    assert!(paths.dangling().contains(&dangling_path));
+    assert!(memchr::memmem::find(&unmapped, dangling_path.as_bytes()).is_none());
 }
 
 proptest! {

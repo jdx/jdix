@@ -411,6 +411,7 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
         .replace("@LEGACY@", if cmd.legacy { "true" } else { "false" });
     let mut request = AttributeRequest::new(Attribute::Outputs);
     request.apply = Some(&classifier);
+    request.environment = session.environment.as_ref();
     let evaluated = flake
         .snapshot
         .evaluate_attribute(&inputs, &session.system(), request, Some(&fetches))

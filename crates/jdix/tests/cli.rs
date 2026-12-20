@@ -69,11 +69,15 @@ fn usage_errors() {
         1,
         "error: unrecognised flag '--frobnicate'\nTry 'nix --help' for more information.\n",
     );
-    let out = fx.shim().args(["build", "--impure", "."]).output().unwrap();
+    let out = fx
+        .shim()
+        .args(["flake", "lock", "--impure", "."])
+        .output()
+        .unwrap();
     assert_failure(
         &out,
         1,
-        "error: jdix does not support '--impure' outside 'eval' yet: other commands always evaluate purely\n",
+        "error: jdix does not support '--impure' for this command yet: only evaluating commands read the environment\n",
     );
     let out = fx.shim().arg("frobnicate").output().unwrap();
     assert_failure(
@@ -1977,4 +1981,73 @@ fn dot_config_and_local_files_integrate_with_trust_grants() {
         .unwrap();
     assert_success(&out);
     assert_eq!(stdout(&out), "44\n");
+}
+
+#[test]
+fn build_and_path_info_read_environment_only_with_impure() {
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let sys = system();
+    fs::write(
+        dir.path().join("flake.nix"),
+        format!(
+            r#"{{ outputs = {{ self }}: {{
+  packages.{sys}.default = derivation {{
+    name = "env-" + (let v = builtins.getEnv "JDIX_TEST_TAG"; in if v == "" then "pure" else v);
+    system = "{sys}";
+    builder = "/never";
+  }};
+}}; }}"#
+        ),
+    )
+    .unwrap();
+    let flake = dir.path().display().to_string();
+
+    // Pure mode ignores the environment variable and reads "".
+    let pure = fx
+        .shim()
+        .env("JDIX_TEST_TAG", "impure")
+        .args(["build", "--dry-run", "--json", &flake])
+        .output()
+        .unwrap();
+    assert_success(&pure);
+    let pure_json: serde_json::Value = serde_json::from_str(&stdout(&pure)).unwrap();
+    assert!(
+        pure_json[0]["drvPath"]
+            .as_str()
+            .unwrap()
+            .ends_with("-env-pure.drv"),
+        "{pure_json}"
+    );
+
+    // --impure forwards the environment variable to build.
+    let impure = fx
+        .shim()
+        .env("JDIX_TEST_TAG", "impure")
+        .args(["build", "--impure", "--dry-run", "--json", &flake])
+        .output()
+        .unwrap();
+    assert_success(&impure);
+    let impure_json: serde_json::Value = serde_json::from_str(&stdout(&impure)).unwrap();
+    assert!(
+        impure_json[0]["drvPath"]
+            .as_str()
+            .unwrap()
+            .ends_with("-env-impure.drv"),
+        "{impure_json}"
+    );
+
+    // --impure forwards the environment variable to path-info.
+    let info = fx
+        .shim()
+        .env("JDIX_TEST_TAG", "impure")
+        .args(["path-info", "--impure", &flake])
+        .output()
+        .unwrap();
+    assert_eq!(info.status.code(), Some(1));
+    assert!(
+        stderr(&info).contains("-env-impure.drv"),
+        "stderr: {}",
+        stderr(&info)
+    );
 }
