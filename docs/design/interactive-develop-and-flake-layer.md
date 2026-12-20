@@ -979,7 +979,12 @@ evaluates, fetches, builds, runs setup, or runs the hook.
     never repeats one a session stored, even after the file was deleted or
     damaged. The session stores the value it last applied (a missing file
     counts as empty), and every prompt reads the file and compares its
-    value with the stored one. A
+    value with the stored one. The order matters: prepare stores the layer
+    in the `ActivationCache` before it writes the new value, and a prompt
+    that recomputes reads the file before it looks up the layer. The value
+    a session stores is then never newer than the layer it applied; a
+    prepare that finishes between the two reads costs one more recompute
+    at the next prompt, never a stale layer kept. A
     different value recomputes, even when no layer is prepared yet, so after
     a "not prepared" prompt the next prompt picks up the layer as soon as
     `mise install` finishes. This is a direct comparison, not hook-env's
