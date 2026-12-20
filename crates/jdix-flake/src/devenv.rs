@@ -628,9 +628,6 @@ fn dev_shell_plan(
             Ok(plan)
         }
         Err(substitution) => {
-            if session.settings.offline {
-                return Err(substitution.into());
-            }
             session.report.debug(&format!(
                 "building the development shell's inputs: {substitution}"
             ));
