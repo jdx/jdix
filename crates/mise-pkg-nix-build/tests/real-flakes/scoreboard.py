@@ -1284,16 +1284,31 @@ def cold_cache(ctx, pid, prime_dirs, out):
     return result
 
 
-def nix_smoke(store_nix, program, args):
+def installation_mounts(store_nix, installation):
+    """Nix's own paths over a project store, as its runs saw them. Nix
+    registers its installation as valid and sees each path through a mount
+    at `/nix/store/<name>`, so the project store holds only an empty
+    directory there. A program sharing a path with Nix, such as its glibc,
+    finds nothing without these."""
+    mounts = []
+    for path in sorted(installation.iterdir()) if installation else ():
+        if (store_nix / "store" / path.name).is_dir():
+            mounts += ["--ro-bind", str(path), f"/nix/store/{path.name}"]
+    return mounts
+
+
+def nix_smoke(store_nix, program, args, installation=None):
     """Run a program from a Nix store, mounted read-only at /nix: no
-    network, empty home, no credentials."""
+    network, empty home, no credentials. `installation` is the store of
+    Nix's own paths, mounted over their empty directories."""
     # A build-only selection is skipped whether or not it has a program.
     if args is None:
         return {"status": "skipped"}
     if not program:
         return {"status": "no-program"}
     cmd = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
-           "--ro-bind", str(store_nix / "store"), "/nix/store", "--proc", "/proc", "--dev", "/dev",
+           "--ro-bind", str(store_nix / "store"), "/nix/store",
+           *installation_mounts(store_nix, installation), "--proc", "/proc", "--dev", "/dev",
            "--tmpfs", "/tmp", "--setenv", "HOME", "/tmp", "--setenv", "PATH", str(Path(program).parent),
            "--", program, *args]
     with tempfile.TemporaryFile() as output:
@@ -1451,7 +1466,7 @@ def nix_selection(ctx, selection, row, prime_dirs, prime, out, cache=None):
             paths = [p for p in tail(out / "cold.out", 10 ** 6).split() if p.startswith("/nix/store/")]
             program = row["nix"].get("program") if selection.kind == "app" else (
                 main_program(dirs.nix, paths, row))
-            result["smoke"] = nix_smoke(dirs.nix, program, selection.smoke_args())
+            result["smoke"] = nix_smoke(dirs.nix, program, selection.smoke_args(), nix.store)
             declared = row.get("mainProgram") if selection.kind != "app" else None
             if result["smoke"]["status"] == "no-program" and declared is not None:
                 result["smoke"] = h.missing_program(declared)
