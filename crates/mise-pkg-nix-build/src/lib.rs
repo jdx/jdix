@@ -192,6 +192,26 @@ impl BuildError {
     }
 }
 
+impl BuildError {
+    /// Whether a development command may have started before this error:
+    /// starting it or waiting for it failed ([SandboxError::Command]), or
+    /// removing its scratch or snapshot failed after it ran. Any other error
+    /// from running a development shell's command was raised before the
+    /// command started, so a caller can undo what it prepared for it, such
+    /// as a marker that the command is running.
+    pub fn may_have_launched(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if matches!(self, Self::DevShellCleanup(_)) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if self.snapshot_cleanup().is_some() {
+            return true;
+        }
+        matches!(self, Self::Sandbox(SandboxError::Command(_)))
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     #[cfg(target_os = "macos")]
@@ -372,5 +392,31 @@ impl BuildPlan {
             recipe_id: self.id.clone(),
             tree_sha256,
         })
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::{BuildError, SandboxError};
+    use std::io::ErrorKind;
+
+    #[test]
+    fn only_errors_once_a_command_runs_may_have_launched() {
+        let started = BuildError::from(SandboxError::Command(ErrorKind::Other.into()));
+        assert!(started.may_have_launched());
+        // A sandbox tool that fails its probe, or any check before the
+        // command, never started it.
+        let probe = BuildError::from(SandboxError::Launch(ErrorKind::NotFound.into()));
+        assert!(!probe.may_have_launched());
+        assert!(!BuildError::Invalid("expected a development command".into()).may_have_launched());
+        #[cfg(target_os = "linux")]
+        {
+            let cleanup = BuildError::from(super::SnapshotCleanup {
+                directory: "/snapshot".into(),
+                outcome: Err(ErrorKind::Other.into()),
+                source: ErrorKind::Other.into(),
+            });
+            assert!(cleanup.may_have_launched());
+        }
     }
 }
