@@ -53,7 +53,18 @@ pub(super) fn check_identity(registry: &Path, object: &Object) -> io::Result<Opt
     };
     match check() {
         Ok(dir) => Ok(Some(dir)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // A recorded local output commits to its identity the same way.
+            let Some(local) = super::local::recorded(registry, &object.store_path)? else {
+                return Ok(None);
+            };
+            if identity(&local)? != identity(object)? {
+                return Err(invalid("conflicting local inventory metadata"));
+            }
+            Ok(Some(store::open_private(
+                &registry.join(super::local::DIRECTORY),
+            )?))
+        }
         Err(e) => Err(e),
     }
 }
@@ -97,13 +108,15 @@ impl Registry {
     /// but then retains it and its dependencies permanently.
     /// This list alone does not authorize use or deletion.
     ///
-    /// Returns WouldBlock during publication. An entry with no recorded
-    /// proof is a local output, such as one built here, and is left out:
-    /// GC keeps it and every object its files or links name, see
-    /// [crate::gc::RootKind::Local]. An interrupted install, a pre-registry
-    /// store or a direct [Client::install] leave such entries too. Retry
-    /// [Self::install] with authenticated narinfos to record their proofs
-    /// on warm reuse, after which GC can remove them. Damaged or conflicting records require
+    /// Returns WouldBlock during publication. A local output, such as one
+    /// built here, that [crate::system::SystemStore::import_nar] recorded is
+    /// listed from its record, with an empty `url`. An entry with neither a
+    /// proof nor a current record is left out: GC keeps it and every object
+    /// its files or links name, see [crate::gc::RootKind::Local]. So is a
+    /// recorded one that names such an entry. An interrupted install, a
+    /// pre-registry store or a direct [Client::install] leave such entries
+    /// too. Retry [Self::install] with authenticated narinfos to record
+    /// their proofs on warm reuse, after which GC can remove them. Damaged or conflicting records require
     /// reconciliation with all writers stopped. Never treat an error as an
     /// empty inventory. Older registry readers reject the new metadata
     /// directory, so only use compatible readers and writers in this store.
@@ -144,6 +157,7 @@ impl Observation<'_> {
         store::open_private(&registry)?;
         let directory = registry.join(DIRECTORY);
         let mut objects = Vec::new();
+        let mut locals = Vec::new();
         // Whether any proof was ever recorded, checked once.
         let mut proofs = None;
         let claimed = store::Claimed::read(&self.registry.store)?;
@@ -173,18 +187,25 @@ impl Observation<'_> {
                     recorded
                 }
             };
-            if !recorded {
-                continue;
-            }
             let path = format!("{}{name}", metadata::PREFIX);
-            match authenticated(&directory, client, &path) {
-                Ok(object) => objects.push(object),
-                // A local output: the snapshot keeps it and what it refers
-                // to. See [super::local].
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+            if recorded {
+                match authenticated(&directory, client, &path) {
+                    Ok(object) => {
+                        objects.push(object);
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            // A local output. One without a current record is left out, and
+            // the snapshot keeps it and what it names. See [super::local].
+            if let Some(local) = super::local::current(&registry, &path, &entry.metadata()?)? {
+                locals.push(local);
             }
         }
+        let (locals, _kept) = super::local::resolve(&objects, locals);
+        objects.extend(locals);
         objects.sort_unstable_by(|a, b| a.store_path.cmp(&b.store_path));
         Ok(objects)
     }

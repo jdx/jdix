@@ -227,6 +227,7 @@ pub(crate) fn import_verbatim<R: Read>(
     check: impl FnOnce() -> io::Result<()>,
     store_path: &str,
     expected: (u64, &str),
+    references: &[String],
     nar: R,
 ) -> io::Result<PathBuf> {
     crate::metadata::path_hash(store_path).ok_or_else(|| invalid("invalid store path"))?;
@@ -240,13 +241,25 @@ pub(crate) fn import_verbatim<R: Read>(
         fingerprinted: false,
     };
     let open = || Ok(BufReader::new(nar));
-    let publication = install_archive(&path, &links, expected, false, None, || Ok(()), open)?;
+    // A stale record goes under the name's publication lock, held until
+    // the new record is written below.
+    let admit = || crate::gc::clear_local(store, store_path);
+    let publication = install_archive(&path, &links, expected, false, None, admit, open)?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
         // An earlier or concurrent publication may not have synced its
         // rename yet, or that sync failed: sync before reporting success.
         sync_store(&File::open(store)?)?;
     }
+    // The object verified against `expected`, so record it for GC. Still
+    // under the store's shared lock, so no GC pass sees it unrecorded but
+    // after a crash. A publication holds its name's lock through this; a
+    // reuse takes the same lock, so it records after the publisher does.
+    let _reuse = match &publication {
+        Publication::Reused => crate::gc::lock_reuse(store)?,
+        Publication::Published { .. } => None,
+    };
+    crate::gc::record_local(store, store_path, expected, references)?;
     Ok(path)
 }
 

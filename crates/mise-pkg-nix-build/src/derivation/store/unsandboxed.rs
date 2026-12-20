@@ -6,6 +6,8 @@ use super::{Built, STORE, StorePlan, remove_tree};
 use crate::{BuildError, LocalObject};
 use BuildError::{Invalid, Unsupported};
 use command_fds::{CommandFdExt, FdMapping};
+use mise_pkg_store::Object;
+use mise_pkg_store::gc::{Lease, Registry};
 use mise_pkg_store::system::{Claim, SystemStore};
 use rustix::process::{Pid, Signal};
 use std::fs;
@@ -108,7 +110,29 @@ impl StorePlan {
         let lock = reserve(&self.directory)?;
         let mut keep = Keep::No;
         let result = HeldStore::open(&system).and_then(|store| {
-            let inputs = claim_inputs(&system, &store, self.closure.values())?;
+            let (inputs, in_place) = claim_inputs(&system, &store, self.closure.values())?;
+            // The inputs used in place are kept from GC until the build ends.
+            let registry = match registry(&system) {
+                Ok(registry) => registry,
+                Err(error) => {
+                    release_inputs(inputs)?;
+                    return Err(error);
+                }
+            };
+            let objects = match local_inputs(registry.as_ref(), &store, &in_place) {
+                Ok(objects) => objects,
+                Err(error) => {
+                    release_inputs(inputs)?;
+                    return Err(error);
+                }
+            };
+            let leases = match lease_inputs(registry.as_ref(), &objects) {
+                Ok(leases) => leases,
+                Err(error) => {
+                    release_inputs(inputs)?;
+                    return Err(error);
+                }
+            };
             let outputs = self
                 .outputs
                 .values()
@@ -119,7 +143,7 @@ impl StorePlan {
                     store.check(&system)?;
                     Ok(outputs)
                 });
-            match outputs {
+            let result = match outputs {
                 Ok(outputs) => {
                     self.run_unsandboxed(&store, &lock, outputs, inputs, &mut keep, open)
                 }
@@ -127,7 +151,13 @@ impl StorePlan {
                     release_inputs(inputs)?;
                     Err(error)
                 }
+            };
+            // Processes the builder started may still read the inputs: keep
+            // them until this process exits.
+            if !matches!(keep, Keep::No) {
+                std::mem::forget(leases);
             }
+            result
         });
         match keep {
             Keep::No if result.is_err() => {
@@ -358,6 +388,75 @@ fn open_up_tree(path: &Path, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// The system store's GC registry, if it has one.
+fn registry(system: &SystemStore) -> Result<Option<Registry>, BuildError> {
+    match Registry::open(&system.path()) {
+        Ok(registry) => Ok(Some(registry)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The recorded local outputs among the inputs used in place, to lease.
+/// GC keeps an entry with no record anyway. A signed one, such as a cached
+/// output, is not leased here: like any signed object, it stays only while
+/// something roots it or its grace period lasts.
+fn local_inputs(
+    registry: Option<&Registry>,
+    store: &HeldStore,
+    in_place: &[&LocalObject],
+) -> Result<Vec<Object>, BuildError> {
+    let Some(registry) = registry else {
+        return Ok(Vec::new());
+    };
+    let mut objects = Vec::new();
+    for expected in in_place {
+        if let Some(object) = registry.local(&expected.store_path)? {
+            if object.nar_hash != expected.nar_hash {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} in the system store does not have the input's NAR hash {}",
+                        expected.store_path, expected.nar_hash
+                    ),
+                )
+                .into());
+            }
+            objects.push(object);
+        } else if store.entry(&expected.store_path[STORE.len()..]).is_none() {
+            return Err(gone(&expected.store_path));
+        }
+    }
+    Ok(objects)
+}
+
+/// Lease each object, then check it is still the one at its path, as
+/// [Registry::local] asks: GC may have removed it before the lease.
+fn lease_inputs<'a>(
+    registry: Option<&'a Registry>,
+    objects: &'a [Object],
+) -> Result<Vec<Lease<'a>>, BuildError> {
+    let Some(registry) = registry else {
+        return Ok(Vec::new());
+    };
+    let mut leases = Vec::new();
+    for object in objects {
+        leases.push(registry.lease(object)?);
+        if registry.local(&object.store_path)?.as_ref() != Some(object) {
+            return Err(gone(&object.store_path));
+        }
+    }
+    Ok(leases)
+}
+
+fn gone(path: &str) -> BuildError {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("input {path} left the system store during the build; retry it"),
+    )
+    .into()
+}
+
 /// Release every claim, removing what the build left at each path.
 fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
     claims
@@ -374,26 +473,29 @@ fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
 /// after this process dies, removes the copy, so an unsandboxed build adds
 /// no object to the store that reclaim can't account for. An input another
 /// build has claimed fails this one.
+/// Returns the claims and the inputs used in place.
 fn claim_inputs<'a>(
     system: &SystemStore,
     store: &HeldStore,
     closure: impl IntoIterator<Item = &'a LocalObject>,
-) -> Result<Vec<Claim>, BuildError> {
+) -> Result<(Vec<Claim>, Vec<&'a LocalObject>), BuildError> {
     let mut claims = Vec::new();
+    let mut in_place = Vec::new();
     for object in closure {
         if object.path.as_os_str() == object.store_path.as_str() {
+            in_place.push(object);
             continue;
         }
         match claim_input(system, store, object) {
             Ok(Some(claim)) => claims.push(claim),
-            Ok(None) => {}
+            Ok(None) => in_place.push(object),
             Err(error) => {
                 release_inputs(claims)?;
                 return Err(error);
             }
         }
     }
-    Ok(claims)
+    Ok((claims, in_place))
 }
 
 fn claim_input(

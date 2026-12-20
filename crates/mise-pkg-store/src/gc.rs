@@ -18,7 +18,9 @@ mod registry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{Lease, LeasedInstall, Reclaimed, Registry};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use registry::{check_reuse, linked, lock_publication, preflight};
+pub(crate) use registry::{
+    check_reuse, clear_local, linked, lock_publication, lock_reuse, preflight, record_local,
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{ApplicationLease, ClaimError};
@@ -59,10 +61,12 @@ pub enum RootKind {
     /// [crate::gc::Registry::repair] restores the directory modes and then
     /// decides.
     Unverifiable,
-    /// An object that a local output refers to. A local output is a store
-    /// entry with no signed proof, such as an output built and published
-    /// here: it is kept, and so is every object whose hash part appears in
-    /// its files or link targets.
+    /// An object that an unrecorded local output refers to. A local output
+    /// is a store entry with no signed proof, such as an output built and
+    /// published here. One recorded at import is an object like any other.
+    /// One with no current record, or that names such an entry, is kept,
+    /// and so is every object it names: those its record lists, or else
+    /// those whose hash part appears in its files or link targets.
     Local,
 }
 

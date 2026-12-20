@@ -19,6 +19,8 @@ mod install;
 mod inventory;
 mod links;
 mod local;
+
+pub(crate) use local::{clear as clear_local, record as record_local};
 mod reclaim;
 pub use install::LeasedInstall;
 pub(crate) use links::recorded as linked;
@@ -119,6 +121,16 @@ pub(crate) fn check_reuse(store: &Path, name: &str) -> io::Result<()> {
 }
 
 // Only opted-in stores need to serialize the name check and rename.
+/// The lock [lock_publication] takes, for an import that found its object
+/// published already and records it: it waits for a publishing import of
+/// the same name to finish its record.
+pub(crate) fn lock_reuse(store: &Path) -> io::Result<Option<StoreLock>> {
+    let Some(directory) = open_registry(store)? else {
+        return Ok(None);
+    };
+    StoreLock::exclusive(directory).map(Some)
+}
+
 pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<StoreLock>> {
     let Some(directory) = open_registry(store)? else {
         return Ok(None);
@@ -448,7 +460,8 @@ impl Observation<'_> {
             if !missing.remove(path.as_str()) {
                 // An entry with a proof that the inventory leaves out makes
                 // it incomplete. One without is a local output.
-                if inventory::has_record(&self.registry.store.join(DIRECTORY), &path)? {
+                let directory = self.registry.store.join(DIRECTORY);
+                if inventory::has_record(&directory, &path)? {
                     return Err(invalid(Error::Incomplete));
                 }
                 // A store object is a directory or a file. Anything else
@@ -457,18 +470,35 @@ impl Observation<'_> {
                 if !kind.is_dir() && !kind.is_file() {
                     return Err(invalid(Error::Incomplete));
                 }
-                local.push(name.to_owned());
+                let meta = entry.metadata()?;
+                local.push((name.to_owned(), local::current(&directory, &path, &meta)?));
             }
         }
         if !missing.is_empty() {
             return Err(invalid(Error::Incomplete));
         }
-        let mut roots = inventory.roots.to_vec();
+        // A local output the inventory leaves out is kept with what it
+        // names below, whatever roots it. A root naming one, from the
+        // caller or the registry, only keeps it. Only a root naming nothing
+        // in the store is missing.
+        let unlisted = |path: &str| {
+            path.strip_prefix(metadata::PREFIX)
+                .is_some_and(|name| local.iter().any(|(entry, _)| entry.as_str() == name))
+        };
+        let mut roots: Vec<_> = inventory
+            .roots
+            .iter()
+            .filter(|root| graph.contains_key(root.store_path) || !unlisted(root.store_path))
+            .cloned()
+            .collect();
         self.registry.check_roots(|path, kind| {
-            let object = graph
-                .get(path)
-                .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
-                .object;
+            let Some(decision) = graph.get(path) else {
+                if unlisted(path) {
+                    return Ok(None);
+                }
+                return Err(invalid(Error::Missing(path.to_owned())));
+            };
+            let object = decision.object;
             roots.push(Root {
                 kind,
                 store_path: &object.store_path,
@@ -476,12 +506,23 @@ impl Observation<'_> {
             });
             Ok(Some(object))
         })?;
-        // A local output has no signed references. Keep what its files and
-        // links name, which can only keep more. It is itself never in the
-        // graph, so never a candidate.
-        let known = local::by_hash(graph.values().map(|decision| decision.object));
-        for name in &local {
-            for object in local::references(&self.registry.store.join(name), &known)? {
+        // A local output left out of the inventory is kept, and so is what
+        // it names. A recorded one keeps what its record names, whether it
+        // was left out for naming an entry that is or by a caller's
+        // inventory. Every other one has no record to go by, so what its
+        // files and links name is kept, which can only keep more.
+        let known: Vec<_> = graph.values().map(|decision| decision.object).collect();
+        for (name, record) in &local {
+            let named = match record {
+                Some(record) => record
+                    .references
+                    .iter()
+                    .filter_map(|reference| graph.get(reference.as_str()))
+                    .map(|decision| decision.object)
+                    .collect(),
+                None => local::references(&self.registry.store.join(name), &known)?,
+            };
+            for object in named {
                 roots.push(Root {
                     kind: RootKind::Local,
                     store_path: &object.store_path,
@@ -572,6 +613,7 @@ impl Registry {
                 || name == reclaim::DIRECTORY
                 || name == links::DIRECTORY
                 || name == links::QUARANTINE
+                || name == local::DIRECTORY
             {
                 store::open_private(&entry.path())?;
                 continue;

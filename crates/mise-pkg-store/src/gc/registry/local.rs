@@ -1,65 +1,74 @@
 //! Local outputs: store entries with no signed proof, such as an output
 //! built and published here, or an input imported for a build that writes
-//! in place. Nothing signed lists their references, so they are kept, and
-//! so is every object whose hash part appears anywhere in their file
-//! contents, entry names or link targets, as Nix finds the references of
-//! what it builds. A scan can
-//! only keep more objects, never make removing another one unsafe.
-use crate::Object;
-use std::collections::HashMap;
+//! in place.
+//!
+//! [crate::system::SystemStore::import_nar] records each one it publishes
+//! into a store with a registry, at `local-v1/<hash>.local`: its NAR hash
+//! and size, the inode of the entry it was recorded for, and the store
+//! entries whose hash part appears anywhere in its file contents, entry
+//! names or link targets, as Nix finds the references of what it builds. GC then treats it as an
+//! object like any signed one: it keeps it while a root or another kept
+//! object needs it, and otherwise rehashes it against the recorded NAR hash
+//! and removes it.
+//!
+//! An entry is kept, never removed, with every object it names when it has
+//! no record, its record is for an entry since replaced, or one of its
+//! references is itself kept that way. Such an entry is scanned for what
+//! it names on every pass. A scan can only keep more objects, never make
+//! removing another one unsafe.
+use super::{identity, invalid, inventory, metadata, pending_record, read_private_record, store};
+use crate::{Compression, Object};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+
+pub(super) const DIRECTORY: &str = "local-v1";
+const HEADER: &str = "mise-pkg local v1\n";
+/// A record names at most one reference per store entry.
+const MAX_RECORD: u64 = 16 << 20;
 
 /// The length of a store path's hash part.
 const HASH: usize = 32;
 const CHUNK: usize = 64 << 10;
 
+type Hash = [u8; HASH];
+
 fn is_hash_byte(byte: u8) -> bool {
     matches!(byte, b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z')
 }
 
-/// Every object by its hash part.
-pub(super) fn by_hash<'a>(
-    objects: impl IntoIterator<Item = &'a Object>,
-) -> HashMap<&'a [u8], &'a Object> {
-    objects
-        .into_iter()
-        .filter_map(|object| {
-            let name = object.store_path.strip_prefix(crate::metadata::PREFIX)?;
-            Some((name.as_bytes().get(..HASH)?, object))
-        })
-        .collect()
+fn hash_of(path: &str) -> Option<Hash> {
+    let name = path.strip_prefix(metadata::PREFIX)?;
+    name.as_bytes().get(..HASH)?.try_into().ok()
 }
 
-/// Add to `found` every object of `known` whose hash part is in `bytes`.
-/// `carried` leading bytes were already checked as part of an earlier
-/// buffer.
-fn scan<'a>(
-    bytes: &[u8],
-    carried: usize,
-    known: &HashMap<&'a [u8], &'a Object>,
-    found: &mut HashMap<&'a str, &'a Object>,
-) {
+fn key(path: &str) -> io::Result<String> {
+    let hash = metadata::path_hash(path).ok_or_else(|| invalid("invalid local output path"))?;
+    Ok(format!("{hash}.local"))
+}
+
+/// Add to `found` every hash of `known` in `bytes`. `carried` leading bytes
+/// were already checked as part of an earlier buffer.
+fn scan(bytes: &[u8], carried: usize, known: &HashSet<Hash>, found: &mut BTreeSet<Hash>) {
     let mut run = 0;
     for (end, &byte) in bytes.iter().enumerate() {
         run = if is_hash_byte(byte) { run + 1 } else { 0 };
         if run >= HASH && end >= carried {
-            let window = &bytes[end + 1 - HASH..=end];
-            if let Some(object) = known.get(window) {
-                found.insert(&object.store_path, object);
+            let window: Hash = bytes[end + 1 - HASH..=end].try_into().unwrap();
+            if known.contains(&window) {
+                found.insert(window);
             }
         }
     }
 }
 
-/// The objects of `known` that the tree at `path` refers to. Links are
-/// read, never followed.
-pub(super) fn references<'a>(
-    path: &Path,
-    known: &HashMap<&'a [u8], &'a Object>,
-) -> io::Result<Vec<&'a Object>> {
-    let mut found = HashMap::new();
+/// The hashes of `known` that the tree at `path` names in its files or
+/// link targets. Links are read, never followed.
+fn scan_tree(path: &Path, known: &HashSet<Hash>) -> io::Result<BTreeSet<Hash>> {
+    let mut found = BTreeSet::new();
     let mut pending: Vec<PathBuf> = vec![path.to_owned()];
     let context = |path: &Path, error: io::Error| {
         io::Error::new(
@@ -101,9 +110,311 @@ pub(super) fn references<'a>(
             }
         }
     }
-    let mut found: Vec<_> = found.into_values().collect();
-    found.sort_unstable_by(|a, b| a.store_path.cmp(&b.store_path));
     Ok(found)
+}
+
+/// The objects of `known` that the tree at `path` names.
+pub(super) fn references<'a>(path: &Path, known: &[&'a Object]) -> io::Result<Vec<&'a Object>> {
+    let by_hash: HashMap<Hash, &Object> = known
+        .iter()
+        .filter_map(|object| Some((hash_of(&object.store_path)?, *object)))
+        .collect();
+    let hashes = by_hash.keys().copied().collect();
+    Ok(scan_tree(path, &hashes)?
+        .iter()
+        .map(|hash| by_hash[hash])
+        .collect())
+}
+
+/// The full store paths of every entry in `store`, by hash part.
+fn entries(store: &Path) -> io::Result<HashMap<Hash, String>> {
+    let mut entries = HashMap::new();
+    for entry in fs::read_dir(store)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let path = format!("{}{name}", metadata::PREFIX);
+        if name.starts_with('.') || metadata::path_hash(&path).is_none() {
+            continue;
+        }
+        if let Some(hash) = hash_of(&path) {
+            entries.insert(hash, path);
+        }
+    }
+    Ok(entries)
+}
+
+/// A recorded local output and the inode of the entry it was recorded for.
+struct Record {
+    object: Object,
+    inode: u64,
+}
+
+fn encode(record: &Record) -> String {
+    let object = &record.object;
+    format!(
+        "{HEADER}{}\n{}\n{}\n{}\n{}\n",
+        object.store_path,
+        object.nar_hash,
+        object.nar_size,
+        record.inode,
+        object.references.join(" ")
+    )
+}
+
+fn object(store_path: &str, nar_hash: &str, nar_size: u64, references: Vec<String>) -> Object {
+    Object {
+        store_path: store_path.to_owned(),
+        nar_hash: nar_hash.to_owned(),
+        nar_size,
+        references,
+        // As if served as an uncompressed NAR: there is no cache to fetch it
+        // from again.
+        url: String::new(),
+        compression: Compression::None,
+        file_hash: nar_hash.to_owned(),
+        file_size: nar_size,
+    }
+}
+
+fn parse(text: &str, path: &str) -> io::Result<Record> {
+    let bad = || invalid("invalid local output record");
+    let mut lines = text.strip_prefix(HEADER).ok_or_else(bad)?.split('\n');
+    let mut next = || lines.next().ok_or_else(bad);
+    let (store_path, nar_hash, size, inode, references) =
+        (next()?, next()?, next()?, next()?, next()?);
+    if store_path != path || !next()?.is_empty() || lines.next().is_some() {
+        return Err(bad());
+    }
+    let references = references
+        .split(' ')
+        .filter(|reference| !reference.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let record = Record {
+        object: object(
+            store_path,
+            nar_hash,
+            size.parse().map_err(|_| bad())?,
+            references,
+        ),
+        inode: inode.parse().map_err(|_| bad())?,
+    };
+    // Checks the hash, size and references.
+    identity(&record.object)?;
+    Ok(record)
+}
+
+fn read(registry: &Path, path: &str) -> io::Result<Option<Record>> {
+    match read_private_record(&registry.join(DIRECTORY).join(key(path)?), MAX_RECORD) {
+        Ok((_, text)) => parse(&text, path).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The recorded object for `path`, whatever entry is there now, as for a
+/// tree detached for removal or a root being registered.
+pub(super) fn recorded(registry: &Path, path: &str) -> io::Result<Option<Object>> {
+    Ok(read(registry, path)?.map(|record| record.object))
+}
+
+/// The recorded object for the entry at `path`, whose metadata is `entry`,
+/// if its record is for that entry and not one it replaced.
+pub(super) fn current(
+    registry: &Path,
+    path: &str,
+    entry: &fs::Metadata,
+) -> io::Result<Option<Object>> {
+    Ok(read(registry, path)?
+        .filter(|record| record.inode == entry.ino())
+        .map(|record| record.object))
+}
+
+/// Split recorded local outputs into those GC can treat as objects, every
+/// reference of which is one too, and those it keeps as they are.
+pub(super) fn resolve(signed: &[Object], mut locals: Vec<Object>) -> (Vec<Object>, Vec<Object>) {
+    let mut known: HashSet<String> = signed
+        .iter()
+        .chain(&locals)
+        .map(|object| object.store_path.clone())
+        .collect();
+    let mut kept = Vec::new();
+    loop {
+        let (sound, unsound): (Vec<_>, Vec<_>) = locals.into_iter().partition(|object| {
+            object
+                .references
+                .iter()
+                .all(|reference| known.contains(reference))
+        });
+        if unsound.is_empty() {
+            return (sound, kept);
+        }
+        for object in &unsound {
+            known.remove(&object.store_path);
+        }
+        kept.extend(unsound);
+        locals = sound;
+    }
+}
+
+/// Record the local output just published or found at `store_path` in
+/// `store`, with NAR `(nar_size, nar_hash)`, if the store has a registry
+/// and the path has no signed proof. Its references are `references`, the
+/// complete set the caller authenticated, with every store entry its files
+/// name too. One not in the store yet keeps the output as if unrecorded
+/// until it is, so the order of imports never matters. A record already
+/// current for the entry stays when it lists every reference declared now,
+/// so a warm import never changes what roots registered against it.
+/// Otherwise it is rewritten with them all: a root registered against the
+/// old record then fails closed rather than let GC remove a reference. The caller holds the store's shared lock, so no
+/// GC pass runs until the record is in place. A crash before that leaves
+/// the output unrecorded, so kept.
+pub(crate) fn record(
+    store: &Path,
+    store_path: &str,
+    (nar_size, nar_hash): (u64, &str),
+    references: &[String],
+) -> io::Result<()> {
+    let registry = store.join(super::DIRECTORY);
+    match store::open_private(&registry) {
+        Ok(_) => {}
+        // No registry, so no GC.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    if inventory::has_record(&registry, store_path)? {
+        return Ok(());
+    }
+    let name = store_path
+        .strip_prefix(metadata::PREFIX)
+        .ok_or_else(|| invalid("invalid local output path"))?;
+    let path = store.join(name);
+    let meta = path.symlink_metadata()?;
+    let inode = meta.ino();
+    let mut references: BTreeSet<_> = references.iter().cloned().collect();
+    if let Some(current) = current(&registry, store_path, &meta)? {
+        if references.iter().all(|r| current.references.contains(r)) {
+            // An earlier attempt may have renamed it into place and failed
+            // before syncing `local-v1` or its entry in the registry.
+            super::sync_directory(&store::open_private(&registry)?)?;
+            return super::sync_directory(&store::open_private(&registry.join(DIRECTORY))?);
+        }
+        references.extend(current.references);
+    }
+    let entries = entries(store)?;
+    let hashes = entries.keys().copied().collect();
+    references.extend(
+        scan_tree(&path, &hashes)?
+            .iter()
+            .map(|hash| entries[hash].clone()),
+    );
+    let record = Record {
+        object: object(
+            store_path,
+            nar_hash,
+            nar_size,
+            references.into_iter().collect(),
+        ),
+        inode,
+    };
+    identity(&record.object)?;
+    // Never commit a record the reader refuses: that would stop GC.
+    let encoded = encode(&record);
+    if encoded.len() as u64 > MAX_RECORD {
+        return Err(invalid("local output record too large"));
+    }
+    let directory = registry.join(DIRECTORY);
+    match fs::DirBuilder::new().mode(0o700).create(&directory) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    // Repeat on retry: an interrupted create may have left `local-v1` unsynced in the registry.
+    super::sync_directory(&store::open_private(&registry)?)?;
+    let dir = store::open_private(&directory)?;
+    let mut file = pending_record(&directory)?;
+    file.write_all(encoded.as_bytes())?;
+    file.as_file().sync_all()?;
+    // A record for an entry this one replaced is stale: replace it.
+    renameat_with(
+        CWD,
+        file.path(),
+        CWD,
+        directory.join(key(store_path)?),
+        RenameFlags::empty(),
+    )?;
+    file.disable_cleanup(true);
+    super::sync_directory(&dir)
+}
+
+/// Remove the record for `path` if it describes the object `id`, as when
+/// that object was removed. A record a reimport wrote since stays: one of
+/// other bytes, or one for the entry at inode `live`, now at the name.
+pub(super) fn forget(
+    registry: &Path,
+    path: &str,
+    id: &[u8; 32],
+    live: Option<u64>,
+) -> io::Result<()> {
+    let Some(record) = read(registry, path)? else {
+        return Ok(());
+    };
+    if identity(&record.object)? != *id || live == Some(record.inode) {
+        return Ok(());
+    }
+    let directory = registry.join(DIRECTORY);
+    fs::remove_file(directory.join(key(path)?))?;
+    super::sync_directory(&store::open_private(&directory)?)
+}
+
+/// Before publishing a local output at `store_path` in `store`, drop a
+/// record left for an entry that is gone, so that a crash before the new
+/// record is written leaves the output unrecorded, so kept, rather than
+/// described by a record for another tree at a reused inode. The caller
+/// holds the name's publication lock, through writing the new record, so
+/// no concurrent import's record is dropped.
+pub(crate) fn clear(store: &Path, store_path: &str) -> io::Result<()> {
+    let registry = store.join(super::DIRECTORY);
+    let name = store_path
+        .strip_prefix(metadata::PREFIX)
+        .ok_or_else(|| invalid("invalid local output path"))?;
+    match store.join(name).symlink_metadata() {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let directory = registry.join(DIRECTORY);
+    match fs::remove_file(directory.join(key(store_path)?)) {
+        Ok(()) => super::sync_directory(&store::open_private(&directory)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match store::open_private(&directory) {
+            Ok(dir) => super::sync_directory(&dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+impl super::Registry {
+    /// The recorded local output at `store_path`, as
+    /// [Self::objects] lists it, to lease, pin or root while it is in use.
+    /// None if nothing is there, or what is there has no record or one for
+    /// an entry it replaced: GC keeps such an entry anyway.
+    ///
+    /// This takes no lock, so GC may remove the output once it returns.
+    /// Register the lease or pin on the object it returns, then call this
+    /// again and use the output only if it returns the same object, and
+    /// hold the lease through the last use, as for any object.
+    pub fn local(&self, store_path: &str) -> io::Result<Option<Object>> {
+        key(store_path)?;
+        let name = &store_path[metadata::PREFIX.len()..];
+        let entry = match self.store.join(name).symlink_metadata() {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        current(&self.store.join(super::DIRECTORY), store_path, &entry)
+    }
 }
 
 #[cfg(test)]
@@ -113,26 +424,16 @@ mod tests {
     #[test]
     fn a_hash_part_split_across_reads_is_found() {
         let hash = "0123456789abcdfghijklmnpqrsvwxyz";
-        let object = Object {
-            store_path: format!("/nix/store/{hash}-dep"),
-            nar_hash: String::new(),
-            nar_size: 1,
-            references: vec![],
-            url: String::new(),
-            compression: crate::Compression::None,
-            file_hash: String::new(),
-            file_size: 1,
-        };
-        let known = by_hash([&object]);
+        let object = object(&format!("/nix/store/{hash}-dep"), "", 1, vec![]);
         let temp = tempfile::tempdir().unwrap();
         let mut text = vec![b'.'; CHUNK - 10];
         text.extend_from_slice(format!("/nix/store/{hash}-dep/lib").as_bytes());
         fs::write(temp.path().join("file"), &text).unwrap();
-        assert_eq!(references(temp.path(), &known).unwrap(), [&object]);
+        assert_eq!(references(temp.path(), &[&object]).unwrap(), [&object]);
         fs::write(temp.path().join("file"), "no reference here").unwrap();
         std::os::unix::fs::symlink(format!("../{hash}-dep/bin"), temp.path().join("link")).unwrap();
-        assert_eq!(references(temp.path(), &known).unwrap(), [&object]);
+        assert_eq!(references(temp.path(), &[&object]).unwrap(), [&object]);
         fs::remove_file(temp.path().join("link")).unwrap();
-        assert!(references(temp.path(), &known).unwrap().is_empty());
+        assert!(references(temp.path(), &[&object]).unwrap().is_empty());
     }
 }
