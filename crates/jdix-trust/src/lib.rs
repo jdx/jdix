@@ -21,11 +21,12 @@
 //!   arguments.
 //! - [grants_digest] keys caches to the grants they were built under.
 //!
-//! The crate builds on Linux and macOS only. Windows support, at
-//! `%LOCALAPPDATA%\jdix\state\trust`, is <https://github.com/jdx/jdix/issues/529>;
-//! until it lands, mise keeps its own `trusted-configs` on Windows.
+//! The crate supports Linux, macOS, and Windows. On Windows the store lives
+//! at `%LOCALAPPDATA%\jdix\state\trust` (overridable with `JDIX_TRUST_DIR`),
+//! checks owner-SID ownership instead of Unix modes, and refuses reparse
+//! points where Unix refuses symlinks.
 
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
 mod file;
 mod grant;
@@ -159,15 +160,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 ///
 /// `MISE_STATE_DIR` deliberately plays no part, so mise and jdix always see
 /// the same grants.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn trust_dir(
     jdix_trust_dir: Option<&OsStr>,
     xdg_state_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<PathBuf> {
-    fn set(v: Option<&OsStr>) -> Option<&Path> {
-        v.filter(|v| !v.is_empty()).map(Path::new)
-    }
-    if let Some(dir) = set(jdix_trust_dir) {
+    if let Some(dir) = non_empty_path(jdix_trust_dir) {
         if !dir.is_absolute() {
             return Err(Error::invalid(format!(
                 "JDIX_TRUST_DIR must be an absolute path, got {}",
@@ -176,10 +175,10 @@ pub fn trust_dir(
         }
         return Ok(dir.to_path_buf());
     }
-    if let Some(state) = set(xdg_state_home).filter(|p| p.is_absolute()) {
+    if let Some(state) = non_empty_path(xdg_state_home).filter(|p| p.is_absolute()) {
         return Ok(state.join("jdix").join("trust"));
     }
-    match set(home) {
+    match non_empty_path(home) {
         Some(home) if home.is_absolute() => Ok(home.join(".local/state/jdix/trust")),
         Some(home) => Err(Error::invalid(format!(
             "HOME must be an absolute path, got {}",
@@ -191,13 +190,61 @@ pub fn trust_dir(
     }
 }
 
+/// Resolve the trust directory from explicit values on Windows:
+///
+/// 1. `jdix_trust_dir` (`%JDIX_TRUST_DIR%`) when set and non-empty. It must
+///    be absolute.
+/// 2. `local_app_data` (`%LOCALAPPDATA%`) joined with `jdix\state\trust`. It
+///    must be absolute.
+///
+/// `MISE_STATE_DIR` deliberately plays no part, so mise and jdix always see
+/// the same grants.
+#[cfg(target_os = "windows")]
+pub fn trust_dir(
+    jdix_trust_dir: Option<&OsStr>,
+    local_app_data: Option<&OsStr>,
+) -> Result<PathBuf> {
+    if let Some(dir) = non_empty_path(jdix_trust_dir) {
+        if !dir.is_absolute() {
+            return Err(Error::invalid(format!(
+                "JDIX_TRUST_DIR must be an absolute path, got {}",
+                dir.display()
+            )));
+        }
+        return Ok(dir.to_path_buf());
+    }
+    match non_empty_path(local_app_data) {
+        Some(local) if local.is_absolute() => Ok(local.join("jdix").join("state").join("trust")),
+        Some(local) => Err(Error::invalid(format!(
+            "LOCALAPPDATA must be an absolute path, got {}",
+            local.display()
+        ))),
+        None => Err(Error::invalid(
+            "cannot locate the trust store: neither JDIX_TRUST_DIR nor LOCALAPPDATA is set",
+        )),
+    }
+}
+
+fn non_empty_path(v: Option<&OsStr>) -> Option<&Path> {
+    v.filter(|v| !v.is_empty()).map(Path::new)
+}
+
 /// [trust_dir] with the values of `$JDIX_TRUST_DIR`, `$XDG_STATE_HOME` and
-/// `$HOME`.
+/// `$HOME` (on Linux and macOS), or `%JDIX_TRUST_DIR%` and `%LOCALAPPDATA%`
+/// (on Windows).
 pub fn trust_dir_from_env() -> Result<PathBuf> {
     let jdix = std::env::var_os("JDIX_TRUST_DIR");
-    let xdg = std::env::var_os("XDG_STATE_HOME");
-    let home = std::env::var_os("HOME");
-    trust_dir(jdix.as_deref(), xdg.as_deref(), home.as_deref())
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let xdg = std::env::var_os("XDG_STATE_HOME");
+        let home = std::env::var_os("HOME");
+        trust_dir(jdix.as_deref(), xdg.as_deref(), home.as_deref())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let local = std::env::var_os("LOCALAPPDATA");
+        trust_dir(jdix.as_deref(), local.as_deref())
+    }
 }
 
 /// The lowercase hex SHA-256 of `bytes`: the pin for a hook's text (its

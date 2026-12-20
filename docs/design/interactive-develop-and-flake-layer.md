@@ -1117,12 +1117,17 @@ on top of the `project` grant.
   by group or others, or reached through a symlink, and then no grant
   applies. Anyone who can write a grant can run code as the user, so a store
   that might have been written by another user fails closed. Windows checks
-  only ownership.
+  only ownership (security descriptor owner SID matching the current user's
+  token SID, or `BUILTIN\Administrators` for elevated writes) and refuses
+  reparse points where Unix refuses symlinks.
 
 ### File format
 
 One JSON file per project, `v1/projects/<id>.json`, where `<id>` is the
-lowercase SHA-256 of the canonical project root path. Writes to two
+lowercase SHA-256 of the canonical project root path. On Windows, a verbatim
+disk prefix (`\\?\C:\...`) is stripped and an ASCII drive letter is
+uppercased before hashing UTF-8 bytes so `\\?\c:\app`, `\\?\C:\app`, `c:\app`,
+and `C:\app` share one id. Writes to two
 projects never touch the same file, and `--untrust` deletes one file.
 
 ```json

@@ -1,13 +1,17 @@
 use super::grant::module_matches;
-use super::store::rfc3339_utc;
+use super::store::{normalize_windows_root, rfc3339_utc};
 use super::*;
 use std::ffi::OsStr;
 use std::fs;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ROOT: &str = "/home/u/src/app";
+#[cfg(target_os = "windows")]
+const ROOT: &str = r"C:\Users\u\src\app";
 const A: &str = "3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a3f9a";
 const B: &str = "9c1e9c1e9c1e9c1e9c1e9c1e9c1e9c1e9c1e9c1e9c1e9c1e9c1e9c1e9c1e9c1e";
 
@@ -53,6 +57,7 @@ impl Fixture {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
 }
@@ -61,6 +66,7 @@ fn nix_config(subs: &[&str], keys: &[&str]) -> NixConfig {
     NixConfig::new(subs.iter().copied(), keys.iter().copied()).unwrap()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn insecure<T: std::fmt::Debug>(result: Result<T>) -> String {
     match result {
         Err(Error::Insecure { reason, .. }) => reason,
@@ -113,15 +119,23 @@ fn round_trip() {
         dir.join("v1/projects")
             .join(format!("{}.json", project_id(&f.root).unwrap()))
     );
-    assert_eq!(
-        project_id(&f.root).unwrap(),
-        "bb40879b78960cda8aa8d44f13fc7c3b1312ee9a0d1cd7c0bfe9d993e09f6a5c"
-    );
-    for d in [dir.to_path_buf(), dir.join("v1"), dir.join("v1/projects")] {
-        assert_eq!(mode(&d), 0o700, "{}", d.display());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(
+            project_id(&f.root).unwrap(),
+            "bb40879b78960cda8aa8d44f13fc7c3b1312ee9a0d1cd7c0bfe9d993e09f6a5c"
+        );
+        for d in [dir.to_path_buf(), dir.join("v1"), dir.join("v1/projects")] {
+            assert_eq!(mode(&d), 0o700, "{}", d.display());
+        }
+        assert_eq!(mode(&f.file()), 0o600);
+        assert_eq!(mode(&dir.join("v1/lock")), 0o600);
     }
-    assert_eq!(mode(&f.file()), 0o600);
-    assert_eq!(mode(&dir.join("v1/lock")), 0o600);
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(project_id(&f.root).unwrap(), sha256_hex(ROOT.as_bytes()));
+        assert!(dir.join("v1/lock").is_file());
+    }
     // No temporary file is left behind.
     assert_eq!(fs::read_dir(dir.join("v1/projects")).unwrap().count(), 1);
 
@@ -131,6 +145,7 @@ fn round_trip() {
     assert_eq!(fs::read(f.file()).unwrap(), before);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn refuses_group_readable_dir() {
     let f = fixture();
@@ -148,6 +163,7 @@ fn refuses_group_readable_dir() {
     insecure(f.store.load(&f.root));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn refuses_group_readable_file() {
     let f = fixture();
@@ -159,6 +175,7 @@ fn refuses_group_readable_file() {
     assert!(f.store.untrust(&f.root).unwrap());
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn refuses_symlinked_file() {
     let f = fixture();
@@ -170,6 +187,7 @@ fn refuses_symlinked_file() {
     insecure(f.store.allow(&f.root, Grant::env("X").unwrap(), "t"));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn refuses_symlinked_dir() {
     let f = fixture();
@@ -782,13 +800,23 @@ fn grants_digest_covers_kind_and_pin_only() {
 #[test]
 fn roots_must_be_absolute_and_canonical() {
     let f = fixture();
-    for bad in [
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let bad_roots = [
         "relative/app",
         "/home/u/app/",
         "/home/u/./app",
         "/home/u/../app",
         "//home/u",
-    ] {
+    ];
+    #[cfg(target_os = "windows")]
+    let bad_roots = [
+        r"relative\app",
+        r"C:\Users\u\app\",
+        r"C:\Users\u\.\app",
+        r"C:\Users\u\..\app",
+        r"C:\Users\\u\app",
+    ];
+    for bad in bad_roots {
         assert!(
             matches!(f.store.load(Path::new(bad)), Err(Error::Invalid(_))),
             "{bad}"
@@ -796,8 +824,53 @@ fn roots_must_be_absolute_and_canonical() {
         assert!(f.store.allow(Path::new(bad), Grant::Project, "t").is_err());
     }
     assert!(TrustStore::new("relative").is_err());
-    assert!(TrustStore::new("/").is_err());
-    assert!(TrustStore::new("/home/u/trust/..").is_err());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert!(TrustStore::new("/").is_err());
+        assert!(TrustStore::new("/home/u/trust/..").is_err());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        assert!(TrustStore::new(r"C:\").is_err());
+        assert!(TrustStore::new(r"C:\Users\u\trust\..").is_err());
+    }
+}
+
+#[test]
+fn windows_root_normalization() {
+    assert_eq!(
+        normalize_windows_root(r"\\?\c:\Users\u\app"),
+        r"C:\Users\u\app"
+    );
+    assert_eq!(
+        normalize_windows_root(r"\\?\C:\Users\u\app"),
+        r"C:\Users\u\app"
+    );
+    assert_eq!(normalize_windows_root(r"c:\Users\u\app"), r"C:\Users\u\app");
+    assert_eq!(normalize_windows_root(r"C:\Users\u\app"), r"C:\Users\u\app");
+    assert_eq!(
+        normalize_windows_root(r"\\?\UNC\server\share\app"),
+        r"\\?\UNC\server\share\app"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn equivalent_windows_roots_share_grants() {
+    let f = fixture();
+    assert!(f.allow(Grant::Project));
+    for spelling in [
+        r"\\?\c:\Users\u\src\app",
+        r"\\?\C:\Users\u\src\app",
+        r"c:\Users\u\src\app",
+        r"C:\Users\u\src\app",
+    ] {
+        let p = Path::new(spelling);
+        assert_eq!(project_id(p).unwrap(), project_id(&f.root).unwrap());
+        let loaded = f.store.load(p).unwrap();
+        assert!(loaded.project().is_some(), "{spelling}");
+        assert_eq!(loaded.root(), Path::new(ROOT), "{spelling}");
+    }
 }
 
 #[test]
@@ -816,6 +889,7 @@ fn a_file_too_large_to_read_is_never_written() {
 /// out private and usable: directories 0700, the lock and file 0600, and a
 /// second write can reopen the lock. A umask is per process, so the test
 /// runs again in a child that sets it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn creates_a_usable_store_under_any_umask() {
     const CHILD: &str = "MISE_PKG_TRUST_TEST_UMASK";
@@ -848,6 +922,7 @@ fn creates_a_usable_store_under_any_umask() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn trust_dir_resolution() {
     let o = |s: &'static str| Some(OsStr::new(s));
@@ -870,6 +945,27 @@ fn trust_dir_resolution() {
     );
     assert!(trust_dir(None, None, o("h")).is_err());
     assert!(trust_dir(None, None, None).is_err());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn trust_dir_resolution() {
+    let o = |s: &'static str| Some(OsStr::new(s));
+    assert_eq!(
+        trust_dir(o(r"C:\t"), o(r"C:\Users\u\AppData\Local")).unwrap(),
+        PathBuf::from(r"C:\t")
+    );
+    assert!(trust_dir(o("t"), o(r"C:\Users\u\AppData\Local")).is_err());
+    assert_eq!(
+        trust_dir(o(""), o(r"C:\Users\u\AppData\Local")).unwrap(),
+        PathBuf::from(r"C:\Users\u\AppData\Local\jdix\state\trust")
+    );
+    assert_eq!(
+        trust_dir(None, o(r"C:\Users\u\AppData\Local")).unwrap(),
+        PathBuf::from(r"C:\Users\u\AppData\Local\jdix\state\trust")
+    );
+    assert!(trust_dir(None, o(r"relative\local")).is_err());
+    assert!(trust_dir(None, None).is_err());
 }
 
 #[test]
