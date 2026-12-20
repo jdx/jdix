@@ -119,14 +119,14 @@ impl StorePlan {
                     return Err(error);
                 }
             };
-            let objects = match kept_inputs(registry.as_ref(), &store, &in_place) {
+            let mut objects = match kept_inputs(registry.as_ref(), &store, &in_place) {
                 Ok(objects) => objects,
                 Err(error) => {
                     release_inputs(inputs)?;
                     return Err(error);
                 }
             };
-            let leases = match lease_inputs(registry.as_ref(), &objects) {
+            let leases = match lease_inputs(registry.as_ref(), &store, &mut objects) {
                 Ok(leases) => leases,
                 Err(error) => {
                     release_inputs(inputs)?;
@@ -397,23 +397,109 @@ fn registry(system: &SystemStore) -> Result<Option<Registry>, BuildError> {
     }
 }
 
-/// The recorded objects among the inputs used in place, to lease: local
-/// outputs and signed ones, such as cached outputs. GC keeps an entry with
-/// neither a record nor a proof anyway.
+struct KeptInput {
+    object: Object,
+    /// Populated only when an unrecorded entry is concurrently recorded with
+    /// different references before its lease settles.
+    recorded: Option<Object>,
+    /// `None` when backed by `Registry::local` or `Registry::signed`;
+    /// `Some(inode)` when the entry is currently unrecorded and leased by its
+    /// verified NAR identity so a concurrent warm import cannot record and
+    /// reclaim it mid-build.
+    unrecorded_inode: Option<u64>,
+}
+
+fn check_nar_hash(store_path: &str, actual: &str, expected: &str) -> Result<(), BuildError> {
+    if actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{store_path} in the system store does not have the input's NAR hash {expected}"
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn measure_unrecorded(store: &HeldStore, expected: &LocalObject) -> Result<KeptInput, BuildError> {
+    use sha2::Digest;
+
+    struct Hashed {
+        hasher: sha2::Sha256,
+        bytes: u64,
+    }
+    impl io::Write for Hashed {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.hasher.update(buf);
+            self.bytes += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let name = &expected.store_path[STORE.len()..];
+    let Some(before) = store.entry(name) else {
+        return Err(gone(&expected.store_path));
+    };
+    let mut writer = Hashed {
+        hasher: sha2::Sha256::new(),
+        bytes: 0,
+    };
+    match crate::output::nar_write(&store.path(name), &mut writer) {
+        Ok(()) => {}
+        Err(_) if store.entry(name).is_none() => return Err(gone(&expected.store_path)),
+        Err(error) => return Err(error),
+    }
+    let Some(after) = store.entry(name) else {
+        return Err(gone(&expected.store_path));
+    };
+    if after.st_ino != before.st_ino {
+        return Err(gone(&expected.store_path));
+    }
+    let actual = super::nix32(&writer.hasher.finalize().into());
+    check_nar_hash(&expected.store_path, &actual, &expected.nar_hash)?;
+    Ok(KeptInput {
+        object: Object {
+            store_path: expected.store_path.clone(),
+            nar_hash: expected.nar_hash.clone(),
+            nar_size: writer.bytes,
+            references: expected.references.iter().cloned().collect(),
+            url: String::new(),
+            compression: mise_pkg_store::Compression::None,
+            file_hash: expected.nar_hash.clone(),
+            file_size: writer.bytes,
+        },
+        recorded: None,
+        unrecorded_inode: Some(after.st_ino as u64),
+    })
+}
+
+/// The objects among the inputs used in place, to lease: recorded local
+/// outputs, signed ones (such as cached outputs), and unrecorded entries
+/// (which a concurrent warm import or signed install could otherwise record
+/// while the builder is still reading them).
 fn kept_inputs(
     registry: Option<&Registry>,
     store: &HeldStore,
-    in_place: &[String],
-) -> Result<Vec<Object>, BuildError> {
+    in_place: &[&LocalObject],
+) -> Result<Vec<KeptInput>, BuildError> {
     let Some(registry) = registry else {
         return Ok(Vec::new());
     };
     let mut objects = Vec::new();
-    for path in in_place {
-        if let Some(object) = recorded(registry, path)? {
-            objects.push(object);
-        } else if store.entry(&path[STORE.len()..]).is_none() {
-            return Err(gone(path));
+    for expected in in_place {
+        if let Some(object) = recorded(registry, &expected.store_path)? {
+            check_nar_hash(&expected.store_path, &object.nar_hash, &expected.nar_hash)?;
+            objects.push(KeptInput {
+                object,
+                recorded: None,
+                unrecorded_inode: None,
+            });
+        } else {
+            objects.push(measure_unrecorded(store, expected)?);
         }
     }
     Ok(objects)
@@ -429,20 +515,67 @@ fn recorded(registry: &Registry, path: &str) -> io::Result<Option<Object>> {
 
 /// Lease each object, then check it is still the one at its path, as
 /// [Registry::local] and [Registry::signed] ask: GC may have removed it
-/// before the lease.
+/// before the lease, or a concurrent warm import may have recorded an
+/// unrecorded entry with additional references.
 fn lease_inputs<'a>(
     registry: Option<&'a Registry>,
-    objects: &'a [Object],
+    store: &HeldStore,
+    objects: &'a mut [KeptInput],
 ) -> Result<Vec<Lease<'a>>, BuildError> {
     let Some(registry) = registry else {
         return Ok(Vec::new());
     };
     let mut leases = Vec::new();
-    for object in objects {
-        leases.push(registry.lease(object)?);
-        if recorded(registry, &object.store_path)?.as_ref() != Some(object) {
-            return Err(gone(&object.store_path));
+    for item in objects.iter_mut() {
+        let target = if let Some(inode) = item.unrecorded_inode {
+            match registry.lease(&item.object) {
+                Ok(lease) => match recorded(registry, &item.object.store_path)? {
+                    Some(current) if current == item.object => {
+                        leases.push(lease);
+                        continue;
+                    }
+                    Some(current) => {
+                        check_nar_hash(
+                            &item.object.store_path,
+                            &current.nar_hash,
+                            &item.object.nar_hash,
+                        )?;
+                        drop(lease);
+                        item.recorded.insert(current)
+                    }
+                    None => {
+                        let name = &item.object.store_path[STORE.len()..];
+                        if store
+                            .entry(name)
+                            .is_none_or(|meta| meta.st_ino as u64 != inode)
+                        {
+                            return Err(gone(&item.object.store_path));
+                        }
+                        leases.push(lease);
+                        continue;
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    let Some(current) = recorded(registry, &item.object.store_path)? else {
+                        return Err(error.into());
+                    };
+                    check_nar_hash(
+                        &item.object.store_path,
+                        &current.nar_hash,
+                        &item.object.nar_hash,
+                    )?;
+                    item.recorded.insert(current)
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            &item.object
+        };
+        let lease = registry.lease(target)?;
+        if recorded(registry, &target.store_path)?.as_ref() != Some(target) {
+            return Err(gone(&target.store_path));
         }
+        leases.push(lease);
     }
     Ok(leases)
 }
@@ -471,22 +604,22 @@ fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
 /// after this process dies, removes the copy, so an unsandboxed build adds
 /// no object to the store that reclaim can't account for. An input another
 /// build has claimed fails this one.
-/// Returns the claims and the store paths of the inputs used in place.
+/// Returns the claims and the inputs used in place.
 fn claim_inputs<'a>(
     system: &SystemStore,
     store: &HeldStore,
     closure: impl IntoIterator<Item = &'a LocalObject>,
-) -> Result<(Vec<Claim>, Vec<String>), BuildError> {
+) -> Result<(Vec<Claim>, Vec<&'a LocalObject>), BuildError> {
     let mut claims = Vec::new();
     let mut in_place = Vec::new();
     for object in closure {
         if object.path.as_os_str() == object.store_path.as_str() {
-            in_place.push(object.store_path.clone());
+            in_place.push(object);
             continue;
         }
         match claim_input(system, store, object) {
             Ok(Some(claim)) => claims.push(claim),
-            Ok(None) => in_place.push(object.store_path.clone()),
+            Ok(None) => in_place.push(object),
             Err(error) => {
                 release_inputs(claims)?;
                 return Err(error);

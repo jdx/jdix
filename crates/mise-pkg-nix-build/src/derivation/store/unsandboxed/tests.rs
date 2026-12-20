@@ -625,6 +625,39 @@ fn an_input_used_in_place_survives_reclaim_while_the_build_runs() {
     assert!(fixture.store.join(INPUT).exists());
     assert_eq!(reclaim(211).unwrap().objects, 1);
     assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
+
+    // If another local output replaces the path with different bytes before the
+    // build leases it, an in-place input whose recorded NAR hash differs from
+    // the plan's expected hash is refused rather than leased.
+    let other = Fixture::new();
+    let mut replacement = private_input(&other);
+    fs::set_permissions(&replacement.path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        replacement.path.join("data"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fs::write(replacement.path.join("data"), "replaced").unwrap();
+    crate::output::canonicalize(&replacement.path, 0).unwrap();
+    let digest = crate::output::nar_digest::<sha2::Sha256>(&replacement.path).unwrap();
+    replacement.nar_hash = crate::derivation::store::nix32(&digest.into());
+    crate::closure::publish_in_system_store(vec![replacement], &fixture.open().unwrap()).unwrap();
+    let mut in_place_expected = input.clone();
+    in_place_expected.path = PathBuf::from(&input.store_path);
+    let mut second = fixture.plan(r#"mkdir -p "$out""#);
+    second.directory = fixture.builds.join("fixture-replaced");
+    second
+        .closure
+        .insert(in_place_expected.store_path.clone(), in_place_expected);
+    let error = second
+        .execute_unsandboxed_in(&|| fixture.open())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not have the input's NAR hash"),
+        "{error}"
+    );
 }
 
 /// A signed input installed through the registry, as a cached output is,
@@ -730,6 +763,64 @@ fn a_signed_input_used_in_place_survives_reclaim_while_the_build_runs() {
     assert_eq!(reclaim(200).unwrap().objects, 0);
     assert_eq!(reclaim(211).unwrap().objects, 1);
     assert!(fixture.store.join(SIGNED).symlink_metadata().is_err());
+}
+
+#[test]
+fn an_unrecorded_input_recorded_mid_build_survives_reclaim() {
+    let fixture = Fixture::new();
+    let input = private_input(&fixture);
+    // Publish before the GC registry exists so the store entry starts with
+    // neither a local record nor a signed proof.
+    crate::closure::publish_in_system_store(vec![input.clone()], &fixture.open().unwrap()).unwrap();
+    let registry = mise_pkg_store::gc::Registry::initialize(&fixture.store).unwrap();
+    assert_eq!(registry.local(&input.store_path).unwrap(), None);
+    assert_eq!(registry.signed(&input.store_path).unwrap(), None);
+
+    let client = mise_pkg_store::Client::default();
+    let reclaim = |now| registry.reclaim(&client, now, 10, 10, || Ok(vec![]));
+
+    let signals = tempfile::tempdir().unwrap();
+    let mut plan = fixture.plan(
+        r#"touch "$signals/started"; while [ ! -e "$signals/go" ]; do sleep 0.05; done
+           mkdir -p "$out" && "$input/bin/tool" > "$out/ran""#,
+    );
+    plan.env.insert(
+        "input".into(),
+        fixture.store.join(INPUT).display().to_string(),
+    );
+    plan.env
+        .insert("signals".into(), signals.path().display().to_string());
+    plan.closure.insert(input.store_path.clone(), input.clone());
+    let (built, reclaimed) = std::thread::scope(|scope| {
+        let gc = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !signals.path().join("started").exists() {
+                assert!(Instant::now() < deadline, "the builder never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // A concurrent warm import records the existing entry mid-build,
+            // and GC then runs past its grace period before the builder reads it.
+            crate::closure::publish_in_system_store(vec![input.clone()], &fixture.open().unwrap())
+                .unwrap();
+            assert!(registry.local(&input.store_path).unwrap().is_some());
+            assert_eq!(reclaim(1).unwrap().objects, 0);
+            let reclaimed = reclaim(100).map(|reclaimed| reclaimed.objects);
+            fs::write(signals.path().join("go"), "").unwrap();
+            reclaimed
+        });
+        let built = plan.execute_unsandboxed_in(&|| fixture.open());
+        (built, gc.join().unwrap())
+    });
+    assert_eq!(reclaimed.unwrap(), 0);
+    let built = built.unwrap();
+    assert_eq!(
+        fs::read_to_string(built.outputs["out"].object.path.join("ran")).unwrap(),
+        "from-input\n"
+    );
+    // Once the build finishes and releases its lease, GC can reclaim it after grace.
+    assert_eq!(reclaim(200).unwrap().objects, 0);
+    assert_eq!(reclaim(211).unwrap().objects, 1);
+    assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
 }
 
 #[test]

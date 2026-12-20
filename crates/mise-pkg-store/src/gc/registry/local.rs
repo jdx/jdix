@@ -295,7 +295,8 @@ pub(crate) fn record(
     if let Some(current) = current(&registry, store_path, &meta)? {
         if references.iter().all(|r| current.references.contains(r)) {
             // An earlier attempt may have renamed it into place and failed
-            // before the sync.
+            // before syncing `local-v1` or its entry in the registry.
+            super::sync_directory(&store::open_private(&registry)?)?;
             return super::sync_directory(&store::open_private(&registry.join(DIRECTORY))?);
         }
         references.extend(current.references);
@@ -324,10 +325,12 @@ pub(crate) fn record(
     }
     let directory = registry.join(DIRECTORY);
     match fs::DirBuilder::new().mode(0o700).create(&directory) {
-        Ok(()) => super::sync_directory(&store::open_private(&registry)?)?,
+        Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
+    // Repeat on retry: an interrupted create may have left `local-v1` unsynced in the registry.
+    super::sync_directory(&store::open_private(&registry)?)?;
     let dir = store::open_private(&directory)?;
     let mut file = pending_record(&directory)?;
     file.write_all(encoded.as_bytes())?;
@@ -383,7 +386,11 @@ pub(crate) fn clear(store: &Path, store_path: &str) -> io::Result<()> {
     let directory = registry.join(DIRECTORY);
     match fs::remove_file(directory.join(key(store_path)?)) {
         Ok(()) => super::sync_directory(&store::open_private(&directory)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match store::open_private(&directory) {
+            Ok(dir) => super::sync_directory(&dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
         Err(e) => Err(e),
     }
 }

@@ -203,9 +203,11 @@ impl Registry {
                 renameat_with(store, name, store, DETACHED, RenameFlags::NOREPLACE)?;
                 #[cfg(test)]
                 INTERRUPT.get()("renamed")?;
-                // A local output's record goes with it, while the journal
-                // still names it, so a crash here leaves recovery to do it.
+                // Persist the detach before retiring the local record, while
+                // the journal still names it, so a rolled-back rename keeps
+                // its record and a crash after leaves recovery to finish.
                 // Nothing can be at the name it left: this pass holds the lock.
+                sync_directory(store)?;
                 super::local::forget(
                     &registry,
                     &object.store_path,
