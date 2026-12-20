@@ -548,7 +548,30 @@ impl BuildGraph {
         cache: &mut BuildCache,
         fetcher: Option<&mut Fetcher<'_>>,
     ) -> Result<Vec<Realized<'_>>, BuildError> {
-        let outputs = self.run_each(BUILDING, cache, fetcher, StorePlan::execute_built)?;
+        let outputs = self.run_each(BUILDING, cache, fetcher, true, StorePlan::execute_built)?;
+        Ok(self
+            .order()
+            .zip(outputs)
+            .map(|(name, (outputs, source))| (name, outputs, source))
+            .collect())
+    }
+
+    /// Like [Self::execute_each_trusted], running each builder on the host
+    /// without a sandbox, straight into the system store: see
+    /// [crate::ClosurePlan::without_sandbox].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn execute_each_unsandboxed(
+        &self,
+        cache: &mut BuildCache,
+        fetcher: Option<&mut Fetcher<'_>>,
+    ) -> Result<Vec<Realized<'_>>, BuildError> {
+        let outputs = self.run_each(
+            BUILDING,
+            cache,
+            fetcher,
+            false,
+            StorePlan::execute_unsandboxed,
+        )?;
         Ok(self
             .order()
             .zip(outputs)
@@ -614,7 +637,7 @@ impl BuildGraph {
         // Only the effective outputs are reported as locally built. Every
         // raw copy still participates in the audit, including a kept sibling.
         let mut effective = Vec::new();
-        let outputs = self.run_each("checking derivations", &mut cache, None, |plan| {
+        let outputs = self.run_each("checking derivations", &mut cache, None, true, |plan| {
             let (group, rest) = remaining
                 .split_at_checked(plan.outputs.len())
                 .ok_or_else(|| Invalid("missing local outputs".into()))?;
@@ -649,7 +672,7 @@ impl BuildGraph {
         fetcher: Option<&mut Fetcher<'_>>,
         execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
     ) -> Result<StoreOutputs, BuildError> {
-        let mut outputs = self.run_each(BUILDING, cache, fetcher, execute)?;
+        let mut outputs = self.run_each(BUILDING, cache, fetcher, true, execute)?;
         Ok(outputs
             .pop()
             .expect("a validated graph always contains its root")
@@ -661,6 +684,7 @@ impl BuildGraph {
         label: &str,
         cache: &mut BuildCache,
         mut fetcher: Option<&mut Fetcher<'_>>,
+        sandboxed: bool,
         mut execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
     ) -> Result<Vec<(StoreOutputs, Option<FixedSource>)>, BuildError> {
         let mut pool = self.pool.clone();
@@ -692,6 +716,7 @@ impl BuildGraph {
                         builds: &self.builds,
                         pool: &pool,
                         sandbox_paths: &self.sandbox_paths,
+                        sandboxed,
                     };
                     // Only this recipe and its own closure affect its key, never
                     // unrelated siblings or the input document's map ordering.
