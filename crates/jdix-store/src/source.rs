@@ -567,12 +567,13 @@ impl Scan {
         copy_links: bool,
     ) -> io::Result<Self> {
         let mut scan = nar::decode(&mut *input, |root| match root {
-            Root::Directory if policy == RootPolicy::File => {
+            Root::Directory | Root::Symlink if policy == RootPolicy::File => {
                 Err(invalid("expected a regular file NAR"))
             }
-            Root::File if matches!(policy, RootPolicy::Directory) => {
+            Root::File | Root::Symlink if matches!(policy, RootPolicy::Directory) => {
                 Err(invalid("expected a source directory"))
             }
+            Root::Symlink => Err(invalid("unsupported NAR root")),
             Root::Directory | Root::File => Ok(Self {
                 file_only: policy == RootPolicy::File,
                 entries: Vec::new(),

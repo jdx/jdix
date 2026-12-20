@@ -372,9 +372,9 @@ impl Pool {
                 system_checked = true;
             }
             let meta = object.path.symlink_metadata()?;
-            if !(meta.is_dir() || meta.is_file()) {
+            if !(meta.is_dir() || meta.is_file() || meta.is_symlink()) {
                 return Err(Invalid(format!(
-                    "expected a file or directory for {}",
+                    "expected a file, directory or symlink for {}",
                     object.store_path
                 )));
             }
@@ -781,9 +781,11 @@ impl StorePlan {
         }
         remove_tree(&build)?;
         remove_tree(&etc)?;
-        // Bubblewrap leaves an empty mount point for every mounted object.
-        // Anything else besides the outputs was written by the builder.
+        // Bubblewrap leaves an empty mount point for every bind-mounted object
+        // and a symlink for every symlink-root input. Anything else besides the
+        // outputs was written by the builder.
         let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
+        let mut seen_inputs = 0;
         for entry in fs::read_dir(&store)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -792,16 +794,28 @@ impl StorePlan {
             }
             let path = entry.path();
             let meta = path.symlink_metadata()?;
-            let empty = (meta.is_dir() && path.read_dir()?.next().is_none())
-                || (meta.is_file() && meta.len() == 0);
-            if !(empty && name.to_str().is_some_and(|n| self.closure.contains_key(n))) {
+            let Some(object) = name.to_str().and_then(|n| self.closure.get(n)) else {
+                return Err(BuildError::Output(path));
+            };
+            let source_is_link = object.path.symlink_metadata()?.is_symlink();
+            let ok = if source_is_link {
+                meta.is_symlink() && fs::read_link(&path)? == fs::read_link(&object.path)?
+            } else {
+                (meta.is_dir() && path.read_dir()?.next().is_none())
+                    || (meta.is_file() && meta.len() == 0)
+            };
+            if !ok {
                 return Err(BuildError::Output(path));
             }
+            seen_inputs += 1;
             if meta.is_dir() {
                 fs::remove_dir(path)?;
             } else {
                 fs::remove_file(path)?;
             }
+        }
+        if seen_inputs != self.closure.len() {
+            return Err(BuildError::Output(store.clone()));
         }
         for output in &outputs {
             let path = self.directory.join(output);

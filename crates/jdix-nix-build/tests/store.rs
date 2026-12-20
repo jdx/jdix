@@ -400,3 +400,182 @@ fn audits_legacy_direct_and_transitive_denylists() {
         }
     }
 }
+
+#[test]
+fn builds_and_stages_symlink_root_outputs_in_bubblewrap() {
+    if jdix_nix_build::check_sandbox().is_err() {
+        return;
+    }
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    // Build a tiny static helper so this test runs on any Linux CI runner with
+    // Bubblewrap and a static libc, without needing an external BusyBox binary.
+    let helper_c = root.join("helper.c");
+    fs::write(
+        &helper_c,
+        r#"
+        #include <fcntl.h>
+        #include <string.h>
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            if (argc == 4 && !strcmp(argv[1], "ln")) {
+                return symlink(argv[2], argv[3]) != 0;
+            }
+            if (argc == 5 && !strcmp(argv[1], "check-and-ln")) {
+                char buf[16] = {0};
+                int fd = open(argv[2], O_RDONLY);
+                if (fd < 0 || read(fd, buf, 3) != 3 || memcmp(buf, "42\n", 3) != 0) return 2;
+                close(fd);
+                return symlink(argv[3], argv[4]) != 0;
+            }
+            return 1;
+        }
+        "#,
+    )
+    .unwrap();
+    let tool_dir = root.join("objects").join(&BUSYBOX[11..]);
+    fs::create_dir_all(tool_dir.join("bin")).unwrap();
+    let helper_bin = tool_dir.join("bin/helper");
+    let status = std::process::Command::new("cc")
+        .args(["-static", "-O2"])
+        .arg(&helper_c)
+        .arg("-o")
+        .arg(&helper_bin)
+        .status();
+    if !status.is_ok_and(|s| s.success()) {
+        return;
+    }
+    fs::set_permissions(&helper_bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let data_dir = root.join("objects").join(&DATA[11..]);
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(data_dir.join("value"), "42\n").unwrap();
+
+    let inputs = StoreInputs {
+        objects: vec![object(BUSYBOX, tool_dir, &[]), object(DATA, data_dir, &[])],
+        bindings: BTreeMap::from([
+            (Input::Source(DATA[11..].into()), DATA.into()),
+            (
+                Input::Output {
+                    drv: BUSYBOX_DRV.into(),
+                    output: "out".into(),
+                },
+                BUSYBOX.into(),
+            ),
+        ]),
+        sandbox_paths: BTreeMap::new(),
+    };
+
+    const WRAP_DRV: &str = "88888888888888888888888888888888-wrap.drv";
+    const WRAP_OUT: &str = "/nix/store/99999999999999999999999999999999-wrap";
+    const USE_DRV: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-use.drv";
+    const USE_OUT: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-use";
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let helper = format!("{BUSYBOX}/bin/helper");
+    let job = json!({
+        "version": 4,
+        "derivations": {
+            WRAP_DRV: {
+                "version": 4,
+                "name": "wrap",
+                "system": system,
+                "builder": helper,
+                "args": ["ln", format!("{DATA}/value"), WRAP_OUT],
+                "env": {
+                    "builder": helper,
+                    "name": "wrap",
+                    "system": system,
+                    "outputs": "out",
+                    "out": WRAP_OUT,
+                },
+                "inputs": {
+                    "srcs": [&DATA[11..]],
+                    "drvs": { BUSYBOX_DRV: { "outputs": ["out"], "dynamicOutputs": {} } }
+                },
+                "outputs": { "out": { "path": &WRAP_OUT[11..] } }
+            },
+            USE_DRV: {
+                "version": 4,
+                "name": "use",
+                "system": system,
+                "builder": helper,
+                "args": ["check-and-ln", WRAP_OUT, WRAP_OUT, USE_OUT],
+                "env": {
+                    "builder": helper,
+                    "name": "use",
+                    "system": system,
+                    "outputs": "out",
+                    "out": USE_OUT,
+                },
+                "inputs": {
+                    "srcs": [],
+                    "drvs": {
+                        BUSYBOX_DRV: { "outputs": ["out"], "dynamicOutputs": {} },
+                        WRAP_DRV: { "outputs": ["out"], "dynamicOutputs": {} },
+                    }
+                },
+                "outputs": { "out": { "path": &USE_OUT[11..] } }
+            }
+        }
+    });
+
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let used = BuildGraph::from_json(
+        &serde_json::to_vec(&job).unwrap(),
+        USE_DRV,
+        &builds,
+        &inputs,
+    )
+    .unwrap()
+    .execute_trusted(&mut BuildCache::default())
+    .unwrap();
+    let out = &used["out"];
+    assert_eq!(
+        fs::read_link(&out.object.path).unwrap(),
+        Path::new(WRAP_OUT)
+    );
+    let wrap_obj = out
+        .runtime_closure
+        .iter()
+        .find(|o| o.store_path == WRAP_OUT)
+        .unwrap();
+    assert_eq!(
+        fs::read_link(&wrap_obj.path).unwrap(),
+        Path::new(&format!("{DATA}/value"))
+    );
+    let prefix = root.join("prefix");
+    fs::create_dir(&prefix).unwrap();
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+    let relocated = out.relocate(&prefix, &prefix).unwrap();
+    assert_eq!(
+        fs::read_to_string(&relocated.objects[0].path).unwrap(),
+        "42\n"
+    );
+
+    // External and relative root links fail closed.
+    for bad_target in ["/etc/passwd", "33333333333333333333333333333333-data/value"] {
+        let bad_builds = root.join(format!("bad-{}", bad_target.len()));
+        fs::create_dir(&bad_builds).unwrap();
+        let mut bad_job = job.clone();
+        bad_job["derivations"]
+            .as_object_mut()
+            .unwrap()
+            .remove(USE_DRV);
+        bad_job["derivations"][WRAP_DRV]["args"] = json!(["ln", bad_target, WRAP_OUT]);
+        let plan = BuildGraph::from_json(
+            &serde_json::to_vec(&bad_job).unwrap(),
+            WRAP_DRV,
+            &bad_builds,
+            &inputs,
+        )
+        .unwrap();
+        assert!(
+            plan.execute_trusted(&mut BuildCache::default()).is_err(),
+            "{bad_target}"
+        );
+    }
+}

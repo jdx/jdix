@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 pub(super) fn digest(root: &Path, inputs: &[PathBuf]) -> Result<[u8; 32], BuildError> {
     if !root
         .symlink_metadata()
-        .is_ok_and(|m| m.is_file() || m.is_dir())
+        .is_ok_and(|m| m.is_file() || m.is_dir() || m.is_symlink())
     {
         return Err(BuildError::Output(root.into()));
     }
@@ -44,7 +44,10 @@ pub(super) fn digest(root: &Path, inputs: &[PathBuf]) -> Result<[u8; 32], BuildE
             pending.extend(children);
         } else if meta.is_symlink() {
             crate::paths::resolve(&path, &roots).map_err(|_| BuildError::Output(path.clone()))?;
-            let target = fs::read_link(path)?;
+            let target = fs::read_link(&path)?;
+            if path == root && !target.is_absolute() {
+                return Err(BuildError::Output(path));
+            }
             let bytes = target.as_os_str().as_encoded_bytes();
             hash.update(b"l");
             hash.update((bytes.len() as u64).to_le_bytes());
@@ -339,9 +342,17 @@ impl Nar<'_> {
                 return Err(invalid());
             }
             self.write(&[0; 8][..((8 - meta.len() % 8) % 8) as usize]);
-        } else if meta.is_symlink() && depth > 0 {
+        } else if meta.is_symlink() {
             let target = fs::read_link(path)?;
-            if !self.link_allowed(&target, depth) {
+            let self_root = depth == 0
+                && path.file_name().is_some_and(|own| {
+                    target
+                        .strip_prefix("/nix/store")
+                        .ok()
+                        .and_then(|r| r.components().next())
+                        == Some(Component::Normal(own))
+                });
+            if self_root || !self.link_allowed(&target, depth) {
                 return Err(invalid());
             }
             self.string(b"symlink");
@@ -365,7 +376,7 @@ impl Nar<'_> {
     /// The same links relocation accepts: absolute links into a candidate
     /// object, relative links with exactly enough parents to reach the store
     /// and continue into a candidate, or relative links that stay inside this
-    /// object.
+    /// object. A root link must be an absolute link into a candidate.
     fn link_allowed(&self, target: &Path, depth: usize) -> bool {
         if target.is_absolute() {
             let Ok(relative) = target.strip_prefix("/nix/store") else {
@@ -375,9 +386,24 @@ impl Nar<'_> {
                 Some(Component::Normal(name)) => {
                     self.candidate(name.as_encoded_bytes())
                         && !target.components().any(|c| c == Component::ParentDir)
+                        && (depth > 0
+                            || target
+                                .to_str()
+                                .and_then(|s| s.strip_prefix("/nix/store/"))
+                                .is_some_and(|path| match path.split_once('/') {
+                                    Some((_, suffix)) => {
+                                        suffix != "."
+                                            && !suffix.ends_with("/.")
+                                            && !suffix.split('/').any(|c| matches!(c, "" | ".."))
+                                    }
+                                    None => true,
+                                }))
                 }
                 _ => false,
             };
+        }
+        if depth == 0 {
+            return false;
         }
         if let Some(path) = target
             .to_str()
@@ -453,9 +479,9 @@ pub(super) fn canonicalize(path: &Path, depth: usize) -> Result<(), BuildError> 
 }
 
 /// The NAR digest of a fixed output, whose contents are pinned by its hash
-/// rather than audited for references. The root must be a regular file or
-/// directory. Links are hashed as data and never followed. As in Nix, a
-/// file is executable exactly when its owner can execute it.
+/// rather than audited for references. The root must be a regular file,
+/// directory or symlink. Links are hashed as data and never followed. As in
+/// Nix, a file is executable exactly when its owner can execute it.
 pub(crate) fn nar_digest<D: Digest>(root: &Path) -> Result<sha2::digest::Output<D>, BuildError> {
     let mut hash = D::new();
     nar_write(root, &mut DigestWriter(&mut hash))?;
@@ -550,7 +576,7 @@ pub(crate) fn nar_write<W: std::io::Write>(root: &Path, hash: &mut W) -> Result<
                 return Err(invalid());
             }
             hash.write_all(&[0; 8][..((8 - meta.len() % 8) % 8) as usize])?;
-        } else if meta.is_symlink() && depth > 0 {
+        } else if meta.is_symlink() {
             string(hash, b"symlink")?;
             string(hash, b"target")?;
             string(hash, fs::read_link(&path)?.as_os_str().as_encoded_bytes())?;
@@ -581,7 +607,7 @@ impl<D: Digest> std::io::Write for DigestWriter<'_, D> {
 
 /// Serialize an unrelocated output as a NAR. Returns its SHA-256 and the
 /// candidate store paths whose hash parts occur in it. The root must be a
-/// regular file or directory and every file mode canonical. Special files,
+/// regular file, directory or symlink and every file mode canonical. Special files,
 /// links leaving the output or the candidates and complete store references
 /// that do not name a candidate exactly are rejected.
 pub(super) fn audit_store(
@@ -927,5 +953,53 @@ mod tests {
         let link = tmp.path().join("link");
         symlink("out", &link).unwrap();
         assert!(audit_store(&link, &candidates).is_err());
+
+        // Root symlinks: only absolute links into another candidate succeed.
+        for target in [format!("{A}/bin/sh"), A.to_owned()] {
+            let root_link = tmp.path().join(&SELF[11..]);
+            symlink(&target, &root_link).unwrap();
+            let mut expected = Vec::new();
+            for t in [
+                "nix-archive-1",
+                "(",
+                "type",
+                "symlink",
+                "target",
+                &target,
+                ")",
+            ] {
+                token(&mut expected, t.as_bytes());
+            }
+            let audit = audit_store(&root_link, &candidates).unwrap();
+            assert_eq!(
+                audit.nar_sha256,
+                <[u8; 32]>::from(Sha256::digest(&expected))
+            );
+            assert_eq!(audit.nar_size, expected.len() as u64);
+            assert_eq!(audit.references, BTreeSet::from([A.to_owned()]));
+            assert_eq!(
+                nar_digest::<Sha256>(&root_link).unwrap()[..],
+                audit.nar_sha256[..]
+            );
+            assert_eq!(nar_size(&root_link).unwrap(), audit.nar_size);
+            fs::remove_file(&root_link).unwrap();
+        }
+        for bad in [
+            "/etc/passwd".to_owned(),
+            "bin/sh".to_owned(),
+            format!("{}/bin/sh", &A[11..]),
+            format!("../{}/bin/sh", &A[11..]),
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b".to_owned(),
+            format!("{A}/"),
+            format!("{A}/."),
+            format!("{A}/../x"),
+            SELF.to_owned(),
+            format!("{SELF}/bin"),
+        ] {
+            let root_link = tmp.path().join(&SELF[11..]);
+            symlink(&bad, &root_link).unwrap();
+            assert!(audit_store(&root_link, &candidates).is_err(), "{bad}");
+            fs::remove_file(&root_link).unwrap();
+        }
     }
 }

@@ -80,7 +80,7 @@ fn missing_names<'a>(
                 return Err(invalid(Error::Ambiguous(name.to_owned())));
             }
             let kind = entry.file_type()?;
-            if !kind.is_file() && !kind.is_dir() {
+            if !kind.is_file() && !kind.is_dir() && !kind.is_symlink() {
                 return Err(invalid("unexpected store object type"));
             }
             *found = true;
@@ -217,7 +217,10 @@ impl Registry {
         for entry in fs::read_dir(&store)? {
             let entry = entry?;
             let kind = entry.file_type()?;
-            if !kind.is_file() && !kind.is_dir() {
+            if !kind.is_file()
+                && !kind.is_dir()
+                && !(kind.is_symlink() && store::is_store_root_link(&entry.path())?)
+            {
                 return Err(invalid(Error::Incomplete));
             }
             let name = entry.file_name();
@@ -465,14 +468,21 @@ impl Observation<'_> {
                 if inventory::has_record(&directory, &path)? {
                     return Err(invalid(Error::Incomplete));
                 }
-                // A store object is a directory or a file. Anything else
-                // at a store name is no local output, and fails closed.
+                // A local output is a directory, a file, or a verified store
+                // root symlink. Anything else at a store name fails closed.
                 let kind = entry.file_type()?;
-                if !kind.is_dir() && !kind.is_file() {
+                let meta = entry.metadata()?;
+                let record = local::current(&directory, &path, &meta)?;
+                let valid_link = kind.is_symlink()
+                    && if record.is_some() {
+                        store::is_store_root_link(&entry.path())?
+                    } else {
+                        store::is_local_root_link(&entry.path())?
+                    };
+                if !kind.is_dir() && !kind.is_file() && !valid_link {
                     return Err(invalid(Error::Incomplete));
                 }
-                let meta = entry.metadata()?;
-                local.push((name.to_owned(), local::current(&directory, &path, &meta)?));
+                local.push((name.to_owned(), record));
             }
         }
         if !missing.is_empty() {

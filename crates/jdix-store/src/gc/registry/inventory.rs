@@ -213,7 +213,7 @@ impl Observation<'_> {
             // and may have left anything there so far.
             claimed.refuse(&self.registry.store, name)?;
             let kind = entry.file_type()?;
-            if !kind.is_dir() && !kind.is_file() {
+            if !kind.is_dir() && !kind.is_file() && !kind.is_symlink() {
                 return Err(invalid("unexpected store object type"));
             }
             let recorded = match proofs {
@@ -242,7 +242,12 @@ impl Observation<'_> {
             // A local output. One without a current record is left out, and
             // the snapshot keeps it and what it names. See [super::local].
             if let Some(local) = super::local::current(&registry, &path, &entry.metadata()?)? {
+                if kind.is_symlink() && !store::is_store_root_link(&entry.path())? {
+                    return Err(invalid("unexpected store object type"));
+                }
                 locals.push(local);
+            } else if kind.is_symlink() && !store::is_local_root_link(&entry.path())? {
+                return Err(invalid("unexpected store object type"));
             }
         }
         let (locals, _kept) = super::local::resolve(&objects, locals);

@@ -180,6 +180,7 @@ fn install_recursive_nar(
         store,
         dependencies: HashSet::new(),
         verbatim,
+        check_root_reference: true,
         fingerprinted: false,
     };
     let expected = (nar.len() as u64, nar_hash.as_str());
@@ -239,6 +240,7 @@ pub(crate) fn import_verbatim<R: Read>(
         store,
         dependencies: HashSet::new(),
         verbatim: true,
+        check_root_reference: false,
         fingerprinted: false,
     };
     let open = || Ok(BufReader::new(nar));
@@ -290,10 +292,11 @@ impl Client {
     /// store directory and continue into a verified direct dependency, like
     /// glibc-bin's `bin/ld.so -> ../../<glibc>/lib/ld-linux-x86-64.so.2`.
     /// Absolute Nix links into verified direct dependencies are stored
-    /// relatively, and links into a dependency that are relative already are
+    /// relatively, including root symlinks to a whole dependency or a path
+    /// inside one, and links into a dependency that are relative already are
     /// stored with a leading `./` to tell the two apart. Targets can be real
     /// directories, regular files or a single alias to a regular sibling file.
-    /// Root symlinks, links through symlinked dependency directories and
+    /// Relative root symlinks, links through symlinked dependency directories and
     /// targets containing `..` after a named component are unsupported.
     /// Earlier releases refuse relative links into a dependency, so they
     /// cannot verify, reuse or collect a store that holds such an object.
@@ -607,6 +610,7 @@ impl Client {
                     .map(|r| &r[PREFIX.len()..])
                     .collect(),
                 verbatim,
+                check_root_reference: true,
                 fingerprinted: fingerprinted.contains(object.store_path.as_str()),
             };
             let local = |source| Error::Store {
@@ -1156,6 +1160,7 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
             .collect(),
         // The system store keeps every link as signed.
         verbatim: crate::system::is_system_store(store),
+        check_root_reference: true,
         fingerprinted: false,
     };
     let path = store.join(&object.store_path[PREFIX.len()..]);
@@ -1179,6 +1184,7 @@ fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
     )
 }
 
+pub(crate) use nar::{is_local_root_link, is_store_root_link};
 pub(crate) use owner::{Ownership, set_directory_mode};
 
 // Who owns this installed object's tree, by metadata alone. See
