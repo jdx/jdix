@@ -773,8 +773,44 @@ fn an_unrecorded_input_recorded_mid_build_survives_reclaim() {
     // neither a local record nor a signed proof.
     crate::closure::publish_in_system_store(vec![input.clone()], &fixture.open().unwrap()).unwrap();
     let registry = mise_pkg_store::gc::Registry::initialize(&fixture.store).unwrap();
+    // Leave a stale `.local` record for a different inode (0) with a different
+    // reference list: `Registry::local` still returns `None`, and leasing the
+    // unrecorded entry must ignore the stale record rather than conflict with it.
+    let local_dir = fixture.store.join(".mise-pkg-roots-v1/local-v1");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&local_dir)
+        .unwrap();
+    let stale_record = format!(
+        "mise-pkg local v1\n{}\n{}\n1\n0\n{STORE}{OTHER}\n",
+        input.store_path, input.nar_hash
+    );
+    let stale_path = local_dir.join(format!("{}.local", &INPUT[..32]));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&stale_path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, stale_record.as_bytes()))
+        .unwrap();
     assert_eq!(registry.local(&input.store_path).unwrap(), None);
     assert_eq!(registry.signed(&input.store_path).unwrap(), None);
+
+    // Also publish an unrelated recorded local output and a declared dependency
+    // so we can prove mid-build `Registry::reclaim` succeeds (reclaiming the
+    // unrelated output) while retaining both `input` and a newly declared
+    // reference added by a mid-build warm import.
+    let other_fixture = Fixture::new();
+    let mut dep = private_input(&other_fixture);
+    dep.store_path = format!("{STORE}{OTHER}");
+    let garbage_fixture = Fixture::new();
+    let mut garbage = private_input(&garbage_fixture);
+    garbage.store_path = format!("{STORE}{OUT}-unused");
+    crate::closure::publish_in_system_store(
+        vec![dep.clone(), garbage.clone()],
+        &fixture.open().unwrap(),
+    )
+    .unwrap();
 
     let client = mise_pkg_store::Client::default();
     let reclaim = |now| registry.reclaim(&client, now, 10, 10, || Ok(vec![]));
@@ -798,10 +834,18 @@ fn an_unrecorded_input_recorded_mid_build_survives_reclaim() {
                 assert!(Instant::now() < deadline, "the builder never started");
                 std::thread::sleep(Duration::from_millis(20));
             }
-            // A concurrent warm import records the existing entry mid-build,
-            // and GC then runs past its grace period before the builder reads it.
-            crate::closure::publish_in_system_store(vec![input.clone()], &fixture.open().unwrap())
-                .unwrap();
+            // A concurrent warm import records the existing entry mid-build
+            // WITH an extra declared reference (`dep`), replacing the stale
+            // `.local` record. GC then runs past grace: it must succeed without
+            // failing closed, collect `garbage` (1 object), and keep both
+            // `input` and `dep`.
+            let mut recorded_with_dep = input.clone();
+            recorded_with_dep.references.insert(dep.store_path.clone());
+            crate::closure::publish_in_system_store(
+                vec![recorded_with_dep],
+                &fixture.open().unwrap(),
+            )
+            .unwrap();
             assert!(registry.local(&input.store_path).unwrap().is_some());
             assert_eq!(reclaim(1).unwrap().objects, 0);
             let reclaimed = reclaim(100).map(|reclaimed| reclaimed.objects);
@@ -811,16 +855,21 @@ fn an_unrecorded_input_recorded_mid_build_survives_reclaim() {
         let built = plan.execute_unsandboxed_in(&|| fixture.open());
         (built, gc.join().unwrap())
     });
-    assert_eq!(reclaimed.unwrap(), 0);
+    assert_eq!(reclaimed.unwrap(), 1);
+    assert!(!fixture.store.join(format!("{OUT}-unused")).exists());
+    assert!(fixture.store.join(INPUT).exists());
+    assert!(fixture.store.join(OTHER).exists());
     let built = built.unwrap();
     assert_eq!(
         fs::read_to_string(built.outputs["out"].object.path.join("ran")).unwrap(),
         "from-input\n"
     );
-    // Once the build finishes and releases its lease, GC can reclaim it after grace.
+    // Once the build finishes and releases its lease, GC can reclaim `input`
+    // and `dep` after grace.
     assert_eq!(reclaim(200).unwrap().objects, 0);
-    assert_eq!(reclaim(211).unwrap().objects, 1);
+    assert_eq!(reclaim(211).unwrap().objects, 2);
     assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
+    assert!(fixture.store.join(OTHER).symlink_metadata().is_err());
 }
 
 #[test]

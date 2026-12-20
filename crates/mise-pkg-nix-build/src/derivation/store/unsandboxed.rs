@@ -7,7 +7,7 @@ use crate::{BuildError, LocalObject};
 use BuildError::{Invalid, Unsupported};
 use command_fds::{CommandFdExt, FdMapping};
 use mise_pkg_store::Object;
-use mise_pkg_store::gc::{Lease, Registry};
+use mise_pkg_store::gc::{Lease, Registry, UnrecordedLease};
 use mise_pkg_store::system::{Claim, SystemStore};
 use rustix::process::{Pid, Signal};
 use std::fs;
@@ -408,16 +408,21 @@ fn registry(system: &SystemStore) -> Result<Option<Registry>, BuildError> {
     }
 }
 
-struct KeptInput {
-    object: Object,
-    /// Populated only when an unrecorded entry is concurrently recorded with
-    /// different references before its lease settles.
-    recorded: Option<Object>,
-    /// `None` when backed by `Registry::local` or `Registry::signed`;
-    /// `Some(inode)` when the entry is currently unrecorded and leased by its
-    /// verified NAR identity so a concurrent warm import cannot record and
-    /// reclaim it mid-build.
-    unrecorded_inode: Option<u64>,
+struct InputLeases<'a> {
+    _recorded: Vec<Lease<'a>>,
+    _unrecorded: Vec<UnrecordedLease>,
+}
+
+enum KeptInput {
+    Recorded(Object),
+    Unrecorded {
+        store_path: String,
+        nar_hash: String,
+        inode: u64,
+        /// Populated only if a concurrent writer records the entry before
+        /// `Registry::lease_unrecorded` runs.
+        promoted: Option<Object>,
+    },
 }
 
 fn check_nar_hash(store_path: &str, actual: &str, expected: &str) -> Result<(), BuildError> {
@@ -433,58 +438,29 @@ fn check_nar_hash(store_path: &str, actual: &str, expected: &str) -> Result<(), 
     Ok(())
 }
 
-fn measure_unrecorded(store: &HeldStore, expected: &LocalObject) -> Result<KeptInput, BuildError> {
-    use sha2::Digest;
-
-    struct Hashed {
-        hasher: sha2::Sha256,
-        bytes: u64,
-    }
-    impl io::Write for Hashed {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.hasher.update(buf);
-            self.bytes += buf.len() as u64;
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
+fn verify_unrecorded(store: &HeldStore, expected: &LocalObject) -> Result<KeptInput, BuildError> {
     let name = &expected.store_path[STORE.len()..];
     let Some(before) = store.entry(name) else {
         return Err(gone(&expected.store_path));
     };
-    let mut writer = Hashed {
-        hasher: sha2::Sha256::new(),
-        bytes: 0,
-    };
-    match crate::output::nar_write(&store.path(name), &mut writer) {
-        Ok(()) => {}
+    let digest = match crate::output::nar_digest::<sha2::Sha256>(&store.path(name)) {
+        Ok(digest) => digest,
         Err(_) if store.entry(name).is_none() => return Err(gone(&expected.store_path)),
         Err(error) => return Err(error),
-    }
+    };
     let Some(after) = store.entry(name) else {
         return Err(gone(&expected.store_path));
     };
     if after.st_ino != before.st_ino {
         return Err(gone(&expected.store_path));
     }
-    let actual = super::nix32(&writer.hasher.finalize().into());
+    let actual = super::nix32(&digest.into());
     check_nar_hash(&expected.store_path, &actual, &expected.nar_hash)?;
-    Ok(KeptInput {
-        object: Object {
-            store_path: expected.store_path.clone(),
-            nar_hash: expected.nar_hash.clone(),
-            nar_size: writer.bytes,
-            references: expected.references.iter().cloned().collect(),
-            url: String::new(),
-            compression: mise_pkg_store::Compression::None,
-            file_hash: expected.nar_hash.clone(),
-            file_size: writer.bytes,
-        },
-        recorded: None,
-        unrecorded_inode: Some(after.st_ino),
+    Ok(KeptInput::Unrecorded {
+        store_path: expected.store_path.clone(),
+        nar_hash: expected.nar_hash.clone(),
+        inode: after.st_ino,
+        promoted: None,
     })
 }
 
@@ -504,13 +480,9 @@ fn kept_inputs(
     for expected in in_place {
         if let Some(object) = recorded(registry, &expected.store_path)? {
             check_nar_hash(&expected.store_path, &object.nar_hash, &expected.nar_hash)?;
-            objects.push(KeptInput {
-                object,
-                recorded: None,
-                unrecorded_inode: None,
-            });
+            objects.push(KeptInput::Recorded(object));
         } else {
-            objects.push(measure_unrecorded(store, expected)?);
+            objects.push(verify_unrecorded(store, expected)?);
         }
     }
     Ok(objects)
@@ -525,67 +497,62 @@ fn recorded(registry: &Registry, path: &str) -> io::Result<Option<Object>> {
 }
 
 /// Lease each object, then check it is still the one at its path, as
-/// [Registry::local] and [Registry::signed] ask: GC may have removed it
-/// before the lease, or a concurrent warm import may have recorded an
-/// unrecorded entry with additional references.
+/// [Registry::local], [Registry::signed] and [Registry::lease_unrecorded] ask:
+/// GC may have removed it before the lease, or a concurrent writer may have
+/// recorded an unrecorded entry before `lease_unrecorded` took the lock.
 fn lease_inputs<'a>(
     registry: Option<&'a Registry>,
     store: &HeldStore,
     objects: &'a mut [KeptInput],
-) -> Result<Vec<Lease<'a>>, BuildError> {
+) -> Result<InputLeases<'a>, BuildError> {
     let Some(registry) = registry else {
-        return Ok(Vec::new());
+        return Ok(InputLeases {
+            _recorded: Vec::new(),
+            _unrecorded: Vec::new(),
+        });
     };
-    let mut leases = Vec::new();
+    let mut recorded_leases = Vec::new();
+    let mut unrecorded_leases = Vec::new();
     for item in objects.iter_mut() {
-        let target = if let Some(inode) = item.unrecorded_inode {
-            match registry.lease(&item.object) {
-                Ok(lease) => match recorded(registry, &item.object.store_path)? {
-                    Some(current) if current == item.object => {
-                        leases.push(lease);
-                        continue;
+        let target = match item {
+            KeptInput::Recorded(object) => object,
+            KeptInput::Unrecorded {
+                store_path,
+                nar_hash,
+                inode,
+                promoted,
+            } => match registry.lease_unrecorded(store_path, nar_hash) {
+                Ok(Some(lease)) => {
+                    let name = &store_path[STORE.len()..];
+                    if store.entry(name).is_none_or(|meta| meta.st_ino != *inode) {
+                        return Err(gone(store_path));
                     }
-                    Some(current) => {
-                        check_nar_hash(
-                            &item.object.store_path,
-                            &current.nar_hash,
-                            &item.object.nar_hash,
-                        )?;
-                        drop(lease);
-                        item.recorded.insert(current)
-                    }
-                    None => {
-                        let name = &item.object.store_path[STORE.len()..];
-                        if store.entry(name).is_none_or(|meta| meta.st_ino != inode) {
-                            return Err(gone(&item.object.store_path));
-                        }
-                        leases.push(lease);
-                        continue;
-                    }
-                },
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                    let Some(current) = recorded(registry, &item.object.store_path)? else {
-                        return Err(error.into());
+                    unrecorded_leases.push(lease);
+                    continue;
+                }
+                Ok(None) => {
+                    let Some(current) = recorded(registry, store_path)? else {
+                        return Err(gone(store_path));
                     };
-                    check_nar_hash(
-                        &item.object.store_path,
-                        &current.nar_hash,
-                        &item.object.nar_hash,
-                    )?;
-                    item.recorded.insert(current)
+                    check_nar_hash(store_path, &current.nar_hash, nar_hash)?;
+                    promoted.insert(current)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(gone(store_path));
                 }
                 Err(error) => return Err(error.into()),
-            }
-        } else {
-            &item.object
+            },
         };
         let lease = registry.lease(target)?;
         if recorded(registry, &target.store_path)?.as_ref() != Some(target) {
             return Err(gone(&target.store_path));
         }
-        leases.push(lease);
+        recorded_leases.push(lease);
     }
-    Ok(leases)
+    Ok(InputLeases {
+        _recorded: recorded_leases,
+        _unrecorded: unrecorded_leases,
+    })
 }
 
 fn gone(path: &str) -> BuildError {
