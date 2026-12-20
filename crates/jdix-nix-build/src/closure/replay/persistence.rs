@@ -123,6 +123,7 @@ mod tests {
                 drv: String::new(),
                 target: Target::Package("out".into()),
                 store_path: String::new(),
+                go_vendors: Vec::new(),
                 narinfos: BTreeMap::new(),
             },
             built: Vec::new(),
@@ -170,21 +171,34 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"{");
         // A receipt of another version is unknown, not malformed, even
         // though its records lack fields this version requires.
-        let old = br#"{"version":1,"inputs":{},"built":[{"drv":"x"}]}"#;
-        fs::write(&path, old).unwrap();
-        let pin = Sha256::digest(old).into();
-        assert!(matches!(
-            LocalBuildReceipt::open(&path, pin),
-            Err(BuildError::Unsupported(m)) if m.contains("version 1")
-        ));
+        for old_version in [1u32, 8] {
+            let old =
+                format!(r#"{{"version":{old_version},"inputs":{{}},"built":[{{"drv":"x"}}]}}"#);
+            fs::write(&path, old.as_bytes()).unwrap();
+            let pin = Sha256::digest(old.as_bytes()).into();
+            assert!(matches!(
+                LocalBuildReceipt::open(&path, pin),
+                Err(BuildError::Unsupported(m)) if m.contains(&format!("version {old_version}"))
+            ));
+        }
     }
 
     #[test]
-    fn missing_download_list_is_invalid_even_without_downloads() {
+    fn missing_download_list_or_go_vendors_is_invalid() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("receipt");
         let mut json = serde_json::to_value(receipt(String::new()).0).unwrap();
         json.as_object_mut().unwrap().remove("fetched");
+        let bytes = serde_json::to_vec(&json).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let pin = Sha256::digest(&bytes).into();
+        assert!(matches!(
+            LocalBuildReceipt::open(&path, pin),
+            Err(BuildError::Json(_))
+        ));
+
+        let mut json = serde_json::to_value(receipt(String::new()).0).unwrap();
+        json["inputs"].as_object_mut().unwrap().remove("go_vendors");
         let bytes = serde_json::to_vec(&json).unwrap();
         fs::write(&path, &bytes).unwrap();
         let pin = Sha256::digest(&bytes).into();

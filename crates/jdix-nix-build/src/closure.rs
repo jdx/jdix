@@ -35,9 +35,9 @@ pub use program::{
 };
 pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
-#[cfg(target_os = "linux")]
-pub use replay::GoVendorPackage;
 pub use replay::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
+#[cfg(target_os = "linux")]
+pub use replay::{GoVendorInput, GoVendorPackage};
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use system::publish_into as publish_in_system_store;
 

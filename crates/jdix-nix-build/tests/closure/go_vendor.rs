@@ -4,6 +4,8 @@ use jdix_nix_build::{CachedProgram, GoVendorLimits, LocalFlake, PublicGoProxy};
 use jdix_store::source::{nar_from_files, nar_hash};
 use std::{process::Command, time::Duration};
 
+#[path = "go_vendor/generalized.rs"]
+mod generalized;
 #[path = "go_vendor/recorded.rs"]
 mod recorded;
 

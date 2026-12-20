@@ -271,7 +271,7 @@ impl<'a> DerivationImports<'a> {
                 let plan = RecordedPlan::prepare_with(
                     root,
                     producer,
-                    target,
+                    (target, Vec::new()),
                     store.client,
                     BuildDirs::new(store.store, store.builds),
                     Resolved {

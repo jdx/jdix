@@ -76,12 +76,12 @@ mod sandbox;
 mod sources;
 #[cfg(test)]
 mod test_support;
-#[cfg(target_os = "linux")]
-pub use closure::GoVendorPackage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::SubstitutionReceipt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
+#[cfg(target_os = "linux")]
+pub use closure::{GoVendorInput, GoVendorPackage};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::{LocalFlake, TracedResolution};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
