@@ -645,6 +645,8 @@ thread_local! {
     /// Run just before a copy creates its temporary name, with the
     /// directory and the name, as another writer could.
     pub(crate) static BEFORE_COPY: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
+    /// Run between making a copy's top directory and opening it, likewise.
+    pub(crate) static AFTER_MKDIR: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
     /// Run between a copy and its rename into place, likewise.
     pub(crate) static BEFORE_RENAME: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
     /// Make [reseal] fail, as on a file system gone read-only.
@@ -688,43 +690,55 @@ struct Loosened {
 /// same modes. Directories and files a build sealed are opened up in the
 /// source as needed, each noted in `loosened` so that [reseal] can seal
 /// them again. `to_name` is made before anything in the source changes,
-/// and `created` says whether it was: if not, the entry there is someone
-/// else's, never to be removed. Returns the stat of the entry made there. Links are copied, never followed. A directory is reached
-/// again from the top for each one copied rather than held open, so a tree
-/// of any depth is copied with a few descriptors open at once.
+/// and `made` gets its stat once it is known to be the entry made here:
+/// only that one is ever to be removed or published. Links are copied,
+/// never followed. A directory is reached again from the top for each one
+/// copied rather than held open, so a tree of any depth is copied with a
+/// few descriptors open at once.
 fn copy_tree_at(
     from: &File,
     name: &CStr,
     to: &File,
     to_name: &CStr,
     loosened: &mut Vec<Loosened>,
-    created: &mut bool,
-) -> io::Result<rustix::fs::Stat> {
-    *created = false;
+    made: &mut Option<rustix::fs::Stat>,
+) -> io::Result<()> {
+    *made = None;
     let stat = rustix::fs::statat(from, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         let notes = Notes {
             below: None,
             loosened,
-            created,
+            made,
         };
         return copy_entry(from, name, &stat, to, to_name, notes, &mut Vec::new());
     }
     rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
-    *created = true;
-    loosened.push(Loosened {
-        below: None,
-        name: name.to_owned(),
-        stat,
-    });
-    let source = open_unsealed(from, name, &stat)?;
+    #[cfg(test)]
+    AFTER_MKDIR.get()(to, to_name);
+    // No call makes a directory and opens it at once, so what is opened
+    // must be one only this user could have made: this user's, closed to
+    // everyone else, and empty.
     let target = open_at(
         to,
         to_name,
         OFlags::RDONLY | OFlags::DIRECTORY,
         Mode::empty(),
     )?;
-    let made = rustix::fs::fstat(&target).map_err(errno)?;
+    let top = rustix::fs::fstat(&target).map_err(errno)?;
+    if top.st_uid != rustix::process::geteuid().as_raw()
+        || mode_of(&top).intersects(Mode::RWXG | Mode::RWXO)
+        || !names(&target)?.is_empty()
+    {
+        return Err(invalid("something replaced the copy's new directory"));
+    }
+    *made = Some(top);
+    loosened.push(Loosened {
+        below: None,
+        name: name.to_owned(),
+        stat,
+    });
+    let source = open_unsealed(from, name, &stat)?;
     // Each directory still to copy, below the source and the target.
     let mut pending: Vec<(Below, Below)> = vec![(Vec::new(), Vec::new())];
     let mut modes: Vec<(Below, Mode)> = Vec::new();
@@ -739,7 +753,7 @@ fn copy_tree_at(
             let notes = Notes {
                 below: Some(&path),
                 loosened: &mut *loosened,
-                created: &mut false,
+                made: &mut None,
             };
             copy_entry(&from, &entry, &stat, &to, &entry, notes, &mut dirs)?;
         }
@@ -762,8 +776,13 @@ fn copy_tree_at(
         dir.sync_all()?;
     }
     rustix::fs::fchmod(&target, mode_of(&stat)).map_err(errno)?;
-    target.sync_all()?;
-    Ok(made)
+    target.sync_all()
+}
+
+/// Whether `name` in `dir` is the entry whose stat was `made`.
+fn same_entry(dir: &File, name: &CStr, made: &rustix::fs::Stat) -> bool {
+    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|now| (now.st_dev, now.st_ino) == (made.st_dev, made.st_ino))
 }
 
 /// Give each entry in `loosened`, which [copy_tree_at] opened up in the
@@ -806,14 +825,14 @@ fn reseal(from: &File, name: &CStr, loosened: &[Loosened]) -> io::Result<()> {
 struct Notes<'a> {
     below: Option<&'a Below>,
     loosened: &'a mut Vec<Loosened>,
-    /// Set once the entry at `to_name` is made, so that only one made
-    /// here is ever removed.
-    created: &'a mut bool,
+    /// The stat of the entry made at `to_name`, once it is made, so that
+    /// only one made here is ever removed or published.
+    made: &'a mut Option<rustix::fs::Stat>,
 }
 
 /// Copy the file or link at `name` in `from`, which `stat` found there, to
-/// a new `to_name` in `to`, noting in `notes` what it opens up. Returns
-/// the stat of the entry made. A directory
+/// a new `to_name` in `to`, noting in `notes` what it opens up and what
+/// it makes. A directory
 /// is only made, empty and this user's, and added to `dirs` with its stat
 /// and the new one's, to be filled later. Anything else fails with
 /// InvalidData.
@@ -825,11 +844,11 @@ fn copy_entry(
     to_name: &CStr,
     notes: Notes<'_>,
     dirs: &mut Vec<(CString, rustix::fs::Stat, rustix::fs::Stat)>,
-) -> io::Result<rustix::fs::Stat> {
+) -> io::Result<()> {
     let Notes {
         below,
         loosened,
-        created,
+        made,
     } = notes;
     let mut note = || {
         loosened.push(Loosened {
@@ -843,16 +862,17 @@ fn copy_entry(
             // Searched and read when it is copied.
             note();
             set_mode(from, name, stat, mode_of(stat) | Mode::RWXU)?;
+            // Only ever below a top only this user can write to.
             rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
-            *created = true;
-            let made = rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
-            dirs.push((name.to_owned(), *stat, made));
-            Ok(made)
+            let new = rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+            *made = Some(new);
+            dirs.push((name.to_owned(), *stat, new));
+            Ok(())
         }
         FileType::RegularFile => {
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
             let mut target = open_at(to, to_name, flags, Mode::RUSR | Mode::WUSR)?;
-            *created = true;
+            *made = Some(rustix::fs::fstat(&target).map_err(errno)?);
             let flags = OFlags::RDONLY | OFlags::NONBLOCK;
             let mut source = match open_at(from, name, flags, Mode::empty()) {
                 Ok(file) => file,
@@ -871,14 +891,18 @@ fn copy_entry(
             same(&source, stat)?;
             io::copy(&mut source, &mut target)?;
             rustix::fs::fchmod(&target, mode_of(stat)).map_err(errno)?;
-            target.sync_all()?;
-            rustix::fs::fstat(&target).map_err(errno)
+            target.sync_all()
         }
         FileType::Symlink => {
             let link = rustix::fs::readlinkat(from, name, Vec::new()).map_err(errno)?;
             rustix::fs::symlinkat(&link, to, to_name).map_err(errno)?;
-            *created = true;
-            rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)
+            // A link made and found by name, so only this user's counts.
+            let new = rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+            if new.st_uid != rustix::process::geteuid().as_raw() {
+                return Err(invalid("something replaced the copy's new link"));
+            }
+            *made = Some(new);
+            Ok(())
         }
         _ => Err(invalid(
             "a claimed tree holds something other than a directory, file or link",
@@ -1088,56 +1112,61 @@ impl Claim {
             }
             #[cfg(test)]
             BEFORE_COPY.get()(parent, &tmp);
-            let mut created = false;
-            let copied = copy_tree_at(
-                store_lock.file(),
-                c,
-                parent,
-                &tmp,
-                &mut loosened,
-                &mut created,
-            );
-            match copied {
-                Ok(made) => {
+            let mut made = None;
+            let copied = copy_tree_at(store_lock.file(), c, parent, &tmp, &mut loosened, &mut made);
+            match (copied, made) {
+                (Ok(()), Some(made)) => {
                     copy = Some((tmp, made));
                     break;
                 }
                 // Another writer made the name first: it is theirs, and
                 // nothing in the output changed yet.
-                Err(error) if !created && error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    if created {
+                (Err(error), None) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                (copied, made) => {
+                    if let Some(made) = made
+                        && same_entry(parent, &tmp, &made)
+                    {
                         let _ = remove_tree_at(parent, &tmp);
                     }
                     self.reseal(store_lock, c, &loosened);
+                    let error = copied
+                        .err()
+                        .unwrap_or_else(|| invalid("a copy made nothing"));
                     return Err(context(error));
                 }
             }
         }
         let (copy, made) = copy.ok_or_else(|| context(io::ErrorKind::AlreadyExists.into()))?;
-        #[cfg(test)]
-        BEFORE_RENAME.get()(parent, &copy);
         // The temporary name is in a directory the store does not lock:
         // only the entry made here is ever removed or published.
-        let ours = |at: &CStr| {
-            rustix::fs::statat(parent, at, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|now| (now.st_dev, now.st_ino) == (made.st_dev, made.st_ino))
+        let replaced = || {
+            context(invalid(
+                "something replaced the copy before it was renamed into place, so the \
+                 output stays in the store",
+            ))
         };
+        if !same_entry(parent, &copy, &made) {
+            self.reseal(store_lock, c, &loosened);
+            return Err(replaced());
+        }
+        #[cfg(test)]
+        BEFORE_RENAME.get()(parent, &copy);
         if let Err(error) =
             rustix::fs::renameat_with(parent, &copy, parent, name, RenameFlags::NOREPLACE)
         {
-            if ours(&copy) {
+            if same_entry(parent, &copy, &made) {
                 let _ = remove_tree_at(parent, &copy);
             }
             self.reseal(store_lock, c, &loosened);
             return Err(context(errno(error)));
         }
-        if !ours(&c_name(name.as_bytes())?) {
+        let to_c = c_name(name.as_bytes())?;
+        if !same_entry(parent, &to_c, &made) {
+            // Replaced after the check: what was renamed is not the copy,
+            // so it goes back out of the destination.
+            let _ = rustix::fs::renameat_with(parent, &to_c, parent, &copy, RenameFlags::NOREPLACE);
             self.reseal(store_lock, c, &loosened);
-            return Err(context(invalid(
-                "something replaced the copy before it was renamed into place, so the \
-                 output stays in the store",
-            )));
+            return Err(replaced());
         }
         parent.sync_all().map_err(|error| {
             io::Error::new(

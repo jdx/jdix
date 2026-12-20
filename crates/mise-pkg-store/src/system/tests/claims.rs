@@ -784,6 +784,39 @@ fn substitute(parent: &File, name: &CStr) {
 }
 
 #[test]
+fn a_copy_out_never_fills_a_directory_that_replaced_its_own() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    let path = claim.path();
+    sealed_output(&path);
+    crate::store::FORCE_COPY.set(true);
+    // Between making the copy's top directory and opening it, another
+    // writer swaps in one of their own, open to others.
+    crate::store::AFTER_MKDIR.set(|parent, name| {
+        rustix::fs::renameat(parent, name, parent, "moved-away").unwrap();
+        rustix::fs::mkdirat(parent, name, rustix::fs::Mode::from_raw_mode(0o755)).unwrap();
+    });
+    let out = root.path().join("out");
+    let error = claim.move_out(&out).unwrap_err();
+    crate::store::FORCE_COPY.set(false);
+    crate::store::AFTER_MKDIR.set(|_, _| {});
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(error.to_string().contains("replaced the copy"), "{error}");
+    // Nothing is published, theirs is left alone, and the output stays
+    // as the build left it.
+    assert!(out.symlink_metadata().is_err());
+    let theirs = root
+        .path()
+        .join(format!(".mise-pkg-copy-{}-0", std::process::id()));
+    assert_eq!(mode(&theirs), 0o755);
+    assert_eq!(mode(&path), 0o555);
+    assert_eq!(mode(&path.join("unreadable")), 0o000);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    claim.release().unwrap();
+}
+
+#[test]
 fn a_copy_out_never_publishes_a_substitute_for_its_copy() {
     for fail_reseal in [false, true] {
         let root = store_root();
@@ -800,6 +833,8 @@ fn a_copy_out_never_publishes_a_substitute_for_its_copy() {
         crate::store::FAIL_RESEAL.set(false);
         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
         assert!(error.to_string().contains("replaced the copy"), "{error}");
+        // The substitute went back out of the destination.
+        assert!(out.symlink_metadata().is_err());
         // The output stays in the store, claimed.
         assert!(path.join("lib/sealed/half").exists());
         assert_eq!(
