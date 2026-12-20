@@ -7,10 +7,14 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
-// Room for a nixpkgs-sized input next to ordinary ones. Each archive is
-// further limited by LargeSource: 512 MiB and 400,000 entries.
+// Room for several nixpkgs-sized inputs next to ordinary ones (matching
+// LockedFetchPolicy::default). Each archive is further limited by
+// LargeSource: 512 MiB and 400,000 entries.
+#[cfg(target_pointer_width = "64")]
+const MAX_NAR_BYTES: usize = 4 << 30;
+#[cfg(not(target_pointer_width = "64"))]
 const MAX_NAR_BYTES: usize = 1 << 30;
-const MAX_ENTRIES: usize = 400_000;
+const MAX_ENTRIES: usize = 2_000_000;
 // Cache files kept open for on-demand reads. Further inputs are read into
 // memory, so a large lock cannot exhaust the process's descriptors.
 const MAX_FILES: usize = 64;
@@ -121,7 +125,7 @@ impl FetchedSources {
     /// Each archive is limited to 512 MiB of NAR bytes and 400,000 entries,
     /// which fits nixpkgs, and each transfer to its NAR limit plus a quarter
     /// and 1 MiB for archive overhead. Across all labels the limits are
-    /// 1 GiB of NAR bytes and 400,000 entries. [super::FlakeSources::verify]
+    /// 4 GiB of NAR bytes (1 GiB on 32-bit targets) and 2,000,000 entries. [super::FlakeSources::verify]
     /// accepts only 64 MiB in total. Gzip, xz and uncompressed tar archives
     /// are accepted. Linux and macOS also support zstd.
     pub fn fetch<R: Read>(
@@ -278,10 +282,7 @@ impl FetchedSources {
         for ((url, nar_hash, file), pin, shared, absent) in groups {
             task.message(shared[0]);
             let copies = shared.len();
-            let limits = TarballLimits {
-                nar_bytes: (nar_bytes / copies).min(LargeSource::MAX_NAR),
-                entries: entries / copies,
-            };
+            let limits = input_limits(nar_bytes, entries, copies);
             // A group present at the start that has since gone is downloaded.
             let cached = if absent {
                 None
@@ -460,6 +461,17 @@ impl FetchedSources {
             }
         }
         Ok(sources)
+    }
+}
+
+// Cap each input to the store's per-archive bounds (512 MiB NAR, 400,000
+// entries) while dividing the remaining aggregate budget across labels
+// sharing the same download.
+fn input_limits(nar_bytes: usize, entries: usize, copies: usize) -> TarballLimits {
+    let per_archive = TarballLimits::default();
+    TarballLimits {
+        nar_bytes: (nar_bytes / copies).min(per_archive.nar_bytes),
+        entries: (entries / copies).min(per_archive.entries),
     }
 }
 

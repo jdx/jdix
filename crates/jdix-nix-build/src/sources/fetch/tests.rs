@@ -1015,3 +1015,121 @@ fn download_releases_retained_cache_files_when_headroom_is_low() {
     }
     assert_eq!(fetched.nar("miss").unwrap().unwrap(), miss_nar);
 }
+
+#[test]
+fn accepts_multiple_large_inputs_exceeding_400k_aggregate_entries() {
+    use jdix_store::source::nar_from_files;
+
+    const OLD_MAX_ENTRIES: usize = 400_000;
+    const { assert!(MAX_ENTRIES > OLD_MAX_ENTRIES) };
+
+    // Each input has 3,500 * 60 + 1 = 210,001 entries (under the 400k
+    // per-archive limit, but two distinct inputs + a shared alias exceed the
+    // old 400k aggregate budget and old copies-divided budget).
+    let suffix = "d/".repeat(58);
+    let build_large = |tag: char| {
+        let paths: Vec<_> = (0..3_500).map(|i| format!("{tag}{i}/{suffix}f")).collect();
+        nar_from_files(
+            paths
+                .iter()
+                .map(|path| (path.as_str(), b"".as_slice(), false)),
+        )
+        .unwrap()
+    };
+    let nar_a = build_large('a');
+    let nar_b = build_large('b');
+    let hash_a = sri(&nar_a);
+    let hash_b = sri(&nar_b);
+
+    let cache = MemoryCache::default();
+    SourceCache::store(&cache, &hash_a, &nar_a).unwrap();
+    SourceCache::store(&cache, &hash_b, &nar_b).unwrap();
+
+    let lock = json!({
+        "version": 7,
+        "root": "root",
+        "nodes": {
+            "root": {
+                "inputs": {
+                    "nixpkgs": "nixpkgs",
+                    "nixpkgs_2": "nixpkgs_2",
+                    "nixpkgs_shared": "nixpkgs_shared"
+                }
+            },
+            "nixpkgs": {
+                "flake": false,
+                "locked": {
+                    "type": "tarball",
+                    "url": "https://example.invalid/nixpkgs-a.tar.gz",
+                    "narHash": hash_a
+                }
+            },
+            "nixpkgs_shared": {
+                "flake": false,
+                "locked": {
+                    "type": "tarball",
+                    "url": "https://example.invalid/nixpkgs-a.tar.gz",
+                    "narHash": hash_a
+                }
+            },
+            "nixpkgs_2": {
+                "flake": false,
+                "locked": {
+                    "type": "tarball",
+                    "url": "https://example.invalid/nixpkgs-b.tar.gz",
+                    "narHash": hash_b
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let fetched = FetchedSources::fetch_with(&lock, digest(&lock), &cache, |_| {
+        Err::<io::Empty, _>(io::Error::other("unexpected network fetch"))
+    })
+    .unwrap();
+    assert_eq!(fetched.downloads(), 0);
+    assert_eq!(fetched.nar("nixpkgs").unwrap().unwrap(), nar_a);
+    assert_eq!(fetched.nar("nixpkgs_shared").unwrap().unwrap(), nar_a);
+    assert_eq!(fetched.nar("nixpkgs_2").unwrap().unwrap(), nar_b);
+}
+
+#[test]
+fn input_limits_cap_each_archive_while_allowing_aggregate_budget() {
+    let per_archive = TarballLimits::default();
+    assert_eq!(per_archive.nar_bytes, LargeSource::MAX_NAR);
+    assert_eq!(per_archive.entries, 400_000);
+    const { assert!(MAX_ENTRIES == 2_000_000) };
+
+    // First input from the full aggregate budget is still clamped to the
+    // per-archive cap (so git pack parsing and tree serialization cannot
+    // exceed 400,000 entries for a single input).
+    assert_eq!(input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 1), per_archive);
+    // Two labels sharing a pin still fit under the per-archive cap when the
+    // aggregate budget has room.
+    assert_eq!(input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 2), per_archive);
+    // Enough shared copies divide the aggregate budget below the per-archive
+    // cap.
+    assert_eq!(
+        input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 6).entries,
+        MAX_ENTRIES / 6
+    );
+
+    // Remaining aggregate budget after earlier inputs still bounds later ones.
+    let remaining_nar = 200 << 20;
+    let remaining_entries = 250_000;
+    assert_eq!(
+        input_limits(remaining_nar, remaining_entries, 1),
+        TarballLimits {
+            nar_bytes: remaining_nar,
+            entries: remaining_entries,
+        }
+    );
+    assert_eq!(
+        input_limits(remaining_nar, remaining_entries, 2),
+        TarballLimits {
+            nar_bytes: remaining_nar / 2,
+            entries: remaining_entries / 2,
+        }
+    );
+}
