@@ -118,6 +118,18 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         report.typelib_files_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }
+    if is_ghc_iface(bytes) {
+        let Some(first) = paths::next_reference(bytes, 0) else {
+            return Ok(Rewritten::UNCHANGED);
+        };
+        let header_len = check_ghc_iface(bytes)?;
+        if first.start < header_len {
+            return Err(invalid("store reference in GHC interface header"));
+        }
+        let changed = paths.rewrite(&mut bytes[header_len..])?;
+        report.ghc_iface_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
     if paths::next_reference(bytes, 0).is_none() {
         return Ok(Rewritten::UNCHANGED);
     }
@@ -369,6 +381,8 @@ pub(crate) fn count_renamed(
         report.elf_files_changed += 1;
     } else if head.starts_with(TYPELIB_MAGIC) {
         report.typelib_files_changed += 1;
+    } else if is_ghc_iface(head) {
+        report.ghc_iface_files_changed += 1;
     } else if text() {
         report.text_files_changed += 1;
     }
@@ -463,6 +477,83 @@ fn check_typelib(bytes: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+// GHC binary interface files (.hi, .dyn_hi, .p_hi, etc.) start with a 32-bit
+// big-endian magic number (0x0001face on 32-bit targets, 0x01face64 on 64-bit
+// targets), followed by ULEB128-length-prefixed ASCII `hiVersion` (digits) and
+// `way_descr` (empty for vanilla `.hi` or ASCII way tags). Relative byte-offset
+// tables and string pools carry no whole-file checksum or compression, so
+// equal-width in-place store-path rewriting after the header keeps every offset
+// and length prefix valid.
+const GHC_IFACE_MAGIC_32: u32 = 0x0001_face;
+const GHC_IFACE_MAGIC_64: u32 = 0x01fa_ce64;
+
+fn is_ghc_iface(bytes: &[u8]) -> bool {
+    matches!(magic(bytes), Some(GHC_IFACE_MAGIC_32 | GHC_IFACE_MAGIC_64))
+}
+
+/// Decode a canonical unsigned LEB128 integer at `*offset`, advancing `*offset`.
+fn read_uleb128(bytes: &[u8], offset: &mut usize) -> Option<usize> {
+    let mut value: usize = 0;
+    let mut shift: u32 = 0;
+    loop {
+        let &byte = bytes.get(*offset)?;
+        *offset += 1;
+        if shift > 0 && byte == 0 {
+            return None;
+        }
+        let low = usize::from(byte & 0x7f);
+        if shift >= usize::BITS || (low << shift) >> shift != low {
+            return None;
+        }
+        value |= low << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+}
+
+/// Validate a GHC binary interface header and return the byte offset where the
+/// payload begins (immediately after `way_descr`).
+fn check_ghc_iface(bytes: &[u8]) -> io::Result<usize> {
+    if !is_ghc_iface(bytes) {
+        return Err(invalid("invalid GHC interface magic"));
+    }
+    let mut offset = 4;
+
+    let version_len = read_uleb128(bytes, &mut offset)
+        .ok_or_else(|| invalid("truncated GHC interface version header"))?;
+    if version_len == 0 {
+        return Err(invalid("empty GHC interface version"));
+    }
+    let version_end = offset
+        .checked_add(version_len)
+        .ok_or_else(|| invalid("GHC interface version length overflow"))?;
+    let version = bytes
+        .get(offset..version_end)
+        .ok_or_else(|| invalid("truncated GHC interface version"))?;
+    if !version.iter().all(u8::is_ascii_digit) {
+        return Err(invalid("invalid GHC interface version"));
+    }
+    offset = version_end;
+
+    let way_len = read_uleb128(bytes, &mut offset)
+        .ok_or_else(|| invalid("truncated GHC interface way descriptor header"))?;
+    let way_end = offset
+        .checked_add(way_len)
+        .ok_or_else(|| invalid("GHC interface way descriptor length overflow"))?;
+    let way = bytes
+        .get(offset..way_end)
+        .ok_or_else(|| invalid("truncated GHC interface way descriptor"))?;
+    if !way
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(invalid("invalid GHC interface way descriptor"));
+    }
+    Ok(way_end)
 }
 
 // Validate the program headers used by the loader even in stripped ELFs
