@@ -642,3 +642,248 @@ fn fails_closed_on_unsupported_attributes() {
         );
     }
 }
+
+#[test]
+fn graph_skips_cargo_vendor_sibling_whose_output_src_is_missing() {
+    let tmp = temp_dir();
+    let builds = private_dir(&tmp, "builds");
+
+    let cargo_lock = "version = 4\n";
+    let (out_path, sri, _) = fixed_nar_out(
+        "cargo-deps-vendor-staging",
+        &[("Cargo.lock", cargo_lock.as_bytes())],
+    );
+    let staging_tarball = make_tar_gz(&[("staging/Cargo.lock", cargo_lock.as_bytes())]);
+    let fallback_url = "https://example.invalid/cargo-deps-vendor-staging.tar.gz";
+
+    // Sibling A sorts first by .drv name, but its Input::Output `src` producer
+    // is absent from the graph and unbound in `inputs`.
+    let sibling_a = "00000000000000000000000000000000-cargo-deps-vendor-staging.drv";
+    let sibling_b = "11111111111111111111111111111111-cargo-deps-vendor-staging.drv";
+    let missing_src_drv = "99999999999999999999999999999999-missing-src.drv";
+    let missing_src_out = format!("{STORE}99999999999999999999999999999999-missing-src");
+
+    let drv_a = staging_drv_json(
+        &out_path,
+        &sri,
+        &missing_src_out,
+        vec![DEFAULT_BUILDER],
+        json!({ missing_src_drv: { "outputs": ["out"], "dynamicOutputs": {} } }),
+        &[],
+    );
+    let drv_b = json!({
+        "version": 4,
+        "name": "cargo-deps-vendor-staging",
+        "system": "x86_64-linux",
+        "builder": BASH,
+        "args": ["-e", format!("{STORE}{DEFAULT_BUILDER}")],
+        "env": { "out": out_path },
+        "inputs": { "srcs": [DEFAULT_BUILDER], "drvs": {} },
+        "outputs": { "out": { "method": "nar", "hash": sri } },
+        "structuredAttrs": {
+            "urls": [fallback_url],
+            "downloadToTemp": true,
+            "postFetch": FETCHZIP_POST_FETCH,
+            "outputHashMode": "recursive",
+        },
+    });
+
+    let doc = serde_json::to_vec(&json!({
+        "version": 4,
+        "derivations": {
+            sibling_a: drv_a,
+            sibling_b: drv_b,
+        },
+    }))
+    .unwrap();
+    let inputs = StoreInputs {
+        objects: Vec::new(),
+        bindings: BTreeMap::new(),
+        sandbox_paths: BTreeMap::new(),
+        cores: Some(1),
+    };
+
+    let graph = BuildGraph::from_json(&doc, sibling_a, &builds, &inputs).unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), vec![sibling_b]);
+
+    let mut fetcher = Fetcher::new(|url| {
+        assert_eq!(url, fallback_url);
+        Ok(Cursor::new(staging_tarball.clone()))
+    });
+    let outputs = graph
+        .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut fetcher)
+        .unwrap();
+    assert_eq!(outputs["out"].object.store_path, out_path);
+}
+
+#[test]
+fn closure_plan_skips_unused_cargo_vendor_sibling_src() {
+    let cargo_lock = "version = 4\n";
+    let (out_path, sri, _) = fixed_nar_out(
+        "cargo-deps-vendor-staging",
+        &[("Cargo.lock", cargo_lock.as_bytes())],
+    );
+    let fallback_url = "https://example.invalid/cargo-deps-vendor-staging.tar.gz";
+
+    let unbuildable_src_drv = "99999999999999999999999999999999-unbuildable-src.drv";
+    let full_unbuildable_src_drv = format!("{STORE}{unbuildable_src_drv}");
+    let unbuildable_src_out = format!("{STORE}99999999999999999999999999999999-unbuildable-src");
+    // Unstructured derivation with `allowedReferences` fails `check_buildable`.
+    let unbuildable_src_json = json!({
+        "version": 4,
+        "name": "unbuildable-src",
+        "system": "x86_64-linux",
+        "builder": BASH,
+        "args": ["-c", "mkdir $out"],
+        "env": {
+            "out": unbuildable_src_out,
+            "allowedReferences": "",
+        },
+        "inputs": { "srcs": [], "drvs": {} },
+        "outputs": { "out": { "path": unbuildable_src_out } },
+    });
+
+    let root_drv = "88888888888888888888888888888888-root.drv";
+    let full_root_drv = format!("{STORE}{root_drv}");
+    let root_out = format!("{STORE}88888888888888888888888888888888-root");
+    let sh_path = format!("{STORE}77777777777777777777777777777777-busybox/bin/sh");
+
+    // Test both .drv orderings:
+    // 1. fetchzip sorts before cargo-vendor-staging
+    // 2. cargo-vendor-staging (with unbuildable src) sorts before fetchzip
+    for (zip_drv, cargo_drv) in [
+        (
+            "00000000000000000000000000000000-zip-sibling.drv",
+            "11111111111111111111111111111111-cargo-sibling.drv",
+        ),
+        (
+            "11111111111111111111111111111111-zip-sibling.drv",
+            "00000000000000000000000000000000-cargo-sibling.drv",
+        ),
+    ] {
+        let tmp = temp_dir();
+        let builds = private_dir(&tmp, "builds");
+        let store = private_dir(&tmp, "store");
+
+        let full_zip_drv = format!("{STORE}{zip_drv}");
+        let full_cargo_drv = format!("{STORE}{cargo_drv}");
+
+        let zip_json = json!({
+            "version": 4,
+            "name": "cargo-deps-vendor-staging",
+            "system": "x86_64-linux",
+            "builder": BASH,
+            "args": ["-e", format!("{STORE}{DEFAULT_BUILDER}")],
+            "env": { "out": out_path },
+            "inputs": { "srcs": [DEFAULT_BUILDER], "drvs": {} },
+            "outputs": { "out": { "method": "nar", "hash": sri } },
+            "structuredAttrs": {
+                "urls": [fallback_url],
+                "downloadToTemp": true,
+                "postFetch": FETCHZIP_POST_FETCH,
+                "outputHashMode": "recursive",
+            },
+        });
+        let cargo_json = staging_drv_json(
+            &out_path,
+            &sri,
+            &unbuildable_src_out,
+            vec![DEFAULT_BUILDER],
+            json!({ unbuildable_src_drv: { "outputs": ["out"], "dynamicOutputs": {} } }),
+            &[],
+        );
+        // Root is a fixed-output derivation? No, use a devShell-style or plain
+        // root that references both siblings; here we plan with `without_sandbox`
+        // or simply put both siblings in a plain root that needs no sandbox shell?
+        // Actually, `root` is a normal derivation with `builder = BASH` (not `/bin/sh`),
+        // wait: ClosurePlan needs a cached shell for sandboxed builds; instead,
+        // test `ClosurePlan::new_unsandboxed` or make `root` a dev-shell-less
+        // normal derivation? Even simpler: use `ClosureOptions::new()` and
+        // check `plan.fetches()` with `root` referencing both siblings, or
+        // check that `unbuildable_src_drv` is never in `plan.builds()`.
+        let root_json = json!({
+            "version": 4,
+            "name": "root",
+            "system": "x86_64-linux",
+            "builder": BASH,
+            "args": ["-c", "mkdir $out"],
+            "env": {
+                "out": root_out,
+                "shell": sh_path,
+                "a": out_path,
+            },
+            "inputs": {
+                "srcs": [],
+                "drvs": {
+                    zip_drv: { "outputs": ["out"], "dynamicOutputs": {} },
+                    cargo_drv: { "outputs": ["out"], "dynamicOutputs": {} },
+                },
+            },
+            "outputs": { "out": { "path": root_out } },
+        });
+
+        let closure = FlakeClosure {
+            attribute: "packages.x86_64-linux.default".into(),
+            drv_path: full_root_drv.clone(),
+            output_name: Some("out".into()),
+            sources: BTreeSet::from([format!("{STORE}{DEFAULT_BUILDER}")]),
+            generated_sources: BTreeMap::new(),
+            generated_text_references: BTreeMap::new(),
+            source_derivations: BTreeMap::new(),
+            imported_outputs: BTreeMap::new(),
+            derivations: BTreeMap::from([
+                (
+                    full_unbuildable_src_drv.clone(),
+                    ClosureDerivation {
+                        outputs: BTreeMap::from([("out".into(), unbuildable_src_out.clone())]),
+                        json: unbuildable_src_json.clone(),
+                    },
+                ),
+                (
+                    full_zip_drv.clone(),
+                    ClosureDerivation {
+                        outputs: BTreeMap::from([("out".into(), out_path.clone())]),
+                        json: zip_json,
+                    },
+                ),
+                (
+                    full_cargo_drv.clone(),
+                    ClosureDerivation {
+                        outputs: BTreeMap::from([("out".into(), out_path.clone())]),
+                        json: cargo_json,
+                    },
+                ),
+                (
+                    full_root_drv.clone(),
+                    ClosureDerivation {
+                        outputs: BTreeMap::from([("out".into(), root_out.clone())]),
+                        json: root_json,
+                    },
+                ),
+            ]),
+        };
+
+        let client = Client::default();
+        // Planning reaches both siblings and must choose `full_zip_drv` without
+        // failing on `full_unbuildable_src_drv` (it only fails later on the
+        // missing sandbox shell, proving `unbuildable_src_drv` was never planned).
+        let err = match ClosurePlan::new(
+            &closure,
+            None,
+            &client,
+            BuildDirs::new(&store, &builds),
+            ClosureOptions::new(),
+            |_key| -> io::Result<Cursor<Vec<u8>>> {
+                Err(io::Error::new(io::ErrorKind::NotFound, "cache miss"))
+            },
+        ) {
+            Ok(_) => panic!("expected missing sandbox shell error, not Ok"),
+            Err(err) => err,
+        };
+        assert!(
+            !err.to_string().contains("unbuildable-src")
+                && !err.to_string().contains("allowedReferences"),
+            "unused cargo-vendor sibling forced planning of its unbuildable src: {err}"
+        );
+    }
+}

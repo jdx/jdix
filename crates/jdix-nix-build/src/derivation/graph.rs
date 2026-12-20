@@ -219,7 +219,13 @@ impl BuildGraph {
         let mut aliases: BTreeMap<String, String> = BTreeMap::new();
         let mut aliased = Vec::new();
         for names in by_out.into_values().filter(|names| names.len() > 1) {
-            let ready = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.ready(inputs));
+            let has_local_output = |drv: &str, output: &str, expected: &str| {
+                let resolved = aliases.get(drv).map(String::as_str).unwrap_or(drv);
+                drvs.get(resolved)
+                    .and_then(|recipe| recipe.outputs().get(output).copied())
+                    == Some(expected)
+            };
+            let ready = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.ready(inputs, has_local_output));
             // With none ready, only a binary cache can realize the output, so
             // pick one whose inputs are all bound.
             let bound = |name: &String| {

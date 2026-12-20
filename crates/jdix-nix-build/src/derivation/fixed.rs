@@ -580,7 +580,13 @@ impl Fixed {
 
     /// Whether it can be fetched with `inputs`: its fetcher is supported and
     /// it has a URL to download once its bound mirrors list is expanded.
-    pub(super) fn ready(&self, inputs: &StoreInputs) -> bool {
+    /// `has_local_output` reports whether an `Input::Output` producer exists in
+    /// the graph with the expected output base name.
+    pub(super) fn ready(
+        &self,
+        inputs: &StoreInputs,
+        has_local_output: impl Fn(&str, &str, &str) -> bool,
+    ) -> bool {
         let Ok(recipe) = &self.recipe else {
             return false;
         };
@@ -590,9 +596,16 @@ impl Fixed {
         }
         if let Kind::CargoVendorStaging(staging) = &recipe.kind {
             let expected = format!("{STORE}{}", staging.src_name);
-            return matches!(staging.src_input, Input::Output { .. })
-                || inputs.bindings.get(&staging.src_input).map(String::as_str)
-                    == Some(expected.as_str());
+            if inputs.bindings.get(&staging.src_input).map(String::as_str)
+                == Some(expected.as_str())
+            {
+                return true;
+            }
+            return matches!(
+                &staging.src_input,
+                Input::Output { drv, output }
+                    if has_local_output(drv, output, &staging.src_name)
+            );
         }
         let list = match &recipe.mirrors {
             None => None,
