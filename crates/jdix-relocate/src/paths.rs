@@ -173,14 +173,13 @@ pub(crate) struct Paths {
     store: Option<PathBuf>,
     /// Normal components in the canonical directory of `store`, when known.
     physical_store_depth: Option<usize>,
-    /// The prefix and the hash parts of the closure's objects when dangling
-    /// references may be rewritten, and the ones rewritten so far.
+    /// The prefix when dangling references may be rewritten, and the ones
+    /// rewritten so far.
     dangling: Option<Dangling>,
 }
 
 struct Dangling {
     prefix: Vec<u8>,
-    hashes: BTreeSet<Vec<u8>>,
     /// The references rewritten so far and their total length.
     found: Mutex<(BTreeSet<String>, usize)>,
 }
@@ -223,17 +222,12 @@ impl Paths {
             }
             paths.insert(path.clone(), prefix.join(alias));
         }
-        let hashes = paths
-            .keys()
-            .map(|path| path.as_bytes()[STORE.len()..STORE.len() + 32].to_vec())
-            .collect();
         Ok(Self {
             by_source: paths,
             store: None,
             physical_store_depth: None,
             dangling: Some(Dangling {
                 prefix: root.to_vec(),
-                hashes,
                 found: Mutex::default(),
             }),
         })
@@ -247,17 +241,14 @@ impl Paths {
             .unwrap_or_default()
     }
 
-    /// Where a reference to no object of the closure points instead: a path
-    /// of the same length in the reserved namespace, which never exists.
-    /// A path that shares an object's hash part names that object to Nix,
-    /// so it stays unmapped, as does every reference in a store directory.
+    /// Where an unmapped reference points instead: a path of the same length
+    /// in the reserved namespace, which never exists. This includes a path
+    /// that shares a closure object's hash part without matching or extending
+    /// that object's path. In a store directory, every unmapped reference
+    /// stays unmapped.
     fn dangling_target(&self, key: &str) -> io::Result<Vec<u8>> {
         let unmapped = || invalid(format!("unmapped store reference {key}"));
         let dangling = self.dangling.as_ref().ok_or_else(unmapped)?;
-        let hash = &key.as_bytes()[STORE.len()..STORE.len() + 32];
-        if dangling.hashes.contains(hash) {
-            return Err(unmapped());
-        }
         // Without room for an alias, no path of the same length is sure
         // not to resolve: dropping the slash makes it relative, and a
         // shorter prefix can name an existing ancestor. Fail closed.
