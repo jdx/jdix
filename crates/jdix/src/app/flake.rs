@@ -19,9 +19,20 @@ pub(super) fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn open_local(ctx: &Context, text: Option<&str>) -> Result<Flake> {
+fn open_flake(ctx: &Context, text: Option<&str>) -> Result<Flake> {
     let flake = flakeref::parse_flake(text.unwrap_or("."), home().as_deref())?;
-    Ok(source::open(&ctx.report(), ctx.config.warn_dirty, &flake)?)
+    if flake.remote_url()?.is_some() {
+        let session = ctx.session_for_lock()?;
+        let mut send = session.sender();
+        Ok(source::open_with(
+            &ctx.report(),
+            ctx.config.warn_dirty,
+            &flake,
+            |request| send(request),
+        )?)
+    } else {
+        Ok(source::open(&ctx.report(), ctx.config.warn_dirty, &flake)?)
+    }
 }
 
 /// The flake's top-level `description`, if it is a string.
@@ -177,7 +188,7 @@ fn input_tree(
 }
 
 pub fn metadata(ctx: &Context, cmd: FlakeMetadata) -> Result<()> {
-    let flake = open_local(ctx, cmd.flake.as_deref())?;
+    let flake = open_flake(ctx, cmd.flake.as_deref())?;
     let description = description(&flake);
     let path = flake.snapshot.source()?.source_path()?;
     let lock = lock_file(&flake);
@@ -191,9 +202,9 @@ pub fn metadata(ctx: &Context, cmd: FlakeMetadata) -> Result<()> {
         m.insert("locked".into(), flake.locked_json());
         m.insert("locks".into(), lock);
         m.insert("original".into(), flake.original_json());
-        m.insert("originalUrl".into(), flake.url().into());
+        m.insert("originalUrl".into(), flake.original_url().into());
         m.insert("path".into(), path.into());
-        m.insert("resolved".into(), flake.original_json());
+        m.insert("resolved".into(), flake.resolved_json());
         m.insert("resolvedUrl".into(), flake.url().into());
         match &flake.git {
             Some(git) if !git.dirty => {
@@ -592,7 +603,7 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
                 format!("path:{}{query}", path.display())
             }
         }
-        _ => cmd.flake.clone(),
+        other => other.remote_url()?.unwrap_or_else(|| cmd.flake.clone()),
     };
     let mut send = session.sender();
     let prefetched = jdix_nix_build::prefetch_flake(&reference, |request| send(request))?;

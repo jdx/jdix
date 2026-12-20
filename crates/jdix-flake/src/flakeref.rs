@@ -26,6 +26,8 @@ pub enum FlakeRef {
         id: String,
         reference: Option<String>,
     },
+    /// A remote URL (`git+https://`, `https://`, `tarball+https://`, etc.).
+    Remote(String),
     /// Any other scheme, kept verbatim for the error message.
     Other(String),
 }
@@ -106,6 +108,19 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
             params: BTreeMap::new(),
         });
     }
+    if [
+        "git+https://",
+        "git+http://",
+        "https://",
+        "http://",
+        "tarball+https://",
+        "tarball+http://",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+    {
+        return Ok(FlakeRef::Remote(text.to_owned()));
+    }
     if text.contains(':') {
         return Ok(FlakeRef::Other(text.to_owned()));
     }
@@ -126,6 +141,51 @@ pub fn parse_flake(text: &str, home: Option<&Path>) -> Result<FlakeRef> {
         id: id.to_owned(),
         reference,
     })
+}
+
+/// The built-in `nixpkgs` registry target when no ref or rev is given.
+pub const BUILTIN_NIXPKGS_REF: &str = "nixpkgs-unstable";
+
+impl FlakeRef {
+    /// Resolve a remote flake reference (including the built-in `nixpkgs`
+    /// registry alias) to the URL `jdix_nix_build::fetch_flake` accepts.
+    /// Returns `Ok(None)` for local references, and `Err(Error::Unsupported)`
+    /// for unsupported schemes or non-built-in registry names.
+    pub fn remote_url(&self) -> Result<Option<String>> {
+        match self {
+            FlakeRef::Local { .. } => Ok(None),
+            FlakeRef::GitHub {
+                owner,
+                repo,
+                reference,
+                params,
+            } => {
+                let mut url = format!("github:{owner}/{repo}");
+                if let Some(reference) = reference {
+                    url.push('/');
+                    url.push_str(reference);
+                }
+                if !params.is_empty() {
+                    let query: Vec<String> =
+                        params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    url.push('?');
+                    url.push_str(&query.join("&"));
+                }
+                Ok(Some(url))
+            }
+            FlakeRef::Indirect { id, reference } if id == "nixpkgs" => {
+                let target = reference.as_deref().unwrap_or(BUILTIN_NIXPKGS_REF);
+                Ok(Some(format!("github:NixOS/nixpkgs/{target}")))
+            }
+            FlakeRef::Indirect { id, .. } => Err(Error::Unsupported(format!(
+                "flake registry lookups yet: '{id}'"
+            ))),
+            FlakeRef::Remote(url) => Ok(Some(url.clone())),
+            FlakeRef::Other(text) => {
+                Err(Error::Unsupported(format!("the flake reference '{text}'")))
+            }
+        }
+    }
 }
 
 fn params(query: &str) -> BTreeMap<String, String> {
@@ -245,6 +305,67 @@ mod tests {
         assert!(matches!(
             parse_flake("gitlab:a/b", None).unwrap(),
             FlakeRef::Other(_)
+        ));
+    }
+
+    #[test]
+    fn remote_urls_and_builtin_nixpkgs() {
+        assert_eq!(
+            parse_flake("nixpkgs", None)
+                .unwrap()
+                .remote_url()
+                .unwrap()
+                .as_deref(),
+            Some("github:NixOS/nixpkgs/nixpkgs-unstable")
+        );
+        assert_eq!(
+            parse_flake("nixpkgs/nixos-24.11", None)
+                .unwrap()
+                .remote_url()
+                .unwrap()
+                .as_deref(),
+            Some("github:NixOS/nixpkgs/nixos-24.11")
+        );
+        assert_eq!(
+            parse_flake("github:o/r/main?dir=sub", None)
+                .unwrap()
+                .remote_url()
+                .unwrap()
+                .as_deref(),
+            Some("github:o/r/main?dir=sub")
+        );
+        assert_eq!(
+            parse_flake("git+https://example.com/repo.git?ref=main", None)
+                .unwrap()
+                .remote_url()
+                .unwrap()
+                .as_deref(),
+            Some("git+https://example.com/repo.git?ref=main")
+        );
+        assert_eq!(
+            parse_flake("https://example.com/src.tar.gz", None)
+                .unwrap()
+                .remote_url()
+                .unwrap()
+                .as_deref(),
+            Some("https://example.com/src.tar.gz")
+        );
+        assert_eq!(
+            parse_flake("tarball+https://example.com/src", None)
+                .unwrap()
+                .remote_url()
+                .unwrap()
+                .as_deref(),
+            Some("tarball+https://example.com/src")
+        );
+        assert_eq!(parse_flake(".", None).unwrap().remote_url().unwrap(), None);
+        assert!(matches!(
+            parse_flake("other", None).unwrap().remote_url(),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            parse_flake("gitlab:a/b", None).unwrap().remote_url(),
+            Err(Error::Unsupported(_))
         ));
     }
 

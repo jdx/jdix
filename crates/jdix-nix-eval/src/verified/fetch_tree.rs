@@ -104,6 +104,9 @@ pub struct SourceOptions<'a> {
     pub profile: super::ClosureProfile,
     /// Caller-authenticated Git metadata for the local root.
     pub git: Option<&'a LocalGitRevision>,
+    /// Modification timestamp for a non-Git root (such as a fetched tarball).
+    /// Ignored when `git` is set.
+    pub last_modified: Option<u64>,
     /// Extra non-flake archives for exact fetchTree requests only.
     pub fetch_trees: &'a [FetchTree<'a>],
     /// Directory outputs that may be read through exact derivation references.

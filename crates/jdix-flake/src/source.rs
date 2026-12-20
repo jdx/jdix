@@ -21,26 +21,56 @@ pub struct GitInfo {
     pub reference: Option<String>,
 }
 
-/// A local flake, snapshotted.
+/// Metadata for a flake fetched from a remote reference.
+#[derive(Clone, Debug)]
+pub struct RemoteInfo {
+    /// Original reference attributes as written (e.g. `indirect` for `nixpkgs`).
+    pub original: serde_json::Value,
+    /// Resolved reference attributes before locking (e.g. `github:NixOS/nixpkgs/nixpkgs-unstable`).
+    pub resolved: serde_json::Value,
+    /// Locked attributes including `narHash` and `lastModified`.
+    pub locked: serde_json::Value,
+}
+
+/// A local or remote flake, snapshotted.
 pub struct Flake {
     pub snapshot: LocalFlake,
-    /// The snapshot root: the Git worktree or the flake directory.
+    /// The snapshot root: the Git worktree or the flake directory. Empty for
+    /// remote flakes.
     pub root: PathBuf,
     /// `dir` relative to `root`, slash-separated, or empty.
     pub flake_dir: String,
     pub git: Option<GitInfo>,
     pub last_modified: u64,
+    pub remote: Option<RemoteInfo>,
 }
 
 impl Flake {
+    /// Whether this flake was fetched from a remote reference rather than a
+    /// local directory.
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
     /// The resolved URL, as upstream prints it in messages.
     pub fn url(&self) -> String {
+        if let Some(remote) = &self.remote {
+            return jdix_nix_build::locked_flake_url(&remote.resolved);
+        }
         let dir = if self.flake_dir.is_empty() {
             String::new()
         } else {
             format!("?dir={}", encode(&self.flake_dir))
         };
         format!("{}{dir}", self.base_url())
+    }
+
+    /// The original URL as typed (for example `flake:nixpkgs` for `nixpkgs`).
+    pub fn original_url(&self) -> String {
+        if let Some(remote) = &self.remote {
+            return jdix_nix_build::locked_flake_url(&remote.original);
+        }
+        self.url()
     }
 
     // `git+file://` or `path:` and the encoded root.
@@ -53,8 +83,11 @@ impl Flake {
     }
 
     /// The locked URL: with `ref` and `rev` for a clean Git tree, with
-    /// `lastModified` and `narHash` for a path.
+    /// `lastModified` and `narHash` for a path, or the locked remote URL.
     pub fn locked_url(&self) -> String {
+        if let Some(remote) = &self.remote {
+            return jdix_nix_build::locked_flake_url(&remote.locked);
+        }
         let mut query = Vec::new();
         if !self.flake_dir.is_empty() {
             query.push(format!("dir={}", encode(&self.flake_dir)));
@@ -85,6 +118,11 @@ impl Flake {
 
     /// The `locked` attributes of `flake metadata --json`.
     pub fn locked_json(&self) -> serde_json::Value {
+        if let Some(remote) = &self.remote {
+            let mut m = remote.locked.as_object().cloned().unwrap_or_default();
+            m.insert("__final".into(), true.into());
+            return serde_json::Value::Object(m);
+        }
         let mut m = serde_json::Map::new();
         m.insert("__final".into(), true.into());
         m.insert("lastModified".into(), self.last_modified.into());
@@ -129,6 +167,9 @@ impl Flake {
 
     /// The `original` attributes.
     pub fn original_json(&self) -> serde_json::Value {
+        if let Some(remote) = &self.remote {
+            return remote.original.clone();
+        }
         let mut m = serde_json::Map::new();
         if !self.flake_dir.is_empty() {
             m.insert("dir".into(), self.flake_dir.clone().into());
@@ -148,6 +189,14 @@ impl Flake {
         }
         serde_json::Value::Object(m)
     }
+
+    /// The `resolved` attributes.
+    pub fn resolved_json(&self) -> serde_json::Value {
+        if let Some(remote) = &self.remote {
+            return remote.resolved.clone();
+        }
+        self.original_json()
+    }
 }
 
 /// Percent-encode a path or query value for a flake URL, as upstream's
@@ -162,6 +211,76 @@ fn encode(text: &str) -> String {
         }
     }
     out
+}
+
+/// Snapshot a local flake or fetch a remote flake (including the built-in
+/// `nixpkgs` registry name). `warn_dirty` reports a dirty Git tree.
+pub fn open_with<R: std::io::Read>(
+    report: &dyn Reporter,
+    warn_dirty: bool,
+    flake: &FlakeRef,
+    send: impl FnMut(&jdix_nix_build::Request<'_>) -> std::io::Result<R>,
+) -> Result<Flake> {
+    let Some(remote_url) = flake.remote_url()? else {
+        return open(report, warn_dirty, flake);
+    };
+    let fetched = jdix_nix_build::fetch_flake(&remote_url, send)?;
+    let original = match flake {
+        FlakeRef::Indirect { id, reference } => {
+            let mut m = serde_json::Map::new();
+            m.insert("id".into(), id.clone().into());
+            if let Some(r) = reference {
+                let is_rev = r.len() == 40
+                    && r.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                m.insert(if is_rev { "rev" } else { "ref" }.into(), r.clone().into());
+            }
+            m.insert("type".into(), "indirect".into());
+            serde_json::Value::Object(m)
+        }
+        _ => fetched.original.clone(),
+    };
+    let flake_dir = fetched
+        .locked
+        .get("dir")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim_matches('/')
+        .to_owned();
+    let last_modified = fetched
+        .locked
+        .get("lastModified")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let git = fetched
+        .locked
+        .get("rev")
+        .and_then(serde_json::Value::as_str)
+        .map(|rev| GitInfo {
+            rev: rev.to_owned(),
+            dirty: false,
+            rev_count: fetched
+                .locked
+                .get("revCount")
+                .and_then(serde_json::Value::as_u64),
+            reference: fetched
+                .locked
+                .get("ref")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        });
+    Ok(Flake {
+        snapshot: fetched.flake,
+        root: PathBuf::new(),
+        flake_dir,
+        git,
+        last_modified,
+        remote: Some(RemoteInfo {
+            original,
+            resolved: fetched.original,
+            locked: fetched.locked,
+        }),
+    })
 }
 
 /// Snapshot a local flake. `warn_dirty` reports a dirty Git tree.
@@ -185,6 +304,11 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
         FlakeRef::GitHub { owner, repo, .. } => {
             return Err(Error::Unsupported(format!(
                 "remote flakes as the installable yet: 'github:{owner}/{repo}'; clone it and use a local path"
+            )));
+        }
+        FlakeRef::Remote(url) => {
+            return Err(Error::Unsupported(format!(
+                "remote flakes as the installable yet: '{url}'; clone it and use a local path"
             )));
         }
         FlakeRef::Other(text) => {
@@ -235,6 +359,7 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
             flake_dir: String::new(),
             git: None,
             last_modified,
+            remote: None,
         })
     }
 }
@@ -378,6 +503,7 @@ fn open_git(report: &dyn Reporter, warn_dirty: bool, root: &Path, dir: &Path) ->
             flake_dir: flake_dir_text,
             git: None,
             last_modified,
+            remote: None,
         });
     }
     let commit = head
@@ -431,6 +557,7 @@ fn open_git(report: &dyn Reporter, warn_dirty: bool, root: &Path, dir: &Path) ->
         flake_dir: flake_dir_text,
         git: Some(git),
         last_modified,
+        remote: None,
     })
 }
 
@@ -620,6 +747,107 @@ mod tests {
         };
         assert!(matches!(
             open(&Quiet, false, &flake),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    fn single_file_tar(prefix: &str, name: &str, body: &[u8], mtime: u64) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        let path = format!("{prefix}/{name}");
+        header[..path.len()].copy_from_slice(path.as_bytes());
+        header[100..107].copy_from_slice(b"0000644");
+        header[108..115].copy_from_slice(b"0000000");
+        header[116..123].copy_from_slice(b"0000000");
+        let size = format!("{:011o}", body.len());
+        header[124..135].copy_from_slice(size.as_bytes());
+        let time = format!("{mtime:011o}");
+        header[136..147].copy_from_slice(time.as_bytes());
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let checksum = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum.as_bytes());
+        let mut out = Vec::with_capacity(512 + body.len().div_ceil(512) * 512 + 1024);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(body);
+        let pad = (512 - (body.len() % 512)) % 512;
+        out.resize(out.len() + pad + 1024, 0);
+        out
+    }
+
+    #[test]
+    fn opens_remote_github_and_builtin_nixpkgs_flakes() {
+        let rev = "1111111111111111111111111111111111111111";
+        let mtime = 1_700_000_000u64;
+        let archive = single_file_tar("repo-rev", "flake.nix", b"{ outputs = _: { }; }\n", mtime);
+        let pkt_line = format!("{rev} refs/heads/nixpkgs-unstable\n");
+        let ls_refs_resp = format!("{:04x}{pkt_line}0000", pkt_line.len() + 4).into_bytes();
+        let info_refs_resp =
+            b"001e# service=git-upload-pack\n0000000eversion 2\n000cls-refs\n000afetch\n0000"
+                .to_vec();
+
+        let send =
+            |req: &jdix_nix_build::Request<'_>| -> std::io::Result<std::io::Cursor<Vec<u8>>> {
+                if req.url == format!("https://github.com/o/x/archive/{rev}.tar.gz")
+                    || req.url == format!("https://github.com/NixOS/nixpkgs/archive/{rev}.tar.gz")
+                {
+                    Ok(std::io::Cursor::new(archive.clone()))
+                } else if req.url
+                    == "https://github.com/NixOS/nixpkgs.git/info/refs?service=git-upload-pack"
+                {
+                    Ok(std::io::Cursor::new(info_refs_resp.clone()))
+                } else if req.url == "https://github.com/NixOS/nixpkgs.git/git-upload-pack" {
+                    Ok(std::io::Cursor::new(ls_refs_resp.clone()))
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        req.url.to_owned(),
+                    ))
+                }
+            };
+
+        let gh_ref = crate::flakeref::parse_flake(&format!("github:o/x/{rev}"), None).unwrap();
+        let gh = open_with(&Quiet, false, &gh_ref, send).unwrap();
+        assert!(gh.is_remote());
+        assert_eq!(gh.url(), format!("github:o/x/{rev}"));
+        assert_eq!(gh.original_url(), format!("github:o/x/{rev}"));
+        assert!(
+            gh.locked_url()
+                .starts_with(&format!("github:o/x/{rev}?narHash=sha256-"))
+        );
+        assert_eq!(gh.last_modified, mtime);
+        assert_eq!(gh.git.as_ref().unwrap().rev, rev);
+        assert!(!gh.git.as_ref().unwrap().dirty);
+        assert_eq!(gh.locked_json()["__final"], true);
+
+        let np_ref = crate::flakeref::parse_flake("nixpkgs", None).unwrap();
+        let np = open_with(&Quiet, false, &np_ref, send).unwrap();
+        assert!(np.is_remote());
+        assert_eq!(np.original_url(), "flake:nixpkgs");
+        assert_eq!(np.url(), "github:NixOS/nixpkgs/nixpkgs-unstable");
+        assert!(
+            np.locked_url()
+                .starts_with(&format!("github:NixOS/nixpkgs/{rev}?narHash=sha256-"))
+        );
+        assert_eq!(
+            np.original_json(),
+            serde_json::json!({"id": "nixpkgs", "type": "indirect"})
+        );
+        assert_eq!(
+            np.resolved_json(),
+            serde_json::json!({
+                "owner": "NixOS",
+                "repo": "nixpkgs",
+                "ref": "nixpkgs-unstable",
+                "type": "github"
+            })
+        );
+
+        let other_ref = crate::flakeref::parse_flake("other", None).unwrap();
+        assert!(matches!(
+            open_with(&Quiet, false, &other_ref, send),
             Err(Error::Unsupported(_))
         ));
     }

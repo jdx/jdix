@@ -35,6 +35,15 @@ impl SourceSnapshot {
         crate::source::directory::output_nar(root).map(Self::from_nar)
     }
 
+    /// Wrap a verified [super::PinnedArchive] as a snapshot without re-hashing
+    /// its bytes.
+    pub fn from_pinned(archive: super::PinnedArchive) -> io::Result<Self> {
+        let digest = archive.digest();
+        let hash = archive.nar_hash();
+        let nar = archive.into_nar()?;
+        Ok(Self { nar, digest, hash })
+    }
+
     fn from_nar(nar: Vec<u8>) -> Self {
         let digest = Sha256::digest(&nar).into();
         let hash = format!("sha256-{}", BASE64_STANDARD.encode(digest));

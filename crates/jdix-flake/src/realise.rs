@@ -111,11 +111,13 @@ impl Session {
         })
     }
 
-    /// Snapshot a local flake and fetch its locked inputs.
+    /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        let flake = source::open(&*self.report, self.settings.warn_dirty, flake)?;
-        self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
         let mut send = self.sender();
+        let flake = source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
+            send(request)
+        })?;
+        self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
         let inputs = flake
             .snapshot
             .fetch_with(&self.cache, |request| send(request))?;
