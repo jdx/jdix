@@ -1,0 +1,227 @@
+name: release
+
+# Builds a binary per target and attaches them to an existing release.
+#
+# Normally called by release-plz.yml against the draft it just created, so the
+# release is only published once its assets are in place. `workflow_dispatch`
+# is there for re-running a build that failed after the tag already existed.
+
+permissions: {}
+
+# Never cancel an upload that is already running.
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to attach binaries to, e.g. v0.1.0"
+        required: true
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      # One target failing should not deny the others their artifacts.
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+          # No x86_64-apple-darwin: Intel Macs are not a target we publish for.
+          # No Windows targets: jdix runs only on Linux and macOS.
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      # Cross-compiles and produces the archive. `dry-run` builds without
+      # uploading, so a later target failing cannot leave a half-populated
+      # release behind — everything is attached in one step at the end.
+      - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
+        with:
+          bin: jdix
+          target: ${{ matrix.target }}
+          # `cross` for the aarch64 Linux targets and for x86_64 musl, plain
+          # cargo elsewhere. x86_64 musl is the runner's own architecture, but
+          # native dependencies (ring, zstd-sys) compile C/assembly with the
+          # target's C compiler, and the runner has no x86_64-linux-musl-gcc.
+          build-tool: ${{ (startsWith(matrix.target, 'aarch64-unknown-linux') || endsWith(matrix.target, '-linux-musl')) && 'cross' || 'cargo' }}
+          dry-run: true
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: jdix-*.tar.gz
+          # Only needed long enough for the attach job to collect them.
+          retention-days: 1
+          if-no-files-found: error
+
+  attach:
+    name: Attach to release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      # The packslip is signed with this job's OIDC identity and its
+      # artifacts are attested; neither is possible without these.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+
+      - name: Collect assets
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find artifacts -type f -name '*.tar.gz' \
+            -exec mv {} release-assets/ \;
+          ls -la release-assets/
+          # An empty upload would silently produce a release with no binaries.
+          [ -n "$(ls -A release-assets/)" ] || {
+            echo "::error::no binaries were produced"; exit 1; }
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
+
+      - name: Install completion syntax checkers
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
+          fi
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y zsh fish
+          # Hosted runners include PowerShell; Namespace images have its signed apt repository.
+          if ! command -v pwsh >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y powershell
+          fi
+
+      - name: Publish the CLI specification and completions
+        id: cli-resources
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          tar -xzf release-assets/jdix-x86_64-unknown-linux-gnu.tar.gz -C bin
+
+          uploads=()
+          resources=()
+
+          if bin/jdix usage > jdix.usage.kdl 2>/dev/null && test -s jdix.usage.kdl; then
+            uploads+=(jdix.usage.kdl)
+            resources+=("cli-spec/usage=asset:jdix.usage.kdl")
+          else
+            rm -f jdix.usage.kdl
+            echo "::notice::jdix binary does not support 'usage'; skipping CLI spec upload"
+          fi
+
+          if bin/jdix completion bash > jdix.bash 2>/dev/null && test -s jdix.bash; then
+            for shell in bash zsh fish powershell; do
+              bin/jdix completion "$shell" > "jdix.$shell"
+              test -s "jdix.$shell"
+              grep -Fq '__complete_word__' "jdix.$shell"
+            done
+            bash -n jdix.bash
+            zsh -n jdix.zsh
+            fish --no-execute jdix.fish
+            cat > completion-syntax-check.ps1 <<'POWERSHELL'
+          $ErrorActionPreference = 'Stop'
+          foreach ($script in Get-ChildItem -LiteralPath "." -Filter '*.powershell') {
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$parseErrors)
+            if ($parseErrors.Count) { $parseErrors | Write-Error; exit 1 }
+          }
+          POWERSHELL
+            pwsh -NoProfile -NonInteractive -File completion-syntax-check.ps1
+            uploads+=(jdix.bash jdix.zsh jdix.fish jdix.powershell)
+            resources+=(
+              "completion/bash=asset:jdix.bash"
+              "completion/zsh=asset:jdix.zsh"
+              "completion/fish=asset:jdix.fish"
+              "completion/powershell=asset:jdix.powershell"
+            )
+          else
+            rm -f jdix.bash
+            echo "::notice::jdix binary does not support 'completion'; skipping shell completions upload"
+          fi
+
+          if ((${#uploads[@]} > 0)); then
+            gh release upload "$TAG" "${uploads[@]}" --repo "$REPO" --clobber
+          fi
+
+          if ((${#resources[@]} > 0)); then
+            {
+              echo "resources<<EOF"
+              printf '%s\n' "${resources[@]}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      # SHA256SUMS says the files did not change in transit; the packslip
+      # says who built them. It is one signed document holding every
+      # archive's digest, the executable inside it, the shared objects it
+      # needs from the host, and the build provenance of each file, signed
+      # keylessly with this job's identity. See https://packslip.dev.
+      - uses: jdx/packslip@512beebdbf8d4ecd2e60b4b4376909abcb49c609 # v1.12.0
+        with:
+          tag: ${{ inputs.tag }}
+          artifacts: release-assets/jdix-*.tar.gz
+          bin: jdix
+          resources: ${{ steps.cli-resources.outputs.resources }}
+
+      # Called from release-plz.yml, undrafting is that workflow's job — it
+      # happens after this one returns. Run by hand, nothing else will do it,
+      # and the release would sit drafted forever. Since manual dispatch is the
+      # documented recovery for a build that failed after the tag existed, that
+      # would leave the recovery path itself broken.
+      - name: Publish the release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: gh release edit "$TAG" --repo "$REPO" --draft=false

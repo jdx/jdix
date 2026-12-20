@@ -267,10 +267,10 @@ jobs:
           fi
           echo "title=$title" >> "$GITHUB_OUTPUT"
 
-  publish-notes:
-    name: Create the workspace release
+  draft-release:
+    name: Draft the workspace release
     needs: [release, enhance-release]
-    # Always publish the tag's release even if optional generation failed.
+    # Always draft the tag's release even if optional note generation failed.
     if: >-
       !cancelled() && needs.release.result == 'success' && needs.release.outputs.tag != ''
     runs-on: ubuntu-latest
@@ -278,7 +278,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Create once without editing existing release notes
+      - name: Create draft release once without editing existing release notes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -307,16 +307,54 @@ jobs:
           if [[ "${TAG%%+*}" == *-* ]]; then
             args+=(--prerelease --latest=false)
           fi
-          # A concurrent creation can only cause this command to fail.
-          gh release create "$TAG" --verify-tag "${args[@]}"
+          # Draft first so users never see an asset-less release while binaries
+          # are still building. A concurrent creation can only cause this
+          # command to fail.
+          gh release create "$TAG" --verify-tag --draft "${args[@]}"
+
+  # Binaries are attached to the draft, then the draft is published — so a
+  # release is never visible without its assets.
+  upload-assets:
+    name: Upload assets
+    needs: [release, draft-release]
+    if: >-
+      !cancelled() && needs.draft-release.result == 'success' &&
+      needs.release.outputs.tag != ''
+    permissions:
+      contents: write
+      # A called workflow's token can only be narrower than its caller's, so
+      # the packslip's signing and attestation permissions are granted here.
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+
+  publish-release:
+    name: Publish release
+    needs: [release, upload-assets]
+    if: >-
+      !cancelled() && needs.upload-assets.result == 'success' &&
+      needs.release.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Undraft the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: gh release edit "$TAG" --repo "$GH_REPO" --draft=false
 
   comment-release-fixes:
     name: Comment on shipped fixes
-    needs: [release, publish-notes]
-    # The release above is created with GITHUB_TOKEN, which emits no release
-    # event, so call the shared workflow here. It rejects prereleases.
+    needs: [release, publish-release]
+    # The release above is created and published with GITHUB_TOKEN, which emits
+    # no release event, so call the shared workflow here. It rejects prereleases.
     if: >-
-      !cancelled() && needs.publish-notes.result == 'success' &&
+      !cancelled() && needs.publish-release.result == 'success' &&
       needs.release.outputs.prerelease != 'true'
     # The group comment-release-fixes.yml uses, so a manual run for the same tag
     # cannot post the same comments at the same time.
