@@ -64,6 +64,7 @@ jobs:
       # release behind — everything is attached in one step at the end.
       - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
         with:
+          package: jdix
           bin: jdix
           target: ${{ matrix.target }}
           # `cross` for the aarch64 Linux targets and for x86_64 musl, plain
