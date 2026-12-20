@@ -137,7 +137,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 21;
+pub const TRANSFORM_VERSION: u32 = 22;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -177,6 +177,8 @@ pub struct Report {
     pub typelib_files_changed: usize,
     /// GHC binary interface files (`.hi`, `.dyn_hi`, `.p_hi`, etc.).
     pub ghc_iface_files_changed: usize,
+    /// OpenJDK `jimage` module archives (`lib/modules`).
+    pub jimage_files_changed: usize,
     pub links_changed: usize,
     /// Store paths that name no object of the closure, which relocation
     /// pointed at nonexistent paths in the prefix's reserved namespace.

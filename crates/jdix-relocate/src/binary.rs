@@ -1,6 +1,7 @@
 #[cfg(any(target_os = "macos", feature = "fuzzing", test))]
 pub(crate) mod adhoc;
 mod archive;
+mod jimage;
 pub(crate) mod python;
 pub(crate) mod zsh;
 
@@ -128,6 +129,11 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         }
         let changed = paths.rewrite(&mut bytes[header_len..])?;
         report.ghc_iface_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
+    if jimage::is_jimage(bytes) {
+        let changed = jimage::rewrite(bytes, paths)?;
+        report.jimage_files_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }
     if paths::next_reference(bytes, 0).is_none() {
@@ -383,6 +389,8 @@ pub(crate) fn count_renamed(
         report.typelib_files_changed += 1;
     } else if is_ghc_iface(head) {
         report.ghc_iface_files_changed += 1;
+    } else if jimage::is_jimage(head) {
+        report.jimage_files_changed += 1;
     } else if text() {
         report.text_files_changed += 1;
     }
