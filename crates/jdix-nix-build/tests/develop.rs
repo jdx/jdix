@@ -204,10 +204,13 @@ fn structured_shells_cannot_bypass_hook_and_startup_checks() {
         "BASH_FUNC_x%%",
         "PATH",
         "HOME",
+        "IN_NIX_SHELL",
         "NIX_STORE",
         "NIX_BUILD_TOP",
         "NIX_ATTRS_SH_FILE",
         "NIX_ATTRS_JSON_FILE",
+        "NIX_LOG_FD",
+        "TERM",
     ] {
         let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
         root.json["structuredAttrs"] = baseline.clone();
@@ -231,6 +234,28 @@ fn structured_shells_cannot_bypass_hook_and_startup_checks() {
             "env.{bad} should be refused"
         );
     }
+
+    // structuredAttrs.env.shellHook is withheld like top-level shellHook, and
+    // conflicting non-null definitions in both places are refused.
+    let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
+    root.json["structuredAttrs"] = baseline.clone();
+    root.json["structuredAttrs"]["env"]["shellHook"] = json!("echo second-hook");
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects),
+        Err(BuildError::Unsupported(_))
+    ));
+
+    let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
+    root.json["structuredAttrs"] = baseline;
+    root.json["structuredAttrs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("shellHook");
+    root.json["structuredAttrs"]["env"]["shellHook"] = json!(HOOK);
+    assert_eq!(
+        DevShellPlan::new(&closure, &objects).unwrap().shell_hook(),
+        Some(HOOK)
+    );
 }
 
 #[test]
@@ -385,6 +410,38 @@ export PATH="${nativeBuildInputs[0]}/bin"
         "{stdout}"
     );
     assert!(!stdout.contains("shellHook"), "{stdout}");
+
+    // Moving shellHook into structuredAttrs.env also withholds it from run_trusted.
+    let mut env_hook_closure = closure.clone();
+    let root_drv = env_hook_closure
+        .derivations
+        .get_mut(&env_hook_closure.drv_path)
+        .unwrap();
+    let hook_val = root_drv.json["structuredAttrs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("shellHook")
+        .unwrap();
+    root_drv.json["structuredAttrs"]["env"]["shellHook"] = hook_val;
+    let env_hook_plan = DevShellPlan::new(&env_hook_closure, &objects).unwrap();
+    let env_hook_out = env_hook_plan
+        .run_trusted(&[
+            "/bin/sh",
+            "-c",
+            r#"[[ -z ${shellHook+x} ]] && printf '%s\n' "$(<"$NIX_ATTRS_JSON_FILE")""#,
+        ])
+        .unwrap();
+    assert!(env_hook_out.status.success(), "{env_hook_out:?}");
+    assert!(
+        !String::from_utf8(env_hook_out.stdout)
+            .unwrap()
+            .contains("shellHook")
+    );
+    let env_hooked = env_hook_plan
+        .run_trusted_with_hook(&["/bin/sh", "-c", "printf 'cmd\n'"])
+        .unwrap();
+    assert!(env_hooked.status.success(), "{env_hooked:?}");
+    assert_eq!(env_hooked.stdout, b"hook:/build/out\ncmd\n");
 
     let hooked = plan
         .run_trusted_with_hook(&["/bin/sh", "-c", "printf 'cmd\n'"])

@@ -183,14 +183,34 @@ impl DevShellPlan {
                 if !bindings.values().any(|path| Some(path.as_str()) == stdenv) {
                     return Err(Invalid("stdenv is not a direct input".into()));
                 }
-                let hook = match attrs.get("shellHook") {
+                let top_hook = match attrs.get("shellHook") {
                     None | Some(serde_json::Value::Null) => None,
                     Some(serde_json::Value::String(s)) => Some(s.clone()),
                     Some(_) => return Err(Unsupported("non-string shellHook".into())),
                 };
-                if attrs.contains_key("shellHook") {
+                let env_hook = match attrs.get("env").and_then(|v| v.get("shellHook")) {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(_) => return Err(Unsupported("non-string shellHook".into())),
+                };
+                if top_hook.is_some() && env_hook.is_some() {
+                    return Err(Unsupported(
+                        "conflicting shellHook in structuredAttrs and env".into(),
+                    ));
+                }
+                let hook = env_hook.or(top_hook);
+                let has_env_hook = attrs
+                    .get("env")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|m| m.contains_key("shellHook"));
+                if attrs.contains_key("shellHook") || has_env_hook {
                     let mut without_hook = attrs.clone();
                     without_hook.remove("shellHook");
+                    if let Some(env_map) =
+                        without_hook.get_mut("env").and_then(|v| v.as_object_mut())
+                    {
+                        env_map.remove("shellHook");
+                    }
                     let (json, sh) = super::structured::files(&without_hook, &plan.outputs);
                     let placeholder = super::store::placeholder("out");
                     let out_path = format!("{STORE}{}", plan.outputs["out"]);
@@ -308,11 +328,14 @@ impl DevShellPlan {
                 }
                 if let Some(env_value) = attrs.get("env") {
                     if let Some(env_map) = env_value.as_object() {
-                        for key in env_map.keys() {
+                        for (key, value) in env_map {
                             if key.is_empty() || key.contains(['=', '\0']) {
                                 return Err(Invalid(format!("bad environment key {key:?}")));
                             }
                             check_structured_shell_key(key)?;
+                            if key == "shellHook" && !value.is_null() && !value.is_string() {
+                                return Err(Unsupported("non-string shellHook".into()));
+                            }
                         }
                     } else if !env_value.is_null() {
                         return Err(Unsupported("non-attrset env in structured shell".into()));
@@ -323,6 +346,16 @@ impl DevShellPlan {
                     && !hook.is_string()
                 {
                     return Err(Unsupported("non-string shellHook".into()));
+                }
+                if attrs.get("shellHook").is_some_and(|v| !v.is_null())
+                    && attrs
+                        .get("env")
+                        .and_then(|v| v.get("shellHook"))
+                        .is_some_and(|v| !v.is_null())
+                {
+                    return Err(Unsupported(
+                        "conflicting shellHook in structuredAttrs and env".into(),
+                    ));
                 }
             }
             None => {
@@ -809,12 +842,15 @@ fn check_structured_shell_key(key: &str) -> Result<(), BuildError> {
         key,
         "PATH"
             | "HOME"
+            | "IN_NIX_SHELL"
             | "NIX_STORE"
             | "NIX_BUILD_TOP"
             | "NIX_BUILD_CORES"
             | "NIX_ATTRS_JSON_FILE"
             | "NIX_ATTRS_SH_FILE"
+            | "NIX_LOG_FD"
             | "PWD"
+            | "TERM"
             | "TMPDIR"
             | "TMP"
             | "TEMP"
