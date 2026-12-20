@@ -187,8 +187,8 @@ impl<'a> Scanner<'a> {
     /// candidate is text to Nix. Record it as dangling, never as a reference.
     /// A candidate's path followed by more name bytes, such as
     /// `<hash>-strip.sh-config`, is that reference with a suffix, which
-    /// relocation keeps. Another name with a candidate's hash part is a
-    /// reference to Nix that relocation cannot map.
+    /// relocation keeps. Another name with a candidate's hash part is
+    /// recorded as dangling, as relocation maps it to the reserved namespace.
     fn check_paths(&mut self, end: bool) -> Option<usize> {
         let data = &self.window;
         let mut offset = 0;
@@ -235,8 +235,7 @@ impl<'a> Scanner<'a> {
             let path = || format!("/nix/store/{}", String::from_utf8_lossy(name));
             match self.candidates.get(&name[..32]) {
                 Some(candidate) if name.starts_with(&candidate.as_bytes()[STORE.len()..]) => {}
-                Some(_) => self.foreign = Some(path()),
-                None => {
+                _ => {
                     let path = path();
                     let bytes = self.dangling_bytes + path.len();
                     if self.dangling.contains(&path) {
@@ -763,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn other_paths_are_dangling_text_and_other_names_are_rejected() {
+    fn other_paths_and_same_hash_other_names_are_dangling() {
         let candidates = candidates();
         let scan = |text: &str| {
             let mut scanner = Scanner::new(&candidates);
@@ -785,10 +784,36 @@ mod tests {
         let mut scanner = Scanner::new(&candidates);
         scanner.feed(nested.as_bytes());
         assert_eq!(scanner.finish(), dangling);
-        // A known hash with another name is a reference Nix would record,
-        // to a path relocation cannot map.
-        assert!(scan(&format!("{}-other/bin", &A[..43])).is_err());
-        assert!(scan(&format!("{}-other", &A[..43])).is_err());
+        // A known hash with another name is recorded as dangling, matching
+        // prefix relocation. The scanner still records the matched hash part.
+        let other_name = format!("{}-other", &A[..43]);
+        assert_eq!(
+            scan(&format!("{other_name}/bin")),
+            Ok((
+                BTreeSet::from([A.into()]),
+                BTreeSet::from([other_name.clone()])
+            ))
+        );
+        assert_eq!(
+            scan(&other_name),
+            Ok((BTreeSet::from([A.into()]), BTreeSet::from([other_name])))
+        );
+        let vendor = "/nix/store/bm28szh8xqb0cf3v9dq3d6qpq6ma8pbx-vendor-cargo-deps";
+        let vendor_deps = "/nix/store/bm28szh8xqb0cf3v9dq3d6qpq6ma8pbx-vendor--deps";
+        let mut vendor_candidates = BTreeMap::new();
+        vendor_candidates.insert(
+            vendor.as_bytes()[11..43].try_into().unwrap(),
+            vendor.to_owned(),
+        );
+        let mut scanner = Scanner::new(&vendor_candidates);
+        scanner.feed(vendor_deps.as_bytes());
+        assert_eq!(
+            scanner.finish(),
+            Ok((
+                BTreeSet::from([vendor.to_owned()]),
+                BTreeSet::from([vendor_deps.to_owned()])
+            ))
+        );
         // A candidate's path with more name bytes is that reference, which
         // relocation maps keeping the suffix (pkg-config-wrapper's
         // `<hash>-strip.sh-config`).

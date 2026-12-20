@@ -157,11 +157,13 @@ fn macho_archive_preserves_unreferenced_data_and_requires_mapped_inputs() {
     let mut bytes = original.clone();
     assert!(!binary::rewrite(&mut bytes, &paths, &mut report).unwrap());
     assert_eq!(bytes, original);
-    // Another name with an object's hash part names no object here.
-    let mut bytes = archive(&format!("{}-missing", &ROOT[..43]));
-    let error = binary::rewrite(&mut bytes, &paths, &mut report).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
-    assert_eq!(report.archives_changed, 0);
+    // Another name with an object's hash part maps to the reserved dangling namespace.
+    let missing = format!("{}-missing", &ROOT[..43]);
+    let mut bytes = archive(&missing);
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut report).unwrap());
+    assert_eq!(report.archives_changed, 1);
+    assert!(paths.dangling().contains(&missing));
+    assert!(memchr::memmem::find(&bytes, missing.as_bytes()).is_none());
 }
 
 #[test]

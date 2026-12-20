@@ -349,8 +349,11 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
         );
     }
     let path = &objects[0].store_path;
-    let mut unmapped = format!("{}-extra/lib", &path[..43]).into_bytes();
-    assert!(paths.rewrite(&mut unmapped).is_err());
+    let unmapped_path = format!("{}-extra", &path[..43]);
+    let mut unmapped = format!("{unmapped_path}/lib").into_bytes();
+    assert!(paths.rewrite(&mut unmapped).unwrap());
+    assert!(paths.dangling().contains(&unmapped_path));
+    assert!(unmapped.ends_with(b"/lib"));
     let mut scrubbed = b"/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bootstrap/lib".to_vec();
     assert!(!paths.rewrite(&mut scrubbed).unwrap());
     let mut report = Report::default();
