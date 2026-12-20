@@ -553,6 +553,7 @@ fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Capt
     if let Some(saved) = runtime.read::<Captured>()?
         && kept(&session.root, &saved.prefix, &closure.drv_path)
     {
+        drop(runtime);
         session.maybe_auto_gc();
         return Ok(with_origin(saved));
     }
@@ -566,6 +567,7 @@ fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Capt
         &fetches,
     )?;
     let captured = capture_plan(session, &plan, closure.drv_path.as_str(), &runtime)?;
+    drop(runtime);
     session.maybe_auto_gc();
     Ok(with_origin(captured))
 }
