@@ -442,16 +442,25 @@ fn receipt_identity(selection: &str) -> Result<String> {
 /// Discard the recorded signed receipt for `selection` under `<root>/runtime/`,
 /// leaving all other receipts untouched.
 ///
+/// For a `devshell:<drv>` selection (or a `/nix/store/*.drv` path), this also
+/// discards the matching `devenv-v2:<drv>` cached environment capture so the
+/// next shell entry re-verifies instead of reusing it.
+///
 /// Accepts `devshell:<drv>`, `output:<path>`, or a `/nix/store/` path (`.drv`
 /// selects `devshell:<drv>`, anything else selects `output:<path>`).
-/// Returns `true` if a receipt was removed, `false` if none was recorded.
+/// Returns `true` if a receipt or cached capture was removed, `false` if none
+/// was recorded.
 pub fn forget_receipt(root: &Path, selection: &str) -> Result<bool> {
     let identity = receipt_identity(selection)?;
     if !root.join("runtime").is_dir() {
         return Ok(false);
     }
     let runtime = Runtime::open(root, &identity)?;
-    runtime.remove()
+    let mut removed = runtime.remove()?;
+    if let Some(drv) = identity.strip_prefix("devshell:") {
+        removed |= runtime.remove_for(&format!("devenv-v2:{drv}"))?;
+    }
+    Ok(removed)
 }
 
 /// A fresh private prefix `<root>/<id>/r`, removed unless kept.
@@ -1365,10 +1374,14 @@ mod tests {
             assert!(forget_receipt(&root, bad).is_err(), "accepted {bad:?}");
         }
 
-        // Publish three distinct receipts under runtime/.
+        // Publish devshell receipt, its matching devenv-v2 capture, and two
+        // unrelated output receipts under runtime/.
         {
             let runtime = Runtime::open(&root, &format!("devshell:{drv}")).unwrap();
             runtime.publish(&"shell-receipt").unwrap();
+            runtime
+                .publish_for(&format!("devenv-v2:{drv}"), &"shell-capture")
+                .unwrap();
             runtime
                 .publish_for(&format!("output:{out_a}"), &"pkg-a-receipt")
                 .unwrap();
@@ -1386,14 +1399,28 @@ mod tests {
                 runtime.read::<String>().unwrap().as_deref(),
                 Some("shell-receipt")
             );
+            assert_eq!(
+                runtime
+                    .read_for::<String>(&format!("devenv-v2:{drv}"))
+                    .unwrap()
+                    .as_deref(),
+                Some("shell-capture")
+            );
         }
 
-        // Forget devshell receipt by raw .drv store path; others remain.
+        // Forget devshell receipt by raw .drv store path; removes both
+        // devshell and devenv-v2 records, while others remain.
         assert!(forget_receipt(&root, drv).unwrap());
         assert!(!forget_receipt(&root, drv).unwrap());
         {
             let runtime = Runtime::open(&root, &format!("devshell:{drv}")).unwrap();
             assert_eq!(runtime.read::<String>().unwrap(), None);
+            assert_eq!(
+                runtime
+                    .read_for::<String>(&format!("devenv-v2:{drv}"))
+                    .unwrap(),
+                None
+            );
             assert_eq!(
                 runtime
                     .read_for::<String>(&format!("output:{out_a}"))
@@ -1408,6 +1435,18 @@ mod tests {
                     .as_deref(),
                 Some("pkg-b-receipt")
             );
+        }
+
+        // A lone devenv-v2 capture (without a devshell receipt) is also cleared.
+        {
+            let runtime = Runtime::open(&root, &format!("devenv-v2:{drv}")).unwrap();
+            runtime.publish(&"shell-capture-only").unwrap();
+        }
+        assert!(forget_receipt(&root, &format!("devshell:{drv}")).unwrap());
+        assert!(!forget_receipt(&root, &format!("devshell:{drv}")).unwrap());
+        {
+            let runtime = Runtime::open(&root, &format!("devenv-v2:{drv}")).unwrap();
+            assert_eq!(runtime.read::<String>().unwrap(), None);
         }
 
         // Forget output receipt by explicit `output:` identity; pkg-b remains.
