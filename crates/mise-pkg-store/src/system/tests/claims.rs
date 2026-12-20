@@ -713,6 +713,8 @@ fn sealed_output(path: &Path) {
     fs::set_permissions(path.join("closed"), fs::Permissions::from_mode(0o000)).unwrap();
     fs::write(path.join("unreadable"), "unreadable").unwrap();
     fs::set_permissions(path.join("unreadable"), fs::Permissions::from_mode(0o000)).unwrap();
+    // A hard link to it: copying one must not change the other's mode.
+    fs::hard_link(path.join("unreadable"), path.join("alias")).unwrap();
     fs::write(path.join("run"), "#!/bin/sh\n").unwrap();
     fs::set_permissions(path.join("run"), fs::Permissions::from_mode(0o555)).unwrap();
     std::os::unix::fs::symlink("lib/sealed/half", path.join("link")).unwrap();
@@ -738,6 +740,7 @@ fn check_sealed_output(out: &Path) {
     );
     assert_eq!(mode(&out.join("closed")), 0o000);
     assert_eq!(mode(&out.join("unreadable")), 0o000);
+    assert_eq!(mode(&out.join("alias")), 0o000);
     fs::set_permissions(out.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
         fs::read_to_string(out.join("closed/secret")).unwrap(),
@@ -748,6 +751,69 @@ fn check_sealed_output(out: &Path) {
         fs::read_to_string(out.join("unreadable")).unwrap(),
         "unreadable"
     );
+    fs::set_permissions(out.join("alias"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read_to_string(out.join("alias")).unwrap(), "unreadable");
+    // Opened up again, so the temporary directory can be removed.
+    for dir in [out.join("lib/sealed"), out.to_owned()] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn a_copy_out_to_a_name_like_its_temporary_one_succeeds() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    sealed_output(&claim.path());
+    crate::store::FORCE_COPY.set(true);
+    let out = root
+        .path()
+        .join(format!(".mise-pkg-copy-{}-0", std::process::id()));
+    let moved = claim.move_out(&out);
+    crate::store::FORCE_COPY.set(false);
+    moved.unwrap();
+    check_sealed_output(&out);
+}
+
+#[test]
+fn a_copy_out_never_removes_a_temporary_name_another_writer_took() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    sealed_output(&claim.path());
+    crate::store::FORCE_COPY.set(true);
+    // Another writer takes the first temporary name after the copy found
+    // it free, and puts something in it.
+    crate::store::BEFORE_COPY.set(|parent, name| {
+        if name.to_bytes().ends_with(b"-0") {
+            rustix::fs::mkdirat(parent, name, rustix::fs::Mode::RWXU).unwrap();
+            let dir = rustix::fs::openat(
+                parent,
+                name,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            let theirs = rustix::fs::openat(
+                &dir,
+                "theirs",
+                rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            )
+            .unwrap();
+            rustix::io::write(&theirs, b"theirs").unwrap();
+        }
+    });
+    let out = root.path().join("out");
+    let moved = claim.move_out(&out);
+    crate::store::FORCE_COPY.set(false);
+    crate::store::BEFORE_COPY.set(|_, _| {});
+    moved.unwrap();
+    let theirs = root
+        .path()
+        .join(format!(".mise-pkg-copy-{}-0/theirs", std::process::id()));
+    assert_eq!(fs::read_to_string(theirs).unwrap(), "theirs");
+    check_sealed_output(&out);
 }
 
 #[test]

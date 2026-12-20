@@ -638,6 +638,9 @@ fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
 thread_local! {
     /// Make [Claim::move_out] copy, as across file systems.
     pub(crate) static FORCE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Run just before a copy creates its temporary name, with the
+    /// directory and the name, as another writer could.
+    pub(crate) static BEFORE_COPY: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
 }
 
 /// A directory below a copy's top, by its names from the top, each with the
@@ -676,7 +679,9 @@ struct Loosened {
 /// Copy the tree at `name` in `from` to a new `to_name` in `to`, with the
 /// same modes. Directories and files a build sealed are opened up in the
 /// source as needed, each noted in `loosened` so that [reseal] can seal
-/// them again. Links are copied, never followed. A directory is reached
+/// them again. `to_name` is made before anything in the source changes,
+/// and `created` says whether it was: if not, the entry there is someone
+/// else's, never to be removed. Links are copied, never followed. A directory is reached
 /// again from the top for each one copied rather than held open, so a tree
 /// of any depth is copied with a few descriptors open at once.
 fn copy_tree_at(
@@ -685,22 +690,29 @@ fn copy_tree_at(
     to: &File,
     to_name: &CStr,
     loosened: &mut Vec<Loosened>,
+    created: &mut bool,
 ) -> io::Result<()> {
+    *created = false;
     let stat = rustix::fs::statat(from, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         let notes = Notes {
             below: None,
             loosened,
         };
-        return copy_entry(from, name, &stat, to, to_name, notes, &mut Vec::new());
+        let result = copy_entry(from, name, &stat, to, to_name, notes, &mut Vec::new());
+        // A file or link copy makes its target first, so only that fails
+        // with AlreadyExists.
+        *created = !matches!(&result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists);
+        return result;
     }
+    rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
+    *created = true;
     loosened.push(Loosened {
         below: None,
         name: name.to_owned(),
         stat,
     });
     let source = open_unsealed(from, name, &stat)?;
-    rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
     let target = open_at(
         to,
         to_name,
@@ -737,7 +749,10 @@ fn copy_tree_at(
     // Deepest first, so each parent can still be searched.
     modes.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
     for (path, mode) in modes {
-        rustix::fs::fchmod(walk(&target, &path)?, mode).map_err(errno)?;
+        // Synced again: the sync of its entries came before the mode.
+        let dir = walk(&target, &path)?;
+        rustix::fs::fchmod(&dir, mode).map_err(errno)?;
+        dir.sync_all()?;
     }
     rustix::fs::fchmod(&target, mode_of(&stat)).map_err(errno)?;
     target.sync_all()
@@ -814,19 +829,24 @@ fn copy_entry(
             Ok(())
         }
         FileType::RegularFile => {
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+            let mut target = open_at(to, to_name, flags, Mode::RUSR | Mode::WUSR)?;
             let flags = OFlags::RDONLY | OFlags::NONBLOCK;
             let mut source = match open_at(from, name, flags, Mode::empty()) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                     note();
                     set_mode(from, name, stat, mode_of(stat) | Mode::RUSR)?;
-                    open_at(from, name, flags, Mode::empty())?
+                    let file = open_at(from, name, flags, Mode::empty())?;
+                    // Sealed again at once, the descriptor reading on: a
+                    // hard link to it found later sees the mode the build
+                    // left, not this one.
+                    set_mode(from, name, stat, mode_of(stat))?;
+                    file
                 }
                 Err(error) => return Err(error),
             };
             same(&source, stat)?;
-            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
-            let mut target = open_at(to, to_name, flags, Mode::RUSR | Mode::WUSR)?;
             io::copy(&mut source, &mut target)?;
             rustix::fs::fchmod(&target, mode_of(stat)).map_err(errno)?;
             target.sync_all()
@@ -1016,14 +1036,37 @@ impl Claim {
         // output stays, so a later copy sees the modes the build left.
         let mut loosened = Vec::new();
         for n in 0..1000 {
-            let tmp = c_name(format!(".mise-pkg-copy-{}-{n}", std::process::id()).as_bytes())?;
+            let tmp = format!(".mise-pkg-copy-{}-{n}", std::process::id());
+            // Never the destination itself.
+            if tmp.as_bytes() == name.as_bytes() {
+                continue;
+            }
+            let tmp = c_name(tmp.as_bytes())?;
             match rustix::fs::statat(parent, &tmp, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(_) => continue,
                 Err(rustix::io::Errno::NOENT) => {}
                 Err(error) => return Err(context(errno(error))),
             }
-            if let Err(error) = copy_tree_at(store_lock.file(), c, parent, &tmp, &mut loosened) {
-                let _ = remove_tree_at(parent, &tmp);
+            #[cfg(test)]
+            BEFORE_COPY.get()(parent, &tmp);
+            let mut created = false;
+            let copied = copy_tree_at(
+                store_lock.file(),
+                c,
+                parent,
+                &tmp,
+                &mut loosened,
+                &mut created,
+            );
+            if let Err(error) = copied {
+                // Another writer made the name first: it is theirs, and
+                // nothing in the output changed yet.
+                if !created && error.kind() == io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                if created {
+                    let _ = remove_tree_at(parent, &tmp);
+                }
                 let _ = reseal(store_lock.file(), c, &loosened);
                 return Err(context(error));
             }

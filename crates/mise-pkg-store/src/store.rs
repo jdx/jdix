@@ -39,7 +39,7 @@ pub(crate) fn state_directory(store: &Path) -> io::Result<PathBuf> {
     Ok(parent.join(state))
 }
 #[cfg(test)]
-pub(crate) use claim::FORCE_COPY;
+pub(crate) use claim::{BEFORE_COPY, FORCE_COPY};
 pub(crate) use claim::{Claimed, take as claim};
 pub use replay::VerifiedGroup;
 
