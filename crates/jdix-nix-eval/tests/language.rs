@@ -245,6 +245,18 @@ fn distinguish_strings_from_functions_and_interpolation() {
         Ok(Value::String("https://example.invalid/a?b=c&d=e".into()))
     );
     assert_eq!(
+        evaluate("git+https://example.invalid/repo"),
+        Ok(Value::String("git+https://example.invalid/repo".into()))
+    );
+    assert_eq!(evaluate("a.b:c"), Ok(Value::String("a.b:c".into())));
+    assert_eq!(
+        evaluate("git+ssh://example.invalid/repo.git"),
+        Ok(Value::String("git+ssh://example.invalid/repo.git".into()))
+    );
+    assert_eq!(evaluate("let a = 1; b = 2; in a + b"), Ok(Value::Int(3)));
+    assert_eq!(evaluate("let a = 1; b = 2; in a+b"), Ok(Value::Int(3)));
+    assert_eq!(evaluate("let a = { b = 4; }; in a.b"), Ok(Value::Int(4)));
+    assert_eq!(
         evaluate("let f = s: s; in f github:owner/repo"),
         Ok(Value::String("github:owner/repo".into()))
     );
