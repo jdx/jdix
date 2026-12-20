@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 mod audit;
 #[cfg(target_os = "macos")]
 mod darwin;
+mod log;
 mod mounts;
 
 pub(crate) use mounts::check_sandbox_paths;
@@ -759,12 +760,12 @@ impl StorePlan {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
             }
         }
-        let status = self
-            .isolate(&store, &build, &etc)?
-            .stdin(std::process::Stdio::null())
-            .stdout(io::stderr())
-            .status()
-            .map_err(crate::SandboxError::Launch)?;
+        let mut command = self.isolate(&store, &build, &etc)?;
+        command.stdin(std::process::Stdio::null());
+        let status = log::run(
+            command,
+            log::display_name(self.outputs.values().map(String::as_str)),
+        )?;
         if !status.success() {
             return Err(BuildError::Failed(status));
         }
