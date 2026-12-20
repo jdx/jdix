@@ -6,7 +6,7 @@ use crate::derivation::{host_system, supplied_nar_hash};
 use crate::{BuildError, GoProxyInput, LocalFlake, SandboxError, check_sandbox, sandbox};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::source::nar_from_directory;
-use jdix_store::{identity, install_fixed_nar, install_source};
+use jdix_store::{identity, install_fixed_nar_verbatim, install_source_verbatim};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -147,10 +147,10 @@ impl LocalFlake {
             environment,
         } = self.vendor_recipe_with_sources(closure, drv, &toolchain.executable, extra_sources)?;
         check_sandbox()?;
-        let source = install_source(store, source, source_nar)?;
+        let source = install_source_verbatim(store, source, source_nar)?;
         let proxy_path =
             identity::nar("offline-go-proxy", Sha256::digest(proxy.nar()).into(), &[])?;
-        let proxy = install_source(store, &proxy_path, proxy.nar())?;
+        let proxy = install_source_verbatim(store, &proxy_path, proxy.nar())?;
         let (mut command, mount) = sandbox::go_vendor_command(
             &toolchain.executable,
             &toolchain.objects,
@@ -170,7 +170,7 @@ impl LocalFlake {
             return Err(BuildError::Output(vendor));
         }
         let nar = nar_from_directory(&vendor, |_| true)?;
-        install_fixed_nar(store, output, pin, &nar)?;
+        install_fixed_nar_verbatim(store, output, pin, &nar)?;
         Ok(GoVendorOutput {
             store_path: output.to_owned(),
             nar,

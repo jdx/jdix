@@ -124,7 +124,18 @@ pub struct InstalledSource {
 /// Links must stay within the object under [Client::install]'s rules.
 /// This grants no cache signature, build permission or reference bindings.
 pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<InstalledSource> {
-    install_recursive_nar(store, store_path, nar, None)
+    install_recursive_nar(store, store_path, nar, None, false)
+}
+
+/// Like [install_source], but keep interior symlinks verbatim for a verbatim
+/// build store (see [Client::install_verbatim]). Reference-free source NARs
+/// still reject a symlink at the root.
+pub fn install_source_verbatim(
+    store: &Path,
+    store_path: &str,
+    nar: &[u8],
+) -> io::Result<InstalledSource> {
+    install_recursive_nar(store, store_path, nar, None, true)
 }
 
 /// Materialize an uncompressed, reference-free recursive fixed output.
@@ -138,7 +149,18 @@ pub fn install_fixed_nar(
     hash: FixedHash,
     nar: &[u8],
 ) -> io::Result<InstalledSource> {
-    install_recursive_nar(store, store_path, nar, Some(hash))
+    install_recursive_nar(store, store_path, nar, Some(hash), false)
+}
+
+/// Like [install_fixed_nar], but keep interior symlinks verbatim for a
+/// verbatim build store (see [Client::install_verbatim]).
+pub fn install_fixed_nar_verbatim(
+    store: &Path,
+    store_path: &str,
+    hash: FixedHash,
+    nar: &[u8],
+) -> io::Result<InstalledSource> {
+    install_recursive_nar(store, store_path, nar, Some(hash), true)
 }
 
 /// Maximum byte size of a single materialized store text object, such as a `.drv`.
@@ -185,7 +207,7 @@ pub fn install_text(
         crate::nar::write_string(&mut nar, token)?;
     }
     let digest: [u8; 32] = Sha256::digest(&nar).into();
-    publish_verified_nar(store, basename, &nar, digest)
+    publish_verified_nar(store, basename, &nar, digest, false)
 }
 
 fn install_recursive_nar(
@@ -193,6 +215,7 @@ fn install_recursive_nar(
     store_path: &str,
     nar: &[u8],
     fixed: Option<FixedHash>,
+    verbatim: bool,
 ) -> io::Result<InstalledSource> {
     let bad_path = || invalid("invalid recursive source store path");
     crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
@@ -222,7 +245,7 @@ fn install_recursive_nar(
     {
         return Err(invalid("source NAR does not match its store path"));
     }
-    publish_verified_nar(store, basename, nar, digest)
+    publish_verified_nar(store, basename, nar, digest, verbatim)
 }
 
 fn publish_verified_nar(
@@ -230,13 +253,15 @@ fn publish_verified_nar(
     basename: &str,
     nar: &[u8],
     digest: [u8; 32],
+    verbatim: bool,
 ) -> io::Result<InstalledSource> {
-    // The system store keeps links verbatim, as at their original paths.
-    let verbatim = crate::system::guard(store)?;
+    // The system store always keeps links verbatim, as at their original paths.
+    let system = crate::system::guard(store)?;
+    let verbatim = verbatim || system;
     if store.canonicalize()?.as_os_str() != store.as_os_str() {
         return Err(invalid("expected a canonical store directory"));
     }
-    let _activity = install_lock(store, verbatim)?;
+    let _activity = install_lock(store, system)?;
     let path = store.join(basename);
     let nar_hash = nix_hash(&digest);
     let links = nar::Links {
@@ -254,7 +279,7 @@ fn publish_verified_nar(
         // In the system store, whose writers may have been interrupted
         // before their sync, always sync before reporting success.
         let dir = File::open(store)?;
-        if verbatim || batched_sync(&dir)? {
+        if system || batched_sync(&dir)? {
             sync_store(&dir)?;
         }
     }
