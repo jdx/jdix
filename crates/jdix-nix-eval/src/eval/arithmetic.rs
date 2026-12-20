@@ -223,9 +223,6 @@ impl<'a> Eval<'a> {
             Err(error) => return Err(error),
         };
         let (tree, relative) = base.target();
-        if suffix.contains('\0') {
-            return Err(error);
-        }
         let raw = match suffix.strip_prefix('/') {
             Some(rest) => format!("{relative}/{rest}"),
             None if relative.is_empty() => return Err(error),
