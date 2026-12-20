@@ -326,9 +326,6 @@ impl SourcePath {
             return self.append_archive_path(suffix);
         }
         let (_, tail) = self.target();
-        if tail.len() + rest.len() > 2 * MAX_PATH {
-            return Err(Error::InvalidSourcePath);
-        }
         let tail = lexical_join(tail, rest).ok_or(Error::InvalidSourcePath)?;
         if !tail.is_empty() && !store_name(&tail) {
             return Err(Error::InvalidSourcePath);
