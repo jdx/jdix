@@ -1156,6 +1156,73 @@ fn verified_objects_are_durable() {
     }
 }
 
+#[test]
+fn batched_verbatim_install_flushes_device_once() {
+    let dep_name = &DEP[PREFIX.len()..];
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let bytes = tree("bin", &format!("{DEP}/file"));
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let install = || {
+        DEVICE_FLUSHES.with(|n| n.set(0));
+        SYNC_LOG.with(|log| log.borrow_mut().clear());
+        root.client
+            .install_roots(
+                &[ROOT],
+                &store,
+                |key| {
+                    if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                        Ok(dep.fetch(key))
+                    } else {
+                        Ok(root.fetch(key))
+                    }
+                },
+                true,
+                |event| {
+                    if let InstallEvent::Verified(object, _) = event {
+                        let name = &object.store_path[PREFIX.len()..];
+                        SYNC_LOG.with(|log| log.borrow_mut().push(format!("verified {name}")));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        (
+            DEVICE_FLUSHES.with(|n| n.get()),
+            SYNC_LOG.with(|log| log.take()),
+        )
+    };
+    let (flushes, log) = install();
+    let at = |entry: &str| log.iter().position(|e| e == entry).unwrap();
+    for name in [dep_name, NAME] {
+        let (renamed, verified) = (
+            at(&format!("rename {name}")),
+            at(&format!("verified {name}")),
+        );
+        assert!(
+            log[renamed..verified].iter().any(|e| e == "sync"),
+            "{name}: {log:?}"
+        );
+    }
+    assert!(at(&format!("verified {dep_name}")) < at(&format!("verified {NAME}")));
+    #[cfg(target_os = "linux")]
+    {
+        let batched = super::batched_sync(&fs::File::open(&store).unwrap()).unwrap();
+        if batched {
+            // One batch syncfs before both renames, and one closing fsync after.
+            assert_eq!(flushes, 1, "{log:?}");
+            assert_eq!(log.iter().filter(|e| *e == "sync").count(), 2, "{log:?}");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    assert_eq!(flushes, 2, "{log:?}");
+    // Warm reuse flushes nothing.
+    let (flushes, _) = install();
+    assert_eq!(flushes, 0);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn one_device_flush_publishes_an_object_with_many_files() {
