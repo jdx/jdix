@@ -37,6 +37,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::marker::PhantomData;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -169,10 +170,15 @@ pub enum CaptureAttempt {
 /// [jdix_core::FileLock]) so concurrent forks cannot accidentally keep the
 /// slot locked. Call [Self::keep_across_exec] before `exec` when the replaced
 /// process image must keep holding the shared lock until it exits.
+///
+/// Like [std::sync::MutexGuard], this guard is `!Send` so thread-local lock
+/// tracking stays exact and same-thread exclusive lock attempts fail fast
+/// instead of deadlocking.
 #[derive(Debug)]
 pub struct SlotLock {
     file: Option<File>,
     id: FileId,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl SlotLock {
@@ -183,6 +189,7 @@ impl SlotLock {
         Ok(Self {
             file: Some(file),
             id,
+            _not_send: PhantomData,
         })
     }
 
@@ -199,6 +206,7 @@ impl SlotLock {
         Ok(Self {
             file: Some(file),
             id,
+            _not_send: PhantomData,
         })
     }
 
@@ -378,6 +386,7 @@ impl CaptureCache {
         plan: &DevShellPlan,
     ) -> Result<CachedCapture, BuildError> {
         self.capture_with(slot, key, |inputs| {
+            crate::check_sandbox()?;
             if dir_has_entries(inputs) && plan.verify_reused_inputs(inputs).is_err() {
                 return Ok(CaptureAttempt::SlotMismatch);
             }
@@ -397,6 +406,7 @@ impl CaptureCache {
         scratch: &Path,
     ) -> Result<CachedCapture, BuildError> {
         self.capture_with(slot, key, |inputs| {
+            crate::check_sandbox()?;
             if dir_has_entries(inputs) && plan.verify_reused_inputs(inputs).is_err() {
                 return Ok(CaptureAttempt::SlotMismatch);
             }
