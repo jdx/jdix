@@ -41,6 +41,15 @@ const ISOLATION: [&str; 16] = [
 ];
 
 impl SandboxHint {
+    /// The hint for a setup failure: its own message first, then the host.
+    fn for_failure(message: &str) -> Self {
+        if message.contains("Can't set hostname") {
+            Self::Hostname
+        } else {
+            Self::detect(message)
+        }
+    }
+
     fn detect(stderr: &str) -> Self {
         Self::classify(
             stderr,
@@ -133,7 +142,7 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     match setup_failure(output.status.code(), &stderr) {
         Some(message) => Err(SandboxError::Setup {
-            hint: SandboxHint::detect(&message),
+            hint: SandboxHint::for_failure(&message),
             message,
         }),
         None => Ok(SandboxCheck::Unverified),
@@ -752,6 +761,7 @@ impl StorePlan {
                 if let Err(source) = lower.close() {
                     return Err(crate::SnapshotCleanup {
                         directory,
+                        started: false,
                         outcome: Err(io::Error::other(refusal.to_string())),
                         source,
                     }
@@ -761,6 +771,48 @@ impl StorePlan {
             return Err(refusal.into());
         }
         Ok((command, lower))
+    }
+
+    /// A development command over inputs relocated into `inputs`, mounted
+    /// read-only at its own path instead of the original store paths.
+    /// `builder`, `env` and `files` must already name the relocated paths.
+    /// The builder is also mounted as `/bin/sh`, as for [Self::dev_command].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn relocated_dev_command(
+        &self,
+        etc: &Path,
+        inputs: &Path,
+        builder: &str,
+        env: &std::collections::BTreeMap<String, String>,
+        files: &[(String, String)],
+    ) -> Result<Command, BuildError> {
+        use command_fds::CommandFdExt;
+        let mut sandbox = sandbox_command();
+        sandbox.args(["--tmpfs", "/build"]);
+        sandbox.arg("--ro-bind").arg(inputs).arg(inputs);
+        sandbox.arg("--ro-bind").arg(builder).arg("/bin/sh");
+        let mut mappings = Vec::new();
+        for (index, (name, text)) in files.iter().enumerate() {
+            let fd = i32::try_from(index + 5)
+                .map_err(|_| BuildError::Unsupported("too many development files".into()))?;
+            mappings.push(dev_file(fd, text.as_bytes(), false)?);
+            sandbox.args(["--file", &fd.to_string(), &format!("/build/{name}")]);
+        }
+        if !mappings.is_empty() {
+            sandbox.fd_mappings(mappings).map_err(io::Error::other)?;
+        }
+        for file in ["passwd", "group", "hosts"] {
+            sandbox
+                .arg("--ro-bind")
+                .arg(etc.join(file))
+                .arg(format!("/etc/{file}"));
+        }
+        sandbox.args(["--remount-ro", "/", "--chdir", "/build"]);
+        for (key, value) in env {
+            sandbox.arg("--setenv").arg(key).arg(value);
+        }
+        sandbox.arg("--").arg(builder).args(&self.args);
+        Ok(sandbox)
     }
 
     fn mount_inputs(&self, sandbox: &mut Command) {
@@ -1120,12 +1172,25 @@ mod tests {
         ] {
             assert!(text.contains(flag), "{text}");
         }
+        let hostname = SandboxError::Setup {
+            message: "bwrap: Can't set hostname to localhost: Operation not permitted".into(),
+            hint: SandboxHint::for_failure(
+                "bwrap: Can't set hostname to localhost: Operation not permitted",
+            ),
+        };
+        let text = hostname.to_string();
+        assert!(
+            text.contains("seccomp filter here refuses sethostname"),
+            "{text}"
+        );
+        assert!(text.contains("must allow sethostname"), "{text}");
         for hint in [
             SandboxHint::Docker,
             SandboxHint::Container,
             SandboxHint::AppArmor,
             SandboxHint::Nested,
             SandboxHint::UserNamespacesDisabled,
+            SandboxHint::Hostname,
         ] {
             let text = hint.to_string();
             assert!(

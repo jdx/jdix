@@ -131,6 +131,25 @@ fn relocates_and_seals_deep_trees_with_few_descriptors() {
     assert_eq!(mode & 0o7777, 0o444);
 }
 
+#[test]
+fn the_deepest_tree_relocation_accepts_is_reusable() {
+    let object = StoreObject {
+        store_path: format!("/nix/store/{}-deepest", "6".repeat(32)),
+        nar_hash: format!("sha256:{}", "0".repeat(52)),
+    };
+    let sources = private();
+    // A file 256 levels below the object's root, the deepest relocation
+    // accepts, and 257 below the prefix.
+    nest(&input(sources.path(), &object), 255, false);
+    let prefix = private();
+    let objects = [object];
+    relocate(sources.path(), prefix.path(), prefix.path(), &objects).unwrap();
+    if !super::existing::supports_reuse(prefix.path()) {
+        return;
+    }
+    crate::check_reusable_tree(prefix.path()).unwrap();
+}
+
 /// A parent with search and write but no read still lets a tree in it be
 /// removed: the walk only searches it.
 #[test]

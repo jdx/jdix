@@ -300,6 +300,17 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
     ] {
         assert!(paths.link(Path::new(link), 2).is_err());
     }
+    // A relative link that climbs out of the store says so.
+    for (link, depth) in [("../../../../../etc/environment", 3), ("../../..", 2)] {
+        let error = paths.link(Path::new(link), depth).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{link}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("symlink to {link} leaves the Nix store")),
+            "{link}: {error}"
+        );
+    }
     let path = &objects[0].store_path;
     let mut unmapped = format!("{}-extra/lib", &path[..43]).into_bytes();
     assert!(paths.rewrite(&mut unmapped).is_err());

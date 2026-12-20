@@ -439,6 +439,17 @@ impl Paths {
                 .to_str()
                 .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
         {
+            // More parents than reach the store: an upstream relative link
+            // that climbs out of it, such as systemd's
+            // lib/environment.d/99-environment.conf -> ../../../../../etc/environment.
+            // Under a deeper private prefix it would resolve inside the
+            // user's own directories, so it is refused, by name.
+            if path == ".." || path.starts_with("../") {
+                return Err(unsupported(format!(
+                    "symlink to {} leaves the Nix store",
+                    target.display()
+                )));
+            }
             if !path.contains('/')
                 || path.ends_with("/.")
                 || path.split('/').any(|c| matches!(c, "" | ".."))

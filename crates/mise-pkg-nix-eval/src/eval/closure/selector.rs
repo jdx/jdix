@@ -11,7 +11,22 @@ impl<'a> Eval<'a> {
         // overlay (including its synthetic `inputs` and `outputs`).
         let outputs = self.select(flake, "outputs", 0)?;
         let candidates = candidates(system, installable)?;
-        'candidate: for path in &candidates {
+        if let Some(found) = self.search(outputs, &candidates)? {
+            return Ok(found);
+        }
+        Err(Error::MissingAttribute(candidates))
+    }
+}
+
+impl<'a> Eval<'a> {
+    /// The first candidate path the outputs contain, as its normalized
+    /// attribute path and value.
+    pub(super) fn search(
+        &mut self,
+        outputs: Head<'a>,
+        candidates: &[String],
+    ) -> Result<Option<(String, Head<'a>)>> {
+        'candidate: for path in candidates {
             let mut value = outputs.clone();
             let fields = components(path)?;
             for &name in &fields {
@@ -35,13 +50,13 @@ impl<'a> Eval<'a> {
                 })
                 .collect::<Vec<_>>()
                 .join(".");
-            return Ok((attribute, value));
+            return Ok(Some((attribute, value)));
         }
-        Err(Error::Missing(candidates.join(" or ")))
+        Ok(None)
     }
 }
 
-fn candidates(system: &str, installable: Installable<'_>) -> Result<Vec<String>> {
+pub(super) fn candidates(system: &str, installable: Installable<'_>) -> Result<Vec<String>> {
     if system.is_empty() || system.len() > 4096 || system.contains(['.', '"', '^', '\0']) {
         return Err(Error::Unsupported("flake system name"));
     }
@@ -77,7 +92,7 @@ fn candidates(system: &str, installable: Installable<'_>) -> Result<Vec<String>>
 
 // Fragments are data, never Nix expressions. Allow a quoted component
 // to include dots without changing the meaning of an unquoted path.
-fn components(mut path: &str) -> Result<Vec<&str>> {
+pub(crate) fn components(mut path: &str) -> Result<Vec<&str>> {
     let invalid = || Error::Unsupported("flake attribute path");
     let mut fields = Vec::new();
     loop {

@@ -150,6 +150,9 @@ fn shell_roots_may_restrict_the_outputs_they_never_build() {
     }
 }
 
+#[path = "develop/environment.rs"]
+mod environment;
+
 #[path = "develop/files.rs"]
 mod files;
 #[path = "develop/hooks.rs"]

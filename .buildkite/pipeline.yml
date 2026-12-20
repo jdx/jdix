@@ -12,10 +12,14 @@ steps:
       queue: linux
     timeout_in_minutes: 20
     command: bash .buildkite/run.sh lint
-    # Retry only when the hosted agent goes away, not when a check fails.
+    # Retry only when the hosted agent goes away, not when a check fails. A
+    # lost agent exits -1 with no signal reason. A step that hits its timeout
+    # also exits -1, but with signal_reason "cancel"; retrying that would only
+    # wait out the same hang again, so it is not retried.
     retry: &retry
       automatic:
         - exit_status: -1
+          signal_reason: none
           limit: 2
         - signal_reason: agent_stop
           limit: 2
@@ -24,7 +28,7 @@ steps:
     key: linux-test
     agents:
       queue: linux
-    timeout_in_minutes: 25
+    timeout_in_minutes: 20
     command: bash .buildkite/run.sh test
     retry: *retry
 
@@ -33,7 +37,7 @@ steps:
     key: macos-test
     agents:
       queue: macos
-    timeout_in_minutes: 25
+    timeout_in_minutes: 20
     command: bash .buildkite/run.sh test:cargo
     retry: *retry
 

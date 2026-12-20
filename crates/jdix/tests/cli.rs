@@ -1,0 +1,1665 @@
+//! End-to-end tests of the `jdix` binary against a synthetic flake and a
+//! signed `file://` binary cache. Offline, without Nix, and without running
+//! any builder: every package is substituted.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use support::{
+    Fixture, HELLO, UNTRUSTED, assert_failure, assert_success, fail_tree, hello_tree, stderr,
+    stdout, system,
+};
+
+/// Build `attr` without a link and return the one realised path.
+fn build_path(fx: &Fixture, attr: &str) -> PathBuf {
+    let out = fx
+        .shim()
+        .args(["build", attr, "--no-link", "--print-out-paths"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    PathBuf::from(lines[0])
+}
+
+fn run_hello(path: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new(path.join("bin/hello"))
+        .args(args)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_success(&out);
+    stdout(&out)
+}
+
+#[test]
+fn version_names_the_program() {
+    let fx = Fixture::new();
+    let out = fx.jdix().arg("--version").output().unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stdout(&out),
+        format!("jdix {} (Nix 2.36 compatible)\n", env!("CARGO_PKG_VERSION"))
+    );
+    for out in [
+        fx.nix().arg("--version").output().unwrap(),
+        fx.shim().arg("--version").output().unwrap(),
+    ] {
+        assert_success(&out);
+        assert_eq!(stdout(&out), "nix (Nix) 2.36.1\n");
+    }
+}
+
+#[test]
+fn usage_errors() {
+    let fx = Fixture::new();
+    let out = fx.shim().args(["build", "--frobnicate"]).output().unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: unrecognised flag '--frobnicate'\nTry 'nix --help' for more information.\n",
+    );
+    let out = fx.nix().args(["build", "--frobnicate"]).output().unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: unrecognised flag '--frobnicate'\nTry 'nix --help' for more information.\n",
+    );
+    let out = fx.shim().args(["build", "--impure", "."]).output().unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: jdix does not support '--impure' outside 'eval' yet: other commands always evaluate purely\n",
+    );
+    let out = fx.shim().arg("frobnicate").output().unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: 'frobnicate' is not a recognised command\nTry 'nix --help' for more information.\n",
+    );
+}
+
+#[test]
+fn eval_values() {
+    let fx = Fixture::new();
+    let eval = |args: &[&str]| {
+        let out = fx.shim().arg("eval").args(args).output().unwrap();
+        assert_success(&out);
+        assert_eq!(stderr(&out), "");
+        stdout(&out)
+    };
+    assert_eq!(eval(&[".#number"]), "42\n");
+    assert_eq!(eval(&[".#greeting"]), "\"hi\"\n");
+    assert_eq!(eval(&["--raw", ".#greeting"]), "hi");
+    assert_eq!(
+        eval(&["--json", ".#set"]),
+        "{\"a\":1,\"b\":[true,null,\"x\"]}\n"
+    );
+    assert_eq!(eval(&["--expr", "1 + 1"]), "2\n");
+    let lazy = r#"{ outPath = "ok"; ignored = throw "unused"; }"#;
+    assert_eq!(eval(&["--json", "--expr", lazy]), "\"ok\"\n");
+    assert_eq!(eval(&["--raw", "--expr", lazy]), "ok");
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("plain.nix"), "{ a = 1; }").unwrap();
+    fs::write(dir.path().join("main.nix"), "import ./plain.nix").unwrap();
+    let file = |name: &str| dir.path().join(name).display().to_string();
+    assert_eq!(eval(&["-f", &file("plain.nix"), "a"]), "1\n");
+    let out = fx
+        .shim()
+        .args(["eval", "-f", &file("main.nix")])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: jdix does not support paths relative to an 'eval --file' file yet: \
+         jdix reads only the file itself\n",
+    );
+    let drv = eval(&["--raw", ".#hello.drvPath"]);
+    assert!(
+        drv.starts_with("/nix/store/") && drv.ends_with(".drv"),
+        "{drv}"
+    );
+}
+
+#[test]
+fn build_and_run_name_missing_attributes() {
+    let fx = Fixture::new();
+    let sys = system();
+    let url = fx.flake_url();
+    let out = fx.shim().args(["build", ".#nope"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "error: flake '{url}' does not provide attribute 'packages.{sys}.nope', \
+             'legacyPackages.{sys}.nope' or 'nope'\n"
+        )
+    );
+    let out = fx.shim().args(["run", ".#nope"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "error: flake '{url}' does not provide attribute 'apps.{sys}.nope', \
+             'packages.{sys}.nope', 'legacyPackages.{sys}.nope' or 'nope'\n"
+        )
+    );
+}
+
+#[test]
+fn eval_missing_attribute() {
+    let fx = Fixture::new();
+    let out = fx.shim().args(["eval", ".#nope"]).output().unwrap();
+    let sys = system();
+    assert_failure(
+        &out,
+        1,
+        &format!(
+            "error: flake '{}' does not provide attribute 'packages.{sys}.nope', 'legacyPackages.{sys}.nope' or 'nope'\n",
+            fx.flake_url()
+        ),
+    );
+}
+
+#[test]
+fn build_substitutes_and_reuses_the_realised_path() {
+    let fx = Fixture::cached();
+    let path = build_path(&fx, ".#hello");
+    let root = fx.canonical_root();
+    assert!(
+        path.starts_with(&root),
+        "{} not under {}",
+        path.display(),
+        root.display()
+    );
+    let logical = fx.out_path("hello");
+    // The relocated path keeps the logical path's length.
+    assert_eq!(path.as_os_str().len(), logical.len());
+    assert_eq!(run_hello(&path, &["a", "b"]), format!("{HELLO} a b\n"));
+    assert_eq!(build_path(&fx, ".#hello"), path);
+    assert_eq!(fx.prefixes().len(), 1);
+    // The default package is the same output.
+    assert_eq!(build_path(&fx, "."), path);
+}
+
+#[test]
+fn build_links_result_and_prints_json() {
+    let fx = Fixture::cached();
+    let out = fx.shim().args(["build", ".#hello"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "");
+    let link = fx.flake.join("result");
+    let target = fs::read_link(&link).unwrap();
+    assert!(
+        target.starts_with(fx.canonical_root()),
+        "{}",
+        target.display()
+    );
+    assert_eq!(run_hello(&link, &[]), format!("{HELLO}\n"));
+
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--json", "--no-link"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let drv = fx.eval_raw(".#hello.drvPath");
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "[{{\"drvPath\":\"{drv}\",\"outputs\":{{\"out\":\"{}\"}}}}]\n",
+            target.display()
+        )
+    );
+
+    // An out link elsewhere points at the same path.
+    let other = fx.base.join("elsewhere");
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--out-link"])
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(fs::read_link(&other).unwrap(), target);
+}
+
+#[test]
+fn run_passes_arguments_and_exit_status() {
+    let fx = Fixture::cached();
+    let out = fx
+        .shim()
+        .args(["run", ".#hello", "--", "arg", "--flag"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{HELLO} arg --flag\n"));
+
+    // `fail` has no app: its program is `bin/<pname>`.
+    let out = fx.shim().args(["run", ".#fail"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(stderr(&out), "failing\n");
+}
+
+#[test]
+fn shell_puts_packages_on_path() {
+    let fx = Fixture::cached();
+    let out = fx
+        .shim()
+        .args(["shell", ".#hello", "-c", "hello", "x"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{HELLO} x\n"));
+
+    let out = fx
+        .shim()
+        .args(["shell", ".#hello", ".#fail", "-c", "fail"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+
+    let out = fx
+        .shim()
+        .args(["shell", ".#hello", "-c", "does-not-exist"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: unable to execute 'does-not-exist': No such file or directory\n",
+    );
+}
+
+#[test]
+fn gc_keeps_linked_outputs_and_deletes_the_rest() {
+    let fx = Fixture::cached();
+    let out = fx.shim().args(["build", ".#hello"]).output().unwrap();
+    assert_success(&out);
+    let link = fx.flake.join("result");
+    let target = fs::read_link(&link).unwrap();
+    let prefixes = fx.prefixes();
+    assert_eq!(prefixes.len(), 1);
+
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "0 store paths deleted, 0.0 KiB freed\n");
+    assert_eq!(fx.prefixes(), prefixes);
+    assert_eq!(run_hello(&link, &[]), format!("{HELLO}\n"));
+
+    fs::remove_file(&link).unwrap();
+    // A dry run changes nothing, not even the record of the removed link.
+    let records = || fs::read_dir(fx.root.join("roots")).unwrap().count();
+    assert_eq!(records(), 1);
+    let out = fx
+        .shim()
+        .args(["store", "gc", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stdout(&out),
+        format!("{}\n1 store paths would be deleted\n", fx.out_path("hello"))
+    );
+    assert_eq!(records(), 1);
+    assert_eq!(fx.prefixes(), prefixes);
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(records(), 0);
+    let text = stdout(&out);
+    assert!(
+        text.starts_with("1 store paths deleted, ") && text.ends_with(" freed\n"),
+        "{text}"
+    );
+    assert!(
+        stderr(&out).contains(&format!("deleting '{}'", fx.out_path("hello"))),
+        "{}",
+        stderr(&out)
+    );
+    assert!(fx.prefixes().is_empty());
+    assert!(!target.exists());
+
+    // The saved receipt replays into a fresh prefix.
+    let path = build_path(&fx, ".#hello");
+    assert_eq!(run_hello(&path, &[]), format!("{HELLO}\n"));
+
+    // A receipt that no longer replays is set aside, and the output is
+    // substituted afresh.
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert!(fx.prefixes().is_empty());
+    let runtime = fx.root.join("runtime");
+    fs::rename(runtime.join("store"), fx.base.join("old-runtime-store")).unwrap();
+    let path = build_path(&fx, ".#hello");
+    assert_eq!(run_hello(&path, &[]), format!("{HELLO}\n"));
+}
+
+#[test]
+fn gc_leaves_prefixes_in_use() {
+    let fx = Fixture::cached();
+    build_path(&fx, ".#hello");
+    let prefixes = fx.prefixes();
+    assert_eq!(prefixes.len(), 1);
+
+    // A process that uses the prefix, such as a program jdix ran, holds a
+    // shared lock on it.
+    let held = fs::File::open(&prefixes[0]).unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockShared).unwrap();
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "0 store paths deleted, 0.0 KiB freed\n");
+    assert_eq!(fx.prefixes(), prefixes);
+
+    drop(held);
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert!(stdout(&out).starts_with("1 store paths deleted, "));
+    assert!(fx.prefixes().is_empty());
+
+    // A program jdix starts keeps the prefixes it uses until it exits.
+    build_path(&fx, ".#hello");
+    let out = fx
+        .shim()
+        .args(["shell", ".#hello", "-c", "sh", "-c", "\"$0\" nix store gc"])
+        .arg(env!("CARGO_BIN_EXE_jdix"))
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "0 store paths deleted, 0.0 KiB freed\n");
+    assert_eq!(fx.prefixes().len(), 1);
+
+    // Its helper lets go once the program has exited.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let out = fx.shim().args(["store", "gc"]).output().unwrap();
+        assert_success(&out);
+        if stdout(&out).starts_with("1 store paths deleted, ") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{}", stdout(&out));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(fx.prefixes().is_empty());
+}
+
+#[test]
+fn wipe_history_needs_the_profile_directory() {
+    let fx = Fixture::new();
+    let profile = fx.base.join("missing-dir/flake-profile");
+    let out = fx
+        .shim()
+        .args(["profile", "wipe-history", "--profile"])
+        .arg(&profile)
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!(
+            "error: opening lock file \"{}.lock\": No such file or directory\n",
+            profile.display()
+        ),
+    );
+}
+
+/// As upstream: with no generation links there is nothing to remove, so a
+/// missing or dangling profile succeeds and no lock file is left.
+#[test]
+fn wipe_history_without_generations_succeeds() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("profiles");
+    fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink("/nowhere", dir.join("dangling")).unwrap();
+    for name in ["missing", "dangling"] {
+        let out = fx
+            .shim()
+            .args(["profile", "wipe-history", "--profile"])
+            .arg(dir.join(name))
+            .output()
+            .unwrap();
+        assert_success(&out);
+        assert_eq!(stderr(&out), "");
+    }
+    let mut left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["dangling"]);
+}
+
+#[test]
+fn wipe_history_keeps_every_link_without_a_current_generation() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("profiles");
+    fs::create_dir(&dir).unwrap();
+    let profile = dir.join("flake-profile");
+    fs::write(dir.join("flake-profile.lock"), "").unwrap();
+    for n in 1..=2 {
+        std::os::unix::fs::symlink("/nowhere", dir.join(format!("flake-profile-{n}-link")))
+            .unwrap();
+    }
+    let wipe = || {
+        fx.shim()
+            .args(["profile", "wipe-history", "--profile"])
+            .arg(&profile)
+            .output()
+            .unwrap()
+    };
+    let links = || {
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with("-link"))
+            .collect();
+        names.sort();
+        names
+    };
+    // No profile link, then one that names no generation.
+    let out = wipe();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("reading profile link"),
+        "{}",
+        stderr(&out)
+    );
+    std::os::unix::fs::symlink("elsewhere", &profile).unwrap();
+    let out = wipe();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(links(), ["flake-profile-1-link", "flake-profile-2-link"]);
+
+    fs::remove_file(&profile).unwrap();
+    std::os::unix::fs::symlink("flake-profile-2-link", &profile).unwrap();
+    assert_success(&wipe());
+    assert_eq!(links(), ["flake-profile-2-link"]);
+}
+
+#[test]
+fn offline_cache_miss_fails_closed() {
+    let fx = Fixture::new();
+    let drv = fx.eval_raw(".#hello.drvPath");
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--offline", "--no-link"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!("error: cannot build '{drv}' in offline mode\n"),
+    );
+    assert!(fx.prefixes().is_empty());
+
+    // A substituter directory that does not exist is a miss too.
+    fs::remove_dir(&fx.cache).unwrap();
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--offline", "--no-link"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!("error: cannot build '{drv}' in offline mode\n"),
+    );
+
+    // Offline, a network substituter is a miss rather than a failed download.
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--offline", "--no-link"])
+        .args(["--option", "substituters", "https://cache.invalid"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!("error: cannot build '{drv}' in offline mode\n"),
+    );
+}
+
+#[test]
+fn untrusted_signature_fails_closed() {
+    let fx = Fixture::new();
+    let untrusted = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+    fx.publish("hello", &hello_tree(), &untrusted);
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--no-link", "--print-out-paths"])
+        .output()
+        .unwrap();
+    // A signature from an unknown key is never a miss that a local build
+    // could answer.
+    assert_failure(
+        &out,
+        1,
+        &format!(
+            "error: binary cache: {}: no valid trusted signature\n",
+            fx.out_path("hello")
+        ),
+    );
+    assert!(fx.prefixes().is_empty(), "{:?}", fx.prefixes());
+}
+
+#[test]
+fn tampered_nar_fails_closed() {
+    let fx = Fixture::new();
+    fx.publish("fail", &fail_tree(), &fx.trusted);
+    // Swap in other contents under the signed NAR's name.
+    let nar = fs::read_dir(fx.cache.join("nar"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = fs::read(&nar).unwrap();
+    let at = bytes.windows(6).position(|w| w == b"exit 3").unwrap();
+    bytes[at + 5] = b'0';
+    fs::write(&nar, bytes).unwrap();
+    let out = fx
+        .shim()
+        .args(["build", ".#fail", "--no-link"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!(
+            "error: binary cache: private store {}: SHA-256 mismatch\n",
+            fx.out_path("fail")
+        ),
+    );
+    assert!(fx.prefixes().is_empty(), "{:?}", fx.prefixes());
+}
+
+#[test]
+fn dry_run_reports_what_would_be_built() {
+    let fx = Fixture::new();
+    let drv = fx.eval_raw(".#hello.drvPath");
+    let logical = fx.out_path("hello");
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        format!("this derivation will be built:\n  {drv}\n")
+    );
+    let json = format!("[{{\"drvPath\":\"{drv}\",\"outputs\":{{\"out\":\"{logical}\"}}}}]\n");
+    assert_eq!(stdout(&out), json);
+
+    fx.publish("hello", &hello_tree(), &fx.trusted);
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!((stderr(&out).as_str(), stdout(&out)), ("", json.clone()));
+    // A dry run realises nothing.
+    assert!(fx.prefixes().is_empty());
+
+    // A store path is checked as a build would check it.
+    let out = fx
+        .shim()
+        .args(["build", &logical, "--dry-run"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!(
+            "error: path '{logical}' is not valid in jdix's store; build it from its flake first\n"
+        ),
+    );
+    let path = build_path(&fx, ".#hello");
+    let out = fx
+        .shim()
+        .args(["build", &logical, "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "[{{\"drvPath\":\"\",\"outputs\":{{\"out\":\"{}\"}}}}]\n",
+            path.display()
+        )
+    );
+
+    // A build would reuse the realised output, or replay its receipt once
+    // collected, without the cache's narinfo.
+    for entry in fs::read_dir(&fx.cache).unwrap() {
+        let entry = entry.unwrap().path();
+        if entry.extension().is_some_and(|e| e == "narinfo") {
+            fs::remove_file(entry).unwrap();
+        }
+    }
+    let dry_run = || {
+        let out = fx
+            .shim()
+            .args(["build", ".#hello", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        assert_eq!((stderr(&out).as_str(), stdout(&out)), ("", json.clone()));
+    };
+    dry_run();
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert!(fx.prefixes().is_empty());
+    dry_run();
+}
+
+#[test]
+fn empty_key_and_substituter_lists() {
+    let fx = Fixture::cached();
+    let drv = fx.eval_raw(".#hello.drvPath");
+    // No trusted key: evaluation works, and every signature is refused.
+    let out = fx
+        .shim()
+        .args(["eval", "--raw", ".#greeting"])
+        .args(["--option", "trusted-public-keys", ""])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "hi");
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--no-link"])
+        .args(["--option", "trusted-public-keys", ""])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!(
+            "error: binary cache: {}: no valid trusted signature\n",
+            fx.out_path("hello")
+        ),
+    );
+    // No substituter: every narinfo is a miss, so the output is built.
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--no-link", "--offline"])
+        .args(["--option", "substituters", ""])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!("error: cannot build '{drv}' in offline mode\n"),
+    );
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--dry-run"])
+        .args(["--option", "substituters", ""])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        format!("this derivation will be built:\n  {drv}\n")
+    );
+    assert!(fx.prefixes().is_empty(), "{:?}", fx.prefixes());
+}
+
+#[test]
+fn a_failing_substituter_passes_to_the_next() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let fx = Fixture::cached();
+    // An unreadable cache fails with an error other than a miss.
+    let bad = fx.base.join("unreadable-cache");
+    fs::create_dir(&bad).unwrap();
+    fs::set_permissions(&bad, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let both = format!("file://{} file://{}", bad.display(), fx.cache.display());
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--no-link", "--print-out-paths"])
+        .args(["--option", "substituters", &both])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    // Alone, its failure is the error: never a miss that builds.
+    let only = format!("file://{}", bad.display());
+    let out = fx
+        .shim()
+        .args(["build", ".#fail", "--no-link", "--offline"])
+        .args(["--option", "substituters", &only])
+        .output()
+        .unwrap();
+    fs::set_permissions(&bad, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let text = stderr(&out);
+    assert!(text.contains("Permission denied"), "{text}");
+    assert!(!text.contains("offline mode"), "{text}");
+}
+
+/// Add `multi`, with outputs `out` and `dev`, and the fixed-output `src`
+/// to the fixture's flake.
+fn more_packages(fx: &Fixture) {
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text
+        .replacen(
+            "      fail = mk",
+            r#"      multi = mk "multi-${hello.name}" { outputs = [ "out" "dev" ]; };
+      src = derivation {
+        name = "src";
+        inherit system;
+        builder = "builtin:fetchurl";
+        url = "https://example.invalid/src";
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+      };
+      fail = mk"#,
+            1,
+        )
+        .replacen("inherit hello fail;", "inherit hello fail multi src;", 1);
+    assert!(text.contains("multi src;"), "{text}");
+    fs::write(&path, text).unwrap();
+}
+
+#[test]
+fn links_are_named_by_output() {
+    let fx = Fixture::new();
+    more_packages(&fx);
+    fx.publish("multi", &hello_tree(), &fx.trusted);
+    fx.publish("multi.dev", &fail_tree(), &fx.trusted);
+    let out_path = build_path(&fx, ".#multi^out");
+    let dev_path = build_path(&fx, ".#multi^dev");
+    let result = fx.flake.join("result");
+    let result_dev = fx.flake.join("result-dev");
+
+    // Only `out` goes without a suffix, whatever the outputs' order.
+    let out = fx.shim().args(["build", ".#multi^dev"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(fs::read_link(&result_dev).unwrap(), dev_path);
+    assert!(result.symlink_metadata().is_err());
+    fs::remove_file(&result_dev).unwrap();
+    let out = fx.shim().args(["build", ".#multi^*"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(fs::read_link(&result).unwrap(), out_path);
+    assert_eq!(fs::read_link(&result_dev).unwrap(), dev_path);
+}
+
+#[test]
+fn a_fixed_output_root_is_fetched_rather_than_substituted() {
+    let fx = Fixture::new();
+    more_packages(&fx);
+    let drv = fx.eval_raw(".#src.drvPath");
+    // Substitution refuses a fixed-output root, so this reaches the local
+    // path, which offline refuses in turn.
+    let out = fx
+        .shim()
+        .args(["build", ".#src", "--no-link", "--offline"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!("error: cannot build '{drv}' in offline mode\n"),
+    );
+}
+
+/// A flake's cache settings apply only after an explicit trust decision.
+/// Publish hello to a second cache and name it, with its key, in the
+/// flake's `nixConfig`.
+fn other_cache_in_nix_config(fx: &Fixture) {
+    let other = fx.base.join("other-cache");
+    fs::create_dir(&other).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+    fx.publish_to(&other, "hello", &hello_tree(), &key, "other-1");
+    let public = support::base64(key.verifying_key().as_bytes());
+    let flake = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&flake).unwrap().replacen(
+        '{',
+        &format!(
+            "{{\n  nixConfig = {{\n    extra-substituters = [ \"file://{}\" ];\n    \
+             extra-trusted-public-keys = [ \"other-1:{public}\" ];\n    \
+             bash-prompt = \"x> \";\n    commit-lock-file-summary = \"s\";\n  }};",
+            other.display()
+        ),
+        1,
+    );
+    fs::write(&flake, text).unwrap();
+}
+
+/// Run each `jdix ...` command of a `a && b` line that jdix printed.
+fn run_printed(fx: &Fixture, line: &str) {
+    for command in line.trim().split(" && ") {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        assert_eq!(words[0], "jdix", "{line}");
+        let out = fx.jdix().args(&words[1..]).output().unwrap();
+        assert_success(&out);
+    }
+}
+
+#[test]
+fn flake_cache_grants_apply_without_the_flag() {
+    let fx = Fixture::new();
+    other_cache_in_nix_config(&fx);
+    let root = fx.flake.display().to_string();
+
+    // A wrong pin names the current one.
+    let out = fx
+        .jdix()
+        .args([
+            "trust",
+            "--allow",
+            &format!("nix-config=sha256:{}", "0".repeat(64)),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    let current = err
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("current: "))
+        .unwrap_or_else(|| panic!("{err}"))
+        .to_owned();
+
+    // A grant without the project grant does not apply.
+    run_printed(&fx, &format!("jdix trust --allow {current}"));
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--no-link", "--offline"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    run_printed(&fx, &format!("jdix trust {root}"));
+    let out = fx.jdix().args(["trust", "--show"]).output().unwrap();
+    assert_success(&out);
+    let shown = stdout(&out);
+    assert!(shown.starts_with(&format!("{root}\n")), "{shown}");
+    assert!(shown.contains("\n  project  granted "), "{shown}");
+    assert!(
+        shown.contains(&format!("\n  {current}  granted ")),
+        "{shown}"
+    );
+
+    let out = fx
+        .shim()
+        .args([
+            "build",
+            ".#hello",
+            "--no-link",
+            "--print-out-paths",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        "warning: jdix ignores the flake configuration setting 'commit-lock-file-summary'\n"
+    );
+
+    let out = fx.jdix().args(["trust", "--untrust"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("removed every grant for {root}\n"));
+}
+
+/// Publish hello to a second cache and name it, with its key, in a
+/// `jdix.toml` in `dir`.
+fn other_cache_in_jdix_toml(fx: &Fixture, dir: &Path) {
+    let other = fx.base.join("other-cache");
+    fs::create_dir(&other).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+    fx.publish_to(&other, "hello", &hello_tree(), &key, "other-1");
+    let public = support::base64(key.verifying_key().as_bytes());
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("jdix.toml"),
+        format!(
+            "extra-substituters = [\"file://{}\"]\nextra-trusted-public-keys = [\"other-1:{public}\"]\n",
+            other.display()
+        ),
+    )
+    .unwrap();
+}
+
+/// A build from `dir` ignores the caches of its `jdix.toml` and prints the
+/// commands that grant them; after running those, the build uses them.
+fn project_caches_need_a_grant_in(fx: &Fixture, dir: &Path) {
+    other_cache_in_jdix_toml(fx, dir);
+    let build = || {
+        let mut command = fx.jdix();
+        command
+            .current_dir(dir)
+            .args(["--offline", "build", ".#hello"]);
+        command.output().unwrap()
+    };
+    let out = build();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    let prefix = format!(
+        "warning: ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  ",
+        dir.join("jdix.toml").display()
+    );
+    let line = err
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.lines().next())
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!(line.starts_with("jdix trust "), "{line}");
+    assert!(line.ends_with(&format!(" {}", dir.display())), "{line}");
+    run_printed(fx, line);
+
+    let out = build();
+    assert_success(&out);
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn project_caches_need_a_grant() {
+    let fx = Fixture::new();
+    project_caches_need_a_grant_in(&fx, &fx.flake);
+}
+
+/// A `jdix.toml` below the project root: the printed command names its
+/// directory, where `jdix trust` finds it, and `--show nix-config` there
+/// shows its set.
+#[test]
+fn project_caches_in_a_subdirectory_need_a_grant() {
+    let fx = Fixture::new();
+    let sub = fx.flake.join("sub");
+    project_caches_need_a_grant_in(&fx, &sub);
+
+    let out = fx
+        .jdix()
+        .current_dir(&sub)
+        .args(["trust", "--show", "nix-config"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let shown = stdout(&out);
+    let current = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("current: "))
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert!(current.starts_with("nix-config=sha256:"), "{shown}");
+    assert!(
+        shown.contains(&format!("\n  {current}  granted ")),
+        "{shown}"
+    );
+    assert!(shown.contains("\n  substituter file://"), "{shown}");
+
+    // A symlink to the directory finds the same jdix.toml.
+    std::os::unix::fs::symlink(&sub, fx.base.join("alias")).unwrap();
+    let out = fx
+        .jdix()
+        .current_dir(&fx.base)
+        .args(["trust", "--show", "nix-config", "alias"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(
+        stdout(&out).contains(&format!("\ncurrent: {current}\n")),
+        "{}",
+        stdout(&out)
+    );
+
+    // Without a kind, the word after --show is the project.
+    let out = fx
+        .jdix()
+        .current_dir(&fx.base)
+        .args(["trust", "--show", "flake/sub"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(
+        stdout(&out).starts_with(&format!("{}\n", fx.flake.display())),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// `--untrust` reads no grants, so it can remove a project file this
+/// version cannot read even when `jdix.toml` asks for caches.
+#[test]
+fn untrust_removes_an_unreadable_project_file() {
+    let fx = Fixture::new();
+    other_cache_in_jdix_toml(&fx, &fx.flake);
+    let out = fx.jdix().arg("trust").output().unwrap();
+    assert_success(&out);
+    let store = mise_pkg_trust::TrustStore::new(fx.base.join("xdg-state/jdix/trust")).unwrap();
+    let file = store.project_file(&fx.flake).unwrap();
+    fs::write(&file, r#"{"format": 2}"#).unwrap();
+
+    let out = fx.jdix().args(["trust", "--show"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let out = fx.jdix().args(["trust", "--untrust"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stdout(&out),
+        format!("removed every grant for {}\n", fx.flake.display())
+    );
+    assert!(!file.exists());
+}
+
+#[test]
+fn trust_records_and_revokes_grants() {
+    let fx = Fixture::new();
+    let root = fx.flake.display().to_string();
+    let trust = |args: &[&str]| {
+        let out = fx.jdix().arg("trust").args(args).output().unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    assert_eq!(trust(&["--show"]), format!("{root} has no grants\n"));
+    assert_eq!(trust(&[]), format!("allowed project for {root}\n"));
+    assert_eq!(
+        trust(&[]),
+        format!("project was already allowed for {root}\n")
+    );
+    assert_eq!(
+        trust(&["--allow", "env:API_URL"]),
+        format!("allowed env:API_URL for {root}\n")
+    );
+    assert_eq!(
+        trust(&["--revoke", "env:api_url"]),
+        "revoked 1 grant(s) matching env:api_url\n"
+    );
+    assert_eq!(
+        trust(&["--untrust"]),
+        format!("removed every grant for {root}\n")
+    );
+
+    let out = fx
+        .jdix()
+        .args(["trust", "--allow", "hook"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("needs a terminal"),
+        "{}",
+        stderr(&out)
+    );
+    let out = fx
+        .jdix()
+        .args(["trust", "--untrust", "--show"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn flake_cache_settings_need_trust() {
+    let fx = Fixture::new();
+    other_cache_in_nix_config(&fx);
+
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--no-link", "--offline"])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.starts_with(
+            "warning: jdix ignores the flake configuration setting 'commit-lock-file-summary'\n\
+             warning: ignoring untrusted flake configuration setting 'extra-substituters'.\n\
+             Pass '--accept-flake-config' to trust it\n\
+             warning: ignoring untrusted flake configuration setting 'extra-trusted-public-keys'.\n\
+             Pass '--accept-flake-config' to trust it\n"
+        ),
+        "{err}"
+    );
+    assert!(fx.prefixes().is_empty());
+
+    let out = fx
+        .shim()
+        .args([
+            "build",
+            ".#hello",
+            "--no-link",
+            "--print-out-paths",
+            "--accept-flake-config",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        "warning: jdix ignores the flake configuration setting 'commit-lock-file-summary'\n"
+    );
+    let path = PathBuf::from(stdout(&out).trim_end());
+    assert_eq!(run_hello(&path, &[]), format!("{HELLO}\n"));
+}
+
+#[test]
+fn flake_metadata_and_show() {
+    let fx = Fixture::new();
+    let out = fx
+        .shim()
+        .args(["flake", "metadata", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let meta: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(meta["originalUrl"], fx.flake_url());
+    assert_eq!(meta["locked"]["type"], "path");
+    assert!(
+        meta["path"].as_str().unwrap().starts_with("/nix/store/")
+            && meta["path"].as_str().unwrap().ends_with("-source")
+    );
+    assert_eq!(meta["locks"]["root"], "root");
+
+    let out = fx.shim().args(["flake", "metadata"]).output().unwrap();
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(&format!("Resolved URL:  {}\n", fx.flake_url())),
+        "{text}"
+    );
+    assert!(text.contains("\nPath:          /nix/store/"), "{text}");
+
+    let sys = system();
+    let out = fx
+        .shim()
+        .args(["flake", "show", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let show: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(show["packages"][&sys]["hello"]["type"], "derivation");
+    assert_eq!(
+        show["apps"][&sys]["hello"],
+        serde_json::json!({"type": "app"})
+    );
+    assert_eq!(show["number"], serde_json::json!({"type": "unknown"}));
+
+    let out = fx.shim().args(["flake", "show"]).output().unwrap();
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("├───apps\n│   └───"), "{text}");
+    assert!(text.contains("app: no description\n"), "{text}");
+}
+
+#[test]
+fn path_info_reports_verified_metadata() {
+    let fx = Fixture::cached();
+    let logical = fx.out_path("hello");
+    // path-info realises nothing. Not realised yet, the output is not valid.
+    let out = fx.shim().args(["path-info", ".#hello"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!("error: path '{logical}' is not valid\n")
+    );
+    let out = fx.shim().args(["path-info", &logical]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "don't know how to build these paths:\n  {logical}\nerror: path '{logical}' is not valid\n"
+        )
+    );
+
+    let realised = build_path(&fx, ".#hello");
+    let out = fx.shim().args(["path-info", ".#hello"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{logical}\n"));
+    // jdix's own printed path names the same output.
+    let out = fx
+        .shim()
+        .args(["path-info", realised.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{logical}\n"));
+    let out = fx
+        .shim()
+        .args(["path-info", "--json", "--json-format", "2", ".#hello"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let info: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let base = &logical["/nix/store/".len()..];
+    let entry = &info["info"][base];
+    assert_eq!(info["version"], 2);
+    assert_eq!(entry["ultimate"], false);
+    assert!(entry["narHash"].as_str().unwrap().starts_with("sha256-"));
+    assert_eq!(entry["references"], serde_json::json!([]));
+    assert!(
+        entry["signatures"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("test-1:")
+    );
+
+    let out = fx
+        .shim()
+        .args(["path-info", "-rsS", &logical])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let size = entry["narSize"].as_u64().unwrap();
+    assert_eq!(stdout(&out), format!("{logical}\t{size:>11}\t{size:>11}\n"));
+
+    let out = fx
+        .shim()
+        .args(["path-info", "--json", ".#hello"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(stderr(&out).starts_with("warning: '--json' without '--json-format' is deprecated"));
+
+    // Collected, the output is not valid, though its receipt remains.
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert!(fx.prefixes().is_empty());
+    let out = fx.shim().args(["path-info", ".#hello"]).output().unwrap();
+    assert_failure(&out, 1, &format!("error: path '{logical}' is not valid\n"));
+}
+
+// The native CLI: the same library code as the shim, with jdix's own output.
+
+#[test]
+fn native_build_prints_paths_and_links_only_on_request() {
+    let fx = Fixture::cached();
+    let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
+    assert_success(&out);
+    let path = PathBuf::from(stdout(&out).trim_end());
+    assert_eq!(run_hello(&path, &["n"]), format!("{HELLO} n\n"));
+    assert!(!fx.flake.join("result").exists(), "no link without -o");
+
+    let link = fx.base.join("hello-link");
+    let out = fx
+        .jdix()
+        .args(["build", ".#hello", "-o"])
+        .arg(&link)
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(fs::read_link(&link).unwrap(), path);
+
+    let out = fx
+        .jdix()
+        .args(["build", ".#hello", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(json[0]["outputs"]["out"], path.display().to_string());
+}
+
+#[test]
+fn native_run_and_x() {
+    let fx = Fixture::cached();
+    let out = fx
+        .jdix()
+        .args(["run", ".#hello", "--", "a", "--b"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{HELLO} a --b\n"));
+
+    for verb in ["x", "exec"] {
+        let out = fx
+            .jdix()
+            .args([verb, ".#hello", "--", "hello", "y"])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        assert_eq!(stdout(&out), format!("{HELLO} y\n"));
+    }
+
+    let out = fx.jdix().args(["x", ".#hello"]).output().unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: jdix x needs a command after '--'\nTry 'jdix --help' for more information.\n",
+    );
+
+    let out = fx
+        .jdix()
+        .args(["x", "--hook", ".#hello", "--", "hello"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: --hook runs the dev shell's shellHook, so it takes no package references\nTry 'jdix --help' for more information.\n",
+    );
+}
+
+#[test]
+fn native_deny_flags_refuse_to_run_unrestricted() {
+    let fx = Fixture::cached();
+    for (verb, flag) in [
+        ("run", "--deny-net"),
+        ("x", "--deny-all"),
+        ("dev", "--deny-write"),
+    ] {
+        let mut command = fx.jdix();
+        command.args([verb, flag, ".#hello", "--", "hello"]);
+        let out = command.output().unwrap();
+        assert_failure(
+            &out,
+            1,
+            &format!(
+                "error: jdix does not support {flag} yet: jdix has no sandbox for the commands it starts, and will not run one unrestricted\n"
+            ),
+        );
+    }
+}
+
+#[test]
+fn native_eval_info_ls_and_store() {
+    let fx = Fixture::cached();
+    let out = fx.jdix().args(["eval", ".#number"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "42\n");
+
+    let out = fx.jdix().args(["info", "--json"]).output().unwrap();
+    assert_success(&out);
+    let info: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(info["locked"].is_object(), "{info}");
+
+    let out = fx.jdix().args(["ls", "--json"]).output().unwrap();
+    assert_success(&out);
+    let ls: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(ls["packages"][system()]["hello"].is_object(), "{ls}");
+
+    assert_success(&fx.jdix().args(["build", ".#hello"]).output().unwrap());
+    // Metadata names identities, so the path is the logical one.
+    let out = fx
+        .jdix()
+        .args(["store", "info", ".#hello"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{}\n", fx.out_path("hello")));
+
+    // Nothing links the output, so it is garbage.
+    let out = fx
+        .jdix()
+        .args(["store", "gc", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stdout(&out),
+        format!("{}\n1 store paths would be deleted\n", fx.out_path("hello"))
+    );
+}
+
+#[test]
+fn native_config_files() {
+    let fx = Fixture::cached();
+    fs::write(fx.flake.join("jdix.toml"), "offline = true\nbogus = 1\n").unwrap();
+    let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("unknown field `bogus`"),
+        "{}",
+        stderr(&out)
+    );
+
+    // jdix.toml's offline applies: the cache is a file:// one, so the build
+    // still succeeds, but a missing object cannot be fetched.
+    fs::write(fx.flake.join("jdix.toml"), "offline = true\n").unwrap();
+    let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
+    assert_success(&out);
+}
+
+#[test]
+fn lock_update_and_prefetch_local_inputs() {
+    let fx = Fixture::new();
+    let dep = fx.base.join("dep");
+    let top = fx.base.join("top");
+    fs::create_dir(&dep).unwrap();
+    fs::create_dir(&top).unwrap();
+    fs::write(
+        dep.join("flake.nix"),
+        "{ outputs = { self }: { v = 1; }; }\n",
+    )
+    .unwrap();
+    fs::write(
+        top.join("flake.nix"),
+        format!(
+            "{{ inputs.dep.url = \"path:{}\"; outputs = {{ self, dep }}: {{ v = dep.v; }}; }}\n",
+            dep.display()
+        ),
+    )
+    .unwrap();
+
+    let out = fx.jdix().current_dir(&top).arg("lock").output().unwrap();
+    assert_success(&out);
+    assert!(
+        stderr(&out).starts_with(&format!(
+            "warning: creating lock file \"{}\": \n• Added input 'dep':\n    'path:{}?lastModified=",
+            top.join("flake.lock").display(),
+            dep.display()
+        )),
+        "{}",
+        stderr(&out)
+    );
+    let lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(top.join("flake.lock")).unwrap()).unwrap();
+    assert_eq!(lock["nodes"]["dep"]["locked"]["type"], "path");
+
+    // Nothing changed: no message, and the shim's update agrees.
+    let out = fx.jdix().current_dir(&top).arg("lock").output().unwrap();
+    assert_success(&out);
+    assert_eq!(stderr(&out), "");
+    let out = fx
+        .shim()
+        .current_dir(&top)
+        .args(["flake", "update"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+
+    let out = fx
+        .jdix()
+        .args(["prefetch", "--json"])
+        .arg(&dep)
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let prefetched: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        prefetched["hash"], lock["nodes"]["dep"]["locked"]["narHash"],
+        "{prefetched}"
+    );
+}
+
+/// A `#` in a project's path is part of the path, not an attribute: the hook
+/// shown is the project's own default shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hash_in_a_project_path_names_no_attribute() {
+    let fx = Fixture::new();
+    let shells = |name: &str, message: &str| {
+        let systems = ["x86_64-linux", "aarch64-linux"]
+            .map(|s| format!("{s}.{name} = throw \"{message}\";"))
+            .join(" ");
+        format!("{{ outputs = {{ self }}: {{ devShells = {{ {systems} }}; }}; }}\n")
+    };
+    let project = fx.base.join("p#q");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(fx.base.join("p")).unwrap();
+    fs::write(
+        project.join("flake.nix"),
+        shells("default", "the project's shell"),
+    )
+    .unwrap();
+    fs::write(
+        fx.base.join("p/flake.nix"),
+        shells("q", "another flake's shell"),
+    )
+    .unwrap();
+    let out = fx
+        .jdix()
+        .args(["trust", "--show", "hook"])
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(
+        stderr(&out).contains("the project's shell"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("another flake"), "{}", stderr(&out));
+}
+
+/// A new `flake.lock` gets the mode a plain write would: 0666 less the umask.
+#[test]
+fn a_new_lock_file_follows_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let dir = fx.base.join("umask");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("flake.nix"), "{ outputs = { self }: { }; }\n").unwrap();
+    let mut cmd = fx.command("/bin/sh");
+    cmd.current_dir(&dir)
+        .args(["-c", "umask 027 && exec \"$0\" lock"])
+        .arg(env!("CARGO_BIN_EXE_jdix"));
+    let out = cmd.output().unwrap();
+    assert_success(&out);
+    let mode = fs::metadata(dir.join("flake.lock"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o640);
+}
+
+#[test]
+fn lock_commands_warn_about_a_dirty_tree() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("dirty");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("flake.nix"), "{ outputs = { self }: { }; }\n").unwrap();
+    let git = |args: &[&str]| {
+        // Nothing from the caller's Git setup: no inherited config
+        // (`GIT_CONFIG_PARAMETERS`, `GIT_DIR` and the like) and no signing.
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &fx.base)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+    let out = fx.jdix().current_dir(&dir).arg("lock").output().unwrap();
+    assert_success(&out);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "lock"]);
+    fs::write(
+        dir.join("flake.nix"),
+        "{ outputs = { self }: { x = 1; }; }\n",
+    )
+    .unwrap();
+
+    let out = fx
+        .shim()
+        .current_dir(&dir)
+        .args(["flake", "update", "nope"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "warning: Git tree '{}' is dirty\nwarning: 'nope' does not match any input of this flake\n",
+            dir.display()
+        )
+    );
+}
+
+/// Run `command` with stdin a pipe that stays open, as under a CI agent or
+/// an editor: jdix must refuse instead of waiting for input.
+fn with_open_stdin(command: &mut std::process::Command) -> std::process::Output {
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // `wait_with_output` would close stdin first.
+    let stdin = child.stdin.take();
+    let out = child.wait_with_output().unwrap();
+    drop(stdin);
+    out
+}
+
+#[test]
+fn an_open_stdin_is_not_a_person() {
+    let fx = Fixture::new();
+    other_cache_in_jdix_toml(&fx, &fx.flake);
+    let out = with_open_stdin(fx.jdix().args(["--offline", "build", ".#hello"]));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("they need a nix-config grant"),
+        "{}",
+        stderr(&out)
+    );
+    let out = with_open_stdin(fx.jdix().args(["trust", "--allow", "hook"]));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("needs a terminal"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// CI agents such as Buildkite run steps in a pseudo-terminal nobody types
+/// into. With `CI` set, jdix does not ask there either.
+#[test]
+fn a_terminal_under_ci_is_not_a_person() {
+    let fx = Fixture::new();
+    other_cache_in_jdix_toml(&fx, &fx.flake);
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    assert!(!jdix.contains('\''), "{jdix}");
+    // `script` gives the command a pseudo-terminal; its syntax differs.
+    let mut command = fx.command("script");
+    if cfg!(target_os = "macos") {
+        command.args(["-q", "/dev/null", jdix, "--offline", "build", ".#hello"]);
+    } else {
+        command.args([
+            "-q",
+            "-e",
+            "-c",
+            &format!("'{jdix}' --offline build .#hello"),
+            "/dev/null",
+        ]);
+    }
+    command.env("CI", "true");
+    if !["/usr/bin/script", "/bin/script"]
+        .iter()
+        .any(|path| Path::new(path).exists())
+    {
+        eprintln!("skipped: no script(1)");
+        return;
+    }
+    let out = with_open_stdin(&mut command);
+    let text = stdout(&out);
+    assert!(text.contains("they need a nix-config grant"), "{text}");
+    assert!(!text.contains("[y/N]"), "{text}");
+}
