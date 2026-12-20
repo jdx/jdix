@@ -949,6 +949,10 @@ def native_selection(ctx, selection, row, work_root):
         except (IndexError, ValueError):
             value = {"status": "error", "stage": "timeout" if rc == 124 else "crash",
                      "error": f"exit {rc}: {tail(out / f'{mode}.err', 1500)}"}
+        if value.get("status") != "ok" and "log" not in value:
+            # A builder's own output goes to stderr: without it, "builder
+            # failed with exit status: 1" names no cause.
+            value["log"] = tail(out / f"{mode}.err", 3000)
         value["exit"] = rc
         value["wall_seconds"] = round(time.monotonic() - start, 2)
         value["peak_rss_mib"] = peak
