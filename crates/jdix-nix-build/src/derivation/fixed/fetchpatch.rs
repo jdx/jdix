@@ -217,10 +217,10 @@ impl FetchPatch {
 
             out.extend_from_slice(b"--- ");
             out.extend_from_slice(&old_path);
-            out.extend_from_slice(sec.old_suffix);
+            out.push(b'\n');
             out.extend_from_slice(b"+++ ");
             out.extend_from_slice(&new_path);
-            out.extend_from_slice(sec.new_suffix);
+            out.push(b'\n');
             for hunk in &sec.hunks {
                 out.extend_from_slice(&hunk.header);
                 for line in &hunk.lines {
@@ -276,9 +276,7 @@ fn parse_filter_flags<'a>(input: &'a str, flag: &str) -> Option<(Vec<String>, &'
 
 struct Section<'a> {
     old_path: &'a [u8],
-    old_suffix: &'a [u8],
     new_path: &'a [u8],
-    new_suffix: &'a [u8],
     hunks: Vec<Hunk<'a>>,
 }
 
@@ -301,7 +299,7 @@ fn lsdiff_name<'a>(old_path: &'a [u8], new_path: &'a [u8]) -> &'a [u8] {
     }
 }
 
-fn parse_header_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+fn parse_header_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
     let rest = line.strip_prefix(prefix)?;
     let split = rest
         .iter()
@@ -311,7 +309,7 @@ fn parse_header_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<(&'a [u8], &'a
     if path.is_empty() {
         return None;
     }
-    Some((path, &rest[split..]))
+    Some(path)
 }
 
 fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, String> {
@@ -322,8 +320,8 @@ fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, St
             && lines[i].starts_with(b"--- ")
             && lines[i + 1].starts_with(b"+++ ")
             && lines[i + 2].starts_with(b"@@ ")
-            && let Some((old_path, old_suffix)) = parse_header_line(lines[i], b"--- ")
-            && let Some((new_path, new_suffix)) = parse_header_line(lines[i + 1], b"+++ ")
+            && let Some(old_path) = parse_header_line(lines[i], b"--- ")
+            && let Some(new_path) = parse_header_line(lines[i + 1], b"+++ ")
         {
             i += 2;
             let mut hunks = Vec::new();
@@ -379,9 +377,7 @@ fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, St
             }
             sections.push(Section {
                 old_path,
-                old_suffix,
                 new_path,
-                new_suffix,
                 hunks,
             });
         } else {
@@ -475,18 +471,22 @@ fn transform_path(
     }
 }
 
-/// Non-recursive `fnmatch`-style glob matcher supporting `*` (matching any
-/// byte sequence including `/`) and `?` (matching any single byte).
+/// Non-recursive POSIX `fnmatch`-style glob matcher supporting `*` (matching
+/// any byte sequence including `/`), `?` (matching any single byte),
+/// `[...]` / `[!...]` / `[^...]` bracket expressions (including ranges and
+/// literal leading `]`), and `\` escapes.
 fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     let (mut pi, mut ti) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while ti < text.len() {
-        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pattern.len() && pattern[pi] == b'*' {
+        if pi < pattern.len() && pattern[pi] == b'*' {
             star = Some((pi, ti));
             pi += 1;
+        } else if pi < pattern.len()
+            && let Some(next_pi) = match_atom(pattern, pi, text[ti])
+        {
+            pi = next_pi;
+            ti += 1;
         } else if let Some((sp, st)) = star {
             pi = sp + 1;
             ti = st + 1;
@@ -499,6 +499,95 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
         pi += 1;
     }
     pi == pattern.len()
+}
+
+fn match_atom(pattern: &[u8], pi: usize, ch: u8) -> Option<usize> {
+    match pattern[pi] {
+        b'?' => Some(pi + 1),
+        b'\\' => {
+            if pi + 1 < pattern.len() && pattern[pi + 1] == ch {
+                Some(pi + 2)
+            } else {
+                None
+            }
+        }
+        b'[' => match match_bracket(pattern, pi, ch) {
+            BracketMatch::Matched(next_pi) => Some(next_pi),
+            BracketMatch::NotMatched => None,
+            BracketMatch::Unclosed => (ch == b'[').then_some(pi + 1),
+        },
+        b => (b == ch).then_some(pi + 1),
+    }
+}
+
+enum BracketMatch {
+    Matched(usize),
+    NotMatched,
+    Unclosed,
+}
+
+fn match_bracket(pattern: &[u8], start: usize, ch: u8) -> BracketMatch {
+    let mut i = start + 1;
+    if i >= pattern.len() {
+        return BracketMatch::Unclosed;
+    }
+    let negate = if pattern[i] == b'!' || pattern[i] == b'^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut matched = false;
+    let mut first = true;
+    while i < pattern.len() {
+        if !first && pattern[i] == b']' {
+            return if matched != negate {
+                BracketMatch::Matched(i + 1)
+            } else {
+                BracketMatch::NotMatched
+            };
+        }
+        first = false;
+
+        let lo = if pattern[i] == b'\\' {
+            if i + 1 < pattern.len() {
+                i += 1;
+                let b = pattern[i];
+                i += 1;
+                b
+            } else {
+                return BracketMatch::Unclosed;
+            }
+        } else {
+            let b = pattern[i];
+            i += 1;
+            b
+        };
+
+        if i + 1 < pattern.len() && pattern[i] == b'-' && pattern[i + 1] != b']' {
+            i += 1;
+            let hi = if pattern[i] == b'\\' {
+                if i + 1 < pattern.len() {
+                    i += 1;
+                    let b = pattern[i];
+                    i += 1;
+                    b
+                } else {
+                    return BracketMatch::Unclosed;
+                }
+            } else {
+                let b = pattern[i];
+                i += 1;
+                b
+            };
+            if lo <= ch && ch <= hi {
+                matched = true;
+            }
+        } else if lo == ch {
+            matched = true;
+        }
+    }
+    BracketMatch::Unclosed
 }
 
 #[cfg(test)]
@@ -631,6 +720,122 @@ index 3333333..4444444 100644
  keep
 -old_b
 +new_b
+"
+        );
+    }
+
+    #[test]
+    fn strips_header_timestamps_like_filterdiff_clean() {
+        let raw = b"\
+--- a/foo.txt\t2024-01-02 03:04:05.000000000 +0000
++++ b/foo.txt\t2024-01-02 03:04:06.000000000 +0000
+@@ -1 +1 @@
+-old
++new
+";
+        let patch = FetchPatch {
+            relative: None,
+            strip_len: 0,
+            extra_prefix: None,
+            excludes: Vec::new(),
+            includes: Vec::new(),
+        };
+        let normalized = patch.normalize(raw).unwrap();
+        assert_eq!(
+            String::from_utf8(normalized).unwrap(),
+            "\
+--- a/foo.txt
++++ b/foo.txt
+@@ -1 +1 @@
+-old
++new
+"
+        );
+    }
+
+    #[test]
+    fn glob_match_supports_brackets_and_escapes() {
+        // Basic character classes and ranges
+        assert!(glob_match(b"src/[ab].rs", b"src/a.rs"));
+        assert!(glob_match(b"src/[ab].rs", b"src/b.rs"));
+        assert!(!glob_match(b"src/[ab].rs", b"src/c.rs"));
+        assert!(glob_match(b"file[0-9].txt", b"file7.txt"));
+        assert!(!glob_match(b"file[0-9].txt", b"filea.txt"));
+
+        // Negated classes (`!` and `^`)
+        assert!(glob_match(b"src/[!0-9].rs", b"src/a.rs"));
+        assert!(!glob_match(b"src/[!0-9].rs", b"src/5.rs"));
+        assert!(glob_match(b"src/[^a-z].rs", b"src/5.rs"));
+        assert!(!glob_match(b"src/[^a-z].rs", b"src/m.rs"));
+
+        // Literal `]` as first char and literal `-` at edges
+        assert!(glob_match(b"[]a]", b"]"));
+        assert!(glob_match(b"[]a]", b"a"));
+        assert!(!glob_match(b"[]a]", b"b"));
+        assert!(glob_match(b"[!]]", b"x"));
+        assert!(!glob_match(b"[!]]", b"]"));
+        assert!(glob_match(b"[a-]", b"-"));
+        assert!(glob_match(b"[-a]", b"-"));
+
+        // Backslash escapes outside and inside brackets
+        assert!(glob_match(b"foo\\*bar", b"foo*bar"));
+        assert!(!glob_match(b"foo\\*bar", b"fooXbar"));
+        assert!(glob_match(b"foo\\?bar", b"foo?bar"));
+        assert!(!glob_match(b"foo\\?bar", b"fooXbar"));
+        assert!(glob_match(b"[a\\-z]", b"-"));
+        assert!(!glob_match(b"[a\\-z]", b"m"));
+        assert!(glob_match(b"[\\]]", b"]"));
+        assert!(!glob_match(b"trailing\\", b"trailing\\"));
+
+        // Unclosed brackets fall back to literal `[`
+        assert!(glob_match(b"[abc", b"[abc"));
+        assert!(!glob_match(b"[abc", b"a"));
+
+        // Interaction with `*` backtracking
+        assert!(glob_match(b"*[a-z].rs", b"dir/123/foo.rs"));
+        assert!(!glob_match(b"*[a-z].rs", b"dir/123/9.rs"));
+    }
+
+    #[test]
+    fn filters_includes_and_excludes_with_bracket_globs() {
+        let raw = b"\
+--- a/file1.rs
++++ b/file1.rs
+@@ -1 +1 @@
+-a
++b
+--- a/file2.rs
++++ b/file2.rs
+@@ -1 +1 @@
+-c
++d
+--- a/filea.rs
++++ b/filea.rs
+@@ -1 +1 @@
+-e
++f
+";
+        let patch = FetchPatch {
+            relative: None,
+            strip_len: 0,
+            extra_prefix: None,
+            excludes: Vec::new(),
+            includes: vec!["file[12].rs".into()],
+        };
+        let filtered = patch.normalize(raw).unwrap();
+        assert_eq!(
+            String::from_utf8(filtered).unwrap(),
+            "\
+--- a/file1.rs
++++ b/file1.rs
+@@ -1 +1 @@
+-a
++b
+--- a/file2.rs
++++ b/file2.rs
+@@ -1 +1 @@
+-c
++d
 "
         );
     }
