@@ -36,6 +36,10 @@ pub use snapshot::SourceSnapshot;
 
 impl<'a> LargeSource<'a> {
     /// Maximum uncompressed NAR size. Bound the transfer before buffering it.
+    #[cfg(target_pointer_width = "64")]
+    pub const MAX_NAR: usize = 1 << 30;
+    /// Maximum uncompressed NAR size. Bound the transfer before buffering it.
+    #[cfg(not(target_pointer_width = "64"))]
     pub const MAX_NAR: usize = 512 << 20;
 
     /// Require a caller-trusted SHA-256 SRI of the entire canonical archive.

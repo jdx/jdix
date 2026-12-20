@@ -58,7 +58,8 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// a bare `nixpkgs` are unsupported: jdix never fetches the global registry.
 /// A reused lock entry is never fetched, whatever its type.
 ///
-/// Each archive is limited to 512 MiB of NAR and 400,000 entries, and a
+/// Each archive is limited to `LargeSource::MAX_NAR` (1 GiB on 64-bit, 512 MiB
+/// on 32-bit) of NAR and 400,000 entries, and a
 /// resolution to 4 GiB and 2,000,000 entries in total. Any transport,
 /// unpacking or hash failure stops the resolution; nothing is written.
 #[derive(Debug, Clone)]

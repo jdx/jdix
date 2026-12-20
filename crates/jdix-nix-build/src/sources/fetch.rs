@@ -9,7 +9,7 @@ use std::io::{self, Read};
 
 // Room for several nixpkgs-sized inputs next to ordinary ones (matching
 // LockedFetchPolicy::default). Each archive is further limited by
-// LargeSource: 512 MiB and 400,000 entries.
+// LargeSource: 1 GiB on 64-bit (512 MiB on 32-bit) and 400,000 entries.
 #[cfg(target_pointer_width = "64")]
 const MAX_NAR_BYTES: usize = 4 << 30;
 #[cfg(not(target_pointer_width = "64"))]
@@ -123,7 +123,8 @@ impl FetchedSources {
     /// nixpkgs store paths. Unsupported input types fail before transfer. The first
     /// transport, unpacking or hash failure stops the whole set.
     ///
-    /// Each archive is limited to 512 MiB of NAR bytes and 400,000 entries,
+    /// Each archive is limited to `LargeSource::MAX_NAR` (1 GiB on 64-bit,
+    /// 512 MiB on 32-bit) of NAR bytes and 400,000 entries,
     /// which fits nixpkgs, and each transfer to its NAR limit plus a quarter
     /// and 1 MiB for archive overhead. Across all labels the limits are
     /// 4 GiB of NAR bytes (1 GiB on 32-bit targets) and 2,000,000 entries. [super::FlakeSources::verify]
@@ -465,8 +466,8 @@ impl FetchedSources {
     }
 }
 
-// Cap each input to the store's per-archive bounds (512 MiB NAR, 400,000
-// entries) while dividing the remaining aggregate budget across labels
+// Cap each input to the store's per-archive bounds (LargeSource::MAX_NAR,
+// 400,000 entries) while dividing the remaining aggregate budget across labels
 // sharing the same download.
 fn input_limits(nar_bytes: usize, entries: usize, copies: usize) -> TarballLimits {
     let per_archive = TarballLimits::default();

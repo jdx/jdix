@@ -62,6 +62,10 @@ fn excluded_subtrees_are_never_opened() {
 
 #[test]
 fn refuses_oversized_sparse_file_before_reading() {
+    #[cfg(target_pointer_width = "64")]
+    const {
+        assert!(LargeSource::MAX_NAR == 1 << 30);
+    }
     let dir = tempfile::tempdir().unwrap();
     File::create(dir.path().join("large"))
         .unwrap()
