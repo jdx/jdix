@@ -1,7 +1,18 @@
 //! `jdix store gc`: collection is jdix-flake's, the output upstream's.
-use super::args::StoreGc;
+use super::args::{StoreForgetReceipt, StoreGc};
 use super::{Context, Error, Result, dirs, store};
 use jdix_ui::progress::Status;
+
+pub fn forget_receipt(ctx: &Context, cmd: StoreForgetReceipt) -> Result<()> {
+    let root = dirs::root_from(ctx.config.root.as_deref())?;
+    let removed = jdix_flake::realise::forget_receipt(&root, &cmd.selection)?;
+    if removed {
+        println!("forgot receipt for {}", cmd.selection);
+    } else {
+        println!("no receipt recorded for {}", cmd.selection);
+    }
+    Ok(())
+}
 
 pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
     let max = match &cmd.max {

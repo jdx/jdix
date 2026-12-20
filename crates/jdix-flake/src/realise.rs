@@ -367,6 +367,30 @@ impl Runtime {
         Self::publish_path(&self.metadata, value)
     }
 
+    /// Remove this identity's record, returning whether one existed.
+    pub fn remove(&self) -> Result<bool> {
+        Self::remove_path(&self.metadata)
+    }
+
+    /// Remove another identity's record under the same lock, returning whether
+    /// one existed.
+    pub fn remove_for(&self, identity: &str) -> Result<bool> {
+        Self::remove_path(&self.record(identity))
+    }
+
+    fn remove_path(path: &Path) -> Result<bool> {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    File::open(parent)?.sync_all()?;
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     fn publish_path(path: &Path, value: &impl Serialize) -> Result<()> {
         // Never keep a record that reading would refuse.
         let bytes = serde_json::to_vec(value)?;
@@ -381,6 +405,53 @@ impl Runtime {
         File::open(parent)?.sync_all()?;
         Ok(())
     }
+}
+
+/// Format a fail-closed replay error that names `selection`, notes the receipt
+/// was left unchanged, and points to `store forget-receipt`.
+pub(crate) fn receipt_replay_error(selection: &str, err: impl std::fmt::Display) -> Error {
+    Error::msg(format!(
+        "recorded signed receipt for '{selection}' failed to replay: {err}; \
+         the receipt was left unchanged. Run `store forget-receipt {selection}` to discard it."
+    ))
+}
+
+fn receipt_identity(selection: &str) -> Result<String> {
+    if let Some(rest) = selection.strip_prefix("devshell:") {
+        if !rest.is_empty() {
+            return Ok(selection.to_owned());
+        }
+    } else if let Some(rest) = selection.strip_prefix("output:") {
+        if !rest.is_empty() {
+            return Ok(selection.to_owned());
+        }
+    } else if let Some(rest) = selection.strip_prefix("/nix/store/")
+        && !rest.is_empty()
+    {
+        return if selection.ends_with(".drv") {
+            Ok(format!("devshell:{selection}"))
+        } else {
+            Ok(format!("output:{selection}"))
+        };
+    }
+    Err(Error::msg(format!(
+        "invalid receipt selection '{selection}': expected 'devshell:<drv>', 'output:<path>', or a /nix/store/ path"
+    )))
+}
+
+/// Discard the recorded signed receipt for `selection` under `<root>/runtime/`,
+/// leaving all other receipts untouched.
+///
+/// Accepts `devshell:<drv>`, `output:<path>`, or a `/nix/store/` path (`.drv`
+/// selects `devshell:<drv>`, anything else selects `output:<path>`).
+/// Returns `true` if a receipt was removed, `false` if none was recorded.
+pub fn forget_receipt(root: &Path, selection: &str) -> Result<bool> {
+    let identity = receipt_identity(selection)?;
+    if !root.join("runtime").is_dir() {
+        return Ok(false);
+    }
+    let runtime = Runtime::open(root, &identity)?;
+    runtime.remove()
 }
 
 /// A fresh private prefix `<root>/<id>/r`, removed unless kept.
@@ -1248,5 +1319,116 @@ mod tests {
             matching_access_token(&tokens, "https://github.com/other/repo"),
             None
         );
+    }
+
+    #[test]
+    fn receipt_replay_error_names_selection_and_recovery_command() {
+        let drv = "/nix/store/00000000000000000000000000000000-shell.drv";
+        let err = receipt_replay_error(drv, "signature mismatch").to_string();
+        assert!(err.contains(drv), "missing selection: {err}");
+        assert!(
+            err.contains("left unchanged"),
+            "missing unchanged notice: {err}"
+        );
+        assert!(
+            err.contains(&format!("forget-receipt {drv}")),
+            "missing recovery hint: {err}"
+        );
+        assert!(
+            err.contains("signature mismatch"),
+            "missing inner error: {err}"
+        );
+    }
+
+    #[test]
+    fn forget_receipt_removes_only_targeted_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let drv = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-shell.drv";
+        let out_a = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-a";
+        let out_b = "/nix/store/cccccccccccccccccccccccccccccccc-pkg-b";
+
+        // Absent runtime directory returns false without creating it.
+        assert!(!forget_receipt(&root, drv).unwrap());
+        assert!(!root.join("runtime").exists());
+
+        // Invalid selections are rejected.
+        for bad in [
+            "",
+            "devshell:",
+            "output:",
+            "not-a-store-path",
+            "/nix/store/",
+        ] {
+            assert!(forget_receipt(&root, bad).is_err(), "accepted {bad:?}");
+        }
+
+        // Publish three distinct receipts under runtime/.
+        {
+            let runtime = Runtime::open(&root, &format!("devshell:{drv}")).unwrap();
+            runtime.publish(&"shell-receipt").unwrap();
+            runtime
+                .publish_for(&format!("output:{out_a}"), &"pkg-a-receipt")
+                .unwrap();
+            runtime
+                .publish_for(&format!("output:{out_b}"), &"pkg-b-receipt")
+                .unwrap();
+        }
+
+        // Replay failure leaves the receipt in place.
+        let err = receipt_replay_error(drv, "corrupt narinfo");
+        assert!(err.to_string().contains("left unchanged"));
+        {
+            let runtime = Runtime::open(&root, &format!("devshell:{drv}")).unwrap();
+            assert_eq!(
+                runtime.read::<String>().unwrap().as_deref(),
+                Some("shell-receipt")
+            );
+        }
+
+        // Forget devshell receipt by raw .drv store path; others remain.
+        assert!(forget_receipt(&root, drv).unwrap());
+        assert!(!forget_receipt(&root, drv).unwrap());
+        {
+            let runtime = Runtime::open(&root, &format!("devshell:{drv}")).unwrap();
+            assert_eq!(runtime.read::<String>().unwrap(), None);
+            assert_eq!(
+                runtime
+                    .read_for::<String>(&format!("output:{out_a}"))
+                    .unwrap()
+                    .as_deref(),
+                Some("pkg-a-receipt")
+            );
+            assert_eq!(
+                runtime
+                    .read_for::<String>(&format!("output:{out_b}"))
+                    .unwrap()
+                    .as_deref(),
+                Some("pkg-b-receipt")
+            );
+        }
+
+        // Forget output receipt by explicit `output:` identity; pkg-b remains.
+        assert!(forget_receipt(&root, &format!("output:{out_a}")).unwrap());
+        {
+            let runtime = Runtime::open(&root, &format!("output:{out_a}")).unwrap();
+            assert_eq!(runtime.read::<String>().unwrap(), None);
+            assert_eq!(
+                runtime
+                    .read_for::<String>(&format!("output:{out_b}"))
+                    .unwrap()
+                    .as_deref(),
+                Some("pkg-b-receipt")
+            );
+        }
+
+        // Forget output receipt by raw store path.
+        assert!(forget_receipt(&root, out_b).unwrap());
+        {
+            let runtime = Runtime::open(&root, &format!("output:{out_b}")).unwrap();
+            assert_eq!(runtime.read::<String>().unwrap(), None);
+        }
     }
 }

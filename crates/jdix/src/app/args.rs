@@ -478,6 +478,14 @@ pub struct Store {
 #[derive(Subcommands)]
 pub enum StoreCommand {
     Gc(StoreGc),
+    ForgetReceipt(StoreForgetReceipt),
+}
+
+/// Discard a recorded signed receipt so the next run re-verifies afresh
+#[derive(Args)]
+pub struct StoreForgetReceipt {
+    /// Receipt selection (store path, `devshell:<drv>`, or `output:<path>`)
+    pub selection: String,
 }
 
 /// Remove unreachable store objects
@@ -670,5 +678,20 @@ mod tests {
         let split = split(&words(&["build", "-o", "--offline", "."])).unwrap();
         assert!(!split.globals.offline);
         assert_eq!(split.words, words(&["build", "-o", "--offline", "."]));
+    }
+
+    #[test]
+    fn store_forget_receipt_parses_selection() {
+        let sel = "/nix/store/00000000000000000000000000000000-shell.drv";
+        let Command::Store(store) = super::super::parse(&words(&["store", "forget-receipt", sel]))
+            .unwrap()
+            .command
+        else {
+            panic!("expected store");
+        };
+        let StoreCommand::ForgetReceipt(cmd) = store.command else {
+            panic!("expected forget-receipt");
+        };
+        assert_eq!(cmd.selection, sel);
     }
 }

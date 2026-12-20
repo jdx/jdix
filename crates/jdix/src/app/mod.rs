@@ -382,6 +382,7 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         },
         Command::Store(store) => match store.command {
             StoreCommand::Gc(cmd) => gc::gc(&ctx, cmd),
+            StoreCommand::ForgetReceipt(cmd) => gc::forget_receipt(&ctx, cmd),
         },
         Command::Profile(profile) => match profile.command {
             ProfileCommand::WipeHistory(cmd) => profile::wipe_history(&ctx, cmd),
