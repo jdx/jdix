@@ -929,3 +929,89 @@ fn a_low_descriptor_limit_degrades_to_resident_inputs() {
         assert_eq!(fetched.nar(&format!("n{i}")).unwrap().unwrap(), *nar);
     }
 }
+
+// Before starting a download under a low descriptor limit, retained cache
+// hits are released into memory so the transport has free descriptors.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn download_releases_retained_cache_files_when_headroom_is_low() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const CHILD: &str = "MISE_PKG_TEST_DOWNLOAD_NOFILE_CHILD";
+    const NAME: &str =
+        "sources::fetch::tests::download_releases_retained_cache_files_when_headroom_is_low";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let cache = FileCache(tempfile::tempdir().unwrap());
+    let mut nodes = serde_json::Map::new();
+    let mut inputs = serde_json::Map::new();
+    let mut cached_nars = Vec::new();
+    for i in 0..4 {
+        let flake = format!("{{ outputs = _: {{ n = {i}; }}; }}\n");
+        let tarball = github_tarball(flake.as_bytes());
+        let nar = jdix_store::source::nar_from_unpinned_tarball(&tarball, Default::default())
+            .unwrap()
+            .0
+            .archive
+            .nar()
+            .unwrap()
+            .into_owned();
+        super::SourceCache::store(&cache, &sri(&nar), &nar).unwrap();
+        nodes.insert(format!("c{i}"), github(&sri(&nar), json!({})));
+        inputs.insert(format!("c{i}"), json!(format!("c{i}")));
+        cached_nars.push(nar);
+    }
+    let miss_tarball = github_tarball(b"{ outputs = _: { miss = true; }; }\n");
+    let miss_nar = jdix_store::source::nar_from_unpinned_tarball(&miss_tarball, Default::default())
+        .unwrap()
+        .0
+        .archive
+        .nar()
+        .unwrap()
+        .into_owned();
+    let miss_url = "https://zzz.example.com/miss.tar.gz";
+    nodes.insert(
+        "miss".into(),
+        json!({"flake": false, "locked": {"type": "tarball", "url": miss_url, "narHash": sri(&miss_nar)}}),
+    );
+    inputs.insert("miss".into(), json!("miss"));
+    nodes.insert("root".into(), json!({"inputs": inputs}));
+    let lock = json!({"version": 7, "root": "root", "nodes": nodes}).to_string();
+    // Room for the 4 retained cache files plus a single descriptor margin,
+    // well below TRANSPORT_HEADROOM.
+    let open = std::fs::read_dir("/dev/fd").unwrap().count() as u64;
+    let maximum = getrlimit(Resource::Nofile).maximum;
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(open + 5),
+            maximum,
+        },
+    )
+    .unwrap();
+    let mut called = false;
+    let fetched = FetchedSources::fetch_inner(&lock, digest(&lock), &cache, false, 64, |req| {
+        assert_eq!(req.url, miss_url);
+        called = true;
+        // Verify the transport can open descriptors (all 4 retained files
+        // were released to make room).
+        let _fds: Vec<_> = (0..4)
+            .map(|_| std::fs::File::open("/dev/null").unwrap())
+            .collect();
+        Ok(io::Cursor::new(miss_tarball.clone()))
+    })
+    .unwrap();
+    assert!(called);
+    assert_eq!(fetched.downloads(), 1);
+    assert!(fetched.nars.iter().all(PinnedArchive::is_resident));
+    for (i, nar) in cached_nars.iter().enumerate() {
+        assert_eq!(fetched.nar(&format!("c{i}")).unwrap().unwrap(), *nar);
+    }
+    assert_eq!(fetched.nar("miss").unwrap().unwrap(), miss_nar);
+}
