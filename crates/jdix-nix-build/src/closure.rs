@@ -474,7 +474,7 @@ impl ClosurePlan {
                     }
                 }
                 let proxy = public_go_proxy.filter(|policy| policy.permits_derivation(drv));
-                let mirrors = fetch_input(base(drv), &json, declared, &input_outputs, proxy)
+                let download = fetch_input(base(drv), &json, declared, &input_outputs, proxy)
                     .map_err(|e| match e {
                         Unsupported(reason) => {
                             Unsupported(format!("{drv} is not in the binary cache: {reason}"))
@@ -482,7 +482,28 @@ impl ClosurePlan {
                         e => e,
                     })?
                     .map_err(|reason| format!("{drv} is not in the binary cache: {reason}"));
-                fixed.insert(drv, mirrors);
+                if let Ok(download) = &download
+                    && let Some((
+                        Input::Output {
+                            drv: src_drv,
+                            output: src_out,
+                        },
+                        _,
+                    )) = download.cargo_vendor_src()
+                {
+                    for (input_drv, names) in &derivations.edges[drv].drvs {
+                        if base(input_drv) == src_drv
+                            && let Some(out_name) = names.iter().find(|n| n.as_str() == src_out)
+                        {
+                            wanted
+                                .entry(input_drv.as_str())
+                                .or_default()
+                                .insert(out_name.as_str());
+                            break;
+                        }
+                    }
+                }
+                fixed.insert(drv, download);
                 local.push(drv);
                 continue;
             }
@@ -512,6 +533,14 @@ impl ClosurePlan {
             Some(_) => &[],
             None => &derivations.edges[root].srcs,
         };
+        let fixed_cargo_srcs: Vec<&str> = fixed
+            .values()
+            .filter_map(|res| res.as_ref().ok())
+            .filter_map(|download| match download.cargo_vendor_src() {
+                Some((Input::Source(src), _)) => Some(src.as_str()),
+                _ => None,
+            })
+            .collect();
         let SourceDerivations {
             drvs: needed_drvs,
             extra_sources,
@@ -523,11 +552,12 @@ impl ClosurePlan {
                 .filter(|&&drv| !fixed.contains_key(drv))
                 .flat_map(|&drv| &derivations.edges[drv].srcs)
                 .chain(shell_srcs)
-                .map(String::as_str),
+                .map(String::as_str)
+                .chain(fixed_cargo_srcs.iter().copied()),
         )?;
-        // Only uncached, non-fixed builds and development shells stage their
-        // source edges. Count a shared Git path once, even if several builders
-        // or the shell need it.
+        // Only uncached, non-fixed builds, development shells, and
+        // cargo-vendor-staging fixed outputs stage their source edges. Count a
+        // shared Git path once, even if several builders or the shell need it.
         if let Some(trees) = git {
             let paths: BTreeSet<String> = local
                 .iter()
@@ -535,6 +565,7 @@ impl ClosurePlan {
                 .flat_map(|&drv| &derivations.edges[drv].srcs)
                 .chain(shell_srcs)
                 .map(|src| format!("{STORE}{src}"))
+                .chain(fixed_cargo_srcs.iter().map(|src| format!("{STORE}{src}")))
                 .chain(extra_sources.iter().map(|(_, path)| path.clone()))
                 .filter(|path| {
                     !supplied.contains_key(path.as_str()) && !closure.derivations.contains_key(path)
@@ -745,7 +776,41 @@ impl ClosurePlan {
         let sources = sources.as_ref();
         for &drv in &local {
             document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
-            if fixed.contains_key(drv) {
+            if let Some(res) = fixed.get(drv) {
+                if preferred.contains(base(drv))
+                    && let Ok(download) = res
+                    && let Some((src_input, _)) = download.cargo_vendor_src()
+                {
+                    match src_input {
+                        Input::Source(src) => {
+                            let path = format!("{STORE}{src}");
+                            if !closure.derivations.contains_key(&path)
+                                && !supplied.contains_key(path.as_str())
+                            {
+                                cache.source(
+                                    &path,
+                                    drv,
+                                    sources,
+                                    &mut required_sources,
+                                    &mut cached_sources,
+                                )?;
+                            }
+                            bindings.insert(Input::Source(src.clone()), path);
+                        }
+                        Input::Output {
+                            drv: src_drv,
+                            output: src_out,
+                        } => {
+                            let full_src_drv = format!("{STORE}{src_drv}");
+                            if !building.contains(full_src_drv.as_str()) {
+                                bindings.insert(
+                                    src_input.clone(),
+                                    derivations.output(&full_src_drv, src_out)?.to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let edges = &derivations.edges[drv];
