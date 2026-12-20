@@ -141,7 +141,7 @@ fn parse_header(bytes: &[u8]) -> io::Result<Header> {
     let version = endian.read_u32(&bytes[4..8]);
     let major = version >> 16;
     let minor = version & 0xffff;
-    if major != 1 || minor != 0 {
+    if !matches!((major, minor), (1, 0 | 1)) {
         return Err(unsupported(format!(
             "OpenJDK jimage version {major}.{minor}"
         )));

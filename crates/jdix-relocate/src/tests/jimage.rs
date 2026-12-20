@@ -185,6 +185,34 @@ fn relocates_store_reference_in_be_jimage_preserving_index_and_length() {
 }
 
 #[test]
+fn relocates_store_reference_in_v1_1_jimage() {
+    let (object, paths) = fixture_paths();
+    let prop = format!("tool={}/bin/tool\n", object.store_path);
+    let (mut bytes, index_end) = build_jimage(
+        Endian::Little,
+        &[ResourceSpec {
+            bytes: prop.as_bytes(),
+            compressed: 0,
+            extra_attr: Some((8, 1)), // PREVIEW_FLAGS
+        }],
+        b"\0demo.mod\0",
+        b"",
+    );
+    Endian::Little.write_u32(&mut bytes[4..8], (1 << 16) | 1); // version 1.1
+    let original_index = bytes[..index_end].to_vec();
+    let mut report = Report::default();
+
+    let sign = binary::rewrite(&mut bytes, &paths, &mut report).unwrap();
+    assert!(!sign);
+    assert_eq!(report.jimage_files_changed, 1);
+    assert_eq!(&bytes[..index_end], original_index.as_slice());
+
+    let relocated = paths.by_source[&object.store_path].to_str().unwrap();
+    let expected = format!("tool={relocated}/bin/tool\n");
+    assert_eq!(&bytes[index_end..], expected.as_bytes());
+}
+
+#[test]
 fn leaves_jimage_without_store_reference_unchanged() {
     let (_, paths) = fixture_paths();
     let (original, _) = build_jimage(
@@ -297,20 +325,22 @@ fn rejects_malformed_or_unsupported_jimage_header_and_locations() {
     let (object, paths) = fixture_paths();
     let prop = format!("tool={}/bin/tool\n", object.store_path);
 
-    // Unsupported version (2.0).
-    let (mut bad_ver, _) = build_jimage(
-        Endian::Little,
-        &[ResourceSpec {
-            bytes: prop.as_bytes(),
-            compressed: 0,
-            extra_attr: None,
-        }],
-        b"\0",
-        b"",
-    );
-    Endian::Little.write_u32(&mut bad_ver[4..8], 2 << 16);
-    let err = binary::rewrite(&mut bad_ver, &paths, &mut Report::default()).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Unsupported);
+    // Unsupported versions (1.2 and 2.0).
+    for bad_version in [(1 << 16) | 2, 2 << 16] {
+        let (mut bad_ver, _) = build_jimage(
+            Endian::Little,
+            &[ResourceSpec {
+                bytes: prop.as_bytes(),
+                compressed: 0,
+                extra_attr: None,
+            }],
+            b"\0",
+            b"",
+        );
+        Endian::Little.write_u32(&mut bad_ver[4..8], bad_version);
+        let err = binary::rewrite(&mut bad_ver, &paths, &mut Report::default()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+    }
 
     // Non-zero flags.
     let (mut bad_flags, _) = build_jimage(
