@@ -122,7 +122,7 @@ jdix eval [<ref> | -f <file> | --expr <nix>] [--json] [--raw] [--apply <fn>] [--
 | `jdix store teardown [--dry-run] [--yes]` | Delete the user-owned `/nix/store` and reverse setup cleanly |
 | `jdix store gc [--dry-run]` | Reclaim unreferenced store objects while protecting live roots and leases |
 | `jdix store info [ref...] [-S] [-h] [--json]` | Inspect store paths, NAR hashes, references, and closure sizes |
-| `jdix trust [path] [--show \| --allow <grant> \| --revoke <grant> \| --untrust]` | Inspect, grant, or revoke persistent per-project trust grants (`project`, `hook`, `nix-config`, `go-proxy`, `env:<VAR>`) |
+| `jdix trust [path] [--show [kind] \| --allow <grant> \| --revoke <grant> \| --untrust]` | Inspect, grant, or revoke persistent per-project trust grants (`project`, `hook`, `nix-config`, `go-proxy`, `env:<VAR>`) |
 | `jdix doctor` | Check sandbox (`bwrap`/Seatbelt), store health, prefix length, caches, and `nix` symlink status |
 | `jdix shim install \| remove` | Install or remove the opt-in `nix` symlink pointing at `jdix` |
 | `jdix nix <args...>` | Run any command in strict Nix 2.36.x compatibility mode without creating a symlink |

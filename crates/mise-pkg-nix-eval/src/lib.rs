@@ -202,9 +202,14 @@ mod archive;
 pub use archive::ArchiveProfile;
 mod bundle;
 mod eval;
+#[cfg(feature = "verified-sources")]
+mod expression;
+#[cfg(feature = "verified-sources")]
+pub use expression::Expression;
 pub mod locked_inputs;
 mod parse;
 mod plan;
+mod print;
 #[cfg(feature = "verified-sources")]
 pub mod verified;
 
@@ -212,6 +217,7 @@ pub use locked_inputs::FlakeInput;
 pub use plan::{
     PackagePlan, plan_locked_package, plan_locked_package_bundle, plan_locked_package_graph,
 };
+pub use print::{Output, Printed, RenderError};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -248,6 +254,8 @@ pub enum Error {
     Duplicate(String),
     Undefined(String),
     Missing(String),
+    /// None of these attribute paths exists, in the order they were tried.
+    MissingAttribute(Vec<String>),
     Unexpected(String),
     Type(&'static str),
     Index(i64),
@@ -318,6 +326,16 @@ impl fmt::Display for Error {
             Self::Duplicate(name) => write!(f, "duplicate binding {name:?}"),
             Self::Undefined(name) => write!(f, "undefined variable {name:?}"),
             Self::Missing(name) => write!(f, "missing attribute {name:?}"),
+            Self::MissingAttribute(paths) => {
+                f.write_str("does not provide attribute ")?;
+                for (i, path) in paths.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(if i + 1 == paths.len() { " or " } else { ", " })?;
+                    }
+                    write!(f, "'{path}'")?;
+                }
+                Ok(())
+            }
             Self::Unexpected(name) => write!(f, "unexpected argument {name:?}"),
             Self::Type(expected) => write!(f, "expected {expected}"),
             Self::Index(n) => write!(f, "list index {n} out of bounds"),
@@ -400,7 +418,8 @@ pub fn evaluate(source: &str) -> Result<Value> {
 #[non_exhaustive]
 pub enum CompatibilityTarget {
     /// Report Nix 2.36.0 and `builtins.langVersion` 6.
-    /// `builtins.getEnv` returns an empty string, and
+    /// `builtins.getEnv` returns an empty string, unless the caller of a
+    /// printing entry point supplies variables as `--impure` would, and
     /// `builtins.currentTime` and `builtins.currentSystem` are absent.
     /// No host environment, clock or platform information is read.
     Nix2_36,

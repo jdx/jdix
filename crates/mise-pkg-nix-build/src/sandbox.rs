@@ -86,6 +86,9 @@ pub enum SandboxHint {
     /// up, the nesting depth is reached, or a parent sandbox
     /// (`bwrap --disable-userns`) allows no more.
     UserNamespacesDisabled,
+    /// A seccomp filter refuses `sethostname`, so builds cannot get the
+    /// host name `localhost` that Nix gives them.
+    Hostname,
     Unknown,
 }
 
@@ -125,6 +128,14 @@ impl fmt::Display for SandboxHint {
                  administrator can raise a sysctl; for a parent sandbox, run outside \
                  it or start it without --disable-userns. No container setting \
                  changes that"
+            }
+            Self::Hostname => {
+                "Install from a binary cache instead of building. A seccomp filter \
+                 here refuses sethostname, which Bubblewrap needs to give builds the \
+                 host name localhost that Nix gives them. Builds run only with that \
+                 host name, so outputs match Nix's; the container's seccomp profile \
+                 must allow sethostname (the container's own UTS namespace keeps it \
+                 from renaming the host)"
             }
             Self::Unknown => return Ok(()),
         };

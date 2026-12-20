@@ -77,11 +77,11 @@ pub(super) struct Limits {
     pub entries: usize,
 }
 
-enum Node {
+pub(super) enum Node {
     Directory(Oid),
     // Nix exposes a submodule as an empty directory when it does not fetch
-    // submodules.
-    Submodule,
+    // submodules. The ID is the gitlink's commit.
+    Submodule(Oid),
     Regular(Oid, bool),
     Symlink(Oid),
 }
@@ -163,7 +163,7 @@ impl<'a> Writer<'a> {
                 let target = self.object(id, Kind::Blob)?;
                 self.strings(&[b"(", b"type", b"symlink", b"target", target, b")"])
             }
-            Node::Submodule => self.strings(&[b"(", b"type", b"directory", b")"]),
+            Node::Submodule(_) => self.strings(&[b"(", b"type", b"directory", b")"]),
             Node::Directory(id) => {
                 if depth > MAX_DEPTH {
                     return Err(invalid("git tree is too deep"));
@@ -191,7 +191,7 @@ impl<'a> Writer<'a> {
 }
 
 // Parse "<octal mode> <name>\0<20-byte id>" entries.
-fn entries(mut data: &[u8], max: usize) -> io::Result<Vec<(&[u8], Node)>> {
+pub(super) fn entries(mut data: &[u8], max: usize) -> io::Result<Vec<(&[u8], Node)>> {
     let bad = || invalid("invalid git tree");
     let mut out = Vec::new();
     while !data.is_empty() {
@@ -220,7 +220,7 @@ fn entries(mut data: &[u8], max: usize) -> io::Result<Vec<(&[u8], Node)>> {
         let node = match mode & 0o170000 {
             0o040000 => Node::Directory(*id),
             _ if mode & 0o111 != 0 => Node::Regular(*id, true),
-            0o160000 => Node::Submodule,
+            0o160000 => Node::Submodule(*id),
             0o120000 => Node::Symlink(*id),
             _ => Node::Regular(*id, false),
         };

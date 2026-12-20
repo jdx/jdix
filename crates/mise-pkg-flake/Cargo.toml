@@ -1,0 +1,25 @@
+[package]
+name = "mise-pkg-flake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Flake orchestration for mise-pkg: open, fetch, resolve, realise and dev shells"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+base64 = "0.23"
+gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision"] }
+hex = "0.4"
+mise-pkg-http = { version = "=0.0.3", path = "../mise-pkg-http" }
+mise-pkg-nix-build = { version = "=0.0.3", path = "../mise-pkg-nix-build" }
+mise-pkg-nix-eval = { version = "=0.0.3", path = "../mise-pkg-nix-eval", features = ["verified-sources"] }
+mise-pkg-relocate = { version = "=0.0.3", path = "../mise-pkg-relocate" }
+mise-pkg-store = { version = "=0.0.3", path = "../mise-pkg-store" }
+rustix = { version = "1", features = ["fs", "process"] }
+serde.workspace = true
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[lints]
+workspace = true
