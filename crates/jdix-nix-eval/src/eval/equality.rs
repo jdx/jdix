@@ -62,9 +62,22 @@ impl<'a> Eval<'a> {
             (Head::Float(a), Head::Float(b)) => Ok(a < b),
             (Head::Int(a), Head::Float(b)) => Ok((a as f64) < b),
             (Head::Float(a), Head::Int(b)) => Ok(a < b as f64),
-            (Head::String(a), Head::String(b)) => {
-                self.charge(a.len().min(b.len()))?;
-                Ok(a < b)
+            (
+                a @ (Head::String(_) | Head::ByteString(..)),
+                b @ (Head::String(_) | Head::ByteString(..)),
+            ) => {
+                let left = match &a {
+                    Head::String(s) => s.as_bytes(),
+                    Head::ByteString(b, _) => b,
+                    _ => unreachable!("matched above"),
+                };
+                let right = match &b {
+                    Head::String(s) => s.as_bytes(),
+                    Head::ByteString(b, _) => b,
+                    _ => unreachable!("matched above"),
+                };
+                self.charge(left.len().min(right.len()))?;
+                Ok(left < right)
             }
             (Head::List(a), Head::List(b)) => {
                 // Equal prefixes need not themselves be orderable. Only
@@ -94,9 +107,22 @@ impl<'a> Eval<'a> {
             // Nix promotes only mixed operands. Above 2^53 this relation
             // need not be transitive, so it must stay separate from Rust Eq.
             (Head::Float(f), Head::Int(i)) | (Head::Int(i), Head::Float(f)) => Ok(f == i as f64),
-            (Head::String(a), Head::String(b)) => {
-                self.charge(a.len().min(b.len()))?;
-                Ok(a == b)
+            (
+                a @ (Head::String(_) | Head::ByteString(..)),
+                b @ (Head::String(_) | Head::ByteString(..)),
+            ) => {
+                let left = match &a {
+                    Head::String(s) => s.as_bytes(),
+                    Head::ByteString(b, _) => b,
+                    _ => unreachable!("matched above"),
+                };
+                let right = match &b {
+                    Head::String(s) => s.as_bytes(),
+                    Head::ByteString(b, _) => b,
+                    _ => unreachable!("matched above"),
+                };
+                self.charge(left.len().min(right.len()))?;
+                Ok(left == right)
             }
             (Head::List(a), Head::List(b)) => {
                 if a.len() != b.len() {
@@ -172,7 +198,8 @@ impl<'a> Eval<'a> {
                 }
                 Ok(left == right)
             }
-            (Head::Path(_), Head::String(_)) | (Head::String(_), Head::Path(_)) => Ok(false),
+            (Head::Path(_), Head::String(_) | Head::ByteString(..))
+            | (Head::String(_) | Head::ByteString(..), Head::Path(_)) => Ok(false),
             #[cfg(feature = "verified-sources")]
             (Head::Path(_), _) | (_, Head::Path(_)) if self.archive_mode() => Ok(false),
             (Head::Path(_) | Head::Raw(..) | Head::RawPath(..), _)
@@ -226,13 +253,15 @@ impl<'a> Eval<'a> {
     pub(super) fn identifier_order<'s>(
         &mut self,
         fields: &'s Fields<'a>,
-    ) -> Result<Vec<(&'s str, Id)>> {
+    ) -> Result<Vec<(&'s [u8], Id)>> {
         let mut sorted = Vec::new();
         for (name, id) in fields.iter() {
             self.charge(64 + name.len())?;
-            sorted.push((name.as_ref(), *id));
+            sorted.push((name.as_bytes(), *id));
         }
-        sorted.sort_by_cached_key(|(name, _)| self.order.rank(name));
+        sorted.sort_by_cached_key(|(name, _)| {
+            std::str::from_utf8(name).map_or(usize::MAX, |s| self.order.rank(s))
+        });
         Ok(sorted)
     }
 

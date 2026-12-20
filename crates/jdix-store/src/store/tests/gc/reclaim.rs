@@ -776,5 +776,20 @@ fn an_unlisted_store_entry_of_another_type_fails_closed() -> io::Result<()> {
     let error = registry.plan(&inventory(&entries), 1, 0).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     assert!(registry.observe(&inventory(&entries), 1, 0).is_err());
+
+    // A local build output whose root is an absolute `/nix/store/<dep>` link
+    // is kept and retains the dependency it targets.
+    fs::remove_file(store.join("11111111111111111111111111111111-link"))?;
+    symlink(
+        format!("{ROOT}/bin"),
+        store.join("11111111111111111111111111111111-link"),
+    )?;
+    assert_eq!(
+        registry
+            .reclaim(&library.client, 1, 0, 10, || Ok(vec![]))?
+            .objects,
+        0
+    );
+    assert!(store.join(NAME).exists());
     Ok(())
 }

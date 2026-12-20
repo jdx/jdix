@@ -39,7 +39,10 @@ impl<'a> Eval<'a> {
             .ok_or_else(|| Error::Missing("url".into()))?;
         for (name, _) in args.iter() {
             self.charge(64 + name.len())?;
-            if PARAMETERS.binary_search(&name.as_ref()).is_err() {
+            if name
+                .as_str()
+                .is_none_or(|key| PARAMETERS.binary_search(&key).is_err())
+            {
                 return Err(Error::Unexpected(name.to_string()));
             }
         }

@@ -167,7 +167,9 @@ impl<'a> Eval<'a> {
                     let mut output = StringBuffer::default();
                     for part in parts {
                         match self.evaluate(part, env, depth + 1)? {
-                            value @ (Head::String(_) | Head::ContextString(..)) => {
+                            value @ (Head::String(_)
+                            | Head::ContextString(..)
+                            | Head::ByteString(..)) => {
                                 self.append_string(&mut output, value)?;
                             }
                             Head::FlakeSelf(_) => {

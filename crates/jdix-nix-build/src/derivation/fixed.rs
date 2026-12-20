@@ -33,9 +33,29 @@ const MAX_FILE: u64 = 1 << 30;
 pub(crate) const MAX_MIRRORS: u64 = 1 << 20;
 
 type Transport<'a> = Box<dyn FnMut(&str) -> io::Result<Box<dyn Read + 'a>> + 'a>;
+type RequestTransport<'a> =
+    Box<dyn FnMut(&crate::Request<'_>) -> io::Result<Box<dyn Read + 'a>> + 'a>;
 
 fn boxed<'a, R: Read + 'a>(mut fetch: impl FnMut(&str) -> io::Result<R> + 'a) -> Transport<'a> {
     Box::new(move |key| fetch(key).map(|r| Box::new(r) as Box<dyn Read + 'a>))
+}
+
+enum Upstream<'a> {
+    Get(Transport<'a>),
+    Send(RequestTransport<'a>),
+}
+
+impl<'a> Upstream<'a> {
+    fn get(&mut self, url: &str) -> io::Result<Box<dyn Read + 'a>> {
+        match self {
+            Self::Get(fetch) => fetch(url),
+            Self::Send(send) => send(&crate::Request {
+                url,
+                headers: &[],
+                body: None,
+            }),
+        }
+    }
 }
 
 /// Network access for fixed-output derivations. The library never opens a
@@ -46,7 +66,7 @@ fn boxed<'a, R: Read + 'a>(mut fetch: impl FnMut(&str) -> io::Result<R> + 'a) ->
 /// `upstream`, and the result is checked against the pinned hash before it
 /// becomes a [LocalObject].
 pub struct Fetcher<'a> {
-    upstream: Transport<'a>,
+    upstream: Upstream<'a>,
     cache: Option<(&'a Client, Transport<'a>)>,
     public_go_proxy: Option<&'a PublicGoProxy>,
 }
@@ -57,7 +77,22 @@ impl<'a> Fetcher<'a> {
     /// timeouts, send no credentials and restrict redirects.
     pub fn new<R: Read + 'a>(upstream: impl FnMut(&str) -> io::Result<R> + 'a) -> Self {
         Self {
-            upstream: boxed(upstream),
+            upstream: Upstream::Get(boxed(upstream)),
+            cache: None,
+            public_go_proxy: None,
+        }
+    }
+
+    /// Like [Self::new] with a transport that can also send the headers and
+    /// POST bodies of [crate::Request], as [crate::FetchedSources::fetch_with]
+    /// requires and `fetchgit` fixed-output derivations need.
+    pub fn with_requests<R: Read + 'a>(
+        mut send: impl FnMut(&crate::Request<'_>) -> io::Result<R> + 'a,
+    ) -> Self {
+        Self {
+            upstream: Upstream::Send(Box::new(move |request| {
+                send(request).map(|r| Box::new(r) as Box<dyn Read + 'a>)
+            })),
             cache: None,
             public_go_proxy: None,
         }
@@ -127,12 +162,19 @@ impl Hash {
     }
 }
 
+struct GitCheckout {
+    rev: String,
+    fetch_submodules: bool,
+}
+
 /// What the fetcher's builder would do with the download.
 enum Kind {
     /// The download is the output, a regular file.
     File { executable: bool },
     /// fetchzip: unpack a tarball and strip its lone top-level directory.
     Unpack,
+    /// fetchgit: fetch one commit or tag over smart HTTP v2.
+    Git(GitCheckout),
     /// Reconstruct a module's content-pinned NAR from its Go proxy ZIP.
     GoModule(GoModule),
 }
@@ -147,9 +189,11 @@ struct Recipe {
     fallback: bool,
 }
 
-/// A bound source that expands `mirror://` URLs.
+/// A bound source or input-derivation output that expands `mirror://` URLs.
 #[derive(Clone)]
 struct MirrorList {
+    /// The declared input (`Input::Source` or `Input::Output`).
+    input: Input,
     /// Its store base name.
     name: String,
     format: ListFormat,
@@ -218,9 +262,10 @@ pub(crate) fn fetch_input(
     drv: &str,
     json: &str,
     declared: &str,
+    input_outputs: &BTreeMap<Input, String>,
     public_go_proxy: Option<&PublicGoProxy>,
 ) -> Result<Result<Download, String>, BuildError> {
-    let fixed = planned_fixed(drv, json, declared)?;
+    let fixed = planned_fixed(drv, json, declared, input_outputs)?;
     Ok(match fixed.recipe {
         Ok(recipe) if recipe.authorized(public_go_proxy) => Ok(Download {
             drv: drv.to_owned(),
@@ -239,12 +284,17 @@ pub(crate) fn supplied_nar_hash(
     json: &str,
     declared: &str,
 ) -> Result<FixedHash, BuildError> {
-    planned_fixed(drv, json, declared)?.recursive_pin()
+    planned_fixed(drv, json, declared, &BTreeMap::new())?.recursive_pin()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn planned_fixed(drv: &str, json: &str, declared: &str) -> Result<Fixed, BuildError> {
-    let fixed = Fixed::parse(drv, json).map_err(|e| match e {
+fn planned_fixed(
+    drv: &str,
+    json: &str,
+    declared: &str,
+    input_outputs: &BTreeMap<Input, String>,
+) -> Result<Fixed, BuildError> {
+    let fixed = Fixed::parse(drv, json, input_outputs).map_err(|e| match e {
         BuildError::Json(source) => BuildError::DerivationJson {
             drv: drv.to_owned(),
             source,
@@ -269,9 +319,13 @@ pub(crate) struct Download {
 }
 
 impl Download {
-    /// Base name of the mirrors list its `mirror://` URLs need, if any.
-    pub(crate) fn mirrors(&self) -> Option<&str> {
-        self.recipe.mirrors.as_ref().map(|list| list.name.as_str())
+    /// Declared input and base name of the mirrors list its `mirror://` URLs
+    /// need, if any.
+    pub(crate) fn mirrors(&self) -> Option<(&Input, &str)> {
+        self.recipe
+            .mirrors
+            .as_ref()
+            .map(|list| (&list.input, list.name.as_str()))
     }
 
     /// Whether it has a URL the transport may be asked for, once `mirror://`
@@ -376,7 +430,11 @@ fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
 }
 
 impl Fixed {
-    pub(super) fn parse(drv: &str, text: &str) -> Result<Self, BuildError> {
+    pub(super) fn parse(
+        drv: &str,
+        text: &str,
+        input_outputs: &BTreeMap<Input, String>,
+    ) -> Result<Self, BuildError> {
         check_name(drv)?;
         let json: Json = serde_json::from_str(text)?;
         if !drv.ends_with(".drv") || json.version != 4 {
@@ -430,7 +488,15 @@ impl Fixed {
             e => e,
         })?;
         let recipe = match &json.structured_attrs {
-            Some(Attrs(attrs)) => recipe(attrs, method, hash, &inputs),
+            Some(Attrs(attrs)) => {
+                if attrs.contains_key("urls") {
+                    recipe(attrs, method, hash, &inputs, input_outputs)
+                } else if is_fetchgit_builder(&json, attrs, &inputs) {
+                    fetchgit_recipe(&json, attrs, method, hash)
+                } else {
+                    Err("unsupported fetcher without fetchurl's urls".into())
+                }
+            }
             None => {
                 let module = (method == Method::Nar)
                     .then(|| go_proxy::recipe(&json, &inputs))
@@ -439,7 +505,7 @@ impl Fixed {
                 module
                     .or_else(|| zig_mirrors(&json, method, hash, &inputs))
                     .or_else(|| pypi_download(&json, method, &inputs))
-                    .or_else(|| unstructured_fetchurl(&json, method, hash, &inputs))
+                    .or_else(|| unstructured_fetchurl(&json, method, hash, &inputs, input_outputs))
                     .unwrap_or_else(|| {
                         Err("unsupported fetcher without structured fetchurl attributes".into())
                     })
@@ -458,10 +524,16 @@ impl Fixed {
     /// The input this realization reads, if any.
     pub(super) fn mirrors(&self) -> Option<Input> {
         let recipe = self.recipe.as_ref().ok()?;
+        recipe.mirrors.as_ref().map(|list| list.input.clone())
+    }
+
+    /// The input and expected store base name of the mirrors list, if any.
+    pub(super) fn mirrors_binding(&self) -> Option<(&Input, &str)> {
+        let recipe = self.recipe.as_ref().ok()?;
         recipe
             .mirrors
             .as_ref()
-            .map(|list| Input::Source(list.name.clone()))
+            .map(|list| (&list.input, list.name.as_str()))
     }
 
     /// Whether another ready recipe for the same output should be used
@@ -483,9 +555,11 @@ impl Fixed {
         let list = match &recipe.mirrors {
             None => None,
             Some(list) => {
+                let expected = format!("{STORE}{}", list.name);
                 let object = inputs
                     .bindings
-                    .get(&Input::Source(list.name.clone()))
+                    .get(&list.input)
+                    .filter(|path| path.as_str() == expected)
                     .and_then(|path| inputs.objects.iter().find(|o| &o.store_path == path));
                 match object.map(|object| read_list(&object.path)) {
                     Some(Ok(text)) => Some(text),
@@ -617,12 +691,19 @@ impl Fixed {
             Some(list) => mirror_list(pool, list)?,
             None => BTreeMap::new(),
         };
-        let urls = recipe.urls(&self.drv, &mirrors)?;
+        let mut urls = recipe.urls(&self.drv, &mirrors)?;
+        if let Kind::Git(git) = &recipe.kind {
+            let url = urls
+                .next()
+                .ok_or_else(|| self.failed("no HTTPS URL to download"))?;
+            let object = self.download_git(&url, git, directory, &mut fetcher.upstream)?;
+            return Ok((object, FixedSource::Download));
+        }
         let mut failure = None;
         for url in urls {
             // A transport failure tries the next URL, as fetchurl does. Once
             // a response is accepted, any failure is final.
-            match (fetcher.upstream)(&url) {
+            match fetcher.upstream.get(&url) {
                 Ok(body) => {
                     let object = self.download(body, &recipe.kind, directory)?;
                     return Ok((object, FixedSource::Download));
@@ -701,10 +782,12 @@ impl Fixed {
                 return Err(self.failed("cached output has references"));
             }
             // jdix-store keeps a file object below its directory.
-            let file = item.path.join("file");
             let mut candidates = vec![item.path.clone()];
-            if file.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                candidates.insert(0, file);
+            if !item.path.symlink_metadata()?.is_symlink() {
+                let file = item.path.join("file");
+                if file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    candidates.insert(0, file);
+                }
             }
             for path in candidates {
                 if nix32(&nar_digest::<Sha256>(&path)?.into()) != item.object.nar_hash {
@@ -811,6 +894,7 @@ impl Fixed {
                 self.verify(&path)
                     .map_err(|_| BuildError::Output(path.clone()))?;
             }
+            Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::GoModule(module) => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
@@ -839,6 +923,52 @@ impl Fixed {
                 }
             }
         }
+        Ok(LocalObject {
+            store_path: self.store_path(),
+            nar_hash: nix32(&nar_digest::<Sha256>(&path)?.into()),
+            path,
+            references: BTreeSet::new(),
+        })
+    }
+
+    fn download_git(
+        &self,
+        url: &str,
+        git: &GitCheckout,
+        directory: &Path,
+        upstream: &mut Upstream<'_>,
+    ) -> Result<LocalObject, BuildError> {
+        let Upstream::Send(send) = upstream else {
+            return Err(Unsupported(format!(
+                "fixed-output derivation {}: git fetch outputs require Fetcher::with_requests",
+                self.drv
+            )));
+        };
+        let Hash::Sha256(_) = self.hash else {
+            unreachable!("recipe requires SHA-256 for fetchgit outputs")
+        };
+        let limits = TarballLimits {
+            nar_bytes: LargeSource::MAX_NAR,
+            ..TarballLimits::default()
+        };
+        let sri = self.hash.sri();
+        let archive = crate::sources::fetch_git_fixed(
+            &mut |request| send(request),
+            url,
+            &git.rev,
+            git.fetch_submodules,
+            &sri,
+            limits,
+            &self.drv,
+        )?;
+        let path = directory.join(&self.out);
+        let tree = archive
+            .index()
+            .map_err(|err| self.failed(&err.to_string()))?;
+        materialize(&tree, &path)?;
+        // Check what landed on disk, not only the archive.
+        self.verify(&path)
+            .map_err(|_| BuildError::Output(path.clone()))?;
         Ok(LocalObject {
             store_path: self.store_path(),
             nar_hash: nix32(&nar_digest::<Sha256>(&path)?.into()),
@@ -1089,6 +1219,7 @@ fn recipe(
     method: Method,
     hash: Hash,
     inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
 ) -> Result<Recipe, String> {
     let flag = |key: &str| match attrs.get(key) {
         None | Some(Value::Null) => Ok(false),
@@ -1100,7 +1231,7 @@ fn recipe(
         Some(Value::String(value)) => Ok(value.as_str()),
         Some(_) => Err(format!("{key} is not a string")),
     };
-    let urls = attrs
+    let mut urls = attrs
         .get("urls")
         .and_then(Value::as_array)
         .ok_or("unsupported fetcher without fetchurl's urls")?
@@ -1164,14 +1295,36 @@ fn recipe(
     };
     let mirrors = if urls.iter().any(|url| url.starts_with("mirror://")) {
         let list = string("mirrorsListFile")?;
-        let name = list
-            .strip_prefix(STORE)
-            .filter(|name| inputs.contains(&Input::Source((*name).to_owned())))
-            .ok_or("mirror:// URLs need mirrorsListFile among the sources")?;
-        Some(MirrorList {
-            name: name.to_owned(),
-            format: ListFormat::Nixpkgs,
-        })
+        if list.is_empty() {
+            urls.retain(|url| !url.starts_with("mirror://"));
+            if !urls.iter().any(|url| downloadable(url)) {
+                return Err("mirror:// URLs need mirrorsListFile".into());
+            }
+            None
+        } else {
+            let name = list
+                .strip_prefix(STORE)
+                .filter(|name| check_name(name).is_ok())
+                .ok_or("mirror:// URLs need mirrorsListFile among the inputs")?;
+            let source = Input::Source(name.to_owned());
+            let input = if inputs.contains(&source) {
+                source
+            } else {
+                inputs
+                    .iter()
+                    .find(|input| {
+                        matches!(input, Input::Output { .. })
+                            && input_outputs.get(*input).map(String::as_str) == Some(name)
+                    })
+                    .cloned()
+                    .ok_or("mirror:// URLs need mirrorsListFile among the inputs")?
+            };
+            Some(MirrorList {
+                input,
+                name: name.to_owned(),
+                format: ListFormat::Nixpkgs,
+            })
+        }
     } else {
         None
     };
@@ -1179,6 +1332,179 @@ fn recipe(
         urls,
         mirrors,
         kind,
+        fallback: false,
+    })
+}
+
+/// Reviewed `pkgs/build-support/fetchgit/builder.sh` scripts of nixpkgs, by
+/// their store base names, which fix their contents.
+const FETCHGIT_BUILDERS: &[&str] = &[
+    "h445hjgw9yqxc3yib4pd8flhpr22adjb-builder.sh",
+    "r4whwz1dpqr6v5m9mg47p5vxy1569c6r-builder.sh",
+    "hp6761c4asihqvwzsskbnp6p31dfk28n-builder.sh",
+    "063pigdvqdf6fmbiw3mvv8mra2vjawz5-builder.sh",
+    "xxg9kd7aff05wp4dhxm786g1v21c8vpa-builder.sh",
+    "04f92ky9rhwgfx8wq7n5844sgl71qg4h-builder.sh",
+    "40n52vx5n5xhscid88l8gzp6nhvpwg4z-builder.sh",
+    "g9q326ika8akabxzml778da630a9vd2a-builder.sh",
+    "qkmrvp7kijcp8ky6isxkmxxbbsljhxmg-builder.sh",
+    "v7wqh83pzn39kjx6pdfixwyqlbmsqid3-builder.sh",
+];
+
+fn is_fetchgit_builder(json: &Json, attrs: &Map<String, Value>, inputs: &BTreeSet<Input>) -> bool {
+    let script = stdenv_script(json, "-builder.sh", inputs).or_else(|| {
+        let [flag, script] = json.args.as_slice() else {
+            return None;
+        };
+        let script = script.strip_prefix(STORE)?;
+        let shell = json
+            .builder
+            .strip_prefix(STORE)?
+            .strip_suffix("/bin/bash")?;
+        (flag == "-e"
+            && script.ends_with("-builder.sh")
+            && [script, shell].into_iter().all(|n| check_name(n).is_ok())
+            && inputs.contains(&Input::Source(script.to_owned())))
+        .then_some(script)
+    });
+    let Some(script) = script else {
+        return false;
+    };
+    if !FETCHGIT_BUILDERS.contains(&script) {
+        return false;
+    }
+    attrs
+        .get("fetcher")
+        .and_then(Value::as_str)
+        .and_then(|fetcher| fetcher.strip_prefix(STORE))
+        .is_some_and(|name| {
+            name.ends_with("-nix-prefetch-git")
+                && check_name(name).is_ok()
+                && inputs.contains(&Input::Source(name.to_owned()))
+        })
+}
+
+/// Recognize nixpkgs' structured `fetchgit` derivations. Anything that would
+/// alter the tree or depend on unpinned repository state fails closed.
+fn fetchgit_recipe(
+    json: &Json,
+    attrs: &Map<String, Value>,
+    method: Method,
+    hash: Hash,
+) -> Result<Recipe, String> {
+    let flag = |key: &str| match attrs.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("{key} is not a boolean")),
+    };
+    let string = |key: &str| match attrs.get(key) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(value)) => Ok(value.as_str()),
+        Some(_) => Err(format!("{key} is not a string")),
+    };
+    if method != Method::Nar {
+        return Err("fetchgit requires a recursive output".into());
+    }
+    if !matches!(hash, Hash::Sha256(_)) {
+        return Err("fetchgit with a non-SHA-256 hash is unsupported".into());
+    }
+    let declared = match string("outputHashMode")? {
+        "" => method,
+        "flat" => Method::Flat,
+        "recursive" | "nar" => Method::Nar,
+        other => return Err(format!("outputHashMode {other} is unsupported")),
+    };
+    if declared != method {
+        return Err("outputHashMode disagrees with the output".into());
+    }
+    let url = attrs
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .ok_or("url must be a nonempty string")?;
+    if !downloadable(url) {
+        return Err("no HTTPS URL to download".into());
+    }
+    let rev = attrs
+        .get("rev")
+        .and_then(Value::as_str)
+        .ok_or("rev must be a nonempty string")?;
+    crate::sources::check_fetchgit_rev(rev)?;
+    if flag("leaveDotGit")? || !string("NIX_PREFETCH_GIT_LEAVE_DOT_GIT")?.is_empty() {
+        return Err("leaveDotGit is unsupported".into());
+    }
+    if flag("deepClone")? || !string("NIX_PREFETCH_GIT_DEEP_CLONE")?.is_empty() {
+        return Err("deepClone is unsupported".into());
+    }
+    if flag("fetchLFS")? {
+        return Err("fetchLFS is unsupported".into());
+    }
+    if flag("fetchTags")? {
+        return Err("fetchTags is unsupported".into());
+    }
+    if flag("nonConeMode")? {
+        return Err("nonConeMode is unsupported".into());
+    }
+    let fetch_submodules = flag("fetchSubmodules")?;
+    match attrs.get("sparseCheckout") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) if items.is_empty() => {}
+        Some(Value::String(text)) if text.is_empty() => {}
+        Some(Value::Array(_) | Value::String(_)) => {
+            return Err("sparseCheckout is unsupported".into());
+        }
+        Some(_) => return Err("sparseCheckout must be a list or string".into()),
+    }
+    if !string("sparseCheckoutText")?.is_empty() {
+        return Err("sparseCheckout is unsupported".into());
+    }
+    if !string("rootDir")?.is_empty() {
+        return Err("rootDir is unsupported".into());
+    }
+    if !string("branchName")?.is_empty() || !string("NIX_PREFETCH_GIT_BRANCH_NAME")?.is_empty() {
+        return Err("branchName is unsupported".into());
+    }
+    if !string("preFetch")?.is_empty() {
+        return Err("preFetch is unsupported".into());
+    }
+    if !string("postFetch")?.is_empty() {
+        return Err("postFetch is unsupported".into());
+    }
+    if !string("postCheckout")?.is_empty() || !string("NIX_PREFETCH_GIT_CHECKOUT_HOOK")?.is_empty()
+    {
+        return Err("postCheckout is unsupported".into());
+    }
+    if !string("netrcPhase")?.is_empty() || !string("postHook")?.is_empty() {
+        return Err("netrcPhase is unsupported".into());
+    }
+    if !string("gitConfigFile")?.is_empty() {
+        return Err("gitConfigFile is unsupported".into());
+    }
+    match attrs.get("env") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(env)) => {
+            for (key, value) in env {
+                match (key.as_str(), value) {
+                    ("NIX_PREFETCH_GIT_CHECKOUT_HOOK", Value::String(hook)) if hook.is_empty() => {}
+                    ("NIX_PREFETCH_GIT_CHECKOUT_HOOK", Value::String(_)) => {
+                        return Err("postCheckout is unsupported".into());
+                    }
+                    _ => return Err("custom fetchgit env is unsupported".into()),
+                }
+            }
+        }
+        Some(_) => return Err("env is not an attribute set".into()),
+    }
+    if json.env.len() != 1 {
+        return Err("custom fetchgit env is unsupported".into());
+    }
+    Ok(Recipe {
+        urls: vec![url.to_owned()],
+        mirrors: None,
+        kind: Kind::Git(GitCheckout {
+            rev: rev.to_owned(),
+            fetch_submodules,
+        }),
         fallback: false,
     })
 }
@@ -1218,6 +1544,7 @@ fn unstructured_fetchurl(
     method: Method,
     hash: Hash,
     inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
 ) -> Option<Result<Recipe, String>> {
     stdenv_script(json, "-builder.sh", inputs)?;
     let env = &json.env;
@@ -1257,7 +1584,7 @@ fn unstructured_fetchurl(
                 attrs.insert(key.into(), Value::from(value.as_str()));
             }
         }
-        recipe(&attrs, method, hash, inputs)
+        recipe(&attrs, method, hash, inputs, input_outputs)
     })())
 }
 
@@ -1309,6 +1636,7 @@ fn zig_mirrors(
         Ok(Recipe {
             urls: vec![format!("mirror://{LINES_SITE}/{filename}{query}")],
             mirrors: Some(MirrorList {
+                input: Input::Source(name.to_owned()),
                 name: name.to_owned(),
                 format: ListFormat::Lines,
             }),
