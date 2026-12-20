@@ -532,7 +532,7 @@ pub fn relocate_scratch(
 pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::Result<Report> {
     let physical = store_directory(store)?;
     let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
-    let paths = paths::Paths::store(store, &closure)?;
+    let paths = paths::Paths::store_at(store, &physical, &closure)?;
     tree::check_private(&physical)?;
     let mut sources = Vec::with_capacity(objects.len());
     for (source, tree) in objects {
