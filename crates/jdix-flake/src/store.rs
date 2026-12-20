@@ -15,6 +15,62 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const AUTO_GC_STAMP: &str = "gc.last";
+
+/// Default minimum seconds between routine automatic GC checks (24 hours).
+pub const DEFAULT_AUTO_GC_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// Default minimum seconds an unrooted prefix is kept since last use before
+/// routine automatic GC removes it (7 days).
+pub const DEFAULT_AUTO_GC_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
+/// Default maximum prefixes removed in one routine automatic GC pass.
+pub const DEFAULT_AUTO_GC_MAX_DELETIONS: usize = 64;
+
+/// Policy for opportunistic automatic garbage collection of unrooted prefixes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoGcPolicy {
+    /// Enable automatic GC. When `false`, [auto_gc] is a no-op.
+    pub enabled: bool,
+    /// Minimum seconds between routine scheduled checks.
+    pub interval_secs: u64,
+    /// Minimum seconds an unrooted prefix is kept since last use before routine
+    /// collection removes it.
+    pub grace_secs: u64,
+    /// When free bytes on the store filesystem drop below this threshold,
+    /// collect oldest unrooted prefixes immediately (even inside the grace
+    /// window) until free space reaches `max_free` or no garbage remains.
+    /// Mirrors Nix's `min-free` setting (`0` disables the threshold).
+    pub min_free: u64,
+    /// Target free bytes for a low-space collection triggered by `min_free`.
+    /// Mirrors Nix's `max-free` setting. When `0` or `<= min_free`, frees
+    /// until available space reaches `min_free`.
+    pub max_free: u64,
+    /// Maximum prefixes to remove in a single routine pass so opportunistic
+    /// collection stays bounded (ignored during `min_free` pressure).
+    pub max_deletions: usize,
+}
+
+impl Default for AutoGcPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: DEFAULT_AUTO_GC_INTERVAL_SECS,
+            grace_secs: DEFAULT_AUTO_GC_GRACE_SECS,
+            min_free: 0,
+            max_free: 0,
+            max_deletions: DEFAULT_AUTO_GC_MAX_DELETIONS,
+        }
+    }
+}
+
+/// Summary of one [auto_gc] pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutoGcReport {
+    pub deleted: usize,
+    pub freed_bytes: u64,
+    pub triggered_by_low_space: bool,
+}
 
 /// Shared locks on the prefixes this process uses, held until it exits.
 /// `store gc` deletes only a prefix it can lock exclusively.
@@ -180,6 +236,16 @@ pub fn logical_for(root: &Path, text: &str) -> Option<String> {
     })
 }
 
+/// Update the last-used timestamp on a prefix's marker so routine automatic GC
+/// keeps recently reused unrooted prefixes warm. Errors are ignored so a
+/// read-only or missing marker never disrupts reuse.
+pub(crate) fn touch_prefix(dir: &Path) {
+    let path = dir.join(MARKER);
+    if let Ok(file) = File::options().write(true).open(&path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
 /// Find a realised output by its logical path.
 pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
     for (dir, marker) in prefixes(root)? {
@@ -189,6 +255,7 @@ pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
             && hold(&dir).is_ok()
             && marker.path.symlink_metadata().is_ok()
         {
+            touch_prefix(&dir);
             return Ok(Some(Realised { path: marker.path }));
         }
     }
@@ -257,6 +324,7 @@ pub fn forget_stale_roots(root: &Path) -> Result<()> {
             _ => {}
         }
     }
+    record_last_gc(root, unix_now());
     Ok(())
 }
 
@@ -350,6 +418,169 @@ pub fn delete(garbage: &Garbage) -> Result<Option<u64>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Some(0)),
         Err(err) => Err(err.into()),
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn last_gc(root: &Path) -> Option<u64> {
+    let meta = fs::metadata(root.join(AUTO_GC_STAMP)).ok()?;
+    meta.modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn record_last_gc(root: &Path, now: u64) {
+    let path = root.join(AUTO_GC_STAMP);
+    if let Ok(file) = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+    {
+        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(now));
+    }
+}
+
+fn prefix_last_used(dir: &Path) -> u64 {
+    fs::metadata(dir.join(MARKER))
+        .or_else(|_| fs::metadata(dir))
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn available_bytes(root: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(root).ok()?;
+    let block = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    Some(stat.f_bavail.saturating_mul(block))
+}
+
+/// Opportunistically reclaim unrooted, unlocked prefixes according to `policy`.
+///
+/// The hot path checks only `<root>/gc.last` (and `statvfs` when `min_free > 0`).
+/// If another process holds the store lock, this skips immediately without
+/// blocking. Live roots and prefixes held by running processes are never
+/// deleted.
+pub fn auto_gc(root: &Path, policy: &AutoGcPolicy) -> Result<AutoGcReport> {
+    auto_gc_at(root, policy, unix_now(), None)
+}
+
+fn auto_gc_at(
+    root: &Path,
+    policy: &AutoGcPolicy,
+    now: u64,
+    available_override: Option<u64>,
+) -> Result<AutoGcReport> {
+    if !policy.enabled {
+        return Ok(AutoGcReport::default());
+    }
+    let low_space_target = if policy.min_free > 0 {
+        available_override
+            .or_else(|| available_bytes(root))
+            .filter(|&avail| avail < policy.min_free)
+            .map(|avail| policy.max_free.max(policy.min_free).saturating_sub(avail))
+    } else {
+        None
+    };
+    if low_space_target.is_none()
+        && let Some(last) = last_gc(root)
+        && now.saturating_sub(last) < policy.interval_secs
+    {
+        return Ok(AutoGcReport::default());
+    }
+
+    // Never block a user command waiting for another store writer or collector.
+    let _store = match store_lock(root, FlockOperation::NonBlockingLockExclusive) {
+        Ok(lock) => lock,
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            return Ok(AutoGcReport::default());
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    // Re-check the throttle timestamp under the lock in case a concurrent
+    // process just completed a pass.
+    if low_space_target.is_none()
+        && let Some(last) = last_gc(root)
+        && now.saturating_sub(last) < policy.interval_secs
+    {
+        return Ok(AutoGcReport::default());
+    }
+
+    let roots = roots(root)?;
+    let mut candidates: Vec<(u64, PathBuf, File)> = Vec::new();
+    for (dir, _marker) in prefixes(root)? {
+        if roots.live.contains(&dir) {
+            continue;
+        }
+        let lock = match File::open(&dir) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => continue,
+            Err(err) => return Err(io::Error::from(err).into()),
+        }
+        let last_used = prefix_last_used(&dir);
+        candidates.push((last_used, dir, lock));
+    }
+    // Evict oldest-used prefixes first (LRU).
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut report = AutoGcReport {
+        deleted: 0,
+        freed_bytes: 0,
+        triggered_by_low_space: low_space_target.is_some(),
+    };
+    for (last_used, dir, _lock) in candidates {
+        if let Some(bytes_needed) = low_space_target {
+            if report.freed_bytes >= bytes_needed {
+                break;
+            }
+        } else {
+            if report.deleted >= policy.max_deletions {
+                break;
+            }
+            if now.saturating_sub(last_used) < policy.grace_secs {
+                break;
+            }
+        }
+        let size = tree_size(&dir);
+        match realise::remove_tree(&dir) {
+            Ok(()) => {
+                report.deleted += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(size);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    for record in roots.stale {
+        match fs::remove_file(&record) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+    }
+    record_last_gc(root, now);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -452,5 +683,168 @@ mod tests {
         assert!(forgot.is_err());
         assert_eq!(records(&root), 1);
         assert!(garbage(&root).unwrap().is_empty());
+    }
+
+    fn make_prefix(
+        root: &Path,
+        id: &str,
+        logical: &str,
+        payload: &[u8],
+        mtime_secs: u64,
+    ) -> PathBuf {
+        let dir = root.join(id);
+        let out = dir.join("r/out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("data"), payload).unwrap();
+        let marker = dir.join(MARKER);
+        let mut file = File::create(&marker).unwrap();
+        serde_json::to_writer(
+            &mut file,
+            &Marker {
+                logical: logical.to_owned(),
+                path: out,
+            },
+        )
+        .unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime_secs))
+            .unwrap();
+        dir
+    }
+
+    #[test]
+    fn auto_gc_respects_grace_interval_roots_and_active_locks() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let policy = AutoGcPolicy {
+            enabled: true,
+            interval_secs: 3600,
+            grace_secs: 86_400,
+            min_free: 0,
+            max_free: 0,
+            max_deletions: 64,
+        };
+
+        // Old unrooted prefix -> eligible.
+        let old = make_prefix(&root, "aa", "/nix/store/old", b"1234", now - 90_000);
+        // Fresh unrooted prefix -> kept inside grace window.
+        let fresh = make_prefix(&root, "bb", "/nix/store/fresh", b"5678", now - 60);
+        // Old rooted prefix -> kept by live root.
+        let rooted = make_prefix(&root, "cc", "/nix/store/rooted", b"9012", now - 90_000);
+        let work = tempfile::tempdir().unwrap();
+        link_root(&root, &work.path().join("result"), &rooted.join("r/out")).unwrap();
+        // Old actively locked prefix -> kept while held by a process.
+        let active = make_prefix(&root, "dd", "/nix/store/active", b"3456", now - 90_000);
+        let active_lock = File::open(&active).unwrap();
+        rustix::fs::flock(&active_lock, FlockOperation::LockShared).unwrap();
+
+        let report = auto_gc_at(&root, &policy, now, None).unwrap();
+        assert_eq!(report.deleted, 1);
+        assert!(!report.triggered_by_low_space);
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        assert!(rooted.exists());
+        assert!(active.exists());
+
+        // Within the interval, a second call is throttled even if another old
+        // prefix appears.
+        let another_old = make_prefix(&root, "ee", "/nix/store/old2", b"abcd", now - 90_000);
+        let throttled = auto_gc_at(&root, &policy, now + 100, None).unwrap();
+        assert_eq!(throttled.deleted, 0);
+        assert!(another_old.exists());
+
+        // Once the interval elapses, it collects the newly old prefix.
+        let later = auto_gc_at(&root, &policy, now + 3601, None).unwrap();
+        assert_eq!(later.deleted, 1);
+        assert!(!another_old.exists());
+
+        drop(active_lock);
+    }
+
+    #[test]
+    fn auto_gc_disabled_is_a_noop() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let old = make_prefix(&root, "aa", "/nix/store/old", b"1234", now - 999_999);
+        let policy = AutoGcPolicy {
+            enabled: false,
+            ..AutoGcPolicy::default()
+        };
+        let report = auto_gc_at(&root, &policy, now, Some(0)).unwrap();
+        assert_eq!(report, AutoGcReport::default());
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn auto_gc_skips_when_store_lock_is_busy() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let old = make_prefix(&root, "aa", "/nix/store/old", b"1234", now - 999_999);
+        let busy = store_lock(&root, FlockOperation::LockShared).unwrap();
+        let report = auto_gc_at(&root, &AutoGcPolicy::default(), now, None).unwrap();
+        assert_eq!(report, AutoGcReport::default());
+        assert!(old.exists());
+        drop(busy);
+    }
+
+    #[test]
+    fn auto_gc_min_free_evicts_oldest_first_until_max_free() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let payload = vec![b'x'; 2048];
+        // All three are inside the 7-day grace period, but low free space
+        // evicts oldest-first until max_free - avail is reclaimed.
+        let oldest = make_prefix(&root, "aa", "/nix/store/1", &payload, now - 300);
+        let middle = make_prefix(&root, "bb", "/nix/store/2", &payload, now - 200);
+        let newest = make_prefix(&root, "cc", "/nix/store/3", &payload, now - 100);
+        let policy = AutoGcPolicy {
+            enabled: true,
+            interval_secs: 86_400,
+            grace_secs: 7 * 86_400,
+            min_free: 10_000,
+            max_free: 13_000,
+            max_deletions: 1, // ignored under low-space pressure
+        };
+        // Available is 9_500 (< 10_000), so bytes_needed = 13_000 - 9_500 = 3_500.
+        // Deleting `oldest` (~2 KiB + marker) is < 3_500, so `middle` is also
+        // deleted, leaving `newest` intact.
+        let report = auto_gc_at(&root, &policy, now, Some(9_500)).unwrap();
+        assert!(report.triggered_by_low_space);
+        assert_eq!(report.deleted, 2);
+        assert!(report.freed_bytes >= 3_500);
+        assert!(!oldest.exists());
+        assert!(!middle.exists());
+        assert!(newest.exists());
+    }
+
+    #[test]
+    fn auto_gc_respects_max_deletions_in_routine_pass() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let p1 = make_prefix(&root, "aa", "/nix/store/1", b"1", now - 300);
+        let p2 = make_prefix(&root, "bb", "/nix/store/2", b"2", now - 200);
+        let p3 = make_prefix(&root, "cc", "/nix/store/3", b"3", now - 100);
+        let policy = AutoGcPolicy {
+            enabled: true,
+            interval_secs: 10,
+            grace_secs: 50,
+            min_free: 0,
+            max_free: 0,
+            max_deletions: 2,
+        };
+        let report = auto_gc_at(&root, &policy, now, None).unwrap();
+        assert_eq!(report.deleted, 2);
+        assert!(!p1.exists());
+        assert!(!p2.exists());
+        assert!(p3.exists());
+    }
+
+    #[test]
+    fn touch_prefix_refreshes_last_used_time() {
+        let (_dir, root) = private_root();
+        let old_time = 1_600_000_000u64;
+        let dir = make_prefix(&root, "aa", "/nix/store/1", b"1", old_time);
+        assert_eq!(prefix_last_used(&dir), old_time);
+        touch_prefix(&dir);
+        assert!(prefix_last_used(&dir) > old_time);
     }
 }

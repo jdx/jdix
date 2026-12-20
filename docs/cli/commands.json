@@ -2754,6 +2754,41 @@
   },
   "config": {
     "props": {
+      "auto-gc": {
+        "aliases": [
+          "auto_gc"
+        ],
+        "default": true,
+        "default_note": null,
+        "data_type": "boolean",
+        "value_type": {
+          "kind": "base",
+          "of": "bool"
+        },
+        "env": "JDIX_AUTO_GC",
+        "envs": [
+          "JDIX_AUTO_GC"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Automatically reclaim unrooted store prefixes past the grace period or when free disk space drops below `min-free`.",
+        "long_help": "Automatically reclaim unrooted store prefixes past the grace period or when free disk space drops below `min-free`.\n\nGlobal/operator only.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "global",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
       "cache-dir": {
         "optional": true,
         "aliases": [
@@ -2907,6 +2942,154 @@
         "hide": false,
         "since": null,
         "parse": "list_by_comma",
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "gc-grace-days": {
+        "aliases": [
+          "gc_grace_days"
+        ],
+        "default": 7,
+        "default_note": null,
+        "data_type": "integer",
+        "value_type": {
+          "kind": "base",
+          "of": "uint"
+        },
+        "env": "JDIX_GC_GRACE_DAYS",
+        "envs": [
+          "JDIX_GC_GRACE_DAYS"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Days to keep unrooted store prefixes since last use before routine automatic GC removes them.",
+        "long_help": "Days to keep unrooted store prefixes since last use before routine automatic GC removes them.\n\nGlobal/operator only.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "global",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "gc-interval-hours": {
+        "aliases": [
+          "gc_interval_hours"
+        ],
+        "default": 24,
+        "default_note": null,
+        "data_type": "integer",
+        "value_type": {
+          "kind": "base",
+          "of": "uint"
+        },
+        "env": "JDIX_GC_INTERVAL_HOURS",
+        "envs": [
+          "JDIX_GC_INTERVAL_HOURS"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Minimum hours between routine automatic GC checks.",
+        "long_help": "Minimum hours between routine automatic GC checks.\n\nGlobal/operator only.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "global",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "max-free": {
+        "aliases": [
+          "max_free"
+        ],
+        "default": 0,
+        "default_note": null,
+        "data_type": "integer",
+        "value_type": {
+          "kind": "base",
+          "of": "uint"
+        },
+        "env": "JDIX_MAX_FREE",
+        "envs": [
+          "JDIX_MAX_FREE"
+        ],
+        "cli": [],
+        "bindings": {
+          "nix-conf": [
+            "max-free"
+          ]
+        },
+        "help": "Target free bytes when `min-free` triggers automatic GC (`0` frees up to `min-free`).",
+        "long_help": "Target free bytes when `min-free` triggers automatic GC (`0` frees up to `min-free`).\n\nGlobal/operator only. Inherited from `nix.conf` `max-free`.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "global",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "min-free": {
+        "aliases": [
+          "min_free"
+        ],
+        "default": 0,
+        "default_note": null,
+        "data_type": "integer",
+        "value_type": {
+          "kind": "base",
+          "of": "uint"
+        },
+        "env": "JDIX_MIN_FREE",
+        "envs": [
+          "JDIX_MIN_FREE"
+        ],
+        "cli": [],
+        "bindings": {
+          "nix-conf": [
+            "min-free"
+          ]
+        },
+        "help": "Minimum free bytes on the store filesystem before automatic GC evicts oldest unrooted prefixes (`0` disables).",
+        "long_help": "Minimum free bytes on the store filesystem before automatic GC evicts oldest unrooted prefixes (`0` disables).\n\nGlobal/operator only. Inherited from `nix.conf` `min-free`.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "global",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
         "writes_to": null,
         "examples": [],
         "default_list": [],

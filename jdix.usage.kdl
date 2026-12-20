@@ -301,4 +301,26 @@ config {
         env "JDIX_CACHE_DIR"
         alias "cache_dir"
     }
+    prop "auto-gc" type="bool" default=#true scope="global" help="Automatically reclaim unrooted store prefixes past the grace period or when free disk space drops below `min-free`." long_help="Automatically reclaim unrooted store prefixes past the grace period or when free disk space drops below `min-free`.\n\nGlobal/operator only." {
+        env "JDIX_AUTO_GC"
+        alias "auto_gc"
+    }
+    prop "gc-grace-days" type="uint" default=7 scope="global" help="Days to keep unrooted store prefixes since last use before routine automatic GC removes them." long_help="Days to keep unrooted store prefixes since last use before routine automatic GC removes them.\n\nGlobal/operator only." {
+        env "JDIX_GC_GRACE_DAYS"
+        alias "gc_grace_days"
+    }
+    prop "gc-interval-hours" type="uint" default=24 scope="global" help="Minimum hours between routine automatic GC checks." long_help="Minimum hours between routine automatic GC checks.\n\nGlobal/operator only." {
+        env "JDIX_GC_INTERVAL_HOURS"
+        alias "gc_interval_hours"
+    }
+    prop "min-free" type="uint" default=0 scope="global" help="Minimum free bytes on the store filesystem before automatic GC evicts oldest unrooted prefixes (`0` disables)." long_help="Minimum free bytes on the store filesystem before automatic GC evicts oldest unrooted prefixes (`0` disables).\n\nGlobal/operator only. Inherited from `nix.conf` `min-free`." {
+        env "JDIX_MIN_FREE"
+        alias "min_free"
+        source "nix-conf" "min-free"
+    }
+    prop "max-free" type="uint" default=0 scope="global" help="Target free bytes when `min-free` triggers automatic GC (`0` frees up to `min-free`)." long_help="Target free bytes when `min-free` triggers automatic GC (`0` frees up to `min-free`).\n\nGlobal/operator only. Inherited from `nix.conf` `max-free`." {
+        env "JDIX_MAX_FREE"
+        alias "max_free"
+        source "nix-conf" "max-free"
+    }
 }

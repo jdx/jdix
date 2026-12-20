@@ -155,6 +155,63 @@ pub struct Settings {
         default_note = "$XDG_CACHE_HOME/jdix"
     )]
     pub cache_dir: Option<PathBuf>,
+
+    /// Automatically reclaim unrooted store prefixes past the grace period or when free disk space drops below `min-free`.
+    ///
+    /// Global/operator only.
+    #[usage(
+        scope = "global",
+        default = true,
+        alias("auto_gc"),
+        env = "JDIX_AUTO_GC"
+    )]
+    pub auto_gc: bool,
+
+    /// Days to keep unrooted store prefixes since last use before routine automatic GC removes them.
+    ///
+    /// Global/operator only.
+    #[usage(
+        scope = "global",
+        default = 7,
+        alias("gc_grace_days"),
+        env = "JDIX_GC_GRACE_DAYS"
+    )]
+    pub gc_grace_days: u64,
+
+    /// Minimum hours between routine automatic GC checks.
+    ///
+    /// Global/operator only.
+    #[usage(
+        scope = "global",
+        default = 24,
+        alias("gc_interval_hours"),
+        env = "JDIX_GC_INTERVAL_HOURS"
+    )]
+    pub gc_interval_hours: u64,
+
+    /// Minimum free bytes on the store filesystem before automatic GC evicts oldest unrooted prefixes (`0` disables).
+    ///
+    /// Global/operator only. Inherited from `nix.conf` `min-free`.
+    #[usage(
+        scope = "global",
+        default = 0,
+        alias("min_free"),
+        env = "JDIX_MIN_FREE",
+        source("nix-conf", "min-free")
+    )]
+    pub min_free: u64,
+
+    /// Target free bytes when `min-free` triggers automatic GC (`0` frees up to `min-free`).
+    ///
+    /// Global/operator only. Inherited from `nix.conf` `max-free`.
+    #[usage(
+        scope = "global",
+        default = 0,
+        alias("max_free"),
+        env = "JDIX_MAX_FREE",
+        source("nix-conf", "max-free")
+    )]
+    pub max_free: u64,
 }
 
 impl Default for Settings {
@@ -195,11 +252,12 @@ pub struct NativeResolution {
     pub active_files: Vec<DiscoveredFile>,
 }
 
-/// Custom layer carrying the `substituters` and `trusted-public-keys` computed
-/// from `nix.conf` and `NIX_CONFIG`.
+/// Custom layer carrying settings inherited from `nix.conf` and `NIX_CONFIG`.
 pub struct NixConfLayer {
     substituters: Option<(Vec<String>, String)>,
     trusted_public_keys: Option<(Vec<String>, String)>,
+    min_free: Option<(u64, String)>,
+    max_free: Option<(u64, String)>,
 }
 
 impl NixConfLayer {
@@ -213,6 +271,8 @@ impl NixConfLayer {
                 .trusted_public_keys_origin
                 .as_ref()
                 .map(|origin| (nix.trusted_public_keys.clone(), origin.clone())),
+            min_free: nix.min_free.clone(),
+            max_free: nix.max_free.clone(),
         }
     }
 }
@@ -232,6 +292,16 @@ impl Layer for NixConfLayer {
                 && let Some(found) = ctx.prop(key)
             {
                 let value = Value::List(items.iter().cloned().map(Value::String).collect());
+                let origin =
+                    Origin::new(NIX_CONF_SOURCE, source.clone()).trusted_as(Trust::Operator);
+                out.push(Entry::new(found.id, value, origin));
+            }
+        }
+        for (key, slot) in [("min-free", &self.min_free), ("max-free", &self.max_free)] {
+            if let Some((bytes, source)) = slot
+                && let Some(found) = ctx.prop(key)
+            {
+                let value = Value::Int(i64::try_from(*bytes).unwrap_or(i64::MAX));
                 let origin =
                     Origin::new(NIX_CONF_SOURCE, source.clone()).trusted_as(Trust::Operator);
                 out.push(Entry::new(found.id, value, origin));
@@ -543,6 +613,11 @@ fn resolve_native_with_excluded(
         offline: settings.offline,
         root: settings.root,
         cache_dir: settings.cache_dir,
+        auto_gc: settings.auto_gc,
+        gc_grace_days: settings.gc_grace_days,
+        gc_interval_hours: settings.gc_interval_hours,
+        min_free: settings.min_free,
+        max_free: settings.max_free,
         ..Config::default()
     };
 

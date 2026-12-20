@@ -188,6 +188,14 @@ impl Context {
             home: flake::home(),
             cores: self.config.cores,
             access_tokens: self.config.access_tokens.clone(),
+            auto_gc: jdix_flake::store::AutoGcPolicy {
+                enabled: self.config.auto_gc,
+                interval_secs: self.config.gc_interval_hours.saturating_mul(3600),
+                grace_secs: self.config.gc_grace_days.saturating_mul(86_400),
+                min_free: self.config.min_free,
+                max_free: self.config.max_free,
+                ..jdix_flake::store::AutoGcPolicy::default()
+            },
         };
         let report = self.report();
         let trust = nix_config::Trust {
