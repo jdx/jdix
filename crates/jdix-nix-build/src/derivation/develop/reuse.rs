@@ -12,6 +12,22 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+/// Verify an existing relocation in `inputs` against `plan` without modifying
+/// the directory.
+pub(super) fn verify_reused_inputs(
+    plan: &StorePlan,
+    inputs: &Path,
+) -> Result<Vec<RelocatedObject>, BuildError> {
+    let trees = relocation_trees(plan.closure.values());
+    let manifest = fingerprint(inputs);
+    let check = manifest.as_deref().map_or(
+        jdix_relocate::Check::Full,
+        jdix_relocate::Check::Fingerprint,
+    );
+    let report = jdix_relocate::verify_relocated_trees_with(&trees, inputs, check)?;
+    Ok(report.objects)
+}
+
 /// Relocate the inputs durably into an empty directory, or verify an
 /// earlier relocation there: by its fingerprint when one is usable, else by
 /// reading every byte.
@@ -19,16 +35,10 @@ pub(super) fn reused_inputs(
     plan: &StorePlan,
     inputs: &Path,
 ) -> Result<Vec<RelocatedObject>, BuildError> {
-    let trees = relocation_trees(plan.closure.values());
     if inputs.read_dir()?.next().is_some() {
-        let manifest = fingerprint(inputs);
-        let check = manifest.as_deref().map_or(
-            jdix_relocate::Check::Full,
-            jdix_relocate::Check::Fingerprint,
-        );
-        let report = jdix_relocate::verify_relocated_trees_with(&trees, inputs, check)?;
-        return Ok(report.objects);
+        return verify_reused_inputs(plan, inputs);
     }
+    let trees = relocation_trees(plan.closure.values());
     // Tidiness only: a fingerprint of an earlier relocation can never
     // vouch for this one, whose entries all have new inodes or change
     // times. So a manifest that cannot be removed, as in a parent

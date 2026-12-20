@@ -306,6 +306,13 @@ impl DevShellPlan {
         })
     }
 
+    /// Verify that `inputs` already holds this plan's relocated input closure,
+    /// without mutating `inputs`.
+    pub(crate) fn verify_reused_inputs(&self, inputs: &Path) -> Result<(), BuildError> {
+        reuse::verify_reused_inputs(&self.plan, inputs)?;
+        Ok(())
+    }
+
     /// Check everything about the shell that needs no store objects, so a
     /// planner can reject it before any of its inputs are fetched or built.
     pub(crate) fn preflight(closure: &FlakeClosure) -> Result<(), BuildError> {
