@@ -329,8 +329,15 @@ impl DevShellPlan {
         // Never built, so lists that only check its outputs do not apply.
         drv.validate_dev_root(name)?;
         #[cfg(target_os = "macos")]
-        if drv.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
-            return Err(Unsupported("passAsFile".into()));
+        {
+            if drv.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
+                return Err(Unsupported("passAsFile".into()));
+            }
+            if drv.structured_attrs.is_some() {
+                return Err(Unsupported(
+                    "structured attributes need original store paths; use BuildGraph".into(),
+                ));
+            }
         }
         let outputs: BTreeMap<String, String> = drv
             .outputs

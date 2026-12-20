@@ -354,10 +354,10 @@ impl DevShellPlan {
             let path = work.join(slot);
             outputs.insert(name.clone(), physical(&path)?.to_owned());
         }
-        for (name, store_name) in &plan.outputs {
-            names.insert(store_name.as_str(), outputs[name].as_str());
-        }
         let relocated = Relocated { outputs };
+        for (name, store_name) in &plan.outputs {
+            names.insert(store_name.as_str(), relocated.outputs[name].as_str());
+        }
         let mut command = Command::new(shell);
         command
             .env_clear()
