@@ -35,9 +35,10 @@
 //!
 //! A host installs one sink for the process with [set_global], early, or
 //! one for a closure on the current thread with [scoped]. A scoped sink wins
-//! over the global one. Work that moves to another thread takes its sink
-//! along with [current] and [scoped]; a started [Task] keeps the sink it
-//! started with wherever it goes.
+//! over the global one. Work that moves to another thread takes its sink,
+//! and its place among running tasks, along with [context] and
+//! [Context::enter]; a started [Task] keeps the sink it started with
+//! wherever it goes.
 //!
 //! Sinks are called on the thread doing the work, often in a hot loop of
 //! [Task::advance] calls. They must return quickly and never wait for a
@@ -141,6 +142,62 @@ pub fn current() -> Option<Arc<dyn Sink>> {
     SCOPED
         .with(|s| s.borrow().last().cloned())
         .or_else(|| GLOBAL.get().cloned())
+}
+
+/// The sink and innermost running task of this thread, to carry to
+/// another thread with [Context::enter]: tasks started there report to the
+/// same sink, as children of the same task.
+#[derive(Clone)]
+pub struct Context {
+    sink: Arc<dyn Sink>,
+    parent: Option<Arc<State>>,
+}
+
+/// This thread's [Context], if anything receives events here.
+pub fn context() -> Option<Context> {
+    let sink = current()?;
+    let parent = RUNNING.with(|running| {
+        running
+            .borrow()
+            .iter()
+            .rev()
+            .find(|task| task.running.load(Ordering::Relaxed))
+            .cloned()
+    });
+    Some(Context { sink, parent })
+}
+
+impl Context {
+    /// Run `f` on this thread as if on the thread the context came from.
+    pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Exit(Option<Arc<State>>);
+        impl Drop for Exit {
+            fn drop(&mut self) {
+                if let Some(parent) = &self.0 {
+                    RUNNING.with(|running| {
+                        running
+                            .borrow_mut()
+                            .retain(|task| !Arc::ptr_eq(task, parent))
+                    });
+                }
+            }
+        }
+        scoped(self.sink.clone(), || {
+            if let Some(parent) = &self.parent {
+                RUNNING.with(|running| running.borrow_mut().push(parent.clone()));
+            }
+            let _exit = Exit(self.parent.clone());
+            f()
+        })
+    }
+}
+
+/// Run `f` in `context` when there is one, as with [Context::enter].
+pub fn enter<R>(context: Option<&Context>, f: impl FnOnce() -> R) -> R {
+    match context {
+        Some(context) => context.enter(f),
+        None => f(),
+    }
 }
 
 /// Whether anything receives events here. Reporting is cheap either way;
@@ -495,6 +552,27 @@ mod tests {
                 ("next".to_owned(), Outcome::Done)
             ]
         );
+    }
+
+    #[test]
+    fn a_context_carries_the_parent_to_another_thread() {
+        let ((), events) = Recorder::record(|| {
+            let outer = Task::start("evaluating");
+            let context = context();
+            std::thread::scope(|scope| {
+                scope.spawn(|| enter(context.as_ref(), || Task::start("fetching").finish()));
+            });
+            outer.finish();
+        });
+        let outer = match &events[0] {
+            Event::Start { id, .. } => *id,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            &events[1],
+            Event::Start { parent: Some(parent), .. } if *parent == outer
+        ));
+        assert_eq!(labels(&events), ["evaluating", "fetching"]);
     }
 
     #[test]

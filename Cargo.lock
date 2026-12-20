@@ -2419,6 +2419,7 @@ version = "0.0.3"
 dependencies = [
  "hex",
  "md-5",
+ "mise-pkg-core",
  "mise-pkg-store",
  "proptest",
  "serde",
