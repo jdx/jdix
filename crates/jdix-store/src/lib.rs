@@ -489,49 +489,53 @@ fn resolve_caches_concurrent<R: Read>(
             results: VecDeque::with_capacity(workers),
         });
         let cvar = Condvar::new();
+        let progress = jdix_core::progress::context();
         let early_result = std::thread::scope(|scope| {
             let mut helpers = Vec::with_capacity(workers);
             for _ in 0..workers {
                 let batch = &batch;
                 let window = &window;
                 let cvar = &cvar;
+                let progress = progress.as_ref();
                 let work = move || {
-                    let mut stop_guard = StopOnPanic {
-                        window,
-                        cvar,
-                        armed: true,
-                    };
-                    loop {
-                        let idx = {
-                            let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if guard.stop
-                                    || guard.next >= batch_len
-                                    || guard.next >= guard.first_err
-                                {
-                                    stop_guard.armed = false;
-                                    return;
-                                }
-                                if guard.next < guard.commit + workers {
-                                    let idx = guard.next;
-                                    guard.next += 1;
-                                    break idx;
-                                }
-                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                            }
+                    jdix_core::progress::enter(progress, || {
+                        let mut stop_guard = StopOnPanic {
+                            window,
+                            cvar,
+                            armed: true,
                         };
-                        let outcome = fetch_narinfo_shared(&batch[idx], caches);
-                        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
-                        if !matches!(outcome, Ok(Some(_))) {
-                            guard.first_err = guard.first_err.min(idx);
+                        loop {
+                            let idx = {
+                                let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if guard.stop
+                                        || guard.next >= batch_len
+                                        || guard.next >= guard.first_err
+                                    {
+                                        stop_guard.armed = false;
+                                        return;
+                                    }
+                                    if guard.next < guard.commit + workers {
+                                        let idx = guard.next;
+                                        guard.next += 1;
+                                        break idx;
+                                    }
+                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            let outcome = fetch_narinfo_shared(&batch[idx], caches);
+                            let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                            if !matches!(outcome, Ok(Some(_))) {
+                                guard.first_err = guard.first_err.min(idx);
+                            }
+                            if guard.stop {
+                                stop_guard.armed = false;
+                                return;
+                            }
+                            guard.results.push_back((idx, outcome));
+                            cvar.notify_all();
                         }
-                        if guard.stop {
-                            stop_guard.armed = false;
-                            return;
-                        }
-                        guard.results.push_back((idx, outcome));
-                        cvar.notify_all();
-                    }
+                    });
                 };
                 if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, work) {
                     helpers.push(handle);

@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -690,6 +690,62 @@ fn concurrent_resolve_propagates_worker_panic_without_deadlock() {
         .copied()
         .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str));
     assert_eq!(message, Some("synthetic worker panic"));
+}
+
+#[test]
+fn concurrent_resolve_worker_threads_inherit_progress_context() {
+    use jdix_core::progress::{Event, Recorder, Task};
+
+    let fixture = build_synthetic_fixture(12, 7, "progress-cache-1");
+    let caller_thread = thread::current().id();
+    let saw_worker_thread = AtomicBool::new(false);
+    let fetched = AtomicUsize::new(0);
+
+    let (parent_id, events) = Recorder::record(|| {
+        let outer = Task::start("substituting synthetic");
+        let parent_id = outer.id().expect("recorder should assign task id");
+        let objects = fixture
+            .client
+            .resolve_concurrent(&fixture.root, 4, |key| {
+                if thread::current().id() != caller_thread {
+                    saw_worker_thread.store(true, Ordering::SeqCst);
+                }
+                fetched.fetch_add(1, Ordering::SeqCst);
+                let child = Task::start(format!("downloading {key}"));
+                let text = fixture
+                    .narinfos
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+                child.finish();
+                text.map(io::Cursor::new)
+            })
+            .unwrap();
+        assert_eq!(objects.len(), fixture.narinfos.len());
+        outer.finish();
+        parent_id
+    });
+
+    assert!(
+        saw_worker_thread.load(Ordering::SeqCst),
+        "expected at least one fetch on a resolver worker thread"
+    );
+    let child_parents: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Start { label, parent, .. } if label.starts_with("downloading ") => {
+                Some(*parent)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(child_parents.len(), fetched.load(Ordering::SeqCst));
+    assert!(
+        child_parents
+            .iter()
+            .all(|parent| *parent == Some(parent_id)),
+        "worker progress tasks must inherit caller parent {parent_id:?}, got {child_parents:?}"
+    );
 }
 
 #[test]
