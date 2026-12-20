@@ -6,10 +6,14 @@ use super::{Derivation, STORE};
 use crate::output::{nar_digest, nar_size};
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
+use jdix_core::progress::Task;
 use serde::Deserialize;
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+/// The progress label of a graph walk that may build.
+const BUILDING: &str = "building derivations";
 
 /// In-memory receipts for successful graph nodes. Sharing this across calls
 /// permits reuse in one process. Existing directories alone are never trusted.
@@ -544,7 +548,7 @@ impl BuildGraph {
         cache: &mut BuildCache,
         fetcher: Option<&mut Fetcher<'_>>,
     ) -> Result<Vec<Realized<'_>>, BuildError> {
-        let outputs = self.run_each(cache, fetcher, true, StorePlan::execute_built)?;
+        let outputs = self.run_each(BUILDING, cache, fetcher, true, StorePlan::execute_built)?;
         Ok(self
             .order()
             .zip(outputs)
@@ -561,7 +565,13 @@ impl BuildGraph {
         cache: &mut BuildCache,
         fetcher: Option<&mut Fetcher<'_>>,
     ) -> Result<Vec<Realized<'_>>, BuildError> {
-        let outputs = self.run_each(cache, fetcher, false, StorePlan::execute_unsandboxed)?;
+        let outputs = self.run_each(
+            BUILDING,
+            cache,
+            fetcher,
+            false,
+            StorePlan::execute_unsandboxed,
+        )?;
         Ok(self
             .order()
             .zip(outputs)
@@ -627,7 +637,7 @@ impl BuildGraph {
         // Only the effective outputs are reported as locally built. Every
         // raw copy still participates in the audit, including a kept sibling.
         let mut effective = Vec::new();
-        let outputs = self.run_each(&mut cache, None, true, |plan| {
+        let outputs = self.run_each("checking derivations", &mut cache, None, true, |plan| {
             let (group, rest) = remaining
                 .split_at_checked(plan.outputs.len())
                 .ok_or_else(|| Invalid("missing local outputs".into()))?;
@@ -662,7 +672,7 @@ impl BuildGraph {
         fetcher: Option<&mut Fetcher<'_>>,
         execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
     ) -> Result<StoreOutputs, BuildError> {
-        let mut outputs = self.run_each(cache, fetcher, true, execute)?;
+        let mut outputs = self.run_each(BUILDING, cache, fetcher, true, execute)?;
         Ok(outputs
             .pop()
             .expect("a validated graph always contains its root")
@@ -671,6 +681,7 @@ impl BuildGraph {
 
     fn run_each(
         &self,
+        label: &str,
         cache: &mut BuildCache,
         mut fetcher: Option<&mut Fetcher<'_>>,
         sandboxed: bool,
@@ -679,7 +690,9 @@ impl BuildGraph {
         let mut pool = self.pool.clone();
         let mut built = BTreeMap::new();
         let mut results = Vec::with_capacity(self.nodes.len());
+        let task = Task::counted(label, self.nodes.len() as u64);
         for (index, node) in self.nodes.iter().enumerate() {
+            task.message(format!("{STORE}{}", node.name));
             let bindings = node
                 .edges
                 .iter()
@@ -762,7 +775,9 @@ impl BuildGraph {
                 }
             }
             results.push((outputs, source));
+            task.advance(1);
         }
+        task.finish();
         Ok(results)
     }
 

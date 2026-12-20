@@ -1033,6 +1033,7 @@ name = "jdix-nix-eval"
 version = "0.0.3"
 dependencies = [
  "hex",
+ "jdix-core",
  "md-5",
  "serde",
  "serde_json",
@@ -1048,6 +1049,7 @@ version = "0.0.3"
 dependencies = [
  "data-encoding",
  "exacl",
+ "jdix-core",
  "memchr",
  "object",
  "rustix",

@@ -1,7 +1,7 @@
 //! Command dispatch, program names and error output.
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -205,7 +205,7 @@ pub fn prompter() -> jdix_ui::prompt::Prompter {
 }
 
 pub fn warn(message: &str) {
-    let _ = writeln!(io::stderr(), "warning: {message}");
+    jdix_ui::progress::eprintln(&format!("warning: {message}"));
 }
 
 /// Warnings and progress on stderr, detail with `-v`.
@@ -219,12 +219,12 @@ impl jdix_flake::Reporter for Report {
     }
 
     fn progress(&self, message: &str) {
-        let _ = writeln!(io::stderr(), "{message}");
+        jdix_ui::progress::eprintln(message);
     }
 
     fn debug(&self, message: &str) {
         if self.verbosity >= 1 {
-            let _ = writeln!(io::stderr(), "{message}");
+            jdix_ui::progress::eprintln(message);
         }
     }
 }
@@ -354,6 +354,7 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
             "'--impure' outside 'eval' yet: other commands always evaluate purely".into(),
         ));
     }
+    jdix_ui::events::show_build_logs(split.globals.print_build_logs);
     let config = config::Config::load(&split.globals)?;
     let ctx = Context {
         globals: split.globals,

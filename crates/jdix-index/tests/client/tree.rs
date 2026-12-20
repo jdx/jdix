@@ -58,9 +58,22 @@ fn unchanged_buckets_and_shards_stay_cached_across_snapshots() {
     let dir = TempDir::new();
     let first = Feed::with_rows(&key(), 1, 200, rows("edge"));
     let client = client(&dir, &first);
-    client
-        .refresh("demo", SYSTEM, NOW, |p| first.fetch(p))
-        .unwrap();
+    let (refreshed, events) = jdix_core::progress::Recorder::record(|| {
+        client.refresh("demo", SYSTEM, NOW, |p| first.fetch(p))
+    });
+    refreshed.unwrap();
+    assert_eq!(
+        jdix_core::progress::outcomes(&events),
+        [(
+            "refreshing the package index for demo".to_owned(),
+            jdix_core::progress::Outcome::Done
+        )]
+    );
+    let requested = events
+        .iter()
+        .filter(|event| matches!(event, jdix_core::progress::Event::Message { .. }))
+        .count();
+    assert!(requested >= 4, "{events:?}");
 
     // Only another tool changed, so the demo bucket and shard keep their digests.
     let mut changed = rows("edge");

@@ -488,6 +488,33 @@ fn fetch(server: &Server, lock: &str) -> Result<FetchedSources, BuildError> {
 }
 
 #[test]
+fn fetching_inputs_reports_each_one() {
+    use jdix_core::progress::{Event, Outcome, Recorder, outcomes};
+    let fixture = fixture();
+    let lock = lock(shallow(&fixture));
+    let server = Server::new(fixture.repo);
+    let (fetched, events) = Recorder::record(|| fetch(&server, &lock));
+    fetched.unwrap();
+    assert!(matches!(
+        &events[0],
+        Event::Start { label, total: Some(1), parent: None, .. } if label == "fetching flake inputs"
+    ));
+    let progress: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Message { message, .. } => Some(message.clone()),
+            Event::Advance { by, .. } => Some(format!("+{by}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(progress, ["src", "+1"]);
+    assert_eq!(
+        outcomes(&events),
+        [("fetching flake inputs".to_owned(), Outcome::Done)]
+    );
+}
+
+#[test]
 fn fetches_a_shallow_git_input() {
     let fixture = fixture();
     let (rev, time) = (fixture.rev, fixture.time);

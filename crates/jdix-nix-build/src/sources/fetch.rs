@@ -1,4 +1,5 @@
 use crate::BuildError;
+use jdix_core::progress::Task;
 use jdix_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits, nar_from_tarball};
 use sha2::{Digest, Sha256};
@@ -269,7 +270,9 @@ impl FetchedSources {
             let absent = claims && cache::open(cache, key.1, key.2, false)?.is_none();
             groups.push((key, pin, shared, absent));
         }
+        let task = Task::counted("fetching flake inputs", groups.len() as u64);
         for ((url, nar_hash, file), pin, shared, absent) in groups {
+            task.message(shared[0]);
             let copies = shared.len();
             let limits = TarballLimits {
                 nar_bytes: (nar_bytes / copies).min(LargeSource::MAX_NAR),
@@ -334,7 +337,9 @@ impl FetchedSources {
                 labels.insert(label.to_owned(), nars.len());
             }
             nars.push(archive);
+            task.advance(1);
         }
+        task.finish();
         Ok(Self {
             lock: lock.to_owned(),
             downloads,

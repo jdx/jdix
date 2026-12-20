@@ -13,6 +13,7 @@ fuzzing = []
 [dependencies]
 data-encoding = "2"
 memchr = "2"
+jdix-core.workspace = true
 object = { version = "0.41", default-features = false, features = ["read_core", "unaligned", "elf", "macho"] }
 rustix = { version = "1", features = ["fs", "process", "system"] }
 sha2 = "0.11"

@@ -10,6 +10,7 @@ description = "Flake orchestration for jdix: open, fetch, resolve, realise and d
 base64 = "0.23"
 gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision"] }
 hex = "0.4"
+jdix-core.workspace = true
 jdix-http = { version = "=0.0.3", path = "../jdix-http" }
 jdix-nix-build = { version = "=0.0.3", path = "../jdix-nix-build" }
 jdix-nix-eval = { version = "=0.0.3", path = "../jdix-nix-eval", features = ["verified-sources"] }

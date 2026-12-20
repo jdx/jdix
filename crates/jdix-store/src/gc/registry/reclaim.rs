@@ -59,8 +59,9 @@ fn check_directory(directory: &File, path: &Path) -> io::Result<()> {
 
 impl Registry {
     /// Reclaim at most `limit` objects from one dedicated regular signed store.
-    /// A local output, an entry with no recorded proof, is never removed, and
-    /// keeps every object its files or links name: see
+    /// A local output that [crate::system::SystemStore::import_nar] recorded
+    /// is removed like any other object once nothing keeps it. One without a
+    /// current record is never removed, and keeps every object it names: see
     /// [crate::gc::RootKind::Local].
     /// Zero only finishes interrupted cleanup and observes grace. Under one
     /// lock it authenticates the journal of any interrupted cleanup, then
@@ -171,7 +172,13 @@ impl Registry {
             // A prior publication or retirement might have stopped before
             // syncing its destination. Recovery needs the signed proof even
             // if a crash follows the first rename.
-            sync_directory(&store::open_private(&registry.join(inventory::DIRECTORY))?)?;
+            for records in [inventory::DIRECTORY, super::local::DIRECTORY] {
+                match store::open_private(&registry.join(records)) {
+                    Ok(dir) => sync_directory(&dir)?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
             if let Some(archive) = super::owner::open_history(&registry)? {
                 sync_directory(&archive)?;
             }
@@ -196,6 +203,17 @@ impl Registry {
                 renameat_with(store, name, store, DETACHED, RenameFlags::NOREPLACE)?;
                 #[cfg(test)]
                 INTERRUPT.get()("renamed")?;
+                // Persist the detach before retiring the local record, while
+                // the journal still names it, so a rolled-back rename keeps
+                // its record and a crash after leaves recovery to finish.
+                // Nothing can be at the name it left: this pass holds the lock.
+                sync_directory(store)?;
+                super::local::forget(
+                    &registry,
+                    &object.store_path,
+                    &super::identity(object)?,
+                    None,
+                )?;
                 tx.finish(store, &journal)?;
                 result.objects += 1;
                 result.nar_bytes += object.nar_size;

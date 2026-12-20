@@ -286,3 +286,38 @@ fn unchanged_store_directories_clone_whole_with_the_same_result() {
     assert_eq!(cloned.text_files_changed, 2);
     assert_eq!(cloned.links_changed, 1);
 }
+
+// Each object relocated or checked is counted, in closure order.
+#[test]
+fn relocation_and_verification_report_each_object() {
+    use jdix_core::progress::{Event, Outcome, Recorder, labels, outcomes};
+    let objects = objects();
+    let sources = private();
+    let tree = input(sources.path(), &objects[0]);
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("data"), b"unchanged").unwrap();
+    fs::write(input(sources.path(), &objects[1]), b"file object").unwrap();
+    let prefix = private();
+    let (report, events) =
+        Recorder::record(|| relocate(sources.path(), prefix.path(), prefix.path(), &objects));
+    report.unwrap();
+    let progress: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Message { message, .. } => Some(message.clone()),
+            Event::Advance { by, .. } => Some(format!("+{by}")),
+            _ => None,
+        })
+        .collect();
+    let path = |index: usize| objects[index].store_path.clone();
+    assert_eq!(progress, [path(0), "+1".into(), path(1), "+1".into()]);
+    assert_eq!(
+        outcomes(&events),
+        [("relocating store paths".to_owned(), Outcome::Done)]
+    );
+    // Hosts that cannot authenticate reuse refuse it, so only the task's
+    // name is the same everywhere.
+    let (_, events) =
+        Recorder::record(|| crate::verify_relocated(sources.path(), prefix.path(), &objects));
+    assert_eq!(labels(&events), ["verifying store paths"]);
+}

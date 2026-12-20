@@ -41,6 +41,7 @@
 use super::{
     MARKER, Refusal, STATE, STORE, SystemStore, check_marker, marker_text, nix_installation,
 };
+use jdix_core::progress::{self, Task};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -289,12 +290,14 @@ pub trait Runner {
 }
 
 /// Run each command as `sudo -- <program> <args...>`, which asks for a
-/// password on the terminal if it needs one.
+/// password on the terminal if it needs one. Progress is paused meanwhile,
+/// so nothing draws over the prompt.
 #[derive(Debug, Default)]
 pub struct Sudo;
 
 impl Runner for Sudo {
     fn run(&mut self, command: &RootCommand) -> io::Result<()> {
+        let _paused = progress::pause();
         let mut child = Command::new("sudo")
             .arg("--")
             .arg(&command.program)
@@ -431,7 +434,15 @@ impl Plan {
         runner: &mut dyn Runner,
         mut probe: impl FnMut() -> io::Result<Host>,
     ) -> Result<(), StepFailed> {
+        let task = Task::counted(
+            match self.action {
+                Action::Setup => "setting up the system store",
+                Action::Teardown => "removing the system store",
+            },
+            self.steps.len() as u64,
+        );
         for (index, step) in self.steps.iter().enumerate() {
+            task.message(step.summary.clone());
             let failed = |reason: String| StepFailed {
                 number: index + 1,
                 summary: step.summary.clone(),
@@ -443,6 +454,7 @@ impl Plan {
             let fresh =
                 plan_for(self.action, &host).map_err(|refusal| failed(refusal.to_string()))?;
             if step.check.holds(&host) {
+                task.advance(1);
                 continue;
             }
             let changed = |what: String| {
@@ -488,6 +500,7 @@ impl Plan {
                         step.command
                     );
                 }
+                task.advance(1);
                 continue;
             }
             let reason = match (ran, step.advice) {
@@ -498,6 +511,7 @@ impl Plan {
             };
             return Err(failed(reason));
         }
+        task.finish();
         Ok(())
     }
 }

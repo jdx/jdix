@@ -332,6 +332,413 @@ fn a_local_output_keeps_what_it_names_and_never_stops_reclaim() -> io::Result<()
     Ok(())
 }
 
+const LOCAL_DEP: &str = "/nix/store/22222222222222222222222222222222-local-dep";
+const LOCAL_TOP: &str = "/nix/store/33333333333333333333333333333333-local-top";
+const LOCAL_UNUSED: &str = "/nix/store/44444444444444444444444444444444-local-unused";
+const LOCAL_CHAIN: &str = "/nix/store/55555555555555555555555555555555-local-chain";
+
+/// Import a local output, a file holding `contents`, as
+/// [crate::system::SystemStore::import_nar] does. Returns its NAR hash.
+fn import_local(store: &Path, path: &str, contents: &str) -> io::Result<String> {
+    import_local_with(store, path, contents, &[])
+}
+
+/// [import_local], with the references a build reported.
+fn import_local_with(
+    store: &Path,
+    path: &str,
+    contents: &str,
+    references: &[String],
+) -> io::Result<String> {
+    let archive = nar(&["(", "type", "regular", "contents", contents, ")"]);
+    let mut hash = String::from("sha256:");
+    let digest: [u8; 32] = sha2::Sha256::digest(&archive).into();
+    crate::identity::append_nix32(&mut hash, &digest);
+    let expected = (archive.len() as u64, hash.as_str());
+    crate::store::import_verbatim(store, || Ok(()), path, expected, references, &archive[..])?;
+    Ok(hash)
+}
+
+fn name_of(path: &str) -> &str {
+    path.strip_prefix(PREFIX).unwrap()
+}
+
+/// Reclaim until nothing more goes. Returns how many objects went.
+fn reclaim_all<'a>(
+    registry: &Registry,
+    client: &crate::Client,
+    now: &mut u64,
+    roots: &[Root<'a>],
+) -> io::Result<usize> {
+    let mut total = 0;
+    let mut idle = 0;
+    while idle < 3 {
+        *now += 1;
+        let reclaimed = registry.reclaim(client, *now, 0, 10, || Ok(roots.to_vec()))?;
+        total += reclaimed.objects;
+        idle = if reclaimed.objects == 0 { idle + 1 } else { 0 };
+    }
+    Ok(total)
+}
+
+#[test]
+fn an_unused_local_output_is_removed_and_a_rooted_one_kept_with_what_it_names() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    let object = install(&registry, &library);
+    // Two local outputs, the top one naming the other, which names the
+    // signed library, and one more that nothing uses.
+    import_local(&store, LOCAL_DEP, &format!("exec {ROOT}/bin"))?;
+    let top = import_local(&store, LOCAL_TOP, &format!("exec {LOCAL_DEP}"))?;
+    import_local(&store, LOCAL_UNUSED, &format!("exec {ROOT}/bin"))?;
+    let objects = registry.objects(&library.client)?;
+    let paths: Vec<_> = objects.iter().map(|o| o.store_path.as_str()).collect();
+    assert_eq!(paths, [ROOT, LOCAL_DEP, LOCAL_TOP, LOCAL_UNUSED]);
+    assert_eq!(objects[1].references, [ROOT]);
+    assert_eq!(objects[2].references, [LOCAL_DEP]);
+    let root = Root {
+        kind: RootKind::Receipt,
+        store_path: LOCAL_TOP,
+        nar_hash: &top,
+    };
+    let mut now = 0;
+    assert_eq!(
+        reclaim_all(&registry, &library.client, &mut now, &[root])?,
+        1
+    );
+    assert!(!store.join(name_of(LOCAL_UNUSED)).exists());
+    for path in [ROOT, LOCAL_DEP, LOCAL_TOP] {
+        assert!(store.join(name_of(path)).exists(), "{path}");
+    }
+    // Once nothing roots the top one, all of it goes.
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 3);
+    assert!(registry.objects(&library.client)?.is_empty());
+    // Reimported, it is recorded again.
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    assert_eq!(registry.objects(&library.client)?.len(), 1);
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 1);
+    assert_eq!(object.store_path, ROOT);
+    Ok(())
+}
+
+#[test]
+fn a_local_output_without_a_sound_record_is_kept_and_never_stops_reclaim() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    install(&registry, &library);
+    // An unrecorded entry, as from before records, and a recorded output
+    // naming it, which names the library too.
+    fs::write(store.join(name_of(LOCAL_DEP)), "unrecorded")?;
+    import_local(&store, LOCAL_TOP, &format!("{LOCAL_DEP} {ROOT}"))?;
+    // Recorded, naming only a recorded output, but that one is not sound.
+    import_local(&store, LOCAL_CHAIN, LOCAL_TOP)?;
+    // A recorded output whose entry was replaced since.
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    let replaced = store.join(name_of(LOCAL_UNUSED));
+    fs::copy(&replaced, tmp.path().join("copy"))?;
+    // The same bytes and times, at a new inode.
+    File::open(tmp.path().join("copy"))?
+        .set_modified(fs::symlink_metadata(&replaced)?.modified()?)?;
+    fs::remove_file(&replaced)?;
+    fs::rename(tmp.path().join("copy"), &replaced)?;
+    assert_eq!(
+        registry.objects(&library.client)?,
+        [identity(&library)],
+        "only the signed library is sound"
+    );
+    let mut now = 0;
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 0);
+    for path in [ROOT, LOCAL_DEP, LOCAL_TOP, LOCAL_UNUSED, LOCAL_CHAIN] {
+        assert!(store.join(name_of(path)).exists(), "{path}");
+    }
+    // Reimporting records the replaced entry, which then goes.
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 1);
+    assert!(!replaced.exists());
+    Ok(())
+}
+
+#[test]
+fn a_rooted_local_output_without_a_sound_record_never_stops_reclaim() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    import_local(&store, LOCAL_DEP, "dep")?;
+    let leased = registry.local(LOCAL_UNUSED)?.unwrap();
+    let lease = registry.lease(&leased)?;
+    // The leased entry is replaced, the same bytes at a new inode, so its
+    // record no longer describes it.
+    let replaced = store.join(name_of(LOCAL_UNUSED));
+    fs::copy(&replaced, tmp.path().join("copy"))?;
+    fs::remove_file(&replaced)?;
+    fs::rename(tmp.path().join("copy"), &replaced)?;
+    // The leased one is kept, and reclaim still removes the unused one,
+    // with the caller rooting it too, as a built output's report does.
+    let caller = Root {
+        kind: RootKind::Receipt,
+        store_path: LOCAL_UNUSED,
+        nar_hash: &leased.nar_hash,
+    };
+    let mut now = 0;
+    assert_eq!(
+        reclaim_all(&registry, &library.client, &mut now, &[caller])?,
+        1
+    );
+    assert!(replaced.exists());
+    assert!(!store.join(name_of(LOCAL_DEP)).exists());
+    drop(lease);
+    Ok(())
+}
+
+#[test]
+fn a_caller_inventory_without_a_recorded_local_output_keeps_what_it_names() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    let object = install(&registry, &library);
+    // A recorded output naming the library, which a caller's signed
+    // inventory leaves out.
+    import_local(&store, LOCAL_TOP, &format!("exec {ROOT}/bin"))?;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: Some(0),
+    }];
+    let plan = registry.plan(&inventory(&entries), 1, 0)?;
+    assert_eq!(plan.objects.len(), 1);
+    assert!(!plan.objects[0].is_candidate(), "{plan:?}");
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let observed = registry.observe(&inventory(&entries), 1, 0)?;
+    assert!(!observed.objects[0].is_candidate(), "{observed:?}");
+    Ok(())
+}
+
+#[test]
+fn an_output_imported_before_what_it_references_keeps_it() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    // The top one is imported first, as a closure is, root first. Nothing
+    // in its bytes names the other, which only its build saw.
+    let top = import_local_with(&store, LOCAL_TOP, "top", &[LOCAL_DEP.to_owned()])?;
+    let root = Root {
+        kind: RootKind::Receipt,
+        store_path: LOCAL_TOP,
+        nar_hash: &top,
+    };
+    let mut now = 0;
+    assert_eq!(
+        reclaim_all(&registry, &library.client, &mut now, &[root])?,
+        0
+    );
+    import_local(&store, LOCAL_DEP, "dep")?;
+    // Only the top one is rooted, and what it references stays.
+    assert_eq!(
+        reclaim_all(&registry, &library.client, &mut now, &[root])?,
+        0
+    );
+    assert!(store.join(name_of(LOCAL_DEP)).exists());
+    let objects = registry.objects(&library.client)?;
+    let top_object = objects.iter().find(|o| o.store_path == LOCAL_TOP).unwrap();
+    assert_eq!(top_object.references, [LOCAL_DEP]);
+    // An import that declares a reference the record lacks, as after a
+    // first import that declared none, adds it.
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    import_local_with(&store, LOCAL_UNUSED, "unused", &[LOCAL_DEP.to_owned()])?;
+    let objects = registry.objects(&library.client)?;
+    let unused = objects
+        .iter()
+        .find(|o| o.store_path == LOCAL_UNUSED)
+        .unwrap();
+    assert_eq!(unused.references, [LOCAL_DEP]);
+    let objects = registry.objects(&library.client)?;
+    let top_object = objects.iter().find(|o| o.store_path == LOCAL_TOP).unwrap();
+    // A warm import never rewrites the record roots were taken against.
+    let lease = registry.lease(top_object)?;
+    import_local_with(&store, LOCAL_TOP, "top", &[])?;
+    assert_eq!(
+        reclaim_all(&registry, &library.client, &mut now, &[root])?,
+        1,
+        "only the unrooted one goes"
+    );
+    drop(lease);
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 2);
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_removal_recovers_after_a_signed_install_at_its_name() -> io::Result<()> {
+    for phase in ["prepared", "renamed", "unlinked", "purged"] {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let registry = Registry::initialize(&store)?;
+        let library = fixture();
+        // A local output at the library's name, with its bytes, removal of
+        // which stops. A signed install then takes the name, warm when the
+        // entry is still there.
+        import_local(&store, ROOT, "data")?;
+        thread_local!(static PHASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
+        PHASE.set(phase);
+        INTERRUPT.set(|now| {
+            if PHASE.get() == now {
+                return Err(io::Error::other("interrupted"));
+            }
+            Ok(())
+        });
+        let interrupted = registry.reclaim(&library.client, 1, 0, 10, || Ok(vec![]));
+        INTERRUPT.set(|_| Ok(()));
+        assert!(interrupted.is_err(), "{phase}");
+        // The signed library takes the name before recovery, and is
+        // rooted, so only recovery can drop the stale record.
+        let signed = install(&registry, &library);
+        let root = Root {
+            kind: RootKind::Receipt,
+            store_path: ROOT,
+            nar_hash: &signed.nar_hash,
+        };
+        let mut now = 1;
+        assert_eq!(
+            reclaim_all(&registry, &library.client, &mut now, &[root])?,
+            0,
+            "{phase}"
+        );
+        assert!(store.join(name_of(ROOT)).exists(), "{phase}");
+        assert!(!store.join(TRASH).try_exists()?, "{phase}");
+        let records = store.join(".mise-pkg-roots-v1/local-v1");
+        assert_eq!(fs::read_dir(&records)?.count(), 0, "{phase}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_removal_keeps_the_record_of_an_identical_reimport() -> io::Result<()> {
+    for phase in ["renamed", "unlinked", "purged"] {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let registry = Registry::initialize(&store)?;
+        let library = fixture();
+        // The top one names the other only in what its build reported.
+        let dep = [LOCAL_DEP.to_owned()];
+        import_local(&store, LOCAL_DEP, "dep")?;
+        let top = import_local_with(&store, LOCAL_TOP, "top", &dep)?;
+        thread_local!(static PHASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
+        PHASE.set(phase);
+        INTERRUPT.set(|now| {
+            if PHASE.get() == now {
+                return Err(io::Error::other("interrupted"));
+            }
+            Ok(())
+        });
+        // The top one goes first, as the other is referenced.
+        let interrupted = registry.reclaim(&library.client, 1, 0, 10, || Ok(vec![]));
+        INTERRUPT.set(|_| Ok(()));
+        assert!(interrupted.is_err(), "{phase}");
+        assert!(!store.join(name_of(LOCAL_TOP)).exists(), "{phase}");
+        // The same bytes and references are imported again, and rooted.
+        assert_eq!(import_local_with(&store, LOCAL_TOP, "top", &dep)?, top);
+        let root = Root {
+            kind: RootKind::Receipt,
+            store_path: LOCAL_TOP,
+            nar_hash: &top,
+        };
+        let mut now = 1;
+        assert_eq!(
+            reclaim_all(&registry, &library.client, &mut now, &[root])?,
+            0,
+            "{phase}"
+        );
+        assert!(!store.join(TRASH).try_exists()?, "{phase}");
+        assert!(store.join(name_of(LOCAL_DEP)).exists(), "{phase}");
+        let objects = registry.objects(&library.client)?;
+        let top_object = objects.iter().find(|o| o.store_path == LOCAL_TOP).unwrap();
+        assert_eq!(top_object.references, dep, "{phase}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_record_the_reader_would_refuse_is_never_written() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    Registry::initialize(&store)?;
+    // Enough valid references to pass the 16 MiB a record may hold.
+    let references: Vec<String> = (0..80_000)
+        .map(|i| format!("/nix/store/{}-{i:0>180}", "1".repeat(32)))
+        .collect();
+    let error = import_local_with(&store, LOCAL_UNUSED, "unused", &references).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    let records = store.join(".mise-pkg-roots-v1/local-v1");
+    assert_eq!(fs::read_dir(&records).map_or(0, |d| d.count()), 0);
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_local_removal_recovers_after_a_reimport() -> io::Result<()> {
+    for phase in ["staged", "prepared", "renamed", "unlinked", "purged"] {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let registry = Registry::initialize(&store)?;
+        let library = fixture();
+        import_local(&store, LOCAL_UNUSED, "unused")?;
+        INTERRUPT.set(|_| Ok(()));
+        thread_local!(static PHASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
+        PHASE.set(phase);
+        INTERRUPT.set(|now| {
+            if PHASE.get() == now {
+                return Err(io::Error::other("interrupted"));
+            }
+            Ok(())
+        });
+        let interrupted = registry.reclaim(&library.client, 1, 0, 10, || Ok(vec![]));
+        INTERRUPT.set(|_| Ok(()));
+        assert!(interrupted.is_err(), "{phase}");
+        // Once the entry is gone, it is imported again, other bytes at the
+        // same path, and its record is replaced before recovery.
+        let path = store.join(name_of(LOCAL_UNUSED));
+        if !path.exists() {
+            import_local(&store, LOCAL_UNUSED, "other bytes")?;
+        }
+        let mut now = 1;
+        reclaim_all(&registry, &library.client, &mut now, &[])?;
+        assert!(!store.join(TRASH).try_exists()?, "{phase}");
+        assert!(!path.exists(), "{phase}");
+        assert!(registry.objects(&library.client)?.is_empty(), "{phase}");
+        let records = store.join(".mise-pkg-roots-v1/local-v1");
+        assert_eq!(fs::read_dir(&records)?.count(), 0, "{phase}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_import_drops_the_record_of_an_entry_that_is_gone() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    Registry::initialize(&store)?;
+    import_local(&store, LOCAL_UNUSED, "unused")?;
+    let records = store.join(".mise-pkg-roots-v1/local-v1");
+    assert_eq!(fs::read_dir(&records)?.count(), 1);
+    // The entry goes without its record. An import of other bytes there
+    // publishes them, then fails before it records them, as a crash would.
+    // The old record must not remain, where a reused inode could make it
+    // look current.
+    fs::remove_file(store.join(name_of(LOCAL_UNUSED)))?;
+    let bogus = ["not a store path".to_owned()];
+    import_local_with(&store, LOCAL_UNUSED, "other", &bogus).unwrap_err();
+    assert!(store.join(name_of(LOCAL_UNUSED)).exists());
+    assert_eq!(fs::read_dir(&records)?.count(), 0);
+    Ok(())
+}
+
 #[test]
 fn a_local_output_keeps_what_it_names_only_in_an_entry_name() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;

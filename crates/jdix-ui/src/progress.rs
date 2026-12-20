@@ -8,9 +8,10 @@
 //! spinner.
 use crate::Situation;
 use clx::progress::{self, ProgressJob, ProgressJobBuilder, ProgressOutput, ProgressStatus};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 
-/// Choose how progress is shown for this process. Call once, early.
+/// Choose how progress is shown for this process, and show the progress
+/// events library crates report. Call once, early.
 pub fn init() {
     init_for(Situation::detect());
 }
@@ -24,6 +25,20 @@ pub fn init_for(situation: Situation) {
         static OSC: Once = Once::new();
         OSC.call_once(|| clx::osc::configure(false));
     }
+    // With progress off, nothing receives the events, and a builder's
+    // output goes to stderr directly.
+    if situation.progress() {
+        jdix_core::progress::set_global(crate::events::sink(output == ProgressOutput::UI));
+    }
+}
+
+/// Print `line` on stderr as is. While progress is drawn, it goes above
+/// the progress rather than through it, byte for byte the same line.
+pub fn eprintln(line: &str) {
+    use std::io::Write;
+    let _paused =
+        (progress::output() == ProgressOutput::UI && progress::job_count() > 0).then(Paused::new);
+    let _ = progress::with_terminal_lock(|| writeln!(std::io::stderr(), "{line}"));
 }
 
 fn output_for(situation: Situation) -> ProgressOutput {
@@ -108,24 +123,49 @@ impl Drop for Status {
     }
 }
 
-/// Holds progress off the terminal while a question is on it.
-pub(crate) struct Paused {
-    resume: bool,
+struct PauseGate {
+    holders: usize,
+    owns_clx_pause: bool,
 }
+
+static PAUSE_GATE: Mutex<PauseGate> = Mutex::new(PauseGate {
+    holders: 0,
+    owns_clx_pause: false,
+});
+
+fn lock_gate() -> std::sync::MutexGuard<'static, PauseGate> {
+    PAUSE_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Holds progress off the terminal while something else uses it (a question,
+/// `eprintln`, or a library `Event::Pause`). Concurrent holders share one
+/// `clx` pause so none resumes over another, and a pause already active
+/// outside `jdix-ui` stays paused when the last holder drops.
+pub(crate) struct Paused(());
 
 impl Paused {
     pub(crate) fn new() -> Self {
-        let resume = progress::output() == ProgressOutput::UI && !progress::is_paused();
-        if resume {
-            progress::pause();
+        let mut gate = lock_gate();
+        if gate.holders == 0 {
+            let pause = progress::output() == ProgressOutput::UI && !progress::is_paused();
+            if pause {
+                progress::pause();
+            }
+            gate.owns_clx_pause = pause;
         }
-        Self { resume }
+        gate.holders += 1;
+        Self(())
     }
 }
 
 impl Drop for Paused {
     fn drop(&mut self) {
-        if self.resume {
+        let mut gate = lock_gate();
+        gate.holders = gate.holders.saturating_sub(1);
+        if gate.holders == 0 && gate.owns_clx_pause {
+            gate.owns_clx_pause = false;
             progress::resume();
         }
     }

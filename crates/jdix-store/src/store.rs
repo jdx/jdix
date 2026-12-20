@@ -5,6 +5,7 @@ use crate::{
     derivation::FixedHash,
     metadata::{MAX_CLOSURE_SIZE, MAX_FILE_SIZE, PREFIX},
 };
+use jdix_core::progress::Task;
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{HashMap, HashSet};
@@ -227,6 +228,7 @@ pub(crate) fn import_verbatim<R: Read>(
     check: impl FnOnce() -> io::Result<()>,
     store_path: &str,
     expected: (u64, &str),
+    references: &[String],
     nar: R,
 ) -> io::Result<PathBuf> {
     crate::metadata::path_hash(store_path).ok_or_else(|| invalid("invalid store path"))?;
@@ -240,13 +242,25 @@ pub(crate) fn import_verbatim<R: Read>(
         fingerprinted: false,
     };
     let open = || Ok(BufReader::new(nar));
-    let publication = install_archive(&path, &links, expected, false, None, || Ok(()), open)?;
+    // A stale record goes under the name's publication lock, held until
+    // the new record is written below.
+    let admit = || crate::gc::clear_local(store, store_path);
+    let publication = install_archive(&path, &links, expected, false, None, admit, open)?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
         // An earlier or concurrent publication may not have synced its
         // rename yet, or that sync failed: sync before reporting success.
         sync_store(&File::open(store)?)?;
     }
+    // The object verified against `expected`, so record it for GC. Still
+    // under the store's shared lock, so no GC pass sees it unrecorded but
+    // after a crash. A publication holds its name's lock through this; a
+    // reuse takes the same lock, so it records after the publisher does.
+    let _reuse = match &publication {
+        Publication::Reused => crate::gc::lock_reuse(store)?,
+        Publication::Published { .. } => None,
+    };
+    crate::gc::record_local(store, store_path, expected, references)?;
     Ok(path)
 }
 
@@ -461,9 +475,12 @@ impl Client {
             }
             .into());
         }
+        let task = Task::start("looking up store paths");
         let Some(objects) = resolve_caches(roots, caches)? else {
+            task.finish();
             return Ok(None);
         };
+        task.finish();
         validate(&objects)?;
         // Cover stage cleanup, publication and warm verification. Concurrent
         // installers share this lock. Only a GC snapshot needs exclusivity.
@@ -562,6 +579,7 @@ impl Client {
         } else {
             known
         };
+        let task = Task::counted("installing store paths", objects.len() as u64);
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
         let mut transfer_budget = MAX_CLOSURE_SIZE;
@@ -578,6 +596,7 @@ impl Client {
                 continue;
             }
             let name = &object.store_path[PREFIX.len()..];
+            task.message(object.store_path.clone());
             let path = store.join(name);
             let links = nar::Links {
                 store: &store,
@@ -657,6 +676,7 @@ impl Client {
             // A dependent's own sync precedes its rename, so it can never
             // be durable without this object.
             verified.insert(object.store_path.as_str());
+            task.advance(1);
         }
         // Each object's contents were synced before its rename, so syncing
         // the store directory, which holds every rename, covers them all.
@@ -670,6 +690,7 @@ impl Client {
                 })?;
             }
         }
+        task.finish();
         let installed = objects
             .into_iter()
             .map(|record| Installed {

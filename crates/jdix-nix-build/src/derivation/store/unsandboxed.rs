@@ -6,6 +6,8 @@ use super::{Built, STORE, StorePlan, remove_tree};
 use crate::{BuildError, LocalObject};
 use BuildError::{Invalid, Unsupported};
 use command_fds::{CommandFdExt, FdMapping};
+use jdix_store::Object;
+use jdix_store::gc::{Lease, Registry, UnrecordedLease};
 use jdix_store::system::{Claim, SystemStore};
 use rustix::process::{Pid, Signal};
 use std::fs;
@@ -108,7 +110,29 @@ impl StorePlan {
         let lock = reserve(&self.directory)?;
         let mut keep = Keep::No;
         let result = HeldStore::open(&system).and_then(|store| {
-            let inputs = claim_inputs(&system, &store, self.closure.values())?;
+            let (inputs, in_place) = claim_inputs(&system, &store, self.closure.values())?;
+            // The inputs used in place are kept from GC until the build ends.
+            let registry = match registry(&system) {
+                Ok(registry) => registry,
+                Err(error) => {
+                    release_inputs(inputs)?;
+                    return Err(error);
+                }
+            };
+            let mut objects = match kept_inputs(registry.as_ref(), &store, &in_place) {
+                Ok(objects) => objects,
+                Err(error) => {
+                    release_inputs(inputs)?;
+                    return Err(error);
+                }
+            };
+            let leases = match lease_inputs(registry.as_ref(), &store, &mut objects) {
+                Ok(leases) => leases,
+                Err(error) => {
+                    release_inputs(inputs)?;
+                    return Err(error);
+                }
+            };
             let outputs = self
                 .outputs
                 .values()
@@ -119,7 +143,7 @@ impl StorePlan {
                     store.check(&system)?;
                     Ok(outputs)
                 });
-            match outputs {
+            let result = match outputs {
                 Ok(outputs) => {
                     self.run_unsandboxed(&store, &lock, outputs, inputs, &mut keep, open)
                 }
@@ -127,7 +151,13 @@ impl StorePlan {
                     release_inputs(inputs)?;
                     Err(error)
                 }
+            };
+            // Processes the builder started may still read the inputs: keep
+            // them until this process exits.
+            if !matches!(keep, Keep::No) {
+                std::mem::forget(leases);
             }
+            result
         });
         match keep {
             Keep::No if result.is_err() => {
@@ -180,6 +210,10 @@ impl StorePlan {
             ));
         }
         let mut command = self.host_command(&build, &locks)?;
+        let mut capture = super::log::Capture::attach(
+            &mut command,
+            super::log::display_name(self.outputs.values().map(String::as_str)),
+        )?;
         let subreaper = Subreaper::hold()?;
         let spawned = command
             .spawn()
@@ -199,7 +233,7 @@ impl StorePlan {
         // Close this process's copies of the builder's descriptors.
         drop(command);
         let status = child
-            .wait()
+            .wait(capture.as_mut())
             .map_err(|error| self.builder_error("wait for", error));
         // Nothing the builder started may write once a claim is released.
         // If something outlives SIGKILL and holds every lock the builder
@@ -208,7 +242,11 @@ impl StorePlan {
         // holds fewer, or the processes can't be listed, keep the claims and
         // the build directory locked until this process exits. Either way,
         // the next build and the next sweep remove what is left after that.
-        if let Err(error) = child.settle() {
+        let settled = child.settle();
+        if let Some(capture) = &mut capture {
+            let _ = capture.drain_after_exit();
+        }
+        if let Err(error) = settled {
             if child.survivors_hold_every_lock {
                 for (_, claim) in claims {
                     claim.abandon();
@@ -233,6 +271,9 @@ impl StorePlan {
             release(claims)?;
             inputs?;
             return Err(BuildError::Failed(status));
+        }
+        if let Some(capture) = capture {
+            capture.finish();
         }
         if let Err(error) = inputs {
             release(claims)?;
@@ -358,6 +399,222 @@ fn open_up_tree(path: &Path, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// The system store's GC registry, if it has one.
+fn registry(system: &SystemStore) -> Result<Option<Registry>, BuildError> {
+    match Registry::open(&system.path()) {
+        Ok(registry) => Ok(Some(registry)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+struct InputLeases<'a> {
+    _recorded: Vec<Lease<'a>>,
+    _unrecorded: Vec<UnrecordedLease>,
+}
+
+enum KeptInput {
+    Recorded {
+        object: Object,
+        refreshed: Option<Object>,
+    },
+    Unrecorded {
+        store_path: String,
+        nar_hash: String,
+        inode: u64,
+        /// Populated only if a concurrent writer records the entry before
+        /// `Registry::lease_unrecorded` runs.
+        promoted: Option<Object>,
+        refreshed: Option<Object>,
+    },
+}
+
+fn same_identity(a: &Object, b: &Object) -> bool {
+    a.store_path == b.store_path
+        && a.nar_hash == b.nar_hash
+        && a.nar_size == b.nar_size
+        && a.references == b.references
+}
+
+fn check_nar_hash(store_path: &str, actual: &str, expected: &str) -> Result<(), BuildError> {
+    if actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{store_path} in the system store does not have the input's NAR hash {expected}"
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn verify_unrecorded(store: &HeldStore, expected: &LocalObject) -> Result<KeptInput, BuildError> {
+    let name = &expected.store_path[STORE.len()..];
+    let Some(before) = store.entry(name) else {
+        return Err(gone(&expected.store_path));
+    };
+    let digest = match crate::output::nar_digest::<sha2::Sha256>(&store.path(name)) {
+        Ok(digest) => digest,
+        Err(_) if store.entry(name).is_none() => return Err(gone(&expected.store_path)),
+        Err(error) => return Err(error),
+    };
+    let Some(after) = store.entry(name) else {
+        return Err(gone(&expected.store_path));
+    };
+    if after.st_ino != before.st_ino {
+        return Err(gone(&expected.store_path));
+    }
+    let actual = super::nix32(&digest.into());
+    check_nar_hash(&expected.store_path, &actual, &expected.nar_hash)?;
+    Ok(KeptInput::Unrecorded {
+        store_path: expected.store_path.clone(),
+        nar_hash: expected.nar_hash.clone(),
+        inode: after.st_ino,
+        promoted: None,
+        refreshed: None,
+    })
+}
+
+/// The objects among the inputs used in place, to lease: recorded local
+/// outputs, signed ones (such as cached outputs), and unrecorded entries
+/// (which a concurrent warm import or signed install could otherwise record
+/// while the builder is still reading them).
+fn kept_inputs(
+    registry: Option<&Registry>,
+    store: &HeldStore,
+    in_place: &[&LocalObject],
+) -> Result<Vec<KeptInput>, BuildError> {
+    let Some(registry) = registry else {
+        return Ok(Vec::new());
+    };
+    let mut objects = Vec::new();
+    for expected in in_place {
+        if let Some(object) = recorded(registry, &expected.store_path)? {
+            check_nar_hash(&expected.store_path, &object.nar_hash, &expected.nar_hash)?;
+            objects.push(KeptInput::Recorded {
+                object,
+                refreshed: None,
+            });
+        } else {
+            objects.push(verify_unrecorded(store, expected)?);
+        }
+    }
+    Ok(objects)
+}
+
+/// The object recorded at `path`, preferring a signed proof over a local
+/// record the same way [Registry::objects] and root registration do.
+fn recorded(registry: &Registry, path: &str) -> io::Result<Option<Object>> {
+    match registry.signed(path)? {
+        Some(object) => Ok(Some(object)),
+        None => registry.local(path),
+    }
+}
+
+fn lease_recorded<'a>(
+    registry: &'a Registry,
+    initial: &'a Object,
+    refreshed: &'a mut Option<Object>,
+) -> Result<Lease<'a>, BuildError> {
+    let target = match registry.lease(initial) {
+        Ok(lease) => {
+            if !recorded(registry, &initial.store_path)?
+                .as_ref()
+                .is_some_and(|current| same_identity(current, initial))
+            {
+                return Err(gone(&initial.store_path));
+            }
+            return Ok(lease);
+        }
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            let Some(current) = recorded(registry, &initial.store_path)? else {
+                return Err(error.into());
+            };
+            if same_identity(&current, initial) {
+                return Err(error.into());
+            }
+            check_nar_hash(&initial.store_path, &current.nar_hash, &initial.nar_hash)?;
+            refreshed.insert(current)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let lease = registry.lease(target)?;
+    if !recorded(registry, &target.store_path)?
+        .as_ref()
+        .is_some_and(|current| same_identity(current, target))
+    {
+        return Err(gone(&target.store_path));
+    }
+    Ok(lease)
+}
+
+/// Lease each object, then check it is still the one at its path, as
+/// [Registry::local], [Registry::signed] and [Registry::lease_unrecorded] ask:
+/// GC may have removed it before the lease, or a concurrent writer may have
+/// recorded an unrecorded entry before `lease_unrecorded` took the lock.
+fn lease_inputs<'a>(
+    registry: Option<&'a Registry>,
+    store: &HeldStore,
+    objects: &'a mut [KeptInput],
+) -> Result<InputLeases<'a>, BuildError> {
+    let Some(registry) = registry else {
+        return Ok(InputLeases {
+            _recorded: Vec::new(),
+            _unrecorded: Vec::new(),
+        });
+    };
+    let mut recorded_leases = Vec::new();
+    let mut unrecorded_leases = Vec::new();
+    for item in objects.iter_mut() {
+        let lease = match item {
+            KeptInput::Recorded { object, refreshed } => {
+                lease_recorded(registry, object, refreshed)?
+            }
+            KeptInput::Unrecorded {
+                store_path,
+                nar_hash,
+                inode,
+                promoted,
+                refreshed,
+            } => match registry.lease_unrecorded(store_path, nar_hash) {
+                Ok(Some(lease)) => {
+                    let name = &store_path[STORE.len()..];
+                    if store.entry(name).is_none_or(|meta| meta.st_ino != *inode) {
+                        return Err(gone(store_path));
+                    }
+                    unrecorded_leases.push(lease);
+                    continue;
+                }
+                Ok(None) => {
+                    let Some(current) = recorded(registry, store_path)? else {
+                        return Err(gone(store_path));
+                    };
+                    check_nar_hash(store_path, &current.nar_hash, nar_hash)?;
+                    lease_recorded(registry, promoted.insert(current), refreshed)?
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(gone(store_path));
+                }
+                Err(error) => return Err(error.into()),
+            },
+        };
+        recorded_leases.push(lease);
+    }
+    Ok(InputLeases {
+        _recorded: recorded_leases,
+        _unrecorded: unrecorded_leases,
+    })
+}
+
+fn gone(path: &str) -> BuildError {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("input {path} left the system store during the build; retry it"),
+    )
+    .into()
+}
+
 /// Release every claim, removing what the build left at each path.
 fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
     claims
@@ -374,26 +631,29 @@ fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
 /// after this process dies, removes the copy, so an unsandboxed build adds
 /// no object to the store that reclaim can't account for. An input another
 /// build has claimed fails this one.
+/// Returns the claims and the inputs used in place.
 fn claim_inputs<'a>(
     system: &SystemStore,
     store: &HeldStore,
     closure: impl IntoIterator<Item = &'a LocalObject>,
-) -> Result<Vec<Claim>, BuildError> {
+) -> Result<(Vec<Claim>, Vec<&'a LocalObject>), BuildError> {
     let mut claims = Vec::new();
+    let mut in_place = Vec::new();
     for object in closure {
         if object.path.as_os_str() == object.store_path.as_str() {
+            in_place.push(object);
             continue;
         }
         match claim_input(system, store, object) {
             Ok(Some(claim)) => claims.push(claim),
-            Ok(None) => {}
+            Ok(None) => in_place.push(object),
             Err(error) => {
                 release_inputs(claims)?;
                 return Err(error);
             }
         }
     }
-    Ok(claims)
+    Ok((claims, in_place))
 }
 
 fn claim_input(
@@ -542,6 +802,7 @@ fn warn(plan: &StorePlan) {
         .values()
         .map(|name| format!("{STORE}{name}"))
         .collect();
+    let _paused = jdix_core::progress::pause();
     eprintln!(
         "warning: building {} WITHOUT A SANDBOX. The builder runs as this user with \
          the host's files, network and /bin/sh, and can change anything this user \
@@ -583,13 +844,20 @@ enum Keep {
 }
 
 impl Reap {
-    /// Wait for the builder itself to exit.
-    fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+    /// Wait for the builder itself to exit, draining its captured output when
+    /// progress is enabled.
+    fn wait(
+        &mut self,
+        capture: Option<&mut super::log::Capture>,
+    ) -> io::Result<std::process::ExitStatus> {
         let mut child = self
             .child
             .take()
             .ok_or_else(|| io::Error::other("builder already waited for"))?;
-        child.wait()
+        match capture {
+            Some(capture) => capture.wait_running(&mut child),
+            None => child.wait(),
+        }
     }
 
     /// Kill what the builder started until none of it is left: every live

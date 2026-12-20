@@ -8,6 +8,7 @@ use super::{Checkpoint, Error, Snapshot};
 use crate::tree::{BUCKET_LIMIT, ROOT_LIMIT};
 use crate::{SHARD_LIMIT, Shard, digest};
 use cache::{Cache, Object};
+use jdix_core::progress::Task;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -108,9 +109,16 @@ impl Client {
         now: u64,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Shard> {
-        self.load(tool, system, now, true, |path| fetch(path).map(Some))?
-            .0
-            .shard()
+        let task = Task::start(format!("refreshing the package index for {tool}"));
+        let lookup = self
+            .load(tool, system, now, true, |path| {
+                task.message(path);
+                fetch(path).map(Some)
+            })?
+            .0;
+        // A verified absence is a finished lookup, not a failed one.
+        task.finish();
+        lookup.shard()
     }
 
     /// Use the accepted checkpoint without consulting the channel. Fetch
@@ -123,9 +131,16 @@ impl Client {
         now: u64,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Shard> {
-        self.load(tool, system, now, false, |path| fetch(path).map(Some))?
-            .0
-            .shard()
+        let task = Task::start(format!("looking up {tool} in the package index"));
+        let lookup = self
+            .load(tool, system, now, false, |path| {
+                task.message(path);
+                fetch(path).map(Some)
+            })?
+            .0;
+        // A verified absence is a finished lookup, not a failed one.
+        task.finish();
+        lookup.shard()
     }
 
     /// Offline only. Missing, corrupt or expired metadata is an error.

@@ -154,6 +154,7 @@ jobs:
           bash "$RUNNER_TEMP/package-publishable.sh"
       # release-plz orders runtime dependencies, but Cargo also resolves the
       # versioned dev-dependency on store when packaging jdix-nix-build.
+      # jdix-store itself depends on jdix-core, so include both here.
       # Use the same release logic for retries and leave tagging to the root.
       - name: Select the store crate before its test consumers
         run: |
@@ -165,10 +166,14 @@ jobs:
           git_release_enable = false
 
           [[package]]
+          name = "jdix-core"
+          release = true
+
+          [[package]]
           name = "jdix-store"
           release = true
           TOML
-      - name: Publish jdix-store
+      - name: Publish jdix-core and jdix-store
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release

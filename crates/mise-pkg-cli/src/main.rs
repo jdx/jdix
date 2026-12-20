@@ -85,7 +85,10 @@ fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    jdix_ui::progress::init();
+    let result = run();
+    jdix_ui::progress::stop();
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("mise-pkg: {err}");

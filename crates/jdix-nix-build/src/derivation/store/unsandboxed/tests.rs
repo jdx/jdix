@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 const OUT: &str = "cccccccccccccccccccccccccccccccc-out";
 const OTHER: &str = "dddddddddddddddddddddddddddddddd-other";
+const SIGNED: &str = "ffffffffffffffffffffffffffffffff-signed";
 
 /// A system store set up for this user under a temporary root, as
 /// `mise-pkg store system setup` lays it out, and a builds directory.
@@ -574,6 +575,304 @@ fn an_input_already_in_the_store_stays() {
 }
 
 #[test]
+fn an_input_used_in_place_survives_reclaim_while_the_build_runs() {
+    let fixture = Fixture::new();
+    let registry = jdix_store::gc::Registry::initialize(&fixture.store).unwrap();
+    let input = private_input(&fixture);
+    crate::closure::publish_in_system_store(vec![input.clone()], &fixture.open().unwrap()).unwrap();
+    let client = jdix_store::Client::default();
+    let reclaim = |now| registry.reclaim(&client, now, 10, 10, || Ok(vec![]));
+    // Unrooted, its grace period starts.
+    assert_eq!(reclaim(1).unwrap().objects, 0);
+    // The builder waits, before it writes anything, while GC runs long
+    // past the grace period.
+    let signals = tempfile::tempdir().unwrap();
+    let mut plan = fixture.plan(
+        r#"touch "$signals/started"; while [ ! -e "$signals/go" ]; do sleep 0.05; done
+           mkdir -p "$out" && "$input/bin/tool" > "$out/ran""#,
+    );
+    plan.env.insert(
+        "input".into(),
+        fixture.store.join(INPUT).display().to_string(),
+    );
+    plan.env
+        .insert("signals".into(), signals.path().display().to_string());
+    plan.closure.insert(input.store_path.clone(), input.clone());
+    let during = std::thread::scope(|scope| {
+        let gc = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !signals.path().join("started").exists() {
+                assert!(Instant::now() < deadline, "the builder never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let reclaimed = reclaim(100).map(|reclaimed| reclaimed.objects);
+            fs::write(signals.path().join("go"), "").unwrap();
+            reclaimed
+        });
+        let built = plan.execute_unsandboxed_in(&|| fixture.open());
+        (built, gc.join().unwrap())
+    });
+    let (built, reclaimed) = during;
+    assert_eq!(reclaimed.unwrap(), 0);
+    let built = built.unwrap();
+    assert_eq!(
+        fs::read_to_string(built.outputs["out"].object.path.join("ran")).unwrap(),
+        "from-input\n"
+    );
+    // Once the build is done, nothing keeps it: its grace period starts
+    // again, and it goes once that has passed.
+    assert_eq!(reclaim(200).unwrap().objects, 0);
+    assert!(fixture.store.join(INPUT).exists());
+    assert_eq!(reclaim(211).unwrap().objects, 1);
+    assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
+
+    // If another local output replaces the path with different bytes before the
+    // build leases it, an in-place input whose recorded NAR hash differs from
+    // the plan's expected hash is refused rather than leased.
+    let other = Fixture::new();
+    let mut replacement = private_input(&other);
+    fs::set_permissions(&replacement.path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        replacement.path.join("data"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fs::write(replacement.path.join("data"), "replaced").unwrap();
+    crate::output::canonicalize(&replacement.path, 0).unwrap();
+    let digest = crate::output::nar_digest::<sha2::Sha256>(&replacement.path).unwrap();
+    replacement.nar_hash = crate::derivation::store::nix32(&digest.into());
+    crate::closure::publish_in_system_store(vec![replacement], &fixture.open().unwrap()).unwrap();
+    let mut in_place_expected = input.clone();
+    in_place_expected.path = PathBuf::from(&input.store_path);
+    let mut second = fixture.plan(r#"mkdir -p "$out""#);
+    second.directory = fixture.builds.join("fixture-replaced");
+    second
+        .closure
+        .insert(in_place_expected.store_path.clone(), in_place_expected);
+    let error = second
+        .execute_unsandboxed_in(&|| fixture.open())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not have the input's NAR hash"),
+        "{error}"
+    );
+}
+
+/// A signed input installed through the registry, as a cached output is,
+/// with the client that trusts its key.
+fn signed_input(
+    fixture: &Fixture,
+    registry: &jdix_store::gc::Registry,
+) -> (LocalObject, jdix_store::Client) {
+    use base64::prelude::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::Digest;
+    let path = format!("{STORE}{SIGNED}");
+    // A NAR of one regular file.
+    let mut nar = Vec::new();
+    for token in [
+        "nix-archive-1",
+        "(",
+        "type",
+        "regular",
+        "contents",
+        "signed-data\n",
+        ")",
+    ] {
+        nar.extend((token.len() as u64).to_le_bytes());
+        nar.extend(token.as_bytes());
+        nar.resize(nar.len().next_multiple_of(8), 0);
+    }
+    let nix32 = |bytes: &[u8]| crate::derivation::store::nix32(&sha2::Sha256::digest(bytes).into());
+    // With its `sha256:` prefix.
+    let hash = nix32(&nar);
+    let signer = SigningKey::from_bytes(&[9; 32]);
+    let public = BASE64_STANDARD.encode(signer.verifying_key().as_bytes());
+    let client = jdix_store::Client::new(&format!("test:{public}")).unwrap();
+    let signature = signer.sign(format!("1;{path};{hash};{};", nar.len()).as_bytes());
+    let info = format!(
+        "StorePath: {path}\nReferences: \nNarHash: {hash}\nNarSize: {size}\n\
+         FileSize: {size}\nFileHash: {hash}\nCompression: none\n\
+         URL: nar/{}.nar\nSig: test:{}\n",
+        &hash[7..],
+        BASE64_STANDARD.encode(signature.to_bytes()),
+        size = nar.len(),
+    );
+    let fetch = |key: &str| -> io::Result<&[u8]> {
+        Ok(if key.starts_with("nar/") {
+            &nar
+        } else {
+            info.as_bytes()
+        })
+    };
+    drop(registry.install(&client, &path, fetch).unwrap());
+    let object = LocalObject {
+        store_path: path,
+        nar_hash: hash,
+        path: fixture.root.join("unused"),
+        references: BTreeSet::new(),
+    };
+    (object, client)
+}
+
+#[test]
+fn a_signed_input_used_in_place_survives_reclaim_while_the_build_runs() {
+    let fixture = Fixture::new();
+    let registry = jdix_store::gc::Registry::initialize(&fixture.store).unwrap();
+    let (input, client) = signed_input(&fixture, &registry);
+    let reclaim = |now| registry.reclaim(&client, now, 10, 10, || Ok(vec![]));
+    // Unrooted, its grace period starts.
+    assert_eq!(reclaim(1).unwrap().objects, 0);
+    // The builder waits, before it writes anything, while GC runs long
+    // past the grace period.
+    let signals = tempfile::tempdir().unwrap();
+    let mut plan = fixture.plan(
+        r#"touch "$signals/started"; while [ ! -e "$signals/go" ]; do sleep 0.05; done
+           mkdir -p "$out" && cat "$input" > "$out/ran""#,
+    );
+    plan.env.insert(
+        "input".into(),
+        fixture.store.join(SIGNED).display().to_string(),
+    );
+    plan.env
+        .insert("signals".into(), signals.path().display().to_string());
+    plan.closure.insert(input.store_path.clone(), input.clone());
+    let (built, reclaimed) = std::thread::scope(|scope| {
+        let gc = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !signals.path().join("started").exists() {
+                assert!(Instant::now() < deadline, "the builder never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let reclaimed = reclaim(100).map(|reclaimed| reclaimed.objects);
+            fs::write(signals.path().join("go"), "").unwrap();
+            reclaimed
+        });
+        let built = plan.execute_unsandboxed_in(&|| fixture.open());
+        (built, gc.join().unwrap())
+    });
+    assert_eq!(reclaimed.unwrap(), 0);
+    let built = built.unwrap();
+    assert_eq!(
+        fs::read_to_string(built.outputs["out"].object.path.join("ran")).unwrap(),
+        "signed-data\n"
+    );
+    // Once the build is done, nothing keeps it.
+    assert_eq!(reclaim(200).unwrap().objects, 0);
+    assert_eq!(reclaim(211).unwrap().objects, 1);
+    assert!(fixture.store.join(SIGNED).symlink_metadata().is_err());
+}
+
+#[test]
+fn an_unrecorded_input_recorded_mid_build_survives_reclaim() {
+    let fixture = Fixture::new();
+    let input = private_input(&fixture);
+    // Publish before the GC registry exists so the store entry starts with
+    // neither a local record nor a signed proof.
+    crate::closure::publish_in_system_store(vec![input.clone()], &fixture.open().unwrap()).unwrap();
+    let registry = jdix_store::gc::Registry::initialize(&fixture.store).unwrap();
+    // Leave a stale `.local` record for a different inode (0) with a different
+    // reference list: `Registry::local` still returns `None`, and leasing the
+    // unrecorded entry must ignore the stale record rather than conflict with it.
+    let local_dir = fixture.store.join(".mise-pkg-roots-v1/local-v1");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&local_dir)
+        .unwrap();
+    let stale_record = format!(
+        "mise-pkg local v1\n{}\n{}\n1\n0\n{STORE}{OTHER}\n",
+        input.store_path, input.nar_hash
+    );
+    let stale_path = local_dir.join(format!("{}.local", &INPUT[..32]));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&stale_path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, stale_record.as_bytes()))
+        .unwrap();
+    assert_eq!(registry.local(&input.store_path).unwrap(), None);
+    assert_eq!(registry.signed(&input.store_path).unwrap(), None);
+
+    // Also publish an unrelated recorded local output and a declared dependency
+    // so we can prove mid-build `Registry::reclaim` succeeds (reclaiming the
+    // unrelated output) while retaining both `input` and a newly declared
+    // reference added by a mid-build warm import.
+    let other_fixture = Fixture::new();
+    let mut dep = private_input(&other_fixture);
+    dep.store_path = format!("{STORE}{OTHER}");
+    let garbage_fixture = Fixture::new();
+    let mut garbage = private_input(&garbage_fixture);
+    garbage.store_path = format!("{STORE}{OUT}-unused");
+    crate::closure::publish_in_system_store(
+        vec![dep.clone(), garbage.clone()],
+        &fixture.open().unwrap(),
+    )
+    .unwrap();
+
+    let client = jdix_store::Client::default();
+    let reclaim = |now| registry.reclaim(&client, now, 10, 10, || Ok(vec![]));
+
+    let signals = tempfile::tempdir().unwrap();
+    let mut plan = fixture.plan(
+        r#"touch "$signals/started"; while [ ! -e "$signals/go" ]; do sleep 0.05; done
+           mkdir -p "$out" && "$input/bin/tool" > "$out/ran""#,
+    );
+    plan.env.insert(
+        "input".into(),
+        fixture.store.join(INPUT).display().to_string(),
+    );
+    plan.env
+        .insert("signals".into(), signals.path().display().to_string());
+    plan.closure.insert(input.store_path.clone(), input.clone());
+    let (built, reclaimed) = std::thread::scope(|scope| {
+        let gc = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !signals.path().join("started").exists() {
+                assert!(Instant::now() < deadline, "the builder never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // A concurrent warm import records the existing entry mid-build
+            // WITH an extra declared reference (`dep`), replacing the stale
+            // `.local` record. GC then runs past grace: it must succeed without
+            // failing closed, collect `garbage` (1 object), and keep both
+            // `input` and `dep`.
+            let mut recorded_with_dep = input.clone();
+            recorded_with_dep.references.insert(dep.store_path.clone());
+            crate::closure::publish_in_system_store(
+                vec![recorded_with_dep],
+                &fixture.open().unwrap(),
+            )
+            .unwrap();
+            assert!(registry.local(&input.store_path).unwrap().is_some());
+            assert_eq!(reclaim(1).unwrap().objects, 0);
+            let reclaimed = reclaim(100).map(|reclaimed| reclaimed.objects);
+            fs::write(signals.path().join("go"), "").unwrap();
+            reclaimed
+        });
+        let built = plan.execute_unsandboxed_in(&|| fixture.open());
+        (built, gc.join().unwrap())
+    });
+    assert_eq!(reclaimed.unwrap(), 1);
+    assert!(!fixture.store.join(format!("{OUT}-unused")).exists());
+    assert!(fixture.store.join(INPUT).exists());
+    assert!(fixture.store.join(OTHER).exists());
+    let built = built.unwrap();
+    assert_eq!(
+        fs::read_to_string(built.outputs["out"].object.path.join("ran")).unwrap(),
+        "from-input\n"
+    );
+    // Once the build finishes and releases its lease, GC can reclaim `input`
+    // and `dep` after grace.
+    assert_eq!(reclaim(200).unwrap().objects, 0);
+    assert_eq!(reclaim(211).unwrap().objects, 2);
+    assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
+    assert!(fixture.store.join(OTHER).symlink_metadata().is_err());
+}
+
+#[test]
 fn a_process_that_only_opens_a_claim_is_left_alone() {
     let setsid = Path::new("/usr/bin/setsid");
     if !setsid.exists() {
@@ -894,6 +1193,31 @@ fn what_an_exited_builder_leaves_is_still_found() {
     assert!(found);
     assert!(killed.is_empty(), "the adopted child was not reaped");
     assert!(process_stat(left).is_none_or(|stat| stat.parent != me));
+}
+
+#[test]
+fn reports_builder_output_to_progress() {
+    use jdix_core::progress::{Event, Outcome, Recorder, outcomes};
+
+    let fixture = Fixture::new();
+    let (built, events) = Recorder::record(|| {
+        fixture
+            .build(r#"echo compiling; echo linking >&2; mkdir -p "$out" && echo ok > "$out/ok""#)
+            .unwrap()
+    });
+    assert!(built.outputs.contains_key("out"));
+    let logs: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Log { line, .. } => Some(line.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logs, ["compiling", "linking"]);
+    assert_eq!(
+        outcomes(&events),
+        [("building out".to_owned(), Outcome::Done)]
+    );
 }
 
 /// A lock on a file, held by a `flock` child. Held in a process of its own

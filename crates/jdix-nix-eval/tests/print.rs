@@ -83,6 +83,30 @@ fn fragment(outputs: &str, path: &str) -> Result<EvaluatedAttribute, Error> {
 }
 
 #[test]
+fn an_evaluation_is_reported_as_a_task() {
+    use jdix_core::progress::{Outcome, Recorder, outcomes};
+    let outputs = "{ packages.x86_64-linux.hello = 1; }";
+    let (found, events) = Recorder::record(|| fragment(outputs, "hello"));
+    found.unwrap();
+    assert_eq!(
+        outcomes(&events),
+        [("evaluating hello".to_owned(), Outcome::Done)]
+    );
+    let (missing, events) = Recorder::record(|| fragment(outputs, "nope"));
+    missing.unwrap_err();
+    assert_eq!(
+        outcomes(&events),
+        [("evaluating nope".to_owned(), Outcome::Failed)]
+    );
+    let (_, events) =
+        Recorder::record(|| flake(outputs, AttributeRequest::new(Attribute::Outputs)));
+    assert_eq!(
+        jdix_core::progress::labels(&events),
+        ["evaluating flake outputs"]
+    );
+}
+
+#[test]
 fn print_plain_values_as_nix_2_36_does() {
     for (source, printed) in [
         ("42", "42"),

@@ -103,6 +103,17 @@ impl Client {
     }
 
     pub(crate) fn parse(&self, path: &str, text: &str) -> Result<Object, &'static str> {
+        self.parse_with(path, text, true)
+    }
+
+    /// [Self::parse] without checking any signature, for metadata this
+    /// store recorded after it was authenticated, and only to register a
+    /// root against: a root retains an object and authorizes nothing.
+    pub(crate) fn parse_recorded(path: &str, text: &str) -> Result<Object, &'static str> {
+        Self { keys: Vec::new() }.parse_with(path, text, false)
+    }
+
+    fn parse_with(&self, path: &str, text: &str, verify: bool) -> Result<Object, &'static str> {
         let mut fields = HashMap::new();
         let mut signatures = Vec::new();
         for line in text.lines() {
@@ -149,9 +160,10 @@ impl Client {
             return Err("duplicate reference");
         }
         let fingerprint = format!("1;{path};{nar_hash};{nar_size};{}", references.join(","));
-        if !signatures
-            .iter()
-            .any(|sig| self.verifies(&fingerprint, sig))
+        if verify
+            && !signatures
+                .iter()
+                .any(|sig| self.verifies(&fingerprint, sig))
         {
             return Err("no valid trusted signature");
         }

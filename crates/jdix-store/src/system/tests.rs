@@ -324,7 +324,30 @@ fn setup_runs_only_what_is_left_and_then_nothing() {
     assert!(!reboot);
 
     let mut runner = FakeRoot::new(root.path());
-    plan.run_with(&mut runner, || Ok(host.clone())).unwrap();
+    let ((), events) = jdix_core::progress::Recorder::record(|| {
+        plan.run_with(&mut runner, || Ok(host.clone())).unwrap()
+    });
+    // One counted task, through every step, done or not.
+    assert!(matches!(
+        &events[0],
+        jdix_core::progress::Event::Start { label, total: Some(11), .. }
+            if label == "setting up the system store"
+    ));
+    let advanced: u64 = events
+        .iter()
+        .map(|event| match event {
+            jdix_core::progress::Event::Advance { by, .. } => *by,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(advanced, 11);
+    assert_eq!(
+        jdix_core::progress::outcomes(&events),
+        [(
+            "setting up the system store".to_owned(),
+            jdix_core::progress::Outcome::Done
+        )]
+    );
     // The chown had nothing to do, since the test user owns the store.
     assert_eq!(
         runner.ran,
@@ -797,7 +820,7 @@ fn imports_a_local_output_verbatim_and_verifies_it() {
     let archive = output_nar("#!/bin/sh\n");
     let size = archive.len() as u64;
     let path = store
-        .import_nar(BUILT, size, &hash(&archive), &archive[..])
+        .import_nar(BUILT, size, &hash(&archive), &[], &archive[..])
         .unwrap();
     assert_eq!(path, store.path().join(&BUILT[11..]));
     assert_eq!(fs::read(path.join("bin")).unwrap(), b"#!/bin/sh\n");
@@ -808,12 +831,12 @@ fn imports_a_local_output_verbatim_and_verifies_it() {
     );
     // Importing the same bytes again verifies the existing object.
     store
-        .import_nar(BUILT, size, &hash(&archive), &archive[..])
+        .import_nar(BUILT, size, &hash(&archive), &[], &archive[..])
         .unwrap();
     // Different bytes for the same path never replace it.
     let other = output_nar("#!/bin/bash\n");
     let error = store
-        .import_nar(BUILT, other.len() as u64, &hash(&other), &other[..])
+        .import_nar(BUILT, other.len() as u64, &hash(&other), &[], &other[..])
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     assert_eq!(fs::read(path.join("bin")).unwrap(), b"#!/bin/sh\n");
@@ -827,7 +850,7 @@ fn refuses_an_import_that_does_not_match_its_hash() {
     let claimed = hash(&output_nar("something else"));
     assert!(
         store
-            .import_nar(BUILT, archive.len() as u64, &claimed, &archive[..])
+            .import_nar(BUILT, archive.len() as u64, &claimed, &[], &archive[..])
             .is_err()
     );
     assert!(!store.path().join(&BUILT[11..]).exists());
@@ -1406,7 +1429,7 @@ fn an_import_never_recreates_a_store_removed_since_it_was_opened() {
     let size = archive.len() as u64;
     assert!(
         store
-            .import_nar(BUILT, size, &hash(&archive), &archive[..])
+            .import_nar(BUILT, size, &hash(&archive), &[], &archive[..])
             .is_err()
     );
     assert!(!store.path().exists());
@@ -1416,7 +1439,7 @@ fn an_import_never_recreates_a_store_removed_since_it_was_opened() {
     fs::remove_file(root.path().join("nix/.mise-pkg-store")).unwrap();
     assert!(
         store
-            .import_nar(BUILT, size, &hash(&archive), &archive[..])
+            .import_nar(BUILT, size, &hash(&archive), &[], &archive[..])
             .is_err()
     );
     assert_eq!(fs::read_dir(store.path()).unwrap().count(), 0);

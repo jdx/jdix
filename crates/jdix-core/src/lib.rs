@@ -3,6 +3,7 @@
 mod env_code;
 mod file_lock;
 mod policy;
+pub mod progress;
 
 pub use env_code::{
     CODE_BEARING, CODE_BEARING_PREFIXES, CodeClass, DATA_EXCEPTIONS, EnvPolicy,

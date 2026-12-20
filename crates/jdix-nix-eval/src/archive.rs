@@ -185,10 +185,11 @@ pub(crate) fn on_worker<T: Send>(
     limits: &Limits,
     run: impl FnOnce() -> Result<T> + Send,
 ) -> Result<T> {
+    let progress = jdix_core::progress::context();
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .stack_size(limits.stack_bytes)
-            .spawn_scoped(scope, run)
+            .spawn_scoped(scope, || jdix_core::progress::enter(progress.as_ref(), run))
             .map_err(|_| Error::Limit)?;
         worker
             .join()
