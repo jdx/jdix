@@ -1506,7 +1506,7 @@ fn native_config_files() {
     let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        stderr(&out).contains("unknown field `bogus`"),
+        stderr(&out).contains("unknown setting `bogus`"),
         "{}",
         stderr(&out)
     );
@@ -1765,4 +1765,216 @@ fn a_terminal_under_ci_is_not_a_person() {
     let text = stdout(&out);
     assert!(text.contains("they need a nix-config grant"), "{text}");
     assert!(!text.contains("[y/N]"), "{text}");
+}
+
+#[test]
+fn config_cli_inspects_sets_unsets_and_explains_provenance() {
+    let fx = Fixture::new();
+
+    // Global scope required for `root`.
+    let out = fx
+        .jdix()
+        .args(["config", "set", "root", "/tmp/jdix-nope"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("--global"),
+        "expected --global hint, got: {}",
+        stderr(&out)
+    );
+
+    // `set` normalizes snake_case aliases to canonical kebab-case keys.
+    let out = fx
+        .jdix()
+        .args(["config", "set", "connect_timeout", "25", "--global"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+
+    let out = fx
+        .jdix()
+        .args(["config", "set", "offline", "true", "--local"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(fx.flake.join("jdix.local.toml").is_file());
+
+    // `jdix settings` alias works alongside `jdix config`.
+    let out = fx
+        .jdix()
+        .args(["settings", "get", "connect-timeout"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "25\n");
+
+    let out = fx
+        .jdix()
+        .args(["config", "explain", "offline"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let explained = stdout(&out);
+    assert!(explained.contains("offline = true"), "{explained}");
+    assert!(explained.contains("jdix.local.toml#offline"), "{explained}");
+
+    // Environment overrides file, and CLI flag overrides environment.
+    let out = fx
+        .jdix()
+        .env("JDIX_OFFLINE", "false")
+        .args(["config", "why", "offline"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let env_explained = stdout(&out);
+    assert!(env_explained.contains("offline = false"), "{env_explained}");
+    assert!(env_explained.contains("JDIX_OFFLINE"), "{env_explained}");
+    assert!(
+        env_explained.contains("jdix.local.toml#offline"),
+        "{env_explained}"
+    );
+
+    let out = fx
+        .jdix()
+        .env("JDIX_OFFLINE", "false")
+        .args(["--offline", "config", "get", "offline"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "true\n");
+
+    // `files --json` lists active global and project files in ascending precedence.
+    let out = fx
+        .jdix()
+        .args(["config", "files", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let files_json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let arr = files_json.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{files_json}");
+    assert_eq!(arr[0]["scope"], "global");
+    assert_eq!(arr[1]["scope"], "project");
+    assert!(
+        arr[1]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("jdix.local.toml")
+    );
+
+    // `config --json` lists all settings with metadata.
+    let out = fx.jdix().args(["config", "--json"]).output().unwrap();
+    assert_success(&out);
+    let list_json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(
+        list_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["key"] == "connect-timeout" && entry["value"] == 25),
+        "{list_json}"
+    );
+
+    // `unset` clears the local override.
+    let out = fx
+        .jdix()
+        .args(["config", "unset", "offline", "--local"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let out = fx
+        .jdix()
+        .args(["config", "get", "offline"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "false\n");
+}
+
+#[test]
+fn dot_config_and_local_files_integrate_with_trust_grants() {
+    let fx = Fixture::new();
+    let other = fx.base.join("dot-config-cache");
+    fs::create_dir(&other).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+    fx.publish_to(&other, "hello", &hello_tree(), &key, "dot-1");
+    let public = support::base64(key.verifying_key().as_bytes());
+
+    let dot_dir = fx.flake.join(".config");
+    fs::create_dir_all(&dot_dir).unwrap();
+    let dot_file = dot_dir.join("jdix.toml");
+    fs::write(
+        &dot_file,
+        format!(
+            "extra_substituters = [\"file://{}\"]\nextra_trusted_public_keys = [\"dot-1:{public}\"]\n",
+            other.display()
+        ),
+    )
+    .unwrap();
+    fs::write(fx.flake.join("jdix.local.toml"), "offline = true\n").unwrap();
+
+    // Ungranted project caches must not appear in `jdix config get substituters`
+    // or `jdix config get extra-substituters`.
+    for key in ["substituters", "extra-substituters"] {
+        let out = fx.jdix().args(["config", "get", key]).output().unwrap();
+        assert_success(&out);
+        let other_url = format!("file://{}", other.display());
+        assert!(
+            !stdout(&out).contains(&other_url),
+            "ungranted cache leaked into config get {key}: {}",
+            stdout(&out)
+        );
+    }
+    let other_url = format!("file://{}", other.display());
+
+    // Building fails offline without the grant and prints an allow command
+    // naming the project directory (`fx.flake`), not `fx.flake/.config`.
+    let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    let prefix = format!(
+        "warning: ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  ",
+        dot_file.display()
+    );
+    let line = err
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.lines().next())
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!(
+        line.ends_with(&format!(" {}", fx.flake.display())),
+        "{line}"
+    );
+    run_printed(&fx, line);
+
+    // After granting, `jdix config` reports the granted cache and `build` succeeds.
+    let out = fx
+        .jdix()
+        .args(["config", "explain", "substituters"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let explained = stdout(&out);
+    assert!(explained.contains(&other_url), "{explained}");
+    assert!(explained.contains("nix-config grant"), "{explained}");
+
+    let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
+    assert_success(&out);
+
+    // When both `jdix.local.toml` and `.config/jdix.local.toml` exist,
+    // `--local` edits the higher-precedence `jdix.local.toml`.
+    fs::write(dot_dir.join("jdix.local.toml"), "connect-timeout = 33\n").unwrap();
+    let out = fx
+        .jdix()
+        .args(["config", "set", "connect-timeout", "44", "--local"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let out = fx
+        .jdix()
+        .args(["config", "get", "connect-timeout"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "44\n");
 }

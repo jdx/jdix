@@ -2,28 +2,40 @@
 //! configuration and output, and no `result` links unless asked for. Each verb
 //! runs the same library code as its shim counterpart.
 use super::args::{self, Globals};
+use super::settings::{self, ProjectCaches};
 use super::shell::{self, DevShell, Enter, Hook};
-use super::{Context, Error, Result, config, eval, flake, gc, path_info};
+use super::{Context, Error, Result, eval, flake, gc, path_info, settings_cli};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use usage_rs::{Args, Cli, Subcommands};
 
 /// Build and run flakes without Nix
 #[derive(Cli)]
-#[usage(name = "jdix", bin = "jdix", unknown_flags = "error")]
+#[usage(
+    name = "jdix",
+    bin = "jdix",
+    unknown_flags = "error",
+    config = super::settings::Settings
+)]
 pub struct Native {
     /// Never use the network
-    #[usage(long, global)]
+    #[usage(long, global, setting = "offline")]
     pub offline: bool,
     /// Evaluate for this system
-    #[usage(long, global)]
+    #[usage(long, global, setting = "system")]
     pub system: Option<String>,
     /// More detail on stderr; repeat for more
     #[usage(short = 'v', long, count, global)]
     pub verbose: u8,
     /// Do not warn about a dirty Git tree
-    #[usage(long, global)]
-    pub no_warn_dirty: bool,
+    #[usage(
+        long = "no-warn-dirty",
+        action = usage_rs::ArgAction::SetFalse,
+        default = "true",
+        global = true,
+        setting = "warn-dirty"
+    )]
+    pub warn_dirty: bool,
     #[usage(subcommand)]
     pub command: Verb,
 }
@@ -43,8 +55,13 @@ pub enum Verb {
     Prefetch(Prefetch),
     Store(Store),
     Trust(Trust),
+    #[usage(alias = "settings")]
+    Config(settings_cli::ConfigCmd),
     Doctor(Doctor),
     Nix(Nix),
+    /// Print the CLI specification
+    #[usage(hide)]
+    Usage,
 }
 
 /// Sandboxing for the command jdix starts, as in mise
@@ -353,8 +370,8 @@ pub fn run(argv: &[OsString]) -> Result<()> {
     let help = [OsString::from("--help")];
     let argv = if argv.is_empty() { &help[..] } else { argv };
     let refs = words(argv);
-    let cli = match Native::parse_from(&refs) {
-        Ok(cli) => cli,
+    let (cli, cli_layer) = match Native::parse_from_with_settings(&refs) {
+        Ok(parsed) => parsed,
         Err(usage_rs::Error::Help { cmd, long }) => {
             if let Some(text) = usage_rs::help::render(Native::spec(), cmd, long) {
                 print!("{text}");
@@ -367,20 +384,32 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             return Err(Error::Usage(first.trim_start_matches("error: ").to_owned()));
         }
     };
+    let settings::NativeResolution {
+        config,
+        mut resolved,
+        project_caches: requested_project_caches,
+        active_files,
+    } = settings::load_native(&cli_layer)?;
     let globals = Globals {
-        offline: cli.offline,
-        system: cli.system.clone(),
+        offline: config.offline,
+        system: config.system.clone(),
         verbosity: i32::from(cli.verbose),
-        no_warn_dirty: cli.no_warn_dirty,
+        no_warn_dirty: !config.warn_dirty,
         ..Globals::default()
     };
-    let (config, project) = config::Config::load_native(&globals)?;
     let mut ctx = Context { globals, config };
     // Untrusting reads no grants, so an unreadable project file can go.
+    // `jdix config` inspects grants passively without prompting to modify them.
     if !matches!(&cli.command, Verb::Trust(trust) if trust.untrust) {
-        project_caches(&mut ctx, project.as_ref())?;
+        let prompt = !matches!(&cli.command, Verb::Config(_));
+        let granted = project_caches(&mut ctx, &requested_project_caches, prompt)?;
+        settings::record_granted_caches(
+            &mut resolved,
+            &ctx.config.substituters,
+            &ctx.config.trusted_public_keys,
+            &granted,
+        );
     }
-    ctx.globals.offline |= ctx.config.offline;
     match cli.command {
         Verb::Dev(cmd) => {
             cmd.deny.check()?;
@@ -514,53 +543,73 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             StoreVerb::Teardown(cmd) => super::system::teardown(&ctx, cmd.yes),
         },
         Verb::Trust(cmd) => super::trust::trust(&ctx, cmd),
+        Verb::Config(cmd) => settings_cli::run(cmd, &resolved, &active_files),
         Verb::Doctor(_) => super::doctor::doctor(&ctx),
         // Dispatch hands `jdix [flags] nix ...` to the shim before parsing,
         // so only an unusual spelling reaches here.
         Verb::Nix(_) => Err(Error::Usage(
             "put only --offline, --system, -v or --no-warn-dirty before 'nix'".into(),
         )),
+        Verb::Usage => {
+            print!("{}", Native::to_kdl());
+            Ok(())
+        }
     }
 }
 
-/// Apply the caches and keys of the project's `jdix.toml` when a
-/// `nix-config` grant covers them, or a terminal answer allows them.
-fn project_caches(ctx: &mut Context, project: Option<&(PathBuf, config::Native)>) -> Result<()> {
-    let Some((file, project)) = project else {
-        return Ok(());
-    };
-    let (substituters, keys) = project.caches();
-    let Some(requested) = super::trust::requested_caches(substituters, keys)? else {
-        return Ok(());
-    };
-    let dir = file.parent().unwrap_or(std::path::Path::new("."));
-    let root = jdix_flake::source::project_root(dir)?;
-    if super::trust::caches_allowed(&root, &format!("{}", file.display()), &requested)? {
-        let (substituters, keys) = project.caches();
-        for (list, add) in [
-            (&mut ctx.config.substituters, substituters),
-            (&mut ctx.config.trusted_public_keys, keys),
-        ] {
-            for item in add {
-                if !list.contains(&item) {
-                    list.push(item);
+/// Apply the caches and keys of the project's configuration files when a
+/// `nix-config` grant covers them, or (when `allow_prompt` is true) a terminal
+/// answer allows them. Returns the files whose caches were granted.
+fn project_caches(
+    ctx: &mut Context,
+    projects: &[ProjectCaches],
+    allow_prompt: bool,
+) -> Result<Vec<PathBuf>> {
+    let mut granted_files = Vec::new();
+    for project in projects {
+        let Some(requested) = super::trust::requested_caches(
+            project.substituters.clone(),
+            project.trusted_public_keys.clone(),
+        )?
+        else {
+            continue;
+        };
+        let root = jdix_flake::source::project_root(&project.dir)?;
+        let allowed = if allow_prompt {
+            super::trust::caches_allowed(&root, &format!("{}", project.file.display()), &requested)?
+        } else {
+            super::trust::caches_granted(&root, &requested)?
+        };
+        if allowed {
+            granted_files.push(project.file.clone());
+            for (list, add) in [
+                (&mut ctx.config.substituters, &project.substituters),
+                (
+                    &mut ctx.config.trusted_public_keys,
+                    &project.trusted_public_keys,
+                ),
+            ] {
+                for item in add {
+                    if !list.contains(item) {
+                        list.push(item.clone());
+                    }
                 }
             }
+        } else if allow_prompt {
+            let grants = super::trust::grants(&root)?;
+            super::warn(&format!(
+                "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",
+                project.file.display(),
+                // The command looks for project config files at or above its path.
+                super::trust::allow_command(
+                    &project.dir,
+                    &jdix_trust::Grant::NixConfig(requested),
+                    grants.project().is_some()
+                )
+            ));
         }
-    } else {
-        let grants = super::trust::grants(&root)?;
-        super::warn(&format!(
-            "ignoring the caches and keys in {}: they need a nix-config grant. Allow them with:\n  {}",
-            file.display(),
-            // The command looks for jdix.toml at or above its path.
-            super::trust::allow_command(
-                dir,
-                &jdix_trust::Grant::NixConfig(requested),
-                grants.project().is_some()
-            )
-        ));
     }
-    Ok(())
+    Ok(granted_files)
 }
 
 fn command(words: Vec<String>) -> Option<Vec<OsString>> {

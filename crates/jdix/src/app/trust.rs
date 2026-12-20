@@ -126,6 +126,13 @@ pub fn flake_caches(settings: &BTreeMap<String, String>) -> Result<Option<NixCon
     )
 }
 
+/// Whether the project's grants already cover `requested`, without prompting.
+pub fn caches_granted(root: &Path, requested: &NixConfig) -> Result<bool> {
+    let store = store()?;
+    let grants = store.load(root).map_err(fail)?;
+    Ok(grants.nix_config(requested).is_some())
+}
+
 /// Whether the project's grants cover `requested`. On a terminal, ask,
 /// and `y` records a grant pinned to exactly this set. `what` names who
 /// asks, as in "flake 'path:/src'".
@@ -493,8 +500,8 @@ fn pinned_hook(current: Option<(Grant, String)>, sha256: &str) -> Result<Grant> 
 }
 
 /// The cache sets the project asks for: the `nixConfig` of the flake at
-/// or above `start`, and the nearest `jdix.toml` at or above it, both
-/// within `root`.
+/// or above `start`, and the nearest project configuration file requesting
+/// caches at or above it, both within `root`.
 fn current_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Vec<NixConfig>> {
     let mut sets = Vec::new();
     let within = || start.ancestors().take_while(|dir| dir.starts_with(root));
@@ -510,14 +517,23 @@ fn current_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Vec<NixCon
         )?;
         sets.extend(flake_caches(&nix_config::read(&flake))?);
     }
-    if let Some(file) = within()
-        .map(|dir| dir.join("jdix.toml"))
-        .find(|file| file.is_file())
-    {
-        let (substituters, keys) = super::config::Native::read(&file)?
-            .unwrap_or_default()
-            .caches();
-        sets.extend(requested_caches(substituters, keys)?);
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    for dir in within() {
+        for rel in super::settings::PROJECT_FILENAMES.iter().rev() {
+            if super::settings::is_home_dotconfig_entry(dir, rel, home.as_deref()) {
+                continue;
+            }
+            let file = dir.join(rel);
+            if !file.is_file() {
+                continue;
+            }
+            let (substituters, keys) = super::settings::read_project_caches(&file)?;
+            if let Some(requested) = requested_caches(substituters, keys)? {
+                sets.push(requested);
+            }
+        }
     }
     sets.dedup();
     if sets.is_empty() {

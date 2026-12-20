@@ -18,6 +18,8 @@ mod native;
 mod nix_config;
 mod path_info;
 mod profile;
+mod settings;
+mod settings_cli;
 mod shell;
 mod system;
 mod trust;
@@ -161,8 +163,8 @@ impl Context {
     /// themselves.
     pub fn session_for_lock(&self) -> Result<realise::Session> {
         let settings = jdix_flake::Settings {
-            root: dirs::root()?,
-            cache_dir: dirs::cache()?,
+            root: dirs::root_from(self.config.root.as_deref())?,
+            cache_dir: dirs::cache_from(self.config.cache_dir.as_deref())?,
             substituters: self.config.substituters.clone(),
             trusted_public_keys: self.config.trusted_public_keys.clone(),
             offline: self.globals.offline,

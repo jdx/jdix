@@ -41,7 +41,7 @@ pub fn doctor(ctx: &Context) -> Result<()> {
         Err(err) => line(Status::Fail, "build sandbox", &err.to_string()),
     };
 
-    healthy &= match dirs::root() {
+    healthy &= match dirs::root_from(ctx.config.root.as_deref()) {
         Ok(root) => {
             let used = root.as_os_str().len() + PREFIX_SUFFIX_BYTES;
             if used >= STORE_PREFIX_BYTES {
@@ -67,7 +67,7 @@ pub fn doctor(ctx: &Context) -> Result<()> {
         Err(err) => line(Status::Fail, "store root", &err.to_string()),
     };
 
-    healthy &= match dirs::cache() {
+    healthy &= match dirs::cache_from(ctx.config.cache_dir.as_deref()) {
         Ok(cache) => line(Status::Ok, "source cache", &cache.display().to_string()),
         Err(err) => line(Status::Fail, "source cache", &err.to_string()),
     };

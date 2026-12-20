@@ -3,8 +3,27 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitepress";
 import { tabsMarkdownPlugin } from "vitepress-plugin-tabs";
+import spec from "../cli/commands.json";
 import { writeLlmsFiles } from "./llms.mjs";
 import { socialCard, writeSocialCard } from "./social-images.mjs";
+
+interface Cmd {
+  full_cmd: string[];
+  subcommands: Record<string, Cmd>;
+  hide?: boolean;
+}
+
+function getCommands(cmd: Cmd): string[][] {
+  const commands: string[][] = [];
+  for (const sub of Object.values(cmd.subcommands)) {
+    if (sub.hide) continue;
+    commands.push(sub.full_cmd);
+    commands.push(...getCommands(sub));
+  }
+  return commands;
+}
+
+const cliCommands = getCommands(spec.cmd);
 
 const configDir = dirname(fileURLToPath(import.meta.url));
 const cargoToml = readFileSync(resolve(configDir, "../../Cargo.toml"), "utf8");
@@ -93,7 +112,18 @@ export default defineConfig({
       {
         text: "Reference",
         items: [
-          { text: "CLI reference", link: "/cli/" },
+          {
+            text: "CLI reference",
+            link: "/cli/",
+            collapsed: true,
+            items: [
+              { text: "Settings", link: "/cli/configuration" },
+              ...cliCommands.map((cmd) => ({
+                text: cmd.join(" "),
+                link: `/cli/${cmd.join("/")}`,
+              })),
+            ],
+          },
           { text: "Configuration", link: "/reference/configuration" },
           { text: "Rust libraries", link: "/reference/rust-api" },
           { text: "FAQ", link: "/faq" },
