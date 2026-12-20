@@ -102,6 +102,11 @@ pub struct Settings {
     /// Parallelism exposed as `NIX_BUILD_CORES` (`0` = every CPU, as in Nix).
     /// `None` leaves builders at `1` and development shells at every CPU.
     pub cores: Option<u32>,
+    /// `host[:port]=token` entries from `access-tokens`. A token is sent as
+    /// `Authorization: Bearer <token>` only on HTTPS requests whose host (and
+    /// port, when given) matches exactly. Never logged, forwarded on a
+    /// redirect, or written to a lock or cache.
+    pub access_tokens: Vec<String>,
 }
 
 /// Where warnings and progress go. The default discards everything.

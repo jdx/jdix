@@ -900,4 +900,39 @@ mod tests {
         assert!(err.to_string().starts_with("unable to download"), "{err}");
         assert!(err.get_ref().unwrap().downcast_ref::<Status>().is_none());
     }
+
+    #[test]
+    fn drops_authorization_header_on_redirect() {
+        let target_seen = Arc::new(Mutex::new(None));
+        let target_seen_clone = target_seen.clone();
+        let target = Server::start(move |req, _| {
+            *target_seen_clone.lock().unwrap() = req.header("authorization").map(str::to_owned);
+            ok("target")
+        });
+        let target_url = target.url("/dest");
+        let source_seen = Arc::new(Mutex::new(None));
+        let source_seen_clone = source_seen.clone();
+        let source = Server::start(move |req, _| {
+            *source_seen_clone.lock().unwrap() = req.header("authorization").map(str::to_owned);
+            redirect(target_url.clone())
+        });
+        let roots = RootCerts::from([
+            Certificate::from_der(&source.cert).to_owned(),
+            Certificate::from_der(&target.cert).to_owned(),
+        ]);
+        let agent = new_agent(5, roots, None).unwrap();
+        let body = request(
+            &agent,
+            &source.url("/start"),
+            &[("Authorization", "Bearer top-secret")],
+            None,
+        )
+        .unwrap();
+        assert_eq!(read_limited(body, 100).unwrap(), b"target");
+        assert_eq!(
+            source_seen.lock().unwrap().as_deref(),
+            Some("Bearer top-secret")
+        );
+        assert_eq!(target_seen.lock().unwrap().as_deref(), None);
+    }
 }
