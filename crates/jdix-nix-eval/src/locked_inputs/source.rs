@@ -7,6 +7,8 @@ pub enum Forge {
     Gitlab,
     /// A Git tree fetched over HTTPS from GitHub, not a forge archive.
     GithubGit,
+    /// A Git tree from another HTTPS host or a local `file://` repository.
+    Git,
     /// A pinned channel archive on releases.nixos.org. The corresponding
     /// download location is [super::Location::Tarball].
     NixosReleases,
@@ -29,7 +31,8 @@ impl Forge {
                 .flat_map(|s| s.split("%2f"))
                 .all(component),
             Self::GithubGit => github_owner(owner),
-            Self::NixosReleases
+            Self::Git
+            | Self::NixosReleases
             | Self::GithubTarball
             | Self::FlakeHub
             | Self::CachedPath
@@ -61,6 +64,7 @@ pub struct Source {
     /// organization, without the query Nix may add. For a cached
     /// store path, the logical store identity. Never open this path.
     /// For raw GitHub files, the exact URL path after the owner.
+    /// For [Forge::Git], the literal repository URL from the lock.
     pub repo: String,
     /// Full revision from the lock or the GitHub archive URL. Empty
     /// for raw files and cached paths without a revision.

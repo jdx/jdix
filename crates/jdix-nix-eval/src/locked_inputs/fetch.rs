@@ -23,10 +23,11 @@ pub enum Location {
     },
     /// An HTTPS tarball URL, exactly as locked.
     Tarball { url: String },
-    /// A full commit of a Git repository served over smart HTTP(S).
+    /// A full commit of a Git repository served over smart HTTP(S) or `file://`.
     Git {
-        /// The repository URL exactly as locked: HTTPS with a host, and no
-        /// credentials, query or fragment.
+        /// The repository URL exactly as locked: HTTPS without credentials,
+        /// query or fragment, or an absolute `file://` path without query or
+        /// fragment.
         url: String,
         rev: String,
         /// Whether the lock was made from a shallow clone. Nix then records
@@ -95,7 +96,7 @@ impl FetchPin {
 /// label. In-snapshot ancestors share the caller-supplied root NAR
 /// and have no independent fetch pin. Unlike [super::resolve], this accepts `github` and `gitlab` nodes on
 /// any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
-/// URL. Raw GitHub JSON files need an identical original URL and `flake = false`.
+/// or absolute `file://` URL. Raw GitHub JSON files need an identical original URL and `flake = false`.
 /// With `verified-sources`, an indirect nixpkgs lock pointing to the
 /// exact content-addressed store path can return [Location::CachedPath].
 /// This never grants filesystem access. Other input types
@@ -291,9 +292,9 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
     if flag("exportIgnore")? {
         return Err(unsupported("git export-ignore filtering"));
     }
-    if !https_url(url) || url.contains('?') {
+    if !(https_url(url) && !url.contains('?')) && !file_url(url) {
         return Err(unsupported(
-            "git URL must be HTTPS without credentials, query or fragment",
+            "git URL must be HTTPS or absolute file:// without credentials, query or fragment",
         ));
     }
     Ok(FetchPin {
@@ -333,4 +334,16 @@ pub(super) fn https_url(url: &str) -> bool {
         && !authority.contains('@')
         && !url.contains('#')
         && url.bytes().all(|b| b.is_ascii_graphic())
+}
+
+// Require an absolute local path without authority, query or fragment.
+pub(super) fn file_url(url: &str) -> bool {
+    let Some(path) = url.strip_prefix("file://") else {
+        return false;
+    };
+    url.len() <= 4096
+        && path.starts_with('/')
+        && !url.contains('?')
+        && !url.contains('#')
+        && !url.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
 }

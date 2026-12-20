@@ -296,3 +296,47 @@ fn locked_git_source_info_matches_nix_2_36() {
     )]);
     assert!(closure(root, &lock, &[("lib", &other)], "default").is_err());
 }
+
+#[test]
+fn locked_generic_git_inputs_evaluate_with_source_info() {
+    let dep = archive(&[(
+        "flake.nix",
+        "{ outputs = { self }: { label = \"from-dep\"; }; }\n",
+    )]);
+    for url in [
+        "file:///work/dep",
+        "https://gitlab.example.com/team/dep.git",
+    ] {
+        let lock = lock(
+            json!({"dep":{
+                "original":{"type":"git","url":url},
+                "locked":{"type":"git","url":url,"ref":"refs/heads/main",
+                          "rev":super::REV,"narHash":dep.hash,
+                          "lastModified":1700000000,"revCount":3}
+            }}),
+            json!({"dep":"dep"}),
+        );
+        let root = format!(
+            r#"{{
+  inputs.dep.url = "git+{url}";
+  outputs = {{ self, dep, ... }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = "${{dep.label}}-${{toString dep.revCount}}-${{dep.shortRev}}-${{if dep.submodules || dep.sourceInfo.submodules then "yes" else "no"}}";
+      system = "x86_64-linux";
+      builder = "/never";
+    }};
+  }};
+}}"#
+        );
+        let result = closure(&root, &lock, &[("dep", &dep)], "default").unwrap();
+        let name = result.derivations[&result.drv_path].json["env"]["name"]
+            .as_str()
+            .unwrap();
+        assert_eq!(name, format!("from-dep-3-{}-no", &super::REV[..7]));
+        let other = archive(&[(
+            "flake.nix",
+            "{ outputs = { self }: { label = \"wrong\"; }; }\n",
+        )]);
+        assert!(closure(&root, &lock, &[("dep", &other)], "default").is_err());
+    }
+}
