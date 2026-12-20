@@ -51,14 +51,14 @@ jdx decided the crate layout on 2026-12-19. The crate names are reserved on crat
   released. Its binary is `jdix`. It stays thin: argument parsing with `usage-rs`, like
   `crates/mise-pkg-cli`, the two faces' output formatting, configuration files, prompts
   and links. Nothing else.
-- `mise-pkg-flake` holds the flake orchestration from the start: opening a local or
+- `jdix-flake` holds the flake orchestration from the start: opening a local or
   remote flake (snapshot plus Git metadata), fetching its inputs into the source cache,
   resolving installables, substitute-then-build, relocation into private prefixes, GC
   roots and collection, dev-shell environments, and lock resolution's orchestration.
   Every native verb and every shim command is formatting over it.
-- `mise-pkg-http` is the HTTPS client: rustls with the `ring` provider and the system's
+- `jdix-http` is the HTTPS client: rustls with the `ring` provider and the system's
   root certificates, blocking and HTTPS only. It never reads credentials itself: a
-  caller passes request headers, and `mise-pkg-flake` adds an access token only as
+  caller passes request headers, and `jdix-flake` adds an access token only as
   [nix.conf](#nixconf) describes. It drops `Authorization` on every redirect. It reads
   no proxy variables either: jdix reads `https_proxy`, `HTTPS_PROXY`, `all_proxy` and
   `ALL_PROXY` in that order and uses the first nonempty one, with `no_proxy` or
@@ -70,28 +70,28 @@ jdx decided the crate layout on 2026-12-19. The crate names are reserved on crat
   SOCKS4 has no password, so a `socks4://` or `socks4a://` URL with credentials is an
   error. Credentials are redacted from every message, including URL userinfo in flake, Git
   and download errors. Every download goes through this client, Git
-  included: `mise-pkg-nix-build` speaks Git's smart HTTP protocol over the caller's
+  included: `jdix-nix-build` speaks Git's smart HTTP protocol over the caller's
   transport, and jdix builds gix without network features, using it only for local
   repositories. It is a library crate so mise can share it later.
 - The trust and grant store is the one jdx/jdix#479 specifies in its Part 3 (proposed
-  crate `mise-pkg-trust`, name pending the lead's reservation). jdix and mise read and
+  crate `jdix-trust`, name pending the lead's reservation). jdix and mise read and
   write the same files. jdix owns only its prompts and its `trust` command.
 - Library crates take no CLI dependencies. New subsystem behavior goes into the crates
-  that own the subsystem: dev-shell capture and lock resolution in `mise-pkg-nix-build`,
-  attribute evaluation in `mise-pkg-nix-eval`, trust anchors in `mise-pkg-store`.
+  that own the subsystem: dev-shell capture and lock resolution in `jdix-nix-build`,
+  attribute evaluation in `jdix-nix-eval`, trust anchors in `jdix-store`.
 
-### `mise-pkg-flake` for mise
+### `jdix-flake` for mise
 
 mise's own flake pipeline (`src/backend/nix_backend/flake`, about 5,000 lines, built on
-mise's settings, tokio and reqwest) moves onto `mise-pkg-flake` later, and
+mise's settings, tokio and reqwest) moves onto `jdix-flake` later, and
 `mise nix <verb>` mirrors `jdix <verb>` one to one. The API is shaped for that move:
 
 - Settings arrive as a plain struct: store root, cache directory, substituters, trusted
   keys, offline, system. The crate never reads `nix.conf`, `jdix.toml`, environment
   variables or mise's settings; each caller maps its own configuration into the struct.
 - Network access goes through a caller-supplied transport (the same
-  `FnMut(&Request) -> io::Result<R>` shape `mise-pkg-nix-build` uses), with
-  `mise-pkg-http` as the default. mise can pass its own client instead.
+  `FnMut(&Request) -> io::Result<R>` shape `jdix-nix-build` uses), with
+  `jdix-http` as the default. mise can pass its own client instead.
 - Calls are blocking and synchronous. mise calls them from `spawn_blocking`.
 - Results are data: realised paths with their logical identities, dev-shell
   environments as values, lock changes as a list. Warnings and progress go to a
@@ -164,7 +164,7 @@ Its output is jdix's own, not upstream's. Human output may change between releas
 | `jdix ls [ref]` | The flake's outputs as a tree. `--json`, `--all-systems`. | `flake show` |
 | `jdix lock [ref]`, `jdix update [input...]` | Create or refresh `flake.lock`. | `flake lock`, `flake update` |
 | `jdix prefetch <ref>` | Fetch a source and print its locked reference and `narHash`. | `flake prefetch` |
-| `jdix store setup\|status\|teardown` | The opt-in single-user `/nix/store` (`mise_pkg_store::system`), with FileVault checks on macOS. The rootless store stays the default. | none |
+| `jdix store setup\|status\|teardown` | The opt-in single-user `/nix/store` (`jdix_store::system`), with FileVault checks on macOS. The rootless store stays the default. | none |
 | `jdix store gc` | Collects objects no root reaches. | `store gc` |
 | `jdix store info <path-or-ref>` | Verified narinfo metadata of a realised object, under its logical `/nix/store` path. | `path-info` |
 | `jdix trust [path]` | Grants for a project: with no flag, allows `project`; `--show [kind]` (with a kind, also the artifact as it is now and its pin), `--allow <grant>`, `--revoke <grant>`, `--untrust`. | `--accept-flake-config` (one run only) |
@@ -321,7 +321,7 @@ fit in the bytes of `/nix/store/<hash>-<name>`. Every directory above it must be
 private to the user (no group- or world-writable parent without the sticky bit);
 otherwise relocation refuses it. Objects keep their logical
 `/nix/store/<hash>-<name>` identity in metadata, locks and `.drv` paths. On disk they
-are relocated into the private prefix (`mise_pkg_relocate`), because there is no
+are relocated into the private prefix (`jdix_relocate`), because there is no
 `/nix/store` to put them in.
 
 This is the one deliberate difference from upstream that every command shows. Paths
@@ -335,14 +335,14 @@ only identify something stay logical:
 | `drvPath`, `«derivation ...»`, `.drv` names in messages, `flake.lock`, `flake metadata` `path` | logical `/nix/store` path |
 | `PATH` and every variable from `print-dev-env` and `develop` | realised host paths, rewritten from the logical paths |
 
-With the opt-in real `/nix/store` (jdx/jdix#463, `mise_pkg_store::system`), the
+With the opt-in real `/nix/store` (jdx/jdix#463, `jdix_store::system`), the
 realised path is the logical path and jdix's output matches upstream byte for byte.
 jdix never writes into a `/nix/store` that belongs to an existing Nix installation: it
-uses `/nix/store` only when `mise_pkg_store::system::status()` reports a healthy store
+uses `/nix/store` only when `jdix_store::system::status()` reports a healthy store
 that mise-pkg set up. Otherwise it uses the private prefix.
 
 `result` links, `--profile` links and the `--out-link` target are GC roots. jdix records
-each one in its root registry (`mise_pkg_store::gc::Registry`) and checks on collection
+each one in its root registry (`jdix_store::gc::Registry`) and checks on collection
 that the link still exists and still points into the store.
 
 ## Flake references
@@ -361,7 +361,7 @@ that the link still exists and still points into the store.
 | `/nix/store/<hash>-<name>` (an installable that is a store path) | Accepted by `build`, `path-info`, `shell` and `run` when the object is in jdix's store. |
 
 Attribute lookup follows upstream's search order, which mise-pkg already implements in
-`mise_pkg_nix_eval::verified::Installable`. A miss prints upstream's message, which names
+`jdix_nix_eval::verified::Installable`. A miss prints upstream's message, which names
 every path it tried, for example:
 
 ```text
@@ -408,7 +408,7 @@ jdix build [installable...] [--no-link] [-o|--out-link <path>] [--print-out-path
   `will be fetched` blocks.
 - Exit: 0, or 1 on any failure.
 
-Mapping, all inside `mise-pkg-flake` (jdix only formats the result):
+Mapping, all inside `jdix-flake` (jdix only formats the result):
 
 1. Flake reference → snapshot: `LocalFlake::snapshot_at_with_gitlinks`, then
    `with_git_revision` or `with_dirty_git_revision`, with revision metadata read through
@@ -419,18 +419,18 @@ Mapping, all inside `mise-pkg-flake` (jdix only formats the result):
 4. Substitution: `ClosurePlan::substitute_recorded` against the configured substituters.
 5. Local build when objects are missing: `LocalFlake::plan_recorded_with_fetches`,
    then `RecordedPlan::realize_trusted_with_downloads`.
-6. Relocation into the private prefix (`mise_pkg_relocate::relocate_linked`) and root
-   registration (`mise_pkg_store::gc::Registry`).
+6. Relocation into the private prefix (`jdix_relocate::relocate_linked`) and root
+   registration (`jdix_store::gc::Registry`).
 
 Gaps:
 
-- `mise_pkg_store::Client` holds one trusted key, and mise hardcodes one cache URL.
+- `jdix_store::Client` holds one trusted key, and mise hardcodes one cache URL.
   jdix needs several substituters and several keys (see [nix.conf](#nixconf)).
 - Output selection by `^out,dev` and `^*`: `FlakeClosure` has every output, but
   realisation selects one, `output_name`. Realising several outputs of one derivation
   needs a planner call that takes a set of outputs.
 - Store-path installables need a lookup from a logical path to an object in the private
-  store's metadata (`mise_pkg_store::metadata`).
+  store's metadata (`jdix_store::metadata`).
 - Logs: the builder's output has to be kept to a file per derivation so the failure block
   can point at it.
 
@@ -547,7 +547,7 @@ Mapping: snapshot, fetch and evaluate as for `build` with `Installable::DevShell
 
 Gaps:
 
-- **Environment capture (mise-pkg-nix-build).** `DevShellPlan` runs a command in the
+- **Environment capture (jdix-nix-build).** `DevShellPlan` runs a command in the
   dev-shell sandbox but exposes no environment. It needs
   `DevShellPlan::environment_trusted() -> DevEnvironment`, where `DevEnvironment` holds
   variables (exported, plain, indexed array or associative array) and function bodies.
@@ -558,7 +558,7 @@ Gaps:
 - **Host relocation of the dev-shell closure.** On Linux, dev-shell inputs sit
   unrelocated in the runtime store and are mounted at `/nix/store` in the sandbox. A
   shell on the host needs them relocated into the published prefix
-  (`mise_pkg_relocate::relocate_linked`), with the logical-to-host path map taken from
+  (`jdix_relocate::relocate_linked`), with the logical-to-host path map taken from
   the relocation report. macOS already relocates for `develop` (`develop/darwin.rs`).
 - **Captured values contain sandbox paths** (`/build`, the sandbox `HOME`). jdix drops
   the variables upstream drops and rewrites `/build/out` to `$PWD/outputs/out`.
@@ -664,7 +664,7 @@ jdix eval [installable] [--expr <expr>] [-f|--file <file>] [--raw|--json] [--app
 
 Mapping and gaps:
 
-- **Attribute evaluation (mise-pkg-nix-eval).** The public API resolves installables to
+- **Attribute evaluation (jdix-nix-eval).** The public API resolves installables to
   derivation closures (`resolve_installable_at_with_sources`) and evaluates plain
   expressions (`evaluate`, `evaluate_output`), but cannot evaluate an arbitrary attribute
   of a locked flake with its full input graph. jdix needs
@@ -723,7 +723,7 @@ Inputs:
 Mapping: snapshot and Git metadata as for `build`, then the root and lock JSON. No
 evaluation besides reading `description`, a literal in `flake.nix`. Gap: reading
 `description` needs a small accessor next to `requests_submodules` in
-`mise_pkg_nix_eval::verified`, which already parses the manifest literally.
+`jdix_nix_eval::verified`, which already parses the manifest literally.
 
 ### `flake show`
 
@@ -826,8 +826,8 @@ jdix flake update [input...] [--flake <flake-ref>]
 
 Mapping and gaps: mise-pkg has no lock resolution. mise only consumes locks
 (`LocalFlake::fetch_with`), and `locked_inputs::reconcile` only checks a lock against
-declarations. Phase 1 adds a lock resolver, either in `mise-pkg-nix-eval`'s
-`locked_inputs` or a new `mise-pkg-nix-build` module:
+declarations. Phase 1 adds a lock resolver, either in `jdix-nix-eval`'s
+`locked_inputs` or a new `jdix-nix-build` module:
 
 - Parse declarations from `flake.nix` with the existing literal reader
   (`check_declarations`, `locked_inputs::reconcile`). That includes `url`, attribute-set
@@ -839,7 +839,7 @@ declarations. Phase 1 adds a lock resolver, either in `mise-pkg-nix-eval`'s
     `ref`;
   - `path:` from the directory, giving `lastModified` from the newest mtime;
   - tarballs by download.
-- Compute `narHash` from the fetched tree with `mise_pkg_store::source::nar_from_directory`
+- Compute `narHash` from the fetched tree with `jdix_store::source::nar_from_directory`
   or the archive NAR the source cache already makes.
 - Recurse into input flakes' own locks, as upstream does.
 - Diff old and new locks for the messages above.
@@ -880,13 +880,13 @@ jdix path-info [installable...] [-r|--recursive] [-s|--size] [-S|--closure-size]
 - `ultimate` is true for locally built objects, false for substituted ones. `signatures`
   are the narinfo signatures jdix verified.
 
-Mapping: jdix's store metadata (`mise_pkg_store::metadata`), which records the
+Mapping: jdix's store metadata (`jdix_store::metadata`), which records the
 authenticated narinfo fields, plus the relocation receipt for host paths. Paths in the
 output are logical `/nix/store` paths, since `path-info` reports identities.
 `registrationTime` is when jdix installed the object.
 
 Gap: the metadata records must keep `deriver`, `signatures` and `registrationTime`. Today
-`mise_pkg_store::Object` keeps the path, NAR hash, size and references.
+`jdix_store::Object` keeps the path, NAR hash, size and references.
 
 ### `store gc`
 
@@ -903,7 +903,7 @@ jdix store gc [--dry-run] [--max <bytes>]
   jdix does the same.
 - Paths printed are the logical paths of the objects removed.
 
-Mapping: `mise_pkg_store::gc::Registry`: `plan` over jdix's roots (result links,
+Mapping: `jdix_store::gc::Registry`: `plan` over jdix's roots (result links,
 profiles and the registry's own leases), then reclaim. A root whose link no longer exists,
 is not a symlink, or no longer points into the store is retired: its record is dropped at
 the end of a real collection, never by `--dry-run`, which changes nothing. A root link
@@ -956,7 +956,7 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
 | `connect-timeout`, `stalled-download-timeout` | HTTP timeouts. |
-| `access-tokens` | Whitespace-separated `scope=token` entries, as upstream: a scope is a host (`github.com`, port included when given) or a host and path prefix (`github.com/ORG` or `github.com/ORG/REPO`), and a host may appear more than once. For an HTTPS request, `mise-pkg-flake` uses the entry whose host equals the request URL's host exactly and whose path is the longest whole-segment prefix of the request's repository path, and sends it in the form the forge expects: for GitHub, `Authorization: Bearer <token>`; for GitLab, a `PAT:<token>` value as `PRIVATE-TOKEN: <token>` and an `OAuth2:<token>` value as `Authorization: Bearer <token>`. Phase 1 sends tokens only to these forges' fetchers, never to a plain `https` tarball URL. Never sent to another host, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14, jdx/jdix#515. |
+| `access-tokens` | Whitespace-separated `scope=token` entries, as upstream: a scope is a host (`github.com`, port included when given) or a host and path prefix (`github.com/ORG` or `github.com/ORG/REPO`), and a host may appear more than once. For an HTTPS request, `jdix-flake` uses the entry whose host equals the request URL's host exactly and whose path is the longest whole-segment prefix of the request's repository path, and sends it in the form the forge expects: for GitHub, `Authorization: Bearer <token>`; for GitLab, a `PAT:<token>` value as `PRIVATE-TOKEN: <token>` and an `OAuth2:<token>` value as `Authorization: Bearer <token>`. Phase 1 sends tokens only to these forges' fetchers, never to a plain `https` tarball URL. Never sent to another host, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14, jdx/jdix#515. |
 | `netrc-file` | Not read in phase 1. A private source fails with the server's status. Gap 14. |
 
 Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` at
@@ -982,7 +982,7 @@ failed the check.
 
 Gaps:
 
-- `mise_pkg_store::Client` is "a single named Ed25519 trust anchor". It has to accept a
+- `jdix_store::Client` is "a single named Ed25519 trust anchor". It has to accept a
   set of keys and report which one verified a narinfo (for `path-info --json`).
 - mise's substitution transport fetches one origin (`cache.nixos.org`). jdix needs an
   ordered list with fallthrough on a narinfo 404, and `file://` caches, which the CI
@@ -1055,7 +1055,7 @@ With the shared real `/nix/store`, a flake's cache settings are never applied, w
 the decision: admission to a shared store needs keys that the system `nix.conf`
 authorized, and a key scoped to one command cannot undo an object it admitted.
 
-Gap: `mise_pkg_nix_eval` accepts only a fixed set of `nixConfig` names and fails the
+Gap: `jdix_nix_eval` accepts only a fixed set of `nixConfig` names and fails the
 evaluation on any other ("unsupported"). Phase 1 adds the settings above, as literals
 only, and settings that cannot change evaluation (`warn-dirty`, `max-jobs`, `cores`,
 `keep-going`, `keep-outputs`, `keep-derivations`, timeouts, `fallback`, `log-lines` and
@@ -1157,32 +1157,32 @@ Measured with the differential suite and the recorded cases. Each one is listed 
 
 | # | Gap | Where | Needed by |
 |---|---|---|---|
-| 1 | Orchestration (snapshot plus Git metadata, input transport, source cache, substitute-then-build, relocation, roots) exists only in mise | `mise-pkg-flake` | all |
-| 2 | HTTP transport for a standalone binary | `mise-pkg-http` | all network |
-| 3 | Several substituters and trusted keys, `file://` caches | `mise-pkg-store::Client` | build, run, shell, develop |
-| 4 | Dev-shell environment capture | `mise-pkg-nix-build::DevShellPlan` | print-dev-env, develop |
-| 5 | Host relocation of the dev-shell closure and the path map | `mise-pkg-nix-build`, `mise-pkg-relocate` | print-dev-env, develop |
-| 6 | Evaluate an attribute path with printable values (floats, paths, functions, derivations, `«repeated»`) | `mise-pkg-nix-eval` | eval, flake show |
-| 7 | Error frame trace | `mise-pkg-nix-eval` | eval errors |
-| 8 | Lock resolution and lock diff | `mise-pkg-nix-eval` or `mise-pkg-nix-build` | flake lock, update, prefetch |
-| 9 | `nixConfig` cache and prompt settings as literals | `mise-pkg-nix-eval` | nixConfig |
-| 10 | Several outputs per installable (`^out,dev`, `^*`) | `mise-pkg-nix-build` | build |
-| 11 | `deriver`, `signatures` and `registrationTime` in store metadata | `mise-pkg-store` | path-info |
+| 1 | Orchestration (snapshot plus Git metadata, input transport, source cache, substitute-then-build, relocation, roots) exists only in mise | `jdix-flake` | all |
+| 2 | HTTP transport for a standalone binary | `jdix-http` | all network |
+| 3 | Several substituters and trusted keys, `file://` caches | `jdix-store::Client` | build, run, shell, develop |
+| 4 | Dev-shell environment capture | `jdix-nix-build::DevShellPlan` | print-dev-env, develop |
+| 5 | Host relocation of the dev-shell closure and the path map | `jdix-nix-build`, `jdix-relocate` | print-dev-env, develop |
+| 6 | Evaluate an attribute path with printable values (floats, paths, functions, derivations, `«repeated»`) | `jdix-nix-eval` | eval, flake show |
+| 7 | Error frame trace | `jdix-nix-eval` | eval errors |
+| 8 | Lock resolution and lock diff | `jdix-nix-eval` or `jdix-nix-build` | flake lock, update, prefetch |
+| 9 | `nixConfig` cache and prompt settings as literals | `jdix-nix-eval` | nixConfig |
+| 10 | Several outputs per installable (`^out,dev`, `^*`) | `jdix-nix-build` | build |
+| 11 | `deriver`, `signatures` and `registrationTime` in store metadata | `jdix-store` | path-info |
 | 12 | Upstream's flake fingerprint | none | flake metadata (unsupported) |
 | 13 | Global flake registry | none, by design | registry refs other than `nixpkgs` |
-| 14 | `access-tokens` scoped per host; `netrc-file` | `mise-pkg-flake` | private sources |
-| 15 | Shared trust and grant store | `mise-pkg-trust` (jdx/jdix#479) | `trust`, `dev`, nixConfig |
-| 16 | `--deny-*` sandbox for host commands | `mise-pkg-nix-build` sandbox | `dev`, `x`, `run` |
+| 14 | `access-tokens` scoped per host; `netrc-file` | `jdix-flake` | private sources |
+| 15 | Shared trust and grant store | `jdix-trust` (jdx/jdix#479) | `trust`, `dev`, nixConfig |
+| 16 | `--deny-*` sandbox for host commands | `jdix-nix-build` sandbox | `dev`, `x`, `run` |
 
 ## Decisions
 
 jdx answered the design's open questions on 2026-12-19:
 
 1. **TLS.** ISC is allowed, for rustls in jdix. `deny.toml` lists it with that note, and
-   `mise-pkg-http` uses rustls with the `ring` provider. jdix does not shell out to
+   `jdix-http` uses rustls with the `ring` provider. jdix does not shell out to
    `curl`. Every download is still checked against a narinfo signature or a `narHash`,
    except lock-time ref resolution, which upstream also trusts on first use.
-2. **Orchestration.** It lives in `mise-pkg-flake` from the start, not in the CLI crate,
+2. **Orchestration.** It lives in `jdix-flake` from the start, not in the CLI crate,
    and mise moves onto it later (see [Crate layout](#crate-layout)).
 3. **`--version`.** As `nix`, exactly `nix (Nix) 2.36.1`. As `jdix`,
    `jdix <version> (Nix 2.36 compatible)`. The compatible version is one constant.

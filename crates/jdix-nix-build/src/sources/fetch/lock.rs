@@ -1,0 +1,1418 @@
+//! Create and update a flake's `flake.lock`, as `nix flake lock`,
+//! `nix flake update` and `nix flake prefetch` do, through the caller's
+//! transport. Behavior follows the published lock file format and recorded
+//! black-box output of Nix 2.36.1.
+
+mod declare;
+mod graph;
+pub(super) mod reference;
+
+use super::{MAX_ENTRIES, MAX_NAR_BYTES, Request, git};
+use crate::BuildError;
+use declare::Declaration;
+use graph::{Edge, Flat, Graph, Node, ROOT};
+use jdix_store::source::{
+    LargeSource, PinnedArchive, TarballLimits, nar_from_directory, nar_from_tarball,
+    nar_from_unpinned_tarball,
+};
+use reference::{Attrs, redact_url};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
+use std::io::{self, Read};
+use std::path::Path;
+use std::rc::Rc;
+
+// Inputs nested deeper than this are rejected rather than followed.
+const MAX_INPUT_DEPTH: usize = 32;
+const MAX_FLAKE_NIX: usize = 1 << 20;
+const MAX_FLAKE_LOCK: usize = 4 << 20;
+// A single file input is never unpacked.
+const MAX_FILE: usize = 64 << 20;
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+
+/// Resolves a flake's inputs into a v7 `flake.lock`.
+///
+/// Only the root `flake.nix` text and the current lock text are needed:
+/// the flake's own source is never read. Inputs are fetched through the
+/// same transport as [crate::FetchedSources::fetch_with], plus the local
+/// filesystem for `path:` and `git+file:` inputs.
+///
+/// * [Self::new] alone is `nix flake lock`: an input whose declaration still
+///   matches its locked `original` is kept as it is, with its own inputs,
+///   and only missing or changed inputs are resolved.
+/// * [Self::update_all] is `nix flake update`: every input is resolved
+///   again. A newly fetched input flake's own `flake.lock` still pins that
+///   flake's inputs, as upstream does.
+/// * [Self::update_inputs] re-resolves only the named input paths, such as
+///   `dep` or `dep/nixpkgs`. A name that matches no input is returned as a
+///   warning.
+/// * [Self::override_input] is `--override-input`: the reference replaces
+///   the declaration and is written into the lock as the input's
+///   `original`.
+///
+/// Supported references: `github:` (a branch, tag or `HEAD` is resolved
+/// with Git's protocol version 2 `ls-refs`, then the archive of that commit
+/// is downloaded), `git+https:`/`git+http:` (smart HTTP protocol version 2),
+/// `git+file:` (read with gix; selecting `HEAD` requires a clean worktree),
+/// absolute `path:` and `tarball`/`file` URLs. Registry references such as
+/// a bare `nixpkgs` are unsupported: jdix never fetches the global registry.
+/// A reused lock entry is never fetched, whatever its type.
+///
+/// Each archive is limited to 256 MiB of NAR and 100,000 entries, and a
+/// resolution to 1 GiB and 400,000 entries in total. Any transport,
+/// unpacking or hash failure stops the resolution; nothing is written.
+#[derive(Debug, Clone)]
+pub struct FlakeLocker {
+    flake_nix: String,
+    lock: Option<String>,
+    update: Update,
+    overrides: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Update {
+    None,
+    All,
+    Inputs(BTreeSet<Vec<String>>),
+}
+
+impl Update {
+    fn contains(&self, path: &[String]) -> bool {
+        matches!(self, Update::Inputs(inputs) if inputs.contains(path))
+    }
+}
+
+/// The result of [FlakeLocker::resolve].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockOutcome {
+    lock: String,
+    changes: Vec<LockChange>,
+    warnings: Vec<String>,
+    created: bool,
+    write: bool,
+}
+
+/// One difference between the old and the new lock, by input path such
+/// as `dep` or `dep/nixpkgs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LockChange {
+    Added {
+        input: String,
+        to: LockTarget,
+    },
+    Updated {
+        input: String,
+        from: LockTarget,
+        to: LockTarget,
+    },
+    Removed {
+        input: String,
+    },
+}
+
+/// What an input path resolves to in a lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LockTarget {
+    /// A locked node, as its locked URL and `lastModified`.
+    Locked {
+        url: String,
+        last_modified: Option<u64>,
+    },
+    /// Another input path, joined with `/`. Empty for the root flake.
+    Follows(String),
+}
+
+/// The result of [prefetch_flake].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prefetched {
+    /// The locked attributes without `narHash`, as `nix flake prefetch
+    /// --json` prints them.
+    pub locked: Value,
+    pub original: Value,
+    /// The SHA-256 SRI hash of the source's NAR.
+    pub nar_hash: String,
+    /// The logical `/nix/store/<hash>-source` path. Nothing is written.
+    pub store_path: String,
+}
+
+impl FlakeLocker {
+    /// Lock the flake whose `flake.nix` is `flake_nix`, keeping what `lock`
+    /// (the current `flake.lock` text, if any) already pins.
+    pub fn new(flake_nix: &str, lock: Option<&str>) -> Self {
+        Self {
+            flake_nix: flake_nix.to_owned(),
+            lock: lock.map(str::to_owned),
+            update: Update::None,
+            overrides: Vec::new(),
+        }
+    }
+
+    /// Re-resolve every input, as `nix flake update` without arguments.
+    pub fn update_all(mut self) -> Self {
+        self.update = Update::All;
+        self
+    }
+
+    /// Re-resolve only these input paths, each `/`-separated. An empty list
+    /// re-resolves every input.
+    pub fn update_inputs<I, S>(mut self, inputs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let inputs: BTreeSet<Vec<String>> = inputs
+            .into_iter()
+            .map(|input| input_path(input.as_ref()))
+            .collect();
+        self.update = if inputs.is_empty() {
+            Update::All
+        } else {
+            Update::Inputs(inputs)
+        };
+        self
+    }
+
+    /// Use `reference` for the input at `input` (a `/`-separated path), as
+    /// `--override-input` does. Later overrides of the same path win.
+    pub fn override_input(mut self, input: &str, reference: &str) -> Self {
+        self.overrides
+            .push((input.to_owned(), reference.to_owned()));
+        self
+    }
+
+    /// Resolve the inputs and compare the result with the current lock.
+    ///
+    /// `send` has the contract of [crate::FetchedSources::fetch_with]: send
+    /// each request's headers and body unchanged, decode any
+    /// `Content-Encoding`, fail on a non-success status, set timeouts and
+    /// send no credentials. Return an error to forbid network access.
+    pub fn resolve<R: Read>(
+        &self,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> Result<LockOutcome, BuildError> {
+        let old = self.lock.as_deref().map(Graph::parse).transpose()?;
+        let mut resolver = Resolver {
+            send,
+            graph: Graph::empty(),
+            olds: Vec::new(),
+            overrides: BTreeMap::new(),
+            update: &self.update,
+            copied: HashMap::new(),
+            fetched: HashMap::new(),
+            remaining: TarballLimits {
+                nar_bytes: MAX_NAR_BYTES,
+                entries: MAX_ENTRIES,
+            },
+        };
+        // The command line takes precedence over every declaration. A
+        // later override of a path wins, so an earlier one is never parsed.
+        for (input, reference) in self.overrides.iter().rev() {
+            let path = input_path(input);
+            if path.is_empty() || path.iter().any(String::is_empty) {
+                return Err(BuildError::Invalid(format!(
+                    "invalid input path '{input}' for --override-input"
+                )));
+            }
+            if let btree_map::Entry::Vacant(entry) = resolver.overrides.entry(path) {
+                entry.insert(Override {
+                    reference: Some(reference::parse(reference)?),
+                    follows: None,
+                    flake: None,
+                });
+            }
+        }
+        let root_old = match (&old, &self.update) {
+            (Some(old), Update::None | Update::Inputs(_)) => {
+                resolver.olds.push(OldLock {
+                    graph: old.clone(),
+                    prefix: Vec::new(),
+                });
+                Some((0, ROOT))
+            }
+            _ => None,
+        };
+        let declarations = declare::inputs(&self.flake_nix)?;
+        let wants = resolver.declared(&[], declarations);
+        resolver.compute(ROOT, wants, &[], root_old.as_slice(), true)?;
+        let new = resolver.graph;
+        new.check_follows()?;
+
+        let mut warnings = Vec::new();
+        let flat = new.flatten();
+        if let Update::Inputs(inputs) = &self.update {
+            for input in inputs {
+                if !new.has_input(input) {
+                    warnings.push(format!(
+                        "'{}' does not match any input of this flake",
+                        input.join("/")
+                    ));
+                }
+            }
+        }
+        let lock = new.serialize();
+        graph::check_size(&lock)?;
+        let empty = Graph::empty();
+        let before = old.as_ref().unwrap_or(&empty);
+        let write = match &old {
+            Some(old) => old.serialize() != lock,
+            None => true,
+        };
+        let changes = if write {
+            diff(&before.flatten(), &flat)
+        } else {
+            Vec::new()
+        };
+        Ok(LockOutcome {
+            lock,
+            changes,
+            warnings,
+            created: old.is_none(),
+            write,
+        })
+    }
+}
+
+fn input_path(input: &str) -> Vec<String> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    input.split('/').map(str::to_owned).collect()
+}
+
+impl LockOutcome {
+    /// The new lock text, byte for byte as Nix 2.36 writes it.
+    pub fn lock(&self) -> &str {
+        &self.lock
+    }
+
+    /// What changed, in input path order. Empty when nothing did.
+    pub fn changes(&self) -> &[LockChange] {
+        &self.changes
+    }
+
+    /// Warnings to print, without the `warning: ` prefix.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Whether there was no lock before.
+    pub fn created(&self) -> bool {
+        self.created
+    }
+
+    /// Whether the lock must be written. When false, leave the file alone.
+    pub fn should_write(&self) -> bool {
+        self.write
+    }
+
+    /// The message upstream prints to stderr before writing the lock at
+    /// `lock_path` (an absolute path), including its final newline, or
+    /// `None` when nothing is written.
+    pub fn message(&self, lock_path: &Path) -> Option<String> {
+        if !self.write {
+            return None;
+        }
+        // Upstream formats "creating lock file %s: %s" with the list as
+        // the last argument, hence the space before an empty list.
+        let mut text = if self.created {
+            format!("warning: creating lock file \"{}\": ", lock_path.display())
+        } else {
+            format!("warning: updating lock file \"{}\":", lock_path.display())
+        };
+        for change in &self.changes {
+            text.push('\n');
+            text.push_str(&change.to_string());
+        }
+        text.push('\n');
+        Some(text)
+    }
+}
+
+impl std::fmt::Display for LockTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LockTarget::Locked { url, last_modified } => {
+                write!(f, "'{url}'")?;
+                if let Some(time) = last_modified {
+                    write!(f, " ({})", date(*time))?;
+                }
+                Ok(())
+            }
+            LockTarget::Follows(path) => write!(f, "follows '{path}'"),
+        }
+    }
+}
+
+impl std::fmt::Display for LockChange {
+    /// One entry of the change list, without a trailing newline.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LockChange::Added { input, to } => write!(f, "• Added input '{input}':\n    {to}"),
+            LockChange::Updated { input, from, to } => {
+                write!(f, "• Updated input '{input}':\n    {from}\n  → {to}")
+            }
+            LockChange::Removed { input } => write!(f, "• Removed input '{input}'"),
+        }
+    }
+}
+
+/// A `YYYY-MM-DD` UTC date for seconds since the epoch.
+fn date(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn target(flat: &Flat<'_>) -> LockTarget {
+    match flat {
+        Flat::Locked(locked) => LockTarget::Locked {
+            url: reference::to_url(locked),
+            last_modified: locked.get("lastModified").and_then(Value::as_u64),
+        },
+        Flat::Follows(path) => LockTarget::Follows(path.join("/")),
+    }
+}
+
+fn diff(
+    old: &BTreeMap<Vec<String>, Flat<'_>>,
+    new: &BTreeMap<Vec<String>, Flat<'_>>,
+) -> Vec<LockChange> {
+    let paths: BTreeSet<&Vec<String>> = old.keys().chain(new.keys()).collect();
+    let mut changes = Vec::new();
+    for path in paths {
+        let input = path.join("/");
+        match (old.get(path), new.get(path)) {
+            (None, Some(to)) => changes.push(LockChange::Added {
+                input,
+                to: target(to),
+            }),
+            (Some(_), None) => changes.push(LockChange::Removed { input }),
+            (Some(from), Some(to)) if from != to => changes.push(LockChange::Updated {
+                input,
+                from: target(from),
+                to: target(to),
+            }),
+            _ => {}
+        }
+    }
+    changes
+}
+
+/// A lock locked inputs are reused from: the flake's current lock, or a
+/// fetched input flake's own lock at `prefix`.
+struct OldLock {
+    graph: Graph,
+    prefix: Vec<String>,
+}
+
+/// An override of a nested input. `follows` is absolute.
+#[derive(Debug, Clone, Default)]
+struct Override {
+    reference: Option<Attrs>,
+    follows: Option<Vec<String>>,
+    flake: Option<bool>,
+}
+
+impl Override {
+    fn apply(&self, want: Want) -> Want {
+        if let Some(follows) = &self.follows {
+            return Want::Follows(follows.clone());
+        }
+        let declared = match &want {
+            Want::Input { flake, .. } => *flake,
+            Want::Follows(_) => true,
+        };
+        if let Some(original) = &self.reference {
+            return Want::Input {
+                original: original.clone(),
+                flake: self.flake.unwrap_or(declared),
+            };
+        }
+        match (self.flake, want) {
+            (Some(flake), Want::Input { original, .. }) => Want::Input { original, flake },
+            (_, want) => want,
+        }
+    }
+
+    // The first override of a path wins, field by field.
+    fn merge(&mut self, other: Override) {
+        if self.reference.is_none() && self.follows.is_none() {
+            self.reference = other.reference;
+            self.follows = other.follows;
+        }
+        self.flake = self.flake.or(other.flake);
+    }
+}
+
+/// What an input should become.
+#[derive(Debug, Clone, PartialEq)]
+enum Want {
+    Follows(Vec<String>),
+    Input { original: Attrs, flake: bool },
+}
+
+/// A resolved source and the files of it the resolver reads.
+struct Fetched {
+    locked: Attrs,
+    flake_nix: Option<String>,
+    flake_lock: Option<String>,
+}
+
+struct Resolver<'a, S> {
+    send: S,
+    graph: Graph,
+    olds: Vec<OldLock>,
+    overrides: BTreeMap<Vec<String>, Override>,
+    update: &'a Update,
+    // Old nodes already copied, so shared nodes stay shared.
+    copied: HashMap<(usize, usize), usize>,
+    fetched: HashMap<String, Rc<Fetched>>,
+    remaining: TarballLimits,
+}
+
+impl<S, R> Resolver<'_, S>
+where
+    S: FnMut(&Request<'_>) -> io::Result<R>,
+    R: Read,
+{
+    // Turn a flake's declarations at `prefix` into wants and record its
+    // overrides of nested inputs.
+    fn declared(
+        &mut self,
+        prefix: &[String],
+        declarations: BTreeMap<String, Declaration>,
+    ) -> BTreeMap<String, Want> {
+        let mut wants = BTreeMap::new();
+        for (name, declaration) in declarations {
+            let path = [prefix, std::slice::from_ref(&name)].concat();
+            self.collect_overrides(&path, &declaration.inputs, prefix);
+            let want = match declaration.follows {
+                Some(follows) => Want::Follows([prefix, &follows].concat()),
+                None => Want::Input {
+                    original: declaration.reference.unwrap_or_else(|| indirect(&name)),
+                    flake: declaration.flake.unwrap_or(true),
+                },
+            };
+            wants.insert(name, want);
+        }
+        wants
+    }
+
+    fn collect_overrides(
+        &mut self,
+        path: &[String],
+        nested: &BTreeMap<String, Declaration>,
+        base: &[String],
+    ) {
+        for (name, declaration) in nested {
+            let path = [path, std::slice::from_ref(name)].concat();
+            let incoming = Override {
+                reference: declaration.reference.clone(),
+                follows: declaration
+                    .follows
+                    .as_ref()
+                    .map(|follows| [base, follows].concat()),
+                flake: declaration.flake,
+            };
+            self.overrides
+                .entry(path.clone())
+                .or_default()
+                .merge(incoming);
+            self.collect_overrides(&path, &declaration.inputs, base);
+        }
+    }
+
+    /// Fill the inputs of node `id` at `prefix`. `old` lists the matching
+    /// nodes of old locks, the first match wins. `real` tells whether
+    /// `wants` came from the flake's own declarations rather than from an
+    /// old lock.
+    fn compute(
+        &mut self,
+        id: usize,
+        wants: BTreeMap<String, Want>,
+        prefix: &[String],
+        old: &[(usize, usize)],
+        real: bool,
+    ) -> Result<(), BuildError> {
+        if prefix.len() >= MAX_INPUT_DEPTH {
+            return Err(BuildError::Invalid(format!(
+                "input '{}' is nested more than {MAX_INPUT_DEPTH} levels deep",
+                prefix.join("/")
+            )));
+        }
+        for (name, want) in wants {
+            let path = [prefix, std::slice::from_ref(&name)].concat();
+            let want = match self.overrides.get(&path) {
+                Some(rule) => rule.apply(want),
+                None => want,
+            };
+            let edge = match want {
+                Want::Follows(target) => Edge::Follows(target),
+                Want::Input { original, flake } => {
+                    let previous = old.iter().find_map(|&(lock, node)| {
+                        match self.olds[lock].graph.nodes[node].inputs.get(&name) {
+                            Some(Edge::Node(child)) => Some((lock, *child)),
+                            _ => None,
+                        }
+                    });
+                    Edge::Node(self.input(&path, original, flake, previous, real)?)
+                }
+            };
+            self.graph.nodes[id].inputs.insert(name, edge);
+        }
+        Ok(())
+    }
+
+    fn input(
+        &mut self,
+        path: &[String],
+        original: Attrs,
+        flake: bool,
+        previous: Option<(usize, usize)>,
+        parent_real: bool,
+    ) -> Result<usize, BuildError> {
+        if let Some((lock, node)) = previous
+            && !self.update.contains(path)
+        {
+            let old = &self.olds[lock].graph.nodes[node];
+            if old.original == original && old.flake == flake {
+                return self.reuse(path, lock, node, parent_real);
+            }
+        }
+        let fetched = self.fetch(path, &original, flake)?;
+        let id = self.graph.add(Node {
+            locked: fetched.locked.clone(),
+            original,
+            flake,
+            ..Node::default()
+        })?;
+        if flake {
+            let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
+            let declarations = declare::inputs(flake_nix).map_err(|err| in_input(path, err))?;
+            let old = self.own_lock(path, &fetched)?;
+            let wants = self.declared(path, declarations);
+            self.compute(id, wants, path, old.as_slice(), true)?;
+        }
+        Ok(id)
+    }
+
+    // Keep an old node as it is. Its inputs come from the old lock unless
+    // an override or update below it changes them.
+    fn reuse(
+        &mut self,
+        path: &[String],
+        lock: usize,
+        node: usize,
+        parent_real: bool,
+    ) -> Result<usize, BuildError> {
+        // A node shared by several paths stays shared unless an update or
+        // override below this path may resolve it differently here.
+        let shared = !self.changes_below(path);
+        if shared && let Some(id) = self.copied.get(&(lock, node)) {
+            return Ok(*id);
+        }
+        let old = self.olds[lock].graph.nodes[node].clone();
+        let id = self.graph.add(Node {
+            inputs: BTreeMap::new(),
+            ..old.clone()
+        })?;
+        if shared {
+            self.copied.insert((lock, node), id);
+        }
+        let prefix = self.olds[lock].prefix.clone();
+        let mut wants = BTreeMap::new();
+        let mut stale = false;
+        for (name, edge) in &old.inputs {
+            let want = match edge {
+                Edge::Node(child) => {
+                    let child = &self.olds[lock].graph.nodes[*child];
+                    Want::Input {
+                        original: child.original.clone(),
+                        flake: child.flake,
+                    }
+                }
+                Edge::Follows(target) => {
+                    let target = [prefix.as_slice(), target].concat();
+                    // A follows edge pointing outside this input came from
+                    // an override by its parent. If the parent no longer
+                    // declares it, the input's own declaration applies.
+                    let child = [path, std::slice::from_ref(name)].concat();
+                    let declared = self
+                        .overrides
+                        .get(&child)
+                        .is_some_and(|rule| rule.follows.is_some());
+                    stale |= parent_real && !target.starts_with(path) && !declared;
+                    Want::Follows(target)
+                }
+            };
+            wants.insert(name.clone(), want);
+        }
+        if stale {
+            // Inputs the old lock lacks come from the input's own lock.
+            let fetched = self.fetch_locked(path, &old.locked, old.flake)?;
+            let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
+            let declarations = declare::inputs(flake_nix).map_err(|err| in_input(path, err))?;
+            let mut olds = vec![(lock, node)];
+            olds.extend(self.own_lock(path, &fetched)?);
+            let wants = self.declared(path, declarations);
+            self.compute(id, wants, path, &olds, true)?;
+        } else {
+            self.compute(id, wants, path, &[(lock, node)], false)?;
+        }
+        Ok(id)
+    }
+
+    // Whether an update or override names an input below `path`.
+    fn changes_below(&self, path: &[String]) -> bool {
+        let below = |other: &Vec<String>| other.len() > path.len() && other.starts_with(path);
+        let updated = match self.update {
+            Update::Inputs(inputs) => inputs.iter().any(below),
+            _ => false,
+        };
+        updated || self.overrides.keys().any(below)
+    }
+
+    // Register a fetched flake's own lock, if it has one.
+    fn own_lock(
+        &mut self,
+        path: &[String],
+        fetched: &Fetched,
+    ) -> Result<Option<(usize, usize)>, BuildError> {
+        let Some(text) = &fetched.flake_lock else {
+            return Ok(None);
+        };
+        let graph = Graph::parse(text).map_err(|err| in_input(path, err))?;
+        self.olds.push(OldLock {
+            graph,
+            prefix: path.to_vec(),
+        });
+        Ok(Some((self.olds.len() - 1, ROOT)))
+    }
+
+    fn limits(&self) -> TarballLimits {
+        TarballLimits {
+            nar_bytes: self.remaining.nar_bytes.min(LargeSource::MAX_NAR),
+            entries: self.remaining.entries.min(MAX_ARCHIVE_ENTRIES),
+        }
+    }
+
+    fn charge(&mut self, archive: &PinnedArchive) {
+        self.remaining.nar_bytes = self.remaining.nar_bytes.saturating_sub(archive.nar_size());
+        self.remaining.entries = self.remaining.entries.saturating_sub(archive.entries());
+    }
+
+    fn fetch(
+        &mut self,
+        path: &[String],
+        original: &Attrs,
+        flake: bool,
+    ) -> Result<Rc<Fetched>, BuildError> {
+        let key = format!("{flake}{}", Value::Object(original.clone()));
+        if let Some(fetched) = self.fetched.get(&key) {
+            return Ok(fetched.clone());
+        }
+        let label = path.join("/");
+        let limits = self.limits();
+        let source = resolve_source(&mut self.send, original, limits, &label)?;
+        let fetched = self.finish(source, flake, &label)?;
+        self.fetched.insert(key, fetched.clone());
+        Ok(fetched)
+    }
+
+    fn fetch_locked(
+        &mut self,
+        path: &[String],
+        locked: &Attrs,
+        flake: bool,
+    ) -> Result<Rc<Fetched>, BuildError> {
+        let label = path.join("/");
+        let limits = self.limits();
+        let source = fetch_locked_source(&mut self.send, locked, limits, &label)?;
+        self.finish(source, flake, &label)
+    }
+
+    fn finish(
+        &mut self,
+        source: Source,
+        flake: bool,
+        label: &str,
+    ) -> Result<Rc<Fetched>, BuildError> {
+        self.charge(&source.archive);
+        let files = read_flake(&source, flake, label)?;
+        Ok(Rc::new(Fetched {
+            locked: source.locked,
+            flake_nix: files.flake_nix,
+            flake_lock: files.flake_lock,
+        }))
+    }
+}
+
+fn in_input(path: &[String], err: BuildError) -> BuildError {
+    let context = |message: String| format!("input '{}': {message}", path.join("/"));
+    match err {
+        BuildError::Invalid(message) => BuildError::Invalid(context(message)),
+        BuildError::Unsupported(message) => BuildError::Unsupported(context(message)),
+        other => other,
+    }
+}
+
+fn indirect(id: &str) -> Attrs {
+    let mut attrs = Attrs::new();
+    attrs.insert("id".into(), id.into());
+    attrs.insert("type".into(), "indirect".into());
+    attrs
+}
+
+/// Fetch one flake reference, as `nix flake prefetch` does. The reference
+/// is resolved as an input would be (see [FlakeLocker]), and nothing is
+/// written to a store.
+pub fn prefetch_flake<R: Read>(
+    reference: &str,
+    mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
+) -> Result<Prefetched, BuildError> {
+    let original = reference::parse(reference)?;
+    let limits = TarballLimits {
+        nar_bytes: LargeSource::MAX_NAR,
+        entries: MAX_ARCHIVE_ENTRIES,
+    };
+    let label = redact_url(reference);
+    let source = resolve_source(&mut send, &original, limits, &label)?;
+    let store_path = source
+        .archive
+        .index()
+        .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?
+        .source_path()?;
+    let mut locked = source.locked;
+    locked.remove("narHash");
+    Ok(Prefetched {
+        locked: Value::Object(locked),
+        original: Value::Object(original),
+        nar_hash: source.nar_hash,
+        store_path,
+    })
+}
+
+impl Prefetched {
+    /// The locked reference as a URL, without `narHash`.
+    pub fn locked_url(&self) -> String {
+        self.locked
+            .as_object()
+            .map(reference::to_url)
+            .unwrap_or_default()
+    }
+
+    /// The line upstream prints to stderr, without a newline.
+    pub fn message(&self) -> String {
+        format!(
+            "Downloaded '{}' to '{}' (hash '{}').",
+            self.locked_url(),
+            self.store_path,
+            self.nar_hash
+        )
+    }
+
+    /// The `--json` document, compact with sorted keys, without a newline.
+    pub fn json(&self) -> String {
+        serde_json::json!({
+            "hash": self.nar_hash,
+            "locked": self.locked,
+            "original": self.original,
+            "storePath": self.store_path,
+        })
+        .to_string()
+    }
+}
+
+/// Render locked attributes as the URL lock messages show.
+pub fn locked_flake_url(locked: &Value) -> String {
+    locked
+        .as_object()
+        .map(reference::to_url)
+        .unwrap_or_default()
+}
+
+/// A fetched source: its locked attributes, including `narHash`, and the
+/// verified archive.
+struct Source {
+    locked: Attrs,
+    archive: PinnedArchive,
+    nar_hash: String,
+}
+
+struct FlakeFiles {
+    flake_nix: Option<String>,
+    flake_lock: Option<String>,
+}
+
+fn read_flake(source: &Source, flake: bool, label: &str) -> Result<FlakeFiles, BuildError> {
+    if !flake {
+        return Ok(FlakeFiles {
+            flake_nix: None,
+            flake_lock: None,
+        });
+    }
+    let tree = source
+        .archive
+        .index()
+        .map_err(|err| BuildError::Invalid(format!("input '{label}': {err}")))?;
+    let dir = source
+        .locked
+        .get("dir")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let path = |name: &str| {
+        if dir.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}/{name}", dir.trim_end_matches('/'))
+        }
+    };
+    let read = |name: &str, max: usize| -> Result<Option<String>, BuildError> {
+        let file = path(name);
+        match tree.file(&file) {
+            Ok(bytes) if bytes.len() > max => Err(BuildError::Invalid(format!(
+                "input '{label}': '{file}' is too large"
+            ))),
+            Ok(bytes) => String::from_utf8(bytes.to_vec()).map(Some).map_err(|_| {
+                BuildError::Invalid(format!("input '{label}': '{file}' is not UTF-8"))
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(BuildError::Invalid(format!(
+                "input '{label}': reading '{file}': {err}"
+            ))),
+        }
+    };
+    let flake_nix = read("flake.nix", MAX_FLAKE_NIX)?.ok_or_else(|| {
+        BuildError::Invalid(format!(
+            "input '{label}': source tree does not contain a '{}' file",
+            path("flake.nix")
+        ))
+    })?;
+    Ok(FlakeFiles {
+        flake_nix: Some(flake_nix),
+        flake_lock: read("flake.lock", MAX_FLAKE_LOCK)?,
+    })
+}
+
+fn text<'a>(attrs: &'a Attrs, key: &str, label: &str) -> Result<&'a str, BuildError> {
+    attrs
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| BuildError::Invalid(format!("input '{label}': missing '{key}'")))
+}
+
+fn optional<'a>(attrs: &'a Attrs, key: &str) -> Option<&'a str> {
+    attrs.get(key).and_then(Value::as_str)
+}
+
+fn flag(attrs: &Attrs, key: &str) -> bool {
+    attrs.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn only(attrs: &Attrs, allowed: &[&str], label: &str) -> Result<(), BuildError> {
+    match attrs.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Some(key) => Err(BuildError::Unsupported(format!(
+            "input '{label}': attribute '{key}' of a {} input",
+            optional(attrs, "type").unwrap_or("typeless")
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn copy(from: &Attrs, to: &mut Attrs, keys: &[&str]) {
+    for key in keys {
+        if let Some(value) = from.get(*key) {
+            to.insert((*key).to_owned(), value.clone());
+        }
+    }
+}
+
+fn check_pin(original: &Attrs, nar_hash: &str, label: &str) -> Result<(), BuildError> {
+    match optional(original, "narHash") {
+        Some(pinned) if pinned != nar_hash => Err(BuildError::Invalid(format!(
+            "input '{label}': NAR hash mismatch: expected {pinned}, got {nar_hash}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+// Resolve an unlocked reference to a locked source.
+fn resolve_source<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    original: &Attrs,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<Source, BuildError> {
+    let source = match optional(original, "type").unwrap_or_default() {
+        "github" => github(send, original, limits, label)?,
+        "git" => git_source(send, original, limits, label)?,
+        "path" => path_source(original, limits, label)?,
+        "tarball" => {
+            only(original, &["type", "url", "narHash"], label)?;
+            let url = text(original, "url", label)?;
+            let bytes = download(send, url, limits, false, label)?;
+            let (archive, nar_hash, last_modified) =
+                unpack(&bytes, optional(original, "narHash"), limits, label)?;
+            let mut locked = Attrs::new();
+            if last_modified > 0 {
+                locked.insert("lastModified".into(), last_modified.into());
+            }
+            locked.insert("narHash".into(), nar_hash.clone().into());
+            locked.insert("type".into(), "tarball".into());
+            locked.insert("url".into(), url.into());
+            Source {
+                locked,
+                archive,
+                nar_hash,
+            }
+        }
+        "file" => {
+            only(original, &["type", "url", "narHash"], label)?;
+            let url = text(original, "url", label)?;
+            let bytes = download(send, url, limits, true, label)?;
+            let nar_hash = jdix_store::source::nar_hash(&file_nar(&bytes));
+            check_pin(original, &nar_hash, label)?;
+            let archive = limits
+                .pin_file(&bytes, &nar_hash)
+                .map_err(|err| BuildError::Invalid(format!("input '{label}': {err}")))?;
+            let mut locked = Attrs::new();
+            locked.insert("narHash".into(), nar_hash.clone().into());
+            locked.insert("type".into(), "file".into());
+            locked.insert("url".into(), url.into());
+            Source {
+                locked,
+                archive,
+                nar_hash,
+            }
+        }
+        "indirect" => {
+            return Err(BuildError::Unsupported(format!(
+                "input '{label}': flake registry lookups ('{}'); jdix never fetches the \
+                 global registry, so use an explicit URL such as \
+                 'github:NixOS/nixpkgs/nixos-unstable'",
+                reference::to_url(original)
+            )));
+        }
+        other => {
+            return Err(BuildError::Unsupported(format!(
+                "input '{label}': resolving '{other}' inputs"
+            )));
+        }
+    };
+    check_pin(original, &source.nar_hash, label)?;
+    Ok(source)
+}
+
+fn github<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    original: &Attrs,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<Source, BuildError> {
+    only(
+        original,
+        &[
+            "type", "owner", "repo", "ref", "rev", "dir", "host", "narHash",
+        ],
+        label,
+    )?;
+    let owner = text(original, "owner", label)?;
+    let repo = text(original, "repo", label)?;
+    let host = optional(original, "host");
+    let rev = match optional(original, "rev") {
+        Some(rev) => rev.to_owned(),
+        None => {
+            let base = format!(
+                "https://{}/{owner}/{repo}.git",
+                host.unwrap_or("github.com")
+            );
+            resolve_ref(send, &base, optional(original, "ref"), label)?.0
+        }
+    };
+    let url = github_archive(owner, repo, host, &rev);
+    let bytes = download(send, &url, limits, false, label)?;
+    let (archive, nar_hash, last_modified) =
+        unpack(&bytes, optional(original, "narHash"), limits, label)?;
+    let mut locked = Attrs::new();
+    copy(original, &mut locked, &["dir", "host", "owner", "repo"]);
+    locked.insert("lastModified".into(), last_modified.into());
+    locked.insert("narHash".into(), nar_hash.clone().into());
+    locked.insert("rev".into(), rev.into());
+    locked.insert("type".into(), "github".into());
+    Ok(Source {
+        locked,
+        archive,
+        nar_hash,
+    })
+}
+
+fn github_archive(owner: &str, repo: &str, host: Option<&str>, rev: &str) -> String {
+    match host {
+        None => format!("https://github.com/{owner}/{repo}/archive/{rev}.tar.gz"),
+        // GitHub Enterprise serves archives through its REST API.
+        Some(host) => format!("https://{host}/api/v3/repos/{owner}/{repo}/tarball/{rev}"),
+    }
+}
+
+/// Resolve a branch, tag, full reference name or `HEAD` (when `name` is
+/// `None`) to a commit. Returns the commit and the full reference name.
+fn resolve_ref<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    base: &str,
+    name: Option<&str>,
+    label: &str,
+) -> Result<(String, Option<String>), BuildError> {
+    let candidates = match name {
+        None | Some("HEAD") => vec!["HEAD".to_owned()],
+        Some(name) if name.starts_with("refs/") => vec![name.to_owned()],
+        Some(name) => vec![format!("refs/heads/{name}"), format!("refs/tags/{name}")],
+    };
+    let refs = git::ls_refs(send, base, &candidates, label)?;
+    for candidate in &candidates {
+        let Some(found) = refs.iter().find(|r| &r.name == candidate) else {
+            continue;
+        };
+        if found.id.is_empty() {
+            return Err(BuildError::Invalid(format!(
+                "input '{label}': '{}' has no commits",
+                redact_url(base)
+            )));
+        }
+        let rev = found.peeled.clone().unwrap_or_else(|| found.id.clone());
+        let full = if candidate == "HEAD" {
+            found.symref_target.clone()
+        } else {
+            Some(candidate.clone())
+        };
+        return Ok((rev, full));
+    }
+    Err(BuildError::Invalid(format!(
+        "input '{label}': cannot find Git revision '{}' in '{}'",
+        name.unwrap_or("HEAD"),
+        redact_url(base)
+    )))
+}
+
+fn git_source<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    original: &Attrs,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<Source, BuildError> {
+    only(
+        original,
+        &[
+            "type",
+            "url",
+            "ref",
+            "rev",
+            "dir",
+            "shallow",
+            "submodules",
+            "narHash",
+        ],
+        label,
+    )?;
+    if flag(original, "submodules") {
+        return Err(BuildError::Unsupported(format!(
+            "input '{label}': Git submodules"
+        )));
+    }
+    let url = text(original, "url", label)?;
+    let shallow = flag(original, "shallow");
+    let named = optional(original, "ref");
+    let mut locked = Attrs::new();
+    copy(original, &mut locked, &["dir", "ref"]);
+    let (archive, nar_hash) = if let Some(path) = url.strip_prefix("file://") {
+        if !path.starts_with('/') {
+            return Err(BuildError::Unsupported(format!(
+                "input '{label}': relative 'git+file' paths"
+            )));
+        }
+        let selector = match (optional(original, "rev"), named) {
+            (Some(rev), _) => git::local::Selector::Rev(rev),
+            (None, Some(name)) => git::local::Selector::Reference(name),
+            (None, None) => git::local::Selector::Head,
+        };
+        let commit = git::local::read(Path::new(path), selector, !shallow, limits, label)?;
+        if named.is_none()
+            && let Some(reference) = commit.reference
+        {
+            locked.insert("ref".into(), reference.into());
+        }
+        locked.insert("lastModified".into(), commit.last_modified.into());
+        locked.insert("rev".into(), commit.rev.into());
+        if let Some(count) = commit.rev_count {
+            locked.insert("revCount".into(), count.into());
+        }
+        (commit.archive, commit.nar_hash)
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        let rev = match optional(original, "rev") {
+            Some(rev) => rev.to_owned(),
+            None => {
+                let (rev, full) = resolve_ref(send, url, named, label)?;
+                if named.is_none()
+                    && let Some(full) = full
+                {
+                    locked.insert("ref".into(), full.into());
+                }
+                rev
+            }
+        };
+        let resolved = git::resolve(send, url, &rev, shallow, limits, label)?;
+        locked.insert("lastModified".into(), resolved.last_modified.into());
+        locked.insert("rev".into(), rev.into());
+        if let Some(count) = resolved.rev_count {
+            locked.insert("revCount".into(), count.into());
+        }
+        (resolved.archive, resolved.nar_hash)
+    } else {
+        return Err(BuildError::Unsupported(format!(
+            "input '{label}': Git URL '{}'; only https and file URLs are supported",
+            redact_url(url)
+        )));
+    };
+    if shallow {
+        locked.insert("shallow".into(), true.into());
+    }
+    locked.insert("narHash".into(), nar_hash.clone().into());
+    locked.insert("type".into(), "git".into());
+    locked.insert("url".into(), url.into());
+    Ok(Source {
+        locked,
+        archive,
+        nar_hash,
+    })
+}
+
+fn path_source(original: &Attrs, limits: TarballLimits, label: &str) -> Result<Source, BuildError> {
+    only(
+        original,
+        &["type", "path", "narHash", "lastModified", "dir"],
+        label,
+    )?;
+    let path = text(original, "path", label)?;
+    if !path.starts_with('/') {
+        return Err(BuildError::Unsupported(format!(
+            "input '{label}': relative path inputs"
+        )));
+    }
+    let root = Path::new(path);
+    let nar = nar_from_directory(root, |_| true).map_err(|err| BuildError::Fetch {
+        url: format!("path:{path}"),
+        source: err,
+    })?;
+    let nar_hash = jdix_store::source::nar_hash(&nar);
+    let archive = limits
+        .verify_nar(nar, &nar_hash)
+        .map_err(|err| BuildError::Invalid(format!("input '{label}': {err}")))?;
+    let mut locked = Attrs::new();
+    copy(original, &mut locked, &["dir"]);
+    locked.insert("lastModified".into(), newest_mtime(root).into());
+    locked.insert("narHash".into(), nar_hash.clone().into());
+    locked.insert("path".into(), path.into());
+    locked.insert("type".into(), "path".into());
+    Ok(Source {
+        locked,
+        archive,
+        nar_hash,
+    })
+}
+
+// The newest modification time below `root`, as upstream reports a path
+// input's lastModified.
+fn newest_mtime(root: &Path) -> u64 {
+    let mut newest = 0;
+    let mut stack = vec![(root.to_owned(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if let Ok(modified) = meta.modified()
+                && let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                newest = newest.max(since.as_secs());
+            }
+            if meta.is_dir() && depth < 256 {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    newest
+}
+
+// Fetch a locked source again and check it against its narHash.
+fn fetch_locked_source<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    locked: &Attrs,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<Source, BuildError> {
+    let nar_hash = text(locked, "narHash", label)?;
+    let archive = match optional(locked, "type").unwrap_or_default() {
+        "github" => {
+            let url = github_archive(
+                text(locked, "owner", label)?,
+                text(locked, "repo", label)?,
+                optional(locked, "host"),
+                text(locked, "rev", label)?,
+            );
+            let bytes = download(send, &url, limits, false, label)?;
+            unpack(&bytes, Some(nar_hash), limits, label)?.0
+        }
+        "tarball" => {
+            let bytes = download(send, text(locked, "url", label)?, limits, false, label)?;
+            unpack(&bytes, Some(nar_hash), limits, label)?.0
+        }
+        "git" => {
+            let url = text(locked, "url", label)?;
+            let rev = text(locked, "rev", label)?;
+            if let Some(path) = url.strip_prefix("file://") {
+                // The lock already records revCount.
+                let commit = git::local::read(
+                    Path::new(path),
+                    git::local::Selector::Rev(rev),
+                    false,
+                    limits,
+                    label,
+                )?;
+                check_pin(locked, &commit.nar_hash, label)?;
+                commit.archive
+            } else {
+                git::download(
+                    send,
+                    &git::Pin {
+                        url,
+                        rev,
+                        last_modified: locked.get("lastModified").and_then(Value::as_u64),
+                        rev_count: locked.get("revCount").and_then(Value::as_u64),
+                    },
+                    nar_hash,
+                    limits,
+                    label,
+                )?
+                .0
+            }
+        }
+        "path" => {
+            let source = path_source(
+                &[
+                    ("type".to_owned(), Value::from("path")),
+                    ("path".to_owned(), Value::from(text(locked, "path", label)?)),
+                ]
+                .into_iter()
+                .collect(),
+                limits,
+                label,
+            )?;
+            check_pin(locked, &source.nar_hash, label)?;
+            source.archive
+        }
+        other => {
+            return Err(BuildError::Unsupported(format!(
+                "input '{label}': fetching locked '{other}' inputs"
+            )));
+        }
+    };
+    Ok(Source {
+        locked: locked.clone(),
+        archive,
+        nar_hash: nar_hash.to_owned(),
+    })
+}
+
+fn download<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    limits: TarballLimits,
+    file: bool,
+    label: &str,
+) -> Result<Vec<u8>, BuildError> {
+    // A compressed archive can exceed its NAR through headers, padding and
+    // incompressible content.
+    let max = if file {
+        limits.nar_bytes.min(MAX_FILE)
+    } else {
+        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20)
+    };
+    let mut bytes = Vec::new();
+    send(&Request {
+        url,
+        headers: &[],
+        body: None,
+    })
+    .and_then(|response| response.take(max as u64 + 1).read_to_end(&mut bytes))
+    .map_err(|source| BuildError::Fetch {
+        url: redact_url(url),
+        source,
+    })?;
+    if bytes.len() > max {
+        return Err(BuildError::Invalid(format!(
+            "input '{label}': download exceeds the size limit"
+        )));
+    }
+    Ok(bytes)
+}
+
+// Unpack an archive. With a pinned hash the NAR must match it.
+fn unpack(
+    bytes: &[u8],
+    pinned: Option<&str>,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<(PinnedArchive, String, u64), BuildError> {
+    let fail = |err: io::Error| {
+        let message = format!("input '{label}': {err}");
+        match err.kind() {
+            io::ErrorKind::Unsupported => BuildError::Unsupported(message),
+            _ => BuildError::Invalid(message),
+        }
+    };
+    match pinned {
+        Some(hash) => {
+            let tarball = nar_from_tarball(bytes, hash, limits).map_err(fail)?;
+            Ok((tarball.archive, hash.to_owned(), tarball.last_modified))
+        }
+        None => {
+            let (tarball, hash) = nar_from_unpinned_tarball(bytes, limits).map_err(fail)?;
+            Ok((tarball.archive, hash, tarball.last_modified))
+        }
+    }
+}
+
+// The NAR of one non-executable regular file.
+fn file_nar(contents: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(contents.len() + 128);
+    for token in [
+        b"nix-archive-1".as_slice(),
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        contents,
+        b")",
+    ] {
+        out.extend_from_slice(&(token.len() as u64).to_le_bytes());
+        out.extend_from_slice(token);
+        out.resize(out.len().next_multiple_of(8), 0);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

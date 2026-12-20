@@ -1,0 +1,336 @@
+use super::source::{component, sha256_sri};
+use super::{Error, Forge, at_node, wire};
+use std::collections::BTreeMap;
+
+/// Where a locked input's archive can be downloaded. This is a claim made by
+/// the lock, never proof of contents. Check the result against
+/// [FetchPin::nar_hash].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Location {
+    /// Never open a host path or try a download. Use an existing NAR by hash.
+    CachedPath,
+    /// Fetch literal bytes and authenticate a regular-file NAR.
+    File { url: String },
+    /// A full commit on a forge. `host` is `None` for github.com or gitlab.com.
+    Forge {
+        forge: Forge,
+        host: Option<String>,
+        /// GitLab subgroup separators stay percent-encoded as in the lock.
+        owner: String,
+        repo: String,
+        rev: String,
+    },
+    /// An HTTPS tarball URL, exactly as locked.
+    Tarball { url: String },
+    /// A full commit of a Git repository served over smart HTTP(S).
+    Git {
+        /// The repository URL exactly as locked: HTTPS with a host, and no
+        /// credentials, query or fragment.
+        url: String,
+        rev: String,
+        /// Whether the lock was made from a shallow clone. Nix then records
+        /// no `revCount`.
+        shallow: bool,
+        /// The commit's committer time, if locked. Check it against the
+        /// fetched commit.
+        last_modified: Option<u64>,
+        /// The number of commits reachable from `rev`, including itself, if
+        /// locked. Never present for a shallow input.
+        rev_count: Option<u64>,
+    },
+}
+
+/// The download location and expected NAR hash of one locked node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchPin {
+    pub location: Location,
+    /// Canonical SHA-256 SRI of the entire unpacked archive, including
+    /// files outside a selected `dir`.
+    pub nar_hash: String,
+}
+
+#[cfg(feature = "verified-sources")]
+impl FetchPin {
+    /// Return the literal HTTPS URL, full revision and committer time for
+    /// a supported shallow Git fetchTree pin with a canonical NAR hash.
+    /// Validates the shape only. The caller must authenticate the binding.
+    pub fn shallow_git_tree(&self) -> Option<(&str, &str, u64)> {
+        let Location::Git {
+            url,
+            rev,
+            shallow: true,
+            last_modified: Some(time),
+            rev_count: None,
+        } = &self.location
+        else {
+            return None;
+        };
+        Self::shallow_request(url, rev, Some(&self.nar_hash))?;
+        i64::try_from(*time)
+            .ok()
+            .map(|_| (url.as_str(), rev.as_str(), *time))
+    }
+
+    pub(crate) fn shallow_request(url: &str, rev: &str, hash: Option<&str>) -> Option<()> {
+        if url.len() > 4096 || hash.is_some_and(|h| !sha256_sri(h)) {
+            return None;
+        }
+        let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+        let (owner, repo) = path.split_once('/')?;
+        let owner = match host {
+            "github.com" | "gitlab.com" | "codeberg.org" => owner,
+            "git.sr.ht" => owner.strip_prefix('~')?,
+            _ => return None,
+        };
+        (component(owner)
+            && component(repo.strip_suffix(".git").unwrap_or(repo))
+            && super::source::revision(rev)
+            && !rev.bytes().all(|b| b == b'0'))
+        .then_some(())
+    }
+}
+
+/// List the independently pinned sources of a v7 lock, keyed by node
+/// label. In-snapshot ancestors share the caller-supplied root NAR
+/// and have no independent fetch pin. Unlike [super::resolve], this accepts `github` and `gitlab` nodes on
+/// any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
+/// URL. Raw GitHub JSON files need an identical original URL and `flake = false`.
+/// With `verified-sources`, an indirect nixpkgs lock pointing to the
+/// exact content-addressed store path can return [Location::CachedPath].
+/// This never grants filesystem access. Other input types
+/// fail with [Error::UnsupportedType]. It does not resolve or check edges.
+///
+/// The same size and label limits apply as for [super::resolve]. Fetcher
+/// attributes that could change the unpacked tree are rejected. A `git` node
+/// needs a full `rev`. Its `ref` and `allRefs` are descriptive. Enabled
+/// `submodules`, `lfs` or `exportIgnore`, commit signature checks and
+/// non-HTTPS or credential-bearing URLs fail with
+/// [Error::UnsupportedFeature].
+///
+/// ```
+/// use jdix_nix_eval::locked_inputs::{fetch_pins, Location};
+/// let lock = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{"src":"src"}},
+///   "src":{"flake":false,"locked":{"type":"tarball","url":"https://example.com/src.tar.gz",
+///   "narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}}}"#;
+/// let pins = fetch_pins(lock).unwrap();
+/// assert!(matches!(&pins["src"].location, Location::Tarball { url } if url.ends_with(".tar.gz")));
+/// ```
+pub fn fetch_pins(lock: &str) -> Result<BTreeMap<String, FetchPin>, Error> {
+    let raw = wire::parse(lock)?;
+    raw.nodes
+        .iter()
+        .filter(|(id, node)| **id != raw.root && node.ancestor().is_none())
+        .map(|(id, node)| {
+            let pin = parse(id, node)?;
+            Ok((id.clone(), pin))
+        })
+        .collect()
+}
+
+fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
+    let invalid = || Error::InvalidSource(id.into());
+    let unlocked = || Error::Unlocked(id.into());
+    let attrs = node.locked.as_ref().ok_or_else(unlocked)?;
+    let text = |key| attrs.get(key).and_then(|v| v.as_str()).ok_or_else(invalid);
+    let kind = text("type")?;
+    let allowed: &[&str] = match kind {
+        "github" | "gitlab" => &["host", "owner", "repo", "rev"],
+        "file"
+            if node
+                .original
+                .as_ref()
+                .and_then(|o| o.get("type"))
+                .and_then(|v| v.as_str())
+                == Some("file") =>
+        {
+            let source = super::file::source(id, node)?;
+            return Ok(FetchPin {
+                location: Location::File {
+                    url: text("url")?.into(),
+                },
+                nar_hash: source.nar_hash,
+            });
+        }
+        "tarball" => &["url", "rev"],
+        #[cfg(feature = "verified-sources")]
+        "path" if attrs.contains_key("path") => {
+            return super::cached_path::source(id, node).map(|source| FetchPin {
+                location: Location::CachedPath,
+                nar_hash: source.nar_hash,
+            });
+        }
+        "git" => return parse_git(id, attrs),
+        _ => return Err(at_node(id, Error::UnsupportedType(kind.into()))),
+    };
+    // Descriptive fields never change the downloaded tree. Anything else,
+    // such as submodules or a narrower export, could.
+    if attrs.keys().any(|key| {
+        !allowed.contains(&key.as_str())
+            && !matches!(
+                key.as_str(),
+                "type" | "narHash" | "dir" | "lastModified" | "revCount"
+            )
+    }) {
+        return Err(Error::UnsupportedSource(id.into()));
+    }
+    if !attrs.contains_key("narHash") {
+        return Err(unlocked());
+    }
+    let nar_hash = text("narHash")?;
+    if !sha256_sri(nar_hash)
+        || attrs
+            .get("dir")
+            .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
+        || ["lastModified", "revCount"]
+            .iter()
+            .any(|key| attrs.get(*key).is_some_and(|v| !v.is_u64()))
+    {
+        return Err(invalid());
+    }
+    let location = if kind == "tarball" {
+        let url = text("url")?;
+        if !https_url(url) {
+            return Err(Error::UnsupportedSource(id.into()));
+        }
+        if attrs.get("rev").is_some_and(|rev| !rev.is_string()) {
+            return Err(invalid());
+        }
+        Location::Tarball { url: url.into() }
+    } else {
+        let (forge, default) = if kind == "github" {
+            (Forge::Github, "github.com")
+        } else {
+            (Forge::Gitlab, "gitlab.com")
+        };
+        if !attrs.contains_key("rev") {
+            return Err(unlocked());
+        }
+        let owner = text("owner")?;
+        let repo = text("repo")?;
+        let rev = text("rev")?;
+        let host = attrs.get("host").map(|_| text("host")).transpose()?;
+        if !forge.valid_owner(owner)
+            || !component(repo)
+            || rev.len() != 40
+            || !rev
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || host.is_some_and(|host| !hostname(host))
+        {
+            return Err(invalid());
+        }
+        Location::Forge {
+            forge,
+            host: host.filter(|host| *host != default).map(String::from),
+            owner: owner.into(),
+            repo: repo.into(),
+            rev: rev.into(),
+        }
+    };
+    Ok(FetchPin {
+        location,
+        nar_hash: nar_hash.into(),
+    })
+}
+
+pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error> {
+    let invalid = || Error::InvalidSource(id.into());
+    let unsupported = |feature| Error::UnsupportedFeature {
+        node: id.into(),
+        feature,
+    };
+    let flag = |key: &str| match attrs.get(key) {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(invalid),
+    };
+    for key in attrs.keys() {
+        match key.as_str() {
+            "type" | "url" | "rev" | "ref" | "narHash" | "dir" | "lastModified" | "revCount"
+            | "shallow" | "allRefs" | "submodules" | "lfs" | "exportIgnore" => {}
+            "verifyCommit" | "keytype" | "publicKey" | "publicKeys" => {
+                return Err(unsupported("git commit signature verification"));
+            }
+            _ => return Err(Error::UnsupportedSource(id.into())),
+        }
+    }
+    if !attrs.contains_key("rev") || !attrs.contains_key("narHash") {
+        return Err(Error::Unlocked(id.into()));
+    }
+    let text = |key| attrs.get(key).and_then(|v| v.as_str()).ok_or_else(invalid);
+    let number = |key| {
+        attrs
+            .get(key)
+            .map(|v| v.as_u64().ok_or_else(invalid))
+            .transpose()
+    };
+    let url = text("url")?;
+    let rev = text("rev")?;
+    let nar_hash = text("narHash")?;
+    let shallow = flag("shallow")?;
+    let last_modified = number("lastModified")?;
+    let rev_count = number("revCount")?;
+    flag("allRefs")?;
+    if !super::source::revision(rev)
+        || !sha256_sri(nar_hash)
+        || attrs.get("ref").is_some_and(|r| !r.is_string())
+        || attrs
+            .get("dir")
+            .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
+        // Nix rejects a shallow fetch whose result lacks a locked revCount.
+        || (shallow && rev_count.is_some())
+    {
+        return Err(invalid());
+    }
+    if flag("submodules")? {
+        return Err(unsupported("git submodules"));
+    }
+    if flag("lfs")? {
+        return Err(unsupported("git LFS"));
+    }
+    if flag("exportIgnore")? {
+        return Err(unsupported("git export-ignore filtering"));
+    }
+    if !https_url(url) || url.contains('?') {
+        return Err(unsupported(
+            "git URL must be HTTPS without credentials, query or fragment",
+        ));
+    }
+    Ok(FetchPin {
+        location: Location::Git {
+            url: url.into(),
+            rev: rev.into(),
+            shallow,
+            last_modified,
+            rev_count,
+        },
+        nar_hash: nar_hash.into(),
+    })
+}
+
+pub(super) fn hostname(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+// Require an explicit HTTPS authority without credentials. The caller's
+// transport remains responsible for redirects and certificate checks.
+pub(super) fn https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    url.len() <= 4096
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && !url.contains('#')
+        && url.bytes().all(|b| b.is_ascii_graphic())
+}

@@ -1,9 +1,9 @@
 //! `jdix store setup|status|teardown`: the opt-in single-user `/nix/store`
-//! that mise-pkg's system store module plans and checks. Every step needs
+//! that jdix-store's system module plans and checks. Every step needs
 //! root, so jdix shows the exact commands and runs them through `sudo` only
 //! after the user agrees.
 use super::{Context, Error, Result, dirs};
-use mise_pkg_store::system::{self, Action, Status, Sudo};
+use jdix_store::system::{self, Action, Status, Sudo};
 use std::io::Write;
 
 pub fn status(_ctx: &Context) -> Result<()> {

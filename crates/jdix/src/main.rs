@@ -1,4 +1,4 @@
-//! jdix: a Nix-compatible command for flakes, built on mise-pkg.
+//! jdix: a Nix-compatible command for flakes, built on the jdix crates.
 //!
 //! See docs/design/jdix-cli.md for the command contract.
 use std::process::ExitCode;

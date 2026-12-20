@@ -2,8 +2,8 @@
 #![no_main]
 
 use base64::prelude::*;
+use jdix_store::source::{Entry, VerifiedSource};
 use libfuzzer_sys::fuzz_target;
-use mise_pkg_store::source::{Entry, VerifiedSource};
 use sha2::{Digest, Sha256};
 
 fuzz_target!(|nar: &[u8]| {

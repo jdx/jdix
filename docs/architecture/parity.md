@@ -36,7 +36,7 @@ In addition to the 106-project flake cohort, the repository includes:
 
 The committed scoreboard snapshots and runner instructions live in the repository:
 
-- [Linux scoreboard (`SCOREBOARD.md`)](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/SCOREBOARD.md)
-- [macOS scoreboard (`SCOREBOARD-darwin.md`)](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/SCOREBOARD-darwin.md)
-- [Harness protocol (`real-flakes/README.md`)](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/README.md)
-- [Regression log (`regressions.tsv`)](https://github.com/jdx/jdix/blob/main/crates/mise-pkg-nix-build/tests/real-flakes/regressions.tsv)
+- [Linux scoreboard (`SCOREBOARD.md`)](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/SCOREBOARD.md)
+- [macOS scoreboard (`SCOREBOARD-darwin.md`)](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/SCOREBOARD-darwin.md)
+- [Harness protocol (`real-flakes/README.md`)](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/README.md)
+- [Regression log (`regressions.tsv`)](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/regressions.tsv)

@@ -1,7 +1,7 @@
 //! `jdix doctor`: what jdix needs from this machine, one line per check.
 //! Fails when a check that every build depends on fails.
 use super::{Context, Error, Result, dirs};
-use mise_pkg_nix_build::{SandboxCheck, check_sandbox};
+use jdix_nix_build::{SandboxCheck, check_sandbox};
 use std::path::{Path, PathBuf};
 
 /// The bytes before a store object's name in `/nix/store/<hash>-<name>`.

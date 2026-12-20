@@ -1,0 +1,13 @@
+[package]
+name = "jdix-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Package selection and native build environment types for jdix"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -3,8 +3,8 @@
 //! after the full conversion and digest check.
 #![no_main]
 
+use jdix_store::source::{TarballLimits, nar_from_tarball};
 use libfuzzer_sys::fuzz_target;
-use mise_pkg_store::source::{TarballLimits, nar_from_tarball};
 
 fuzz_target!(|archive: &[u8]| {
     let limits = TarballLimits {

@@ -7,9 +7,9 @@
 //! reference passed the same checks, such as the case-alias refusal.
 #![no_main]
 
+use jdix_relocate::StoreObject;
+use jdix_relocate::fuzzing::{zsh_detokenized, zsh_instructions, zsh_wordcode};
 use libfuzzer_sys::fuzz_target;
-use mise_pkg_relocate::StoreObject;
-use mise_pkg_relocate::fuzzing::{zsh_detokenized, zsh_instructions, zsh_wordcode};
 use std::path::Path;
 
 fn object(store_path: &str) -> StoreObject {

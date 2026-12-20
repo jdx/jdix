@@ -2,7 +2,7 @@
 //! Run inside an isolated test environment with a private, short output prefix.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use mise_pkg::nix::{Client, install};
+    use jdix_lib::nix::{Client, install};
     use std::fs::{self, File};
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;

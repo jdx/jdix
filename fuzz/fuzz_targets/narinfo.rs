@@ -1,8 +1,8 @@
 //! Binary cache metadata, parsed before its signature is checked.
 #![no_main]
 
+use jdix_store::Client;
 use libfuzzer_sys::fuzz_target;
-use mise_pkg_store::Client;
 use std::io::Cursor;
 
 // A synthetic key (Ed25519 seed [7; 32]) and a root whose narinfo is the input.

@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- [**breaking**] rename the crates from mise-pkg-* to jdix-* ([#554](https://github.com/jdx/jdix/pull/554))
 - *(ci)* optimize dev crypto/decompression deps, slow tests, and Buildkite caching ([#518](https://github.com/jdx/jdix/pull/518))
 - *(store)* reuse an unchanged verbatim object by its fingerprint ([#491](https://github.com/jdx/jdix/pull/491))
 - add VitePress documentation website for jdix.jdx.dev ([#507](https://github.com/jdx/jdix/pull/507))

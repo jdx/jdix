@@ -3,8 +3,8 @@ use super::args::Eval;
 use super::flakeref::{self, Installable};
 
 use super::{Context, Error, Result};
-use mise_pkg_nix_eval::verified::{Attribute, AttributeRequest};
-use mise_pkg_nix_eval::{CompatibilityTarget, Expression, Output, Printed};
+use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+use jdix_nix_eval::{CompatibilityTarget, Expression, Output, Printed};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
@@ -63,7 +63,7 @@ fn expression(cmd: &Eval, environment: Option<&BTreeMap<String, String>>) -> Res
         // The evaluator gets the file's text, not its directory.
         Err(err)
             if cmd.file.is_some()
-                && matches!(err.root(), mise_pkg_nix_eval::Error::InvalidSourcePath) =>
+                && matches!(err.root(), jdix_nix_eval::Error::InvalidSourcePath) =>
         {
             Err(Error::Unsupported(
                 "paths relative to an 'eval --file' file yet: jdix reads only the file itself"
@@ -113,7 +113,7 @@ fn output(cmd: &Eval) -> Output {
 }
 
 fn print(value: &Printed, raw: bool, json: bool) -> Result<()> {
-    let rendered = |r: std::result::Result<String, mise_pkg_nix_eval::RenderError>| {
+    let rendered = |r: std::result::Result<String, jdix_nix_eval::RenderError>| {
         r.map_err(|err| {
             Error::msg(format!(
                 "\n… while generating the eval command output\n\nerror: {err}"

@@ -4,7 +4,7 @@ mod cache;
 mod resolve;
 
 use super::*;
-use mise_pkg_index::{Flake, Resolution, generate_install};
+use jdix_index::{Flake, Resolution, generate_install};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
     fs,
@@ -178,7 +178,7 @@ fn checks_byte_limit_and_paths_before_fetch() {
         .unwrap_err();
     assert!(matches!(
         err,
-        InstallError::Cache(mise_pkg_store::Error::Metadata { .. })
+        InstallError::Cache(jdix_store::Error::Metadata { .. })
     ));
     assert!(exact.read_dir().unwrap().next().is_none());
     assert!(

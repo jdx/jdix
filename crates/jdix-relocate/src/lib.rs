@@ -1,0 +1,697 @@
+//! Copy an already verified and extracted closure into a private store.
+//!
+//! The caller owns verification, exclusive access to both trees, publication,
+//! and cleanup on failure. No package code runs during relocation.
+#![cfg(unix)]
+
+mod binary;
+mod fingerprint;
+mod paths;
+mod restore;
+mod terminfo;
+#[cfg(test)]
+mod tests;
+mod tree;
+
+use jdix_core::progress::Task;
+use std::collections::BTreeSet;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+pub use fingerprint::Check;
+pub use restore::{Restored, restore_store};
+
+/// Check only the character set of a prospective relocation prefix.
+/// Paths are embedded verbatim in shebangs, shell fragments and runpaths.
+/// Accept Unicode letters and numbers plus common decomposed accents, but
+/// keep punctuation restricted and never normalize the original bytes.
+/// Callers must still check location, byte budget and filesystem safety.
+/// A non-ASCII prefix can break ASCII-only literals in text; see [relocate].
+pub fn has_safe_prefix_chars(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| {
+        text.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '/' | '.' | '_' | '-' | '+' | '\u{0300}'..='\u{036f}' | '\u{3099}' | '\u{309a}'
+                )
+        })
+    })
+}
+
+/// Internal entry points for the cargo-fuzz targets in fuzz/. Not a stable API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::{Report, StoreObject, binary, paths::Paths};
+    use std::io;
+    use std::path::Path;
+
+    /// Rewrite store references in one file's bytes in place, as relocation
+    /// does, including the ELF and Mach-O checks. Returns whether to sign.
+    pub fn rewrite(prefix: &Path, closure: &[StoreObject], bytes: &mut [u8]) -> io::Result<bool> {
+        let paths = Paths::new(prefix, closure)?;
+        binary::rewrite(bytes, &paths, &mut Report::default())
+    }
+
+    /// The paths for a relocation into `prefix`, or for renaming the store
+    /// directory to it when `rename`.
+    fn paths(prefix: &Path, closure: &[StoreObject], rename: bool) -> io::Result<Paths> {
+        if rename {
+            Paths::store(prefix, closure)
+        } else {
+            Paths::new(prefix, closure)
+        }
+    }
+
+    /// Rewrite store references in a zsh wordcode dump (`.zwc`) in place,
+    /// whatever its leading bytes, as relocation does once it recognizes
+    /// one. Returns whether any changed, or `None` if it is not a dump.
+    pub fn zsh_wordcode(
+        prefix: &Path,
+        closure: &[StoreObject],
+        rename: bool,
+        bytes: &mut [u8],
+    ) -> io::Result<Option<bool>> {
+        let paths = paths(prefix, closure, rename)?;
+        binary::zsh::rewrite(bytes, |text| paths.rewrite(text))
+    }
+
+    /// A dump's bytes with zsh's tokens read back as text, and the same
+    /// rewritten as a whole by the plain reference scan: what a rewrite of
+    /// every reference in the dump must give.
+    pub fn zsh_detokenized(
+        prefix: &Path,
+        closure: &[StoreObject],
+        rename: bool,
+        bytes: &[u8],
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let paths = paths(prefix, closure, rename)?;
+        let text = binary::zsh::detokenized(bytes);
+        let mut rewritten = text.clone();
+        paths.rewrite(&mut rewritten)?;
+        Ok((text, rewritten))
+    }
+
+    /// The ranges of a zsh wordcode dump that no rewrite may change: its
+    /// preludes, header words and instructions.
+    pub fn zsh_instructions(bytes: &[u8]) -> io::Result<Vec<std::ops::Range<usize>>> {
+        binary::zsh::instructions(bytes)
+    }
+
+    /// Sign a Mach-O image's plain ad hoc signatures again in place, as
+    /// relocation does after changing it. Returns false, with nothing
+    /// changed, for any other image.
+    pub fn adhoc_resign(bytes: &mut [u8]) -> bool {
+        binary::adhoc::resign(bytes)
+    }
+}
+
+/// Change when the naming scheme or transformation changes.
+pub const TRANSFORM_VERSION: u32 = 16;
+
+/// Original identity from verified cache metadata, independent of this host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoreObject {
+    /// Complete absolute path, including the output name.
+    pub store_path: String,
+    /// SHA-256 of the original NAR, in Nix's `sha256:<base32>` format.
+    pub nar_hash: String,
+}
+
+/// A local receipt. Never put these host-specific paths into a portable lock.
+#[derive(Debug, Eq, PartialEq)]
+pub struct RelocatedObject {
+    pub source: StoreObject,
+    /// Absolute path after publication, also embedded in other objects.
+    pub path: PathBuf,
+    /// SHA-256 over the relocated tree, including names, executable bits,
+    /// link targets and final file contents. This is not a NAR hash.
+    pub tree_sha256: [u8; 32],
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Report {
+    pub transform_version: u32,
+    pub objects: Vec<RelocatedObject>,
+    pub text_files_changed: usize,
+    pub elf_files_changed: usize,
+    pub terminfo_files_changed: usize,
+    pub python_bytecode_changed: usize,
+    /// Checked CPython bytecode whose source's hash changed with the source.
+    pub python_source_hashes_changed: usize,
+    pub macho_files_signed: usize,
+    pub archives_changed: usize,
+    /// zsh wordcode (`.zwc`) from `zcompile`.
+    pub zsh_wordcode_changed: usize,
+    pub links_changed: usize,
+    /// Store paths that name no object of the closure, which relocation
+    /// pointed at nonexistent paths in the prefix's reserved namespace.
+    /// Nix ignores such text when it scans for references, so these are
+    /// never dependencies.
+    pub dangling: BTreeSet<String>,
+}
+
+impl Report {
+    /// Check a completed relocation at its final private prefix against
+    /// this trusted report. Recompute aliases and hash every reported tree
+    /// without following symlinks, and check that nothing exists in the
+    /// reserved namespace, where dangling references point. Hold exclusive
+    /// access throughout. The caller authenticates the report and the
+    /// original selection.
+    pub fn verify_at(&self, prefix: &Path) -> io::Result<()> {
+        if self.transform_version != TRANSFORM_VERSION {
+            return Err(invalid("unexpected relocation version"));
+        }
+        tree::check_prefix(prefix)?;
+        for entry in std::fs::read_dir(prefix)? {
+            let name = entry?.file_name();
+            if paths::is_reserved(name.as_encoded_bytes()) {
+                return Err(invalid(format!(
+                    "reserved name {} in relocation prefix",
+                    name.display()
+                )));
+            }
+        }
+        let sources = self
+            .objects
+            .iter()
+            .map(|object| object.source.clone())
+            .collect::<Vec<_>>();
+        let paths = paths::Paths::new(prefix, &sources)?;
+        for object in &self.objects {
+            let path = &paths.by_source[&object.source.store_path];
+            if object.path.as_os_str() != path.as_os_str()
+                || tree::digest(path, 0)? != object.tree_sha256
+            {
+                return Err(invalid(format!(
+                    "relocation mismatch for {}",
+                    object.source.store_path
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Copy each `extracted/<hash>-<name>` to `output/<local name>`, embedding
+/// `prefix/<local name>` in files and symlinks. Pass the same directory for
+/// `output` and `prefix` to install directly into an unpublished private tree.
+/// For staged installs, publish the whole output at the reserved prefix only
+/// on success. Discard the output on any error, as it may be partially written.
+///
+/// On success every object tree is read-only: directories are 0555 and files
+/// 0444, or 0555 if executable. `output` itself stays 0700, so it can still be
+/// renamed into place. Programs therefore cannot write caches back into a
+/// verified tree. Remove trees and partial output with [remove_tree], which
+/// restores the owner's access to each directory on the way down.
+///
+/// Both directories must already exist, be empty, private (0700), user-owned
+/// and exclusively held by the caller. Use a short, stable absolute prefix
+/// such as `$HOME/.p`. No fallback to shared locations is attempted. On
+/// macOS, relocation removes any ACL from the output directory and from
+/// everything it creates there, which could otherwise inherit entries
+/// granting access its modes do not show.
+///
+/// The prefix may contain the Unicode characters [has_safe_prefix_chars]
+/// accepts. Its bytes replace store references verbatim, including in text
+/// whose syntax allows only ASCII at that point, such as Python bytes
+/// literals. Relocation cannot tell source languages apart and still
+/// succeeds, but such a file no longer parses. Use an ASCII prefix for
+/// closures that may contain one.
+///
+/// Only verbatim references are rewritten. A value a compiler derived from a
+/// path keeps its original form, such as a C character or a CPython constant
+/// folded from indexing a path literal. A checked CPython cache then records
+/// the relocated source's hash although recompiling would fold differently.
+///
+/// A complete store path whose hash part names no object of the closure is
+/// plain text to Nix, which finds references by hash. Relocation points it
+/// at `prefix/_<digest>`, a path of the same length that depends only on the
+/// reference. Relocation never creates a name starting with `_` in the prefix,
+/// so the path never exists, and it lists each one in [Report::dangling]. Its
+/// name may be any length. One relocation rewrites at most 4096 distinct
+/// dangling paths of at most about 16 MiB in total, and fails past that. A
+/// path that shares an object's hash part, a symlink to a missing object, and
+/// any reference in [relocate_store] still fail.
+///
+/// Reserve a separate prefix for each complete closure. Every store path must
+/// leave room for a slash and at least one alias byte after the prefix,
+/// including dangling ones that are not in the closure. The shortest store
+/// path has 45 bytes, so a prefix of at most 43 bytes always fits. When
+/// fewer than 26 bytes remain for the alias, paths of that width are numbered
+/// in store path order using base32 (up to 32 objects for one byte). These
+/// names can change with closure membership. Use the full source identities
+/// in the report for comparisons.
+///
+/// This version handles UTF-8 text, classic terminfo tabset paths, strings in
+/// hash-based CPython 3.11 to 3.15 bytecode (checked files record the
+/// relocated source's hash and must match the original source; a source
+/// that relocates may be reached through one relative link to a file of its
+/// object, but not through other links, a linked cache or a linked
+/// `__pycache__`),
+/// little-endian ELF64 and little-endian
+/// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
+/// universal executables, dylibs and bundles must have identical entitlement
+/// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
+/// In static archives only references in object string literals can change:
+/// in GNU archives, uncompressed read-only merged string sections of x86-64
+/// and arm64 ELF relocatable objects; in BSD archives, the C string section
+/// of unsigned arm64 Mach-O objects. These members are linker inputs and are
+/// never individually signed. Compressed sections, including GCC's LTO
+/// bytecode in fat objects, keep the original paths: a link that uses that
+/// bytecode compiles them in.
+/// Inputs are limited to 256 MiB per file. Signed Mach-O images may grow
+/// to 272 MiB. Verification streams the final bytes with the same upper bound.
+/// Unrecognized binaries without store references are copied unchanged.
+///
+/// [ErrorKind::Unsupported] indicates a relocation limitation. Invalid inputs,
+/// signing failures and I/O errors must stop the install.
+pub fn relocate(
+    extracted: &Path,
+    output: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+) -> io::Result<Report> {
+    let paths = paths::Paths::new(prefix, closure)?;
+    check_targets(output, prefix)?;
+    walk_store(extracted, output, prefix, &paths, closure, None)
+}
+
+/// Like [relocate], but on Linux hard-link each unchanged file that the
+/// filesystem cannot clone instead of copying it. Linked files share their
+/// inode, mode and timestamps with the input, so an edit through `output`
+/// changes `extracted` too. Use only for a private store that records the
+/// link and checks its contents, with prefixes that stay read-only and are
+/// removed whole. Only regular inputs this user owns, already read-only in
+/// their final mode and byte-identical to the relocated result, are
+/// linked. Files relocation changed, signed images and anything on another
+/// filesystem are written. Only the objects named in `linkable`, by store
+/// path, are linked. Other platforms copy as [relocate] does.
+pub fn relocate_linked(
+    extracted: &Path,
+    output: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+    linkable: &[&str],
+) -> io::Result<Report> {
+    let paths = paths::Paths::new(prefix, closure)?;
+    check_targets(output, prefix)?;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut state = tree::CopyState::default();
+    #[cfg(target_os = "linux")]
+    {
+        state.linkable = Some(linkable.iter().map(|path| (*path).to_owned()).collect());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = linkable;
+    walk_store_with(extracted, output, prefix, &paths, closure, state)
+}
+
+/// Remove a relocated tree, a prefix or partial output, including read-only
+/// directories. Never follows links inside the tree, and a final link in
+/// `path` is removed itself. Restores owner access only to `path` and the
+/// directories below it. A missing path is not an error. The ancestors of
+/// `path` are resolved as usual, so pass a canonical path when one of them
+/// could be a link someone else controls. The caller holds exclusive
+/// access, as for relocation.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    tree::remove(path)
+}
+
+/// On Linux and macOS, verify an existing private prefix against an
+/// independently verified, immutable verbatim store. Returns the same report
+/// as [relocate] without creating or changing files in the prefix or
+/// trusting a previously stored report.
+///
+/// Hold exclusive access to both trees and keep the result immutable while
+/// using it. The caller authenticates the complete ordered closure and its
+/// source trees, and ensures stable, trusted mounts. Checks every alias,
+/// directory entry, link target, file mode and byte against the transformation
+/// for this exact prefix. On macOS each image that relocation signs is signed
+/// again as a private copy, which ad hoc signing reproduces byte for byte.
+/// Requires Linux statx mount IDs or macOS device numbers, and inspectable
+/// extended attributes. Nested mounts, additional links to files, extended
+/// attributes, macOS ACLs and macOS file flags are rejected. An
+/// automatically assigned SELinux label or macOS provenance attribute,
+/// which a NAR cannot authenticate, returns [io::ErrorKind::Unsupported],
+/// but only after every byte matched: an edit under a label is still
+/// [io::ErrorKind::InvalidData]. Use fresh [relocate] into a separate empty
+/// prefix on unsupported hosts.
+pub fn verify_relocated(
+    extracted: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+) -> io::Result<Report> {
+    let paths = paths::Paths::new(prefix, closure)?;
+    let existing = tree::Existing::open(prefix, &paths)?;
+    let report = walk_store(
+        extracted,
+        prefix,
+        prefix,
+        &paths,
+        closure,
+        Some(existing.clone()),
+    )?;
+    existing.finish()?;
+    Ok(report)
+}
+
+/// Like [verify_relocated], reading every byte only when `check` says to,
+/// or when the prefix changed since its fingerprint was recorded. See
+/// [Check::Fingerprint] for what that does not notice.
+pub fn verify_relocated_with(
+    extracted: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+    check: Check<'_>,
+) -> io::Result<Report> {
+    fingerprint::reuse(prefix, closure, check, || {
+        verify_relocated(extracted, prefix, closure)
+    })
+}
+
+/// Like [verify_relocated_trees], reading every byte only when `check` says
+/// to, as for [verify_relocated_with].
+pub fn verify_relocated_trees_with(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+    check: Check<'_>,
+) -> io::Result<Report> {
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    fingerprint::reuse(prefix, &closure, check, || {
+        verify_relocated_trees(objects, prefix)
+    })
+}
+
+/// Check an empty `prefix`, before a durable relocation into it, for what
+/// would make every later [verify_relocated_trees] of it fail however
+/// unchanged it is: a mode other than 0700, extended attributes, or a host
+/// label (SELinux on Linux, provenance on macOS), which returns
+/// `Unsupported`. Files that gain a label the prefix does not have are
+/// caught by [check_reusable_tree] once relocated.
+pub fn check_reusable_prefix(prefix: &Path) -> io::Result<()> {
+    tree::check_host(prefix, &[])
+}
+
+/// Check a `prefix` that [relocate_trees] has just written, before its
+/// first use, for what would make every later [verify_relocated_trees] of
+/// it fail however unchanged it is: what [check_reusable_prefix] refuses,
+/// for the prefix and for every entry under it, such as a label the host
+/// gave the new files.
+pub fn check_reusable_tree(prefix: &Path) -> io::Result<()> {
+    tree::check_host(prefix, &fingerprint::entries(prefix)?)
+}
+
+/// Like [verify_relocated], reading each object from its own tree as for
+/// [relocate_trees]. Verifies a prefix that [relocate_trees] wrote.
+pub fn verify_relocated_trees(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+) -> io::Result<Report> {
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    let paths = paths::Paths::new(prefix, &closure)?;
+    let existing = tree::Existing::open(prefix, &paths)?;
+    let mut sources = Vec::with_capacity(objects.len());
+    for (source, tree) in objects {
+        let tree = tree.canonicalize()?;
+        check_overlap(&tree, prefix, prefix)?;
+        if tree.starts_with(prefix) {
+            return Err(invalid("relocation contains its source tree"));
+        }
+        sources.push((source, tree));
+    }
+    let mut state = tree::CopyState::default();
+    state.existing = Some(existing.clone());
+    let report = copy_all(&sources, &paths, prefix, state)?;
+    existing.finish()?;
+    Ok(report)
+}
+
+fn walk_store(
+    extracted: &Path,
+    output: &Path,
+    prefix: &Path,
+    paths: &paths::Paths,
+    closure: &[StoreObject],
+    existing: Option<tree::Existing>,
+) -> io::Result<Report> {
+    let mut state = tree::CopyState::default();
+    state.existing = existing;
+    walk_store_with(extracted, output, prefix, paths, closure, state)
+}
+
+fn walk_store_with(
+    extracted: &Path,
+    output: &Path,
+    prefix: &Path,
+    paths: &paths::Paths,
+    closure: &[StoreObject],
+    state: tree::CopyState,
+) -> io::Result<Report> {
+    let extracted = extracted.canonicalize()?;
+    check_overlap(&extracted, output, prefix)?;
+    if state.existing.is_some() && extracted.starts_with(prefix) {
+        return Err(invalid("relocation contains its source tree"));
+    }
+    let sources = closure
+        .iter()
+        .map(|source| {
+            let input = extracted.join(source.store_path.trim_start_matches("/nix/store/"));
+            (source, input)
+        })
+        .collect::<Vec<_>>();
+    copy_all(&sources, paths, output, state)
+}
+
+/// Like [relocate], but read each object from its own unrelocated tree rather
+/// than from one shared extracted directory. Use it for closures that mix
+/// verified cached objects with local build outputs. Each tree is the object
+/// root itself: a directory, or a regular file for a file object. The same
+/// requirements apply to `output` and `prefix`, and to the tree contents.
+pub fn relocate_trees(
+    objects: &[(StoreObject, PathBuf)],
+    output: &Path,
+    prefix: &Path,
+) -> io::Result<Report> {
+    copy_trees(objects, output, prefix, tree::CopyState::default())
+}
+
+/// Record the fingerprint of `prefix` at `manifest` for a later reuse
+/// with [Check::Fingerprint], as a passing full check does. Call it only
+/// with the report of the relocation that has just written and sealed
+/// `prefix` directly (`output` and `prefix` the same), before anything else
+/// may change it. The manifest's directory must be private to the owner,
+/// outside the prefix. When this fails, the next reuse reads every byte.
+pub fn record_fingerprint(prefix: &Path, report: &Report, manifest: &Path) -> io::Result<()> {
+    fingerprint::sealed(prefix, manifest, report)
+}
+
+/// Remove the fingerprint manifest at `manifest`, as when its prefix is
+/// emptied or replaced. A file there that is not a manifest, or one in a
+/// directory not private to its owner, is left alone. Best effort: a
+/// manifest left behind never matches a prefix made again.
+pub fn forget_fingerprint(manifest: &Path) {
+    fingerprint::forget(manifest);
+}
+
+/// Relocate for one macOS command in a fresh, exclusively held private
+/// directory. The caller must authenticate the input trees as for
+/// [relocate_trees] and discard the destination after use or interruption.
+/// Never publish or reuse it. Files are synced to the OS without requesting
+/// a device cache flush per file. Recheck the final bytes against the
+/// in-memory report before returning the paths to the caller.
+#[cfg(target_os = "macos")]
+pub fn relocate_scratch(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+) -> io::Result<Vec<RelocatedObject>> {
+    let mut state = tree::CopyState::default();
+    state.scratch = true;
+    let report = copy_trees(objects, prefix, prefix, state)?;
+    report.verify_at(prefix)?;
+    Ok(report.objects)
+}
+
+/// Copy verified objects into `store`, an ASCII store directory exactly as
+/// long as `/nix/store` (such as `/tmp/` and five more letters), keeping each
+/// object's own `<hash>-<name>`. Only the store directory changes in files and links,
+/// so names, hash parts and byte offsets stay exactly as Nix wrote them.
+/// Read the requirements of [relocate_trees] for the trees.
+///
+/// `store` may pass through root-owned links such as macOS `/tmp`. Its
+/// canonical directory must already exist, be empty, private (0700),
+/// user-owned and exclusively held. Files go there; `store` is embedded.
+/// Like [relocate_scratch], this is for one sandboxed build or command:
+/// discard the directory afterwards and never publish or reuse it. The
+/// final trees are checked against the returned report before returning.
+pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::Result<Report> {
+    let physical = store_directory(store)?;
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    let paths = paths::Paths::store(store, &closure)?;
+    tree::check_private(&physical)?;
+    let mut sources = Vec::with_capacity(objects.len());
+    for (source, tree) in objects {
+        let tree = tree.canonicalize()?;
+        check_overlap(&tree, &physical, &physical)?;
+        sources.push((source, tree));
+    }
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut state = tree::CopyState::default();
+    #[cfg(target_os = "macos")]
+    {
+        state.scratch = true;
+    }
+    let report = copy_all(&sources, &paths, &physical, state)?;
+    for object in &report.objects {
+        let path = physical.join(object.path.file_name().unwrap());
+        // Renaming streams files of any size.
+        if tree::digest_within(&path, 0, u64::MAX)? != object.tree_sha256 {
+            return Err(invalid(format!(
+                "relocation mismatch for {}",
+                object.source.store_path
+            )));
+        }
+    }
+    Ok(report)
+}
+
+/// The canonical directory behind a store directory as long as `/nix/store`.
+/// Only root-owned links may lead there, such as `/tmp` on macOS.
+fn store_directory(store: &Path) -> io::Result<PathBuf> {
+    if !store.is_absolute() || store.as_os_str().len() != "/nix/store".len() {
+        return Err(invalid("expected a store directory as long as /nix/store"));
+    }
+    let mut checked = PathBuf::from("/");
+    for part in store.components().skip(1) {
+        checked.push(part);
+        let meta = checked.symlink_metadata()?;
+        if meta.file_type().is_symlink() && std::os::unix::fs::MetadataExt::uid(&meta) != 0 {
+            return Err(invalid(format!(
+                "store directory passes through a link not owned by root: {}",
+                checked.display()
+            )));
+        }
+    }
+    store.canonicalize()
+}
+
+fn copy_trees(
+    objects: &[(StoreObject, PathBuf)],
+    output: &Path,
+    prefix: &Path,
+    state: tree::CopyState,
+) -> io::Result<Report> {
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    let paths = paths::Paths::new(prefix, &closure)?;
+    check_targets(output, prefix)?;
+    let mut sources = Vec::with_capacity(objects.len());
+    for (source, tree) in objects {
+        let tree = tree.canonicalize()?;
+        check_overlap(&tree, output, prefix)?;
+        sources.push((source, tree));
+    }
+    copy_all(&sources, &paths, output, state)
+}
+
+fn check_targets(output: &Path, prefix: &Path) -> io::Result<()> {
+    tree::check_private(output)?;
+    if output.as_os_str() != prefix.as_os_str() {
+        tree::check_private(prefix)?;
+    }
+    Ok(())
+}
+
+fn check_overlap(source: &Path, output: &Path, prefix: &Path) -> io::Result<()> {
+    if output.starts_with(source) || prefix.starts_with(source) {
+        return Err(invalid("relocation directories overlap the source tree"));
+    }
+    Ok(())
+}
+
+fn copy_all(
+    sources: &[(&StoreObject, PathBuf)],
+    paths: &paths::Paths,
+    output: &Path,
+    mut state: tree::CopyState,
+) -> io::Result<Report> {
+    state.report.transform_version = TRANSFORM_VERSION;
+    // The caller checked that the output is private.
+    #[cfg(target_os = "macos")]
+    {
+        state.stage = output.to_owned();
+    }
+    let sealing = state.existing.is_none();
+    // Only a copy that writes probes how to sync. Checking an existing
+    // installation reads it and syncs nothing.
+    #[cfg(target_os = "linux")]
+    if sealing {
+        state.begin(output)?;
+    }
+    // Nothing created in the private output inherits an ACL from it. Its
+    // contents are cleared again when sealed.
+    #[cfg(target_os = "macos")]
+    if sealing {
+        tree::clear_acl(output)?;
+    }
+    let task = Task::counted(
+        if sealing {
+            "relocating store paths"
+        } else {
+            "verifying store paths"
+        },
+        sources.len() as u64,
+    );
+    for (source, input) in sources {
+        task.message(source.store_path.clone());
+        #[cfg(target_os = "linux")]
+        if let Some(linkable) = &state.linkable {
+            state.link = linkable.contains(&source.store_path);
+        }
+        let path = &paths.by_source[&source.store_path];
+        let name = path.file_name().unwrap();
+        // Dangling references point into this namespace. Never create it.
+        if paths::is_reserved(name.as_encoded_bytes()) {
+            return Err(invalid(format!("reserved name for {}", source.store_path)));
+        }
+        let target = output.join(name);
+        // An existing tree's files are compared on other threads. The first
+        // mismatch in walk order is the one reported, as when comparing each
+        // in turn, before any error the walk met later.
+        if state.existing.is_some() {
+            state.checks = Some(tree::Checks::new());
+        }
+        let copied = tree::copy(input, &target, paths, &source.store_path, &mut state);
+        let checked = state.checks.take().map_or(Ok(()), tree::Checks::finish);
+        let tree_sha256 = checked
+            .and(copied)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
+        state.report.objects.push(RelocatedObject {
+            source: (*source).clone(),
+            path: path.clone(),
+            tree_sha256,
+        });
+        task.advance(1);
+    }
+    state.report.dangling = paths.dangling();
+    // Seal before the device cache flush, which then covers the sealed
+    // modes and cleared ACLs too.
+    let report = state.finish(output, |report| {
+        if sealing {
+            for object in &report.objects {
+                tree::seal(&output.join(object.path.file_name().unwrap()))?;
+            }
+        }
+        Ok(())
+    })?;
+    task.finish();
+    Ok(report)
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message.into())
+}
+
+fn unsupported(message: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::Unsupported, message.into())
+}

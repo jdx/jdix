@@ -44,4 +44,4 @@ pub fn root() -> Result<PathBuf> {
     Ok(root.canonicalize()?)
 }
 
-pub use mise_pkg_flake::fs::private_dir;
+pub use jdix_flake::fs::private_dir;

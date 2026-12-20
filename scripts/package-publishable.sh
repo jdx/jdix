@@ -4,7 +4,7 @@
 #
 # `cargo package --workspace` also packages `publish = false` members, and a
 # member that depends on another unpublished member (mise-pkg-cli on
-# mise-pkg-catalog) cannot resolve it from crates.io. Exclude those members, as
+# jdix-catalog) cannot resolve it from crates.io. Exclude those members, as
 # the publish itself does.
 #
 # Verification builds each crate against a temporary registry of the packaged

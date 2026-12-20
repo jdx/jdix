@@ -4,7 +4,7 @@ use super::flakeref::Installable;
 use super::realise::select_outputs;
 use super::realise::{self, Purpose, Realised, Session};
 use super::{Context, Error, Result, store};
-use mise_pkg_nix_build::Installable as Select;
+use jdix_nix_build::Installable as Select;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};

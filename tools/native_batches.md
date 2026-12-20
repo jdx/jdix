@@ -91,4 +91,4 @@ PY
 
 Pass `"$private/rows/"*.json` in place of `ROW.json...` to `stage-install`
 and `verify-install`. Include the existing pins needed by locks when staging
-and verifying the full snapshot. [Stock catalog commands](../crates/mise-pkg-catalog/README.md)
+and verifying the full snapshot. [Stock catalog commands](../crates/jdix-catalog/README.md)

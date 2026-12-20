@@ -534,7 +534,7 @@ fn project_caches(ctx: &mut Context, project: Option<&(PathBuf, config::Native)>
         return Ok(());
     };
     let dir = file.parent().unwrap_or(std::path::Path::new("."));
-    let root = mise_pkg_flake::source::project_root(dir)?;
+    let root = jdix_flake::source::project_root(dir)?;
     if super::trust::caches_allowed(&root, &format!("{}", file.display()), &requested)? {
         let (substituters, keys) = project.caches();
         for (list, add) in [
@@ -555,7 +555,7 @@ fn project_caches(ctx: &mut Context, project: Option<&(PathBuf, config::Native)>
             // The command looks for jdix.toml at or above its path.
             super::trust::allow_command(
                 dir,
-                &mise_pkg_trust::Grant::NixConfig(requested),
+                &jdix_trust::Grant::NixConfig(requested),
                 grants.project().is_some()
             )
         ));

@@ -368,7 +368,7 @@ run_env() {
 	op "$env" "$dir" b2-cached-build "$flake" /root/ mise flake build '.#tool'
 	op "$env" "$dir" c-local-build "$flake" /root/ mise flake build --build-local '.#local'
 	printf '%s\t%s\t%s\t%s\n' "$env" d-capture-env skip \
-		"DevShellPlan::capture_env (mise-pkg#480) not merged" | tee -a "$results"
+		"DevShellPlan::capture_env (jdix#480) not merged" | tee -a "$results"
 	op "$env" "$dir" e1-develop "$flake" "Hello, world" mise flake develop '.#ci' -- hello
 	op "$env" "$dir" e2-run-sandbox "$flake" "jq-1.8" mise flake run --sandbox '.#jq' -- --version
 }

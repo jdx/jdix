@@ -4,5 +4,5 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|source: &str| {
-    let _ = mise_pkg_nix_eval::evaluate(source);
+    let _ = jdix_nix_eval::evaluate(source);
 });

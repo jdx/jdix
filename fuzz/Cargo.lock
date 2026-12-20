@@ -976,6 +976,107 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jdix-conda"
+version = "0.0.4"
+dependencies = [
+ "bzip2",
+ "hex",
+ "jdix-core",
+ "rattler_conda_types",
+ "rattler_solve",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "zip",
+ "zstd",
+]
+
+[[package]]
+name = "jdix-core"
+version = "0.0.4"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "jdix-fuzz"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "jdix-conda",
+ "jdix-index",
+ "jdix-nix-eval",
+ "jdix-relocate",
+ "jdix-store",
+ "libfuzzer-sys",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "jdix-index"
+version = "0.0.4"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "jdix-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
+name = "jdix-nix-eval"
+version = "0.0.4"
+dependencies = [
+ "hex",
+ "jdix-core",
+ "md-5",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "toml",
+ "toml_parser",
+]
+
+[[package]]
+name = "jdix-relocate"
+version = "0.0.4"
+dependencies = [
+ "data-encoding",
+ "exacl",
+ "jdix-core",
+ "memchr",
+ "object",
+ "rustix",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
+name = "jdix-store"
+version = "0.0.4"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "exacl",
+ "flate2",
+ "jdix-core",
+ "log",
+ "lzma-rust2",
+ "rustix",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "zstd",
+]
+
+[[package]]
 name = "jiff"
 version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1214,107 +1315,6 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
-]
-
-[[package]]
-name = "mise-pkg-conda"
-version = "0.0.4"
-dependencies = [
- "bzip2",
- "hex",
- "mise-pkg-core",
- "rattler_conda_types",
- "rattler_solve",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tar",
- "tempfile",
- "thiserror",
- "zip",
- "zstd",
-]
-
-[[package]]
-name = "mise-pkg-core"
-version = "0.0.4"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "mise-pkg-fuzz"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "libfuzzer-sys",
- "mise-pkg-conda",
- "mise-pkg-index",
- "mise-pkg-nix-eval",
- "mise-pkg-relocate",
- "mise-pkg-store",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "mise-pkg-index"
-version = "0.0.4"
-dependencies = [
- "ed25519-dalek",
- "hex",
- "mise-pkg-core",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror",
-]
-
-[[package]]
-name = "mise-pkg-nix-eval"
-version = "0.0.4"
-dependencies = [
- "hex",
- "md-5",
- "mise-pkg-core",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "toml",
- "toml_parser",
-]
-
-[[package]]
-name = "mise-pkg-relocate"
-version = "0.0.4"
-dependencies = [
- "data-encoding",
- "exacl",
- "memchr",
- "mise-pkg-core",
- "object",
- "rustix",
- "sha2 0.11.3",
- "tempfile",
-]
-
-[[package]]
-name = "mise-pkg-store"
-version = "0.0.4"
-dependencies = [
- "base64 0.23.1",
- "ed25519-dalek",
- "exacl",
- "flate2",
- "log",
- "lzma-rust2",
- "mise-pkg-core",
- "rustix",
- "sha2 0.11.3",
- "tar",
- "tempfile",
- "thiserror",
- "zstd",
 ]
 
 [[package]]

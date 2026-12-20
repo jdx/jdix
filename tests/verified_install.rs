@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use mise_pkg::nix::{Client, InstallError, install};
+use jdix_lib::nix::{Client, InstallError, install};
 use std::fs;
 use std::io::{self, Cursor};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};

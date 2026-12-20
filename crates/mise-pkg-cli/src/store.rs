@@ -1,4 +1,4 @@
-use mise_pkg_store::system::{self, Action, Plan, Status, Sudo};
+use jdix_store::system::{self, Action, Plan, Status, Sudo};
 use std::error::Error;
 use usage_rs::{Args, Run, Subcommands};
 

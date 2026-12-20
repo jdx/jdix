@@ -7,13 +7,13 @@
 mod nixpkgs;
 
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg::group::{
+use jdix_index::{Flake, InstallRecord, Resolution, generate_install};
+use jdix_lib::group::{
     self, Artifacts, BrewSource, CondaSource, Error, GroupLock, GroupPolicy, Local, NixSource,
     Pins, RepoDataRecord, SelectionReason, Sources, Subdir,
 };
-use mise_pkg::nix::{Client, catalog};
-use mise_pkg::{PackageEnvironment, PackageRequest, Provider};
-use mise_pkg_index::{Flake, InstallRecord, Resolution, generate_install};
+use jdix_lib::nix::{Client, catalog};
+use jdix_lib::{PackageEnvironment, PackageRequest, Provider};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -34,7 +34,7 @@ fn request(name: &str, version: &str) -> PackageRequest {
 }
 
 // Keep canonical roots short even on macOS, where /tmp is a symlink.
-/// Removed with [mise_pkg_relocate::remove_tree]: the store and the
+/// Removed with [jdix_relocate::remove_tree]: the store and the
 /// relocated prefixes inside are read-only.
 struct PrivateDir(tempfile::TempDir);
 
@@ -46,7 +46,7 @@ impl PrivateDir {
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
-        let _ = mise_pkg_relocate::remove_tree(self.0.path());
+        let _ = jdix_relocate::remove_tree(self.0.path());
     }
 }
 
@@ -79,7 +79,7 @@ impl Artifacts for Fixtures {
         Ok(Box::new(Cursor::new(bytes.clone())))
     }
 
-    fn conda(&mut self, package: &mise_pkg_conda::LockedPackage) -> io::Result<Vec<u8>> {
+    fn conda(&mut self, package: &jdix_conda::LockedPackage) -> io::Result<Vec<u8>> {
         Ok(self
             .conda
             .get(&package.filename)
@@ -271,7 +271,7 @@ fn signed_cache(objects: &[(&str, Vec<u8>, &[&str])]) -> (Client, HashMap<String
             sig = base64(&cache_key.sign(fingerprint.as_bytes()).to_bytes()),
         );
         cache.insert(
-            mise_pkg::narinfo_path(store_path).unwrap(),
+            jdix_lib::narinfo_path(store_path).unwrap(),
             narinfo.into_bytes(),
         );
         cache.insert(url, nar.clone());
@@ -298,7 +298,7 @@ fn nix_catalog_fixture(
     outputs: &[(&str, usize)],
 ) -> NixFixture {
     let (client, cache) = signed_cache(objects);
-    let narinfo = &cache[&mise_pkg::narinfo_path(objects[0].0).unwrap()];
+    let narinfo = &cache[&jdix_lib::narinfo_path(objects[0].0).unwrap()];
     let records = outputs
         .iter()
         .map(|&(output, max_prefix_bytes)| InstallRecord {
@@ -333,12 +333,12 @@ fn nix_catalog_fixture(
 fn conda_installs_after_unconfigured_and_unsupported_providers_are_skipped() {
     let bytes = conda_archive();
     let records = [conda_record(&bytes)];
-    let index = mise_pkg_brew::Index::from_reader(&b"[]"[..]).unwrap();
-    let manifest = |_: &mise_pkg_brew::Bottle| -> io::Result<_> { unreachable!() };
+    let index = jdix_brew::Index::from_reader(&b"[]"[..]).unwrap();
+    let manifest = |_: &jdix_brew::Bottle| -> io::Result<_> { unreachable!() };
     let sources = Sources {
         brew: Some(BrewSource {
             index: &index,
-            target: mise_pkg_brew::Target::LinuxX86_64 { glibc: (2, 35) },
+            target: jdix_brew::Target::LinuxX86_64 { glibc: (2, 35) },
             manifest: &manifest,
         }),
         conda: Some(CondaSource {
@@ -420,10 +420,7 @@ fn compatible_locks_replay_and_changed_requests_solve_again() {
     };
     pins.packages[0].sha256 = "0".repeat(64);
     let err = group::lock(&requests, &policy, Some(tampered), &sources).unwrap_err();
-    assert!(matches!(
-        err,
-        Error::Conda(mise_pkg_conda::Error::LockMismatch)
-    ));
+    assert!(matches!(err, Error::Conda(jdix_conda::Error::LockMismatch)));
 
     // A lock for a provider that is no longer configured fails closed.
     let err = group::lock(&requests, &policy, Some(lock), &Sources::default()).unwrap_err();
@@ -851,11 +848,11 @@ fn brew_install_reuses_the_manifests_it_verified() {
             "sha256": archive_sha256
         }}}}
     }]);
-    let index = mise_pkg_brew::Index::from_reader(formula.to_string().as_bytes()).unwrap();
+    let index = jdix_brew::Index::from_reader(formula.to_string().as_bytes()).unwrap();
     let lookups = Cell::new(0);
-    let lookup = |_: &mise_pkg_brew::Bottle| {
+    let lookup = |_: &jdix_brew::Bottle| {
         lookups.set(lookups.get() + 1);
-        Ok(mise_pkg_brew::PinnedManifest {
+        Ok(jdix_brew::PinnedManifest {
             sha256: &manifest_sha256,
             bytes: &manifest,
         })
@@ -863,7 +860,7 @@ fn brew_install_reuses_the_manifests_it_verified() {
     let sources = Sources {
         brew: Some(BrewSource {
             index: &index,
-            target: mise_pkg_brew::Target::LinuxX86_64 { glibc: (2, 39) },
+            target: jdix_brew::Target::LinuxX86_64 { glibc: (2, 39) },
             manifest: &lookup,
         }),
         ..Sources::default()
@@ -877,7 +874,7 @@ fn brew_install_reuses_the_manifests_it_verified() {
 
     struct Bottles<'a>(&'a [u8]);
     impl Artifacts for Bottles<'_> {
-        fn brew(&mut self, _: &mise_pkg_brew::Bottle) -> io::Result<Box<dyn Read>> {
+        fn brew(&mut self, _: &jdix_brew::Bottle) -> io::Result<Box<dyn Read>> {
             Ok(Box::new(Cursor::new(self.0.to_vec())))
         }
     }
@@ -897,7 +894,7 @@ fn brew_install_reuses_the_manifests_it_verified() {
     let sequoia = Sources {
         brew: Some(BrewSource {
             index: &index,
-            target: mise_pkg_brew::Target::MacOsArm64 { major: 15 },
+            target: jdix_brew::Target::MacOsArm64 { major: 15 },
             manifest: &lookup,
         }),
         ..Sources::default()

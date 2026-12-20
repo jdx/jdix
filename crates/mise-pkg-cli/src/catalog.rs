@@ -1,6 +1,4 @@
-use mise_pkg_catalog::{
-    BundleRows, PromoteInstall, StageInstall, Verify, VerifyInstall, VerifyRows,
-};
+use jdix_catalog::{BundleRows, PromoteInstall, StageInstall, Verify, VerifyInstall, VerifyRows};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

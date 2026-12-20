@@ -1032,7 +1032,7 @@ fn untrust_removes_an_unreadable_project_file() {
     other_cache_in_jdix_toml(&fx, &fx.flake);
     let out = fx.jdix().arg("trust").output().unwrap();
     assert_success(&out);
-    let store = mise_pkg_trust::TrustStore::new(fx.base.join("xdg-state/jdix/trust")).unwrap();
+    let store = jdix_trust::TrustStore::new(fx.base.join("xdg-state/jdix/trust")).unwrap();
     let file = store.project_file(&fx.flake).unwrap();
     fs::write(&file, r#"{"format": 2}"#).unwrap();
 
