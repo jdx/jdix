@@ -19,16 +19,16 @@ const COMMAND: [&str; 2] = ["uname", "-m"];
 const SHELL: &str = "sh";
 
 #[cfg(target_os = "macos")]
-fn run(plan: &DevShellPlan, work: &Path) -> Result<Output, BuildError> {
+fn run(plan: &DevShellPlan, work: &Path, script: Option<&str>) -> Result<Output, BuildError> {
     // Seatbelt has no mounts: the inputs are relocated under a scratch
     // directory, whose prefix must be shorter than every store path.
     let scratch = private_dir(&work.join("x"))?;
-    plan.run_relocated_trusted(&scratch, &smoke_command(SHELL, &COMMAND))
+    plan.run_relocated_trusted(&scratch, &smoke_command(SHELL, &COMMAND, script))
 }
 
 #[cfg(target_os = "linux")]
-fn run(plan: &DevShellPlan, _work: &Path) -> Result<Output, BuildError> {
-    plan.run_trusted(&smoke_command(SHELL, &COMMAND))
+fn run(plan: &DevShellPlan, _work: &Path, script: Option<&str>) -> Result<Output, BuildError> {
+    plan.run_trusted(&smoke_command(SHELL, &COMMAND, script))
 }
 
 /// `develop <nars> <mirror> <online|offline> <work> <system> <name> <project> <tracked> <rev> <lastModified>`
@@ -42,6 +42,10 @@ pub fn develop(args: &[String]) -> Value {
         )
     };
     let nars = DirCache(nars.into());
+    let smoke_script = match super::smoke_override() {
+        Ok(script) => script,
+        Err(err) => return super::error_json("setup", &err),
+    };
     let root = match git_snapshot(git) {
         Ok(root) => root,
         Err(err) => return super::error_json("snapshot", &err),
@@ -105,7 +109,7 @@ pub fn develop(args: &[String]) -> Value {
     let mut runs = Vec::new();
     for label in ["cold", "warm"] {
         let start = Instant::now();
-        let mut value = match run(&plan, work) {
+        let mut value = match run(&plan, work, smoke_script.as_deref()) {
             Ok(output) => json!({
                 "exit": output.status.code(),
                 "stdout": String::from_utf8_lossy(&output.stdout).trim(),
@@ -133,7 +137,7 @@ pub fn develop(args: &[String]) -> Value {
         "status": if ok { "ok" } else { "error" },
         "stage": "develop",
         "drv_path": closure.drv_path,
-        "command": smoke_command(SHELL, &COMMAND),
+        "command": smoke_command(SHELL, &COMMAND, smoke_script.as_deref()),
         "stage_seconds": stage_seconds,
         "hook": plan.shell_hook().is_some(),
         "runs": runs,

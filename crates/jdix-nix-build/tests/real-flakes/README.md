@@ -113,6 +113,7 @@ run `cargo fetch --locked` in the repository first. Get the official
 `nix-2.36.0-x86_64-linux.tar.xz`. Its digest is checked before anything runs.
 
 ```sh
+set -e
 data=~/.cache/mise-pkg-real-flakes
 tool=crates/jdix-nix-build/tests/real-flakes
 export MISE_PKG_TEST_NIX_ARCHIVE=~/Downloads/nix-2.36.0-x86_64-linux.tar.xz
@@ -175,7 +176,11 @@ system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
 
 1. **enumerate**: official Nix lists each project's outputs. It may
    substitute from cache.nixos.org for import from derivation, with the
-   network, but builds nothing (`max-jobs = 0`), so no project code runs.
+   network, and starts with `max-jobs = 0`. On Linux x86-64, if a category
+   imports from a derivation that cache.nixos.org lacks, it falls back to
+   `resolve_imports`, which builds prerequisites and imports offline in the
+   outer Bubblewrap sandbox (with hash-pinned fixed-output fetches allowed
+   network access).
 2. **compare**: both evaluators on every selection, as `run.py --ifd`
    does, with one difference on the official side: Nix first evaluates
    with the network, fetching what evaluation locks itself and
@@ -280,6 +285,7 @@ observed into the file and keeps every case it did not observe, such as
 those outside `--only`.
 
 ```sh
+set -e
 data=~/.cache/mise-pkg-real-flakes
 tool=crates/jdix-nix-build/tests/real-flakes
 export MISE_PKG_TEST_NIX_ARCHIVE=~/Downloads/nix-2.36.0-x86_64-linux.tar.xz

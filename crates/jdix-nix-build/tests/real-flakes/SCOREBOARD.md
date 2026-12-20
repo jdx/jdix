@@ -223,6 +223,7 @@ Eval: selections that evaluate, native/Nix. Match: identical `.drv` closures. Wo
 See README.md, "Scoreboard". In short, on Linux x86-64:
 
 ```sh
+set -e
 bin=$(bash $tool/prepare.sh "$data")
 python3 -I $tool/scoreboard.py "$data" "$bin" enumerate --jobs 8
 python3 -I $tool/scoreboard.py "$data" "$bin" compare --jobs 8

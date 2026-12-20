@@ -19,17 +19,29 @@ use std::time::Instant;
 /// `REAL_FLAKES_SMOKE` replaces the fixed command with a script that must
 /// exit successfully.
 #[cfg(target_os = "linux")]
-fn run(plan: &DevShellPlan, _work: &Path) -> Result<std::process::Output, BuildError> {
-    plan.run_trusted(&smoke_command("/bin/sh", &["/bin/sh", "-c", "echo dev-shell-ok"]))
+fn run(
+    plan: &DevShellPlan,
+    _work: &Path,
+    script: Option<&str>,
+) -> Result<std::process::Output, BuildError> {
+    plan.run_trusted(&smoke_command(
+        "/bin/sh",
+        &["/bin/sh", "-c", "echo dev-shell-ok"],
+        script,
+    ))
 }
 
 /// macOS runs a command name from the shell's PATH in a relocated copy of
 /// the inputs, or in place in the system store. `sh` is stdenv's Bash, on
 /// PATH in every stdenv shell.
 #[cfg(target_os = "macos")]
-fn run(plan: &DevShellPlan, work: &Path) -> Result<std::process::Output, BuildError> {
+fn run(
+    plan: &DevShellPlan,
+    work: &Path,
+    script: Option<&str>,
+) -> Result<std::process::Output, BuildError> {
     let scratch = private_dir(&work.join("x"))?;
-    let argv = smoke_command("sh", &["sh", "-c", "echo dev-shell-ok"]);
+    let argv = smoke_command("sh", &["sh", "-c", "echo dev-shell-ok"], script);
     if system_store() {
         plan.run_in_system_store_trusted(&scratch, &argv)
     } else {
@@ -47,15 +59,14 @@ fn system_store() -> bool {
 
 /// The smoke result, with its `seconds`: `nix develop --command` times the
 /// command too, so the scoreboard adds them to a shell's times.
-fn smoke_shell(plan: &DevShellPlan, work: &Path) -> Value {
+fn smoke_shell(plan: &DevShellPlan, work: &Path, script: Option<&str>) -> Value {
     let start = Instant::now();
-    let mut result = smoke_result(run(plan, work));
+    let mut result = smoke_result(run(plan, work, script), script.is_some());
     result["seconds"] = json!(start.elapsed().as_secs_f64());
     result
 }
 
-fn smoke_result(ran: Result<std::process::Output, BuildError>) -> Value {
-    let custom = std::env::var_os("REAL_FLAKES_SMOKE").is_some_and(|s| !s.is_empty());
+fn smoke_result(ran: Result<std::process::Output, BuildError>, custom: bool) -> Value {
     match ran {
         Ok(output)
             if output.status.success()
@@ -83,6 +94,10 @@ pub fn develop(args: &[String]) -> Value {
         )
     };
     let nars = DirCache(nars.into());
+    let smoke_script = match super::smoke_override() {
+        Ok(script) => script,
+        Err(err) => return super::error_json("setup", &err),
+    };
     let root = match git_snapshot(git) {
         Ok(root) => root,
         Err(err) => return super::error_json("snapshot", &err),
@@ -187,11 +202,16 @@ pub fn develop(args: &[String]) -> Value {
             });
         }
     };
-    let cold_smoke = smoke_shell(&shell, work);
+    let cold_smoke = smoke_shell(&shell, work, smoke_script.as_deref());
     let start = Instant::now();
     let warm = receipt
         .restore_dev_shell(&root, &closure, &client, dirs, options)
-        .map(|shell| (start.elapsed().as_secs_f64(), smoke_shell(&shell, work)));
+        .map(|shell| {
+            (
+                start.elapsed().as_secs_f64(),
+                smoke_shell(&shell, work, smoke_script.as_deref()),
+            )
+        });
     let warm = match warm {
         Ok((seconds, smoke)) => json!({"status": "ok", "seconds": seconds, "smoke": smoke}),
         Err(err) => json!({"status": "error", "error": err.to_string()}),

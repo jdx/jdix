@@ -23,6 +23,11 @@ class FragmentQuotingTest(unittest.TestCase):
             '"aarch64-android:lib:simplex-chat"',
         )
         self.assertEqual(scoreboard.quote_attr("0_10_0"), '"0_10_0"')
+        self.assertEqual(scoreboard.quote_attr("café"), '"café"')
+        self.assertEqual(scoreboard.quote_attr(r"foo\bar"), '"' + r"foo\bar" + '"')
+        self.assertEqual(scoreboard.quote_attr("foo\tbar"), '"foo\tbar"')
+        with self.assertRaises(ValueError):
+            scoreboard.quote_attr('a"b')
 
     def test_native_fragment(self):
         self.assertEqual(scoreboard.native_fragment(""), "")
@@ -149,6 +154,159 @@ class LogTailTest(unittest.TestCase):
             log.write_text("discard\nkeep1\nkeep2\n")
             tail = scoreboard.log_tail(log, max_bytes=len("keep1\nkeep2"))
             self.assertEqual(tail, "keep1\nkeep2")
+
+
+class ScoreboardFixesTest(unittest.TestCase):
+    def test_enumerate_project_inits_ifd_cache_and_keeps_seed_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ctx = types.SimpleNamespace(
+                data=tmp_path,
+                results=tmp_path / "results",
+                system="x86_64-linux",
+                cohort={"01": ("01", "owner/repo")},
+                slug=lambda pid: "owner/repo",
+            )
+            calls = []
+
+            def fake_seed(nix, data, pid, dirs, missing_ok=True):
+                calls.append(("seed", dirs.ifd))
+                return "seed boom" if dirs.ifd else None
+
+            class FakeNix:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def run(self, dirs, project, args, out, err):
+                    err.write_text("unable to start any build\n")
+                    return (1, 0.1, 10)
+
+            with (
+                mock.patch.object(scoreboard.h, "DARWIN", False),
+                mock.patch.object(scoreboard, "Nix", FakeNix),
+                mock.patch.object(scoreboard.h, "seed", side_effect=fake_seed),
+                mock.patch.object(scoreboard.h, "ifd_cache", side_effect=lambda d: calls.append(("ifd_cache", d))),
+                mock.patch.object(scoreboard.h, "enumerate_expressions", return_value={"packages": "1"}),
+                mock.patch.object(scoreboard, "metadata_expressions", return_value={}),
+                mock.patch.object(scoreboard, "resolve_imports") as mock_resolve,
+            ):
+                result = scoreboard.enumerate_project(ctx, "01")
+
+            self.assertIn(("ifd_cache", tmp_path), calls)
+            self.assertLess(calls.index(("ifd_cache", tmp_path)), calls.index(("seed", True)))
+            self.assertEqual(result["errors"]["seed"], "seed boom")
+            mock_resolve.assert_not_called()
+
+    def test_resolve_imports_uses_one_deadline_and_stops_when_exhausted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ctx = types.SimpleNamespace(data=tmp_path, system="x86_64-linux")
+            stderr = tmp_path / "eval.err"
+            stdout = tmp_path / "eval.out"
+            now = [100.0]
+            timeouts = []
+
+            class FakeNix:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def timed(self, dirs, project, args, out, err, timeout):
+                    timeouts.append((args[0], timeout))
+                    if args[0] == "eval":
+                        err.write_text("Cannot build '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo.drv'.\n"
+                                       "Reason: local builds are disabled\n")
+                        now[0] += 10.0
+                        return (1, 10.0, 10)
+                    now[0] += 20.0
+                    return (0, 20.0, 10)
+
+            with (
+                mock.patch.object(scoreboard, "PHASE_TIMEOUT", 25),
+                mock.patch.object(scoreboard.time, "monotonic", side_effect=lambda: now[0]),
+                mock.patch.object(scoreboard, "Nix", FakeNix),
+            ):
+                rc, obtained = scoreboard.resolve_imports(
+                    ctx, types.SimpleNamespace(), tmp_path, ["eval"], stdout, stderr
+                )
+
+            self.assertEqual(rc, 1)
+            self.assertEqual(obtained, ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo.drv"])
+            # First eval gets full 25s, obtain's plan gets remaining 15s, then deadline is exceeded.
+            self.assertEqual(timeouts, [("eval", 25.0), ("build", 15.0)])
+
+    def test_compare_project_busy_lock_returns_setup_error(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "ifd-state").mkdir()
+            lock_path = tmp_path / "ifd-state" / "01.lock"
+            sel = scoreboard.Selection("01", "package", "default", "-", True)
+            ctx = types.SimpleNamespace(
+                data=tmp_path,
+                results=tmp_path / "results",
+                binary=tmp_path / "real-flakes",
+                system="x86_64-linux",
+                selections={"01": [sel]},
+                slug=lambda pid: "owner/repo",
+                names=lambda pid: {},
+            )
+            with open(lock_path, "w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (
+                    mock.patch.object(scoreboard.h, "Nix"),
+                    mock.patch.object(scoreboard.h, "Dirs"),
+                ):
+                    rows = scoreboard.compare_project(ctx, "01")
+
+            self.assertIn(sel.key, rows)
+            self.assertEqual(rows[sel.key]["verdict"], "setup-error")
+            self.assertIn("01.lock", rows[sel.key]["native"]["error"])
+
+    def test_update_regressions_locks_and_writes_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "regressions.tsv"
+            ledger_path.write_text(
+                "# id\tkind\tfragment\tstatus\tfirst differing derivation\n"
+                "01\tpackage\t-\topen\tfoo.drv\n"
+            )
+            sel = scoreboard.Selection("02", "package", "bar", "-", False)
+            ctx = types.SimpleNamespace(selections={"02": [sel]})
+            compared = {sel.key: {"verdict": "mismatch", "diff": {"differing": ["bar.drv"]}}}
+            ledger, cases, problems = scoreboard.update_regressions(
+                ctx, compared, ["02"], record=True, path=ledger_path
+            )
+            self.assertEqual(problems, [])
+            self.assertEqual(len(cases), 1)
+            self.assertIn(("01", "package", ""), ledger)
+            self.assertIn(("02", "package", "bar"), ledger)
+            self.assertTrue((Path(tmp) / "regressions.tsv.lock").exists())
+            text = ledger_path.read_text()
+            self.assertIn("01\tpackage\t-\topen\tfoo.drv", text)
+            self.assertIn("02\tpackage\tbar\topen\tbar.drv", text)
+
+    def test_rerun_section_uses_set_e(self):
+        linux_ctx = types.SimpleNamespace(system="x86_64-linux", nix_cold=scoreboard.COLD_MODES[0])
+        darwin_ctx = types.SimpleNamespace(system="aarch64-darwin", nix_cold=scoreboard.COLD_MODES[0])
+        linux = "\n".join(scoreboard.rerun_section(linux_ctx, ["01"]))
+        darwin = "\n".join(scoreboard.rerun_section(darwin_ctx, ["01"]))
+        self.assertEqual(linux.count("set -e"), 1)
+        self.assertEqual(darwin.count("set -e"), 2)
+
+    def test_comparison_id_includes_native_binary_digest(self):
+        sel = scoreboard.Selection("01", "package", "default", "-", True)
+        row = {
+            "verdict": "match",
+            "nix": {"status": "ok", "drv_path": "/nix/store/a.drv", "program": None},
+            "native": {"drv_path": "/nix/store/a.drv"},
+        }
+        old_native = scoreboard.comparison_id(sel, row, "native", "aaa")
+        new_native = scoreboard.comparison_id(sel, row, "native", "bbb")
+        self.assertNotEqual(old_native, new_native)
+        self.assertEqual(
+            scoreboard.comparison_id(sel, row, "nix", "aaa"),
+            scoreboard.comparison_id(sel, row, "nix", "bbb"),
+        )
 
 
 if __name__ == "__main__":
