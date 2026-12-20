@@ -52,6 +52,8 @@ fn local_object(entry: jdix_store::Installed) -> LocalObject {
 const STORE: &str = "/nix/store/";
 /// The client rejects larger narinfos. Read one byte more so it can.
 const MAX_NARINFO: u64 = 64 * 1024 + 1;
+const MAX_SOURCE_DRVS: usize = 4096;
+const MAX_SOURCE_DRV_BYTES: usize = 64 << 20;
 
 /// Decides, for every derivation output a flake package needs, whether to
 /// install it from a binary cache, fetch it or build it locally, as Nix's
@@ -300,7 +302,10 @@ impl ClosurePlan {
             public_go_proxy,
         } = inputs;
         for path in sources.keys() {
-            if !closure.sources.contains(path) {
+            if !closure.sources.contains(path)
+                || closure.derivations.contains_key(path)
+                || closure.source_derivations.contains_key(path)
+            {
                 return Err(Invalid(format!("undeclared local source {path}")));
             }
         }
@@ -326,6 +331,7 @@ impl ClosurePlan {
         };
         let root = closure.drv_path.as_str();
         let derivations = Derivations::new(closure)?;
+        validate_source_derivations(closure, &derivations.edges)?;
         for path in fixed_nars.0.keys() {
             if !derivations.order.iter().any(|drv| {
                 derivations.is_fixed(drv)
@@ -471,22 +477,37 @@ impl ClosurePlan {
                 }
             }
         }
+        let shell_srcs: &[String] = match output {
+            Some(_) => &[],
+            None => &derivations.edges[root].srcs,
+        };
+        let SourceDerivations {
+            drvs: needed_drvs,
+            extra_sources,
+        } = collect_source_derivations(
+            closure,
+            &derivations.edges,
+            local
+                .iter()
+                .filter(|&&drv| !fixed.contains_key(drv))
+                .flat_map(|&drv| &derivations.edges[drv].srcs)
+                .chain(shell_srcs)
+                .map(String::as_str),
+        )?;
         // Only uncached, non-fixed builds and development shells stage their
         // source edges. Count a shared Git path once, even if several builders
         // or the shell need it.
         if let Some(trees) = git {
-            let shell_srcs = output
-                .is_none()
-                .then_some(&derivations.edges[root].srcs)
-                .into_iter()
-                .flatten();
             let paths: BTreeSet<String> = local
                 .iter()
                 .filter(|&&drv| !fixed.contains_key(drv))
                 .flat_map(|&drv| &derivations.edges[drv].srcs)
                 .chain(shell_srcs)
                 .map(|src| format!("{STORE}{src}"))
-                .filter(|path| !supplied.contains_key(path.as_str()))
+                .chain(extra_sources.iter().map(|(_, path)| path.clone()))
+                .filter(|path| {
+                    !supplied.contains_key(path.as_str()) && !closure.derivations.contains_key(path)
+                })
                 .collect();
             if !paths.is_empty() {
                 trees.add_copies(sources.to_mut(), &paths)?;
@@ -507,7 +528,9 @@ impl ClosurePlan {
                 }
                 for src in &edges.srcs {
                     let path = format!("{STORE}{src}");
-                    cache.source(&path, root, &sources, &mut required_sources)?;
+                    if !closure.derivations.contains_key(&path) {
+                        cache.source(&path, root, &sources, &mut required_sources)?;
+                    }
                     paths.insert(path);
                 }
                 let shell = derivations.shell(root)?;
@@ -516,6 +539,11 @@ impl ClosurePlan {
             }
         };
         let Some(&first) = local.first() else {
+            for (owner, src_path) in &extra_sources {
+                if !supplied.contains_key(src_path.as_str()) {
+                    cache.source(src_path, owner, &sources, &mut required_sources)?;
+                }
+            }
             let shell = match output {
                 Some(_) => None,
                 None => Some(derivations.shell(root)?),
@@ -523,6 +551,12 @@ impl ClosurePlan {
             let mut local_sources =
                 cache.finish_inputs(shell.as_deref(), required_sources, &sources)?;
             cache.install_fixed_nars(supplied, &mut local_sources)?;
+            cache.install_source_derivations(
+                &needed_drvs,
+                closure,
+                &derivations.edges,
+                &mut local_sources,
+            )?;
             return Ok(Self {
                 output: output.unwrap_or_default().to_owned(),
                 store_path,
@@ -669,7 +703,8 @@ impl ClosurePlan {
             let edges = &derivations.edges[drv];
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
-                if !supplied.contains_key(path.as_str()) {
+                if !closure.derivations.contains_key(&path) && !supplied.contains_key(path.as_str())
+                {
                     cache.source(&path, drv, sources, &mut required_sources)?;
                 }
                 bindings.insert(Input::Source(src.clone()), path);
@@ -687,6 +722,11 @@ impl ClosurePlan {
                 }
             }
         }
+        for (owner, src_path) in &extra_sources {
+            if !supplied.contains_key(src_path.as_str()) {
+                cache.source(src_path, owner, sources, &mut required_sources)?;
+            }
+        }
         // Only a sandboxed build or a development shell needs a shell.
         let shell = match output.is_none() || local.iter().any(|drv| !fixed.contains_key(drv)) {
             true => Some(derivations.shell(root)?),
@@ -694,6 +734,12 @@ impl ClosurePlan {
         };
         let mut local_sources = cache.finish_inputs(shell.as_deref(), required_sources, sources)?;
         cache.install_fixed_nars(supplied, &mut local_sources)?;
+        cache.install_source_derivations(
+            &needed_drvs,
+            closure,
+            &derivations.edges,
+            &mut local_sources,
+        )?;
         let sandbox_paths = shell
             .into_iter()
             .map(|shell| ("/bin/sh".to_owned(), shell))
@@ -1183,6 +1229,127 @@ fn parse_edges(path: &str, json: &Value) -> Result<Edges, BuildError> {
     Ok(edges)
 }
 
+struct SourceDerivations<'a> {
+    drvs: Vec<&'a str>,
+    extra_sources: Vec<(&'a str, String)>,
+}
+
+fn validate_source_derivations(
+    closure: &FlakeClosure,
+    edges: &BTreeMap<&str, Edges>,
+) -> Result<(), BuildError> {
+    if closure.source_derivations.len() > MAX_SOURCE_DRVS {
+        return Err(Unsupported(
+            "source derivation closure exceeds limit".into(),
+        ));
+    }
+    let mut total = 0usize;
+    for (drv, aterm) in &closure.source_derivations {
+        let name = store_name(drv)?;
+        if !name.ends_with(".drv") || !edges.contains_key(drv.as_str()) {
+            return Err(Invalid(format!("undeclared source derivation {drv}")));
+        }
+        if aterm.len() > jdix_store::MAX_TEXT {
+            return Err(Invalid(format!(
+                "source derivation ATerm is too large: {drv}"
+            )));
+        }
+        total = total
+            .checked_add(aterm.len())
+            .filter(|&sum| sum <= MAX_SOURCE_DRV_BYTES)
+            .ok_or_else(|| Unsupported("source derivation ATerms exceed byte limit".into()))?;
+    }
+    Ok(())
+}
+
+/// Collect the transitive `.drv` text-object closure and non-derivation source
+/// edges reachable from `roots` (bare source names in `/nix/store`).
+/// Returns `.drv` paths in postorder (dependencies first) and `(owner_drv, source_path)`
+/// pairs for every non-`.drv` source referenced along the way.
+fn collect_source_derivations<'a>(
+    closure: &'a FlakeClosure,
+    edges: &'a BTreeMap<&'a str, Edges>,
+    roots: impl IntoIterator<Item = &'a str>,
+) -> Result<SourceDerivations<'a>, BuildError> {
+    let mut pending: Vec<(&'a str, bool)> = Vec::new();
+    for src in roots {
+        let full = format!("{STORE}{src}");
+        if let Some((drv, _)) = closure.derivations.get_key_value(&full) {
+            if !closure.source_derivations.contains_key(drv) {
+                return Err(Invalid(format!(
+                    "closure lacks ATerm for source derivation {drv}"
+                )));
+            }
+            pending.push((drv.as_str(), false));
+        }
+    }
+    let mut state: BTreeMap<&'a str, bool> = BTreeMap::new();
+    let mut drvs = Vec::new();
+    let mut extra_sources = Vec::new();
+    let mut seen_sources = BTreeSet::new();
+    while let Some((drv, finished)) = pending.pop() {
+        if finished {
+            state.insert(drv, true);
+            drvs.push(drv);
+            continue;
+        }
+        match state.get(drv) {
+            Some(true) => continue,
+            Some(false) => return Err(Invalid(format!("cycle in source derivations at {drv}"))),
+            None => {}
+        }
+        let node = edges
+            .get(drv)
+            .ok_or_else(|| Invalid(format!("closure lacks source derivation {drv}")))?;
+        if !closure.source_derivations.contains_key(drv) {
+            return Err(Invalid(format!(
+                "closure lacks ATerm for source derivation {drv}"
+            )));
+        }
+        state.insert(drv, false);
+        pending.push((drv, true));
+        for input in node.drvs.keys() {
+            let (key, _) = edges
+                .get_key_value(input.as_str())
+                .ok_or_else(|| Invalid(format!("closure lacks {input}, an input of {drv}")))?;
+            if !closure.source_derivations.contains_key(*key) {
+                return Err(Invalid(format!(
+                    "closure lacks ATerm for {key}, referenced by {drv}"
+                )));
+            }
+            if state.get(key) != Some(&true) {
+                pending.push((*key, false));
+            }
+        }
+        for src in &node.srcs {
+            let full = format!("{STORE}{src}");
+            if let Some((src_drv, _)) = closure.derivations.get_key_value(&full) {
+                if !closure.source_derivations.contains_key(src_drv) {
+                    return Err(Invalid(format!(
+                        "closure lacks ATerm for {src_drv}, referenced by {drv}"
+                    )));
+                }
+                if state.get(src_drv.as_str()) != Some(&true) {
+                    pending.push((src_drv.as_str(), false));
+                }
+            } else {
+                if !closure.sources.contains(&full) {
+                    return Err(Invalid(format!(
+                        "undeclared source {full} referenced by {drv}"
+                    )));
+                }
+                if seen_sources.insert(full.clone()) {
+                    extra_sources.push((drv, full));
+                }
+            }
+        }
+    }
+    Ok(SourceDerivations {
+        drvs,
+        extra_sources,
+    })
+}
+
 pub(crate) fn check_imports(
     used: &BTreeSet<String>,
     selected: &[jdix_store::CachedObject],
@@ -1275,6 +1442,53 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
             let installed = jdix_store::install_fixed_nar(self.store, path, hash, nar)
                 .map_err(|e| Invalid(format!("supplied fixed output NAR {path}: {e}")))?;
             self.add_local_source(path.to_owned(), installed, local_sources)?;
+        }
+        Ok(())
+    }
+
+    fn install_source_derivations(
+        &mut self,
+        drvs: &[&str],
+        closure: &FlakeClosure,
+        edges: &BTreeMap<&str, Edges>,
+        local_sources: &mut BTreeSet<String>,
+    ) -> Result<(), BuildError> {
+        for &drv in drvs {
+            let aterm = closure
+                .source_derivations
+                .get(drv)
+                .ok_or_else(|| Invalid(format!("closure lacks ATerm for {drv}")))?;
+            let node = &edges[drv];
+            let references: BTreeSet<String> = node
+                .drvs
+                .keys()
+                .cloned()
+                .chain(node.srcs.iter().map(|src| format!("{STORE}{src}")))
+                .collect();
+            for reference in &references {
+                if !self.objects.contains_key(reference) {
+                    return Err(Invalid(format!(
+                        "missing store reference {reference} of source derivation {drv}"
+                    )));
+                }
+            }
+            let refs: Vec<&str> = references.iter().map(String::as_str).collect();
+            let installed = jdix_store::install_text(self.store, drv, aterm.as_bytes(), &refs)
+                .map_err(|e| Invalid(format!("source derivation {drv}: {e}")))?;
+            let object = LocalObject {
+                store_path: drv.to_owned(),
+                nar_hash: installed.nar_hash,
+                path: installed.path,
+                references,
+            };
+            if let Some(existing) = self.objects.get(drv) {
+                if existing != &object {
+                    return Err(Invalid(format!("conflicting source derivation {drv}")));
+                }
+            } else {
+                local_sources.insert(drv.to_owned());
+                self.objects.insert(drv.to_owned(), object);
+            }
         }
         Ok(())
     }

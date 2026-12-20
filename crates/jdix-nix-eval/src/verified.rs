@@ -233,8 +233,9 @@ pub struct ClosureDerivation {
 /// computes it. A deep `.drvPath` dependency includes the referenced
 /// recipes, all their outputs and their transitive sources. A reference
 /// converted by `unsafeDiscardOutputDependency` lists the recipe as a
-/// source without requesting its outputs. These logical identities do
-/// not supply recipe bytes, realise outputs or authorize a builder.
+/// source without requesting its outputs. Recipes referenced as sources carry
+/// their ATerms in [Self::source_derivations]; these logical identities do
+/// not realise outputs or authorize a builder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlakeClosure {
     /// The selected attribute, such as `packages.x86_64-linux.default`,
@@ -262,6 +263,11 @@ pub struct FlakeClosure {
     /// symlink cannot be used as a standalone source. Use `builtins.path`
     /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
+    /// Evaluated ATerm text for `.drv` recipes referenced as plain sources
+    /// (such as via `builtins.unsafeDiscardOutputDependency x.drvPath`), plus
+    /// their recursive input `.drv` files, keyed by full `.drv` store path.
+    /// Empty when no derivation references a `.drv` recipe among its sources.
+    pub source_derivations: BTreeMap<String, String>,
     /// Logical paths read during evaluation. They are disjoint from the
     /// derivation graph. A planner must also exclude these paths from
     /// transitive cache references before exposing any inputs to a build.

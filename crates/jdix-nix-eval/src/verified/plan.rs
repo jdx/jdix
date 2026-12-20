@@ -82,6 +82,7 @@ fn unpack(found: Evaluated, imported_outputs: BTreeSet<String>) -> (FlakeClosure
             .collect(),
         sources: found.sources,
         generated_sources: found.generated_sources,
+        source_derivations: found.source_derivations,
     };
     (closure, found.program)
 }

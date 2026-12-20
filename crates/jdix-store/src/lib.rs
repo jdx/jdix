@@ -39,8 +39,8 @@ mod store;
 pub mod system;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use store::{
-    Installed, InstalledSource, VerifiedGroup, VerifiedObjects, forget_verbatim_fingerprints,
-    install_fixed_nar, install_source, state_directory,
+    Installed, InstalledSource, MAX_TEXT, VerifiedGroup, VerifiedObjects,
+    forget_verbatim_fingerprints, install_fixed_nar, install_source, install_text, state_directory,
 };
 
 use ed25519_dalek::VerifyingKey;

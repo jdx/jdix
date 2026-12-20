@@ -53,6 +53,7 @@ pub(crate) struct Evaluated {
     pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
     pub sources: BTreeSet<String>,
     pub generated_sources: BTreeMap<String, Vec<u8>>,
+    pub source_derivations: BTreeMap<String, String>,
 }
 
 pub(crate) struct Inputs<'s, 'a> {
@@ -417,6 +418,7 @@ impl<'a> Eval<'a> {
         self.heap = Vec::new();
         let mut records = self.identities.take_records();
         let mut derivations = BTreeMap::new();
+        let mut aterms = BTreeMap::new();
         let mut sources = BTreeSet::new();
         let mut pending = vec![drv_path.clone()];
         while let Some(path) = pending.pop() {
@@ -445,8 +447,49 @@ impl<'a> Eval<'a> {
                     indirect.extend(refs);
                 }
             }
-            derivations.insert(path, record.finish(&mut pending, &mut sources));
+            let (entry, aterm) = record.finish(&mut pending, &mut sources);
+            derivations.insert(path.clone(), entry);
+            aterms.insert(path, aterm);
         }
+        // Retain ATerms only for recipes referenced as plain `.drv` sources and
+        // their transitive `.drv` reference closure (input derivations plus any
+        // `.drv` sources, never outputs).
+        let mut source_derivations = BTreeMap::new();
+        let mut pending_drvs: Vec<String> = sources
+            .iter()
+            .filter(|source| aterms.contains_key(*source))
+            .cloned()
+            .collect();
+        while let Some(drv) = pending_drvs.pop() {
+            if source_derivations.contains_key(&drv) {
+                continue;
+            }
+            let Some(aterm) = aterms.remove(&drv) else {
+                continue;
+            };
+            self.charge(aterm.len() + 64)?;
+            let inputs = &derivations[&drv].1["inputs"];
+            if let Some(drvs) = inputs["drvs"].as_object() {
+                for input in drvs.keys() {
+                    let full = format!("/nix/store/{input}");
+                    if !source_derivations.contains_key(&full) {
+                        pending_drvs.push(full);
+                    }
+                }
+            }
+            if let Some(srcs) = inputs["srcs"].as_array() {
+                for src in srcs.iter().filter_map(Json::as_str) {
+                    if src.ends_with(".drv") {
+                        let full = format!("/nix/store/{src}");
+                        if aterms.contains_key(&full) {
+                            pending_drvs.push(full);
+                        }
+                    }
+                }
+            }
+            source_derivations.insert(drv, aterm);
+        }
+        drop(aterms);
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
         generated_sources.retain(|path, _| sources.contains(path));
         // Names of one filtered copy share its archive bytes. Rebuild it
@@ -535,6 +578,7 @@ impl<'a> Eval<'a> {
             derivations,
             sources,
             generated_sources,
+            source_derivations,
         })
     }
 
