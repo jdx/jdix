@@ -249,9 +249,11 @@ fi
 builtin unset mise_dev_arg mise_dev_count mise_dev_opts mise_dev_exclude mise_dev_excl mise_dev_rest mise_dev_entry mise_dev_norm mise_dev_skip mise_dev_cand
 if builtin test -n "$mise_dev_resolved"; then
     builtin exec -a "${mise_dev_argv[0]}" -- "$mise_dev_resolved" "${mise_dev_argv[@]:1}"
+    builtin exit "$?"
+else
+    builtin unset mise_dev_resolved
+    builtin exec -- "${mise_dev_argv[@]}"
 fi
-builtin unset mise_dev_resolved
-builtin exec -- "${mise_dev_argv[@]}"
 "#
 );
 
@@ -2210,5 +2212,47 @@ set -- replaced
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"default-path-ok", "{output:?}");
+    }
+
+    #[test]
+    fn filtered_lookup_execfail_does_not_fall_back_to_excluded_dir() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shim_dir = root.join("shims");
+        let real_dir = root.join("real");
+        fs::create_dir(&shim_dir).unwrap();
+        fs::create_dir(&real_dir).unwrap();
+
+        write_script(&shim_dir, "mytool", "printf 'from-shim'");
+        // Executable file whose exec fails (missing interpreter) so filtered
+        // lookup selects it, then `exec -a` fails.
+        let broken = real_dir.join("mytool");
+        fs::write(&broken, "#!/nonexistent/jdix-missing-interpreter\n").unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fixture.env.insert(
+            "PATH".into(),
+            format!(
+                "{}:{}:/usr/bin:/bin",
+                shim_dir.display(),
+                real_dir.display()
+            )
+            .into(),
+        );
+
+        // Even when the hook enables `execfail`, a failed filtered `exec -a`
+        // must exit instead of falling through to an unfiltered `exec` that
+        // could run the excluded shim.
+        let args = argv(&["mytool"]);
+        let output = launch(&fixture, Some("shopt -s execfail"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&args), [&shim_dir])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(
+            matches!(output.status.code(), Some(126 | 127)),
+            "{output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
     }
 }
