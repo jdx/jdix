@@ -29,8 +29,10 @@ pub use claim::Claim;
 /// [crate::system::STATE], which setup creates, since only root can.
 const STATE_PREFIX: &str = ".mise-pkg-state-";
 
-/// The private state directory of `store`. See [STATE_PREFIX].
-pub(crate) fn state_directory(store: &Path) -> io::Result<PathBuf> {
+/// The private state directory of `store`, beside it in
+/// `<parent>/.mise-pkg-state-<name>`, which holds its claims and object
+/// fingerprints. Remove it with the store. See [STATE_PREFIX].
+pub fn state_directory(store: &Path) -> io::Result<PathBuf> {
     let (Some(parent), Some(name)) = (store.parent(), store.file_name()) else {
         return Err(invalid("expected a named store directory"));
     };
@@ -152,12 +154,12 @@ fn install_recursive_nar(
 }
 
 /// Make the next reuse of every object in a verbatim `store` hash its
-/// contents in full, as on the first reuse after installation.
+/// contents in full.
 ///
-/// [Client::install_verbatim] and the other verbatim installs hash an
-/// existing object in full once, then record its file metadata in the
-/// store's private state directory, `.mise-pkg-state-<store name>` beside
-/// the store. Later installs
+/// [Client::install_verbatim] and the other verbatim installs hash a new
+/// object before publishing it, or an existing one once, then record its
+/// file metadata in the store's private state directory,
+/// `.mise-pkg-state-<store name>` beside the store. Later installs
 /// reuse it by that metadata alone while nothing about it changed, change
 /// times included, and hash it in full otherwise. This removes those
 /// records. Use it to check for corruption the metadata cannot show, such
@@ -255,11 +257,12 @@ impl Client {
     /// differ, so never share a directory with [Self::install]. An object in
     /// the other layout fails verification.
     ///
-    /// An existing object is hashed in full on its first reuse, which then
-    /// records its file metadata in the store's private state directory,
-    /// `.mise-pkg-state-<store name>` beside the store, never in the store
-    /// itself. Later reuses skip the hash
-    /// while that metadata, change times included, is unchanged. See
+    /// The full hash of a newly published object, or of an existing one on
+    /// its first reuse, records its file metadata in the store's private
+    /// state directory, `.mise-pkg-state-<store name>` beside the store,
+    /// never in the store itself. Later reuses skip the hash while that
+    /// metadata, change times included, is unchanged. An object whose root
+    /// is a file is recorded only by its first reuse. See
     /// [forget_verbatim_fingerprints].
     pub fn install_verbatim<R: Read>(
         &self,
@@ -290,11 +293,34 @@ impl Client {
         &self,
         roots: &[&str],
         store: &Path,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+        validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
+    ) -> Result<Vec<Installed>, E> {
+        self.install_verbatim_many_checked_after(roots, store, &HashSet::new(), fetch, validate)
+    }
+
+    /// Like [Self::install_verbatim_many_checked], reusing each object in
+    /// `verified` that is still present without checking it again. Pass only
+    /// store paths that an install into the same `store` returned moments
+    /// before, as the installs of one plan do root by root, so that the
+    /// objects their closures share are checked once.
+    pub fn install_verbatim_many_checked_after<R: Read, E: From<Error>>(
+        &self,
+        roots: &[&str],
+        store: &Path,
+        verified: &HashSet<String>,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
         validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
     ) -> Result<Vec<Installed>, E> {
         let mut caches = [CacheSource::new(self, &mut fetch)];
-        let result = Self::install_with(roots, store, &mut caches, true, validate, |_| Ok(()))?;
+        let result = Self::install_with(
+            roots,
+            store,
+            &mut caches,
+            (true, verified),
+            validate,
+            |_| Ok(()),
+        )?;
         require_root(roots.first().copied().unwrap_or_default(), result).map_err(E::from)
     }
 
@@ -309,7 +335,14 @@ impl Client {
         let mut caches = [CacheSource::new(self, &mut fetch)];
         require_root(
             roots.first().copied().unwrap_or_default(),
-            Self::install_with::<_, Error>(roots, store, &mut caches, verbatim, |_| Ok(()), check)?,
+            Self::install_with::<_, Error>(
+                roots,
+                store,
+                &mut caches,
+                (verbatim, &HashSet::new()),
+                |_| Ok(()),
+                check,
+            )?,
         )
     }
 
@@ -338,14 +371,24 @@ impl Client {
         caches: &mut [CacheSource<'_, R>],
         validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
     ) -> Result<Option<Vec<Installed>>, E> {
-        Self::install_with(&[root], store, caches, true, validate, |_| Ok(()))
+        Self::install_with(
+            &[root],
+            store,
+            caches,
+            (true, &HashSet::new()),
+            validate,
+            |_| Ok(()),
+        )
     }
 
+    /// Install `roots` as their own closures, with the verbatim layout or not.
+    /// A verbatim install reuses the objects in `trusted` that were present
+    /// before it started without checking them.
     fn install_with<R: Read, E: From<Error>>(
         roots: &[&str],
         store: &Path,
         caches: &mut [CacheSource<'_, R>],
-        verbatim: bool,
+        (verbatim, trusted): (bool, &HashSet<String>),
         validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
         mut check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
     ) -> Result<Option<Vec<Installed>>, E> {
@@ -420,6 +463,18 @@ impl Client {
             .iter()
             .map(|record| (record.object.store_path.as_str(), record))
             .collect();
+        // An object this install's caller verified before is not checked
+        // again, unless it was missing then and so may have been published
+        // since by a writer this install has not checked.
+        let known: HashSet<&str> = if verbatim {
+            objects
+                .iter()
+                .map(|record| record.object.store_path.as_str())
+                .filter(|path| trusted.contains(*path) && !missing.contains(&path[PREFIX.len()..]))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         // Check every verbatim object's fingerprint at once, on shared
         // threads, rather than each in turn below. The answers are used only
         // when every object is present and matched. Then no fetch runs
@@ -432,23 +487,27 @@ impl Client {
             }) {
             let keys: Vec<_> = objects
                 .iter()
+                .filter(|record| !known.contains(record.object.store_path.as_str()))
                 .map(|record| {
                     let object = &record.object;
                     let name = OsStr::new(&object.store_path[PREFIX.len()..]);
                     (name, object.nar_size, object.nar_hash.as_str())
                 })
                 .collect();
-            let matched = fingerprint::matched(&store, &keys);
-            if matched.iter().all(|matched| *matched) {
+            let matched = keys.is_empty() || {
+                let matched = fingerprint::matched(&store, &keys);
+                matched.iter().all(|matched| *matched)
+            };
+            if matched {
                 objects
                     .iter()
                     .map(|record| record.object.store_path.as_str())
                     .collect()
             } else {
-                HashSet::new()
+                known
             }
         } else {
-            HashSet::new()
+            known
         };
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
@@ -834,6 +893,9 @@ fn install_archive<R: Read>(
     let mut directories = Vec::new();
     let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories, batched)?;
     let mut publication = None;
+    // A verbatim object's fingerprint is taken before its full hash, so its
+    // first reuse need not hash it again.
+    let mut staged = None;
     let published = directories
         .iter()
         // Extraction records directories in postorder. Seal them after the
@@ -847,7 +909,17 @@ fn install_archive<R: Read>(
         .and_then(|()| flush_device(store_dir, batched))
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
-        .and_then(|()| verify(&tree))
+        .and_then(|()| {
+            if links.verbatim {
+                staged = fingerprint::stage(
+                    links.store,
+                    &tree,
+                    OsStr::new(basename),
+                    (nar_size, nar_hash),
+                );
+            }
+            verify(&tree)
+        })
         .and_then(|()| {
             publication = crate::gc::lock_publication(links.store, basename)?;
             admit()?;
@@ -870,6 +942,9 @@ fn install_archive<R: Read>(
     } else {
         // A regular-file root leaves the empty staging directory behind.
         drop(stage);
+    }
+    if let Some(staged) = staged {
+        fingerprint::record_published(staged, path);
     }
     #[cfg(test)]
     tests::SYNC_LOG.with(|log| log.borrow_mut().push(format!("rename {basename}")));

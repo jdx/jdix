@@ -1,7 +1,8 @@
 //! Reuse of an unchanged verbatim object without hashing its contents again.
 //!
-//! After an existing object's full NAR hash matches, its metadata is
-//! recorded in a manifest in the store's private state. The next reuse
+//! After an existing object's full NAR hash matches, or a new one's before
+//! it is published, its metadata is recorded in a manifest in the store's
+//! private state. The next reuse
 //! checks each recorded path with lstat alone, without listing directories,
 //! on several threads for a large object. If every entry still has the same path,
 //! type, device, inode, size, mode, owner, group, link count, modification
@@ -118,6 +119,94 @@ pub(super) fn verify(
         }
     }
     Ok(())
+}
+
+/// A freshly extracted tree's snapshot, taken before its full hash, for
+/// [record_published] to record once the tree is published.
+pub(super) struct Staged {
+    directory: PathBuf,
+    snapshot: Vec<u8>,
+    header: usize,
+}
+
+/// Before the full hash of `tree`, freshly extracted for the store name
+/// `name` with the signed NAR size and hash, snapshot it and wait for the
+/// clock to pass its change times, as [verify] does before its hash. None
+/// if nothing can be recorded, which only leaves the first reuse to hash.
+pub(super) fn stage(
+    store: &Path,
+    tree: &Path,
+    name: &OsStr,
+    (nar_size, nar_hash): (u64, &str),
+) -> Option<Staged> {
+    let directory = directory(store).ok()?;
+    create(&directory).and_then(|()| open(&directory)).ok()?;
+    let mut before = binding(name, nar_size, nar_hash);
+    let header = before.len();
+    snapshot(tree, &mut before).ok()?;
+    settle(&directory, &before[header..]).ok()?;
+    Some(Staged {
+        directory,
+        snapshot: before,
+        header,
+    })
+}
+
+/// Record the fingerprint of the object now at `path`, after its tree
+/// passed the full hash that followed `staged` and was renamed there.
+///
+/// The rename sets the root's change time, so the root alone may differ
+/// in that. It must be a directory, whose contents are its names, which
+/// the walk lists: a file root's change time would also hide an edit of
+/// its bytes, so a file root records nothing. The root's new change time
+/// is later than the settle before the hash, so settle again and walk once
+/// more: a change since the walk then either shows in this walk or gets a
+/// later change time than the one recorded.
+pub(super) fn record_published(staged: Staged, path: &Path) {
+    let Staged {
+        directory,
+        snapshot: before,
+        header,
+    } = staged;
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let walk = || {
+        let mut after = before[..header].to_vec();
+        snapshot(path, &mut after).map(|()| after)
+    };
+    let Ok(after) = walk() else {
+        return;
+    };
+    if !renamed_only(&before[header..], &after[header..])
+        || settle(&directory, &after[header..]).is_err()
+    {
+        return;
+    }
+    if walk().is_ok_and(|again| again == after) {
+        let _ = write(&directory, name, &with_count(&after, header));
+    }
+}
+
+/// Whether the snapshot `after` equals `before` but for the root's change
+/// time, and the root is a directory.
+pub(super) fn renamed_only(before: &[u8], after: &[u8]) -> bool {
+    let (Some(before), Some(after)) = (entries(before), entries(after)) else {
+        return false;
+    };
+    // The root's path is empty: its length, its type, then the fields, of
+    // which the change time is the last two.
+    const TYPE: usize = 8;
+    const CTIME: usize = TYPE + 1 + 9 * 8;
+    let (root, rest) = (&before[0].bytes, &after[0].bytes);
+    before.len() == after.len()
+        && root[TYPE] == b'd'
+        && root.len() == rest.len()
+        && root[..CTIME] == rest[..CTIME]
+        && before[1..]
+            .iter()
+            .zip(&after[1..])
+            .all(|(before, after)| before.bytes == after.bytes)
 }
 
 /// For each of `objects` in `store`, by name and signed NAR size and hash:

@@ -10,7 +10,7 @@ use mise_pkg_store::{Client, InstalledSource, derivation::FixedHash, source::Lar
 use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Cursor, Read};
 use std::path::Path;
 
@@ -316,6 +316,7 @@ impl ClosurePlan {
             store,
             transport: Transport::new(fetch),
             objects: BTreeMap::new(),
+            verified: HashSet::new(),
         };
 
         // Parents come first, so every consumer has added the outputs it
@@ -1086,6 +1087,9 @@ struct Cache<'a, F> {
     store: &'a Path,
     transport: Transport<F>,
     objects: BTreeMap<String, LocalObject>,
+    /// What this plan's installs returned. A later root reuses these
+    /// without checking them again, so shared objects are checked once.
+    verified: HashSet<String>,
 }
 
 impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
@@ -1196,12 +1200,18 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
     }
 
     fn install_many(&mut self, paths: &[&str]) -> Result<(), BuildError> {
-        let installed = self.client.install_verbatim_many_checked(
+        let installed = self.client.install_verbatim_many_checked_after(
             paths,
             self.store,
+            &self.verified,
             |key| self.transport.get(key),
             |objects| check_imports(&self.imported_outputs, objects),
         )?;
+        self.verified.extend(
+            installed
+                .iter()
+                .map(|entry| entry.object.store_path.clone()),
+        );
         for entry in installed {
             let object = local_object(entry);
             self.objects.insert(object.store_path.clone(), object);

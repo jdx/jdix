@@ -74,9 +74,9 @@ impl Drop for Fixture {
 #[test]
 fn an_unchanged_object_is_hashed_once() {
     let fixture = Fixture::new();
-    // A fresh publication is verified before its rename and records nothing.
-    assert!(!fixture.manifest().exists());
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    // A fresh publication is hashed before its rename, which records it.
+    assert!(fixture.manifest().exists());
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let meta = fixture.manifest().symlink_metadata().unwrap();
     assert!(meta.is_file());
     assert_eq!(meta.mode() & 0o777, 0o600);
@@ -115,7 +115,7 @@ fn an_unchanged_object_is_hashed_once() {
 #[test]
 fn a_failed_hash_discards_the_record_while_state_is_unusable() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let directory = manifests::directory(&fixture.store).unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).unwrap();
     Fixture::settle();
@@ -128,14 +128,14 @@ fn a_failed_hash_discards_the_record_while_state_is_unusable() {
 // A symlink at the state directory is never followed to create anything.
 #[test]
 fn a_symlinked_state_directory_is_not_followed() {
-    let fixture = Fixture::new();
-    let directory = manifests::directory(&fixture.store).unwrap();
-    let state = directory.parent().unwrap();
-    assert!(!state.exists());
+    let fixture = Fixture::at(|temp| {
+        let elsewhere = temp.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, temp.join(".mise-pkg-state-store")).unwrap();
+        temp.join("store")
+    });
     let elsewhere = fixture.store.with_file_name("elsewhere");
-    fs::create_dir(&elsewhere).unwrap();
-    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, state).unwrap();
     for _ in 0..2 {
         assert_eq!(fixture.reuse().unwrap(), 1);
     }
@@ -159,7 +159,7 @@ fn forgetting_a_fifo_fails() {
 #[test]
 fn an_edit_that_keeps_size_and_mtime_still_fails() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     Fixture::settle();
     fixture.edit(b"DATA");
     for _ in 0..2 {
@@ -178,7 +178,7 @@ fn an_edit_that_keeps_size_and_mtime_still_fails() {
 #[test]
 fn a_replaced_or_rechmodded_file_is_hashed_again() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let file = fixture.object().join("bin");
     Fixture::settle();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
@@ -203,7 +203,7 @@ fn a_replaced_or_rechmodded_file_is_hashed_again() {
 #[test]
 fn an_added_entry_fails() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let root = fixture.object();
     Fixture::settle();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
@@ -217,7 +217,7 @@ fn an_added_entry_fails() {
 #[test]
 fn untrusted_manifests_are_ignored() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let manifest = fixture.manifest();
     let recorded = fs::read(&manifest).unwrap();
     let directory = manifest.parent().unwrap().to_owned();
@@ -281,15 +281,20 @@ fn untrusted_manifests_are_ignored() {
 #[test]
 fn an_object_made_again_at_the_same_path_is_hashed_again() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let recorded = fs::read(fixture.manifest()).unwrap();
     make_writable(&fixture.object(), 0).unwrap();
     fs::remove_dir_all(fixture.object()).unwrap();
     Fixture::settle();
+    // The new publication records its own tree.
     fixture.install().unwrap();
-    assert_eq!(fs::read(fixture.manifest()).unwrap(), recorded);
+    let renewed = fs::read(fixture.manifest()).unwrap();
+    assert_ne!(renewed, recorded);
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    // The old manifest does not match the new tree.
+    fs::write(fixture.manifest(), &recorded).unwrap();
     assert_eq!(fixture.reuse().unwrap(), 1);
-    assert_ne!(fs::read(fixture.manifest()).unwrap(), recorded);
+    assert_eq!(fs::read(fixture.manifest()).unwrap(), renewed);
     assert_eq!(fixture.reuse().unwrap(), 0);
 }
 
@@ -329,7 +334,6 @@ fn a_large_object_is_checked_on_several_threads() {
         installed.map(|_| manifests::FULL.get() - before)
     };
     install().unwrap();
-    assert_eq!(install().unwrap(), 1);
     assert_eq!(install().unwrap(), 0);
     // A file in the last thread's share.
     let file = store.join(NAME).join("f04999");
@@ -348,7 +352,7 @@ fn a_large_object_is_checked_on_several_threads() {
 #[test]
 fn a_removed_entry_fails() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let root = fixture.object();
     Fixture::settle();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
@@ -406,7 +410,7 @@ fn recorded_paths_stay_inside_the_object() {
 #[test]
 fn a_manifest_cut_between_entries_is_hashed_in_full() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let whole = fs::read(fixture.manifest()).unwrap();
     // The binding, the count, then the root entry: a directory has no link
     // target.
@@ -429,7 +433,7 @@ fn a_manifest_cut_between_entries_is_hashed_in_full() {
 #[test]
 fn forgetting_leaves_what_is_not_a_fingerprint() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let directory = manifests::directory(&fixture.store).unwrap();
     fs::write(directory.join(".tmp-1-0"), b"partial").unwrap();
     fs::create_dir(directory.join(".settle-1-0")).unwrap();
@@ -474,7 +478,7 @@ fn forgetting_an_unreadable_manifest_fails() {
         return;
     }
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let manifest = fixture.manifest();
     fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000)).unwrap();
     assert!(forget_verbatim_fingerprints(&fixture.store).is_err());
@@ -532,10 +536,12 @@ fn the_system_store_state_is_where_fingerprints_go() {
 // the state directory belongs stops root as well.
 #[test]
 fn a_store_without_usable_state_is_hashed_every_time() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::at(|temp| {
+        fs::write(temp.join(".mise-pkg-state-store"), b"not a directory").unwrap();
+        temp.join("store")
+    });
     let directory = manifests::directory(&fixture.store).unwrap();
     let state = directory.parent().unwrap();
-    fs::write(state, b"not a directory").unwrap();
     for _ in 0..2 {
         assert_eq!(fixture.reuse().unwrap(), 1);
     }
@@ -566,7 +572,7 @@ fn a_store_ending_in_dot_dot_is_hashed_every_time() {
 #[test]
 fn forgetting_normalizes_the_store_path() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     assert!(fixture.manifest().exists());
     forget_verbatim_fingerprints(&fixture.store.join(".")).unwrap();
     assert!(!fixture.manifest().exists());
@@ -583,7 +589,7 @@ fn forgetting_normalizes_the_store_path() {
 #[test]
 fn forgetting_waits_for_running_installs() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let install = StoreLock::shared(File::open(&fixture.store).unwrap()).unwrap();
     let store = fixture.store.clone();
     let forget = std::thread::spawn(move || forget_verbatim_fingerprints(&store));
@@ -601,7 +607,7 @@ fn forgetting_waits_for_running_installs() {
 #[test]
 fn a_manifest_with_an_acl_is_not_trusted() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let entry = exacl::AclEntry::allow_user("nobody", exacl::Perm::WRITE, None);
     exacl::setfacl(&[fixture.manifest()], std::slice::from_ref(&entry), None).unwrap();
     // Hashed in full, and a manifest without the ACL replaces it.
@@ -731,7 +737,7 @@ fn objects_are_matched_together_and_each_on_its_own() {
 #[test]
 fn manifests_over_the_budget_are_matched_one_at_a_time() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let before = manifests::MATCHED.get();
     manifests::BUDGET.set(1);
     let reused = fixture.reuse();
@@ -746,7 +752,7 @@ fn manifests_over_the_budget_are_matched_one_at_a_time() {
 #[test]
 fn objects_are_matched_at_once_only_when_none_is_missing() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.reuse().unwrap(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
     let batches = || manifests::MATCHED.get();
     let before = batches();
     assert_eq!(fixture.reuse().unwrap(), 0);
@@ -755,4 +761,192 @@ fn objects_are_matched_at_once_only_when_none_is_missing() {
     fs::remove_dir_all(fixture.object()).unwrap();
     fixture.install().unwrap();
     assert_eq!(batches(), before + 1);
+}
+
+const DEP: &str = "/nix/store/11111111111111111111111111111111-library";
+
+/// A root that links into a dependency, and the fetch of both.
+fn closure() -> (Cache, Cache) {
+    let dep_bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &dep_bytes, &dep_bytes);
+    let root_bytes = tree("bin", &format!("{DEP}/file"));
+    let root = Cache::signed(ROOT, DEP, &root_bytes, &root_bytes);
+    (dep, root)
+}
+
+fn fetch_closure<'a>(dep: &'a Cache, root: &'a Cache) -> impl Fn(&str) -> io::Result<&'a [u8]> {
+    move |key| {
+        if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+            Ok(dep.fetch(key))
+        } else {
+            Ok(root.fetch(key))
+        }
+    }
+}
+
+// As a plan installs root by root: the closure published by the first
+// install is reused by later ones without a full hash, and so is a root
+// published on its own.
+#[test]
+fn a_fresh_closure_is_reused_without_a_full_hash() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let (dep, root) = closure();
+    let fetch = fetch_closure(&dep, &root);
+    let install = |path: &str| {
+        let before = manifests::FULL.get();
+        let client = if path == DEP {
+            &dep.client
+        } else {
+            &root.client
+        };
+        client.install_verbatim(path, &store, &fetch).unwrap();
+        manifests::FULL.get() - before
+    };
+    assert_eq!(install(DEP), 0);
+    let manifest = manifests::directory(&store)
+        .unwrap()
+        .join(&DEP[PREFIX.len()..]);
+    assert!(manifest.exists());
+    // The dependency is reused, the root published.
+    assert_eq!(install(ROOT), 0);
+    for _ in 0..2 {
+        assert_eq!(install(ROOT), 0);
+        assert_eq!(install(DEP), 0);
+    }
+    make_writable(&store, 0).unwrap();
+}
+
+// One plan's installs pass what earlier ones returned, which is reused
+// without a check. An object that has gone missing is installed again.
+#[test]
+fn objects_the_caller_verified_are_not_checked_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let (dep, root) = closure();
+    let fetch = fetch_closure(&dep, &root);
+    let installed = dep.client.install_verbatim(DEP, &store, &fetch).unwrap();
+    let verified: HashSet<String> = installed
+        .iter()
+        .map(|entry| entry.object.store_path.clone())
+        .collect();
+    let install = |verified: &HashSet<String>| {
+        root.client
+            .install_verbatim_many_checked_after(&[ROOT], &store, verified, &fetch, |_| {
+                Ok::<_, Error>(())
+            })
+    };
+    // An edit its fingerprint would show.
+    let object = store.join(&DEP[PREFIX.len()..]);
+    let file = object.join("file");
+    Fixture::settle();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&file, b"DATA").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
+    nar::normalize_mtime(&file).unwrap();
+    install(&verified).unwrap();
+    let error = install(&HashSet::new()).unwrap_err();
+    assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
+    make_writable(&object, 0).unwrap();
+    fs::remove_dir_all(&object).unwrap();
+    install(&verified).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"data");
+    make_writable(&store, 0).unwrap();
+}
+
+// A file root's change time also covers its bytes, and the rename sets it,
+// so a published file is recorded by its first reuse instead.
+#[test]
+fn a_file_root_is_recorded_on_its_first_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let cache = Cache::new(&bytes, &bytes);
+    let reuse = || {
+        let before = manifests::FULL.get();
+        cache
+            .client
+            .install_verbatim(ROOT, &store, |key| Ok(cache.fetch(key)))
+            .unwrap();
+        manifests::FULL.get() - before
+    };
+    assert_eq!(reuse(), 0);
+    let manifest = manifests::directory(&store).unwrap().join(NAME);
+    assert!(!manifest.exists());
+    assert_eq!(reuse(), 1);
+    assert!(manifest.exists());
+    assert_eq!(reuse(), 0);
+    make_writable(&store, 0).unwrap();
+}
+
+// Only the root's change time may differ after the rename. A change to
+// anything else since the snapshot before the hash records nothing.
+#[test]
+fn a_tree_changed_before_its_publication_is_not_recorded() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let key = (1, "sha256:0");
+    let publish = |name: &str, change: &dyn Fn(&Path)| {
+        let tree = store.join(format!(".stage-{name}"));
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("file"), b"data").unwrap();
+        let staged = manifests::stage(&store, &tree, OsStr::new(name), key).unwrap();
+        let path = store.join(name);
+        fs::rename(&tree, &path).unwrap();
+        change(&path);
+        manifests::record_published(staged, &path);
+        manifests::directory(&store).unwrap().join(name).exists()
+    };
+    let names: Vec<String> = (0..4).map(|i| format!("{i:032}-object")).collect();
+    assert!(publish(&names[0], &|_| {}));
+    assert!(manifests::matched(&store, &[(OsStr::new(&names[0]), 1, "sha256:0")])[0]);
+    // A same-length edit with its modification time put back.
+    assert!(!publish(&names[1], &|path| {
+        let file = path.join("file");
+        let mtime = file.metadata().unwrap().modified().unwrap();
+        fs::write(&file, b"DATA").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }));
+    assert!(!publish(&names[2], &|path| {
+        fs::write(path.join("extra"), b"").unwrap();
+    }));
+    // The root's mode, whatever the umask made it.
+    assert!(!publish(&names[3], &|path| {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o711)).unwrap();
+    }));
+}
+
+#[test]
+fn only_a_directory_root_may_change_its_change_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("object");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"").unwrap();
+    let file = temp.path().join("file");
+    fs::write(&file, b"").unwrap();
+    for path in [&root, &file] {
+        let mut before = Vec::new();
+        manifests::snapshot(path, &mut before).unwrap();
+        Fixture::settle();
+        // A change of mode back to the same mode sets only the change time.
+        let mode = path.metadata().unwrap().mode();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        let mut after = Vec::new();
+        manifests::snapshot(path, &mut after).unwrap();
+        assert_ne!(before, after);
+        assert_eq!(manifests::renamed_only(&before, &after), path == &root);
+    }
+    let mut before = Vec::new();
+    manifests::snapshot(&root, &mut before).unwrap();
+    Fixture::settle();
+    fs::set_permissions(root.join("file"), fs::Permissions::from_mode(0o600)).unwrap();
+    let mut after = Vec::new();
+    manifests::snapshot(&root, &mut after).unwrap();
+    assert!(!manifests::renamed_only(&before, &after));
 }

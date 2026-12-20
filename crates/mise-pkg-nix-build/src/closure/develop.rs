@@ -195,6 +195,7 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
         store,
         transport: Transport::new(fetch),
         objects: BTreeMap::new(),
+        verified: Default::default(),
     };
     // No speculative probes. The store bounds the whole union before
     // issuing requests and validates each narinfo before reading the next.
