@@ -33,6 +33,17 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
             copy = builtins.path { path = ./.; name = "named-root"; };
             again = builtins.path { path = "${./.}"; name = "named-again"; };
           };
+          packages.SYSTEM.named-subpath = app {
+            named = builtins.path { path = ./data; name = "named-data"; };
+            unnamed = builtins.path { path = ./data; };
+            file = builtins.path { path = ./data/keep; name = "kept-file"; };
+            interpolatedRenamed = builtins.path { path = "${./data}"; name = "renamed-interp"; };
+            interpolatedUnnamed = builtins.path { path = "${./data}"; };
+            chained = builtins.path {
+              path = builtins.path { path = ./data; name = "first-data"; };
+              name = "second-data";
+            };
+          };
           packages.SYSTEM.subtree = app {
             directory = ./data;
             file = ./data/keep;
@@ -352,4 +363,70 @@ fn whole_copies_of_the_root_under_any_name_are_staged() {
     );
     assert!(!cache.requested(copy));
     assert!(!cache.requested(again));
+}
+
+#[test]
+fn subpath_copies_via_builtins_path_are_exported_and_staged() {
+    let (snapshot, closure, cache) = resolve("named-subpath");
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    let named = env["named"].as_str().unwrap();
+    let unnamed = env["unnamed"].as_str().unwrap();
+    let file = env["file"].as_str().unwrap();
+    let interp_renamed = env["interpolatedRenamed"].as_str().unwrap();
+    let interp_unnamed = env["interpolatedUnnamed"].as_str().unwrap();
+    let chained = env["chained"].as_str().unwrap();
+    assert!(named.ends_with("-named-data"));
+    assert!(unnamed.ends_with("-data"));
+    assert!(file.ends_with("-kept-file"));
+    assert!(interp_renamed.ends_with("-renamed-interp"));
+    assert!(interp_unnamed.ends_with("-data"));
+    assert!(chained.ends_with("-second-data"));
+    for path in [
+        named,
+        unnamed,
+        file,
+        interp_renamed,
+        interp_unnamed,
+        chained,
+    ] {
+        assert!(closure.generated_sources.contains_key(path), "{path}");
+    }
+    let dirs = Dirs::new();
+    let plan = snapshot
+        .plan(
+            &closure,
+            None,
+            &cache.client(),
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    assert_eq!(plan.builds(), [closure.drv_path.as_str()]);
+    let object = |path| plan.objects().find(|o| o.store_path == path).unwrap();
+    assert_eq!(
+        fs::read(object(named).path.join("keep")).unwrap(),
+        b"captured"
+    );
+    assert_eq!(
+        fs::read(object(unnamed).path.join("drop")).unwrap(),
+        b"excluded"
+    );
+    assert_eq!(fs::read(&object(file).path).unwrap(), b"captured");
+    for path in [interp_renamed, interp_unnamed, chained] {
+        assert_eq!(
+            fs::read(object(path).path.join("keep")).unwrap(),
+            b"captured"
+        );
+    }
+    for path in [
+        named,
+        unnamed,
+        file,
+        interp_renamed,
+        interp_unnamed,
+        chained,
+    ] {
+        assert!(!cache.requested(path), "{path}");
+    }
 }

@@ -388,7 +388,31 @@ fn closure_hashes_lexical_patch_names_without_authorizing_new_reads() {
         env["renamed"],
         "/nix/store/4q4ck4rhz7p7fhn6wq99g8bqj0b2wij1-renamed"
     );
-    assert!(closure.generated_sources.is_empty());
+    let src = env["src"].as_str().unwrap();
+    let renamed = env["renamed"].as_str().unwrap();
+    assert_eq!(
+        closure
+            .generated_sources
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [renamed, src]
+    );
+    let mut patch = Vec::new();
+    tokens(
+        &mut patch,
+        &[
+            b"nix-archive-1",
+            b"(",
+            b"type",
+            b"regular",
+            b"contents",
+            b"example",
+            b")",
+        ],
+    );
+    assert_eq!(closure.generated_sources[src], patch);
+    assert_eq!(closure.generated_sources[renamed], patch);
 
     for expr in [
         "dir",

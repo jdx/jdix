@@ -234,14 +234,21 @@ impl<'a> Eval<'a> {
                     })
                     .map_err(source_error)?;
                 self.charge(128 + resolved.len() + name.len())?;
-                if self.imports.as_ref().is_some_and(|i| {
-                    i.bundle.is_import_tree(tree) || i.bundle.is_locked_input_tree(tree)
-                }) {
-                    let locked = self.imports.as_ref().is_some_and(|i| {
-                        i.bundle.is_locked_input_tree(tree) && !i.bundle.is_import_tree(tree)
-                    });
-                    self.identities
-                        .record_copy(&copied, tree, resolved.clone(), locked);
+                if let Some(imports) = self.imports.as_ref() {
+                    let imported = imports.bundle.is_import_tree(tree);
+                    let input = imports.bundle.is_locked_input_tree(tree);
+                    // Whole-root copies are planned from the snapshot itself,
+                    // matching string coercion in `strings.rs`. Mounted
+                    // subdirectories share `source == ROOT_TREE` but have
+                    // `Storage::Directory`, so recopying their root must be
+                    // exported too.
+                    let local_subpath = imports.bundle.is_local_root_tree(tree)
+                        && (!resolved.is_empty() || !imports.bundle.is_local_root_snapshot(tree));
+                    if imported || input || local_subpath {
+                        let locked = input && !imported;
+                        self.identities
+                            .record_copy(&copied, tree, resolved.clone(), locked);
+                    }
                 }
                 // Nix reads a directory through the copy, as crane does with
                 // `cleanCargoSource (craneLib.path ./.) + "/Cargo.lock"`.
