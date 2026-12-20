@@ -471,7 +471,7 @@ impl Observation<'_> {
                 // A local output is a directory, a file, or a verified store
                 // root symlink. Anything else at a store name fails closed.
                 let kind = entry.file_type()?;
-                let meta = entry.metadata()?;
+                let meta = entry.path().symlink_metadata()?;
                 let record = local::current(&directory, &path, &meta)?;
                 let valid_link = kind.is_symlink()
                     && if record.is_some() {

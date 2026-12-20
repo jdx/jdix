@@ -118,18 +118,46 @@ impl Links<'_> {
     }
 
     fn check_dependency(&self, path: &str, allow_whole: bool) -> io::Result<()> {
+        const MAX_ROOT_HOPS: usize = 16;
+
         let (name, suffix) = check_dependency_syntax(path, allow_whole)?;
         if !self.dependencies.contains(name) {
             return Err(invalid("unverified symlink dependency"));
         }
         let mut local = self.store.join(name);
-        if let Some(suffix) = suffix {
-            for component in suffix.split('/') {
-                if !local.symlink_metadata()?.is_dir() {
-                    return Err(invalid("invalid dependency directory"));
-                }
-                local.push(component);
+        let mut tail: Vec<String> = suffix
+            .map(|s| s.split('/').map(str::to_owned).collect())
+            .unwrap_or_default();
+        // A dependency's own root may be a verified store symlink (`<dep>` or
+        // `<dep>/<suffix>`). Resolve bounded root-symlink hops before checking
+        // directory components and the leaf target.
+        for _ in 0..MAX_ROOT_HOPS {
+            if !local.symlink_metadata()?.is_symlink() {
+                break;
             }
+            let target = fs::read_link(&local)?;
+            let raw = target
+                .to_str()
+                .ok_or_else(|| invalid("unsupported dependency symlink target"))?;
+            let (next_name, next_suffix) = check_dependency_syntax(raw, true)?;
+            if crate::metadata::path_hash(&format!("{PREFIX}{next_name}")).is_none() {
+                return Err(invalid("unsupported dependency symlink target"));
+            }
+            local = self.store.join(next_name);
+            if let Some(next_suffix) = next_suffix {
+                let mut combined: Vec<String> = next_suffix.split('/').map(str::to_owned).collect();
+                combined.extend(tail);
+                tail = combined;
+            }
+        }
+        if local.symlink_metadata()?.is_symlink() {
+            return Err(invalid("unsupported dependency symlink target"));
+        }
+        for component in &tail {
+            if !local.symlink_metadata()?.is_dir() {
+                return Err(invalid("invalid dependency directory"));
+            }
+            local.push(component);
         }
         let meta = local.symlink_metadata()?;
         if meta.is_file() || meta.is_dir() {

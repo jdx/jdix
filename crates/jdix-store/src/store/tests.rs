@@ -1365,3 +1365,77 @@ fn root_symlinks_into_verified_dependencies_install_and_rehash_as_signed() {
     let fixed = crate::identity::FixedOutput::from_hash("link", FixedHash::Nar(digest)).unwrap();
     assert!(install_source(&store, &fixed.path, &link_nar).is_err());
 }
+
+#[test]
+fn links_through_symlink_root_dependencies_install_and_rehash_as_signed() {
+    const MID: &str = "/nix/store/22222222222222222222222222222222-mid";
+    let dep_bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &dep_bytes, &dep_bytes);
+    let root_nar = |target: &str| nar(&["(", "type", "symlink", "target", target, ")"]);
+    let mid_whole = root_nar(DEP);
+    let mid_file = root_nar(&format!("{DEP}/file"));
+
+    for (mid_bytes, root_bytes, is_file) in [
+        // Whole-object root link to a whole-object symlink-root dependency.
+        (mid_whole.clone(), root_nar(MID), false),
+        // Subpath root link to a suffix beneath a whole-object symlink-root dependency.
+        (mid_whole.clone(), root_nar(&format!("{MID}/file")), true),
+        // Whole-object root link to a file symlink-root dependency.
+        (mid_file.clone(), root_nar(MID), true),
+        // Interior link inside a directory root pointing into a symlink-root dependency.
+        (
+            mid_whole.clone(),
+            tree("file", &format!("{MID}/file")),
+            true,
+        ),
+    ] {
+        let mid = Cache::signed(MID, DEP, &mid_bytes, &mid_bytes);
+        let root = Cache::signed(ROOT, MID, &root_bytes, &root_bytes);
+        let fetch = |key: &str| -> io::Result<&[u8]> {
+            if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                Ok(dep.fetch(key))
+            } else if key.starts_with('2') || mid.info.contains(&format!("URL: {key}\n")) {
+                Ok(mid.fetch(key))
+            } else {
+                Ok(root.fetch(key))
+            }
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let installed = root.client.install(ROOT, &store, fetch).unwrap();
+        if root_bytes == tree("file", &format!("{MID}/file")) {
+            assert_eq!(fs::read(installed[0].path.join("link")).unwrap(), b"data");
+        } else if is_file {
+            assert_eq!(fs::read(&installed[0].path).unwrap(), b"data");
+        } else {
+            assert_eq!(fs::read(installed[0].path.join("file")).unwrap(), b"data");
+        }
+        // Warm reuse re-encodes through check_dependency and matches the signed NAR.
+        assert_eq!(root.client.install(ROOT, &store, fetch).unwrap(), installed);
+        for entry in &installed {
+            if entry.path.symlink_metadata().unwrap().is_dir() {
+                let _ = fs::set_permissions(&entry.path, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    // Traversing a suffix beneath a file symlink-root dependency fails closed.
+    let mid = Cache::signed(MID, DEP, &mid_file, &mid_file);
+    let bad_root = root_nar(&format!("{MID}/extra"));
+    let root = Cache::signed(ROOT, MID, &bad_root, &bad_root);
+    let fetch = |key: &str| -> io::Result<&[u8]> {
+        if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+            Ok(dep.fetch(key))
+        } else if key.starts_with('2') || mid.info.contains(&format!("URL: {key}\n")) {
+            Ok(mid.fetch(key))
+        } else {
+            Ok(root.fetch(key))
+        }
+    };
+    let temp = tempfile::tempdir().unwrap();
+    assert!(
+        root.client
+            .install(ROOT, &temp.path().join("store"), fetch)
+            .is_err()
+    );
+}

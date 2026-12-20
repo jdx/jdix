@@ -241,7 +241,9 @@ impl Observation<'_> {
             }
             // A local output. One without a current record is left out, and
             // the snapshot keeps it and what it names. See [super::local].
-            if let Some(local) = super::local::current(&registry, &path, &entry.metadata()?)? {
+            if let Some(local) =
+                super::local::current(&registry, &path, &entry.path().symlink_metadata()?)?
+            {
                 if kind.is_symlink() && !store::is_store_root_link(&entry.path())? {
                     return Err(invalid("unexpected store object type"));
                 }
