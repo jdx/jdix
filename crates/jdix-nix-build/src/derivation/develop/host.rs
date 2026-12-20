@@ -64,10 +64,10 @@ builtin source "$mise_dev_dir/hook"
 # names, and leaves an ordinary variable for `unset -v`. Neither changes
 # `$-`.
 if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
-    builtin unset -n mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count &&
-        builtin unset -v mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count
+    builtin unset -n mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count mise_dev_exclude mise_dev_excl mise_dev_rest mise_dev_entry mise_dev_norm mise_dev_skip mise_dev_cand mise_dev_resolved &&
+        builtin unset -v mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count mise_dev_exclude mise_dev_excl mise_dev_rest mise_dev_entry mise_dev_norm mise_dev_skip mise_dev_cand mise_dev_resolved
 else
-    builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count
+    builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_end mise_dev_arg mise_dev_argv mise_dev_count mise_dev_exclude mise_dev_excl mise_dev_rest mise_dev_entry mise_dev_norm mise_dev_skip mise_dev_cand mise_dev_resolved
 fi || {
     builtin printf 'the shell hook made a mise_dev_ variable read-only\n' >&2
     builtin exit 125
@@ -109,7 +109,7 @@ mise_dev_end=
 while IFS= builtin read -r -d '' mise_dev_set; do
     if builtin test -z "$mise_dev_set"; then
         mise_dev_end=end
-        break
+        builtin break
     fi
     mise_dev_name=${mise_dev_set%%=*}
     mise_dev_value=${mise_dev_set#*=}
@@ -191,7 +191,64 @@ mise_dev_argv=()
         mise_dev_argv+=("$mise_dev_arg")
     done
 } < "$mise_dev_dir/argv" || builtin exit 125
-builtin unset mise_dev_arg mise_dev_count mise_dev_opts
+mise_dev_exclude=()
+{
+    IFS= builtin read -r -d '' mise_dev_count &&
+        builtin test -n "$mise_dev_count" && builtin test -z "${mise_dev_count//[0-9]/}" || builtin exit 125
+    while builtin test "${#mise_dev_exclude[@]}" -lt "$mise_dev_count"; do
+        IFS= builtin read -r -d '' mise_dev_arg || builtin exit 125
+        mise_dev_exclude+=("$mise_dev_arg")
+    done
+} < "$mise_dev_dir/exclude_dirs" || builtin exit 125
+# When excluded directories are configured and the command name has no `/`,
+# look it up on the post-hook `PATH` while skipping those directories, without
+# altering the `PATH` passed to the executed command.
+if builtin test "${#mise_dev_exclude[@]}" -gt 0 &&
+    builtin test "${mise_dev_argv[0]}" = "${mise_dev_argv[0]#*/}"; then
+    mise_dev_resolved=
+    if builtin test -n "${PATH+set}"; then
+        mise_dev_rest=${PATH}:
+        while builtin test -n "$mise_dev_rest"; do
+            mise_dev_entry=${mise_dev_rest%%:*}
+            mise_dev_rest=${mise_dev_rest#*:}
+            if builtin test -z "$mise_dev_entry"; then
+                mise_dev_norm=.
+            else
+                mise_dev_norm=$mise_dev_entry
+                while builtin test "${#mise_dev_norm}" -gt 1 &&
+                    builtin test "${mise_dev_norm%/}" != "$mise_dev_norm"; do
+                    mise_dev_norm=${mise_dev_norm%/}
+                done
+            fi
+            mise_dev_skip=
+            for mise_dev_excl in "${mise_dev_exclude[@]}"; do
+                if builtin test "$mise_dev_norm" = "$mise_dev_excl" ||
+                    builtin test "$mise_dev_norm" -ef "$mise_dev_excl"; then
+                    mise_dev_skip=1
+                    builtin break
+                fi
+            done
+            if builtin test -n "$mise_dev_skip"; then
+                builtin continue
+            fi
+            if builtin test "$mise_dev_norm" = /; then
+                mise_dev_cand=/${mise_dev_argv[0]}
+            else
+                mise_dev_cand=$mise_dev_norm/${mise_dev_argv[0]}
+            fi
+            if builtin test -f "$mise_dev_cand" && builtin test -x "$mise_dev_cand"; then
+                mise_dev_resolved=$mise_dev_cand
+                builtin break
+            fi
+        done
+    fi
+    if builtin test -z "$mise_dev_resolved"; then
+        builtin printf '%s: command not found\n' "${mise_dev_argv[0]}" >&2
+        builtin exit 127
+    fi
+    mise_dev_argv[0]=$mise_dev_resolved
+fi
+builtin unset mise_dev_arg mise_dev_count mise_dev_opts mise_dev_exclude mise_dev_excl mise_dev_rest mise_dev_entry mise_dev_norm mise_dev_skip mise_dev_cand mise_dev_resolved
 builtin exec -- "${mise_dev_argv[@]}"
 "#
 );
@@ -335,6 +392,28 @@ impl HookExports {
 impl DevShellLaunch<'_> {
     /// Build the command. Files it needs are written to [Self::runtime].
     pub fn command(&self, program: DevShellProgram<'_>) -> Result<Command, BuildError> {
+        self.command_excluding_dirs(program, std::iter::empty::<&Path>())
+    }
+
+    /// Build the command like [Self::command], skipping `exclude_dirs` when
+    /// looking up a bare command name on `PATH` after running [Self::hook].
+    ///
+    /// When `program` is [DevShellProgram::Command] and [Self::hook] is `Some`,
+    /// a command without `/` is resolved against the post-hook `PATH` while
+    /// skipping any entry matching a directory in `exclude_dirs` (by normalized
+    /// path or filesystem identity), without stripping those directories from
+    /// the `PATH` passed to the executed command. If no non-excluded executable
+    /// matches, the launcher exits with status 127. Commands containing `/` are
+    /// executed directly. Unused without a hook or for [DevShellProgram::Bash].
+    pub fn command_excluding_dirs<I, P>(
+        &self,
+        program: DevShellProgram<'_>,
+        exclude_dirs: I,
+    ) -> Result<Command, BuildError>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
         // The caller sets the session's directory, so Bash must not resolve
         // the launcher's files against it.
         let runtime = self.runtime;
@@ -363,6 +442,7 @@ impl DevShellLaunch<'_> {
         {
             return Err(BuildError::Invalid(format!("{name:?} contains NUL")));
         }
+        let exclude_dirs_bytes = exclude_dirs_file(exclude_dirs)?;
         // Everything is checked and serialized before any file is written,
         // so a refused launch leaves the directory empty for a retry.
         let mut env = self.env.clone();
@@ -418,6 +498,7 @@ impl DevShellLaunch<'_> {
                 files.push(("above", self.above_file()?));
                 files.push(("functions", self.functions.as_bytes().to_vec()));
                 files.push(("argv", args));
+                files.push(("exclude_dirs", exclude_dirs_bytes));
                 let record = if self.record { "record" } else { "" };
                 let mut bash_env = Vec::new();
                 if let Some(value) = env.remove(OsStr::new("BASH_ENV")) {
@@ -659,6 +740,38 @@ fn is_identifier(name: &str) -> bool {
         .next()
         .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn exclude_dirs_file<I, P>(exclude_dirs: I) -> Result<Vec<u8>, BuildError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut dirs: Vec<Vec<u8>> = Vec::new();
+    for dir in exclude_dirs {
+        let raw = dir.as_ref().as_os_str().as_bytes();
+        if raw.contains(&0) {
+            return Err(BuildError::Invalid(format!(
+                "{:?} contains NUL",
+                dir.as_ref()
+            )));
+        }
+        if raw.is_empty() {
+            continue;
+        }
+        let mut end = raw.len();
+        while end > 1 && raw[end - 1] == b'/' {
+            end -= 1;
+        }
+        dirs.push(raw[..end].to_vec());
+    }
+    let mut out = dirs.len().to_string().into_bytes();
+    out.push(0);
+    for dir in dirs {
+        out.extend_from_slice(&dir);
+        out.push(0);
+    }
+    Ok(out)
 }
 
 /// The launcher writes and reads its files by path, and Bash opens them by
@@ -1791,5 +1904,199 @@ set -- replaced
                 .command(DevShellProgram::Command(&args))
                 .is_err()
         );
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn command_lookup_skips_excluded_dirs_after_hook() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shim_dir = root.join("shims");
+        let wrapper_dir = root.join("wrappers");
+        let real_dir = root.join("real");
+        let shim_link = root.join("shims-link");
+        for dir in [&shim_dir, &wrapper_dir, &real_dir] {
+            fs::create_dir(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&shim_dir, &shim_link).unwrap();
+
+        write_script(&shim_dir, "mytool", "printf 'from-shim'");
+        write_script(&wrapper_dir, "mytool", "printf 'from-wrapper'");
+        write_script(
+            &real_dir,
+            "mytool",
+            r#"printf 'from-real|%s|%s' "$PATH" "$1""#,
+        );
+        write_script(&shim_dir, "only-shimmed", "printf 'shim-ran'");
+
+        let path = format!(
+            "{}:{}:{}:/usr/bin:/bin",
+            shim_dir.display(),
+            wrapper_dir.display(),
+            real_dir.display()
+        );
+        fixture.env.insert("PATH".into(), path.clone().into());
+
+        // Default behavior (no excluded dirs) picks the first match on PATH.
+        let args = argv(&["mytool", "arg1"]);
+        let output = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::Command(&args))
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"from-shim");
+
+        // With excluded dirs set, wrappers and shims are skipped even when the
+        // hook prepends them again (with trailing slash or through a symlink),
+        // while the child's PATH itself stays intact.
+        fresh(&fixture);
+        let hook = format!(
+            r#"export PATH="{}:{}/:$PATH""#,
+            shim_link.display(),
+            wrapper_dir.display()
+        );
+        let expected_path = format!(
+            "{}:{}/:{}",
+            shim_link.display(),
+            wrapper_dir.display(),
+            path
+        );
+        let output = launch(&fixture, Some(&hook), false)
+            .command_excluding_dirs(DevShellProgram::Command(&args), [&shim_dir, &wrapper_dir])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("from-real|{expected_path}|arg1")
+        );
+
+        // When only an excluded directory provides the command, fail closed
+        // with exit status 127 rather than executing the excluded shim.
+        fresh(&fixture);
+        let missing = argv(&["only-shimmed"]);
+        let output = launch(&fixture, Some(":"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&missing), [&shim_dir])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("only-shimmed"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn command_with_slash_runs_directly_even_in_excluded_dir() {
+        let fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shim_dir = root.join("shims");
+        fs::create_dir(&shim_dir).unwrap();
+        let script = write_script(&shim_dir, "mytool", "printf 'direct-ran'");
+
+        // Absolute path containing `/` runs directly.
+        let abs_args = vec![script.into_os_string()];
+        let output = launch(&fixture, Some(":"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&abs_args), [&shim_dir])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"direct-ran");
+
+        // Relative path containing `/` runs directly too.
+        fresh(&fixture);
+        let rel_args = argv(&["./mytool"]);
+        let output = launch(&fixture, Some(":"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&rel_args), [&shim_dir])
+            .unwrap()
+            .current_dir(&shim_dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"direct-ran");
+    }
+
+    #[test]
+    fn excluded_dirs_validation_and_lookup_edge_cases() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let bad_dir = root.join("nonexec");
+        let real_dir = root.join("real");
+        let shim_dir = root.join("shims");
+        for dir in [&bad_dir, &real_dir, &shim_dir] {
+            fs::create_dir(dir).unwrap();
+        }
+        // A non-executable file and a directory of the same name are skipped.
+        let nonexec = bad_dir.join("mytool");
+        fs::write(&nonexec, "#!/bin/sh\necho bad\n").unwrap();
+        fs::set_permissions(&nonexec, fs::Permissions::from_mode(0o644)).unwrap();
+        let sub = root.join("has-subdir");
+        fs::create_dir_all(sub.join("mytool")).unwrap();
+        write_script(&real_dir, "mytool", "printf 'real-ok'");
+
+        fixture.env.insert(
+            "PATH".into(),
+            format!(
+                "{}:{}:{}:{}:/usr/bin:/bin",
+                shim_dir.display(),
+                bad_dir.display(),
+                sub.display(),
+                real_dir.display()
+            )
+            .into(),
+        );
+
+        // NUL in excluded dir is refused before writing any runtime files.
+        let nul_dir = std::path::PathBuf::from(OsString::from_vec(b"/tmp/a\0b".to_vec()));
+        let args = argv(&["mytool"]);
+        assert!(
+            launch(&fixture, Some(":"), false)
+                .command_excluding_dirs(DevShellProgram::Command(&args), [&nul_dir])
+                .is_err()
+        );
+        assert_eq!(fixture.runtime.read_dir().unwrap().count(), 0);
+
+        // Hook defining `continue`/`break` functions and `nocasematch` does not
+        // interfere with filtered lookup.
+        let hook = "shopt -s nocasematch\ncontinue() { echo bad; }\nbreak() { echo bad; }";
+        let output = launch(&fixture, Some(hook), false)
+            .command_excluding_dirs(DevShellProgram::Command(&args), [&shim_dir])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"real-ok");
+
+        // A hook making `mise_dev_exclude` read-only stops the session with 125.
+        fresh(&fixture);
+        let output = launch(&fixture, Some("readonly mise_dev_exclude="), false)
+            .command_excluding_dirs(DevShellProgram::Command(&args), [&shim_dir])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+
+        // A cut-short `exclude_dirs` file stops the session with 125.
+        fresh(&fixture);
+        let mut command = launch(&fixture, Some(":"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&args), [&shim_dir])
+            .unwrap();
+        let path = fixture.runtime.join("exclude_dirs");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 2);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(command.status().unwrap().code(), Some(125));
     }
 }
