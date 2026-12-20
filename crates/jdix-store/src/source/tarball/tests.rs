@@ -1112,3 +1112,55 @@ fn last_modified_is_the_newest_entry_and_unpinned_archives_report_their_hash() {
         5
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn file_data_spools_to_tempfile_past_threshold_and_preserves_nar_encoding() {
+    let mut data = FileData::new();
+    let first = b"hello";
+    let second = vec![0xab; (70 << 10) + 3];
+    let r1 = data
+        .read_entry_with_threshold(&mut first.as_slice(), first.len(), 1 << 20, 16)
+        .unwrap();
+    assert!(matches!(data, FileData::Memory(_)));
+    let r2 = data
+        .read_entry_with_threshold(&mut second.as_slice(), second.len(), 1 << 20, 16)
+        .unwrap();
+    assert!(matches!(data, FileData::File { .. }));
+    assert_eq!(r1, 0..first.len());
+    assert_eq!(r2, first.len()..first.len() + second.len());
+
+    // Re-reading an earlier range (as hard links do) and reading a >64 KiB
+    // unaligned range must match in-memory write_string output byte for byte.
+    let mut expected = Limited {
+        bytes: Vec::new(),
+        max: 1 << 20,
+    };
+    let mut actual = Limited {
+        bytes: Vec::new(),
+        max: 1 << 20,
+    };
+    for (range, bytes) in [
+        (r1.clone(), first.as_slice()),
+        (r2, second.as_slice()),
+        (r1, first.as_slice()),
+    ] {
+        write_string(&mut expected, bytes).unwrap();
+        data.write_nar_string(&mut actual, range).unwrap();
+    }
+    assert_eq!(actual.bytes, expected.bytes);
+
+    // Truncated reads fail closed in file-backed mode too.
+    let err = data
+        .read_entry_with_threshold(&mut b"short".as_slice(), 10, 1 << 20, 16)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    // Overflowing the limit fails before spilling.
+    let mut mem = FileData::new();
+    let err = mem
+        .read_entry_with_threshold(&mut [0u8; 32].as_slice(), 32, 20, 16)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(matches!(mem, FileData::Memory(_)));
+}
