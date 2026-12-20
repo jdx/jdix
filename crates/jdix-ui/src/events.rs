@@ -10,7 +10,8 @@
 //! ends within [DELAY] prints nothing at all, so a quick command's output
 //! is exactly what it was without progress. Longer work prints one line
 //! naming the outermost running task and what it is on now, then another
-//! at most every [INTERVAL], only when that line changed.
+//! about the same task at most every [INTERVAL], only when that line
+//! changed.
 //!
 //! A builder's output is shown as it arrives in plain output and with
 //! `--print-build-logs`, as it always was. Otherwise its latest line is the
@@ -101,7 +102,8 @@ pub struct Text {
     /// Running tasks, oldest first.
     order: Vec<TaskId>,
     paused: usize,
-    last: Option<(String, Instant)>,
+    /// The last line printed, the outermost task it was about, and when.
+    last: Option<(String, TaskId, Instant)>,
 }
 
 impl Text {
@@ -162,19 +164,21 @@ impl Text {
         if self.paused > 0 {
             return None;
         }
-        let line = self.line(now)?;
-        if let Some((last, at)) = &self.last
-            && (*last == line || now.duration_since(*at) < INTERVAL)
+        let (line, root) = self.line(now)?;
+        // Other work gets its line at once; the same work at most every
+        // interval.
+        if let Some((last, last_root, at)) = &self.last
+            && (*last == line || (*last_root == root && now.duration_since(*at) < INTERVAL))
         {
             return None;
         }
-        self.last = Some((line.clone(), now));
+        self.last = Some((line.clone(), root, now));
         Some(line)
     }
 
     /// The outermost running task that has run for [DELAY], and the
     /// newest task running inside it.
-    fn line(&self, now: Instant) -> Option<String> {
+    fn line(&self, now: Instant) -> Option<(String, TaskId)> {
         let root_of = |mut id: TaskId| {
             while let Some(parent) = self.tasks[&id]
                 .parent
@@ -205,7 +209,7 @@ impl Text {
             line.push_str(" › ");
             line.push_str(&self.tasks[&leaf].describe());
         }
-        Some(line)
+        Some((line, root))
     }
 }
 
@@ -524,6 +528,32 @@ mod tests {
             "at most one line per interval"
         );
         assert!(text.tick(at(start, 37)).is_some());
+    }
+
+    #[test]
+    fn the_next_long_task_is_not_held_back_by_the_interval() {
+        let start = Instant::now();
+        let mut text = Text::default();
+        let begin = |id, label: &str| Event::Start {
+            id: TaskId(id),
+            parent: None,
+            label: label.into(),
+            unit: Unit::Items,
+            total: None,
+        };
+        text.event(&begin(1, "fetching flake inputs"), start);
+        assert!(text.tick(at(start, 2)).is_some());
+        let done = Event::Finish {
+            id: TaskId(1),
+            outcome: Outcome::Done,
+        };
+        text.event(&done, at(start, 3));
+        text.event(&begin(2, "substituting python3-3.12"), at(start, 3));
+        assert_eq!(text.tick(at(start, 4)), None, "not before its own delay");
+        assert_eq!(
+            text.tick(at(start, 5)).as_deref(),
+            Some("substituting python3-3.12")
+        );
     }
 
     #[test]

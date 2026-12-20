@@ -309,6 +309,17 @@ impl Task {
         }
     }
 
+    /// A handle that reports log lines for this task from anywhere, such
+    /// as a thread reading a child's output.
+    pub fn logger(&self) -> Logger {
+        Logger {
+            inner: self
+                .inner
+                .as_ref()
+                .map(|(sink, state)| (sink.clone(), state.id)),
+        }
+    }
+
     /// End the task successfully.
     pub fn finish(mut self) {
         self.end(Outcome::Done);
@@ -344,6 +355,33 @@ impl Drop for Task {
 impl std::fmt::Debug for Task {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Task").field("id", &self.id()).finish()
+    }
+}
+
+/// Reports [Event::Log] lines for one task. See [Task::logger]. Lines sent
+/// after the task finished are still delivered; hosts may ignore them.
+#[derive(Clone)]
+pub struct Logger {
+    inner: Option<(Arc<dyn Sink>, TaskId)>,
+}
+
+impl Logger {
+    /// Report a line of a child process's output.
+    pub fn log(&self, line: impl Into<String>) {
+        if let Some((sink, id)) = &self.inner {
+            sink.event(&Event::Log {
+                id: *id,
+                line: line.into(),
+            });
+        }
+    }
+}
+
+impl std::fmt::Debug for Logger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Logger")
+            .field("id", &self.inner.as_ref().map(|(_, id)| id))
+            .finish()
     }
 }
 
@@ -584,6 +622,20 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(labels(&events), ["worker"]);
+    }
+
+    #[test]
+    fn a_logger_reports_from_another_thread() {
+        let ((), events) = Recorder::record(|| {
+            let task = Task::start("building");
+            let logger = task.logger();
+            std::thread::spawn(move || logger.log("make: done"))
+                .join()
+                .unwrap();
+            task.finish();
+        });
+        assert!(matches!(&events[1], Event::Log { line, .. } if line == "make: done"));
+        Task::none().logger().log("nobody hears this");
     }
 
     #[test]

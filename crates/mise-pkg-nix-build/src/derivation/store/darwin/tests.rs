@@ -1189,3 +1189,27 @@ fn removes_only_the_store(result: &Result<String, BuildError>) {
     }
     assert!(message.contains("rm -rf "), "{message}");
 }
+
+#[test]
+fn builder_output_is_reported_line_by_line() {
+    use super::report;
+    use mise_pkg_core::progress::{Event, Recorder, Task};
+    use std::io::{self, Write};
+    use std::sync::atomic::AtomicBool;
+    let ((), events) = Recorder::record(|| {
+        let task = Task::start("building hello");
+        let (log, mut writer) = io::pipe().unwrap();
+        writer.write_all(b"one\ntwo\nthree").unwrap();
+        drop(writer);
+        report(log, &AtomicBool::new(false), &task.logger());
+        task.finish();
+    });
+    let lines: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Log { line, .. } => Some(line.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines, ["one", "two", "three"]);
+}
