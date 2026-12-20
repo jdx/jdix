@@ -118,6 +118,18 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         report.typelib_files_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }
+    if is_ghc_iface(bytes) {
+        let Some(first) = paths::next_reference(bytes, 0) else {
+            return Ok(Rewritten::UNCHANGED);
+        };
+        let header_end = check_ghc_iface(bytes)?;
+        if first.start < header_end {
+            return Err(invalid("store reference in GHC interface header"));
+        }
+        let changed = paths.rewrite(&mut bytes[header_end..])?;
+        report.ghc_iface_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
     if paths::next_reference(bytes, 0).is_none() {
         return Ok(Rewritten::UNCHANGED);
     }
@@ -369,6 +381,8 @@ pub(crate) fn count_renamed(
         report.elf_files_changed += 1;
     } else if head.starts_with(TYPELIB_MAGIC) {
         report.typelib_files_changed += 1;
+    } else if is_ghc_iface(head) {
+        report.ghc_iface_files_changed += 1;
     } else if text() {
         report.text_files_changed += 1;
     }
@@ -463,6 +477,60 @@ fn check_typelib(bytes: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+// GHC binary interface files (.hi, .dyn_hi, .p_hi, etc.).
+// Published layout (GHC.Iface.Binary / GHC.Utils.Binary, BSD-3-Clause):
+// 4-byte big-endian magic (0x0001face on 32-bit, 0x01face64 on 64-bit),
+// followed by LEB128-encoded ASCII `hiVersion` (digits) and `way_descr`
+// strings, then relative byte-offset tables and deduplicated payloads with
+// no whole-file checksum or compression stream. Equal-width store-path
+// replacement after the header preserves every offset and length prefix.
+const GHC_IFACE_MAGIC_32: u32 = 0x0001_face;
+const GHC_IFACE_MAGIC_64: u32 = 0x01fa_ce64;
+
+fn is_ghc_iface(bytes: &[u8]) -> bool {
+    matches!(magic(bytes), Some(GHC_IFACE_MAGIC_32 | GHC_IFACE_MAGIC_64))
+}
+
+fn check_ghc_iface(bytes: &[u8]) -> io::Result<usize> {
+    let Some(&ver_len_byte) = bytes.get(4) else {
+        return Err(invalid("truncated GHC interface header"));
+    };
+    let ver_len = usize::from(ver_len_byte);
+    if !(3..=20).contains(&ver_len) {
+        return Err(unsupported("unsupported GHC interface version header"));
+    }
+    let ver_end = 5 + ver_len;
+    let Some(ver) = bytes.get(5..ver_end) else {
+        return Err(invalid("truncated GHC interface version"));
+    };
+    if !ver.iter().all(u8::is_ascii_digit) {
+        return Err(invalid("invalid GHC interface version"));
+    }
+    let Some(&way_len_byte) = bytes.get(ver_end) else {
+        return Err(invalid("truncated GHC interface way descriptor"));
+    };
+    let way_len = usize::from(way_len_byte);
+    if way_len > 63 {
+        return Err(unsupported(
+            "unsupported GHC interface way descriptor length",
+        ));
+    }
+    let way_end = ver_end + 1 + way_len;
+    let Some(way) = bytes.get(ver_end + 1..way_end) else {
+        return Err(invalid("truncated GHC interface way descriptor"));
+    };
+    if !way
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(invalid("invalid GHC interface way descriptor"));
+    }
+    if way_end >= bytes.len() {
+        return Err(invalid("truncated GHC interface body"));
+    }
+    Ok(way_end)
 }
 
 // Validate the program headers used by the loader even in stripped ELFs
