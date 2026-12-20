@@ -1,7 +1,9 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
-use crate::derivation::{Download, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash};
+use crate::derivation::{
+    Download, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash, validate_store_build_json,
+};
 use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use execute::Realization;
@@ -525,8 +527,15 @@ impl ClosurePlan {
             }
             let mut added_wanted = false;
             for (out_path, mut siblings) in by_out {
-                // A fallback recipe only if no other sibling works.
-                siblings.sort_by_key(|drv| matches!(&fixed[drv], Ok(d) if d.fallback()));
+                // A fallback recipe only if no other sibling works, and prefer
+                // direct fetchers over cargo-vendor-staging siblings that need
+                // an extra `src` input.
+                siblings.sort_by_key(|drv| {
+                    (
+                        matches!(&fixed[drv], Ok(d) if d.fallback()),
+                        matches!(&fixed[drv], Ok(d) if d.cargo_vendor_src().is_some()),
+                    )
+                });
                 let mut reason = None;
                 let mut chosen = false;
                 for drv in siblings {
@@ -631,7 +640,12 @@ impl ClosurePlan {
                         let src_usable = fixed_nars.0.contains_key(src_out_path)
                             || cache.probe(src_out_path)?
                             || derivations.is_fixed(full_src_drv)
-                            || derivations.check_buildable(full_src_drv).is_ok();
+                            || (derivations.check_buildable(full_src_drv).is_ok()
+                                && serde_json::to_string(&closure.derivations[full_src_drv].json)
+                                    .ok()
+                                    .is_some_and(|json| {
+                                        validate_store_build_json(base(full_src_drv), &json).is_ok()
+                                    }));
                         if !src_usable {
                             reason.get_or_insert_with(|| {
                                 format!(

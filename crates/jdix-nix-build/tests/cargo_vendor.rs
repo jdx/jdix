@@ -728,7 +728,8 @@ fn closure_plan_skips_unused_cargo_vendor_sibling_src() {
     let unbuildable_src_drv = "99999999999999999999999999999999-unbuildable-src.drv";
     let full_unbuildable_src_drv = format!("{STORE}{unbuildable_src_drv}");
     let unbuildable_src_out = format!("{STORE}99999999999999999999999999999999-unbuildable-src");
-    // Unstructured derivation with `allowedReferences` fails `check_buildable`.
+    // Passes `check_buildable` (input-addressed, no dynamic outputs) but fails
+    // `BuildGraph` / `validate_store_build` (`requiredSystemFeatures`).
     let unbuildable_src_json = json!({
         "version": 4,
         "name": "unbuildable-src",
@@ -737,7 +738,7 @@ fn closure_plan_skips_unused_cargo_vendor_sibling_src() {
         "args": ["-c", "mkdir $out"],
         "env": {
             "out": unbuildable_src_out,
-            "allowedReferences": "",
+            "requiredSystemFeatures": "kvm",
         },
         "inputs": { "srcs": [], "drvs": {} },
         "outputs": { "out": { "path": unbuildable_src_out } },
@@ -882,8 +883,139 @@ fn closure_plan_skips_unused_cargo_vendor_sibling_src() {
         };
         assert!(
             !err.to_string().contains("unbuildable-src")
-                && !err.to_string().contains("allowedReferences"),
+                && !err.to_string().contains("requiredSystemFeatures"),
             "unused cargo-vendor sibling forced planning of its unbuildable src: {err}"
         );
     }
+
+    // Two cargo-vendor-staging siblings: the first has a `src` derivation that
+    // passes `check_buildable` but fails `validate_store_build`
+    // (`requiredSystemFeatures`), while the second has a valid fixed `src`.
+    let tmp = temp_dir();
+    let builds = private_dir(&tmp, "builds");
+    let store = private_dir(&tmp, "store");
+
+    let (crate_out_path, crate_sri, _) = fixed_nar_out(
+        "wasm-bindgen-cli-0.2.100.tar.gz",
+        &[("Cargo.lock", cargo_lock.as_bytes())],
+    );
+    let crate_drv_json = json!({
+        "version": 4,
+        "name": "wasm-bindgen-cli-0.2.100.tar.gz",
+        "system": "x86_64-linux",
+        "builder": BASH,
+        "args": ["-e", format!("{STORE}{DEFAULT_BUILDER}")],
+        "env": { "out": crate_out_path },
+        "inputs": { "srcs": [DEFAULT_BUILDER], "drvs": {} },
+        "outputs": { "out": { "method": "nar", "hash": crate_sri } },
+        "structuredAttrs": {
+            "urls": ["https://static.crates.io/crates/wasm-bindgen-cli/0.2.100/download"],
+            "downloadToTemp": true,
+            "postFetch": FETCHZIP_POST_FETCH,
+            "outputHashMode": "recursive",
+        },
+    });
+    let bad_sibling = "00000000000000000000000000000000-bad-cargo-sibling.drv";
+    let good_sibling = "11111111111111111111111111111111-good-cargo-sibling.drv";
+    let full_bad = format!("{STORE}{bad_sibling}");
+    let full_good = format!("{STORE}{good_sibling}");
+    let full_crate = format!("{STORE}{CRATE_DRV}");
+    let bad_json = staging_drv_json(
+        &out_path,
+        &sri,
+        &unbuildable_src_out,
+        vec![DEFAULT_BUILDER],
+        json!({ unbuildable_src_drv: { "outputs": ["out"], "dynamicOutputs": {} } }),
+        &[],
+    );
+    let good_json = staging_drv_json(
+        &out_path,
+        &sri,
+        &crate_out_path,
+        vec![DEFAULT_BUILDER],
+        json!({ CRATE_DRV: { "outputs": ["out"], "dynamicOutputs": {} } }),
+        &[],
+    );
+    let root_json = json!({
+        "version": 4,
+        "name": "root",
+        "system": "x86_64-linux",
+        "builder": BASH,
+        "args": ["-c", "mkdir $out"],
+        "env": { "out": root_out, "shell": sh_path, "a": out_path },
+        "inputs": {
+            "srcs": [],
+            "drvs": {
+                bad_sibling: { "outputs": ["out"], "dynamicOutputs": {} },
+                good_sibling: { "outputs": ["out"], "dynamicOutputs": {} },
+            },
+        },
+        "outputs": { "out": { "path": root_out } },
+    });
+    let closure = FlakeClosure {
+        attribute: "packages.x86_64-linux.default".into(),
+        drv_path: full_root_drv.clone(),
+        output_name: Some("out".into()),
+        sources: BTreeSet::from([format!("{STORE}{DEFAULT_BUILDER}")]),
+        generated_sources: BTreeMap::new(),
+        generated_text_references: BTreeMap::new(),
+        source_derivations: BTreeMap::new(),
+        imported_outputs: BTreeMap::new(),
+        derivations: BTreeMap::from([
+            (
+                full_unbuildable_src_drv,
+                ClosureDerivation {
+                    outputs: BTreeMap::from([("out".into(), unbuildable_src_out)]),
+                    json: unbuildable_src_json,
+                },
+            ),
+            (
+                full_crate,
+                ClosureDerivation {
+                    outputs: BTreeMap::from([("out".into(), crate_out_path)]),
+                    json: crate_drv_json,
+                },
+            ),
+            (
+                full_bad,
+                ClosureDerivation {
+                    outputs: BTreeMap::from([("out".into(), out_path.clone())]),
+                    json: bad_json,
+                },
+            ),
+            (
+                full_good,
+                ClosureDerivation {
+                    outputs: BTreeMap::from([("out".into(), out_path)]),
+                    json: good_json,
+                },
+            ),
+            (
+                full_root_drv,
+                ClosureDerivation {
+                    outputs: BTreeMap::from([("out".into(), root_out)]),
+                    json: root_json,
+                },
+            ),
+        ]),
+    };
+    let client = Client::default();
+    let err = match ClosurePlan::new(
+        &closure,
+        None,
+        &client,
+        BuildDirs::new(&store, &builds),
+        ClosureOptions::new(),
+        |_key| -> io::Result<Cursor<Vec<u8>>> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "cache miss"))
+        },
+    ) {
+        Ok(_) => panic!("expected missing sandbox shell error, not Ok"),
+        Err(err) => err,
+    };
+    assert!(
+        !err.to_string().contains("unbuildable-src")
+            && !err.to_string().contains("requiredSystemFeatures"),
+        "cargo-vendor sibling with invalid build src was chosen over valid sibling: {err}"
+    );
 }
