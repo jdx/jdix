@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/jdx/jdix/compare/mise-pkg-relocate-v0.0.3...mise-pkg-relocate-v0.0.4) - 2026-12-20
+
+### Added
+
+- show progress for fetches, substitution, builds, evaluation and store work ([#571](https://github.com/jdx/jdix/pull/571))
+- *(nix-build)* capture a Linux dev shell over host-visible relocated inputs ([#482](https://github.com/jdx/jdix/pull/482))
+- *(relocate)* rewrite store paths in zsh wordcode ([#433](https://github.com/jdx/jdix/pull/433))
+- *(nix-build)* reuse relocated dev shell inputs on macOS ([#432](https://github.com/jdx/jdix/pull/432))
+- *(relocate)* verify relocated prefixes on macOS ([#429](https://github.com/jdx/jdix/pull/429))
+- *(store)* hard-link unchanged files from opted-in stores into prefixes ([#421](https://github.com/jdx/jdix/pull/421))
+- *(relocate)* clone unchanged files from the store where the filesystem allows ([#418](https://github.com/jdx/jdix/pull/418))
+
+### Fixed
+
+- *(relocate)* name a symlink that leaves the Nix store ([#570](https://github.com/jdx/jdix/pull/570))
+- *(nix-build)* follow up review findings on #482 and #484 ([#549](https://github.com/jdx/jdix/pull/549))
+- *(relocate)* gate fuzzing-only helpers behind cfg ([#514](https://github.com/jdx/jdix/pull/514))
+- *(relocate)* compare every byte before a host label stops reuse ([#459](https://github.com/jdx/jdix/pull/459))
+- *(relocate)* restore the canonical /private spelling of store objects ([#462](https://github.com/jdx/jdix/pull/462))
+- *(relocate)* check archive checksums after every rewrite ([#439](https://github.com/jdx/jdix/pull/439))
+- *(relocate)* flush the device cache for copies without files ([#437](https://github.com/jdx/jdix/pull/437))
+- *(relocate,nix-build)* follow-ups to macOS reuse and signing ([#435](https://github.com/jdx/jdix/pull/435))
+- *(relocate,store,nix-build)* bound descriptors in deep tree walks ([#436](https://github.com/jdx/jdix/pull/436))
+- *(relocate)* sync macOS images again after signing them ([#434](https://github.com/jdx/jdix/pull/434))
+- *(relocate)* sign macOS bundle executables without sealing the bundle ([#424](https://github.com/jdx/jdix/pull/424))
+- *(nix-build)* treat store paths with long names as text, like Nix ([#420](https://github.com/jdx/jdix/pull/420))
+- *(relocate)* map suffixed store references and links into sibling objects ([#403](https://github.com/jdx/jdix/pull/403))
+
+### Other
+
+- *(relocate)* check a prefix fingerprint by its recorded paths ([#497](https://github.com/jdx/jdix/pull/497))
+- *(ci)* optimize dev crypto/decompression deps, slow tests, and Buildkite caching ([#518](https://github.com/jdx/jdix/pull/518))
+- *(store)* reuse an unchanged verbatim object by its fingerprint ([#491](https://github.com/jdx/jdix/pull/491))
+- *(relocate)* reuse a sealed prefix by its fingerprint ([#488](https://github.com/jdx/jdix/pull/488))
+- *(relocate)* compare existing files on several threads ([#487](https://github.com/jdx/jdix/pull/487))
+- *(relocate)* sign ad hoc Mach-O images in place on macOS ([#466](https://github.com/jdx/jdix/pull/466))
+- *(relocate)* clone unchanged store directories whole on macOS ([#458](https://github.com/jdx/jdix/pull/458))
+- *(relocate)* sync a restored tree once on Linux ([#455](https://github.com/jdx/jdix/pull/455))
+- *(relocate)* sync each relocated copy once on Linux ([#446](https://github.com/jdx/jdix/pull/446))
+- *(store,relocate)* flush the macOS device cache once per tree ([#423](https://github.com/jdx/jdix/pull/423))
+
 ## [0.0.3](https://github.com/jdx/mise-pkg/compare/mise-pkg-relocate-v0.0.2...mise-pkg-relocate-v0.0.3) - 2026-12-19
 
 ### Added
