@@ -574,6 +574,59 @@ fn an_input_already_in_the_store_stays() {
 }
 
 #[test]
+fn an_input_used_in_place_survives_reclaim_while_the_build_runs() {
+    let fixture = Fixture::new();
+    let registry = mise_pkg_store::gc::Registry::initialize(&fixture.store).unwrap();
+    let input = private_input(&fixture);
+    crate::closure::publish_in_system_store(vec![input.clone()], &fixture.open().unwrap()).unwrap();
+    let client = mise_pkg_store::Client::default();
+    let reclaim = |now| registry.reclaim(&client, now, 10, 10, || Ok(vec![]));
+    // Unrooted, its grace period starts.
+    assert_eq!(reclaim(1).unwrap().objects, 0);
+    // The builder waits, before it writes anything, while GC runs long
+    // past the grace period.
+    let signals = tempfile::tempdir().unwrap();
+    let mut plan = fixture.plan(
+        r#"touch "$signals/started"; while [ ! -e "$signals/go" ]; do sleep 0.05; done
+           mkdir -p "$out" && "$input/bin/tool" > "$out/ran""#,
+    );
+    plan.env.insert(
+        "input".into(),
+        fixture.store.join(INPUT).display().to_string(),
+    );
+    plan.env
+        .insert("signals".into(), signals.path().display().to_string());
+    plan.closure.insert(input.store_path.clone(), input.clone());
+    let during = std::thread::scope(|scope| {
+        let gc = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !signals.path().join("started").exists() {
+                assert!(Instant::now() < deadline, "the builder never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let reclaimed = reclaim(100).map(|reclaimed| reclaimed.objects);
+            fs::write(signals.path().join("go"), "").unwrap();
+            reclaimed
+        });
+        let built = plan.execute_unsandboxed_in(&|| fixture.open());
+        (built, gc.join().unwrap())
+    });
+    let (built, reclaimed) = during;
+    assert_eq!(reclaimed.unwrap(), 0);
+    let built = built.unwrap();
+    assert_eq!(
+        fs::read_to_string(built.outputs["out"].object.path.join("ran")).unwrap(),
+        "from-input\n"
+    );
+    // Once the build is done, nothing keeps it: its grace period starts
+    // again, and it goes once that has passed.
+    assert_eq!(reclaim(200).unwrap().objects, 0);
+    assert!(fixture.store.join(INPUT).exists());
+    assert_eq!(reclaim(211).unwrap().objects, 1);
+    assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
+}
+
+#[test]
 fn a_process_that_only_opens_a_claim_is_left_alone() {
     let setsid = Path::new("/usr/bin/setsid");
     if !setsid.exists() {
