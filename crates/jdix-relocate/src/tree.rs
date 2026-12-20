@@ -1535,16 +1535,25 @@ fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-struct HashWriter<'a>(&'a mut Sha256);
+const HASH_BUF_LEN: usize = 64 * 1024;
 
-impl io::Write for HashWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+// Hash a file with a larger fixed buffer than `io::copy`'s 8 KiB default to
+// cut read syscalls and SHA-256 update calls on multi-MiB files. Marked
+// `inline(never)` so recursive `digest_within` frames stay small.
+#[inline(never)]
+fn hash_file(mut reader: impl Read, hash: &mut Sha256) -> io::Result<u64> {
+    let mut buf = [0u8; HASH_BUF_LEN];
+    let mut total = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                hash.update(&buf[..n]);
+                total += n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -1698,9 +1707,9 @@ pub(crate) fn digest_within(path: &Path, depth: usize, limit: u64) -> io::Result
     } else if meta.is_symlink() {
         Ok(link_digest(&fs::read_link(path)?))
     } else if meta.is_file() {
-        let (mut file, size) = open_file(path, limit)?;
+        let (file, size) = open_file(path, limit)?;
         let mut hash = file_digest(meta.mode() & 0o111 != 0);
-        if io::copy(&mut file, &mut HashWriter(&mut hash))? != size {
+        if hash_file(file, &mut hash)? != size {
             return Err(invalid("file size changed during verification"));
         }
         Ok(hash.finalize().into())
