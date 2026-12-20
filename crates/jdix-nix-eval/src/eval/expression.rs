@@ -59,20 +59,18 @@ impl<'a> Eval<'a> {
                 }
                 Expr::Path(path) => Ok(Head::Path(path.clone())),
                 #[cfg(feature = "verified-sources")]
-                Expr::InterpolatedPath(parts) if self.archive_mode() => {
+                Expr::InterpolatedPath(parts) if self.path_mode() => {
                     self.interpolated_path(parts, env, depth + 1)
                 }
                 // The same inert path as repeated dirOf above a verified input.
                 // It has no tree identity and cannot grant filesystem access.
                 #[cfg(feature = "verified-sources")]
-                Expr::FilesystemRoot if self.archive_mode() => {
-                    Ok(Head::LexicalPath("/".into(), None))
-                }
+                Expr::FilesystemRoot if self.path_mode() => Ok(Head::LexicalPath("/".into(), None)),
                 // Nix reads an absolute literal only when a builtin or an
                 // interpolation uses it, which pure evaluation forbids
                 // outside the store. Text and path arithmetic remain.
                 #[cfg(feature = "verified-sources")]
-                Expr::AbsolutePath(path) if self.archive_mode() => {
+                Expr::AbsolutePath(path) if self.path_mode() => {
                     Ok(Head::LexicalPath(path.clone(), None))
                 }
                 #[cfg(feature = "verified-sources")]
@@ -176,7 +174,7 @@ impl<'a> Eval<'a> {
                                 return Err(Error::Unsupported("flake self interpolation"));
                             }
                             #[cfg(feature = "verified-sources")]
-                            value @ (Head::Set(_) | Head::Path(_)) if self.archive_mode() => {
+                            value @ (Head::Set(_) | Head::Path(_)) if self.path_mode() => {
                                 self.stringify(
                                     value,
                                     &mut output,

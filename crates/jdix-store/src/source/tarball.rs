@@ -11,8 +11,8 @@ use std::collections::btree_map::Entry as Slot;
 use std::io::{self, Read};
 use std::ops::Range;
 
-/// Per-archive budgets. Both are capped at the store's own limits: 256 MiB
-/// of NAR bytes and 100,000 entries.
+/// Per-archive budgets. Both are capped at the store's own limits: 512 MiB
+/// of NAR bytes and 400,000 entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TarballLimits {
     /// Maximum size of the resulting uncompressed NAR.
@@ -22,11 +22,11 @@ pub struct TarballLimits {
 }
 
 impl Default for TarballLimits {
-    /// The single-source limits of [super::VerifiedSource::verify]: 64 MiB and
-    /// 100,000 entries.
+    /// The large-source limits of [super::LargeSource]: 512 MiB and
+    /// 400,000 entries.
     fn default() -> Self {
         Self {
-            nar_bytes: super::MAX_NAR,
+            nar_bytes: super::LargeSource::MAX_NAR,
             entries: nar::MAX_NODES,
         }
     }

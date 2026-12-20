@@ -2,7 +2,7 @@ use super::{
     BuildDirs, CachedOutput, ClosureOptions, ClosurePlan, FetchedOutput, FixedOutputNars, Goal,
     LocalBuild, LocalInputs, PlanOptions,
 };
-use super::{Cache, Derivations, STORE, Transport, base, object_name, store_dir};
+use super::{Cache, CacheTransport, Derivations, STORE, Transport, base, object_name, store_dir};
 use crate::{BuildCache, BuildError, LocalFlake, LocalObject};
 use BuildError::{Invalid, Unsupported};
 use jdix_nix_eval::verified::FlakeClosure;
@@ -71,6 +71,8 @@ impl ClosurePlan {
                 git: None,
                 fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
                 public_go_proxy: options.public_go_proxy,
+                sandboxed: !options.without_sandbox,
+                cores: None,
             },
             fetch,
         )
@@ -85,6 +87,24 @@ impl ClosurePlan {
         cache: &mut BuildCache,
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<DevShellInputs, BuildError> {
+        self.execute_dev_shell_with_fetcher(cache, super::execute::get_upstream(upstream))
+    }
+
+    /// Like [Self::execute_dev_shell_trusted] with a [crate::Request]
+    /// transport as for [crate::Fetcher::with_requests].
+    pub fn execute_dev_shell_trusted_with_requests<R: Read>(
+        &self,
+        cache: &mut BuildCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<DevShellInputs, BuildError> {
+        self.execute_dev_shell_with_fetcher(cache, super::execute::send_upstream(send))
+    }
+
+    fn execute_dev_shell_with_fetcher(
+        &self,
+        cache: &mut BuildCache,
+        upstream: impl super::execute::IntoFetcher,
+    ) -> Result<DevShellInputs, BuildError> {
         if self.shell_inputs.is_none() {
             return Err(Invalid("expected a development shell plan".into()));
         }
@@ -95,7 +115,7 @@ impl ClosurePlan {
                 "a development shell plan must build in the sandbox".into(),
             ));
         }
-        let result = self.realize(cache, upstream)?;
+        let result = self.realize_with_fetcher(cache, upstream)?;
         Ok(DevShellInputs {
             objects: result.closure,
             cached: result.cached,
@@ -122,9 +142,10 @@ impl LocalFlake {
         if let Some(trees) = options.shallow_git {
             trees.verify_selection(self, closure, false)?;
         }
+        let fetched = options.plan_sources(self, closure)?;
         let mut sources = self.plan_sources(closure)?;
-        for (path, nar) in options.plan_sources(closure)? {
-            sources.entry(path).or_insert(nar);
+        for (path, nar) in &fetched {
+            sources.entry(path.clone()).or_insert(nar.as_ref());
         }
         ClosurePlan::for_goal(
             closure,
@@ -136,6 +157,8 @@ impl LocalFlake {
                 git: options.shallow_git,
                 fixed_nars: &FixedOutputNars::default(),
                 public_go_proxy: options.public_go_proxy,
+                sandboxed: true,
+                cores: options.cores,
             },
             fetch,
         )
@@ -179,10 +202,21 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
     store: &'a Path,
     sources: &BTreeMap<String, &[u8]>,
     fetch: F,
-) -> Result<Cache<'a, F>, BuildError> {
+) -> Result<Cache<'a, Transport<F>>, BuildError> {
+    stage_with_transport(closure, client, store, sources, Transport::new(fetch))
+}
+
+pub(super) fn stage_with_transport<'a, T: CacheTransport>(
+    closure: &FlakeClosure,
+    client: &'a Client,
+    store: &'a Path,
+    sources: &BTreeMap<String, &[u8]>,
+    transport: T,
+) -> Result<Cache<'a, T>, BuildError> {
     store_dir(store)?;
     let root = closure.drv_path.as_str();
     let graph = Derivations::new(closure)?;
+    super::validate_source_derivations(closure, &graph.edges)?;
     let edges = &graph.edges[root];
     if let Some(input) = &edges.dynamic {
         return Err(Unsupported(format!(
@@ -191,16 +225,28 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
     }
     let shell = graph.shell(root)?;
     for path in sources.keys() {
-        if !closure.sources.contains(path) {
+        if !closure.sources.contains(path)
+            || closure.derivations.contains_key(path)
+            || closure.source_derivations.contains_key(path)
+        {
             return Err(Invalid(format!("undeclared local source {path}")));
         }
     }
+    let super::SourceDerivations {
+        drvs: needed_drvs,
+        extra_sources,
+    } = super::collect_source_derivations(
+        closure,
+        &graph.edges,
+        edges.srcs.iter().map(String::as_str),
+    )?;
+    super::validate_imported_outputs(&closure.imported_outputs)?;
 
     let mut cache = Cache {
         imported_outputs: closure.imported_outputs.clone(),
         client,
         store,
-        transport: Transport::new(fetch),
+        transport,
         objects: BTreeMap::new(),
         verified: Default::default(),
     };
@@ -222,10 +268,22 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
         if !closure.sources.contains(&path) {
             return Err(Invalid(format!("undeclared shell source {path}")));
         }
+        if closure.derivations.contains_key(&path) {
+            continue;
+        }
         if sources.contains_key(&path) {
             local.insert(path);
         } else {
             roots.insert(path.clone(), format!("source {path} of {root}"));
+        }
+    }
+    for (owner, src_path) in extra_sources {
+        if sources.contains_key(&src_path) {
+            local.insert(src_path);
+        } else {
+            roots
+                .entry(src_path.clone())
+                .or_insert_with(|| format!("source {src_path} of {owner}"));
         }
     }
     let shell_object = format!("{STORE}{}", object_name(&shell)?);
@@ -245,6 +303,7 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
         }
         error
     })?;
-    cache.install_sources(local, sources)?;
+    let mut local_sources = cache.install_sources(local, sources)?;
+    cache.install_source_derivations(&needed_drvs, closure, &graph.edges, &mut local_sources)?;
     Ok(cache)
 }

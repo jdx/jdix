@@ -63,6 +63,9 @@ pub enum Printed {
     Repeated(usize),
     /// A value [Output::Raw] did not force, printed as `«thunk»`.
     Thunk,
+    /// A value inside a set or list that failed to evaluate in
+    /// [Output::Display] mode, printed as `«error: <message>»`.
+    Error(String),
 }
 
 /// A value that `nix eval --json` or `--raw` cannot output. The message is
@@ -122,6 +125,7 @@ impl fmt::Display for Printed {
             Self::PrimOp => f.write_str("«primop»"),
             Self::Repeated(_) => f.write_str("«repeated»"),
             Self::Thunk => f.write_str("«thunk»"),
+            Self::Error(message) => write!(f, "«error: {message}»"),
         }
     }
 }
@@ -171,6 +175,7 @@ impl Printed {
                 "printing a path as raw output would copy it to the store, which is unsupported"
                     .into(),
             )),
+            Self::Error(message) => Err(RenderError(message.clone())),
             other => Err(RenderError(format!(
                 "cannot coerce {} to a string: {other}",
                 other.type_name()
@@ -192,6 +197,7 @@ impl Printed {
             Self::Lambda { .. } => "a function",
             Self::PrimOp => "a built-in function",
             Self::Thunk => "a thunk",
+            Self::Error(_) => "an error",
         }
     }
 
@@ -260,6 +266,7 @@ impl Printed {
                 return Err(RenderError("cannot convert a function to JSON".into()));
             }
             Self::Thunk => return Err(RenderError("cannot convert a thunk to JSON".into())),
+            Self::Error(message) => return Err(RenderError(message.clone())),
             Self::Repeated(index) => {
                 return Self::target(*index, containers, open)?.json(containers, open, out);
             }
@@ -378,50 +385,15 @@ fn trim_fraction(text: &str) -> &str {
     }
 }
 
-/// The shortest decimal that reads back as `n`, in the layout of the JSON
-/// library Nix uses: fixed notation with at least one fractional digit for
-/// decimal exponents from -4 to 15, and otherwise `d.ddde±XX`.
+/// The Grisu2 decimal digits and layout of the JSON library Nix uses: fixed
+/// notation with at least one fractional digit for decimal exponents from -4
+/// to 15, and otherwise `d.ddde±XX`.
 fn json_float(n: f64) -> String {
     if !n.is_finite() {
         return "null".into();
     }
-    if n == 0.0 {
-        return if n.is_sign_negative() { "-0.0" } else { "0.0" }.into();
-    }
-    // Rust prints the shortest round-trip digits as d.ddde<exponent>.
-    let scientific = format!("{:e}", n.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let len = digits.len() as i32;
-    // The decimal point follows this many digits.
-    let point = exponent + 1;
     let mut out = String::new();
-    if n < 0.0 {
-        out.push('-');
-    }
-    if len <= point && point <= 15 {
-        out.push_str(&digits);
-        out.extend(std::iter::repeat_n('0', (point - len) as usize));
-        out.push_str(".0");
-    } else if 0 < point && point <= 15 {
-        out.push_str(&digits[..point as usize]);
-        out.push('.');
-        out.push_str(&digits[point as usize..]);
-    } else if -4 < point && point <= 0 {
-        out.push_str("0.");
-        out.extend(std::iter::repeat_n('0', (-point) as usize));
-        out.push_str(&digits);
-    } else {
-        out.push_str(&digits[..1]);
-        if len > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        let shown = point - 1;
-        let sign = if shown < 0 { '-' } else { '+' };
-        out.push_str(&format!("e{sign}{:02}", shown.unsigned_abs()));
-    }
+    crate::eval::json::to_chars::write_float(&mut out, n);
     out
 }
 
@@ -466,6 +438,7 @@ mod tests {
             (0.0001, "0.0001", "0.0001"),
             (1.0e15, "1e+15", "1e+15"),
             (1.0e14, "1e+14", "100000000000000.0"),
+            (-0.077563, "-0.077563", "-0.07756299999999999"),
             (-0.0, "-0", "-0.0"),
         ] {
             assert_eq!(general_float(n), general, "{n}");

@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 mod develop;
 mod execute;
@@ -52,6 +53,8 @@ fn local_object(entry: jdix_store::Installed) -> LocalObject {
 const STORE: &str = "/nix/store/";
 /// The client rejects larger narinfos. Read one byte more so it can.
 const MAX_NARINFO: u64 = 64 * 1024 + 1;
+const MAX_SOURCE_DRVS: usize = 4096;
+const MAX_SOURCE_DRV_BYTES: usize = 64 << 20;
 
 /// Decides, for every derivation output a flake package needs, whether to
 /// install it from a binary cache, fetch it or build it locally, as Nix's
@@ -104,6 +107,8 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) git: Option<&'a crate::ShallowGitSources<'a>>,
     pub(crate) fixed_nars: &'a FixedOutputNars<'a>,
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
+    pub(crate) sandboxed: bool,
+    pub(crate) cores: Option<u32>,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -280,6 +285,8 @@ impl ClosurePlan {
                 git: None,
                 fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
                 public_go_proxy: options.public_go_proxy,
+                sandboxed: !options.without_sandbox,
+                cores: None,
             },
             fetch,
         )
@@ -293,19 +300,46 @@ impl ClosurePlan {
         inputs: LocalInputs<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
+        Self::for_goal_with_transport(
+            closure,
+            goal,
+            client,
+            directories,
+            inputs,
+            Transport::new(fetch),
+        )
+    }
+
+    pub(super) fn for_goal_with_transport(
+        closure: &FlakeClosure,
+        goal: Goal<'_>,
+        client: &Client,
+        directories: (&Path, &Path),
+        inputs: LocalInputs<'_>,
+        transport: impl CacheTransport,
+    ) -> Result<Self, BuildError> {
         let LocalInputs {
             mut sources,
             git,
             fixed_nars,
             public_go_proxy,
+            sandboxed,
+            cores,
         } = inputs;
         for path in sources.keys() {
-            if !closure.sources.contains(path) {
+            if !closure.sources.contains(path)
+                || closure.derivations.contains_key(path)
+                || closure.source_derivations.contains_key(path)
+            {
                 return Err(Invalid(format!("undeclared local source {path}")));
             }
         }
+        validate_imported_outputs(&closure.imported_outputs)?;
         let (store, builds) = directories;
         let system = store_dir(store)?;
+        if !sandboxed {
+            check_unsandboxed(system, matches!(goal, Goal::DevShell))?;
+        }
         private_dir(builds)?;
         let output = match goal {
             Goal::Package(output) => {
@@ -326,6 +360,7 @@ impl ClosurePlan {
         };
         let root = closure.drv_path.as_str();
         let derivations = Derivations::new(closure)?;
+        validate_source_derivations(closure, &derivations.edges)?;
         for path in fixed_nars.0.keys() {
             if !derivations.order.iter().any(|drv| {
                 derivations.is_fixed(drv)
@@ -338,7 +373,7 @@ impl ClosurePlan {
             imported_outputs: closure.imported_outputs.clone(),
             client,
             store,
-            transport: Transport::new(fetch),
+            transport,
             objects: BTreeMap::new(),
             verified: VerifiedObjects::default(),
         };
@@ -363,6 +398,7 @@ impl ClosurePlan {
             }
         };
         let mut cached = Vec::new();
+        let mut found_paths: Vec<&str> = Vec::new();
         let mut local: Vec<&str> = Vec::new();
         // Uncached fixed outputs, with the mirrors list each one reads, or
         // why its fetcher is unsupported. A sibling with the same output may
@@ -389,7 +425,7 @@ impl ClosurePlan {
                 derivations.check_buildable(drv)?;
             }
             for (name, path) in found {
-                cache.install(path)?;
+                found_paths.push(path);
                 cached.push(CachedOutput {
                     drv: drv.to_owned(),
                     output: name.to_owned(),
@@ -458,6 +494,7 @@ impl ClosurePlan {
             }
             local.push(drv);
         }
+        cache.install_many_or_each(&found_paths)?;
 
         let store_path = match output {
             Some(output) => derivations.output(root, output)?.to_owned(),
@@ -471,28 +508,44 @@ impl ClosurePlan {
                 }
             }
         }
+        let shell_srcs: &[String] = match output {
+            Some(_) => &[],
+            None => &derivations.edges[root].srcs,
+        };
+        let SourceDerivations {
+            drvs: needed_drvs,
+            extra_sources,
+        } = collect_source_derivations(
+            closure,
+            &derivations.edges,
+            local
+                .iter()
+                .filter(|&&drv| !fixed.contains_key(drv))
+                .flat_map(|&drv| &derivations.edges[drv].srcs)
+                .chain(shell_srcs)
+                .map(String::as_str),
+        )?;
         // Only uncached, non-fixed builds and development shells stage their
         // source edges. Count a shared Git path once, even if several builders
         // or the shell need it.
         if let Some(trees) = git {
-            let shell_srcs = output
-                .is_none()
-                .then_some(&derivations.edges[root].srcs)
-                .into_iter()
-                .flatten();
             let paths: BTreeSet<String> = local
                 .iter()
                 .filter(|&&drv| !fixed.contains_key(drv))
                 .flat_map(|&drv| &derivations.edges[drv].srcs)
                 .chain(shell_srcs)
                 .map(|src| format!("{STORE}{src}"))
-                .filter(|path| !supplied.contains_key(path.as_str()))
+                .chain(extra_sources.iter().map(|(_, path)| path.clone()))
+                .filter(|path| {
+                    !supplied.contains_key(path.as_str()) && !closure.derivations.contains_key(path)
+                })
                 .collect();
             if !paths.is_empty() {
                 trees.add_copies(sources.to_mut(), &paths)?;
             }
         }
         let mut required_sources = BTreeSet::new();
+        let mut cached_sources = Vec::new();
         // A development shell also mounts its own sources and runs stdenv's
         // shell, even when nothing is built.
         let shell_inputs = match output {
@@ -507,7 +560,15 @@ impl ClosurePlan {
                 }
                 for src in &edges.srcs {
                     let path = format!("{STORE}{src}");
-                    cache.source(&path, root, &sources, &mut required_sources)?;
+                    if !closure.derivations.contains_key(&path) {
+                        cache.source(
+                            &path,
+                            root,
+                            &sources,
+                            &mut required_sources,
+                            &mut cached_sources,
+                        )?;
+                    }
                     paths.insert(path);
                 }
                 let shell = derivations.shell(root)?;
@@ -516,13 +577,34 @@ impl ClosurePlan {
             }
         };
         let Some(&first) = local.first() else {
+            for (owner, src_path) in &extra_sources {
+                if !supplied.contains_key(src_path.as_str()) {
+                    cache.source(
+                        src_path,
+                        owner,
+                        &sources,
+                        &mut required_sources,
+                        &mut cached_sources,
+                    )?;
+                }
+            }
             let shell = match output {
                 Some(_) => None,
                 None => Some(derivations.shell(root)?),
             };
-            let mut local_sources =
-                cache.finish_inputs(shell.as_deref(), required_sources, &sources)?;
+            let mut local_sources = cache.finish_inputs(
+                shell.as_deref(),
+                cached_sources,
+                required_sources,
+                &sources,
+            )?;
             cache.install_fixed_nars(supplied, &mut local_sources)?;
+            cache.install_source_derivations(
+                &needed_drvs,
+                closure,
+                &derivations.edges,
+                &mut local_sources,
+            )?;
             return Ok(Self {
                 output: output.unwrap_or_default().to_owned(),
                 store_path,
@@ -535,7 +617,7 @@ impl ClosurePlan {
                 public_go_proxy: None,
                 shell_inputs,
                 system,
-                sandboxed: true,
+                sandboxed,
             });
         };
         debug_assert!(output.is_none() || first == root);
@@ -669,8 +751,15 @@ impl ClosurePlan {
             let edges = &derivations.edges[drv];
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
-                if !supplied.contains_key(path.as_str()) {
-                    cache.source(&path, drv, sources, &mut required_sources)?;
+                if !closure.derivations.contains_key(&path) && !supplied.contains_key(path.as_str())
+                {
+                    cache.source(
+                        &path,
+                        drv,
+                        sources,
+                        &mut required_sources,
+                        &mut cached_sources,
+                    )?;
                 }
                 bindings.insert(Input::Source(src.clone()), path);
             }
@@ -687,13 +776,35 @@ impl ClosurePlan {
                 }
             }
         }
+        for (owner, src_path) in &extra_sources {
+            if !supplied.contains_key(src_path.as_str()) {
+                cache.source(
+                    src_path,
+                    owner,
+                    sources,
+                    &mut required_sources,
+                    &mut cached_sources,
+                )?;
+            }
+        }
         // Only a sandboxed build or a development shell needs a shell.
-        let shell = match output.is_none() || local.iter().any(|drv| !fixed.contains_key(drv)) {
+        let shell = match needs_sandbox_shell(
+            output.is_none(),
+            sandboxed,
+            local.iter().any(|drv| !fixed.contains_key(drv)),
+        ) {
             true => Some(derivations.shell(root)?),
             false => None,
         };
-        let mut local_sources = cache.finish_inputs(shell.as_deref(), required_sources, sources)?;
+        let mut local_sources =
+            cache.finish_inputs(shell.as_deref(), cached_sources, required_sources, sources)?;
         cache.install_fixed_nars(supplied, &mut local_sources)?;
+        cache.install_source_derivations(
+            &needed_drvs,
+            closure,
+            &derivations.edges,
+            &mut local_sources,
+        )?;
         let sandbox_paths = shell
             .into_iter()
             .map(|shell| ("/bin/sh".to_owned(), shell))
@@ -725,6 +836,7 @@ impl ClosurePlan {
             objects: cache.objects.values().cloned().collect(),
             bindings,
             sandbox_paths,
+            cores,
         };
         let json = serde_json::to_vec(&serde_json::json!({
             "version": 4,
@@ -740,7 +852,8 @@ impl ClosurePlan {
                 .map(|drv| base(drv))
                 .collect(),
         };
-        let graph = BuildGraph::from_json_roots(&json, &roots, builds, &inputs, &preferred)?;
+        let graph = BuildGraph::from_json_roots(&json, &roots, builds, &inputs, &preferred)?
+            .with_pinned_outputs(closure.imported_outputs.clone())?;
         let (fetches, builds) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))
@@ -757,7 +870,7 @@ impl ClosurePlan {
             public_go_proxy: public_go_proxy.cloned(),
             shell_inputs,
             system,
-            sandboxed: true,
+            sandboxed,
         })
     }
 
@@ -840,19 +953,7 @@ impl ClosurePlan {
     /// sandbox: a [Self::for_dev_shell] plan refuses, so its input builders
     /// always run in the sandbox.
     pub fn without_sandbox(mut self) -> Result<Self, BuildError> {
-        if !cfg!(target_os = "linux") {
-            return Err(Unsupported(
-                "building without a sandbox is supported only on Linux".into(),
-            ));
-        }
-        if self.shell_inputs.is_some() {
-            return Err(Unsupported(
-                "a development shell's inputs always build in the sandbox".into(),
-            ));
-        }
-        if !self.system {
-            return Err(Unsupported(NO_SYSTEM_STORE.into()));
-        }
+        check_unsandboxed(self.system, self.shell_inputs.is_some())?;
         self.sandboxed = false;
         Ok(self)
     }
@@ -1183,42 +1284,216 @@ fn parse_edges(path: &str, json: &Value) -> Result<Edges, BuildError> {
     Ok(edges)
 }
 
+struct SourceDerivations<'a> {
+    drvs: Vec<&'a str>,
+    extra_sources: Vec<(&'a str, String)>,
+}
+
+fn validate_source_derivations(
+    closure: &FlakeClosure,
+    edges: &BTreeMap<&str, Edges>,
+) -> Result<(), BuildError> {
+    if closure.source_derivations.len() > MAX_SOURCE_DRVS {
+        return Err(Unsupported(
+            "source derivation closure exceeds limit".into(),
+        ));
+    }
+    let mut total = 0usize;
+    for (drv, aterm) in &closure.source_derivations {
+        let name = store_name(drv)?;
+        if !name.ends_with(".drv") || !edges.contains_key(drv.as_str()) {
+            return Err(Invalid(format!("undeclared source derivation {drv}")));
+        }
+        if aterm.len() > jdix_store::MAX_TEXT {
+            return Err(Invalid(format!(
+                "source derivation ATerm is too large: {drv}"
+            )));
+        }
+        total = total
+            .checked_add(aterm.len())
+            .filter(|&sum| sum <= MAX_SOURCE_DRV_BYTES)
+            .ok_or_else(|| Unsupported("source derivation ATerms exceed byte limit".into()))?;
+    }
+    for (src, drvs) in &closure.generated_text_references {
+        store_name(src)?;
+        if !closure.sources.contains(src) {
+            return Err(Invalid(format!(
+                "undeclared generated text source {src} with derivation references"
+            )));
+        }
+        for drv in drvs {
+            let name = store_name(drv)?;
+            if !name.ends_with(".drv") || !closure.source_derivations.contains_key(drv) {
+                return Err(Invalid(format!(
+                    "closure lacks ATerm for {drv}, referenced by {src}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_imported_outputs(used: &BTreeMap<String, String>) -> Result<(), BuildError> {
+    for (path, nar_hash) in used {
+        store_name(path)?;
+        if !crate::derivation::store::check_nar_hash(nar_hash) {
+            return Err(Invalid(format!(
+                "invalid NAR hash for generated import {path}: {nar_hash}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Collect the transitive `.drv` text-object closure and non-derivation source
+/// edges reachable from `roots` (bare source names in `/nix/store`).
+/// Returns `.drv` paths in postorder (dependencies first) and `(owner_drv, source_path)`
+/// pairs for every non-`.drv` source referenced along the way.
+fn collect_source_derivations<'a>(
+    closure: &'a FlakeClosure,
+    edges: &'a BTreeMap<&'a str, Edges>,
+    roots: impl IntoIterator<Item = &'a str>,
+) -> Result<SourceDerivations<'a>, BuildError> {
+    let mut pending: Vec<(&'a str, bool)> = Vec::new();
+    for src in roots {
+        let full = format!("{STORE}{src}");
+        if let Some((drv, _)) = closure.derivations.get_key_value(&full) {
+            if !closure.source_derivations.contains_key(drv) {
+                return Err(Invalid(format!(
+                    "closure lacks ATerm for source derivation {drv}"
+                )));
+            }
+            pending.push((drv.as_str(), false));
+        } else if let Some(drvs) = closure.generated_text_references.get(&full) {
+            for drv in drvs {
+                let Some((key, _)) = closure.source_derivations.get_key_value(drv) else {
+                    return Err(Invalid(format!(
+                        "closure lacks ATerm for {drv}, referenced by {full}"
+                    )));
+                };
+                pending.push((key.as_str(), false));
+            }
+        }
+    }
+    let mut state: BTreeMap<&'a str, bool> = BTreeMap::new();
+    let mut drvs = Vec::new();
+    let mut extra_sources = Vec::new();
+    let mut seen_sources = BTreeSet::new();
+    while let Some((drv, finished)) = pending.pop() {
+        if finished {
+            state.insert(drv, true);
+            drvs.push(drv);
+            continue;
+        }
+        match state.get(drv) {
+            Some(true) => continue,
+            Some(false) => return Err(Invalid(format!("cycle in source derivations at {drv}"))),
+            None => {}
+        }
+        let node = edges
+            .get(drv)
+            .ok_or_else(|| Invalid(format!("closure lacks source derivation {drv}")))?;
+        if !closure.source_derivations.contains_key(drv) {
+            return Err(Invalid(format!(
+                "closure lacks ATerm for source derivation {drv}"
+            )));
+        }
+        state.insert(drv, false);
+        pending.push((drv, true));
+        for input in node.drvs.keys() {
+            let (key, _) = edges
+                .get_key_value(input.as_str())
+                .ok_or_else(|| Invalid(format!("closure lacks {input}, an input of {drv}")))?;
+            if !closure.source_derivations.contains_key(*key) {
+                return Err(Invalid(format!(
+                    "closure lacks ATerm for {key}, referenced by {drv}"
+                )));
+            }
+            if state.get(key) != Some(&true) {
+                pending.push((*key, false));
+            }
+        }
+        for src in &node.srcs {
+            let full = format!("{STORE}{src}");
+            if let Some((src_drv, _)) = closure.derivations.get_key_value(&full) {
+                if !closure.source_derivations.contains_key(src_drv) {
+                    return Err(Invalid(format!(
+                        "closure lacks ATerm for {src_drv}, referenced by {drv}"
+                    )));
+                }
+                if state.get(src_drv.as_str()) != Some(&true) {
+                    pending.push((src_drv.as_str(), false));
+                }
+            } else {
+                if !closure.sources.contains(&full) {
+                    return Err(Invalid(format!(
+                        "undeclared source {full} referenced by {drv}"
+                    )));
+                }
+                if let Some(drvs) = closure.generated_text_references.get(&full) {
+                    for drv in drvs {
+                        let Some((src_drv, _)) = closure.source_derivations.get_key_value(drv)
+                        else {
+                            return Err(Invalid(format!(
+                                "closure lacks ATerm for {drv}, referenced by {full}"
+                            )));
+                        };
+                        if state.get(src_drv.as_str()) != Some(&true) {
+                            pending.push((src_drv.as_str(), false));
+                        }
+                    }
+                }
+                if seen_sources.insert(full.clone()) {
+                    extra_sources.push((drv, full));
+                }
+            }
+        }
+    }
+    Ok(SourceDerivations {
+        drvs,
+        extra_sources,
+    })
+}
 pub(crate) fn check_imports(
-    used: &BTreeSet<String>,
+    used: &BTreeMap<String, String>,
     selected: &[jdix_store::CachedObject],
 ) -> Result<(), BuildError> {
+    validate_imported_outputs(used)?;
     // Runtime references can include paths absent from the derivation graph.
-    if let Some(path) = selected
-        .iter()
-        .map(|entry| &entry.object.store_path)
-        .find(|path| used.contains(*path))
-    {
-        return Err(Unsupported(format!(
-            "signed closure also requires generated import {path}"
-        )));
+    for entry in selected {
+        let path = &entry.object.store_path;
+        if let Some(expected) = used.get(path)
+            && &entry.object.nar_hash != expected
+        {
+            return Err(Invalid(format!(
+                "signed closure has NAR hash {} for generated import {path}, expected {expected}",
+                entry.object.nar_hash
+            )));
+        }
     }
     Ok(())
 }
 
 /// Installs objects through one transport, remembering every narinfo.
-struct Cache<'a, F> {
-    imported_outputs: BTreeSet<String>,
+struct Cache<'a, T> {
+    imported_outputs: BTreeMap<String, String>,
     client: &'a Client,
     store: &'a Path,
-    transport: Transport<F>,
+    transport: T,
     objects: BTreeMap<String, LocalObject>,
     /// What this plan's installs verified. A later root reuses these
     /// without checking them again, so shared objects are checked once.
     verified: VerifiedObjects,
 }
 
-impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
+impl<T: CacheTransport> Cache<'_, T> {
     fn source(
         &mut self,
         path: &str,
         drv: &str,
         sources: &BTreeMap<String, &[u8]>,
         local: &mut BTreeSet<String>,
+        cached: &mut Vec<String>,
     ) -> Result<(), BuildError> {
         if sources.contains_key(path) {
             local.insert(path.to_owned());
@@ -1229,12 +1504,16 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
                 "source {path} of {drv} is not in the binary cache"
             )));
         }
-        self.install(path)
+        if !self.objects.contains_key(path) {
+            cached.push(path.to_owned());
+        }
+        Ok(())
     }
 
     fn finish_inputs(
         &mut self,
         shell: Option<&str>,
+        mut cached_sources: Vec<String>,
         required_sources: BTreeSet<String>,
         sources: &BTreeMap<String, &[u8]>,
     ) -> Result<BTreeSet<String>, BuildError> {
@@ -1245,8 +1524,10 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
                     "sandbox /bin/sh: {shell} is not in the binary cache"
                 )));
             }
-            self.install(&shell_object)?;
+            cached_sources.push(shell_object);
         }
+        let paths: Vec<&str> = cached_sources.iter().map(String::as_str).collect();
+        self.install_many_or_each(&paths)?;
         self.install_sources(required_sources, sources)
     }
 
@@ -1279,12 +1560,67 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         Ok(())
     }
 
+    fn install_source_derivations(
+        &mut self,
+        drvs: &[&str],
+        closure: &FlakeClosure,
+        edges: &BTreeMap<&str, Edges>,
+        local_sources: &mut BTreeSet<String>,
+    ) -> Result<(), BuildError> {
+        for &drv in drvs {
+            let aterm = closure
+                .source_derivations
+                .get(drv)
+                .ok_or_else(|| Invalid(format!("closure lacks ATerm for {drv}")))?;
+            let node = &edges[drv];
+            let references: BTreeSet<String> = node
+                .drvs
+                .keys()
+                .cloned()
+                .chain(node.srcs.iter().map(|src| format!("{STORE}{src}")))
+                .collect();
+            for reference in &references {
+                if !self.objects.contains_key(reference) {
+                    return Err(Invalid(format!(
+                        "missing store reference {reference} of source derivation {drv}"
+                    )));
+                }
+            }
+            let refs: Vec<&str> = references.iter().map(String::as_str).collect();
+            let installed = jdix_store::install_text(self.store, drv, aterm.as_bytes(), &refs)
+                .map_err(|e| Invalid(format!("source derivation {drv}: {e}")))?;
+            let object = LocalObject {
+                store_path: drv.to_owned(),
+                nar_hash: installed.nar_hash,
+                path: installed.path,
+                references,
+            };
+            if let Some(existing) = self.objects.get(drv) {
+                if existing != &object {
+                    return Err(Invalid(format!("conflicting source derivation {drv}")));
+                }
+            } else {
+                local_sources.insert(drv.to_owned());
+                self.objects.insert(drv.to_owned(), object);
+            }
+        }
+        Ok(())
+    }
+
     fn add_local_source(
         &mut self,
         path: String,
         installed: InstalledSource,
         local_sources: &mut BTreeSet<String>,
     ) -> Result<(), BuildError> {
+        if let Some(expected) = self.imported_outputs.get(&path)
+            && &installed.nar_hash != expected
+        {
+            return Err(Invalid(format!(
+                "local source {path} has NAR hash {}, expected {expected} from evaluation",
+                installed.nar_hash
+            )));
+        }
         let object = LocalObject {
             store_path: path.clone(),
             nar_hash: installed.nar_hash,
@@ -1320,12 +1656,21 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
     }
 
     fn install_many(&mut self, paths: &[&str]) -> Result<(), BuildError> {
-        let installed = self.client.install_verbatim_many_checked_after(
-            paths,
+        let mut seen = BTreeSet::new();
+        let pending: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|path| !self.objects.contains_key(*path) && seen.insert(*path))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let installed = self.transport.install_many(
+            self.client,
+            &pending,
             self.store,
             &mut self.verified,
-            |key| self.transport.get(key),
-            |objects| check_imports(&self.imported_outputs, objects),
+            &self.imported_outputs,
         )?;
         for entry in installed {
             let object = local_object(entry);
@@ -1333,6 +1678,70 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         }
         Ok(())
     }
+
+    /// Install a batch of independently planned paths, falling back to
+    /// per-path installs only if the combined batch exceeds store closure or
+    /// transfer limits. Integrity, signature, and network failures stay fatal.
+    fn install_many_or_each(&mut self, paths: &[&str]) -> Result<(), BuildError> {
+        let mut seen = BTreeSet::new();
+        let pending: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|path| !self.objects.contains_key(*path) && seen.insert(*path))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        match self.install_many(&pending) {
+            Ok(()) => Ok(()),
+            Err(err) if pending.len() > 1 && is_closure_limit(&err) => {
+                for path in pending {
+                    self.install(path)?;
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn is_closure_limit(err: &BuildError) -> bool {
+    match err {
+        BuildError::Cache(jdix_store::Error::Limit) => true,
+        BuildError::Cache(jdix_store::Error::Store { source, .. }) => {
+            source.kind() == io::ErrorKind::InvalidData
+                && source.to_string() == "closure transfer limit exceeded"
+        }
+        _ => false,
+    }
+}
+
+pub(super) trait CacheTransport {
+    type Body: Read;
+
+    fn get(&mut self, key: &str) -> io::Result<Body<Self::Body>>;
+
+    fn probe(&mut self, path: &str) -> Result<bool, BuildError> {
+        let hash = store_name(path)?
+            .split_once('-')
+            .map(|(hash, _)| hash)
+            .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
+        let key = format!("{hash}.narinfo");
+        match self.get(&key) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(BuildError::Fetch { url: key, source }),
+        }
+    }
+
+    fn install_many(
+        &mut self,
+        client: &Client,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        imported_outputs: &BTreeMap<String, String>,
+    ) -> Result<Vec<jdix_store::Installed>, BuildError>;
 }
 
 /// The caller's transport, with narinfos and definite misses remembered so
@@ -1342,7 +1751,15 @@ struct Transport<F> {
     narinfos: HashMap<String, Option<Vec<u8>>>,
 }
 
-enum Body<R> {
+/// Thread-safe counterpart to [Transport] for concurrent narinfo resolution.
+/// The mutex is never held across network I/O.
+pub(super) struct SharedTransport<F> {
+    fetch: F,
+    narinfos: Mutex<HashMap<String, Option<Vec<u8>>>>,
+    remaining: Option<Mutex<usize>>,
+}
+
+pub(super) enum Body<R> {
     Memo(Cursor<Vec<u8>>),
     Live(R),
 }
@@ -1361,19 +1778,6 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
         Self {
             fetch,
             narinfos: HashMap::new(),
-        }
-    }
-
-    fn probe(&mut self, path: &str) -> Result<bool, BuildError> {
-        let hash = store_name(path)?
-            .split_once('-')
-            .map(|(hash, _)| hash)
-            .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
-        let key = format!("{hash}.narinfo");
-        match self.get(&key) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(BuildError::Fetch { url: key, source }),
         }
     }
 
@@ -1404,5 +1808,399 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
             .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
         self.narinfos.insert(key.to_owned(), Some(bytes.clone()));
         Ok(Body::Memo(Cursor::new(bytes)))
+    }
+}
+
+impl<R: Read, F: FnMut(&str) -> io::Result<R>> CacheTransport for &mut Transport<F> {
+    type Body = R;
+
+    fn get(&mut self, key: &str) -> io::Result<Body<R>> {
+        Transport::get(self, key)
+    }
+
+    fn install_many(
+        &mut self,
+        client: &Client,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        imported_outputs: &BTreeMap<String, String>,
+    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        client.install_verbatim_many_checked_after(
+            roots,
+            store,
+            verified,
+            |key| Transport::get(self, key),
+            |objects| check_imports(imported_outputs, objects),
+        )
+    }
+}
+
+impl<R: Read, F: FnMut(&str) -> io::Result<R>> CacheTransport for Transport<F> {
+    type Body = R;
+
+    fn get(&mut self, key: &str) -> io::Result<Body<R>> {
+        Transport::get(self, key)
+    }
+
+    fn install_many(
+        &mut self,
+        client: &Client,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        imported_outputs: &BTreeMap<String, String>,
+    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        let mut this = self;
+        (&mut this).install_many(client, roots, store, verified, imported_outputs)
+    }
+}
+
+impl<F> SharedTransport<F> {
+    pub(super) fn into_raw_narinfos(self) -> HashMap<String, Option<Vec<u8>>> {
+        self.narinfos
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> SharedTransport<F> {
+    pub(super) fn new(fetch: F) -> Self {
+        Self {
+            fetch,
+            narinfos: Mutex::new(HashMap::new()),
+            remaining: None,
+        }
+    }
+
+    pub(super) fn with_limit(mut self, limit: usize) -> Self {
+        self.remaining = Some(Mutex::new(limit));
+        self
+    }
+
+    fn charge(&self, key: &str, size: usize) -> io::Result<()> {
+        if let Some(remaining) = &self.remaining {
+            let mut rem = remaining.lock().unwrap_or_else(PoisonError::into_inner);
+            *rem = rem
+                .checked_sub(key.len() + size)
+                .ok_or_else(|| io::Error::other("local receipt too large"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn get(&self, key: &str) -> io::Result<Body<R>> {
+        if !key.ends_with(".narinfo") {
+            return (self.fetch)(key).map(Body::Live);
+        }
+        {
+            let guard = self.narinfos.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(memo) = guard.get(key) {
+                return match memo {
+                    Some(bytes) => Ok(Body::Memo(Cursor::new(bytes.clone()))),
+                    None => Err(io::ErrorKind::NotFound.into()),
+                };
+            }
+        }
+        // Only the transport's own answer can be a definite miss. A failure
+        // while reading the body is a transfer error, whatever its kind.
+        // Do not hold the mutex across network I/O.
+        let reader = match (self.fetch)(key) {
+            Ok(reader) => reader,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let inserted = self
+                    .narinfos
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key.to_owned(), None)
+                    .is_none();
+                if inserted {
+                    self.charge(key, 0)?;
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                self.charge(key, 0)?;
+                return Err(e);
+            }
+        };
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_NARINFO)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
+        let len = bytes.len();
+        let inserted = self
+            .narinfos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_owned(), Some(bytes.clone()))
+            .is_none();
+        if inserted {
+            self.charge(key, len)?;
+        }
+        Ok(Body::Memo(Cursor::new(bytes)))
+    }
+}
+
+impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> CacheTransport for &SharedTransport<F> {
+    type Body = R;
+
+    fn get(&mut self, key: &str) -> io::Result<Body<R>> {
+        SharedTransport::get(self, key)
+    }
+
+    fn install_many(
+        &mut self,
+        client: &Client,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        imported_outputs: &BTreeMap<String, String>,
+    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        let this: &SharedTransport<F> = self;
+        client.install_verbatim_many_checked_after_concurrent(
+            roots,
+            store,
+            verified,
+            jdix_store::DEFAULT_CONCURRENCY,
+            |key| this.get(key),
+            |objects| check_imports(imported_outputs, objects),
+        )
+    }
+}
+
+impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> CacheTransport for SharedTransport<F> {
+    type Body = R;
+
+    fn get(&mut self, key: &str) -> io::Result<Body<R>> {
+        SharedTransport::get(self, key)
+    }
+
+    fn install_many(
+        &mut self,
+        client: &Client,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        imported_outputs: &BTreeMap<String, String>,
+    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        (&*self).install_many(client, roots, store, verified, imported_outputs)
+    }
+}
+
+fn check_unsandboxed(system: bool, dev_shell: bool) -> Result<(), BuildError> {
+    if !cfg!(target_os = "linux") {
+        return Err(Unsupported(
+            "building without a sandbox is supported only on Linux".into(),
+        ));
+    }
+    if dev_shell {
+        return Err(Unsupported(
+            "a development shell's inputs always build in the sandbox".into(),
+        ));
+    }
+    if !system {
+        return Err(Unsupported(NO_SYSTEM_STORE.into()));
+    }
+    Ok(())
+}
+
+fn needs_sandbox_shell(dev_shell: bool, sandboxed: bool, has_local_build: bool) -> bool {
+    dev_shell || (sandboxed && has_local_build)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closure_limit_matches_only_limit_errors() {
+        assert!(is_closure_limit(&BuildError::Cache(
+            jdix_store::Error::Limit
+        )));
+        assert!(is_closure_limit(&BuildError::Cache(
+            jdix_store::Error::Store {
+                path: "/nix/store/test".into(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "closure transfer limit exceeded",
+                ),
+            }
+        )));
+        assert!(!is_closure_limit(&BuildError::Cache(
+            jdix_store::Error::Fetch {
+                key: "abc.narinfo".into(),
+                source: io::Error::new(io::ErrorKind::ConnectionReset, "reset"),
+            }
+        )));
+        assert!(!is_closure_limit(&BuildError::Cache(
+            jdix_store::Error::Metadata {
+                path: "/nix/store/test".into(),
+                reason: "invalid signature",
+            }
+        )));
+        assert!(!is_closure_limit(&BuildError::Cache(
+            jdix_store::Error::Store {
+                path: "/nix/store/test".into(),
+                source: io::Error::new(io::ErrorKind::InvalidData, "NAR hash mismatch"),
+            }
+        )));
+    }
+
+    #[test]
+    fn install_many_falls_back_per_path_on_closure_limit() {
+        const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let store = tempfile::tempdir().unwrap();
+        let mut fetched = Vec::new();
+        let client = Client::default();
+        let mut cache = Cache {
+            client: &client,
+            store: store.path(),
+            transport: Transport::new(|key: &str| {
+                fetched.push(key.to_owned());
+                Err::<Cursor<Vec<u8>>, _>(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "synthetic fetch failure",
+                ))
+            }),
+            objects: BTreeMap::new(),
+            imported_outputs: BTreeMap::new(),
+            verified: VerifiedObjects::default(),
+        };
+        // More than the 4096-path closure resolve limit triggers Error::Limit
+        // before any fetch in the batched call.
+        let paths: Vec<String> = (0..4097usize)
+            .map(|i| {
+                let mut hash = [b'0'; 32];
+                let mut n = i;
+                for slot in hash.iter_mut().rev() {
+                    *slot = ALPHABET[n % ALPHABET.len()];
+                    n /= ALPHABET.len();
+                    if n == 0 {
+                        break;
+                    }
+                }
+                format!("{STORE}{}-p{i}", std::str::from_utf8(&hash).unwrap())
+            })
+            .collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let err = cache.install_many_or_each(&refs).unwrap_err();
+        // The fallback attempted the first path individually and surfaced its
+        // fetch error instead of the batched Error::Limit.
+        assert!(!is_closure_limit(&err), "unexpected limit error: {err}");
+        assert!(
+            matches!(err, BuildError::Cache(jdix_store::Error::Fetch { .. })),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fetched.len(), 1);
+    }
+
+    #[test]
+    fn install_many_concurrent_falls_back_per_path_on_closure_limit() {
+        const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let store = tempfile::tempdir().unwrap();
+        let fetched = Mutex::new(Vec::new());
+        let client = Client::default();
+        let mut cache = Cache {
+            client: &client,
+            store: store.path(),
+            transport: SharedTransport::new(|key: &str| {
+                fetched
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(key.to_owned());
+                Err::<Cursor<Vec<u8>>, _>(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "synthetic fetch failure",
+                ))
+            }),
+            objects: BTreeMap::new(),
+            imported_outputs: BTreeMap::new(),
+            verified: VerifiedObjects::default(),
+        };
+        let paths: Vec<String> = (0..4097usize)
+            .map(|i| {
+                let mut hash = [b'0'; 32];
+                let mut n = i;
+                for slot in hash.iter_mut().rev() {
+                    *slot = ALPHABET[n % ALPHABET.len()];
+                    n /= ALPHABET.len();
+                    if n == 0 {
+                        break;
+                    }
+                }
+                format!("{STORE}{}-p{i}", std::str::from_utf8(&hash).unwrap())
+            })
+            .collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let err = cache.install_many_or_each(&refs).unwrap_err();
+        assert!(!is_closure_limit(&err), "unexpected limit error: {err}");
+        assert!(
+            matches!(err, BuildError::Cache(jdix_store::Error::Fetch { .. })),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fetched.into_inner().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unsandboxed_package_plans_do_not_need_a_sandbox_shell() {
+        assert!(needs_sandbox_shell(true, true, false));
+        assert!(needs_sandbox_shell(true, false, true));
+        assert!(needs_sandbox_shell(true, false, false));
+        assert!(needs_sandbox_shell(false, true, true));
+        assert!(!needs_sandbox_shell(false, true, false));
+        assert!(!needs_sandbox_shell(false, false, true));
+        assert!(!needs_sandbox_shell(false, false, false));
+    }
+
+    #[test]
+    fn unsandboxed_checks_enforce_platform_store_and_dev_shell_rules() {
+        if cfg!(target_os = "linux") {
+            assert!(check_unsandboxed(true, false).is_ok());
+            assert!(matches!(
+                check_unsandboxed(true, true),
+                Err(Unsupported(msg)) if msg.contains("development shell")
+            ));
+            assert!(matches!(
+                check_unsandboxed(false, false),
+                Err(Unsupported(msg)) if msg == NO_SYSTEM_STORE
+            ));
+        } else {
+            assert!(matches!(
+                check_unsandboxed(true, false),
+                Err(Unsupported(msg)) if msg.contains("only on Linux")
+            ));
+        }
+    }
+
+    #[test]
+    fn shared_transport_charges_each_narinfo_key_once() {
+        let hit_key = "hit.narinfo";
+        let hit_body = b"StorePath: /nix/store/aaaa\n";
+        let miss_key = "miss.narinfo";
+        let exact_limit = hit_key.len() + hit_body.len() + miss_key.len();
+        let transport = SharedTransport::new(|key: &str| {
+            if key == hit_key {
+                Ok(Cursor::new(hit_body.to_vec()))
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            }
+        })
+        .with_limit(exact_limit);
+
+        // First reads consume the exact budget; repeat memoized reads must not charge again.
+        for _ in 0..3 {
+            let mut out = Vec::new();
+            transport
+                .get(hit_key)
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            assert_eq!(out, hit_body);
+            assert_eq!(
+                transport.get(miss_key).err().unwrap().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
     }
 }

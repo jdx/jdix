@@ -32,6 +32,10 @@ impl Writes {
     pub(crate) fn begin(&mut self, output: &Path) -> io::Result<()> {
         let dir = File::open(output)?;
         self.batched = batched(&dir)?;
+        #[cfg(test)]
+        if let Some(forced) = FORCE_BATCHED.with(|b| b.get()) {
+            self.batched = forced;
+        }
         self.output = Some(dir);
         Ok(())
     }
@@ -97,6 +101,7 @@ fn records_own_errors(magic: u32) -> bool {
 #[cfg(test)]
 thread_local! {
     pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FORCE_BATCHED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

@@ -61,7 +61,12 @@ impl DevShellPlan {
             Inputs::Reused(inputs),
         )?;
         let private = physical(scratch)?;
-        super::DevShellEnv::parse(output, self.hook.as_deref(), private)
+        super::DevShellEnv::parse(
+            output,
+            self.hook.as_deref(),
+            private,
+            self.plan.outputs.keys().map(String::as_str),
+        )
     }
 
     /// Like [Self::run_relocated_trusted], with a disposable writable copy
@@ -166,13 +171,15 @@ impl DevShellPlan {
             return Err(BuildError::Failed(output.status));
         }
         let mut environment = environment::parse(&output.stdout)?;
-        environment.outputs.insert(
-            "out".into(),
-            DevShellOutput {
-                store_path: format!("{}{}", crate::derivation::STORE, self.plan.outputs["out"]),
-                path: relocated.out,
-            },
-        );
+        for (name, path) in &self.plan.outputs {
+            environment.outputs.insert(
+                name.clone(),
+                DevShellOutput {
+                    store_path: format!("{}{}", crate::derivation::STORE, path),
+                    path: relocated.outputs[name].clone(),
+                },
+            );
+        }
         Ok(environment)
     }
 
@@ -280,6 +287,28 @@ impl DevShellPlan {
         }) {
             return Err(Invalid("scratch overlaps a shell input".into()));
         }
+        // Reject a prefix that cannot fit the closure or dangling references
+        // before creating scratch directories, staging snapshots, or copying.
+        match source {
+            Inputs::Reused(inputs) => {
+                jdix_relocate::check_prefix_len(
+                    inputs,
+                    plan.closure
+                        .values()
+                        .map(|object| object.store_path.as_str()),
+                )?;
+            }
+            Inputs::Scratch => {
+                let projected = scratch.join("dXXXXXX/s");
+                jdix_relocate::check_prefix_len(
+                    &projected,
+                    plan.closure
+                        .values()
+                        .map(|object| object.store_path.as_str()),
+                )?;
+            }
+            Inputs::System => {}
+        }
         check_sandbox()?;
         let temp = tempfile::Builder::new()
             .prefix("d")
@@ -341,12 +370,16 @@ impl DevShellPlan {
         if !paths::resolve(Path::new(&shell), &inputs)?.is_file() {
             return Err(Invalid("expected a relocated stdenv shell".into()));
         }
-        let out = work.join("out");
-        // A development shell has only `out`.
-        names.insert(plan.outputs["out"].as_str(), physical(&out)?);
-        let relocated = Relocated {
-            out: physical(&out)?.to_owned(),
-        };
+        let slots = super::output_slots(plan.outputs.keys().cloned());
+        let mut outputs = BTreeMap::new();
+        for (name, slot) in &slots {
+            let path = work.join(slot);
+            outputs.insert(name.clone(), physical(&path)?.to_owned());
+        }
+        let relocated = Relocated { outputs };
+        for (name, store_name) in &plan.outputs {
+            names.insert(store_name.as_str(), relocated.outputs[name].as_str());
+        }
         let mut command = Command::new(shell);
         command
             .env_clear()
@@ -383,8 +416,8 @@ impl DevShellPlan {
 
 /// What a relocated invocation substituted for the shell's own paths.
 struct Relocated {
-    /// The shell's output in the build directory.
-    out: String,
+    /// The shell's outputs in the build directory.
+    outputs: BTreeMap<String, String>,
 }
 
 /// Where a command's inputs come from.

@@ -351,6 +351,24 @@ fn appended_names_over_255_bytes_stay_lexical_as_in_nix_2_36() {
         ),
         Ok(Value::Bool(true))
     );
+    // Raw input longer than 2 * MAX_PATH succeeds when `..` cancels it.
+    assert_eq!(
+        eval(
+            r#"let many = builtins.concatStringsSep "" (builtins.genList (_: "a/../") 250);
+            in /. + ("/" + many + "ok") == /ok
+                && ./lib + ("/" + many + "n") == ./lib/n
+                && ./lib + (l + "/../n") == ./n"#
+        ),
+        Ok(Value::Bool(true))
+    );
+    // The long-name fallback bounds the relative path, not `{root}/{joined}`.
+    assert_eq!(
+        eval(
+            r#"let rel = l + "/" + builtins.substring 0 211 l;
+            in builtins.stringLength (toString (./. + ("/" + rel))) - builtins.stringLength (toString ./.) == 513"#
+        ),
+        Ok(Value::Bool(true))
+    );
     for read in [
         "builtins.readFile long",
         "import long",

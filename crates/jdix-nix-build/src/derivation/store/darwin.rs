@@ -100,6 +100,11 @@ const STARTED: &[u8] = b"started";
 /// a directory at the recorded name may be one this build never made.
 const BUILD_ID: &str = "dev.mise-pkg.build-id";
 
+/// The extended attribute holding the `.removing-*` name chosen by recovery
+/// before renaming the build directory, so a retry after an interrupted or
+/// partial removal finishes removing it.
+const REMOVING_MARKER: &str = "dev.mise-pkg.build-removing";
+
 /// A directory's inode and birth time, written as `stat -f '%i %.9FB'`
 /// prints them. Unlike the device number, both survive a remount; the
 /// directory must also be on its parent's file system.
@@ -141,6 +146,12 @@ impl std::fmt::Display for Identity {
 /// has created this file.
 #[cfg(test)]
 pub(super) static FAIL_RECORD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Tests make `remove_created` fail once right after recording and renaming
+/// the build directory to `.removing-*`, leaving the tree to be recovered on
+/// the next attempt.
+#[cfg(test)]
+pub(super) static FAIL_REMOVE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 
 impl StorePlan {
     pub(super) fn run(&self) -> Result<Built, BuildError> {
@@ -279,7 +290,13 @@ impl StorePlan {
                     let left = Left::read(&store)?;
                     if left.build.is_some() && stale(&left, uid)? {
                         if let (Some(build), Some(id)) = (&left.build, left.identity) {
-                            remove_created(build, id, uid)?;
+                            remove_created(
+                                &left.physical,
+                                build,
+                                left.removing.as_deref(),
+                                id,
+                                uid,
+                            )?;
                         }
                         remove_tree(&left.physical)?;
                         continue;
@@ -527,7 +544,7 @@ impl StorePlan {
             let meta = built
                 .symlink_metadata()
                 .map_err(|_| BuildError::Output(target.clone()))?;
-            if !(meta.is_dir() || meta.is_file()) {
+            if !(meta.is_dir() || meta.is_file() || meta.is_symlink()) {
                 return Err(BuildError::Output(target));
             }
             jdix_relocate::restore_store(&built, &target, store, &objects).map_err(|error| {
@@ -627,6 +644,9 @@ struct Left {
     physical: PathBuf,
     /// The build directory named in [BUILD_MARKER], when valid.
     build: Option<PathBuf>,
+    /// The `.removing-*` directory named in [REMOVING_MARKER], when valid
+    /// for [Self::build].
+    removing: Option<PathBuf>,
     /// The identity in [BUILD_ID], when valid.
     identity: Option<Identity>,
 }
@@ -635,20 +655,30 @@ impl Left {
     fn read(store: &Path) -> io::Result<Self> {
         let physical = store.canonicalize()?;
         let attr = |name: &str| {
-            let mut value = [0; 64];
+            let mut value = [0; 128];
             let len = rustix::fs::lgetxattr(&physical, name, &mut value).ok()?;
             String::from_utf8(value[..len].to_vec()).ok()
         };
-        let build = attr(BUILD_MARKER).and_then(|name| {
-            let digest = name.strip_prefix(BUILD)?;
-            (digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| physical.parent().map(|parent| parent.join(&name)))?
+        let build_name = attr(BUILD_MARKER).filter(|name| {
+            name.strip_prefix(BUILD).is_some_and(|digest| {
+                digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        });
+        let parent = physical.parent();
+        let build = build_name
+            .as_ref()
+            .and_then(|name| parent.map(|parent| parent.join(name)));
+        let removing = build_name.as_deref().and_then(|build_name| {
+            let name = attr(REMOVING_MARKER)?;
+            is_valid_removing_name(build_name, &name)
+                .then(|| parent.map(|parent| parent.join(&name)))?
         });
         let identity = attr(BUILD_ID).and_then(|id| Identity::parse(&id));
         Ok(Left {
             store: store.to_owned(),
             physical,
             build,
+            removing,
             identity,
         })
     }
@@ -657,9 +687,12 @@ impl Left {
     /// canonically: what recovery looks for and the error tells to check.
     fn paths(&self) -> Vec<PathBuf> {
         let mut paths = vec![self.store.clone(), self.physical.clone()];
-        if let Some(build) = &self.build {
-            paths.push(build.clone());
-            if let (Some(tmp), Some(name)) = (self.store.parent(), build.file_name()) {
+        for dir in [self.build.as_ref(), self.removing.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            paths.push(dir.clone());
+            if let (Some(tmp), Some(name)) = (self.store.parent(), dir.file_name()) {
                 paths.push(tmp.join(name));
             }
         }
@@ -698,7 +731,12 @@ impl Left {
         {
             checks.push(format!("`pgrep -lg {group}`"));
         }
-        checks.push(format!("`pgrep -lf '{}'`", paths.join("|")));
+        let pattern = paths
+            .iter()
+            .map(|p| p.replace('.', "\\."))
+            .collect::<Vec<_>>()
+            .join("|");
+        checks.push(format!("`pgrep -lf '{pattern}'`"));
         let mut text = format!(
             "{} was left by a build that did not finish, and its builder may still run.",
             self.store.display()
@@ -729,16 +767,78 @@ impl Left {
                 build = build.display(),
             ));
         }
+        if let (Some(removing), Some(id)) = (&self.removing, self.identity) {
+            text.push_str(&format!(
+                " A previous removal also recorded {removing}; it is the directory this build \
+                 created only if `stat -f '%i %.9FB' {removing}` prints `{id}`: remove it only \
+                 then, and only while no build of this derivation runs.",
+                removing = removing.display(),
+            ));
+        }
         text
     }
+}
+
+fn is_valid_removing_name(build_name: &str, name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(build_name)
+        .and_then(|rest| rest.strip_prefix(".removing-"))
+    else {
+        return false;
+    };
+    let Some((pid, nanos)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !nanos.is_empty()
+        && nanos.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Remove `name` in `parent` if it still has identity `id`, is on `device`,
+/// belongs to `uid`, and is private.
+fn remove_if_same(
+    parent: &rustix::fd::OwnedFd,
+    tmp: &Path,
+    name: &str,
+    device: i32,
+    id: Identity,
+    uid: u32,
+) -> Result<(), BuildError> {
+    use rustix::fs::{Mode, fstat, openat};
+    use rustix::io::Errno;
+    let stat = match openat(parent, name, DIRECTORY, Mode::empty()) {
+        Ok(dir) => fstat(&dir).map_err(io::Error::from)?,
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
+        Err(e) => return Err(io::Error::from(e).into()),
+    };
+    if stat.st_dev != device || Identity::of(&stat) != id {
+        return Ok(());
+    }
+    if stat.st_uid != uid || stat.st_mode as u32 & 0o077 != 0 {
+        return Err(Invalid(format!(
+            "{} has the recorded identity but is not private to uid {uid}",
+            tmp.join(name).display()
+        )));
+    }
+    remove_tree(&tmp.join(name))?;
+    Ok(())
 }
 
 /// Remove the build directory `build` that a build left, only if it is
 /// still the directory that build created, with identity `id`, this user's
 /// and private. Anything else there stays, and so then blocks the next
 /// build as one that already exists. The directory is first moved to a new
-/// name, and removed only once what moved proves to be it.
-fn remove_created(build: &Path, id: Identity, uid: u32) -> Result<(), BuildError> {
+/// name recorded in [REMOVING_MARKER] on `physical`, and removed only once
+/// what moved proves to be it; a retry finishes removing a recorded
+/// `removing` directory first.
+fn remove_created(
+    physical: &Path,
+    build: &Path,
+    removing: Option<&Path>,
+    id: Identity,
+    uid: u32,
+) -> Result<(), BuildError> {
     use rustix::fs::{AtFlags, Mode, RenameFlags, fstat, openat, renameat_with, statat};
     use rustix::io::Errno;
     let (Some(tmp), Some(name)) = (build.parent(), build.file_name().and_then(|n| n.to_str()))
@@ -749,6 +849,12 @@ fn remove_created(build: &Path, id: Identity, uid: u32) -> Result<(), BuildError
     // A device number can change across a remount, but the directory must
     // be on its parent's file system now.
     let device = fstat(&parent).map_err(io::Error::from)?.st_dev;
+    if let Some(removing_name) = removing
+        .and_then(|path| path.file_name())
+        .and_then(|n| n.to_str())
+    {
+        remove_if_same(&parent, tmp, removing_name, device, id, uid)?;
+    }
     let same = |stat: &rustix::fs::Stat| stat.st_dev == device && Identity::of(stat) == id;
     let stat = match openat(&parent, name, DIRECTORY, Mode::empty()) {
         Ok(dir) => fstat(&dir).map_err(io::Error::from)?,
@@ -763,6 +869,13 @@ fn remove_created(build: &Path, id: Identity, uid: u32) -> Result<(), BuildError
         .unwrap_or_default()
         .as_nanos();
     let moved = format!("{name}.removing-{}-{nanos}", std::process::id());
+    rustix::fs::setxattr(
+        physical,
+        REMOVING_MARKER,
+        moved.as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )
+    .map_err(io::Error::from)?;
     renameat_with(
         &parent,
         name,
@@ -785,6 +898,10 @@ fn remove_created(build: &Path, id: Identity, uid: u32) -> Result<(), BuildError
             "{} changed while it was being removed",
             build.display()
         )));
+    }
+    #[cfg(test)]
+    if std::mem::take(&mut *FAIL_REMOVE.lock().unwrap_or_else(|e| e.into_inner())) {
+        return Err(io::Error::other("injected removal failure").into());
     }
     remove_tree(&tmp.join(moved))?;
     Ok(())
@@ -915,13 +1032,13 @@ fn mentioned(paths: &[PathBuf], uid: u32) -> io::Result<bool> {
             .to_str()
             .filter(|text| {
                 text.bytes()
-                    .all(|b| b"/_-".contains(&b) || b.is_ascii_alphanumeric())
+                    .all(|b| b"/_-.".contains(&b) || b.is_ascii_alphanumeric())
             })
             .ok_or_else(|| io::Error::other(format!("unexpected path {}", path.display())))?;
         if !pattern.is_empty() {
             pattern.push('|');
         }
-        pattern.push_str(text);
+        pattern.push_str(&text.replace('.', "\\."));
     }
     let status = Command::new("/usr/bin/pgrep")
         .env_clear()

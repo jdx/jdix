@@ -179,11 +179,307 @@ fn structured_shells_cannot_bypass_hook_and_startup_checks() {
     );
 
     let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
-    root.json["structuredAttrs"] = root.json["env"].take();
+    let mut attrs = root.json["env"].take();
+    attrs.as_object_mut().unwrap().remove("out");
+    attrs["outputs"] = json!(["out"]);
+    attrs["arr"] = json!(["a b", ""]);
+    attrs["map"] = json!({"k": "v"});
+    attrs["env"] = json!({"PLAIN": "1"});
+    // Output checks on a never-built dev-shell root are ignored.
+    attrs["outputChecks"] = json!({"out": {"maxClosureSize": 10}});
+    root.json["structuredAttrs"] = attrs;
     root.json["env"] = json!({"out": root.outputs["out"]});
-    root.json["structuredAttrs"]["BASH_ENV"] = json!("/build/untrusted");
+    assert_eq!(
+        DevShellPlan::new(&closure, &objects).unwrap().shell_hook(),
+        Some(HOOK)
+    );
+
+    let baseline = closure.derivations[&closure.drv_path].json["structuredAttrs"].clone();
+    for bad in [
+        "BASH_ENV",
+        "ENV",
+        "PROMPT_COMMAND",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "BASH_FUNC_x%%",
+        "PATH",
+        "HOME",
+        "IN_NIX_SHELL",
+        "NIX_STORE",
+        "NIX_BUILD_TOP",
+        "NIX_ATTRS_SH_FILE",
+        "NIX_ATTRS_JSON_FILE",
+        "NIX_LOG_FD",
+        "TERM",
+    ] {
+        let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
+        root.json["structuredAttrs"] = baseline.clone();
+        root.json["structuredAttrs"][bad] = json!("/build/untrusted");
+        assert!(
+            matches!(
+                DevShellPlan::new(&closure, &objects),
+                Err(BuildError::Unsupported(_))
+            ),
+            "top-level {bad} should be refused"
+        );
+
+        let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
+        root.json["structuredAttrs"] = baseline.clone();
+        root.json["structuredAttrs"]["env"][bad] = json!("/build/untrusted");
+        assert!(
+            matches!(
+                DevShellPlan::new(&closure, &objects),
+                Err(BuildError::Unsupported(_))
+            ),
+            "env.{bad} should be refused"
+        );
+    }
+
+    // structuredAttrs.env.shellHook is withheld like top-level shellHook, and
+    // conflicting non-null definitions in both places are refused.
+    let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
+    root.json["structuredAttrs"] = baseline.clone();
+    root.json["structuredAttrs"]["env"]["shellHook"] = json!("echo second-hook");
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects),
+        Err(BuildError::Unsupported(_))
+    ));
+
+    let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
+    root.json["structuredAttrs"] = baseline;
+    root.json["structuredAttrs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("shellHook");
+    root.json["structuredAttrs"]["env"]["shellHook"] = json!(HOOK);
+    assert_eq!(
+        DevShellPlan::new(&closure, &objects).unwrap().shell_hook(),
+        Some(HOOK)
+    );
+}
+
+#[test]
+fn structured_shell_stages_attrs_and_captures_arrays_in_bubblewrap() {
+    use jdix_nix_build::ShellVariable;
+
+    if jdix_nix_build::check_sandbox().is_err() || !Path::new("/bin/bash").is_file() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }:
+        let
+          system = "SYSTEM";
+          boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+          shell = "${boot}/bin/sh";
+          stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+          tool = derivation { name = "tool"; inherit system; builder = shell; };
+        in {
+          devShells.SYSTEM.default = derivation {
+            __structuredAttrs = true;
+            name = "dev";
+            inherit system stdenv;
+            builder = shell;
+            args = [ "-c" "exit 99" ];
+            nativeBuildInputs = [ tool ];
+            arr = [ "two words" "" ];
+            assoc = { key = "val"; outRef = builtins.placeholder "out"; };
+            env = { EXPORTED_FROM_ENV = "from-env"; };
+            shellHook = "printf 'hook:%s\n' '${builtins.placeholder "out"}'";
+          };
+        };
+    }"#
+    .replace("SYSTEM", &system);
+    let nar = nar_from_files([("flake.nix", flake.as_bytes(), false)]).unwrap();
+    let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let closure = installable_closure(
+        r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+        &root,
+        &BTreeMap::new(),
+        &system,
+        Installable::DevShell(None),
+    )
+    .unwrap();
+    let objects: Vec<_> = ["stdenv", "boot", "tool"]
+        .into_iter()
+        .map(|name| {
+            let drv = closure
+                .derivations
+                .values()
+                .find(|drv| drv.json["name"] == name)
+                .unwrap();
+            let path = temp.path().join(name);
+            fs::create_dir_all(path.join("bin")).unwrap();
+            LocalObject {
+                store_path: drv.outputs["out"].clone(),
+                nar_hash: format!("sha256:{}", "0".repeat(52)),
+                path,
+                references: Default::default(),
+            }
+        })
+        .collect();
+
+    // Stage /bin/bash and its shared libraries with a tiny static C launcher
+    // so this test runs without needing an external static BusyBox binary.
+    let boot = &objects[1];
+    fs::copy("/bin/bash", boot.path.join("bash")).unwrap();
+    let ldd = Command::new("/usr/bin/ldd")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("/bin/bash")
+        .output()
+        .unwrap();
+    if !ldd.status.success() {
+        return;
+    }
+    let mut loader = None;
+    for path in std::str::from_utf8(&ldd.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter(|p| p.starts_with('/'))
+    {
+        let name = Path::new(path).file_name().unwrap();
+        fs::copy(path, boot.path.join(name)).unwrap();
+        if name.as_encoded_bytes().starts_with(b"ld-") {
+            loader = name.to_str().map(str::to_owned);
+        }
+    }
+    let Some(loader) = loader else {
+        return;
+    };
+    let launcher_c = temp.path().join("launcher.c");
+    fs::write(
+        &launcher_c,
+        format!(
+            "#include <unistd.h>\n\
+             int main(int argc, char **argv, char **envp) {{\n\
+               char *args[argc + 4];\n\
+               args[0] = \"{store}/{loader}\";\n\
+               args[1] = \"--library-path\";\n\
+               args[2] = \"{store}\";\n\
+               args[3] = \"{store}/bash\";\n\
+               for (int i = 1; i <= argc; i++) args[i + 3] = argv[i];\n\
+               execve(args[0], args, envp);\n\
+               return 127;\n\
+             }}\n",
+            store = boot.store_path
+        ),
+    )
+    .unwrap();
+    let cc = Command::new("cc")
+        .args(["-static", "-O2"])
+        .arg(&launcher_c)
+        .arg("-o")
+        .arg(boot.path.join("bin/sh"))
+        .status();
+    if !cc.is_ok_and(|s| s.success()) {
+        return;
+    }
+    fs::set_permissions(boot.path.join("bin/sh"), fs::Permissions::from_mode(0o555)).unwrap();
+
+    fs::write(
+        objects[0].path.join("setup"),
+        r#"
+[[ $NIX_ATTRS_JSON_FILE == /build/.attrs.json && -f $NIX_ATTRS_JSON_FILE ]]
+[[ $NIX_ATTRS_SH_FILE == /build/.attrs.sh && -f $NIX_ATTRS_SH_FILE ]]
+[[ ${outputs[out]} == /build/out ]]
+[[ ${arr[0]} == "two words" && ${arr[1]} == "" && ${#arr[@]} -eq 2 ]]
+[[ ${assoc[key]} == "val" && ${assoc[outRef]} == /build/out ]]
+for k in "${!env[@]}"; do
+    export "$k=${env[$k]}"
+done
+export PATH="${nativeBuildInputs[0]}/bin"
+"#,
+    )
+    .unwrap();
+
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    let out = plan
+        .run_trusted(&[
+            "/bin/sh",
+            "-c",
+            r#"[[ ! -e /build/marker ]]; : > /build/marker; printf '%s|%s\n' "$EXPORTED_FROM_ENV" "$(<"$NIX_ATTRS_JSON_FILE")""#,
+        ])
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("from-env|"), "{stdout}");
     assert!(
-        matches!(DevShellPlan::new(&closure, &objects), Err(BuildError::Unsupported(msg)) if msg.contains("structured development shell"))
+        stdout.contains("\"outputs\":{\"out\":\"/build/out\"}"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("shellHook"), "{stdout}");
+
+    // Moving shellHook into structuredAttrs.env also withholds it from run_trusted.
+    let mut env_hook_closure = closure.clone();
+    let root_drv = env_hook_closure
+        .derivations
+        .get_mut(&env_hook_closure.drv_path)
+        .unwrap();
+    let hook_val = root_drv.json["structuredAttrs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("shellHook")
+        .unwrap();
+    root_drv.json["structuredAttrs"]["env"]["shellHook"] = hook_val;
+    let env_hook_plan = DevShellPlan::new(&env_hook_closure, &objects).unwrap();
+    let env_hook_out = env_hook_plan
+        .run_trusted(&[
+            "/bin/sh",
+            "-c",
+            r#"[[ -z ${shellHook+x} ]] && printf '%s\n' "$(<"$NIX_ATTRS_JSON_FILE")""#,
+        ])
+        .unwrap();
+    assert!(env_hook_out.status.success(), "{env_hook_out:?}");
+    assert!(
+        !String::from_utf8(env_hook_out.stdout)
+            .unwrap()
+            .contains("shellHook")
+    );
+    let env_hooked = env_hook_plan
+        .run_trusted_with_hook(&["/bin/sh", "-c", "printf 'cmd\n'"])
+        .unwrap();
+    assert!(env_hooked.status.success(), "{env_hooked:?}");
+    assert_eq!(env_hooked.stdout, b"hook:/build/out\ncmd\n");
+
+    let hooked = plan
+        .run_trusted_with_hook(&["/bin/sh", "-c", "printf 'cmd\n'"])
+        .unwrap();
+    assert!(hooked.status.success(), "{hooked:?}");
+    assert_eq!(hooked.stdout, b"hook:/build/out\ncmd\n");
+
+    let dev_env = plan.environment_trusted().unwrap();
+    assert_eq!(
+        dev_env.variables["arr"],
+        ShellVariable::Array(vec!["two words".into(), "".into()])
+    );
+    assert_eq!(
+        dev_env.variables["assoc"],
+        ShellVariable::Associative(BTreeMap::from([
+            ("key".into(), "val".into()),
+            ("outRef".into(), "/build/out".into()),
+        ]))
+    );
+    assert_eq!(
+        dev_env.variables["outputs"],
+        ShellVariable::Associative(BTreeMap::from([("out".into(), "/build/out".into())]))
+    );
+    assert_eq!(
+        dev_env.variables["EXPORTED_FROM_ENV"],
+        ShellVariable::Exported("from-env".into())
+    );
+
+    let captured = plan.capture_env().unwrap();
+    assert_eq!(captured.variables["EXPORTED_FROM_ENV"], "from-env");
+    assert!(!captured.variables.contains_key("NIX_ATTRS_JSON_FILE"));
+    assert!(!captured.variables.contains_key("NIX_ATTRS_SH_FILE"));
+    assert!(
+        captured
+            .hook
+            .as_deref()
+            .unwrap()
+            .starts_with("printf 'hook:")
     );
 }
 
@@ -479,4 +775,127 @@ exit 37
         .unwrap();
     fs::set_permissions(root.join(cwd), fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(status.code(), Some(125));
+}
+
+#[test]
+fn multi_output_and_non_out_dev_shells_plan_and_validate_outputs() {
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let make_closure = |outputs_expr: &str, extra: &str| {
+        let flake = format!(
+            r#"{{
+              outputs = {{ self }}:
+                let
+                  system = "{system}";
+                  boot = derivation {{ name = "boot"; inherit system; builder = "/never"; }};
+                  shell = "${{boot}}/bin/sh";
+                  stdenv = derivation {{ name = "stdenv"; inherit system shell; builder = shell; }};
+                in {{
+                  devShells.{system}.default = derivation {{
+                    name = "dev"; inherit system stdenv;
+                    builder = shell;
+                    args = [ "-c" "exit 99" ];
+                    outputs = {outputs_expr};
+                    {extra}
+                  }};
+                }};
+            }}"#
+        );
+        let nar = nar_from_files([("flake.nix", flake.as_bytes(), false)]).unwrap();
+        let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+        installable_closure(
+            r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+            &root,
+            &BTreeMap::new(),
+            &system,
+            Installable::DevShell(None),
+        )
+        .unwrap()
+    };
+    let make_objects = |dir: &Path, closure: &FlakeClosure| {
+        let objects: Vec<_> = ["stdenv", "boot"]
+            .into_iter()
+            .map(|name| {
+                let drv = closure
+                    .derivations
+                    .values()
+                    .find(|drv| drv.json["name"] == name)
+                    .unwrap();
+                let path = dir.join(name);
+                fs::create_dir_all(path.join("bin")).unwrap();
+                LocalObject {
+                    store_path: drv.outputs["out"].clone(),
+                    nar_hash: format!("sha256:{}", "0".repeat(52)),
+                    path,
+                    references: Default::default(),
+                }
+            })
+            .collect();
+        fs::write(objects[1].path.join("bin/sh"), "").unwrap();
+        objects
+    };
+
+    // Multiple outputs: ["out" "dev"]
+    let temp = tempfile::tempdir().unwrap();
+    let mut closure = make_closure(
+        r#"[ "out" "dev" ]"#,
+        r#"DEV_PREFIX = builtins.placeholder "dev";"#,
+    );
+    let objects = make_objects(temp.path(), &closure);
+    let plan = DevShellPlan::new(&closure, &objects);
+    assert!(plan.is_ok(), "unexpected error: {:?}", plan.err());
+
+    // passAsFile for a declared non-`out` output must be rejected.
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["passAsFile"] =
+        json!("dev");
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects),
+        Err(BuildError::Unsupported(_))
+    ));
+
+    // Single non-`out` output: ["bin"]
+    let temp2 = tempfile::tempdir().unwrap();
+    let mut closure2 = make_closure(r#"[ "bin" ]"#, "");
+    let objects2 = make_objects(temp2.path(), &closure2);
+    let plan2 = DevShellPlan::new(&closure2, &objects2);
+    assert!(plan2.is_ok(), "unexpected error: {:?}", plan2.err());
+
+    // Inconsistent root.outputs must be rejected.
+    closure2
+        .derivations
+        .get_mut(&closure2.drv_path)
+        .unwrap()
+        .outputs
+        .insert(
+            "bin".into(),
+            "/nix/store/00000000000000000000000000000000-wrong".into(),
+        );
+    assert!(matches!(
+        DevShellPlan::new(&closure2, &objects2),
+        Err(BuildError::Invalid(_))
+    ));
+
+    // Output names containing `?` and case-folded pairs plan cleanly
+    // because build-directory slots are normalized. (`=` is already rejected
+    // as an invalid environment variable key.)
+    for expr in [r#"[ "out" "c?d" ]"#, r#"[ "dev" "Dev" ]"#] {
+        let temp3 = tempfile::tempdir().unwrap();
+        let closure3 = make_closure(expr, "");
+        let objects3 = make_objects(temp3.path(), &closure3);
+        let plan3 = DevShellPlan::new(&closure3, &objects3);
+        assert!(plan3.is_ok(), "{expr}: {:?}", plan3.err());
+    }
+
+    // Relative-component output names `.` and `..` must be rejected.
+    for expr in [r#"[ "." ]"#, r#"[ ".." ]"#] {
+        let temp3 = tempfile::tempdir().unwrap();
+        let closure3 = make_closure(expr, "");
+        let objects3 = make_objects(temp3.path(), &closure3);
+        assert!(
+            matches!(
+                DevShellPlan::new(&closure3, &objects3),
+                Err(BuildError::Unsupported(_))
+            ),
+            "expected Unsupported for {expr}"
+        );
+    }
 }

@@ -82,6 +82,7 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  char cwd[1024];\n\
                  return !getcwd(cwd, sizeof cwd) || puts(cwd) < 0;\n\
                }}\n\
+               if (argc == 4 && !strcmp(argv[1], \"-ln\")) return symlink(argv[2], argv[3]) != 0;\n\
                if (argc == 2)\n\
                  return fstat(1, &out) || fstat(2, &err) || !S_ISFIFO(out.st_mode) || !S_ISFIFO(err.st_mode);\n\
                if (argc == 3) {{\n\
@@ -118,6 +119,7 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
             (edge(PROBE_DRV), PROBE.into()),
         ]),
         sandbox_paths: BTreeMap::from([("/bin/sh".into(), format!("{TOOL}/bin/sh"))]),
+        cores: None,
     };
     (builds, inputs)
 }
@@ -1131,6 +1133,90 @@ fn stale_recovery_keeps_build_directories_it_did_not_create() {
     fs::remove_dir_all(top).unwrap();
 }
 
+/// When removing a stale build directory fails after renaming it to
+/// `.removing-*`, the name stays recorded on the store directory and the
+/// next attempt finishes removing it instead of orphaning the tree.
+#[test]
+fn stale_recovery_resumes_removing_directory_on_retry() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let json = multi(None);
+    let store = Path::new(MULTI_STORE);
+    let top = build_top();
+    let top = Path::new(&top);
+    let ours = top.file_name().unwrap().to_str().unwrap();
+
+    fs::DirBuilder::new().mode(0o700).create(top).unwrap();
+    fs::write(top.join("leftover"), "x").unwrap();
+    leave_store(Some(ours));
+    record_created(top);
+
+    *super::FAIL_REMOVE.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    let first = build_multi(&json);
+    assert!(
+        first
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("injected removal failure")),
+        "{first:?}"
+    );
+    assert!(!top.exists());
+    assert!(store.exists());
+    let left = super::Left::read(store).unwrap();
+    let id = left.identity.expect("recorded build id");
+    let removing = left.removing.clone().expect("recorded .removing-* path");
+    assert!(removing.exists(), "{}", removing.display());
+    assert_eq!(fs::read_to_string(removing.join("leftover")).unwrap(), "x");
+    assert!(left.paths().contains(&removing));
+    let refusal = left.refusal();
+    let removing_text = removing.display().to_string();
+    assert!(refusal.contains(&removing_text), "{refusal}");
+    assert!(refusal.contains(&id.to_string()), "{refusal}");
+
+    // A non-private `.removing-*` directory with the recorded identity must
+    // fail closed and preserve the store directory and REMOVING_MARKER.
+    fs::set_permissions(&removing, fs::Permissions::from_mode(0o755)).unwrap();
+    let blocked = build_multi(&json);
+    assert!(
+        blocked
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("not private")),
+        "{blocked:?}"
+    );
+    assert!(removing.exists(), "{}", removing.display());
+    assert!(store.exists());
+    assert_eq!(
+        super::Left::read(store).unwrap().removing.as_deref(),
+        Some(removing.as_path())
+    );
+    fs::set_permissions(&removing, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let second = build_multi(&json);
+    assert!(second.is_ok(), "{second:?}");
+    assert!(!removing.exists(), "{}", removing.display());
+    assert!(!top.exists());
+    assert!(!store.exists());
+}
+
+#[test]
+fn valid_removing_names_require_exact_build_prefix_and_digits() {
+    let build = "mise-pkg-build-0123456789abcdef0123456789abcdef";
+    assert!(super::is_valid_removing_name(
+        build,
+        &format!("{build}.removing-123-456789")
+    ));
+    for bad in [
+        format!("{build}.removing--456"),
+        format!("{build}.removing-123-"),
+        format!("{build}.removing-abc-456"),
+        format!("{build}.removing-123-456/x"),
+        format!("{build}-other.removing-123-456"),
+        "other.removing-123-456".to_owned(),
+        build.to_owned(),
+    ] {
+        assert!(!super::is_valid_removing_name(build, &bad), "{bad}");
+    }
+}
+
 /// When the build fails after starting its builder, here as recording its
 /// process group runs out of space once the builder runs, the builder is
 /// stopped before the directories are removed.
@@ -1212,4 +1298,111 @@ fn builder_output_is_reported_line_by_line() {
         })
         .collect();
     assert_eq!(lines, ["one", "two", "three"]);
+}
+
+#[test]
+fn builds_and_stages_symlink_root_outputs() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (builds, inputs) = fixture(&root);
+
+    let mut doc = document("");
+    // First node produces a subpath symlink root (`out`) and a whole-object
+    // symlink root (`dev`). Second node consumes both and produces a symlink root.
+    doc["derivations"][MULTI]["args"][2] = json!(
+        r#"
+        "$probe/bin/probe" -ln "$tool/data" "$out"
+        "$probe/bin/probe" -ln "$tool" "$dev"
+        "#
+    );
+    doc["derivations"][ATTRS]["structuredAttrs"] = serde_json::Value::Null;
+    doc["derivations"][ATTRS]["args"][2] = json!(
+        r#"
+        read -r line < "$multi"
+        test "$line" = tool
+        read -r line < "$dev/data"
+        test "$line" = tool
+        "$probe/bin/probe" -ln "$dev/data" "$out"
+        "#
+    );
+    doc["derivations"][ATTRS]["env"] = json!({
+        "builder": format!("{TOOL}/bin/sh"),
+        "name": "attrs",
+        "system": host_system(),
+        "outputs": "out",
+        "out": ATTRS_OUT,
+        "multi": OUT,
+        "dev": DEV,
+        "probe": PROBE,
+    });
+    doc["derivations"][ATTRS]["inputs"]["drvs"][PROBE_DRV] =
+        json!({ "outputs": ["out"], "dynamicOutputs": {} });
+
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, ATTRS, &builds, &inputs).unwrap();
+    let nodes = graph
+        .execute_each_trusted(&mut BuildCache::default(), None)
+        .unwrap();
+    let [(_, multi, _), (_, attrs, _)] = &nodes[..] else {
+        panic!("expected two nodes")
+    };
+    assert_eq!(
+        fs::read_link(&multi["out"].object.path).unwrap(),
+        Path::new(&format!("{TOOL}/data"))
+    );
+    assert_eq!(
+        fs::read_link(&multi["dev"].object.path).unwrap(),
+        Path::new(TOOL)
+    );
+    assert_eq!(
+        multi["out"].object.references,
+        [TOOL].map(String::from).into()
+    );
+    assert_eq!(
+        multi["dev"].object.references,
+        [TOOL].map(String::from).into()
+    );
+    let final_out = &attrs["out"];
+    assert_eq!(
+        fs::read_link(&final_out.object.path).unwrap(),
+        Path::new(&format!("{DEV}/data"))
+    );
+    let prefix = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
+        .unwrap();
+    let relocated = final_out.relocate(prefix.path(), prefix.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(&relocated.objects[0].path).unwrap(),
+        "tool\n"
+    );
+    let _ = jdix_relocate::remove_tree(prefix.path());
+
+    // External and relative root symlinks fail closed.
+    for bad in [
+        r#""$probe/bin/probe" -ln /bin/sh "$out"; "$probe/bin/probe" -ln "$tool" "$dev""#,
+        r#""$probe/bin/probe" -ln bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/data "$out"; "$probe/bin/probe" -ln "$tool" "$dev""#,
+    ] {
+        let fail_builds = root.join(format!("fail-{}", bad.len()));
+        fs::create_dir(&fail_builds).unwrap();
+        let mut bad_doc = document("");
+        bad_doc["derivations"]
+            .as_object_mut()
+            .unwrap()
+            .remove(ATTRS);
+        bad_doc["derivations"][MULTI]["args"][2] = json!(bad);
+        let plan = BuildGraph::from_json(
+            &serde_json::to_vec(&bad_doc).unwrap(),
+            MULTI,
+            &fail_builds,
+            &inputs,
+        )
+        .unwrap();
+        assert!(
+            plan.execute_trusted(&mut BuildCache::default()).is_err(),
+            "{bad}"
+        );
+    }
 }

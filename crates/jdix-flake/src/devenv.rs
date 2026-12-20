@@ -39,6 +39,8 @@ const NOT_IN_SCRIPT: &[&str] = &[
 #[cfg(target_os = "linux")]
 const SANDBOX_ONLY: &[&str] = &[
     "HOSTNAME",
+    "NIX_ATTRS_JSON_FILE",
+    "NIX_ATTRS_SH_FILE",
     "NIX_SSL_CERT_FILE",
     "OPTIND",
     "PWD",
@@ -531,6 +533,17 @@ fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Capt
         attribute: closure.attribute.clone(),
     };
     let with_origin = |mut captured: Captured| {
+        if let Some(var) = captured
+            .env
+            .get_mut("variables")
+            .and_then(|v| v.get_mut("NIX_BUILD_CORES"))
+            .and_then(Value::as_object_mut)
+        {
+            var.insert(
+                "value".into(),
+                Value::String(build_cores(session.settings.cores)),
+            );
+        }
         captured.origin = Some(origin.clone());
         captured
     };
@@ -543,7 +556,14 @@ fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Capt
         return Ok(with_origin(saved));
     }
 
-    let plan = dev_shell_plan(session, &flake.snapshot, closure, &runtime, &fetches)?;
+    let plan = dev_shell_plan(
+        session,
+        &flake.snapshot,
+        &inputs,
+        closure,
+        &runtime,
+        &fetches,
+    )?;
     capture_plan(session, &plan, closure.drv_path.as_str(), &runtime).map(with_origin)
 }
 
@@ -578,6 +598,7 @@ fn unsupported() -> Error {
 fn dev_shell_plan(
     session: &Session,
     snapshot: &jdix_nix_build::LocalFlake,
+    inputs: &jdix_nix_build::FetchedSources,
     closure: &jdix_nix_build::FlakeClosure,
     runtime: &Runtime,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
@@ -595,9 +616,15 @@ fn dev_shell_plan(
             &runtime.store,
         )?);
     }
-    match snapshot.dev_shell_recorded(closure, &session.client.borrow(), &runtime.store, |key| {
-        session.substitute(key)
-    }) {
+    let substituter = session.substituter();
+    let result = snapshot.dev_shell_recorded_concurrent(
+        closure,
+        &session.client.borrow(),
+        &runtime.store,
+        |key| substituter.get(key),
+    );
+    substituter.flush_debug(&*session.report);
+    match result {
         Ok((plan, receipt)) => {
             runtime.publish_for(&identity, &Saved { receipt })?;
             Ok(plan)
@@ -609,7 +636,7 @@ fn dev_shell_plan(
             session.report.debug(&format!(
                 "building the development shell's inputs: {substitution}"
             ));
-            local_plan(session, snapshot, closure, fetches)
+            local_plan(session, snapshot, inputs, closure, fetches)
         }
     }
 }
@@ -617,6 +644,7 @@ fn dev_shell_plan(
 fn local_plan(
     session: &Session,
     snapshot: &jdix_nix_build::LocalFlake,
+    inputs: &jdix_nix_build::FetchedSources,
     closure: &jdix_nix_build::FlakeClosure,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
 ) -> Result<DevShellPlan> {
@@ -635,18 +663,36 @@ fn local_plan(
     let (store, builds) = (work.join("store"), work.join("builds"));
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
-    let recorded = snapshot.plan_dev_shell_recorded(
+    let mut options = jdix_nix_build::PlanOptions::new()
+        .with_inputs(inputs)
+        .with_fetches(fetches);
+    if let Some(cores) = session.settings.cores {
+        options = options.with_cores(cores);
+    }
+    let substituter = session.substituter();
+    let recorded = snapshot.plan_dev_shell_recorded_concurrent(
         closure,
         &session.client.borrow(),
         jdix_nix_build::BuildDirs::new(&store, &builds),
-        jdix_nix_build::PlanOptions::new().with_fetches(fetches),
-        |key: &str| session.substitute(key),
-    )?;
+        options,
+        |key: &str| substituter.get(key),
+    );
+    substituter.flush_debug(&*session.report);
+    let recorded = recorded?;
     crate::realise::announce(&*session.report, recorded.plan());
-    let http = session.http.clone();
+    let mut send = session.sender();
     let (plan, _receipt) =
-        recorded.realize_dev_shell_trusted_with_downloads(closure, |url: &str| http.get(url))?;
+        recorded.realize_dev_shell_trusted_with_requests(closure, |request| send(request))?;
     Ok(plan)
+}
+
+fn build_cores(cores: Option<u32>) -> String {
+    match cores {
+        Some(0) | None => std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .to_string(),
+        Some(n) => n.to_string(),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -688,10 +734,8 @@ fn capture_plan(
                 let v = match name.as_str() {
                     "name" => format!("{v}-env"),
                     "OLDPWD" => String::new(),
-                    // As a builder sees it with `cores = 0`: every CPU.
-                    "NIX_BUILD_CORES" => std::thread::available_parallelism()
-                        .map_or(1, usize::from)
-                        .to_string(),
+                    // As a builder sees it: `0` (or unset) means every CPU.
+                    "NIX_BUILD_CORES" => build_cores(session.settings.cores),
                     _ => logical(v),
                 };
                 let kind = if matches!(var, ShellVariable::Exported(_)) {

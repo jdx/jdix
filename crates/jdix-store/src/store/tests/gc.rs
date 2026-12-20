@@ -734,4 +734,61 @@ fn bootstrap_requires_an_existing_parent_and_creates_only_the_store() {
         .unwrap();
 }
 
+#[test]
+fn registry_tracks_pins_and_reclaims_symlink_root_objects() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let dep_bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &dep_bytes, &dep_bytes);
+    let root_bytes = nar(&[
+        "(",
+        "type",
+        "symlink",
+        "target",
+        &format!("{DEP}/file"),
+        ")",
+    ]);
+    let root = Cache::signed(ROOT, DEP, &root_bytes, &root_bytes);
+    let installed = registry
+        .install(&root.client, ROOT, |key| {
+            if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                Ok(dep.fetch(key))
+            } else {
+                Ok(root.fetch(key))
+            }
+        })
+        .unwrap();
+    let root_obj = installed.objects()[0].object.clone();
+    let dep_obj = installed.objects()[1].object.clone();
+    // Re-initializing over an existing symlink-root object succeeds.
+    drop(installed);
+    let registry = Registry::initialize(&store).unwrap();
+    let lease = registry.lease(&root_obj).unwrap();
+    let entries = [
+        Entry {
+            object: &root_obj,
+            unreferenced_since: None,
+        },
+        Entry {
+            object: &dep_obj,
+            unreferenced_since: None,
+        },
+    ];
+    assert!(
+        registry
+            .plan(&inventory(&entries), 1, 0)
+            .unwrap()
+            .objects
+            .iter()
+            .all(|d| !d.is_candidate())
+    );
+    drop(lease);
+    let report = registry
+        .reclaim(&root.client, 2, 0, 10, || Ok(Vec::new()))
+        .unwrap();
+    assert_eq!(report.objects, 2);
+    assert!(!store.join(NAME).exists() && !store.join(&DEP[PREFIX.len()..]).exists());
+}
+
 mod owner;

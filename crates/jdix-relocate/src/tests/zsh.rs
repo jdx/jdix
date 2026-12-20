@@ -410,3 +410,46 @@ fn streamed_scan_finds_tokenized_references_after_overlapping_mentions() {
         }
     }
 }
+
+/// Match `next_reference`: a Dash-tokenized hash requires a detokenized name
+/// byte after it, including across a 1 MiB read boundary.
+#[test]
+fn streamed_scan_requires_name_byte_after_dash_token() {
+    let hash = "1".repeat(32);
+    let boundary = 1 << 20;
+    let scan = |bytes: &[u8]| {
+        binary::zsh::tokenized_reference(bytes.len() as u64, |at, buffer| {
+            let at = at as usize;
+            buffer.copy_from_slice(&bytes[at..at + buffer.len()]);
+            Ok(())
+        })
+        .unwrap()
+    };
+    let mention = |next: u8| {
+        let mut bytes = format!("/nix/store/{hash}").into_bytes();
+        bytes.push(0x9b); // DASH
+        bytes.push(next);
+        bytes
+    };
+    // Test positions where the name byte falls before, at, and after the 1 MiB boundary.
+    for at in boundary - 50..boundary + 2 {
+        // No name byte (NUL) after the Dash token: accepted (scan returns false).
+        let mut bytes = vec![0; 2 * boundary];
+        let m = mention(0);
+        bytes[at..at + m.len()].copy_from_slice(&m);
+        assert!(!scan(&bytes), "no name byte at {at}");
+        // Tokenized name bytes (Dash 0x9b, Equals 0x8d, Quest 0x97): refused (scan returns true).
+        for next in [0x9b, 0x8d, 0x97] {
+            let mut bytes = vec![0; 2 * boundary];
+            let m = mention(next);
+            bytes[at..at + m.len()].copy_from_slice(&m);
+            assert!(scan(&bytes), "tokenized byte {next:#x} at {at}");
+        }
+    }
+    // Also check when the Dash token is the very last byte of the file.
+    let mut eof = vec![0; boundary - 44];
+    eof.extend_from_slice(format!("/nix/store/{hash}").as_bytes());
+    eof.push(0x9b);
+    assert_eq!(eof.len(), boundary);
+    assert!(!scan(&eof));
+}

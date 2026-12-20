@@ -26,6 +26,11 @@ pub struct Config {
     pub bash_prompt_prefix: Option<String>,
     pub bash_prompt_suffix: Option<String>,
     pub connect_timeout: u64,
+    /// `cores` from nix.conf, `--option cores`, or `--cores`. `0` means every
+    /// available CPU, as in Nix.
+    pub cores: Option<u32>,
+    /// `host[:port]=token` entries from `access-tokens` / `extra-access-tokens`.
+    pub access_tokens: Vec<String>,
     /// `offline = true` in jdix's own configuration.
     pub offline: bool,
     /// Private store root override from `JDIX_ROOT` or global `config.toml`.
@@ -49,6 +54,8 @@ impl Default for Config {
             bash_prompt_prefix: None,
             bash_prompt_suffix: None,
             connect_timeout: 10,
+            cores: None,
+            access_tokens: Vec::new(),
             offline: false,
             root: None,
             cache_dir: None,
@@ -87,10 +94,8 @@ impl Config {
             config.accept_flake_config = accept;
         }
         config.refuse_flake_config = refused(globals);
-        if let Some(cores) = globals.cores.filter(|&n| n != 1) {
-            super::warn(&format!(
-                "jdix ignores 'cores = {cores}': builders always see NIX_BUILD_CORES=1"
-            ));
+        if let Some(cores) = globals.cores {
+            config.cores = Some(cores);
         }
         if globals.no_warn_dirty {
             config.warn_dirty = false;
@@ -163,6 +168,7 @@ impl Config {
         match base {
             "substituters" => list(&mut self.substituters),
             "trusted-public-keys" => list(&mut self.trusted_public_keys),
+            "access-tokens" => list(&mut self.access_tokens),
             "require-sigs" => {
                 if !boolean(name, value)? {
                     return Err(Error::Unsupported(
@@ -181,6 +187,11 @@ impl Config {
                     Error::msg(format!("invalid value '{value}' for setting '{name}'"))
                 })?
             }
+            "cores" => {
+                self.cores = Some(value.parse().map_err(|_| {
+                    Error::msg(format!("invalid value '{value}' for setting '{name}'"))
+                })?)
+            }
             "experimental-features" => {}
             _ => {
                 self.ignored.insert(name.to_owned());
@@ -198,6 +209,8 @@ pub struct NixCaches {
     pub substituters_origin: Option<String>,
     pub trusted_public_keys: Vec<String>,
     pub trusted_public_keys_origin: Option<String>,
+    pub cores: Option<u32>,
+    pub access_tokens: Vec<String>,
     pub active_files: Vec<PathBuf>,
 }
 
@@ -208,6 +221,8 @@ impl Default for NixCaches {
             substituters_origin: None,
             trusted_public_keys: vec![DEFAULT_KEY.into()],
             trusted_public_keys_origin: None,
+            cores: None,
+            access_tokens: Vec::new(),
             active_files: Vec::new(),
         }
     }
@@ -262,6 +277,8 @@ pub fn load_nix_caches() -> Result<NixCaches> {
     }
     out.substituters = config.substituters;
     out.trusted_public_keys = config.trusted_public_keys;
+    out.cores = config.cores;
+    out.access_tokens = config.access_tokens;
     Ok(out)
 }
 
@@ -440,5 +457,31 @@ mod tests {
         c.read_text("include other.conf\n!include missing.conf\n", dir.path(), 0)
             .unwrap();
         assert!(!c.warn_dirty);
+    }
+
+    #[test]
+    fn cores_setting_is_parsed_and_not_ignored() {
+        let mut c = Config::default();
+        c.read_text("cores = 4\n", Path::new("/"), 0).unwrap();
+        assert_eq!(c.cores, Some(4));
+        assert!(!c.ignored.contains("cores"));
+        c.set("cores", "0").unwrap();
+        assert_eq!(c.cores, Some(0));
+        assert!(c.set("cores", "all").is_err());
+    }
+
+    #[test]
+    fn access_tokens_setting_is_parsed_and_netrc_file_remains_ignored() {
+        let mut c = Config::default();
+        c.read_text(
+            "access-tokens = github.com=tok1\nextra-access-tokens = gitlab.com=tok2 github.com=tok1\nnetrc-file = /tmp/netrc\n",
+            Path::new("/"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(c.access_tokens, ["github.com=tok1", "gitlab.com=tok2"]);
+        assert!(!c.ignored.contains("access-tokens"));
+        assert!(!c.ignored.contains("extra-access-tokens"));
+        assert!(c.ignored.contains("netrc-file"));
     }
 }

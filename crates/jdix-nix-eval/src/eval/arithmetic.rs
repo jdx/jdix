@@ -82,7 +82,7 @@ impl<'a> Eval<'a> {
                 | Head::Set(_)
                 | Head::Path(_)
                 | Head::LexicalPath(..)),
-            ) if self.archive_mode() => {
+            ) if self.path_mode() => {
                 let mut output = StringBuffer::default();
                 // In Nix 2.36 only a string on the left requests a store
                 // copy. A set starts concatenation with lexical paths,
@@ -112,12 +112,12 @@ impl<'a> Eval<'a> {
             ) => return Err(crate::Error::Unsupported("non-UTF-8 string")),
             #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::LexicalPath(..), Head::ByteString(_, None))
-                if self.archive_mode() =>
+                if self.path_mode() =>
             {
                 return Err(crate::Error::Unsupported("non-UTF-8 string"));
             }
             #[cfg(feature = "verified-sources")]
-            (Arithmetic::Add, Head::Path(base), Head::String(suffix)) if self.archive_mode() => {
+            (Arithmetic::Add, Head::Path(base), Head::String(suffix)) if self.path_mode() => {
                 if suffix.is_empty() {
                     Head::Path(base)
                 } else {
@@ -129,7 +129,7 @@ impl<'a> Eval<'a> {
             // ./patches + /a/b.patch names ./patches/a/b.patch.
             #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::Path(base), Head::LexicalPath(suffix, _))
-                if self.archive_mode() =>
+                if self.path_mode() =>
             {
                 if suffix.as_ref() == "/" {
                     Head::Path(base)
@@ -149,7 +149,7 @@ impl<'a> Eval<'a> {
             // back. The suffix cannot select another input or a descendant.
             #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::LexicalPath(base, origin), right)
-                if self.archive_mode()
+                if self.path_mode()
                     && matches!(
                         right,
                         Head::String(_) | Head::LexicalPath(..) | Head::Path(_)
@@ -161,7 +161,7 @@ impl<'a> Eval<'a> {
                     Head::Path(path) if base.as_ref() == "/" => return Ok(Head::Path(path)),
                     Head::Path(path) => {
                         let (tree, relative) = path.target();
-                        let (_, root) = self.archive(tree)?;
+                        let root = self.source_root(tree)?;
                         if relative.is_empty() {
                             root.into()
                         } else {
@@ -176,7 +176,7 @@ impl<'a> Eval<'a> {
                 // dirOf ./. + "/" + baseNameOf ./., which pass through /nix/store.
                 if let Some(path) = &origin {
                     let (tree, relative) = path.target();
-                    if relative.is_empty() && self.archive(tree)?.1 == joined {
+                    if relative.is_empty() && self.source_root(tree)? == joined {
                         return Ok(Head::Path(path.clone()));
                     }
                 }
@@ -223,23 +223,32 @@ impl<'a> Eval<'a> {
             Err(error) => return Err(error),
         };
         let (tree, relative) = base.target();
-        let joined = match suffix.strip_prefix('/') {
-            Some(rest) => crate::bundle::lexical_join(relative, rest).ok_or(error.clone())?,
+        let raw = match suffix.strip_prefix('/') {
+            Some(rest) => format!("{relative}/{rest}"),
             None if relative.is_empty() => return Err(error),
             None => format!("{relative}{suffix}"),
         };
-        let ordinary = !joined.contains(['\0', '\\', ':'])
-            && joined
-                .split('/')
-                .all(|part| !matches!(part, "" | "." | ".."));
-        if !ordinary || !joined.split('/').any(|part| part.len() > 255) {
+        if !raw.split('/').any(|part| part.len() > 255) {
             return Err(error);
         }
-        let (_, root) = self.archive(tree)?;
+        let joined = match suffix.strip_prefix('/') {
+            Some(rest) => crate::bundle::lexical_join(relative, rest).ok_or(error.clone())?,
+            None => crate::bundle::lexical_join(String::new(), &raw).ok_or(error.clone())?,
+        };
+        if joined.contains(['\0', '\\', ':']) {
+            return Err(error);
+        }
+        // A long component cancelled by `..` leaves a valid archive path.
+        if joined.is_empty() || !joined.split('/').any(|part| part.len() > 255) {
+            return Ok(Head::Path(Rc::new(
+                crate::bundle::SourcePath::archive_entry(tree, &joined)?,
+            )));
+        }
+        if joined.len() > crate::bundle::MAX_PATH {
+            return Err(error);
+        }
+        let root = self.source_root(tree)?;
         let text = format!("{root}/{joined}");
-        if text.len() > crate::bundle::MAX_PATH {
-            return Err(error);
-        }
         Ok(Head::LexicalPath(text.into(), None))
     }
 }
@@ -248,7 +257,7 @@ impl<'a> Eval<'a> {
 /// already charged, and its result by the longest path an archive allows.
 #[cfg(feature = "verified-sources")]
 fn lexical_join(text: &str) -> Result<String> {
-    if text.contains('\0') || text.len() > 2 * crate::bundle::MAX_PATH {
+    if text.contains('\0') {
         return Err(Error::InvalidSourcePath);
     }
     let joined = crate::parse::canonical_absolute(text);

@@ -654,12 +654,7 @@ fn git_declarations_bind_the_transport_and_explicit_options() {
 #[test]
 fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
     for path in [
-        "example.org/tools/helpers",
         "user@github.com/tools/helpers",
-        "github.com:443/tools/helpers",
-        "github.com/tools/..",
-        "github.com/tools/a/b",
-        "github.com/tools/a%2fb",
         "github.com/tools/repo?ref=main",
     ] {
         let url = format!("https://{path}");
@@ -668,6 +663,32 @@ fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
             reconcile(&root, &git_lock(&url).to_string()).is_err(),
             "{path}"
         );
+    }
+    for url in [
+        "file://relative/helpers",
+        "file://host/helpers",
+        "file:///helpers?ref=main",
+        "file:///helpers#frag",
+    ] {
+        let root = ROOT.replace("github:tools/helpers", &format!("git+{url}"));
+        assert!(
+            reconcile(&root, &git_lock(url).to_string()).is_err(),
+            "{url}"
+        );
+    }
+    for url in ["https://example.org/tools/helpers", "file:///work/helpers"] {
+        let root = ROOT.replace("github:tools/helpers", &format!("git+{url}"));
+        let plan = reconcile(&root, &git_lock(url).to_string()).unwrap();
+        let source = plan.nodes["helpers_2"].source.as_ref().unwrap();
+        assert_eq!(source.forge, jdix_nix_eval::locked_inputs::Forge::Git);
+        assert_eq!(source.repo, url);
+        for reference in ["refs/heads/main", "release/v1.0"] {
+            let mut graph = git_lock(url);
+            graph["nodes"]["helpers_2"]["original"]["ref"] = json!(reference);
+            graph["nodes"]["helpers_2"]["locked"]["ref"] = json!(reference);
+            let source = root.replace(url, &format!("{url}?ref={reference}"));
+            reconcile(&source, &graph.to_string()).unwrap();
+        }
     }
     let url = "https://github.com/tools/helpers";
     let root = ROOT.replace("github:tools/helpers", &format!("git+{url}"));

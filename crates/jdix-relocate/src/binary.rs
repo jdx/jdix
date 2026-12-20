@@ -106,6 +106,22 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     {
         return Ok(rewritten);
     }
+    if bytes.starts_with(TYPELIB_MAGIC) {
+        let Some(first) = paths::next_reference(bytes, 0) else {
+            return Ok(Rewritten::UNCHANGED);
+        };
+        check_typelib(bytes)?;
+        if first.start < TYPELIB_HEADER_LEN {
+            return Err(invalid("store reference in GObject typelib header"));
+        }
+        let changed = paths.rewrite(&mut bytes[TYPELIB_HEADER_LEN..])?;
+        report.typelib_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
+    if paths::next_reference(bytes, 0).is_none() {
+        return Ok(Rewritten::UNCHANGED);
+    }
+    let text = !bytes.starts_with(b"\x7fELF") && !is_macho(bytes) && is_relocatable_text(bytes);
     if !paths.rewrite(bytes)? {
         return Ok(Rewritten::UNCHANGED);
     }
@@ -118,7 +134,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
             changed: true,
             sign: true,
         });
-    } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
+    } else if text {
         report.text_files_changed += 1;
     } else {
         return Err(unsupported(
@@ -126,6 +142,35 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         ));
     }
     Ok(Rewritten::changed(true))
+}
+
+/// Whether `bytes` is NUL-free UTF-8 text, or NUL-free non-UTF-8 data (such as
+/// non-UTF-8 `.drv` test fixtures or single-byte-encoded text) where every
+/// store reference sits between ASCII boundaries and no unhandled Mach-O or
+/// Java class magic leads the file. Equal-width in-place rewrites keep every
+/// byte offset unchanged.
+fn is_relocatable_text(bytes: &[u8]) -> bool {
+    if bytes.contains(&0)
+        || matches!(
+            magic(bytes),
+            Some(macho::MH_MAGIC | macho::MH_CIGAM | macho::MH_MAGIC_64 | macho::FAT_MAGIC)
+        )
+    {
+        return false;
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return true;
+    }
+    let mut offset = 0;
+    while let Some(range) = paths::next_reference(bytes, offset) {
+        if (range.start > 0 && !bytes[range.start - 1].is_ascii())
+            || (range.end < bytes.len() && !bytes[range.end].is_ascii())
+        {
+            return false;
+        }
+        offset = range.end;
+    }
+    true
 }
 
 /// The kind of archive whose checksums cover bytes a rename could change,
@@ -322,6 +367,8 @@ pub(crate) fn count_renamed(
         report.python_bytecode_changed += 1;
     } else if head.starts_with(b"\x7fELF") {
         report.elf_files_changed += 1;
+    } else if head.starts_with(TYPELIB_MAGIC) {
+        report.typelib_files_changed += 1;
     } else if text() {
         report.text_files_changed += 1;
     }
@@ -379,6 +426,48 @@ fn python_source_hash(bytes: &mut [u8], source: &[u8], paths: &Paths) -> io::Res
     }
     bytes[8..16].copy_from_slice(&python::source_hash(magic, &relocated));
     Ok(true)
+}
+
+// GObject Introspection binary typelib format (published GITypelib Internals
+// Header layout). Equal-width store path replacement preserves every offset
+// and length in the file.
+const TYPELIB_MAGIC: &[u8; 16] = b"GOBJ\nMETADATA\r\n\x1a";
+const TYPELIB_HEADER_LEN: usize = 112;
+
+fn check_typelib(bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() < TYPELIB_HEADER_LEN {
+        return Err(invalid("truncated GObject typelib header"));
+    }
+    let major = bytes[0x10];
+    if major != 4 {
+        return Err(unsupported(format!(
+            "GObject typelib major version {major}"
+        )));
+    }
+    let size = word(bytes, 0x28) as usize;
+    if size != bytes.len() {
+        return Err(unsupported(
+            "GObject typelib size does not match little-endian header",
+        ));
+    }
+    for offset in [0x18, 0x20, 0x60] {
+        let value = word(bytes, offset) as usize;
+        if value != 0 && !(TYPELIB_HEADER_LEN..=bytes.len()).contains(&value) {
+            return Err(invalid("GObject typelib section offset out of bounds"));
+        }
+    }
+    for offset in [0x24, 0x2c, 0x30, 0x34, 0x38] {
+        let value = word(bytes, offset) as usize;
+        if value != 0 {
+            if !(TYPELIB_HEADER_LEN..bytes.len()).contains(&value) {
+                return Err(invalid("GObject typelib string offset out of bounds"));
+            }
+            if !bytes[value..].contains(&0) {
+                return Err(invalid("unterminated GObject typelib header string"));
+            }
+        }
+    }
+    Ok(())
 }
 
 // Validate the program headers used by the loader even in stripped ELFs

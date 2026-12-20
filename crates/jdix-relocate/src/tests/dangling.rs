@@ -101,6 +101,12 @@ fn only_references_to_no_object_of_the_closure_dangle() {
     let error = short.rewrite(&mut SOURCE.as_bytes().to_vec()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     assert!(error.to_string().contains("maximum 48 bytes"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("at most {} bytes", crate::MAX_PREFIX_LEN)),
+        "{error}"
+    );
     // However long the name, a path whose hash names no object is text to
     // Nix. nixpkgs' wrapper tests mention one with 5000 bytes. Its alias
     // keeps the length, so it is too long to be any file's name.
@@ -156,4 +162,34 @@ fn dangling_references_are_bounded() {
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     assert!(error.to_string().len() < 200, "{error}");
+}
+
+#[test]
+fn early_prefix_length_check_rejects_too_long_prefix() {
+    assert_eq!(crate::MAX_PREFIX_LEN, 43);
+    let prefix_of_len = |n: usize| format!("/{}", "x".repeat(n - 1));
+    let exact = prefix_of_len(crate::MAX_PREFIX_LEN);
+    let one_over = prefix_of_len(crate::MAX_PREFIX_LEN + 1);
+    let closure_path = format!("{}-a.drv", &HELLO[..43]); // 49 bytes (max 47)
+
+    // Exactly MAX_PREFIX_LEN (43 bytes) fits every possible store path.
+    crate::check_prefix_len(Path::new(&exact), [closure_path.as_str()]).unwrap();
+
+    // Shortest valid store path (/nix/store/<32>-x, 45 bytes) accepts 43 bytes.
+    let shortest = format!("{}-x", &HELLO[..43]);
+    let paths = Paths::new(Path::new(&exact), &jq()).unwrap();
+    assert!(paths.rewrite(&mut shortest.as_bytes().to_vec()).unwrap());
+
+    // One byte over MAX_PREFIX_LEN fails early even though the closure path fits.
+    let error = crate::check_prefix_len(Path::new(&one_over), [closure_path.as_str()]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("43-byte maximum"), "{error}");
+    assert!(error.to_string().contains("shorter prefix"), "{error}");
+
+    // A prefix that cannot fit a closure path fails with that path's maximum.
+    let too_long = prefix_of_len(closure_path.len() - 1);
+    let error = crate::check_prefix_len(Path::new(&too_long), [closure_path.as_str()]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("maximum 47 bytes"), "{error}");
+    assert!(error.to_string().contains("at most 43 bytes"), "{error}");
 }

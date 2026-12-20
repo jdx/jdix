@@ -233,8 +233,9 @@ pub struct ClosureDerivation {
 /// computes it. A deep `.drvPath` dependency includes the referenced
 /// recipes, all their outputs and their transitive sources. A reference
 /// converted by `unsafeDiscardOutputDependency` lists the recipe as a
-/// source without requesting its outputs. These logical identities do
-/// not supply recipe bytes, realise outputs or authorize a builder.
+/// source without requesting its outputs. Recipes referenced as sources carry
+/// their ATerms in [Self::source_derivations]; these logical identities do
+/// not realise outputs or authorize a builder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlakeClosure {
     /// The selected attribute, such as `packages.x86_64-linux.default`,
@@ -262,11 +263,22 @@ pub struct FlakeClosure {
     /// symlink cannot be used as a standalone source. Use `builtins.path`
     /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
-    /// Logical paths read during evaluation. They are disjoint from the
-    /// derivation graph. A planner must also exclude these paths from
-    /// transitive cache references before exposing any inputs to a build.
-    /// This is evaluation evidence, never part of a derivation hash.
-    pub imported_outputs: BTreeSet<String>,
+    /// Real `.drv` recipe references carried by generated text sources
+    /// (such as `builtins.toFile`), keyed by the generated source's full
+    /// store path. Filtered copies and input copies are absent because they
+    /// are reference-free even if their file contents mention a `.drv` path.
+    pub generated_text_references: BTreeMap<String, BTreeSet<String>>,
+    /// Evaluated ATerm text for `.drv` recipes referenced as plain sources
+    /// (such as via `builtins.unsafeDiscardOutputDependency x.drvPath`), plus
+    /// their recursive input `.drv` files, keyed by full `.drv` store path.
+    /// Empty when no derivation references a `.drv` recipe among its sources.
+    pub source_derivations: BTreeMap<String, String>,
+    /// Logical output store paths read during evaluation, mapped to the
+    /// `sha256:<base32>` NAR digest of the verified archive the evaluator read.
+    /// Any build, substitution or runtime closure that requires one of these
+    /// paths must match its evaluated digest. This is evaluation evidence,
+    /// never part of a derivation hash.
+    pub imported_outputs: BTreeMap<String, String>,
 }
 
 impl FlakeClosure {
@@ -450,8 +462,9 @@ pub fn resolve_installable_at_with_git(
 /// locked nodes, additional trees and imported outputs together may number
 /// at most 512. Supplying an [ImportedOutput] explicitly authorizes the
 /// evaluator to read that output for an exact derivation reference.
-/// If the returned graph also needs an output read during evaluation,
-/// evaluation fails before a builder can select different bytes for it.
+/// Every output actually read is recorded in [FlakeClosure::imported_outputs]
+/// with its verified NAR digest so realization can bind any reused output to
+/// the exact bytes evaluation read.
 ///
 /// With [SourceOptions::fetcher], a forced `fetchTree` of a full GitHub
 /// commit or of an HTTPS tarball with a `narHash`, or a `fetchTarball`
@@ -494,7 +507,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
     };
     match run_locked(lock, root, root_dir, inputs, system, job, options)? {
         (Outcome::Closure(found, imported_outputs), ignored_nix_config) => Ok(
-            EvaluationStep::from_selection(found, ignored_nix_config, imported_outputs),
+            EvaluationStep::from_selection(*found, ignored_nix_config, imported_outputs),
         ),
         (Outcome::Printed(..), _) => unreachable!("a closure job prints nothing"),
     }
@@ -533,7 +546,7 @@ impl Job<'_> {
 }
 
 enum Outcome {
-    Closure(closure::Selection, BTreeSet<String>),
+    Closure(Box<closure::Selection>, BTreeMap<String, String>),
     Printed(Option<String>, crate::Printed),
 }
 
@@ -707,14 +720,7 @@ fn run_locked(
             closure::Selection::Ready(found) => found,
             closure::Selection::NeedsOutput { producer, .. } => producer,
         };
-        let imported_outputs = bundle.check_output_overlap(
-            graph.sources.iter().chain(
-                graph
-                    .derivations
-                    .values()
-                    .flat_map(|(outputs, _)| outputs.values()),
-            ),
-        )?;
+        let imported_outputs = bundle.take_read_outputs()?;
         if !imported_outputs.is_empty() {
             // Also check filtered builtins.path copies. A link can be
             // valid in the authenticated output but escape the new root.
@@ -723,7 +729,10 @@ fn run_locked(
                     .map_err(|_| Error::Unsupported("generated source with unconfined links"))?;
             }
         }
-        Ok((Outcome::Closure(result, imported_outputs), ignored))
+        Ok((
+            Outcome::Closure(Box::new(result), imported_outputs),
+            ignored,
+        ))
     });
     if result.is_ok() {
         task.finish();
@@ -740,7 +749,10 @@ pub(crate) fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Met
     } else {
         revision_fields(&pin.rev, &pin.nar_hash)
     };
-    if pin.forge == locked_inputs::Forge::GithubGit {
+    if matches!(
+        pin.forge,
+        locked_inputs::Forge::GithubGit | locked_inputs::Forge::Git
+    ) {
         info.push(("submodules", Meta::Bool(false)));
     }
     if let Some(time) = pin.last_modified {

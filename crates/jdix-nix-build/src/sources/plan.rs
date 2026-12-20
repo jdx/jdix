@@ -32,9 +32,10 @@ impl LocalFlake {
         if let Some(trees) = options.shallow_git {
             trees.verify_selection(self, closure, false)?;
         }
+        let fetched = options.plan_sources(self, closure)?;
         let mut sources = self.plan_sources(closure)?;
-        for (path, nar) in options.plan_sources(closure)? {
-            sources.entry(path).or_insert(nar);
+        for (path, nar) in &fetched {
+            sources.entry(path.clone()).or_insert(nar.as_ref());
         }
         ClosurePlan::for_goal(
             closure,
@@ -46,6 +47,8 @@ impl LocalFlake {
                 git: options.shallow_git,
                 fixed_nars: &FixedOutputNars::default(),
                 public_go_proxy: options.public_go_proxy,
+                sandboxed: true,
+                cores: options.cores,
             },
             fetch,
         )
@@ -87,7 +90,11 @@ impl LocalFlake {
         let missing: Vec<_> = closure
             .sources
             .iter()
-            .filter(|path| !sources.contains_key(*path))
+            .filter(|path| {
+                !sources.contains_key(*path)
+                    && !closure.derivations.contains_key(*path)
+                    && !closure.source_derivations.contains_key(*path)
+            })
             .collect();
         if missing.is_empty() {
             return Ok(sources);

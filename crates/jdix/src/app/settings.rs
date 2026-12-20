@@ -538,6 +538,8 @@ fn resolve_native_with_excluded(
         warn_dirty: settings.warn_dirty,
         system: settings.system,
         connect_timeout: settings.connect_timeout,
+        cores: nix_caches.cores,
+        access_tokens: nix_caches.access_tokens.clone(),
         offline: settings.offline,
         root: settings.root,
         cache_dir: settings.cache_dir,

@@ -66,6 +66,10 @@ pub struct StoreInputs {
     /// as well. Paths under `/nix`, `/build`, `/proc`, `/dev` and `/etc` are
     /// reserved.
     pub sandbox_paths: BTreeMap<String, String>,
+    /// Parallelism exposed to builders as `NIX_BUILD_CORES`. `0` means every
+    /// available CPU, as in Nix. `None` defaults to `1`. Not part of the
+    /// recipe ID or build directory.
+    pub cores: Option<u32>,
 }
 
 /// One isolated build that sees its inputs at their original store paths:
@@ -195,7 +199,7 @@ fn in_system_store(path: &Path) -> Result<bool, BuildError> {
     Ok(true)
 }
 
-fn check_nar_hash(hash: &str) -> bool {
+pub(crate) fn check_nar_hash(hash: &str) -> bool {
     hash.strip_prefix("sha256:").is_some_and(|nix32| {
         nix32.len() == 52
             && nix32.as_bytes()[0] <= b'1'
@@ -279,14 +283,23 @@ pub(super) fn check_sandbox_source(source: &str) -> Result<(), BuildError> {
 pub(super) fn check_references(
     drv: &Derivation,
     allowed: impl Fn(&str) -> bool,
+    sandbox_shell: bool,
 ) -> Result<(), BuildError> {
-    let builder = drv.builder.strip_prefix(STORE).unwrap_or_default();
-    let object = builder.split('/').next().unwrap_or_default();
-    if drv.outputs.values().any(|o| o.path == object) || !allowed(object) {
-        return Err(Invalid(format!(
-            "builder outside the closure: {}",
-            drv.builder
-        )));
+    if drv.builder == "/bin/sh" {
+        if !sandbox_shell {
+            return Err(Unsupported(
+                "builder /bin/sh requires sandbox /bin/sh".into(),
+            ));
+        }
+    } else {
+        let builder = drv.builder.strip_prefix(STORE).unwrap_or_default();
+        let object = builder.split('/').next().unwrap_or_default();
+        if drv.outputs.values().any(|o| o.path == object) || !allowed(object) {
+            return Err(Invalid(format!(
+                "builder outside the closure: {}",
+                drv.builder
+            )));
+        }
     }
     let attrs = drv.structured_attrs.iter().flat_map(structured::strings);
     for value in drv
@@ -345,6 +358,20 @@ impl Pool {
         self.0.get(name)
     }
 
+    pub(crate) fn check_pinned(&self, pinned: &BTreeMap<String, String>) -> Result<(), BuildError> {
+        for object in self.0.values() {
+            if let Some(expected) = pinned.get(&object.store_path)
+                && &object.nar_hash != expected
+            {
+                return Err(Invalid(format!(
+                    "object {} has NAR hash {}, expected {expected} from evaluation",
+                    object.store_path, object.nar_hash
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The roots and every object they reference, transitively.
     pub(crate) fn closure<'a>(
         &self,
@@ -372,9 +399,9 @@ impl Pool {
                 system_checked = true;
             }
             let meta = object.path.symlink_metadata()?;
-            if !(meta.is_dir() || meta.is_file()) {
+            if !(meta.is_dir() || meta.is_file() || meta.is_symlink()) {
                 return Err(Invalid(format!(
-                    "expected a file or directory for {}",
+                    "expected a file, directory or symlink for {}",
                     object.store_path
                 )));
             }
@@ -390,6 +417,14 @@ impl Pool {
     }
 }
 
+pub(crate) fn build_cores(cores: Option<u32>) -> usize {
+    match cores {
+        Some(0) => std::thread::available_parallelism().map_or(1, usize::from),
+        Some(n) => n as usize,
+        None => 1,
+    }
+}
+
 /// Shared inputs of a store-path build. Validated by the caller.
 pub(crate) struct Context<'a> {
     pub builds: &'a Path,
@@ -399,6 +434,9 @@ pub(crate) struct Context<'a> {
     /// outputs then get their own recipe ID and build directory, so a
     /// sandboxed plan never reuses them.
     pub sandboxed: bool,
+    /// Parallelism exposed as `NIX_BUILD_CORES` (`0` = every CPU, `None` = 1).
+    /// Excluded from recipe IDs and build directories, as in Nix.
+    pub cores: Option<u32>,
 }
 
 impl StorePlan {
@@ -436,6 +474,7 @@ impl StorePlan {
             pool: &pool,
             sandbox_paths: &inputs.sandbox_paths,
             sandboxed: true,
+            cores: inputs.cores,
         };
         Self::prepare(&drv, &json, &context, &inputs.bindings)
     }
@@ -495,9 +534,11 @@ impl StorePlan {
         if let Some(out) = outputs.values().find(|out| closure.contains_key(**out)) {
             return Err(Invalid(format!("output {STORE}{out} is also an input")));
         }
-        check_references(drv, |name| {
-            outputs.values().any(|out| *out == name) || closure.contains_key(name)
-        })?;
+        check_references(
+            drv,
+            |name| outputs.values().any(|out| *out == name) || closure.contains_key(name),
+            !context.sandboxed || context.sandbox_paths.contains_key("/bin/sh"),
+        )?;
         let mut sandbox_paths = Vec::new();
         for (target, source) in context.sandbox_paths {
             sandbox_paths.push((target.clone(), mounts::resolve(source, &closure)?));
@@ -531,12 +572,13 @@ impl StorePlan {
             &sandbox_paths,
         ))?);
 
+        let cores = build_cores(context.cores).to_string();
         // Nix's order: defaults, the derivation, then forced build variables.
         let mut env: BTreeMap<String, String> = [
             ("PATH", "/path-not-set"),
             ("HOME", "/homeless-shelter"),
             ("NIX_STORE", "/nix/store"),
-            ("NIX_BUILD_CORES", "1"),
+            ("NIX_BUILD_CORES", cores.as_str()),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))
@@ -781,9 +823,11 @@ impl StorePlan {
         }
         remove_tree(&build)?;
         remove_tree(&etc)?;
-        // Bubblewrap leaves an empty mount point for every mounted object.
-        // Anything else besides the outputs was written by the builder.
+        // Bubblewrap leaves an empty mount point for every bind-mounted object
+        // and a symlink for every symlink-root input. Anything else besides the
+        // outputs was written by the builder.
         let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
+        let mut seen_inputs = 0;
         for entry in fs::read_dir(&store)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -792,16 +836,28 @@ impl StorePlan {
             }
             let path = entry.path();
             let meta = path.symlink_metadata()?;
-            let empty = (meta.is_dir() && path.read_dir()?.next().is_none())
-                || (meta.is_file() && meta.len() == 0);
-            if !(empty && name.to_str().is_some_and(|n| self.closure.contains_key(n))) {
+            let Some(object) = name.to_str().and_then(|n| self.closure.get(n)) else {
+                return Err(BuildError::Output(path));
+            };
+            let source_is_link = object.path.symlink_metadata()?.is_symlink();
+            let ok = if source_is_link {
+                meta.is_symlink() && fs::read_link(&path)? == fs::read_link(&object.path)?
+            } else {
+                (meta.is_dir() && path.read_dir()?.next().is_none())
+                    || (meta.is_file() && meta.len() == 0)
+            };
+            if !ok {
                 return Err(BuildError::Output(path));
             }
+            seen_inputs += 1;
             if meta.is_dir() {
                 fs::remove_dir(path)?;
             } else {
                 fs::remove_file(path)?;
             }
+        }
+        if seen_inputs != self.closure.len() {
+            return Err(BuildError::Output(store.clone()));
         }
         for output in &outputs {
             let path = self.directory.join(output);

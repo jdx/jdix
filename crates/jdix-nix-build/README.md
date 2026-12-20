@@ -119,10 +119,11 @@ Supported fetchers are recognized from the structured attributes of nixpkgs' `fe
 | `fetchurl` | `urls`, empty `postFetch`, `downloadToTemp = false` | The download as a file. `flat` with SHA-256 or SHA-512, or `recursive` with `executable` or `recursiveHash` |
 | `fetchzip`, `fetchFromGitHub` | `downloadToTemp = true` and fetchzip's own `postFetch` with `stripRoot = true` | The unpacked gzip, xz, plain tar or, on Linux and macOS, zstdball, which must have exactly one top-level entry. A lone directory is stripped. `recursive` with SHA-256 |
 | poetry2nix `fetchFromPypi` | bash running the reviewed `fetch-from-pypi.sh` (store name `6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh`), an HTTPS `predictedURL`, empty `curlOpts` | `predictedURL` as a file, `flat`. The script's fallback to PyPI's JSON API is not used, so no request depends on a live index |
+| `fetchgit` | bash running a reviewed nixpkgs `fetchgit/builder.sh` with a bound `-nix-prefetch-git` `fetcher`, an HTTPS `url`, a pinned `rev` (40-digit SHA-1, `refs/...`, or tag name), and no `leaveDotGit`, `deepClone`, `fetchLFS`, `fetchTags`, `sparseCheckout`, `rootDir`, `branchName`, `netrcPhase`, `gitConfigFile`, or fetch hooks (`Fetcher::with_requests` required) | The commit's tree fetched over Git smart HTTP v2 without `.git`, `recursive` with SHA-256. Any `160000` submodule entry fails closed when `fetchSubmodules = true` |
 
 `mirror://<site>/<path>` URLs are resolved with the derivation's `mirrorsListFile`, which must be bound as a source like any other input. Its `declare -a _mirror_<site>=(...)` lines are read, unknown sites are skipped as in `fetchurl`, and the `NIX_MIRRORS_*` and hashed-mirror fallbacks are not used. Downloads are limited to 1 GiB for files and 256 MiB of unpacked NAR for archives. A fetched file over 256 MiB can be mounted as a build input at its store path, but `jdix_relocate` refuses files that large, so it cannot be relocated as a root. An archive is held in memory, bounded by the unpacker's own budget: the NAR limit plus 4 KiB of tar overhead for each of up to 100,000 entries. Archives follow the unpacking rules of `FetchedSources`, and names are written as raw bytes.
 
-Anything else fails with `BuildError::Unsupported` naming the derivation, unless the binary cache has its output. That includes a `fetchurl` with no `https://` or `mirror://` URL, `postFetch` scripts (such as `fetchpatch`), `curlOpts`, `curlOptsList`, `netrcPhase`, `fetchzip` with `stripRoot = false`, zip archives, `fetchgit`, `builtin:fetchurl`, derivations without structured attributes, SHA-1 hashes and the `text` and `git` methods. `execute_trusted` without a `Fetcher` reuses fixed outputs from the `BuildCache` but never downloads one.
+Anything else fails with `BuildError::Unsupported` naming the derivation, unless the binary cache has its output. That includes a `fetchurl` with no `https://` or `mirror://` URL, `postFetch` scripts (such as `fetchpatch`), `curlOpts`, `curlOptsList`, `netrcPhase`, `fetchzip` with `stripRoot = false`, zip archives, `fetchgit` checkouts with submodules, LFS, `.git`, deep clones, sparse checkouts, `rootDir`, or hooks, `builtin:fetchurl`, derivations without structured attributes, SHA-1 hashes and the `text` and `git` methods. `execute_trusted` without a `Fetcher` reuses fixed outputs from the `BuildCache` but never downloads one.
 
 ### Run the sandbox tests
 
@@ -594,7 +595,7 @@ A generated input can be needed before evaluation has requested all the Git tree
 
 ### Record a package with a pinned Go vendor input on Linux
 
-For a direct `goModules` input from the same root-module snapshot, independently approve the exact vendor derivation, signed Go store path and every public module/version pair. The package and vendor recipes must use ordinary environment attributes. A project’s `go.sum` supplies checksums and cannot grant permission to share module names.
+For a direct `goModules` input from the same root-module snapshot (or a filtered subset retaining regular root `go.mod` and `go.sum` files verbatim), independently approve the exact vendor derivation, signed Go store path and every public module/version pair. The package and vendor recipes must use ordinary environment attributes. A project’s `go.sum` supplies checksums and cannot grant permission to share module names.
 
 For a large list, a user can review the complete root `go.sum` once and save its SHA-256 outside the project. Call `root.reviewed_go_modules(expected_sha256)` with that independent digest to get the exact module and version pairs from the snapshot. Every name, including a module with only a `go.mod` checksum, must be safe to send to the public proxy. Never derive approval from the checkout at launch. Changing one byte requires a new review.
 
@@ -705,7 +706,7 @@ For an evaluated flake app, use `let app = AppProgram::new(&resolved)?` and
 `app.stage_recorded(store, clients, fetch)?`. For offline use, call
 `app.replay(&receipt, store, clients)?` with the current selection. Both
 paths reject signed runtime references that overlap generated imports
-used during evaluation. Passing just the store path and executable to
+with a different NAR digest than evaluation read. Passing just the store path and executable to
 the standalone API loses that information. An app can name the output file itself.
 
 The program gets inherited standard streams, a fresh 64 MiB scratch directory, and only its signed runtime objects mounted read-only. Bubblewrap clears the environment and isolates networking. Package and development commands close inherited descriptors above standard streams at launch. This requires Linux 5.11 or later with `close_range` permitted by the host or container policy. Keep the private verbatim store immutable through execution. Pass only trusted programs and safe streams, and impose execution limits in the caller. The receipt uses the same ordered signing clients for offline replay. Keep it private and bound its serialized size as for `SubstitutionReceipt`.

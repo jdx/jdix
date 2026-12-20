@@ -63,6 +63,9 @@ if [[ $mise_dev_dir != "$mise_dev_home" ]] &&
     exit 125
 fi
 trap 'if (( $? == 0 )); then echo "stdenv setup exited before the command" >&2; exit 125; fi' EXIT
+if [[ -n ${NIX_ATTRS_SH_FILE-} ]]; then
+    . "$NIX_ATTRS_SH_FILE" </dev/null >&2
+fi
 . "$stdenv/setup" </dev/null >&2
 mise_setup_status=$?
 if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
@@ -114,9 +117,10 @@ const EXEC: &str = r#"
 exec -- "${mise_dev_argv[@]}"
 "#;
 
-/// A development shell for a single-output stdenv derivation using Bash.
-/// Structured shell roots are unsupported. A structured stdenv input may
-/// still provide the shell used to run a conventional root.
+/// A development shell for a stdenv derivation using Bash.
+/// On Linux structured shell roots (`__structuredAttrs = true`) stage
+/// `.attrs.json` and `.attrs.sh` in `/build`; macOS relocated runs refuse
+/// structured roots. A structured stdenv input may provide the shell on both.
 ///
 /// Like `nix develop --command`, run the tool in the environment initialized
 /// by the shell's stdenv instead of building the shell output. This is a pure,
@@ -129,16 +133,19 @@ pub struct DevShellPlan {
     /// The hook with resolved placeholders. On Linux the output is
     /// `/build/out` here, as in the rest of the environment.
     command_hook: Option<String>,
+    /// Safe build-directory slot name for each declared output.
+    #[cfg(target_os = "linux")]
+    output_slots: BTreeMap<String, String>,
 }
 
 /// A shell configuration that passed [DevShellPlan::preflight].
 struct Checked {
     shell: String,
     drv: Derivation,
-    /// The shell's output path, which Linux rewrites to /build/out here.
-    /// macOS rewrites it at execution, once the work directory is known.
+    /// The shell's output paths, which Linux rewrites to /build/<output> here.
+    /// macOS rewrites them at execution, once the work directory is known.
     #[cfg(target_os = "linux")]
-    out: String,
+    outputs: BTreeMap<String, String>,
     bindings: BTreeMap<Input, String>,
 }
 
@@ -146,6 +153,17 @@ impl DevShellPlan {
     /// Maximum number of non-root files, directories and links combined
     /// in a development snapshot. Hosts can check this before staging inputs.
     pub const MAX_SNAPSHOT_ENTRIES: usize = 16_384;
+
+    /// Fixed byte overhead appended to `scratch` for a relocated development
+    /// shell prefix (`<scratch>/dXXXXXX/s`).
+    pub const SCRATCH_PREFIX_OVERHEAD: usize = 10;
+
+    /// Maximum byte length of a `scratch` directory guaranteed to fit every
+    /// valid store reference (including dangling references) after adding
+    /// [Self::SCRATCH_PREFIX_OVERHEAD].
+    pub const fn max_scratch_len() -> usize {
+        jdix_relocate::MAX_PREFIX_LEN - Self::SCRATCH_PREFIX_OVERHEAD
+    }
 
     /// Plan without running anything. Supply the selected flake closure and
     /// authenticated, immutable store objects for its direct inputs and their
@@ -158,7 +176,7 @@ impl DevShellPlan {
             shell,
             drv,
             #[cfg(target_os = "linux")]
-            out,
+            outputs,
             bindings,
         } = Self::checked(closure)?;
         let pool = Pool::new(objects)?;
@@ -171,45 +189,120 @@ impl DevShellPlan {
             pool: &pool,
             sandbox_paths: &sandbox_paths,
             sandboxed: true,
+            cores: None,
         };
         let mut plan = StorePlan::prepare_unbuilt(&drv, b"dev-shell", &context, &bindings)?;
-        // Never let passAsFile turn the withheld hook into a readable
-        // shellHookPath, or replace a required setup binding by a file.
-        for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
-            if drv.env.contains_key(key) && !plan.env.contains_key(key) {
-                return Err(Unsupported(format!("passAsFile for {key}")));
+        let (hook, command_hook) = match &drv.structured_attrs {
+            Some(attrs) => {
+                let stdenv = attrs.get("stdenv").and_then(|v| v.as_str());
+                if !bindings.values().any(|path| Some(path.as_str()) == stdenv) {
+                    return Err(Invalid("stdenv is not a direct input".into()));
+                }
+                let top_hook = match attrs.get("shellHook") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(_) => return Err(Unsupported("non-string shellHook".into())),
+                };
+                let env_hook = match attrs.get("env").and_then(|v| v.get("shellHook")) {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(_) => return Err(Unsupported("non-string shellHook".into())),
+                };
+                if top_hook.is_some() && env_hook.is_some() {
+                    return Err(Unsupported(
+                        "conflicting shellHook in structuredAttrs and env".into(),
+                    ));
+                }
+                let hook = env_hook.or(top_hook);
+                let replace_placeholders = |mut text: String| {
+                    for (name, output_name) in &plan.outputs {
+                        let placeholder = super::store::placeholder(name);
+                        let out_path = format!("{STORE}{output_name}");
+                        if text.contains(&placeholder) {
+                            text = text.replace(&placeholder, &out_path);
+                        }
+                    }
+                    text
+                };
+                let has_env_hook = attrs
+                    .get("env")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|m| m.contains_key("shellHook"));
+                if attrs.contains_key("shellHook") || has_env_hook {
+                    let mut without_hook = attrs.clone();
+                    without_hook.remove("shellHook");
+                    if let Some(env_map) =
+                        without_hook.get_mut("env").and_then(|v| v.as_object_mut())
+                    {
+                        env_map.remove("shellHook");
+                    }
+                    let (json, sh) = super::structured::files(&without_hook, &plan.outputs);
+                    plan.build_files = vec![
+                        (
+                            super::structured::JSON_FILE.into(),
+                            replace_placeholders(json),
+                        ),
+                        (super::structured::SH_FILE.into(), replace_placeholders(sh)),
+                    ];
+                }
+                let command_hook = hook.as_ref().map(|text| replace_placeholders(text.clone()));
+                (hook, command_hook)
             }
-        }
-        if !bindings
-            .values()
-            .any(|path| Some(path) == plan.env.get("stdenv"))
-        {
-            return Err(Invalid("stdenv is not a direct input".into()));
-        }
-        let hook = drv.env.get("shellHook").cloned();
+            None => {
+                // Never let passAsFile turn the withheld hook into a readable
+                // shellHookPath, or replace a required setup binding by a file.
+                for key in ["shellHook", "stdenv", "IN_NIX_SHELL"]
+                    .into_iter()
+                    .chain(drv.outputs.keys().map(String::as_str))
+                {
+                    if drv.env.contains_key(key) && !plan.env.contains_key(key) {
+                        return Err(Unsupported(format!("passAsFile for {key}")));
+                    }
+                }
+                if !bindings
+                    .values()
+                    .any(|path| Some(path) == plan.env.get("stdenv"))
+                {
+                    return Err(Invalid("stdenv is not a direct input".into()));
+                }
+                (
+                    drv.env.get("shellHook").cloned(),
+                    plan.env.remove("shellHook"),
+                )
+            }
+        };
         plan.builder = shell;
         plan.args = vec!["--noprofile".into(), "--norc".into(), "-c".into()];
         // On macOS the work directory is only known at execution. Rewrite
         // the resolved output placeholders there along with the inputs.
         #[cfg(target_os = "linux")]
+        let mut command_hook = command_hook;
+        #[cfg(target_os = "linux")]
+        let output_slots = output_slots(outputs.keys().cloned());
+        #[cfg(target_os = "linux")]
         {
-            let output = format!("{STORE}{out}");
-            for value in plan
-                .env
-                .values_mut()
-                .chain(plan.build_files.iter_mut().map(|(_, text)| text))
-            {
-                if value.contains(&output) {
-                    *value = value.replace(&output, "/build/out");
+            for (name, out) in &outputs {
+                let output = format!("{STORE}{out}");
+                let target = format!("/build/{}", output_slots[name]);
+                for value in plan
+                    .env
+                    .values_mut()
+                    .chain(plan.build_files.iter_mut().map(|(_, text)| text))
+                    .chain(command_hook.iter_mut())
+                {
+                    if value.contains(&output) {
+                        *value = value.replace(&output, &target);
+                    }
                 }
             }
         }
         plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
-        // Remove the hook before setup, after resolving output placeholders.
         Ok(Self {
-            command_hook: plan.env.remove("shellHook"),
+            command_hook,
             plan,
             hook,
+            #[cfg(target_os = "linux")]
+            output_slots,
         })
     }
 
@@ -229,7 +322,7 @@ impl DevShellPlan {
                 .chain(&closure.sources)
                 .any(|path| path.strip_prefix(STORE) == Some(name))
         };
-        super::store::check_references(&drv, declared)
+        super::store::check_references(&drv, declared, false)
     }
 
     /// [Self::preflight], returning the stdenv shell, the parsed shell
@@ -245,40 +338,88 @@ impl DevShellPlan {
             .ok_or_else(|| Invalid("expected a store derivation".into()))?;
         let root = &closure.derivations[&closure.drv_path];
         let drv: Derivation = serde_json::from_value(root.json.clone())?;
-        // A structured shell can supply hooks and startup settings through
-        // .attrs.sh, outside the environment checks below. Never source it.
-        if drv.structured_attrs.is_some() {
-            return Err(Unsupported(
-                "structured development shell attributes".into(),
-            ));
-        }
         // Never built, so lists that only check its outputs do not apply.
         drv.validate_dev_root(name)?;
         #[cfg(target_os = "macos")]
-        let out = drv.without_build_files()?;
-        #[cfg(target_os = "linux")]
-        let out = drv.single_out()?;
-        if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
-            return Err(Invalid(format!("inconsistent shell output {out}")));
-        }
-        for key in drv.env.keys() {
-            if matches!(key.as_str(), "BASH_ENV" | "ENV" | "SHELLOPTS" | "BASHOPTS")
-                || key.starts_with("BASH_FUNC_")
-            {
-                return Err(Unsupported(format!("shell startup variable {key}")));
+        {
+            if drv.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
+                return Err(Unsupported("passAsFile".into()));
+            }
+            if drv.structured_attrs.is_some() {
+                return Err(Unsupported(
+                    "structured attributes need original store paths; use BuildGraph".into(),
+                ));
             }
         }
-        // Never let passAsFile turn the withheld hook into a readable
-        // shellHookPath, or replace a required setup binding by a file.
-        let pass_as_file: Vec<_> = drv
-            .env
-            .get("passAsFile")
-            .into_iter()
-            .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
+        let outputs: BTreeMap<String, String> = drv
+            .outputs
+            .iter()
+            .map(|(name, output)| (name.clone(), output.path.clone()))
             .collect();
-        for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
-            if drv.env.contains_key(key) && pass_as_file.contains(&key) {
-                return Err(Unsupported(format!("passAsFile for {key}")));
+        if root.outputs.len() != outputs.len()
+            || outputs
+                .keys()
+                .any(|name| root.outputs.get(name) != drv.env.get(name))
+        {
+            return Err(Invalid("inconsistent shell outputs".into()));
+        }
+        match &drv.structured_attrs {
+            Some(attrs) => {
+                for key in attrs.keys() {
+                    check_structured_shell_key(key)?;
+                }
+                if let Some(env_value) = attrs.get("env") {
+                    if let Some(env_map) = env_value.as_object() {
+                        for (key, value) in env_map {
+                            if key.is_empty() || key.contains(['=', '\0']) {
+                                return Err(Invalid(format!("bad environment key {key:?}")));
+                            }
+                            check_structured_shell_key(key)?;
+                            if key == "shellHook" && !value.is_null() && !value.is_string() {
+                                return Err(Unsupported("non-string shellHook".into()));
+                            }
+                        }
+                    } else if !env_value.is_null() {
+                        return Err(Unsupported("non-attrset env in structured shell".into()));
+                    }
+                }
+                if let Some(hook) = attrs.get("shellHook")
+                    && !hook.is_null()
+                    && !hook.is_string()
+                {
+                    return Err(Unsupported("non-string shellHook".into()));
+                }
+                if attrs.get("shellHook").is_some_and(|v| !v.is_null())
+                    && attrs
+                        .get("env")
+                        .and_then(|v| v.get("shellHook"))
+                        .is_some_and(|v| !v.is_null())
+                {
+                    return Err(Unsupported(
+                        "conflicting shellHook in structuredAttrs and env".into(),
+                    ));
+                }
+            }
+            None => {
+                for key in drv.env.keys() {
+                    check_shell_key(key)?;
+                }
+                // Never let passAsFile turn the withheld hook into a readable
+                // shellHookPath, or replace a required setup binding by a file.
+                let pass_as_file: Vec<_> = drv
+                    .env
+                    .get("passAsFile")
+                    .into_iter()
+                    .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
+                    .collect();
+                for key in ["shellHook", "stdenv", "IN_NIX_SHELL"]
+                    .into_iter()
+                    .chain(outputs.keys().map(String::as_str))
+                {
+                    if drv.env.contains_key(key) && pass_as_file.contains(&key) {
+                        return Err(Unsupported(format!("passAsFile for {key}")));
+                    }
+                }
             }
         }
         let mut bindings = BTreeMap::new();
@@ -299,15 +440,16 @@ impl DevShellPlan {
             };
             bindings.insert(edge, path);
         }
-        if !bindings
-            .values()
-            .any(|path| Some(path) == drv.env.get("stdenv"))
-        {
+        let stdenv = match &drv.structured_attrs {
+            Some(attrs) => attrs.get("stdenv").and_then(|v| v.as_str()),
+            None => drv.env.get("stdenv").map(String::as_str),
+        };
+        if !bindings.values().any(|path| Some(path.as_str()) == stdenv) {
             return Err(Invalid("stdenv is not a direct input".into()));
         }
         Ok(Checked {
             #[cfg(target_os = "linux")]
-            out: out.to_string(),
+            outputs,
             shell,
             drv,
             bindings,
@@ -375,7 +517,12 @@ impl DevShellPlan {
             &[] as &[&OsStr],
             Command::output,
         )?;
-        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
+        DevShellEnv::parse(
+            output,
+            self.hook.as_deref(),
+            "/build",
+            self.plan.outputs.keys().map(String::as_str),
+        )
     }
 
     /// Run with inherited stdin, stdout and stderr, in a fresh private /build.
@@ -455,13 +602,15 @@ impl DevShellPlan {
             return Err(BuildError::Failed(output.status));
         }
         let mut environment = environment::parse(&output.stdout)?;
-        environment.outputs.insert(
-            "out".into(),
-            DevShellOutput {
-                store_path: format!("{STORE}{}", self.plan.outputs["out"]),
-                path: "/build/out".into(),
-            },
-        );
+        for (name, path) in &self.plan.outputs {
+            environment.outputs.insert(
+                name.clone(),
+                DevShellOutput {
+                    store_path: format!("{STORE}{path}"),
+                    path: format!("/build/{}", self.output_slots[name]),
+                },
+            );
+        }
         Ok(environment)
     }
 
@@ -642,7 +791,12 @@ impl DevShellPlan {
             .arg("/workspace")
             .output()
             .map_err(SandboxError::Launch)?;
-        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
+        DevShellEnv::parse(
+            output,
+            self.hook.as_deref(),
+            "/build",
+            self.plan.outputs.keys().map(String::as_str),
+        )
     }
 
     /// Run the fixed `head` fragment, setup and then the fixed `tail`
@@ -726,6 +880,42 @@ impl CommandOutcome for Output {
     fn status(self) -> ExitStatus {
         self.status
     }
+}
+
+fn check_shell_key(key: &str) -> Result<(), BuildError> {
+    if matches!(
+        key,
+        "BASH_ENV" | "ENV" | "PROMPT_COMMAND" | "SHELLOPTS" | "BASHOPTS"
+    ) || key.starts_with("BASH_FUNC_")
+    {
+        return Err(Unsupported(format!("shell startup variable {key}")));
+    }
+    Ok(())
+}
+
+fn check_structured_shell_key(key: &str) -> Result<(), BuildError> {
+    check_shell_key(key)?;
+    if matches!(
+        key,
+        "PATH"
+            | "HOME"
+            | "IN_NIX_SHELL"
+            | "NIX_STORE"
+            | "NIX_BUILD_TOP"
+            | "NIX_BUILD_CORES"
+            | "NIX_ATTRS_JSON_FILE"
+            | "NIX_ATTRS_SH_FILE"
+            | "NIX_LOG_FD"
+            | "PWD"
+            | "TERM"
+            | "TMPDIR"
+            | "TMP"
+            | "TEMP"
+            | "TEMPDIR"
+    ) {
+        return Err(Unsupported(key.to_owned()));
+    }
+    Ok(())
 }
 
 fn relative_directory(cwd: &Path) -> Result<PathBuf, BuildError> {
@@ -812,5 +1002,69 @@ impl<'a> Checkout<'a> {
             root: Workspace::ReadOnly(root),
             cwd: directory,
         })
+    }
+}
+
+/// Assign each declared output a safe, unique directory name under the
+/// private build directory.
+///
+/// The `out` output keeps the name `out` for compatibility. Every other
+/// output gets a fixed-width `slot-<hex>` name so names containing `=` or `?`,
+/// relative components like `.` or `..`, or case-folded pairs like `dev`
+/// and `Dev` never fail path validation, escape the build directory, alias
+/// on case-insensitive volumes, or turn one output path into a prefix of
+/// another (for example `$out-0` vs another output's slot).
+pub(super) fn output_slots(outputs: impl IntoIterator<Item = String>) -> BTreeMap<String, String> {
+    let mut slots = BTreeMap::new();
+    let mut index = 0usize;
+    for name in outputs {
+        let slot = if name == "out" {
+            "out".to_owned()
+        } else {
+            let slot = format!("slot-{index:016x}");
+            index += 1;
+            slot
+        };
+        slots.insert(name, slot);
+    }
+    slots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_slots;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn output_slots_are_safe_unique_and_case_distinct() {
+        let mut names: Vec<String> = ["out", "Out", "dev", "Dev", "a=b", "c?d", ".", "..", "out-0"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for i in 0..16 {
+            names.push(format!("extra-{i}"));
+        }
+        let slots = output_slots(names);
+        assert_eq!(slots["out"], "out");
+        let lowered: Vec<String> = slots.values().map(|s| s.to_ascii_lowercase()).collect();
+        let unique: BTreeSet<&String> = lowered.iter().collect();
+        assert_eq!(unique.len(), slots.len());
+        for (i, a) in lowered.iter().enumerate() {
+            for (j, b) in lowered.iter().enumerate() {
+                if i != j {
+                    assert!(!b.starts_with(a), "slot {a:?} is a prefix of {b:?}");
+                }
+            }
+        }
+        for slot in slots.values() {
+            assert!(
+                slot.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "unsafe slot {slot:?}"
+            );
+            assert!(!slot.is_empty());
+        }
+        // Appending trailing text like `-0` to `out` must never collide with another slot.
+        assert!(!lowered.iter().any(|s| s == "out-0"));
     }
 }

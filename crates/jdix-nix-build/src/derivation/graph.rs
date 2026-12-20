@@ -83,6 +83,8 @@ pub struct BuildGraph {
     pool: Pool,
     leaves: BTreeMap<Input, String>,
     sandbox_paths: BTreeMap<String, String>,
+    cores: Option<u32>,
+    pinned_outputs: BTreeMap<String, String>,
     nodes: Vec<Node>,
 }
 
@@ -465,13 +467,17 @@ impl BuildGraph {
                 .cloned()
                 .collect();
             visited.insert(name.clone(), (deps, own));
-            check_references(drv, |name| {
-                drv.outputs.values().any(|o| o.path == name)
-                    || direct.contains(name)
-                    || closure.contains_key(name)
-                    || shared.contains_key(name)
-                    || (local && (pool.contains(name) || names.contains(name)))
-            })?;
+            check_references(
+                drv,
+                |name| {
+                    drv.outputs.values().any(|o| o.path == name)
+                        || direct.contains(name)
+                        || closure.contains_key(name)
+                        || shared.contains_key(name)
+                        || (local && (pool.contains(name) || names.contains(name)))
+                },
+                true,
+            )?;
         }
         // An alias never runs either. Its bound inputs count as used.
         for fixed in &aliased {
@@ -517,8 +523,21 @@ impl BuildGraph {
             pool,
             leaves: leaves.clone(),
             sandbox_paths: inputs.sandbox_paths.clone(),
+            cores: inputs.cores,
+            pinned_outputs: BTreeMap::new(),
             nodes,
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_pinned_outputs(
+        mut self,
+        pinned_outputs: BTreeMap<String, String>,
+    ) -> Result<Self, BuildError> {
+        crate::closure::validate_imported_outputs(&pinned_outputs)?;
+        self.pool.check_pinned(&pinned_outputs)?;
+        self.pinned_outputs = pinned_outputs;
+        Ok(self)
     }
 
     /// Each local .drv key appears once, with the requested root last.
@@ -704,6 +723,17 @@ impl BuildGraph {
         sandboxed: bool,
         mut execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
     ) -> Result<Vec<(StoreOutputs, Option<FixedSource>)>, BuildError> {
+        if sandboxed
+            && !self.sandbox_paths.contains_key("/bin/sh")
+            && self
+                .nodes
+                .iter()
+                .any(|node| matches!(&node.recipe, Recipe::Build(drv) if drv.builder == "/bin/sh"))
+        {
+            return Err(Unsupported(
+                "builder /bin/sh requires sandbox /bin/sh".into(),
+            ));
+        }
         let mut pool = self.pool.clone();
         let mut built = BTreeMap::new();
         let mut results = Vec::with_capacity(self.nodes.len());
@@ -734,6 +764,7 @@ impl BuildGraph {
                         pool: &pool,
                         sandbox_paths: &self.sandbox_paths,
                         sandboxed,
+                        cores: self.cores,
                     };
                     // Only this recipe and its own closure affect its key, never
                     // unrelated siblings or the input document's map ordering.
@@ -783,6 +814,18 @@ impl BuildGraph {
                     (outputs, None)
                 }
             };
+            for output in outputs.values() {
+                for object in std::iter::once(&output.object).chain(&output.runtime_closure) {
+                    if let Some(expected) = self.pinned_outputs.get(&object.store_path)
+                        && &object.nar_hash != expected
+                    {
+                        return Err(Invalid(format!(
+                            "realized object {} has NAR hash {}, expected {expected} from evaluation",
+                            object.store_path, object.nar_hash
+                        )));
+                    }
+                }
+            }
             if index + 1 < self.nodes.len() {
                 for (name, output) in &outputs {
                     pool.insert(output.object.clone())?;

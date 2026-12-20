@@ -1,10 +1,10 @@
-use super::{ClosurePlan, Transport};
+use super::{ClosurePlan, SharedTransport, Transport};
 use crate::BuildError;
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_relocate::{Check, Report, StoreObject, TRANSFORM_VERSION, relocate};
 use jdix_store::{CacheSource, Client};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -48,6 +48,39 @@ impl ClosurePlan {
         };
         // The client has already parsed every body as UTF-8, checked the
         // aggregate metadata budget and verified the whole closure.
+        let receipt = SubstitutionReceipt {
+            root: report.objects[0].source.store_path.clone(),
+            narinfos: transport.into_narinfos()?,
+            transform_version: report.transform_version,
+        };
+        Ok(Some((report, receipt)))
+    }
+
+    /// Like [Self::substitute_recorded], but fetches and verifies reachable
+    /// narinfos concurrently level by level with up to
+    /// [jdix_store::DEFAULT_CONCURRENCY] in-flight requests.
+    pub fn substitute_recorded_concurrent<R: Read>(
+        closure: &FlakeClosure,
+        name: &str,
+        client: &Client,
+        store: &Path,
+        destination: &Path,
+        prefix: &Path,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<Option<(Report, SubstitutionReceipt)>, BuildError> {
+        let transport = SharedTransport::new(fetch);
+        let Some(report) = Self::substitute_concurrent(
+            closure,
+            name,
+            client,
+            store,
+            destination,
+            prefix,
+            |key| transport.get(key),
+        )?
+        else {
+            return Ok(None);
+        };
         let receipt = SubstitutionReceipt {
             root: report.objects[0].source.store_path.clone(),
             narinfos: transport.into_narinfos()?,
@@ -178,19 +211,29 @@ impl SubstitutionReceipt {
     }
 }
 
+impl<F> SharedTransport<F> {
+    fn into_narinfos(self) -> Result<BTreeMap<String, String>, BuildError> {
+        narinfos_from_map(self.into_raw_narinfos())
+    }
+}
+
 impl<F> Transport<F> {
     fn into_narinfos(self) -> Result<BTreeMap<String, String>, BuildError> {
-        let mut narinfos = BTreeMap::new();
-        for (key, body) in self.narinfos {
-            let text = body
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    BuildError::Invalid(format!("missing verified metadata for {key}"))
-                })?;
-            narinfos.insert(key, text);
-        }
-        Ok(narinfos)
+        narinfos_from_map(self.narinfos)
     }
+}
+
+fn narinfos_from_map(
+    map: HashMap<String, Option<Vec<u8>>>,
+) -> Result<BTreeMap<String, String>, BuildError> {
+    let mut narinfos = BTreeMap::new();
+    for (key, body) in map {
+        let text = body
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| BuildError::Invalid(format!("missing verified metadata for {key}")))?;
+        narinfos.insert(key, text);
+    }
+    Ok(narinfos)
 }
 
 fn offline<'a>(narinfos: &'a BTreeMap<String, String>, key: &str) -> io::Result<&'a [u8]> {

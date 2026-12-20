@@ -5,9 +5,11 @@
 //! installed package would (warm). `online` fills the mirror; `offline`
 //! fails closed on any key the mirror lacks.
 use super::{DirCache, git_snapshot, hex, installable, offline};
+#[cfg(target_os = "linux")]
+use jdix_nix_build::GoVendorPackage;
 use jdix_nix_build::{
     BuildDirs, BuildError, ClosurePlan, LocalBuildReceipt, LocalFlake, LockedFetchPolicy,
-    LockedFetches, PlanOptions, Request,
+    LockedFetches, PlanOptions, PublicGoProxy, SubstitutionReceipt,
 };
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::Client;
@@ -48,6 +50,43 @@ impl Mirror {
         key: &str,
         url: &str,
     ) -> io::Result<Cursor<Vec<u8>>> {
+        self.send(namespace, key, url, &[], None)
+    }
+
+    pub(crate) fn upstream(
+        &mut self,
+        request: &jdix_nix_build::Request<'_>,
+    ) -> io::Result<Cursor<Vec<u8>>> {
+        if request.headers.is_empty() && request.body.is_none() {
+            return self.get("upstream", request.url, request.url);
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(request.url.as_bytes());
+        hasher.update([0]);
+        for (name, value) in request.headers {
+            hasher.update(name.as_bytes());
+            hasher.update(b": ");
+            hasher.update(value.as_bytes());
+            hasher.update(b"\r\n");
+        }
+        hasher.update([0]);
+        if let Some(body) = request.body {
+            hasher.update(body);
+        }
+        let key = format!("request:{}", hex(&hasher.finalize()));
+        self.send("upstream", &key, request.url, request.headers, request.body)
+    }
+
+    fn send(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> io::Result<Cursor<Vec<u8>>> {
+        use std::io::Write;
+        use std::process::Stdio;
         self.requests += 1;
         let file = self.file(namespace, key);
         let missing = file.with_extension("404");
@@ -66,31 +105,54 @@ impl Mirror {
         let mut tries = 0;
         let (status, code) = loop {
             tries += 1;
-            let status = Command::new("curl")
-                .args([
-                    // First, so no .curlrc is read.
-                    "--disable",
-                    "-sSL",
-                    "--proto",
-                    "=https",
-                    "--proto-redir",
-                    "=https",
-                    "--max-redirs",
-                    "3",
-                    "--max-time",
-                    "1800",
-                    "--netrc-file",
-                    "/dev/null",
-                    "-w",
-                    "%{http_code}",
-                    "-o",
-                ])
-                .arg(&tmp)
-                .arg("--")
+            let mut cmd = Command::new("curl");
+            cmd.args([
+                // First, so no .curlrc is read.
+                "--disable",
+                "-sSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                "3",
+                "--max-time",
+                "1800",
+                "--netrc-file",
+                "/dev/null",
+                "--globoff",
+                "-w",
+                "%{http_code}",
+                "-o",
+            ])
+            .arg(&tmp);
+            if !headers.is_empty() || body.is_some() {
+                cmd.arg("--compressed");
+            }
+            for (name, value) in headers {
+                cmd.arg("-H").arg(format!("{name}: {value}"));
+            }
+            if body.is_some() {
+                cmd.args(["--data-binary", "@-"]);
+            }
+            cmd.arg("--")
                 .arg(url)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
-                .output()?;
+                .stdin(if body.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn()?;
+            if let Some(body) = body
+                && let Some(mut stdin) = child.stdin.take()
+            {
+                let _ = stdin.write_all(body);
+            }
+            let status = child.wait_with_output()?;
             let code = String::from_utf8_lossy(&status.stdout).to_string();
             let transient = code == "000" || code.starts_with('5') || !status.status.success();
             if !transient || code == "404" || tries == 3 {
@@ -145,15 +207,57 @@ pub(crate) fn plan_json(plan: &ClosurePlan) -> Value {
     })
 }
 
-/// The cold run: plan with a receipt, fetch and build into empty private
-/// store and build directories, then relocate into the empty prefix.
+#[cfg(target_os = "linux")]
+struct VendorCandidate {
+    drv: String,
+    toolchain: String,
+}
+
+#[cfg(target_os = "linux")]
+fn vendor_candidate(closure: &FlakeClosure) -> Option<VendorCandidate> {
+    let pkg = closure.derivations.get(&closure.drv_path)?;
+    let vendor_out = pkg.json["env"]["goModules"].as_str()?;
+    let drv_base = pkg.json["inputs"]["drvs"].as_object()?.keys().find(|drv| {
+        drv.ends_with("-go-modules.drv")
+            && closure
+                .derivations
+                .get(&format!("/nix/store/{drv}"))
+                .and_then(|node| node.outputs.get("out"))
+                .map(String::as_str)
+                == Some(vendor_out)
+    })?;
+    let drv = format!("/nix/store/{drv_base}");
+    let vendor_node = closure.derivations.get(&drv)?;
+    let toolchain = vendor_node.json["env"]["nativeBuildInputs"]
+        .as_str()?
+        .split_ascii_whitespace()
+        .find(|path| {
+            path.strip_prefix("/nix/store/")
+                .filter(|base| base.len() > 33 && base.as_bytes()[32] == b'-')
+                .and_then(|base| base[33..].strip_prefix("go-"))
+                .is_some_and(|ver| ver.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        })?
+        .to_owned();
+    Some(VendorCandidate { drv, toolchain })
+}
+
+enum Receipt {
+    Local(LocalBuildReceipt),
+    Substitution(SubstitutionReceipt),
+}
+
+/// The cold run: substitute a cached input-addressed package directly with a
+/// substitution receipt; otherwise plan with a local-build receipt, fetch and
+/// build into empty private store and build directories, then relocate into
+/// the empty prefix.
 fn cold(
     root: &LocalFlake,
     package: (&FlakeClosure, &str),
-    fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
+    options: PlanOptions<'_>,
+    #[cfg(target_os = "linux")] go_vendor: Option<&GoVendorPackage<'_>>,
     mirror: &mut Mirror,
     work: &Path,
-) -> Result<(Value, LocalBuildReceipt), (Value, BuildError)> {
+) -> Result<(Value, Receipt), (Value, BuildError)> {
     let client = Client::default();
     let store = private_dir(&work.join("s")).map_err(|e| (json!({}), e.into()))?;
     let builds = private_dir(&work.join("b")).map_err(|e| (json!({}), e.into()))?;
@@ -161,16 +265,86 @@ fn cold(
     // every store path in the closure, so the name stays short.
     let prefix = private_dir(&work.join("c")).map_err(|e| (json!({}), e.into()))?;
     let start = Instant::now();
-    let plan = root
-        .plan_recorded(
+    // Fixed outputs are fetched by their pinned hash via the local planner.
+    let fixed = package
+        .0
+        .derivations
+        .get(&package.0.drv_path)
+        .is_some_and(|drv| drv.json["outputs"][package.1].get("hash").is_some());
+    if !fixed {
+        match ClosurePlan::substitute_recorded(
+            package.0,
+            package.1,
+            &client,
+            &store,
+            &prefix,
+            &prefix,
+            |key| mirror.cache(key),
+        ) {
+            Ok(Some((report, receipt))) => {
+                let elapsed = start.elapsed().as_secs_f64();
+                let object = &report.objects[0];
+                let summary = json!({
+                    "output": package.1,
+                    "store_path": object.source.store_path,
+                    "cached": report.objects.len(),
+                    "fetches": 0,
+                    "builds": 0,
+                    "build_drvs": [],
+                    "fetch_drvs": [],
+                });
+                return Ok((
+                    json!({
+                        "plan": summary,
+                        "plan_seconds": elapsed,
+                        "seconds": elapsed,
+                        "cached": report.objects.len(),
+                        "fetched": 0,
+                        "built": 0,
+                        "objects": report.objects.len(),
+                        "package_path": object.path,
+                        "package_store_path": object.source.store_path,
+                        "substituted": true,
+                    }),
+                    Receipt::Substitution(receipt),
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err((json!({"plan_seconds": start.elapsed().as_secs_f64()}), err));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let planned = if let Some(vendor) = go_vendor {
+        let shared = std::cell::RefCell::new(&mut *mirror);
+        vendor.plan_trusted(
+            &client,
+            (&store, &builds),
+            Default::default(),
+            |key| shared.borrow_mut().cache(key),
+            |url| shared.borrow_mut().get("upstream", url, url),
+        )
+    } else {
+        root.plan_recorded(
             package.0,
             package.1,
             &client,
             BuildDirs::new(&store, &builds),
-            PlanOptions::new().with_fetches(fetches),
+            options,
             |key| mirror.cache(key),
         )
-        .map_err(|e| (json!({"plan_seconds": start.elapsed().as_secs_f64()}), e))?;
+    };
+    #[cfg(not(target_os = "linux"))]
+    let planned = root.plan_recorded(
+        package.0,
+        package.1,
+        &client,
+        BuildDirs::new(&store, &builds),
+        options,
+        |key| mirror.cache(key),
+    );
+    let plan = planned.map_err(|e| (json!({"plan_seconds": start.elapsed().as_secs_f64()}), e))?;
     let plan_seconds = start.elapsed().as_secs_f64();
     let summary = plan_json(plan.plan());
     let failed = |e| {
@@ -180,7 +354,7 @@ fn cold(
         )
     };
     let (local, receipt) = plan
-        .realize_trusted_with_downloads(|url| mirror.get("upstream", url, url))
+        .realize_trusted_with_requests(|request| mirror.upstream(request))
         .map_err(failed)?;
     let report = local.relocate(&prefix, &prefix).map_err(failed)?;
     let object = &report.relocation.objects[0];
@@ -196,20 +370,21 @@ fn cold(
             "package_path": object.path,
             "package_store_path": object.source.store_path,
         }),
-        receipt,
+        Receipt::Local(receipt),
     ))
 }
 
-/// The warm run, as a second build of an installed package: restore the
-/// receipt offline against the same store and build directories, which
-/// checks that every input is still in place and builds or fetches
-/// nothing, and reuse the prefix the cold run relocated into, as a host
-/// keeps its install. Nothing is relocated again.
+/// The warm run, as a second build of an installed package: restore or verify
+/// the receipt offline against the same directories, which checks that every
+/// input is still in place and builds or fetches nothing, and reuse the
+/// prefix the cold run relocated into, as a host keeps its install. Nothing
+/// is relocated again.
 fn warm(
     root: &LocalFlake,
     package: (&FlakeClosure, &str),
-    fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
-    receipt: &LocalBuildReceipt,
+    options: PlanOptions<'_>,
+    #[cfg(target_os = "linux")] go_vendor: Option<&GoVendorPackage<'_>>,
+    receipt: &Receipt,
     work: &Path,
     cold: &Value,
 ) -> Result<Value, (Value, BuildError)> {
@@ -218,21 +393,47 @@ fn warm(
         .join("s")
         .canonicalize()
         .map_err(|e| (json!({}), e.into()))?;
-    let builds = work
-        .join("b")
-        .canonicalize()
-        .map_err(|e| (json!({}), e.into()))?;
     let start = Instant::now();
-    receipt
-        .restore_package(
-            root,
-            package.0,
-            package.1,
-            &client,
-            BuildDirs::new(&store, &builds),
-            PlanOptions::new().with_fetches(fetches),
-        )
-        .map_err(|e| (json!({"seconds": start.elapsed().as_secs_f64()}), e))?;
+    match receipt {
+        Receipt::Local(receipt) => {
+            let builds = work
+                .join("b")
+                .canonicalize()
+                .map_err(|e| (json!({}), e.into()))?;
+            #[cfg(target_os = "linux")]
+            let restored = if let Some(vendor) = go_vendor {
+                vendor.restore_package(receipt, &client, (&store, &builds))
+            } else {
+                receipt.restore_package(
+                    root,
+                    package.0,
+                    package.1,
+                    &client,
+                    BuildDirs::new(&store, &builds),
+                    options,
+                )
+            };
+            #[cfg(not(target_os = "linux"))]
+            let restored = receipt.restore_package(
+                root,
+                package.0,
+                package.1,
+                &client,
+                BuildDirs::new(&store, &builds),
+                options,
+            );
+            restored.map_err(|e| (json!({"seconds": start.elapsed().as_secs_f64()}), e))?;
+        }
+        Receipt::Substitution(receipt) => {
+            let prefix = work
+                .join("c")
+                .canonicalize()
+                .map_err(|e| (json!({}), e.into()))?;
+            receipt
+                .verify_relocated(package.0, package.1, &client, &store, &prefix)
+                .map_err(|e| (json!({"seconds": start.elapsed().as_secs_f64()}), e))?;
+        }
+    }
     let installed = cold["package_path"].as_str().map(Path::new);
     if !installed.is_some_and(Path::exists) {
         return Err((
@@ -260,6 +461,10 @@ pub fn realize(args: &[String]) -> Value {
     let root = match git_snapshot(git) {
         Ok(root) => root,
         Err(err) => return super::error_json("snapshot", &err),
+    };
+    let go_proxy: Option<PublicGoProxy> = match super::reviewed_go_proxy(&root, git) {
+        Ok(proxy) => proxy,
+        Err(err) => return super::error_json("go-proxy", &err),
     };
     let inputs = match root.fetch_with(&nars, offline) {
         Ok(inputs) => inputs,
@@ -300,11 +505,46 @@ pub fn realize(args: &[String]) -> Value {
         return value;
     };
     let package = (&closure, output.as_str());
+    let mut options = PlanOptions::new().with_inputs(&inputs).with_fetches(&fetches);
+    if let Some(proxy) = &go_proxy {
+        options = options.with_public_go_proxy(proxy);
+    }
+    #[cfg(target_os = "linux")]
+    let candidate = (fetches.fetched().next().is_none() && go_proxy.is_some())
+        .then(|| vendor_candidate(&closure))
+        .flatten();
+    #[cfg(target_os = "linux")]
+    let go_vendor = match (&go_proxy, &candidate) {
+        (Some(proxy), Some(cand)) => {
+            GoVendorPackage::new(&root, package, &cand.drv, &cand.toolchain, proxy)
+                .ok()
+                .map(|vendor| vendor.with_inputs(&inputs))
+        }
+        _ => None,
+    };
     let mut runs = Vec::new();
-    match cold(&root, package, &fetches, &mut mirror, work) {
+    let cold_result = cold(
+        &root,
+        package,
+        options,
+        #[cfg(target_os = "linux")]
+        go_vendor.as_ref(),
+        &mut mirror,
+        work,
+    );
+    match cold_result {
         Ok((mut value, receipt)) => {
             value["run"] = json!("cold");
-            let warm = warm(&root, package, &fetches, &receipt, work, &value);
+            let warm = warm(
+                &root,
+                package,
+                options,
+                #[cfg(target_os = "linux")]
+                go_vendor.as_ref(),
+                &receipt,
+                work,
+                &value,
+            );
             runs.push(value);
             runs.push(match warm {
                 Ok(mut value) => {

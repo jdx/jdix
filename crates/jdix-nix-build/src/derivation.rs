@@ -157,11 +157,14 @@ impl Derivation {
         if !name.ends_with(".drv") || self.version != 4 {
             return Err(Unsupported("expected v4 .drv".into()));
         }
-        if !self.builder.starts_with(STORE)
-            || Path::new(&self.builder)
+        let valid_builder = if self.builder.starts_with(STORE) {
+            !Path::new(&self.builder)
                 .components()
                 .any(|part| part == Component::ParentDir)
-        {
+        } else {
+            self.builder == "/bin/sh" && purpose == Purpose::StoreBuild
+        };
+        if !valid_builder {
             return Err(Unsupported(format!("builder {}", self.builder)));
         }
         if self.system != host_system() || !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -174,7 +177,13 @@ impl Derivation {
                 ("name", self.name.as_str()),
                 ("system", self.system.as_str()),
             ];
-            return structured::validate(attrs, &self.env, fields, &outputs);
+            return structured::validate(
+                attrs,
+                &self.env,
+                fields,
+                &outputs,
+                purpose != Purpose::DevRoot,
+            );
         }
         // Without an `outputs` attribute, Nix declares only `out`. With one,
         // the variable lists every output once, the first being the default.
@@ -334,7 +343,8 @@ fn output_name(name: &str) -> bool {
         && !name.starts_with("__")
         && !matches!(
             name,
-            "drvPath"
+            "." | ".."
+                | "drvPath"
                 | "builder"
                 | "system"
                 | "name"

@@ -36,7 +36,7 @@ pub use snapshot::SourceSnapshot;
 
 impl<'a> LargeSource<'a> {
     /// Maximum uncompressed NAR size. Bound the transfer before buffering it.
-    pub const MAX_NAR: usize = 256 << 20;
+    pub const MAX_NAR: usize = 512 << 20;
 
     /// Require a caller-trusted SHA-256 SRI of the entire canonical archive.
     /// The node, depth, name and indexed path limits of [`VerifiedSource::verify`]
@@ -96,6 +96,13 @@ impl<'a> LargeSource<'a> {
     /// Canonical SHA-256 SRI of the complete NAR, before any link resolution.
     pub fn nar_hash(&self) -> &str {
         self.0.nar_hash()
+    }
+
+    /// Canonical SHA-256 of the complete NAR in Nix's `sha256:<base32>` store format.
+    pub fn nix_nar_hash(&self) -> String {
+        let mut hash = String::from("sha256:");
+        crate::identity::append_nix32(&mut hash, &self.0.digest);
+        hash
     }
 
     /// Logical path of the complete archive with Nix's default fetchTree name.

@@ -8,12 +8,15 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 // Room for a nixpkgs-sized input next to ordinary ones. Each archive is
-// further limited by LargeSource: 256 MiB and 100,000 entries.
+// further limited by LargeSource: 512 MiB and 400,000 entries.
 const MAX_NAR_BYTES: usize = 1 << 30;
 const MAX_ENTRIES: usize = 400_000;
 // Cache files kept open for on-demand reads. Further inputs are read into
 // memory, so a large lock cannot exhaust the process's descriptors.
 const MAX_FILES: usize = 64;
+// Free descriptors kept before starting a transport call that cannot be
+// blindly retried.
+const TRANSPORT_HEADROOM: usize = 16;
 
 // At most a quarter of the soft descriptor limit, so later cache opens,
 // evaluation and builds keep room even under a low limit.
@@ -38,6 +41,7 @@ pub use cache::SourceCache;
 pub(crate) use git::demand::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use git::demand::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
+pub(crate) use git::{check_fetchgit_rev, fetch_fixed as fetch_git_fixed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use lock::{
     FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, locked_flake_url, prefetch_flake,
@@ -114,7 +118,7 @@ impl FetchedSources {
     /// nixpkgs store paths. Unsupported input types fail before transfer. The first
     /// transport, unpacking or hash failure stops the whole set.
     ///
-    /// Each archive is limited to 256 MiB of NAR bytes and 100,000 entries,
+    /// Each archive is limited to 512 MiB of NAR bytes and 400,000 entries,
     /// which fits nixpkgs, and each transfer to its NAR limit plus a quarter
     /// and 1 MiB for archive overhead. Across all labels the limits are
     /// 1 GiB of NAR bytes and 400,000 entries. [super::FlakeSources::verify]
@@ -296,18 +300,33 @@ impl FetchedSources {
                         last_modified,
                         rev_count,
                         ..
-                    } => git::download(
-                        &mut send,
-                        &git::Pin {
-                            url,
-                            rev,
-                            last_modified: *last_modified,
-                            rev_count: *rev_count,
-                        },
-                        nar_hash,
-                        limits,
-                        shared[0],
-                    )?,
+                    } => {
+                        if let Some(path) = url.strip_prefix("file://") {
+                            read_local_git(
+                                path,
+                                rev,
+                                *last_modified,
+                                *rev_count,
+                                nar_hash,
+                                limits,
+                                shared[0],
+                            )?
+                        } else {
+                            make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
+                            git::download(
+                                &mut send,
+                                &git::Pin {
+                                    url,
+                                    rev,
+                                    last_modified: *last_modified,
+                                    rev_count: *rev_count,
+                                },
+                                nar_hash,
+                                limits,
+                                shared[0],
+                            )?
+                        }
+                    }
                     _ => {
                         let url = url.ok_or_else(|| {
                             BuildError::Unsupported(format!(
@@ -315,6 +334,7 @@ impl FetchedSources {
                                 shared[0]
                             ))
                         })?;
+                        make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
                         download(&mut send, &url, nar_hash, limits, shared[0], file)?
                     }
                 };
@@ -395,6 +415,103 @@ impl FetchedSources {
     pub fn downloads(&self) -> usize {
         self.downloads
     }
+
+    /// The NARs of fetched flake input trees that `closure` uses directly as
+    /// derivation sources (excluding entries already exported in
+    /// `closure.generated_sources`), keyed by original store path.
+    pub(crate) fn plan_sources(
+        &self,
+        closure: &jdix_nix_eval::verified::FlakeClosure,
+    ) -> Result<BTreeMap<String, Cow<'_, [u8]>>, BuildError> {
+        if self.nars.is_empty() || closure.sources.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut unique = Vec::with_capacity(self.nars.len());
+        let mut seen = vec![false; self.nars.len()];
+        for (label, &index) in &self.labels {
+            if !std::mem::replace(&mut seen[index], true) {
+                unique.push((label.as_str(), index, self.source(label)?));
+            }
+        }
+        let mut loaded: Vec<Option<Cow<'_, [u8]>>> = (0..self.nars.len()).map(|_| None).collect();
+        let mut sources = BTreeMap::new();
+        for path in &closure.sources {
+            if closure.generated_sources.contains_key(path) {
+                continue;
+            }
+            let name = &crate::derivation::store::store_name(path)?[33..];
+            for &(label, index, ref source) in &unique {
+                if source.named_source_path(name)? == *path {
+                    let nar = match &loaded[index] {
+                        Some(Cow::Borrowed(slice)) => Cow::Borrowed(*slice),
+                        Some(Cow::Owned(bytes)) => Cow::Owned(bytes.clone()),
+                        None => {
+                            let nar = self.nar(label)?.expect("known source label");
+                            loaded[index] = Some(match &nar {
+                                Cow::Borrowed(slice) => Cow::Borrowed(*slice),
+                                Cow::Owned(bytes) => Cow::Owned(bytes.clone()),
+                            });
+                            nar
+                        }
+                    };
+                    sources.insert(path.clone(), nar);
+                    break;
+                }
+            }
+        }
+        Ok(sources)
+    }
+}
+
+// Read one retained archive into memory and close its file.
+fn release_one(nars: &mut [PinnedArchive]) -> Result<bool, BuildError> {
+    let Some(archive) = nars.iter_mut().rev().find(|nar| !nar.is_resident()) else {
+        return Ok(false);
+    };
+    // The same verified bytes, checked again against the pin.
+    let limits = TarballLimits {
+        nar_bytes: archive.nar_size(),
+        entries: archive.entries(),
+    };
+    let nar = archive.nar()?.into_owned();
+    *archive = limits.verify_nar(nar, &archive.nar_hash())?;
+    Ok(true)
+}
+
+// Remaining descriptors under the soft RLIMIT_NOFILE, when readable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn descriptor_headroom() -> Option<usize> {
+    let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile).current?;
+    let soft = usize::try_from(soft).ok()?;
+    let open = match std::fs::read_dir("/dev/fd") {
+        Ok(entries) => entries.count().saturating_sub(1),
+        Err(err) if cache::exhausted(&err) => return Some(0),
+        Err(_) => return None,
+    };
+    Some(soft.saturating_sub(open))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn descriptor_headroom() -> Option<usize> {
+    None
+}
+
+// Before a transport call that cannot be blindly retried, release retained
+// cache files while fewer than `needed` descriptors remain free.
+fn make_room(
+    nars: &mut [PinnedArchive],
+    files: &mut usize,
+    needed: usize,
+) -> Result<(), BuildError> {
+    while nars.iter().any(|nar| !nar.is_resident())
+        && descriptor_headroom().is_some_and(|free| free < needed)
+    {
+        *files = 0;
+        if !release_one(nars)? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 // Run a cache operation. While it fails for lack of descriptors, read a
@@ -408,16 +525,9 @@ fn with_room<T>(
         match op(*files) {
             Err(err) if cache::exhausted(&err) => {
                 *files = 0;
-                let Some(archive) = nars.iter_mut().rev().find(|nar| !nar.is_resident()) else {
+                if !release_one(nars)? {
                     return Err(err.into());
-                };
-                // The same verified bytes, checked again against the pin.
-                let limits = TarballLimits {
-                    nar_bytes: archive.nar_size(),
-                    entries: archive.entries(),
-                };
-                let nar = archive.nar()?.into_owned();
-                *archive = limits.verify_nar(nar, &archive.nar_hash())?;
+                }
             }
             result => return Ok(result?),
         }
@@ -551,6 +661,71 @@ fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildErro
         }
     };
     Ok(Some(key))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_local_git(
+    path: &str,
+    rev: &str,
+    last_modified: Option<u64>,
+    rev_count: Option<u64>,
+    nar_hash: &str,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<(PinnedArchive, usize), BuildError> {
+    let commit = git::local::read(
+        std::path::Path::new(path),
+        git::local::Selector::Rev(rev),
+        rev_count.is_some(),
+        limits,
+        label,
+    )?;
+    if commit.nar_hash != nar_hash {
+        return Err(BuildError::Invalid(format!(
+            "source node {label:?}: NAR hash mismatch: expected {nar_hash}, got {}",
+            commit.nar_hash
+        )));
+    }
+    if let Some(locked) = last_modified
+        && commit.last_modified != locked
+    {
+        return Err(BuildError::Invalid(format!(
+            "source node {label:?}: lastModified mismatch: locked {locked}, commit has {}",
+            commit.last_modified
+        )));
+    }
+    if let Some(locked) = rev_count {
+        match commit.rev_count {
+            Some(count) if count == locked => {}
+            Some(count) => {
+                return Err(BuildError::Invalid(format!(
+                    "source node {label:?}: revCount mismatch: locked {locked}, history has {count}"
+                )));
+            }
+            None => {
+                return Err(BuildError::Invalid(format!(
+                    "source node {label:?}: revCount mismatch: locked {locked}, repository is shallow"
+                )));
+            }
+        }
+    }
+    Ok((commit.archive, commit.entries))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
+fn read_local_git(
+    _path: &str,
+    _rev: &str,
+    _last_modified: Option<u64>,
+    _rev_count: Option<u64>,
+    _nar_hash: &str,
+    _limits: TarballLimits,
+    label: &str,
+) -> Result<(PinnedArchive, usize), BuildError> {
+    Err(BuildError::Unsupported(format!(
+        "source node {label:?}: git+file inputs are not supported on this platform"
+    )))
 }
 
 #[cfg(test)]

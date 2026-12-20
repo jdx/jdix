@@ -7,7 +7,7 @@ use jdix_nix_eval::verified::{FetchTree, FlakeClosure};
 use jdix_store::source::LargeSource;
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_ENTRIES: usize = 100_000;
+const MAX_ENTRIES: usize = 400_000;
 const MAX_IDENTITIES: usize = 512 * 1024;
 
 struct Snapshot<'a> {
@@ -222,6 +222,16 @@ impl ShallowGitSources<'_> {
             serde_json::to_writer(
                 &mut digest,
                 &("source", path, hex::encode(Sha256::digest(nar))),
+            )?;
+        }
+        for (path, aterm) in &graph.source_derivations {
+            serde_json::to_writer(
+                &mut digest,
+                &(
+                    "source-drv",
+                    path,
+                    hex::encode(Sha256::digest(aterm.as_bytes())),
+                ),
             )?;
         }
         for (path, drv) in &graph.derivations {

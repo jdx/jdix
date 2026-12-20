@@ -23,6 +23,27 @@ pub(super) fn hex_id(hex: &[u8]) -> Option<Oid> {
     .map(|()| id)
 }
 
+/// Read the target object ID from an annotated tag's headers.
+pub(super) fn peel_tag(data: &[u8]) -> io::Result<Oid> {
+    let bad = || invalid("invalid git tag");
+    let mut headers = data
+        .split(|&b| b == b'\n')
+        .take_while(|line| !line.is_empty());
+    let target = headers
+        .next()
+        .and_then(|line| line.strip_prefix(b"object "))
+        .and_then(hex_id)
+        .ok_or_else(bad)?;
+    let kind = headers
+        .next()
+        .and_then(|line| line.strip_prefix(b"type "))
+        .ok_or_else(bad)?;
+    if !matches!(kind, b"commit" | b"tag") {
+        return Err(invalid("git tag does not point to a commit"));
+    }
+    Ok(target)
+}
+
 /// Read the tree, parents and committer time from a commit's headers.
 pub(super) fn commit(data: &[u8]) -> io::Result<Commit> {
     let bad = || invalid("invalid git commit");
@@ -96,11 +117,23 @@ const MAX_DEPTH: usize = 256;
 /// the blob and `160000` an empty directory. Return the NAR and its node
 /// count, including the root.
 pub(super) fn nar(objects: &Objects, tree: &Oid, limits: Limits) -> io::Result<(Vec<u8>, usize)> {
+    nar_checked(objects, tree, limits, false)
+}
+
+/// Like [nar], failing with [io::ErrorKind::Unsupported] on any `160000`
+/// gitlink when `forbid_submodules` is set.
+pub(super) fn nar_checked(
+    objects: &Objects,
+    tree: &Oid,
+    limits: Limits,
+    forbid_submodules: bool,
+) -> io::Result<(Vec<u8>, usize)> {
     let mut writer = Writer {
         objects,
         out: Vec::new(),
         entries: 0,
         limits,
+        forbid_submodules,
     };
     writer.string(b"nix-archive-1")?;
     writer.charge(1)?;
@@ -113,6 +146,7 @@ struct Writer<'a> {
     out: Vec<u8>,
     entries: usize,
     limits: Limits,
+    forbid_submodules: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -162,6 +196,9 @@ impl<'a> Writer<'a> {
             Node::Symlink(id) => {
                 let target = self.object(id, Kind::Blob)?;
                 self.strings(&[b"(", b"type", b"symlink", b"target", target, b")"])
+            }
+            Node::Submodule(_) if self.forbid_submodules => {
+                Err(super::unsupported("fetchgit submodules are unsupported"))
             }
             Node::Submodule(_) => self.strings(&[b"(", b"type", b"directory", b")"]),
             Node::Directory(id) => {
@@ -244,5 +281,26 @@ mod tests {
         assert_eq!(entries(&data, 3).unwrap().len(), 3);
         let err = entries(&data, 2).err().unwrap();
         assert_eq!(err.to_string(), "source archive exceeds entry limit");
+    }
+
+    #[test]
+    fn peels_commit_and_nested_tags_only() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let commit_tag = format!("object {id}\ntype commit\ntag v1.0\n\nrelease\n");
+        assert_eq!(
+            peel_tag(commit_tag.as_bytes()).unwrap(),
+            hex_id(id.as_bytes()).unwrap()
+        );
+        let nested_tag = format!("object {id}\ntype tag\ntag v1.0\n\nnested\n");
+        assert_eq!(
+            peel_tag(nested_tag.as_bytes()).unwrap(),
+            hex_id(id.as_bytes()).unwrap()
+        );
+        let blob_tag = format!("object {id}\ntype blob\ntag v1.0\n\nnot a commit\n");
+        assert_eq!(
+            peel_tag(blob_tag.as_bytes()).unwrap_err().to_string(),
+            "git tag does not point to a commit"
+        );
+        assert!(peel_tag(b"not a tag\n").is_err());
     }
 }

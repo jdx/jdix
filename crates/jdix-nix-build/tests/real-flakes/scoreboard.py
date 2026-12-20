@@ -111,11 +111,29 @@ def read_selections(path):
     return selections
 
 
+def quote_attr(name):
+    """Quote a single attribute name as Nix and jdix-nix-eval selectors expect."""
+    return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_'-]*", name) else json.dumps(name)
+
+
+def native_fragment(fragment):
+    """Format a selection's attribute fragment for real-flakes, keeping empty
+    (default) fragments empty and wrapping dotted names in literal quotes."""
+    if not fragment:
+        return fragment
+    if "." in fragment:
+        if '"' in fragment:
+            raise ValueError(
+                f"native selector cannot quote attribute name containing both '.' and '\"': {fragment!r}"
+            )
+        return f'"{fragment}"'
+    return fragment
+
+
 def attr_path(category, name, system):
     if name is None:
         return f"{category}.{system}"
-    quoted = name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_'-]*", name) else json.dumps(name)
-    return f"{category}.{system}.{quoted}"
+    return f"{category}.{system}.{quote_attr(name)}"
 
 
 def resolve(names, selection, system):
@@ -295,6 +313,61 @@ def tail(path, limit=3000):
         return Path(path).read_text(errors="replace")[-limit:]
     except OSError:
         return ""
+
+
+LOG_TAIL_BYTES = 2048
+LOG_TAIL_LINES = 40
+LOG_TAIL_READ_BYTES = 64 * 1024
+ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def sanitize_log_text(text):
+    """Strip ANSI escapes, collapse carriage-return overwrites, and remove control bytes."""
+    text = ANSI_ESCAPE.sub("", text)
+    lines = []
+    for raw in text.split("\n"):
+        segments = [s for s in raw.split("\r") if s]
+        line = segments[-1] if segments else ""
+        lines.append(CONTROL_CHARS.sub("", line))
+    return lines
+
+
+def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):
+    """Return the sanitized last `max_lines` lines / `max_bytes` UTF-8 bytes of `path`."""
+    prev_byte = b"\n"
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            read_from = max(0, size - max(LOG_TAIL_READ_BYTES, max_bytes * 2))
+            if read_from > 0:
+                fh.seek(read_from - 1)
+                prev_byte = fh.read(1)
+            else:
+                fh.seek(0)
+            data = fh.read()
+    except OSError:
+        return ""
+    drop_first = read_from > 0 and prev_byte != b"\n" and b"\n" in data
+    lines = sanitize_log_text(data.decode("utf-8", errors="replace"))
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if drop_first and len(lines) > 1:
+        lines.pop(0)
+    if not lines:
+        return ""
+    text = "\n".join(lines[-max_lines:])
+    encoded = text.encode("utf-8")
+    if len(encoded) > max_bytes:
+        cut = len(encoded) - max_bytes
+        trimmed = encoded[cut:].decode("utf-8", errors="ignore")
+        if encoded[cut - 1:cut] != b"\n":
+            newline = trimmed.find("\n")
+            if newline != -1 and trimmed[newline + 1:]:
+                trimmed = trimmed[newline + 1:]
+        text = trimmed
+    return text
 
 
 # --- enumerate ---------------------------------------------------------------
@@ -669,7 +742,8 @@ def compare_project(ctx, pid, recorded=None):
             out = base / selection.tag
             # Fetching what evaluation locks itself, as official Nix did;
             # on Linux also importing from derivations, as compare does.
-            row["native"] = h.native_eval(ctx.data, ctx.binary, pid, selection.kind, selection.fragment, out,
+            row["native"] = h.native_eval(ctx.data, ctx.binary, pid, selection.kind,
+                                          native_fragment(selection.fragment), out,
                                           ctx.system, nix_root_hash, not ifd,
                                           scratch / selection.tag if ifd else None)
             if prepared.get("status") == "error":
@@ -758,8 +832,8 @@ def compare_selection(ctx, nix, online, dirs, pid, out, selection, attribute, ni
     evaluate again offline, building in the outer sandbox (run.py --ifd)."""
     project = ctx.data / "git" / pid
     row["nix_attribute"] = "unknown" if attribute and attribute.startswith("unknown") else attribute
-    native = h.native_eval(ctx.data, ctx.binary, pid, selection.kind, selection.fragment, out, ctx.system,
-                           nix_root_hash, not ifd, dirs.own / f"native-{selection.tag}" if ifd else None)
+    native = h.native_eval(ctx.data, ctx.binary, pid, selection.kind, native_fragment(selection.fragment), out,
+                           ctx.system, nix_root_hash, not ifd, dirs.own / f"native-{selection.tag}" if ifd else None)
     if (prepared or {}).get("status") == "error":
         # The locked inputs never reached the verified cache: the native
         # side's own fetch failed, and that is its first error.
@@ -914,7 +988,7 @@ def native_selection(ctx, selection, row, work_root):
         work = work_root / f"{mode[:2]}"
         h.clear(work)
         work.mkdir(parents=True, mode=0o700)
-        selection_args = [selection.kind, selection.fragment]
+        selection_args = [selection.kind, native_fragment(selection.fragment)]
         cmd = [str(ctx.binary), command, str(ctx.data / "nars"), str(ctx.data / "mirror"), mode, str(work),
                ctx.system, *selection_args, str(project), str(ctx.data / "git" / f"{pid}.tracked"), rev,
                last_modified]
@@ -945,6 +1019,10 @@ def native_selection(ctx, selection, row, work_root):
         except (IndexError, ValueError):
             value = {"status": "error", "stage": "timeout" if rc == 124 else "crash",
                      "error": f"exit {rc}: {tail(out / f'{mode}.err', 1500)}"}
+        if value.get("status") != "ok" and "log_tail" not in value:
+            err_tail = log_tail(out / f"{mode}.err")
+            if err_tail:
+                value["log_tail"] = err_tail
         value["exit"] = rc
         value["wall_seconds"] = round(time.monotonic() - start, 2)
         value["peak_rss_mib"] = peak

@@ -1,7 +1,7 @@
 //! Offline reuse of an explicitly authorized local build.
 use super::{
-    Body, BuildDirs, FixedOutputNars, Goal, LocalInputs, PlanOptions, Transport,
-    execute::Realization,
+    Body, BuildDirs, CacheTransport, FixedOutputNars, Goal, LocalInputs, PlanOptions,
+    SharedTransport, Transport, execute::Realization,
 };
 use crate::{
     BuildCache, BuildError, ClosurePlan, ClosureReport, DevShellPlan, FetchedOutput, LocalBuild,
@@ -20,9 +20,16 @@ mod imports;
 mod persistence;
 pub use imports::DerivationImports;
 
-// Trees fetched during evaluation, as [crate::LockedFetches::plan_sources]
-// selects them for one closure. The planner verifies each store identity.
+// Trees fetched during evaluation or from locked flake inputs, selected for
+// one closure. The planner verifies each store identity.
 type Fetched<'a> = BTreeMap<String, &'a [u8]>;
+
+fn borrow_fetched<'a>(fetched: &'a BTreeMap<String, Cow<'a, [u8]>>) -> Fetched<'a> {
+    fetched
+        .iter()
+        .map(|(path, nar)| (path.clone(), nar.as_ref()))
+        .collect()
+}
 
 // The fetched trees whose cache metadata `narinfos` did not record. Planning
 // probes the cache only for sources nobody supplied.
@@ -224,6 +231,29 @@ impl LocalFlake {
         )
     }
 
+    /// Like [Self::plan_recorded], but fetches and verifies reachable
+    /// narinfos concurrently level by level with up to
+    /// [jdix_store::DEFAULT_CONCURRENCY] in-flight requests.
+    pub fn plan_recorded_concurrent<R: Read>(
+        &self,
+        closure: &FlakeClosure,
+        output: &str,
+        client: &Client,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<RecordedPlan, BuildError> {
+        RecordedPlan::prepare_concurrent(
+            self,
+            closure,
+            Target::Package(output.to_owned()),
+            client,
+            dirs,
+            options,
+            fetch,
+        )
+    }
+
     /// Like [Self::plan_dev_shell], retaining signed metadata and definite
     /// cache misses so [LocalBuildReceipt::restore_dev_shell] can check the
     /// same inputs again offline. A fully cached shell is also recorded.
@@ -240,6 +270,28 @@ impl LocalFlake {
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<RecordedPlan, BuildError> {
         RecordedPlan::prepare(
+            self,
+            closure,
+            Target::DevShell,
+            client,
+            dirs,
+            options,
+            fetch,
+        )
+    }
+
+    /// Like [Self::plan_dev_shell_recorded], but fetches and verifies reachable
+    /// narinfos concurrently level by level with up to
+    /// [jdix_store::DEFAULT_CONCURRENCY] in-flight requests.
+    pub fn plan_dev_shell_recorded_concurrent<R: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<RecordedPlan, BuildError> {
+        RecordedPlan::prepare_concurrent(
             self,
             closure,
             Target::DevShell,
@@ -292,7 +344,8 @@ impl RecordedPlan {
         options: PlanOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        let fetched = options.plan_sources(closure)?;
+        let owned = options.plan_sources(root, closure)?;
+        let fetched = borrow_fetched(&owned);
         Self::prepare_with(
             root,
             closure,
@@ -307,6 +360,40 @@ impl RecordedPlan {
         )
     }
 
+    fn prepare_concurrent<R: Read>(
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        target: Target,
+        client: &Client,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<Self, BuildError> {
+        let owned = options.plan_sources(root, closure)?;
+        let fetched = borrow_fetched(&owned);
+        let transport = SharedTransport::new(fetch).with_limit(LIMIT);
+        let (plan, git) = Self::build_plan(
+            root,
+            closure,
+            &target,
+            client,
+            dirs,
+            Resolved {
+                options,
+                fetched: &fetched,
+            },
+            &transport,
+        )?;
+        Self::finish_plan(
+            root,
+            closure,
+            target,
+            plan,
+            git,
+            transport.into_raw_narinfos(),
+        )
+    }
+
     // As [Self::prepare], using pre-resolved evaluation-fetched trees.
     fn prepare_with<R: Read>(
         root: &LocalFlake,
@@ -314,10 +401,9 @@ impl RecordedPlan {
         target: Target,
         client: &Client,
         dirs: BuildDirs<'_>,
-        Resolved { options, fetched }: Resolved<'_>,
+        resolved: Resolved<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        let output = target.output();
         let mut transport = Transport::new(fetch);
         let mut remaining = LIMIT;
         let fetch = |key: &str| {
@@ -332,19 +418,33 @@ impl RecordedPlan {
                 .ok_or_else(|| io::Error::other("local receipt too large"))?;
             body
         };
+        let mut limited = Transport::new(fetch);
+        let (plan, git) =
+            Self::build_plan(root, closure, &target, client, dirs, resolved, &mut limited)?;
+        drop(limited);
+        Self::finish_plan(root, closure, target, plan, git, transport.narinfos)
+    }
+
+    fn build_plan(
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        target: &Target,
+        client: &Client,
+        dirs: BuildDirs<'_>,
+        Resolved { options, fetched }: Resolved<'_>,
+        transport: impl CacheTransport,
+    ) -> Result<(ClosurePlan, Option<[u8; 32]>), BuildError> {
+        let output = target.output();
         let mut git = None;
         let plan = if matches!(target, Target::GoVendor { .. }) {
-            if !fetched.is_empty()
-                || options.public_go_proxy.is_some()
-                || options.shallow_git.is_some()
-            {
+            if options.public_go_proxy.is_some() || options.shallow_git.is_some() {
                 return Err(Unsupported(
                     "vendored Go modules with extra plan options".into(),
                 ));
             }
             #[cfg(target_os = "linux")]
             {
-                target.plan_with_vendor(root, closure, client, dirs, fetch)?
+                target.plan_with_vendor(root, closure, client, dirs, fetched, transport)?
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -359,12 +459,12 @@ impl RecordedPlan {
                 )?);
             }
             let sources = with_fetched(root.plan_sources(closure)?, fetched);
-            let goal = if target == Target::DevShell {
+            let goal = if *target == Target::DevShell {
                 Goal::DevShell
             } else {
                 Goal::Package(Some(output))
             };
-            ClosurePlan::for_goal(
+            ClosurePlan::for_goal_with_transport(
                 closure,
                 goal,
                 client,
@@ -374,10 +474,23 @@ impl RecordedPlan {
                     git: options.shallow_git,
                     fixed_nars: &FixedOutputNars::default(),
                     public_go_proxy: options.public_go_proxy,
+                    sandboxed: true,
+                    cores: options.cores,
                 },
-                fetch,
+                transport,
             )?
         };
+        Ok((plan, git))
+    }
+
+    fn finish_plan(
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        target: Target,
+        plan: ClosurePlan,
+        git: Option<[u8; 32]>,
+        raw_narinfos: std::collections::HashMap<String, Option<Vec<u8>>>,
+    ) -> Result<Self, BuildError> {
         if matches!(target, Target::Package(_) | Target::GoVendor { .. })
             && plan.builds().is_empty()
             && plan.fetches().is_empty()
@@ -387,7 +500,7 @@ impl RecordedPlan {
             ));
         }
         let mut narinfos = BTreeMap::new();
-        for (key, body) in transport.narinfos {
+        for (key, body) in raw_narinfos {
             let text = body
                 .map(String::from_utf8)
                 .transpose()
@@ -490,6 +603,18 @@ impl RecordedPlan {
         Ok((package.relocate(output, prefix)?, receipt))
     }
 
+    /// Like [Self::execute_trusted_with_downloads] with a [crate::Request]
+    /// transport as for [crate::Fetcher::with_requests].
+    pub fn execute_trusted_with_requests<R: Read>(
+        self,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+        output: &Path,
+        prefix: &Path,
+    ) -> Result<(ClosureReport, LocalBuildReceipt), BuildError> {
+        let (package, receipt) = self.realize_trusted_with_requests(send)?;
+        Ok((package.relocate(output, prefix)?, receipt))
+    }
+
     /// Build as in [Self::execute_trusted] but keep the original runtime
     /// closure for [LocalPackage::sandboxed_app]. Review all builders first.
     /// No downloads are authorized. Publish only after successful selection.
@@ -504,6 +629,22 @@ impl RecordedPlan {
         self,
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
+        self.realize_package_with_fetcher(super::execute::get_upstream(upstream))
+    }
+
+    /// Like [Self::realize_trusted_with_downloads] with a [crate::Request]
+    /// transport as for [crate::Fetcher::with_requests].
+    pub fn realize_trusted_with_requests<R: Read>(
+        self,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
+        self.realize_package_with_fetcher(super::execute::send_upstream(send))
+    }
+
+    fn realize_package_with_fetcher(
+        self,
+        upstream: impl super::execute::IntoFetcher,
+    ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
         if !matches!(
             self.inputs.target,
             Target::Package(_) | Target::GoVendor { .. }
@@ -511,7 +652,7 @@ impl RecordedPlan {
             return Err(Invalid("expected a package plan".into()));
         }
         let mut cache = BuildCache::recording();
-        let result = self.plan.realize(&mut cache, upstream)?;
+        let result = self.plan.realize_with_fetcher(&mut cache, upstream)?;
         let package = LocalPackage::new(self.plan, result, &self.inputs);
         let receipt = Self::receipt(self.inputs, cache, package.result.fetched.clone());
         Ok((package, receipt))
@@ -529,11 +670,29 @@ impl RecordedPlan {
         closure: &FlakeClosure,
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<(DevShellPlan, LocalBuildReceipt), BuildError> {
+        self.realize_dev_shell_with_fetcher(closure, super::execute::get_upstream(upstream))
+    }
+
+    /// Like [Self::realize_dev_shell_trusted_with_downloads] with a
+    /// [crate::Request] transport as for [crate::Fetcher::with_requests].
+    pub fn realize_dev_shell_trusted_with_requests<R: Read>(
+        self,
+        closure: &FlakeClosure,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<(DevShellPlan, LocalBuildReceipt), BuildError> {
+        self.realize_dev_shell_with_fetcher(closure, super::execute::send_upstream(send))
+    }
+
+    fn realize_dev_shell_with_fetcher(
+        self,
+        closure: &FlakeClosure,
+        upstream: impl super::execute::IntoFetcher,
+    ) -> Result<(DevShellPlan, LocalBuildReceipt), BuildError> {
         if self.inputs.target != Target::DevShell || closure.drv_path != self.inputs.drv {
             return Err(Invalid("expected the planned development shell".into()));
         }
         let mut cache = BuildCache::recording();
-        let result = self.plan.realize(&mut cache, upstream)?;
+        let result = self.plan.realize_with_fetcher(&mut cache, upstream)?;
         let shell = DevShellPlan::new(closure, &result.closure)?;
         Ok((shell, Self::receipt(self.inputs, cache, result.fetched)))
     }
@@ -555,6 +714,15 @@ impl RecordedPlan {
         self.execute_source_with_cache(&mut BuildCache::recording(), upstream)
     }
 
+    /// Like [Self::execute_source_trusted_with_downloads] with a
+    /// [crate::Request] transport as for [crate::Fetcher::with_requests].
+    pub fn execute_source_trusted_with_requests<R: Read>(
+        self,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
+        self.execute_source_with_cache_requests(&mut BuildCache::recording(), send)
+    }
+
     // As above, reusing the builds of earlier recorded runs in `cache`.
     // The receipt still lists every build in this plan's graph.
     fn execute_source_with_cache<R: Read>(
@@ -562,11 +730,27 @@ impl RecordedPlan {
         cache: &mut BuildCache,
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
+        self.execute_source_with_fetcher(cache, super::execute::get_upstream(upstream))
+    }
+
+    fn execute_source_with_cache_requests<R: Read>(
+        self,
+        cache: &mut BuildCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
+        self.execute_source_with_fetcher(cache, super::execute::send_upstream(send))
+    }
+
+    fn execute_source_with_fetcher(
+        self,
+        cache: &mut BuildCache,
+        upstream: impl super::execute::IntoFetcher,
+    ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
         if !matches!(self.inputs.target, Target::Source(_)) {
             return Err(Invalid("expected an evaluation source plan".into()));
         }
         cache.recording = Some(Vec::new());
-        let result = self.plan.realize(cache, upstream);
+        let result = self.plan.realize_with_fetcher(cache, upstream);
         let built = cache.recording.take().expect("recorded execution");
         let result = result?;
         let snapshot = self.plan.capture_source(&result.closure)?;
@@ -723,7 +907,8 @@ impl LocalBuildReceipt {
         dirs: BuildDirs<'_>,
         options: PlanOptions<'_>,
     ) -> Result<(ClosurePlan, Realization), BuildError> {
-        let fetched = options.plan_sources(closure)?;
+        let owned = options.plan_sources(root, closure)?;
+        let fetched = borrow_fetched(&owned);
         self.restore_with(
             root,
             closure,
@@ -779,9 +964,11 @@ impl LocalBuildReceipt {
             proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()))
         });
         let narrowed = PlanOptions {
+            inputs: None,
             fetches: None,
             public_go_proxy: restricted.as_ref(),
             shallow_git: options.shallow_git,
+            cores: options.cores,
         };
         let recorded = RecordedPlan::prepare_with(
             root,

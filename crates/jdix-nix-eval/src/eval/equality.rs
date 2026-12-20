@@ -180,7 +180,7 @@ impl<'a> Eval<'a> {
             | (Head::Path(path), Head::LexicalPath(name, _)) => {
                 self.charge(128 + path.target_len())?;
                 let (tree, relative) = path.target();
-                let root = self.archive(tree)?.1;
+                let root = self.source_root(tree)?;
                 Ok(if relative.is_empty() {
                     name.as_ref() == root
                 } else {
@@ -201,7 +201,7 @@ impl<'a> Eval<'a> {
             (Head::Path(_), Head::String(_) | Head::ByteString(..))
             | (Head::String(_) | Head::ByteString(..), Head::Path(_)) => Ok(false),
             #[cfg(feature = "verified-sources")]
-            (Head::Path(_), _) | (_, Head::Path(_)) if self.archive_mode() => Ok(false),
+            (Head::Path(_), _) | (_, Head::Path(_)) if self.path_mode() => Ok(false),
             (Head::Path(_) | Head::Raw(..) | Head::RawPath(..), _)
             | (_, Head::Path(_) | Head::Raw(..) | Head::RawPath(..)) => {
                 Err(Error::Unsupported("path comparison"))

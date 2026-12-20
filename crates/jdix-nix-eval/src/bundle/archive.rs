@@ -22,7 +22,7 @@ pub(super) struct Archives<'a> {
     first_fetched: usize,
     next_fetched: Cell<usize>,
     imports: BTreeMap<(&'a str, &'a str), TreeId>,
-    read_outputs: RefCell<BTreeSet<String>>,
+    read_outputs: RefCell<BTreeMap<String, String>>,
     // The outputs read through their own context. Two outputs can share a
     // logical path, so this is kept apart from `read_outputs`.
     read_imports: RefCell<BTreeSet<TreeId>>,
@@ -89,9 +89,10 @@ impl<'a> Bundle<'a> {
             .is_some_and(|archive| archive.source == super::ROOT_TREE.0)
     }
 
-    /// A locked flake input other than the root. Nothing outside the
-    /// evaluation holds a copy of it under another name, so the closure
-    /// must export each copy it references.
+    /// A locked flake input, explicit `fetchTree` grant or tree fetched
+    /// during evaluation (anything other than the root or an imported
+    /// output). Nothing outside the evaluation holds a copy of it under
+    /// another name, so the closure must export each copy it references.
     pub(crate) fn is_locked_input_tree(&self, tree: TreeId) -> bool {
         self.archive.as_ref().is_some_and(|archives| {
             archives
@@ -101,7 +102,8 @@ impl<'a> Bundle<'a> {
                 .is_some_and(|archive| {
                     archive.filtered.is_none()
                         && archive.source != super::ROOT_TREE.0
-                        && archive.source < archives.visible_sources
+                        && !(archives.first_import..archives.first_fetched)
+                            .contains(&archive.source)
                 })
         })
     }
@@ -155,7 +157,8 @@ impl<'a> Bundle<'a> {
         let Some(&tree) = archives.imports.get(&(drv, name)) else {
             return Ok(None);
         };
-        let root = &archives.tree(tree)?.root;
+        let archive = archives.tree(tree)?;
+        let root = &archive.root;
         let rest = text
             .strip_prefix(root)
             .and_then(|suffix| {
@@ -169,28 +172,25 @@ impl<'a> Bundle<'a> {
                 "incorrect import from derivation path",
             ))?;
         let mut read = archives.read_outputs.borrow_mut();
-        if !read.contains(root) {
-            read.insert(root.clone());
+        let nar_hash = archive.storage.source().nix_nar_hash();
+        if let Some(existing) = read.get(root) {
+            if existing != &nar_hash {
+                return Err(Error::InvalidPackage(
+                    "conflicting import from derivation output digest",
+                ));
+            }
+        } else {
+            read.insert(root.clone(), nar_hash);
         }
         archives.read_imports.borrow_mut().insert(tree);
         Ok(Some((tree, rest)))
     }
 
-    /// A logical path alone cannot pin an input-addressed realization.
-    /// Until build planning checks the evaluated NAR digest on every path,
-    /// keep generated imports separate from inputs to the returned graph.
-    pub(crate) fn check_output_overlap<'p>(
-        &self,
-        paths: impl Iterator<Item = &'p String>,
-    ) -> Result<BTreeSet<String>> {
+    /// Each imported output path read during evaluation, mapped to the
+    /// verified `sha256:<base32>` NAR digest of the archive evaluation read.
+    pub(crate) fn take_read_outputs(&self) -> Result<BTreeMap<String, String>> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
-        let read = archives.read_outputs.take();
-        if !read.is_empty() && paths.into_iter().any(|path| read.contains(path)) {
-            return Err(Error::Unsupported(
-                "a generated import is also required by the build graph",
-            ));
-        }
-        Ok(read)
+        Ok(archives.read_outputs.take())
     }
 
     /// Find the archive whose logical store path is `text` or a parent of
@@ -303,6 +303,7 @@ impl<'a> Bundle<'a> {
                 remaining_bytes: 0,
                 state,
                 ancestor_alias: None,
+                local: None,
                 archive: Some(Archives {
                     // Bound all on-demand subdirectory indices independently
                     // from the original source set and the shared work limit.
@@ -337,6 +338,10 @@ impl Bundle<'_> {
     /// this bundle's budgets. Relative paths resolve as in the root
     /// expression. Positions name `file`, such as `«string»`.
     pub(crate) fn parse_expression(&self, text: &str, file: &str) -> Result<parse::Expr> {
+        if let Some(local) = &self.local {
+            local.charge_bytes(text.len())?;
+            return parse::parse_module(text, Some(Origin::local_root()), &self.state, Some(file));
+        }
         let archive = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         let bytes = archive
             .bytes

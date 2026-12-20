@@ -23,6 +23,26 @@ impl<'a> Eval<'a> {
             .is_some_and(|imports| imports.bundle.is_archive())
     }
 
+    /// True when paths resolve inside either verified archives or a local
+    /// directory (for `eval --file`).
+    pub(in crate::eval) fn path_mode(&self) -> bool {
+        self.imports
+            .as_ref()
+            .is_some_and(|imports| imports.bundle.has_source_paths())
+    }
+
+    /// Display root for a verified archive tree or the local directory root.
+    pub(in crate::eval) fn source_root(&self, tree: TreeId) -> Result<&'a str> {
+        if let Some(local) = self
+            .imports
+            .as_ref()
+            .and_then(|imports| imports.bundle.local_root(tree))
+        {
+            return Ok(local);
+        }
+        Ok(self.archive(tree)?.1)
+    }
+
     /// The archive tree named by a logical store path string, and the
     /// relative path inside it.
     pub(in crate::eval) fn archive_tree_of<'t>(&self, text: &'t str) -> Option<(TreeId, &'t str)> {

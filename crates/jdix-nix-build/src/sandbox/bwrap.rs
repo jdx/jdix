@@ -470,6 +470,13 @@ fn mount_verified_objects(
 ) -> Result<(), BuildError> {
     for entry in objects {
         let meta = entry.path.symlink_metadata()?;
+        if meta.is_symlink() {
+            sandbox
+                .arg("--symlink")
+                .arg(fs::read_link(&entry.path)?)
+                .arg(&entry.store_path);
+            continue;
+        }
         if !meta.is_file() && !meta.is_dir() {
             return Err(BuildError::Invalid(format!(
                 "expected a regular store object at {}",
@@ -684,7 +691,12 @@ impl StorePlan {
     ) -> Result<Command, BuildError> {
         let mut sandbox = sandbox_command();
         sandbox.arg("--bind").arg(store).arg("/nix/store");
-        self.mount_inputs(&mut sandbox);
+        // Provide a private writable /tmp before mounting sandbox_paths so
+        // any caller-configured path under /tmp mounts on top of it, matching
+        // Nix's Linux sandbox and preventing ENOENT for builders/tests that
+        // hardcode /tmp instead of $TMPDIR.
+        sandbox.args(["--tmpfs", "/tmp"]);
+        self.mount_inputs(&mut sandbox)?;
         sandbox.arg("--bind").arg(build).arg("/build");
         let command = self.command(sandbox, etc);
         require_options(&command, &[])?;
@@ -702,7 +714,7 @@ impl StorePlan {
         use command_fds::{CommandFdExt, FdMapping};
         let mut sandbox = sandbox_command();
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
-        self.mount_inputs(&mut sandbox);
+        self.mount_inputs(&mut sandbox)?;
         let mut mappings = Vec::new();
         let mut hidden: &[&str] = &[];
         if let Some(code) = hook {
@@ -815,16 +827,27 @@ impl StorePlan {
         Ok(sandbox)
     }
 
-    fn mount_inputs(&self, sandbox: &mut Command) {
+    fn mount_inputs(&self, sandbox: &mut Command) -> io::Result<()> {
         for (name, object) in &self.closure {
-            sandbox
-                .arg("--ro-bind")
-                .arg(&object.path)
-                .arg(format!("/nix/store/{name}"));
+            match object.path.symlink_metadata() {
+                Ok(meta) if meta.is_symlink() => {
+                    sandbox
+                        .arg("--symlink")
+                        .arg(fs::read_link(&object.path)?)
+                        .arg(format!("/nix/store/{name}"));
+                }
+                _ => {
+                    sandbox
+                        .arg("--ro-bind")
+                        .arg(&object.path)
+                        .arg(format!("/nix/store/{name}"));
+                }
+            }
         }
         for (target, source) in &self.sandbox_paths {
             sandbox.arg("--ro-bind").arg(source).arg(target);
         }
+        Ok(())
     }
 
     fn command(&self, mut sandbox: Command, etc: &Path) -> Command {
@@ -970,6 +993,7 @@ mod tests {
             ["--uid", "1000", "--gid"].as_slice(),
             &["--gid", "100", "--hostname", "localhost"],
             &["--bind", "/private/builds/fixture/store", "/nix/store"],
+            &["--tmpfs", "/tmp"],
             &["--ro-bind", "/private/objects/tool", &tool],
             &["--ro-bind", "/private/objects/tool/bin/sh", "/bin/sh"],
             &["--bind", "/private/builds/fixture/build", "/build"],
@@ -998,6 +1022,48 @@ mod tests {
             "-c",
             "two words"
         ]));
+    }
+
+    #[test]
+    fn store_builds_mount_symlink_root_inputs_with_symlink_flag() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dep_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dep";
+        let link_name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-wrapper";
+        let dep_dir = tmp.path().join("dep");
+        fs::create_dir(&dep_dir).unwrap();
+        let link_path = tmp.path().join("wrapper");
+        let target = format!("/nix/store/{dep_name}/bin/sh");
+        symlink(&target, &link_path).unwrap();
+
+        let mut plan = store_plan(dep_name);
+        plan.closure.get_mut(dep_name).unwrap().path = dep_dir.clone();
+        plan.closure.insert(
+            link_name.to_owned(),
+            crate::LocalObject {
+                store_path: format!("/nix/store/{link_name}"),
+                nar_hash: String::new(),
+                path: link_path,
+                references: [format!("/nix/store/{dep_name}")].into(),
+            },
+        );
+        let dir = Path::new("/private/builds/fixture");
+        let sandbox = plan
+            .isolate(&dir.join("store"), &dir.join("build"), &dir.join("etc"))
+            .unwrap();
+        let args: Vec<_> = sandbox.get_args().map(|s| s.to_str().unwrap()).collect();
+        let mounted_link = format!("/nix/store/{link_name}");
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--symlink", &target, &mounted_link]),
+            "{args:?}"
+        );
+        let mounted_dep = format!("/nix/store/{dep_name}");
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", dep_dir.to_str().unwrap(), &mounted_dep]),
+            "{args:?}"
+        );
     }
 
     fn classify(files: &[(&str, &str)]) -> SandboxHint {

@@ -10,6 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 
 mod app;
+mod concurrent;
 #[cfg(target_os = "macos")]
 mod develop;
 #[cfg(target_os = "linux")]
@@ -47,8 +48,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::Builder::new()
+            .prefix("s")
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in("/tmp")
             .unwrap();
         let dir = tmp.path().canonicalize().unwrap();
         fs::write(dir.join("flake.nix"), FLAKE).unwrap();

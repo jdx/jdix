@@ -159,7 +159,7 @@ impl<'a> Eval<'a> {
                 }
                 "getEnv" if self.target == Some(CompatibilityTarget::Nix2_36) => Primitive::GetEnv,
                 #[cfg(feature = "verified-sources")]
-                "storeDir" if self.archive_mode() => {
+                "storeDir" if self.path_mode() => {
                     return Ok(Some(Head::String("/nix/store".into())));
                 }
                 "langVersion" if self.target == Some(CompatibilityTarget::Nix2_36) => {
@@ -247,7 +247,7 @@ impl<'a> Eval<'a> {
                 "listToAttrs" => Primitive::ListToAttrs,
                 "tryEval" => Primitive::TryEval,
                 #[cfg(feature = "verified-sources")]
-                "placeholder" if self.archive_mode() => Primitive::Placeholder,
+                "placeholder" if self.path_mode() => Primitive::Placeholder,
                 #[cfg(feature = "verified-sources")]
                 "path" if self.archive_mode() => Primitive::Path,
                 #[cfg(feature = "verified-sources")]
@@ -255,29 +255,27 @@ impl<'a> Eval<'a> {
                 #[cfg(feature = "verified-sources")]
                 "pathExists" if self.archive_mode() => Primitive::PathExists,
                 #[cfg(feature = "verified-sources")]
-                "warn" if self.archive_mode() => Primitive::Warn(None),
+                "warn" if self.path_mode() => Primitive::Warn(None),
                 #[cfg(feature = "verified-sources")]
-                "toFile" if self.archive_mode() => Primitive::ToFile(None),
+                "toFile" if self.path_mode() => Primitive::ToFile(None),
                 #[cfg(feature = "verified-sources")]
-                "getContext" if self.archive_mode() => Primitive::GetContext,
+                "getContext" if self.path_mode() => Primitive::GetContext,
                 #[cfg(feature = "verified-sources")]
-                "hasContext" if self.archive_mode() => Primitive::HasContext,
+                "hasContext" if self.path_mode() => Primitive::HasContext,
                 #[cfg(feature = "verified-sources")]
-                "appendContext" if self.archive_mode() => Primitive::AppendContext(None),
+                "appendContext" if self.path_mode() => Primitive::AppendContext(None),
                 #[cfg(feature = "verified-sources")]
-                "addDrvOutputDependencies" if self.archive_mode() => {
+                "addDrvOutputDependencies" if self.path_mode() => {
                     Primitive::AddDrvOutputDependencies
                 }
                 #[cfg(feature = "verified-sources")]
-                "unsafeDiscardOutputDependency" if self.archive_mode() => {
+                "unsafeDiscardOutputDependency" if self.path_mode() => {
                     Primitive::DiscardOutputDependency
                 }
                 #[cfg(feature = "verified-sources")]
-                "unsafeDiscardStringContext" if self.archive_mode() => {
-                    Primitive::DiscardStringContext
-                }
+                "unsafeDiscardStringContext" if self.path_mode() => Primitive::DiscardStringContext,
                 #[cfg(feature = "verified-sources")]
-                "unsafeGetAttrPos" if self.archive_mode() => Primitive::UnsafeGetAttrPos(None),
+                "unsafeGetAttrPos" if self.path_mode() => Primitive::UnsafeGetAttrPos(None),
                 #[cfg(feature = "verified-sources")]
                 "readDir" if self.archive_mode() => Primitive::ReadDir,
                 #[cfg(feature = "verified-sources")]

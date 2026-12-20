@@ -46,12 +46,14 @@ fn empty(value: &Value) -> bool {
 }
 
 /// Check a structured derivation before anything runs. `outputs` maps each
-/// output name to its store base name.
+/// output name to its store base name. `check_outputs` is false for a
+/// development shell's root, whose outputs are never built.
 pub(super) fn validate(
     attrs: &Map<String, Value>,
     env: &BTreeMap<String, String>,
     fields: [(&str, &str); 3],
     outputs: &BTreeMap<&str, &str>,
+    check_outputs: bool,
 ) -> Result<(), BuildError> {
     // Nix keeps only the output paths in the environment of such a
     // derivation and passes none of it to the builder.
@@ -89,7 +91,9 @@ pub(super) fn validate(
             }
             "outputs" => (),
             "outputChecks" => {
-                OutputChecks::parse(attrs, outputs)?;
+                if check_outputs {
+                    OutputChecks::parse(attrs, outputs)?;
+                }
             }
             // Darwin stdenv lists an empty profile, which adds no rules.
             "__sandboxProfile" | "__propagatedSandboxProfile"
