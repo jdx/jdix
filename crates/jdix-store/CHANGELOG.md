@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/jdx/jdix/compare/jdix-store-v0.0.4...jdix-store-v0.0.5) - 2026-12-20
+
+### Added
+
+- *(nix-eval)* support pure builtins.fetchurl with pinned sha256 ([#698](https://github.com/jdx/jdix/pull/698))
+- *(flake)* support remote flake installables and built-in nixpkgs alias ([#663](https://github.com/jdx/jdix/pull/663))
+- *(store)* raise source archive and NAR limits ([#591](https://github.com/jdx/jdix/pull/591)) ([#614](https://github.com/jdx/jdix/pull/614))
+- *(nix-eval,nix-build)* materialize .drv recipes referenced as derivation sources ([#589](https://github.com/jdx/jdix/pull/589))
+- *(nix-eval,nix-build)* bind reused IFD outputs to evaluated NAR digests ([#588](https://github.com/jdx/jdix/pull/588))
+- *(store,nix-build)* support store objects whose root is a symlink ([#586](https://github.com/jdx/jdix/pull/586))
+
+### Fixed
+
+- *(store)* raise LargeSource::MAX_NAR to 1 GiB on 64-bit ([#693](https://github.com/jdx/jdix/pull/693)) ([#696](https://github.com/jdx/jdix/pull/696))
+- *(store,nix-build)* install local and fixed sources verbatim in build stores ([#689](https://github.com/jdx/jdix/pull/689)) ([#690](https://github.com/jdx/jdix/pull/690))
+- *(store)* recognize staged dependencies during verbatim batch staging ([#628](https://github.com/jdx/jdix/pull/628))
+- *(store)* handle refused restore and root DAC probes in ownership walk ([#622](https://github.com/jdx/jdix/pull/622))
+- *(store)* set check_root_reference in #608 store tests ([#609](https://github.com/jdx/jdix/pull/609))
+- *(store)* preserve batch postorder and restore sealed stage dirs before drop ([#608](https://github.com/jdx/jdix/pull/608))
+
+### Other
+
+- *(store)* parallelize NAR archive downloads and staging ([#672](https://github.com/jdx/jdix/pull/672))
+- *(store)* spool large tarball staging bytes to tempfile ([#649](https://github.com/jdx/jdix/pull/649))
+- *(store)* use 64 KiB buffering for NAR extraction and verification ([#647](https://github.com/jdx/jdix/pull/647))
+- *(nix-build,flake)* wire concurrent narinfo resolution into substitution callers ([#636](https://github.com/jdx/jdix/pull/636))
+- *(store)* add bounded concurrent narinfo resolution ([#633](https://github.com/jdx/jdix/pull/633))
+- *(store)* use 64 KiB stack buffer when spooling and verifying archives ([#632](https://github.com/jdx/jdix/pull/632))
+- harden clone, concurrent link and Linux sync tests ([#626](https://github.com/jdx/jdix/pull/626))
+- *(store)* batch verbatim staging behind one syncfs per chunk ([#606](https://github.com/jdx/jdix/pull/606))
+
 ## [0.0.4](https://github.com/jdx/jdix/compare/mise-pkg-store-v0.0.3...mise-pkg-store-v0.0.4) - 2026-12-20
 
 ### Added

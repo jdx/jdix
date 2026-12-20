@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/jdx/jdix/compare/jdix-nix-eval-v0.0.4...jdix-nix-eval-v0.0.5) - 2026-12-20
+
+### Added
+
+- *(nix-eval)* support pure builtins.fetchurl with pinned sha256 ([#698](https://github.com/jdx/jdix/pull/698))
+- *(jdix)* port jdx.dev CLI features, completions, effects, schema, self-update, and MCP ([#691](https://github.com/jdx/jdix/pull/691))
+- *(flake)* support remote flake installables and built-in nixpkgs alias ([#663](https://github.com/jdx/jdix/pull/663))
+- *(eval,flake,cli)* honor --impure (builtins.getEnv) in evaluating flake commands ([#659](https://github.com/jdx/jdix/pull/659))
+- *(nix-eval)* evaluate locked generic git and git+file inputs ([#629](https://github.com/jdx/jdix/pull/629))
+- *(nix-eval)* resolve relative paths and imports lazily in eval --file ([#624](https://github.com/jdx/jdix/pull/624))
+- *(nix-eval,nix-build)* materialize .drv recipes referenced as derivation sources ([#589](https://github.com/jdx/jdix/pull/589))
+- *(nix-eval,nix-build)* bind reused IFD outputs to evaluated NAR digests ([#588](https://github.com/jdx/jdix/pull/588))
+- *(nix-eval)* write JSON floats with Nix 2.36 Grisu2 layout ([#576](https://github.com/jdx/jdix/pull/576))
+- *(nix-eval)* lex deprecated unquoted URI tokens as strings ([#601](https://github.com/jdx/jdix/pull/601))
+- *(nix-eval)* support byte-offset substrings across UTF-8 characters ([#577](https://github.com/jdx/jdix/pull/577))
+
+### Fixed
+
+- *(deps)* update base64, sha1, and sha2 ([#678](https://github.com/jdx/jdix/pull/678))
+- *(nix-eval)* export local root subpath copies from builtins.path ([#645](https://github.com/jdx/jdix/pull/645))
+- *(nix-eval)* accept trailing ASCII whitespace in SRI outputHash ([#631](https://github.com/jdx/jdix/pull/631))
+- *(nix-eval)* export subpath and filtered copies of fetched trees and grants ([#627](https://github.com/jdx/jdix/pull/627))
+- *(nix-eval)* print failing members inline as «error: ...» in display mode ([#621](https://github.com/jdx/jdix/pull/621))
+- *(nix-eval)* canonicalize long path joins before checking MAX_PATH ([#617](https://github.com/jdx/jdix/pull/617))
+- *(nix-eval)* preserve verified origin for set outPath concatenation ([#592](https://github.com/jdx/jdix/pull/592)) ([#616](https://github.com/jdx/jdix/pull/616))
+- *(nix-eval)* split archive capacity from work-budget Error::Limit ([#613](https://github.com/jdx/jdix/pull/613))
+
 ## [0.0.4](https://github.com/jdx/jdix/compare/mise-pkg-nix-eval-v0.0.3...mise-pkg-nix-eval-v0.0.4) - 2026-12-20
 
 ### Added

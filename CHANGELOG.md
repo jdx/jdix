@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/jdx/jdix/compare/v0.0.4...v0.0.5) - 2026-12-20
+
+### Added
+
+- *(jdix)* port jdx.dev CLI features, completions, effects, schema, self-update, and MCP ([#691](https://github.com/jdx/jdix/pull/691))
+- *(jdix-trust)* support Windows trust store ([#661](https://github.com/jdx/jdix/pull/661))
+- *(cli)* adopt usage-config settings and jdix config subcommands ([#634](https://github.com/jdx/jdix/pull/634))
+
+### Fixed
+
+- *(deps)* update base64, sha1, and sha2 ([#678](https://github.com/jdx/jdix/pull/678))
+
+### Other
+
+- *(workspace)* fill missing crate descriptions and sync crate tables ([#700](https://github.com/jdx/jdix/pull/700))
+- *(deps)* update rust crate usage-rs to v7.7.0 ([#639](https://github.com/jdx/jdix/pull/639))
+
 ## [0.0.4](https://github.com/jdx/jdix/compare/v0.0.3...v0.0.4) - 2026-12-20
 
 ### Added

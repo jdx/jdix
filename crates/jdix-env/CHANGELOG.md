@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/jdx/jdix/compare/jdix-env-v0.0.4...jdix-env-v0.0.5) - 2026-12-20
+
+### Other
+
+- *(env)* skip unavailable host tools in native integration tests ([#673](https://github.com/jdx/jdix/pull/673))
+
 ## [0.0.4](https://github.com/jdx/jdix/compare/mise-pkg-env-v0.0.3...mise-pkg-env-v0.0.4) - 2026-12-20
 
 ### Added

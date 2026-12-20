@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v0.0.4...jdix-nix-runtime-v0.0.5) - 2026-12-20
+
+### Fixed
+
+- *(deps)* update base64, sha1, and sha2 ([#678](https://github.com/jdx/jdix/pull/678))
+
 ## [0.0.3](https://github.com/jdx/mise-pkg/compare/mise-pkg-nix-runtime-v0.0.2...mise-pkg-nix-runtime-v0.0.3) - 2026-12-19
 
 ### Added
