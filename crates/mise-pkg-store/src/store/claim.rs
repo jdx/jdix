@@ -1044,13 +1044,14 @@ impl Claim {
     /// first. This waits for installations into the store to finish, so
     /// never call it while this process holds a lock on the same store.
     ///
-    /// A copy is made of new entries in `to`'s directory, so they get what
-    /// that directory gives new entries, such as inherited ACLs: use one
-    /// whose ACLs you control. Only the copy made here is published: if
-    /// another entry takes its temporary name, this fails and the output
-    /// stays. An error that says the output is at `to` came after the
-    /// rename: `to` holds it, but may not be durable yet. If a failed copy
-    /// cannot seal the output again, later moves fail with InvalidData.
+    /// A copy is made of new entries in `to`'s directory. On macOS a
+    /// directory that gives new entries an ACL is refused, since one could
+    /// let others change the copy before it is published. Only the copy
+    /// made here is published: if another entry takes its temporary name,
+    /// this fails and the output stays. An error that says the output is at
+    /// `to` came after the rename: `to` holds it, but may not be durable
+    /// yet. Once a copy is published, or if a failed copy cannot seal the
+    /// output again, later moves fail with InvalidData.
     pub fn move_out(&mut self, to: &Path) -> io::Result<()> {
         if self.published {
             return Err(invalid(
