@@ -57,7 +57,7 @@ fn cold_and_offline_runtime_use_only_private_store() {
     let root = temp();
     let cache = root.path().join("cache");
     let bytes = archive("../lib", None);
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = hex_encode(&Sha256::digest(&bytes));
     let pin = fixture(&digest, bytes.len());
     let runtime = pin
         .provision(&cache, |url| {
@@ -102,7 +102,7 @@ fn wrong_or_incomplete_download_never_reaches_extraction() {
 #[test]
 fn damaged_installations_are_never_reused_or_overwritten() {
     let bytes = archive("../lib", None);
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = hex_encode(&Sha256::digest(&bytes));
     let pin = fixture(&digest, bytes.len());
     for damage in [
         "lib", "bin/nix", "bin/link", "receipt", "mode", "extra", "hardlink", "store",
@@ -182,7 +182,7 @@ fn refuse_unsupported_entries_and_clean_failed_staging() {
     ] {
         let cache = temp();
         let bytes = archive(link, extra);
-        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let digest = hex_encode(&Sha256::digest(&bytes));
         let pin = fixture(&digest, bytes.len());
         assert!(pin.provision(cache.path(), |_| Ok(&bytes[..])).is_err());
         assert_eq!(cache.path().read_dir().unwrap().count(), 0);
@@ -194,7 +194,7 @@ fn concurrent_installers_share_one_verified_tree() {
     let root = temp();
     let cache = root.path().join("cache");
     let bytes = archive("../lib", None);
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = hex_encode(&Sha256::digest(&bytes));
     let pin = fixture(&digest, bytes.len());
     let barrier = Barrier::new(2);
     let install = || {

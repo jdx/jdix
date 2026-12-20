@@ -137,6 +137,19 @@ pub struct Prefetched {
     pub store_path: String,
 }
 
+/// The result of [fetch_flake]: a resolved and verified flake snapshot
+/// together with its `original` and `locked` reference attributes.
+pub struct FetchedFlake {
+    pub flake: crate::LocalFlake,
+    /// The locked attributes including `narHash`.
+    pub locked: Value,
+    pub original: Value,
+    /// The SHA-256 SRI hash of the source's NAR.
+    pub nar_hash: String,
+    /// The logical `/nix/store/<hash>-source` path. Nothing is written.
+    pub store_path: String,
+}
+
 impl FlakeLocker {
     /// Lock the flake whose `flake.nix` is `flake_nix`, keeping what `lock`
     /// (the current `flake.lock` text, if any) already pins.
@@ -797,6 +810,50 @@ pub fn prefetch_flake<R: Read>(
     locked.remove("narHash");
     Ok(Prefetched {
         locked: Value::Object(locked),
+        original: Value::Object(original),
+        nar_hash: source.nar_hash,
+        store_path,
+    })
+}
+
+/// Resolve and fetch one remote flake reference into a [crate::LocalFlake]
+/// ready for evaluation and metadata inspection. The snapshot receives the
+/// remote source's metadata (`rev`, `shortRev`, `lastModified`, `lastModifiedDate`,
+/// `narHash`, `outPath`) on `self`, as a locked input does.
+pub fn fetch_flake<R: Read>(
+    reference: &str,
+    mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
+) -> Result<FetchedFlake, BuildError> {
+    let original = reference::parse(reference)?;
+    let limits = TarballLimits {
+        nar_bytes: LargeSource::MAX_NAR,
+        entries: MAX_ARCHIVE_ENTRIES,
+    };
+    let label = redact_url(reference);
+    let source = resolve_source(&mut send, &original, limits, &label)?;
+    let store_path = source
+        .archive
+        .index()
+        .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?
+        .source_path()?;
+    let flake_dir = source
+        .locked
+        .get("dir")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim_matches('/')
+        .to_owned();
+    let mut flake = crate::LocalFlake::from_archive(source.archive, &flake_dir)?;
+    let last_modified = source.locked.get("lastModified").and_then(Value::as_u64);
+    if let Some(rev) = source.locked.get("rev").and_then(Value::as_str) {
+        let rev_count = source.locked.get("revCount").and_then(Value::as_u64);
+        flake = flake.with_git_revision(rev, last_modified.unwrap_or(0), rev_count)?;
+    } else if let Some(time) = last_modified {
+        flake = flake.with_last_modified(time);
+    }
+    Ok(FetchedFlake {
+        flake,
+        locked: Value::Object(source.locked),
         original: Value::Object(original),
         nar_hash: source.nar_hash,
         store_path,

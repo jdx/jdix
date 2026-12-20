@@ -234,7 +234,11 @@ fn tree_hash(root: &Path, mut paths_left: usize) -> io::Result<String> {
                 .checked_sub(meta.len())
                 .ok_or_else(|| invalid("oversized Homebrew installation"))?;
             hash.update(meta.len().to_be_bytes());
-            if io::copy(&mut fs::File::open(path)?.take(meta.len()), &mut hash)? != meta.len() {
+            if io::copy(
+                &mut fs::File::open(path)?.take(meta.len()),
+                &mut HashWriter(&mut hash),
+            )? != meta.len()
+            {
                 return Err(invalid("truncated Homebrew file"));
             }
         } else {
@@ -242,6 +246,19 @@ fn tree_hash(root: &Path, mut paths_left: usize) -> io::Result<String> {
         }
     }
     Ok(hex::encode(hash.finalize()))
+}
+
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -493,7 +493,6 @@ impl<'a> Eval<'a> {
         unsupported: &'static str,
     ) -> Result<DigestFn> {
         use md5::Digest as _;
-        use sha2::Digest as _;
         let Head::String(algorithm) = self.force(algorithm, depth)? else {
             return Err(Error::Type(invalid));
         };

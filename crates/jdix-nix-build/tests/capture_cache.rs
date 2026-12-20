@@ -20,6 +20,7 @@ fn fake_env(inputs_dir: &Path, marker: &str) -> DevShellEnv {
     DevShellEnv {
         variables,
         functions: String::new(),
+        function_names: Vec::new(),
         hook: None,
         dropped: Vec::new(),
     }
