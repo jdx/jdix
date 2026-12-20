@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/jdx/jdix/compare/mise-pkg-nix-eval-v0.0.3...mise-pkg-nix-eval-v0.0.4) - 2026-12-20
+
+### Added
+
+- show progress for fetches, substitution, builds, evaluation and store work ([#571](https://github.com/jdx/jdix/pull/571))
+- *(nix-eval)* builtins.bitAnd, bitOr and bitXor ([#555](https://github.com/jdx/jdix/pull/555))
+- *(jdix)* native CLI and Nix 2.36 shim over a shared flake layer ([#523](https://github.com/jdx/jdix/pull/523))
+- *(nix-build)* reuse local flake evaluations when nothing they read changed ([#464](https://github.com/jdx/jdix/pull/464))
+- *(nix-eval)* fetch pinned Git commits with builtins.fetchGit ([#448](https://github.com/jdx/jdix/pull/448))
+
+### Fixed
+
+- *(nix-eval)* accept FlakeHub releases, small channels and maintenance refs ([#453](https://github.com/jdx/jdix/pull/453))
+- *(nix-eval)* split with any expression builtins.match accepts ([#449](https://github.com/jdx/jdix/pull/449))
+- *(nix-eval)* fit real projects in the Nixpkgs closure limits ([#457](https://github.com/jdx/jdix/pull/457))
+- *(nix-eval)* accept ?rev= on a GitHub input replaced by follows ([#454](https://github.com/jdx/jdix/pull/454))
+- *(nix-eval)* keep source access through lexical and interpolated paths like Nix ([#452](https://github.com/jdx/jdix/pull/452))
+- *(nix-eval)* name the source when evaluation needs a fetch but has no fetcher ([#428](https://github.com/jdx/jdix/pull/428))
+- *(nix-eval)* match anchors anywhere in a branch, like Nix ([#426](https://github.com/jdx/jdix/pull/426))
+- *(nix-eval)* treat absolute path literals as inert paths ([#408](https://github.com/jdx/jdix/pull/408))
+- *(nix-eval)* split on a repeated single literal as Nix does ([#414](https://github.com/jdx/jdix/pull/414))
+- *(nix-eval)* allow depth 2048 for nixpkgs evaluations ([#412](https://github.com/jdx/jdix/pull/412))
+- *(nix-eval)* accept a disabled __noChroot as Nix does ([#411](https://github.com/jdx/jdix/pull/411))
+
 ## [0.0.3](https://github.com/jdx/mise-pkg/compare/mise-pkg-nix-eval-v0.0.2...mise-pkg-nix-eval-v0.0.3) - 2026-12-19
 
 ### Added
