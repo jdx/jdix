@@ -9,8 +9,9 @@ name: perf-pr
 # main contributes to the history — a branch's numbers are not the trunk's, and
 # a series that mixes them cannot be read.
 
-# validates live PR metadata before any self-hosted job
-# arbitre ignore=dangerous-triggers
+# validates live PR metadata before any self-hosted job; concurrency lives on
+# `measure` so stale preflight completions cannot cancel the live head's run
+# arbitre ignore=dangerous-triggers,concurrency-limits
 on:
   workflow_run:
     workflows: [perf-pr-preflight]
@@ -19,10 +20,6 @@ on:
 permissions:
   contents: read
   pull-requests: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.pull_requests[0].number }}
-  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -79,6 +76,12 @@ jobs:
     name: Compare instruction counts
     needs: authorize
     if: needs.authorize.outputs.authorized == 'true'
+    # Concurrency lives on `measure` rather than the workflow so a stale
+    # preflight completion arriving out of order cannot cancel a measurement of
+    # the live PR head before `authorize` rejects it.
+    concurrency:
+      group: ${{ github.workflow }}-measure-${{ needs.authorize.outputs.pr_number }}
+      cancel-in-progress: true
     # Same runner class as perf.yml. Absolute counts shift between machine types
     # by more than a real regression does, so a comparison across runner classes
     # is not a comparison — tak refuses to make one, and the report would say

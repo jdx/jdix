@@ -55,16 +55,8 @@ jobs:
           # attempt finished, so a passing rerun of an older run counts from
           # when it passed. Pull request runs say nothing about this branch.
           branch=$(jq -rn --arg b "$BRANCH" '$b|@uri')
-          since=""
-          page=1
-          while :; do
-            body=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW_ID}/runs?branch=${branch}&status=success&per_page=100&page=${page}")
-            since=$(jq -r '[.workflow_runs[] | select(.event != "pull_request") | .updated_at] | max // ""' <<<"$body")
-            if [ -n "$since" ] || [ "$(jq '.workflow_runs | length' <<<"$body")" -lt 100 ]; then
-              break
-            fi
-            page=$((page + 1))
-          done
+          since=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW_ID}/runs?branch=${branch}&status=success&per_page=100" |
+            jq -rs '[.[].workflow_runs[] | select(.event != "pull_request") | .updated_at] | max // ""')
           # That list sees only each run's latest attempt. If this failure is
           # a rerun, an earlier attempt of it may have passed, which also
           # ended the streak.
