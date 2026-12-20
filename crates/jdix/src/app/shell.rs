@@ -333,6 +333,7 @@ mod tests {
 
     #[test]
     fn the_exec_line_survives_what_the_environment_sets() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         let dir = tempfile::tempdir().unwrap();
         let rc = dir.path().join("rc.sh");
         let mut text =
@@ -363,6 +364,7 @@ mod tests {
 
     #[test]
     fn captured_functions_cannot_replace_what_jdix_appends() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         let dir = tempfile::tempdir().unwrap();
         let rc = dir.path().join("rc.sh");
         let script = "NIX_GCROOT=wrong\n\

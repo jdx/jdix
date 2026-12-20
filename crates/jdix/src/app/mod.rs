@@ -18,9 +18,13 @@ mod native;
 mod nix_config;
 mod path_info;
 mod profile;
+mod prompt;
 mod shell;
 mod system;
 mod trust;
+#[cfg(test)]
+#[path = "../../tests/support/watchdog.rs"]
+mod watchdog;
 
 // The orchestration lives in mise-pkg-flake; jdix formats its results.
 use mise_pkg_flake::{devenv, flakeref, realise, source, store};

@@ -9,7 +9,10 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+
+mod watchdog;
+pub use watchdog::Watchdog;
 
 /// The key the cache signs with and jdix trusts.
 pub const TRUSTED: [u8; 32] = [7; 32];
@@ -62,8 +65,10 @@ const FLAKE: &str = r#"{
 }
 "#;
 
-/// Directories for one test. Dropping it removes everything.
+/// Directories for one test, and its time limit. Dropping it removes
+/// everything.
 pub struct Fixture {
+    _watchdog: Watchdog,
     _base: tempfile::TempDir,
     /// The canonical base directory.
     pub base: PathBuf,
@@ -82,6 +87,7 @@ pub struct Fixture {
 impl Fixture {
     /// A flake and an empty cache directory.
     pub fn new() -> Self {
+        let watchdog = Watchdog::start();
         // Outside any Git worktree, so the flake is a `path:` flake. Private,
         // because relocation refuses a prefix below a group-writable directory.
         let dir = tempfile::Builder::new()
@@ -100,6 +106,7 @@ impl Fixture {
         let text = FLAKE.replace("@SYSTEM@", &system()).replace("@PAD@", PAD);
         fs::write(flake.join("flake.nix"), text).unwrap();
         Self {
+            _watchdog: watchdog,
             _base: dir,
             root: base.join("root"),
             base,
@@ -146,12 +153,14 @@ impl Fixture {
         self.command(link)
     }
 
-    /// `program` with the isolated environment `jdix` gets.
+    /// `program` with the isolated environment `jdix` gets. Its stdin is
+    /// empty, never the terminal the tests may run in.
     pub fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let public = base64(self.trusted.verifying_key().as_bytes());
         let mut command = Command::new(program);
         command
             .current_dir(&self.flake)
+            .stdin(Stdio::null())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)

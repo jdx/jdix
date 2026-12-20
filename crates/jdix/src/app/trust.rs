@@ -2,6 +2,7 @@
 //! shell's `shellHook` and a project's caches. The store and its grammar
 //! live in `mise_pkg_trust`, shared with `mise trust`.
 use super::native::Trust;
+use super::prompt::{ask, interactive};
 use super::{Context, Error, Result};
 use mise_pkg_flake::devenv::{self, Captured};
 use mise_pkg_flake::{flakeref, nix_config, source};
@@ -9,7 +10,6 @@ use mise_pkg_trust::{
     self as trust, AllowRequest, BareKind, Grant, NixConfig, ProjectGrants, Revoke, TrustStore,
 };
 use std::collections::BTreeMap;
-use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 /// What `via` records for grants written here.
@@ -84,22 +84,6 @@ fn reorders(c: char) -> bool {
         c,
         '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
     )
-}
-
-fn terminal() -> bool {
-    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
-}
-
-/// Ask on the terminal. Without one, the answer is no.
-fn ask(question: &str) -> Result<bool> {
-    if !terminal() {
-        return Ok(false);
-    }
-    eprint!("{question} [y/N] ");
-    std::io::stderr().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
 /// Record a grant the user just agreed to, saying when it cannot apply yet.
@@ -213,7 +197,7 @@ fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
         return Ok(true);
     }
     let hook = captured.shell_hook().unwrap_or_default();
-    if terminal() {
+    if interactive() {
         eprintln!(
             "{}#{attribute} has a shellHook that jdix has not been allowed to run:\n{}\n",
             root.display(),
@@ -394,7 +378,7 @@ fn check_pin(ctx: &Context, root: &Path, grant: Grant) -> Result<Grant> {
 /// Show the current artifact of a bare kind and pin it after `y`. The grant
 /// is built from the very artifact shown.
 fn bare(ctx: &Context, root: &Path, start: &Path, kind: BareKind) -> Result<Option<Grant>> {
-    if !terminal() {
+    if !interactive() {
         return Err(Error::msg(
             "a bare grant needs a terminal to confirm it; pass the pinned form instead",
         ));
@@ -546,6 +530,7 @@ mod tests {
 
     #[test]
     fn allow_commands_quote_and_trust_the_project_first() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         let grant = Grant::hook(".", "devShells.x86_64-linux.default", &"a".repeat(64)).unwrap();
         assert_eq!(
             allow_command(Path::new("/src/my proj"), &grant, false),
@@ -578,6 +563,7 @@ mod tests {
 
     #[test]
     fn hooks_run_only_with_a_grant_pinned_to_them() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap().join("project");
         std::fs::create_dir(&root).unwrap();
@@ -611,6 +597,7 @@ mod tests {
 
     #[test]
     fn hooks_are_shown_with_terminal_controls_escaped() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         // A carriage return and an erase-line would leave only "printf
         // SAFE" on screen, while Bash runs `printf BAD`.
         assert_eq!(
@@ -626,6 +613,7 @@ mod tests {
 
     #[test]
     fn a_pinned_hook_grant_records_the_checked_attribute() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         let sha = trust::sha256_hex(b"echo hi");
         let expanded = Grant::hook(".", "devShells.x86_64-linux.foo", &sha).unwrap();
         let current = || Some((expanded.clone(), "echo hi".to_owned()));
@@ -638,6 +626,7 @@ mod tests {
 
     #[test]
     fn show_takes_a_kind_or_the_path() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         let path = |p: &str| Some(PathBuf::from(p));
         let args = |show: Option<Option<&str>>, p: Option<PathBuf>| {
             show_args(show.map(|word| word.map(str::to_owned)), p)
@@ -664,6 +653,7 @@ mod tests {
 
     #[test]
     fn flake_caches_join_plain_and_extra_settings() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         let settings = BTreeMap::from([
             ("extra-substituters".into(), "https://b https://a".into()),
             ("trusted-public-keys".into(), "k:1".into()),

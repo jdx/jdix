@@ -612,6 +612,7 @@ mod tests {
 
     #[test]
     fn locked_urls() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         assert_eq!(
             locked_url(
                 &json!({"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"dd3c","narHash":"sha256-T8K=","lastModified":1})
@@ -634,6 +635,7 @@ mod tests {
 
     #[test]
     fn inputs_start_at_the_declared_root() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         let lock = json!({
             "nodes": {
                 "a": {"locked": {"type":"github","owner":"o","repo":"a","rev":"1"}},
@@ -649,6 +651,7 @@ mod tests {
 
     #[test]
     fn publishes_the_lock_atomically_and_under_a_lock() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flake.lock");
@@ -682,6 +685,7 @@ mod tests {
 
     #[test]
     fn follows_and_nesting() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
         let lock = json!({
             "nodes": {
                 "a": {"locked": {"type":"github","owner":"o","repo":"a","rev":"1"}, "inputs": {"b": ["b"]}},

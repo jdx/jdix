@@ -4,7 +4,7 @@
 //! after the user agrees.
 use super::{Context, Error, Result, dirs};
 use mise_pkg_store::system::{self, Action, Status, Sudo};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::Write;
 
 pub fn status(_ctx: &Context) -> Result<()> {
     let root = dirs::root()?;
@@ -47,7 +47,7 @@ fn change(action: Action, yes: bool) -> Result<()> {
         eprintln!("     {}", step.command);
     }
     notes(&mut std::io::stderr().lock(), &plan.notes)?;
-    if !yes && !agree()? {
+    if !yes && !super::prompt::ask("Run them?")? {
         return Err(Error::msg(format!(
             "nothing changed; run 'jdix store {}' in a terminal and answer y, or pass --yes",
             match action {
@@ -70,16 +70,4 @@ fn notes(out: &mut impl Write, notes: &[String]) -> std::io::Result<()> {
         writeln!(out, "note: {note}")?;
     }
     Ok(())
-}
-
-/// Ask on the terminal. Without one, the answer is no.
-fn agree() -> Result<bool> {
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Ok(false);
-    }
-    eprint!("Run them? [y/N] ");
-    std::io::stderr().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }

@@ -209,7 +209,11 @@ by the attribute the evaluator selected, such as `devShells.x86_64-linux.default
 `nix-config` (the exact substituter URLs and keys). In a terminal the first command that
 needs a grant shows the artifact and asks once; `y` records the grant. Without a
 terminal the command fails and prints the exact `jdix trust --allow <grant> <path>`
-command. Grants made by `mise trust` count for jdix and the other way round.
+command. jdix asks only when stdin and stderr are both terminals and `CI` is unset,
+empty, `0` or `false`: CI agents such as Buildkite run steps in a pseudo-terminal that
+nobody answers, and a prompt there would wait until the step times out. `jdix store`
+follows the same rule for its `sudo` commands. Grants made by `mise trust` count for
+jdix and the other way round.
 
 ### Sandboxing
 

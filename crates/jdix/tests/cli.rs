@@ -1592,3 +1592,74 @@ fn lock_commands_warn_about_a_dirty_tree() {
         )
     );
 }
+
+/// Run `command` with stdin a pipe that stays open, as under a CI agent or
+/// an editor: jdix must refuse instead of waiting for input.
+fn with_open_stdin(command: &mut std::process::Command) -> std::process::Output {
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // `wait_with_output` would close stdin first.
+    let stdin = child.stdin.take();
+    let out = child.wait_with_output().unwrap();
+    drop(stdin);
+    out
+}
+
+#[test]
+fn an_open_stdin_is_not_a_person() {
+    let fx = Fixture::new();
+    other_cache_in_jdix_toml(&fx, &fx.flake);
+    let out = with_open_stdin(fx.jdix().args(["--offline", "build", ".#hello"]));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("they need a nix-config grant"),
+        "{}",
+        stderr(&out)
+    );
+    let out = with_open_stdin(fx.jdix().args(["trust", "--allow", "hook"]));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("needs a terminal"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// CI agents such as Buildkite run steps in a pseudo-terminal nobody types
+/// into. With `CI` set, jdix does not ask there either.
+#[test]
+fn a_terminal_under_ci_is_not_a_person() {
+    let fx = Fixture::new();
+    other_cache_in_jdix_toml(&fx, &fx.flake);
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    assert!(!jdix.contains('\''), "{jdix}");
+    // `script` gives the command a pseudo-terminal; its syntax differs.
+    let mut command = fx.command("script");
+    if cfg!(target_os = "macos") {
+        command.args(["-q", "/dev/null", jdix, "--offline", "build", ".#hello"]);
+    } else {
+        command.args([
+            "-q",
+            "-e",
+            "-c",
+            &format!("'{jdix}' --offline build .#hello"),
+            "/dev/null",
+        ]);
+    }
+    command.env("CI", "true");
+    if !["/usr/bin/script", "/bin/script"]
+        .iter()
+        .any(|path| Path::new(path).exists())
+    {
+        eprintln!("skipped: no script(1)");
+        return;
+    }
+    let out = with_open_stdin(&mut command);
+    let text = stdout(&out);
+    assert!(text.contains("they need a nix-config grant"), "{text}");
+    assert!(!text.contains("[y/N]"), "{text}");
+}
