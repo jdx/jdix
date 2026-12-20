@@ -34,6 +34,11 @@ pub enum LockedFetch {
     /// HTTPS and the hash a SHA-256 SRI of a NAR holding the downloaded
     /// bytes as one non-executable regular file, never unpacked.
     File { url: String, nar_hash: String },
+    /// `builtins.fetchurl { url; sha256; }`. The URL is HTTPS and `sha256`
+    /// is a SHA-256 SRI of the raw downloaded file bytes (flat hash, not
+    /// NAR). The returned [FetchedArchive] wraps those bytes as one
+    /// non-executable regular file NAR.
+    Url { url: String, sha256: String },
     /// `builtins.fetchTree { type = "git"; url; rev; ref = "HEAD"; shallow = true; }`,
     /// or `builtins.fetchGit` of a full `rev`, for an HTTPS repository on
     /// GitHub.com, GitLab.com, Codeberg.org or git.sr.ht.
@@ -47,11 +52,20 @@ pub enum LockedFetch {
 }
 
 impl LockedFetch {
-    /// The SHA-256 SRI the expression pinned, if any.
+    /// The SHA-256 SRI NAR hash the expression pinned, if any.
     pub fn nar_hash(&self) -> Option<&str> {
         match self {
             Self::GitHub { nar_hash, .. } | Self::Git { nar_hash, .. } => nar_hash.as_deref(),
             Self::Tarball { nar_hash, .. } | Self::File { nar_hash, .. } => Some(nar_hash),
+            Self::Url { .. } => None,
+        }
+    }
+
+    /// The SHA-256 SRI flat file hash the expression pinned, if any.
+    pub fn flat_hash(&self) -> Option<&str> {
+        match self {
+            Self::Url { sha256, .. } => Some(sha256),
+            _ => None,
         }
     }
 
@@ -62,9 +76,10 @@ impl LockedFetch {
             Self::GitHub {
                 owner, repo, rev, ..
             } => format!("https://github.com/{owner}/{repo}/archive/{rev}.tar.gz"),
-            Self::Tarball { url, .. } | Self::File { url, .. } | Self::Git { url, .. } => {
-                url.clone()
-            }
+            Self::Tarball { url, .. }
+            | Self::File { url, .. }
+            | Self::Url { url, .. }
+            | Self::Git { url, .. } => url.clone(),
         }
     }
 }
@@ -77,6 +92,7 @@ impl fmt::Display for LockedFetch {
             } => write!(f, "github:{owner}/{repo}/{rev}"),
             Self::Tarball { url, .. } => f.write_str(url),
             Self::File { url, .. } => write!(f, "file+{url}"),
+            Self::Url { url, .. } => write!(f, "url+{url}"),
             Self::Git { url, rev, .. } => write!(f, "git+{url}?rev={rev}"),
         }
     }

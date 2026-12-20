@@ -243,7 +243,24 @@ fn install_recursive_nar(
         .path
         != store_path
     {
-        return Err(invalid("source NAR does not match its store path"));
+        // `builtins.fetchurl` produces a flat-hashed single regular file.
+        // Accept a canonical single-file NAR whose flat digest matches `store_path`.
+        let matches_flat = fixed.is_none()
+            && FixedHash::Nar(digest)
+                .encode("sri")
+                .ok()
+                .and_then(|nar_sri| {
+                    crate::source::VerifiedSource::verify_file(nar, &nar_sri)
+                        .and_then(|source| source.file(""))
+                        .ok()
+                        .and_then(|bytes| {
+                            crate::identity::flat(name, Sha256::digest(bytes).into()).ok()
+                        })
+                })
+                .is_some_and(|flat_path| flat_path == store_path);
+        if !matches_flat {
+            return Err(invalid("source NAR does not match its store path"));
+        }
     }
     publish_verified_nar(store, basename, nar, digest, verbatim)
 }

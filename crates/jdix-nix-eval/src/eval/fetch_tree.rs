@@ -12,6 +12,7 @@ use crate::locked_inputs::FetchPin;
 use crate::verified::{LockedFetch, LockedFetcher, TreePin};
 use crate::{Error, Result};
 use jdix_store::source::LargeSource;
+use sha2::{Digest, Sha256};
 use std::rc::Rc;
 
 mod git;
@@ -19,6 +20,7 @@ mod git;
 const REQUEST: Error =
     Error::Unsupported("builtins.fetchTree expects a pinned GitHub or shallow Git request");
 const TARBALL: Error = Error::Unsupported("builtins.fetchTarball expects an HTTPS URL");
+const FETCHURL: Error = Error::Unsupported("builtins.fetchurl expects an HTTPS URL");
 // Nix reads an empty hash as SHA-256 zero, fetches and then reports the
 // actual hash in the mismatch.
 const ZERO_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -155,6 +157,54 @@ impl<'a> Eval<'a> {
             )));
         }
         let (tree, _) = self.locked_fetch(LockedFetch::Tarball { url, nar_hash }, &name)?;
+        let overlay = self.source_overlay(tree, "", None, &[])?;
+        let out = overlay[&FieldName::from("outPath")];
+        self.force(out, depth)
+    }
+
+    /// `builtins.fetchurl`: a URL and a flat SHA-256 in any of Nix's
+    /// encodings, with an optional store name (defaulting to the URL's
+    /// base name). The result is the flat-hashed store path string with
+    /// its source context.
+    pub(super) fn fetch_url_builtin(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let (url, sha256, name) = match self.force(arg, depth)?.without_context() {
+            Head::String(url) => (url.to_string(), None, None),
+            Head::Set(args) => {
+                for (key, _) in args.iter() {
+                    self.charge(64 + key.len())?;
+                    if !matches!(key.as_str(), Some("url" | "sha256" | "name")) {
+                        return Err(Error::Unexpected(key.to_string()));
+                    }
+                }
+                let url = self
+                    .text_field(&args, "url", depth, FETCHURL)?
+                    .ok_or_else(|| Error::Missing("url".into()))?;
+                let name = self.text_field(&args, "name", depth, FETCHURL)?;
+                let sha256 = self.text_field(&args, "sha256", depth, FETCHURL)?;
+                (url, sha256, name)
+            }
+            _ => return Err(Error::Type("URL or attribute set for fetchurl")),
+        };
+        let Some(sha256) = sha256 else {
+            return Err(Error::PureEval(
+                "in pure evaluation mode, 'fetchurl' requires a 'sha256' argument".into(),
+            ));
+        };
+        let sha256 = pinned_hash(&sha256, "fetchurl sha256")?;
+        let url = https_with(url, FETCHURL)?;
+        // Unlike fetchTarball (which defaults to "source"), fetchurl derives
+        // the store name from the URL's base name when omitted or empty.
+        let name = match name {
+            None => base_name(&url).to_owned(),
+            Some(name) if name.is_empty() => base_name(&url).to_owned(),
+            Some(name) => name,
+        };
+        if !valid_store_name(&name) {
+            return Err(Error::Fetch(format!(
+                "{url}: invalid store path name '{name}' for 'fetchurl'"
+            )));
+        }
+        let (tree, _) = self.locked_fetch(LockedFetch::Url { url, sha256 }, &name)?;
         let overlay = self.source_overlay(tree, "", None, &[])?;
         let out = overlay[&FieldName::from("outPath")];
         self.force(out, depth)
@@ -491,12 +541,26 @@ impl<'a> Eval<'a> {
                 }
                 // Verify and index once. Every name mounts this index.
                 let source = match request {
-                    LockedFetch::File { .. } => {
+                    LockedFetch::File { .. } | LockedFetch::Url { .. } => {
                         LargeSource::verify_file(fetched.nar, fetched.nar_hash)
                     }
                     _ => LargeSource::verify(fetched.nar, fetched.nar_hash),
                 }
                 .map_err(|err| fail(format!("verifying the unpacked tree: {err}")))?;
+                if let LockedFetch::Url { ref sha256, .. } = request {
+                    let bytes = source
+                        .file("")
+                        .map_err(|err| fail(format!("reading fetched file: {err}")))?;
+                    let actual =
+                        jdix_store::derivation::FixedHash::Flat(Sha256::digest(bytes).into())
+                            .encode("sri")
+                            .map_err(|_| fail("encoding SHA-256".into()))?;
+                    if actual != *sha256 {
+                        return Err(fail(format!(
+                            "SHA-256 hash mismatch: expected {sha256}, got {actual}"
+                        )));
+                    }
+                }
                 self.fetched.archives.push((
                     request.clone(),
                     Rc::new(source),
@@ -512,7 +576,19 @@ impl<'a> Eval<'a> {
             .as_ref()
             .ok_or(Error::InvalidSourcePath)?
             .bundle;
-        let tree = bundle.mount_fetched(source, name)?;
+        let tree = if let LockedFetch::Url { ref sha256, .. } = request {
+            let jdix_store::derivation::FixedHash::Flat(digest) =
+                jdix_store::derivation::FixedHash::parse(sha256, Some("sha256"), Some("flat"))
+                    .map_err(|_| Error::InvalidSourcePath)?
+            else {
+                return Err(Error::InvalidSourcePath);
+            };
+            let root =
+                jdix_store::identity::flat(name, digest).map_err(|_| Error::InvalidSourcePath)?;
+            bundle.mount_fetched_at(source, &root)?
+        } else {
+            bundle.mount_fetched(source, name)?
+        };
         self.fetched.trees.push((index, name.to_owned(), tree));
         Ok((tree, modified))
     }
@@ -616,7 +692,13 @@ fn sri(hash: &str, what: &'static str) -> Result<String> {
 
 // Only a literal HTTPS URL without credentials, whitespace or a fragment.
 fn https(url: String) -> Result<String> {
-    let rest = url.strip_prefix("https://").ok_or(TARBALL)?;
+    https_with(url, TARBALL)
+}
+
+fn https_with(url: String, invalid: Error) -> Result<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| invalid.clone())?;
     let host = rest.split(['/', '?']).next().unwrap_or_default();
     if url.len() > 4096
         || host.is_empty()
@@ -625,7 +707,7 @@ fn https(url: String) -> Result<String> {
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'#' || b >= 0x80)
     {
-        return Err(TARBALL);
+        return Err(invalid);
     }
     Ok(url)
 }

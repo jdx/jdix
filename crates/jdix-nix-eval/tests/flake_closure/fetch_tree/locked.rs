@@ -65,7 +65,7 @@ impl LockedFetcher for Fetcher {
         if self.fail {
             return Err("offline".into());
         }
-        if let LockedFetch::File { .. } = request {
+        if let LockedFetch::File { .. } | LockedFetch::Url { .. } = request {
             return Ok(FetchedArchive {
                 nar: &self.file,
                 nar_hash: FILE_HASH,
@@ -786,4 +786,167 @@ fn a_partition_lock_pin_the_root_lock_shares_needs_no_fetch() {
         );
     }
     assert!(fetcher.calls().is_empty());
+}
+
+#[test]
+fn fetchurl_fetches_by_any_sha256_encoding_with_flat_store_path() {
+    use jdix_store::derivation::FixedHash;
+    use sha2::{Digest, Sha256};
+
+    let body = br#"{"metadata":{"version":"4.2.0"}}"#;
+    let flat_digest: [u8; 32] = Sha256::digest(body).into();
+    let flat = FixedHash::Flat(flat_digest);
+    let sri = flat.encode("sri").unwrap();
+    let hex = flat.encode("base16").unwrap();
+    let nix32 = flat.encode("nix32").unwrap();
+    let base64 = flat.encode("base64").unwrap();
+    let default_path = jdix_store::identity::flat("tree-sitter.json", flat_digest).unwrap();
+    let named_path = jdix_store::identity::flat("custom.json", flat_digest).unwrap();
+
+    let flake = format!(
+        r#"{{
+            outputs = {{ self }}: {{
+                packages.x86_64-linux.default = let
+                    a = builtins.fetchurl {{ url = "{FILE_URL}"; sha256 = "{sri}"; }};
+                    b = builtins.fetchurl {{ url = "{FILE_URL}"; sha256 = "{hex}"; }};
+                    c = builtins.fetchurl {{ url = "{FILE_URL}"; sha256 = "{nix32}"; name = ""; }};
+                    d = builtins.fetchurl {{ url = "{FILE_URL}"; sha256 = "sha256:{base64}"; name = "custom.json"; }};
+                    version = (builtins.fromJSON (builtins.readFile a)).metadata.version;
+                in
+                    assert builtins.typeOf a == "string";
+                    assert a == "{default_path}";
+                    assert b == a;
+                    assert c == a;
+                    assert d == "{named_path}";
+                    assert builtins.getContext a == {{ "{default_path}" = {{ path = true; }}; }};
+                    derivation {{
+                        name = "url-${{version}}";
+                        builder = "/ignore";
+                        system = "x86_64-linux";
+                        inherit a d;
+                    }};
+            }};
+        }}"#
+    );
+    let fetcher = Fetcher::new();
+    let found = resolve(Some(&fetcher), &flake, &lock(json!({}), json!({})), &[]).unwrap();
+    assert_eq!(found.sources, [default_path, named_path].into());
+    // All four encodings and both names share one underlying fetch.
+    assert_eq!(
+        fetcher.calls(),
+        [LockedFetch::Url {
+            url: FILE_URL.into(),
+            sha256: sri,
+        }]
+    );
+}
+
+#[test]
+fn fetchurl_pure_mode_and_validation_errors() {
+    use jdix_store::derivation::FixedHash;
+    use sha2::{Digest, Sha256};
+
+    let body = br#"{"metadata":{"version":"4.2.0"}}"#;
+    let sri = FixedHash::Flat(Sha256::digest(body).into())
+        .encode("sri")
+        .unwrap();
+
+    // Unhashed string or attrset is refused in pure mode without calling the fetcher.
+    for expr in [
+        format!(r#"builtins.fetchurl "{FILE_URL}""#),
+        format!(r#"builtins.fetchurl {{ url = "{FILE_URL}"; }}"#),
+    ] {
+        let fetcher = Fetcher::new();
+        let err = evaluate(Some(&fetcher), &expr).unwrap_err();
+        assert_eq!(
+            err.root(),
+            &Error::PureEval(
+                "in pure evaluation mode, 'fetchurl' requires a 'sha256' argument".into()
+            ),
+            "{expr}: {err}"
+        );
+        assert!(fetcher.calls().is_empty());
+    }
+
+    // Empty hash fetches with SHA-256 zero and fails with a mismatch.
+    let fetcher = Fetcher::new();
+    let err = evaluate(
+        Some(&fetcher),
+        &format!(r#"builtins.fetchurl {{ url = "{FILE_URL}"; sha256 = ""; }}"#),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err.root(), Error::Fetch(m) if m.contains(&format!("expected {ZERO}, got {sri}"))),
+        "{err}"
+    );
+    assert_eq!(
+        fetcher.calls(),
+        [LockedFetch::Url {
+            url: FILE_URL.into(),
+            sha256: ZERO.into(),
+        }]
+    );
+
+    // Invalid store path names, unexpected attrs, missing url, non-HTTPS URLs, and wrong types.
+    let fetcher = Fetcher::new();
+    for name in [".", "..", ".-x", "..-x", "a b", "a/b"] {
+        let err = evaluate(
+            Some(&fetcher),
+            &format!(
+                r#"builtins.fetchurl {{ url = "{FILE_URL}"; sha256 = "{sri}"; name = "{name}"; }}"#
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err.root(), Error::Fetch(m) if m.contains("invalid store path name")),
+            "{name}: {err}"
+        );
+    }
+    let err = evaluate(
+        Some(&fetcher),
+        &format!(r#"builtins.fetchurl {{ url = "{FILE_URL}"; sha256 = "{sri}"; extra = 1; }}"#),
+    )
+    .unwrap_err();
+    assert_eq!(err.root(), &Error::Unexpected("extra".into()));
+    let err = evaluate(
+        Some(&fetcher),
+        &format!(r#"builtins.fetchurl {{ sha256 = "{sri}"; }}"#),
+    )
+    .unwrap_err();
+    assert_eq!(err.root(), &Error::Missing("url".into()));
+    let err = evaluate(
+        Some(&fetcher),
+        &format!(r#"builtins.fetchurl {{ url = "http://example.com/a"; sha256 = "{sri}"; }}"#),
+    )
+    .unwrap_err();
+    assert!(matches!(err.root(), Error::Unsupported(_)), "{err}");
+    let err = evaluate(Some(&fetcher), "builtins.fetchurl 42").unwrap_err();
+    assert!(matches!(err.root(), Error::Type(_)), "{err}");
+    assert!(fetcher.calls().is_empty());
+
+    // Without a fetcher, a valid pinned fetchurl reports FetchUnavailable.
+    let err = evaluate(
+        None,
+        &format!(r#"builtins.fetchurl {{ url = "{FILE_URL}"; sha256 = "{sri}"; }}"#),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.root(),
+        &Error::FetchUnavailable(format!("url+{FILE_URL}"))
+    );
+
+    // A directory NAR is never accepted for fetchurl.
+    let directory = Fetcher {
+        file: grammar().nar,
+        ..Fetcher::new()
+    };
+    let err = evaluate(
+        Some(&directory),
+        &format!(r#"builtins.fetchurl {{ url = "{FILE_URL}"; sha256 = "{sri}"; }}"#),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err.root(), Error::Fetch(m) if m.contains("verifying")),
+        "{err}"
+    );
 }

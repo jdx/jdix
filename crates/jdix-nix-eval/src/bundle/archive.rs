@@ -370,13 +370,23 @@ impl<'a> Bundle<'a> {
     /// context can reach it. The caller checks the name. Mounts of one
     /// fetch under several names share its verified index.
     pub(crate) fn mount_fetched(&self, source: Rc<LargeSource<'a>>, name: &str) -> Result<TreeId> {
-        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         let root = source
             .named_source_path(name)
             .map_err(|_| Error::InvalidSourcePath)?;
+        self.mount_fetched_at(source, &root)
+    }
+
+    /// Mount a fetched archive at a caller-computed logical store path, such
+    /// as a flat-hashed `builtins.fetchurl` file.
+    pub(crate) fn mount_fetched_at(
+        &self,
+        source: Rc<LargeSource<'a>>,
+        root: &str,
+    ) -> Result<TreeId> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         let id = archives.next_fetched.get();
         let index = archives.trees.partition_point(|slot| slot.get().is_some());
-        archives.mount(id, Storage::Directory(source), &root, None)?;
+        archives.mount(id, Storage::Directory(source), root, None)?;
         archives.next_fetched.set(id + 1);
         Ok(TreeId::archive(index))
     }
