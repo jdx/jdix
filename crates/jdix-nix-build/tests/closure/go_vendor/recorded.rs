@@ -216,9 +216,15 @@ printf 'example.org/module\n' > "$4/modules.txt"
     let file = dir.join("receipt");
     let digest = receipt.publish(&file).unwrap();
     let record: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    assert_eq!(record["version"], 8);
-    assert_eq!(record["inputs"]["target"]["GoVendor"]["drv"], drv);
-    assert_eq!(record["inputs"]["target"]["GoVendor"]["toolchain"], go);
+    assert_eq!(record["version"], 9);
+    assert_eq!(
+        record["inputs"]["target"],
+        serde_json::json!({ "Package": "out" })
+    );
+    assert_eq!(
+        record["inputs"]["go_vendors"],
+        serde_json::json!([{ "drv": drv, "toolchain": go }])
+    );
     drop(cache);
     fs::rename(dirs.store.join(base(&go)), dirs.store.join("unavailable")).unwrap();
     let receipt = LocalBuildReceipt::open(&file, digest).unwrap();

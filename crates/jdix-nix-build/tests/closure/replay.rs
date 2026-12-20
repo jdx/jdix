@@ -389,9 +389,9 @@ fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
     );
     // Supply a matching test pin to reach the checks past authentication.
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json["version"], 8);
+    assert_eq!(json["version"], 9);
     let mut downgraded = json.clone();
-    downgraded["version"] = 7.into();
+    downgraded["version"] = 8.into();
     downgraded["inputs"]["target"] = serde_json::json!({"Directory": "out"});
     let bytes = serde_json::to_vec(&downgraded).unwrap();
     fs::write(&path, &bytes).unwrap();

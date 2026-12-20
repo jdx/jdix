@@ -1,20 +1,105 @@
-//! A root-module buildGoModule dependency with explicit host approvals.
-use super::{LocalBuildReceipt, LocalPackage, RecordedPlan, Target};
+//! Reviewed Go module vendor derivations with explicit host approvals.
+use super::{GoVendorRecord, LocalBuildReceipt, LocalPackage, RecordedPlan, Target};
 use crate::closure::{CacheTransport, Transport};
-use crate::derivation::store::{private_dir, store_name};
+use crate::derivation::store::{private_dir, store_dir, store_name};
 use crate::{
-    BuildDirs, BuildError, CachedProgram, ClosurePlan, ClosureReport, FetchedSources,
-    FixedOutputNars, GoProxyLimits, GoVendorLimits, LocalFlake, PlanOptions, PublicGoProxy,
+    BuildDirs, BuildError, CachedProgram, ClosureReport, FetchedSources, GoProxyLimits,
+    GoVendorLimits, LocalFlake, PlanOptions, PublicGoProxy,
 };
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{
-    Client,
+    Client, identity,
     source::{Entry, LargeSource, nar_from_directory, nar_hash},
 };
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
+
+pub(super) const MAX_VENDOR_NARS_BYTES: usize = 1 << 30;
+
+/// One reviewed, reachable `*-go-modules.drv` vendor derivation with an
+/// explicitly approved Go toolchain and `go.sum` module policy.
+///
+/// Construct again with current approvals for offline reuse. A receipt
+/// cannot grant permission to contact a proxy or run a tool.
+pub struct GoVendorInput<'a> {
+    drv: &'a str,
+    toolchain: &'a str,
+    proxy: &'a PublicGoProxy,
+    sums: String,
+}
+
+impl<'a> GoVendorInput<'a> {
+    /// Authenticate the flake and closure as for [LocalFlake::plan]. Supply the
+    /// reviewed vendor `.drv` (direct or transitive under `closure.drv_path`),
+    /// reviewed Go toolchain store path, and explicit [PublicGoProxy] approval
+    /// covering every module in that vendor derivation's verified `go.sum`.
+    ///
+    /// A project, its `go.sum`, and a previous receipt are never sources of
+    /// host approval.
+    pub fn new(
+        root: &'a LocalFlake,
+        closure: &'a FlakeClosure,
+        drv: &'a str,
+        toolchain: &'a str,
+        proxy: &'a PublicGoProxy,
+    ) -> Result<Self, BuildError> {
+        Self::new_with_options(root, closure, drv, toolchain, proxy, PlanOptions::new())
+    }
+
+    /// Like [Self::new], also resolving the vendor derivation's `src` from
+    /// locked flake inputs or evaluation-fetched trees in `options`.
+    pub fn new_with_options(
+        root: &'a LocalFlake,
+        closure: &'a FlakeClosure,
+        drv: &'a str,
+        toolchain: &'a str,
+        proxy: &'a PublicGoProxy,
+        options: PlanOptions<'_>,
+    ) -> Result<Self, BuildError> {
+        let owned = options.plan_sources(root, closure)?;
+        let extra = super::borrow_fetched(&owned);
+        let sums = validate_vendor_recipe(root, closure, drv, toolchain, proxy, &extra)?;
+        Ok(Self {
+            drv,
+            toolchain,
+            proxy,
+            sums,
+        })
+    }
+
+    /// The reviewed `*-go-modules.drv` store path.
+    pub fn drv(&self) -> &str {
+        self.drv
+    }
+
+    /// The reviewed Go toolchain store path.
+    pub fn toolchain(&self) -> &str {
+        self.toolchain
+    }
+
+    pub(super) fn validate_for(
+        &self,
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        extra_sources: &super::Fetched<'_>,
+    ) -> Result<(), BuildError> {
+        let sums = validate_vendor_recipe(
+            root,
+            closure,
+            self.drv,
+            self.toolchain,
+            self.proxy,
+            extra_sources,
+        )?;
+        if sums != self.sums {
+            return Err(BuildError::Invalid("Go vendor go.sum mismatch".into()));
+        }
+        Ok(())
+    }
+}
 
 /// A selected package with one pinned, directly declared Go vendor input.
 ///
@@ -24,10 +109,7 @@ pub struct GoVendorPackage<'a> {
     root: &'a LocalFlake,
     closure: &'a FlakeClosure,
     name: &'a str,
-    drv: &'a str,
-    toolchain: &'a str,
-    proxy: &'a PublicGoProxy,
-    sums: &'a str,
+    vendor: GoVendorInput<'a>,
     inputs: Option<&'a FetchedSources>,
 }
 
@@ -55,7 +137,8 @@ impl<'a> GoVendorPackage<'a> {
             .ok_or_else(unsupported)?;
         store_name(toolchain)?;
         let go = Path::new(toolchain).join("bin/go");
-        let recipe = root.vendor_recipe(closure, drv, &go)?;
+        let empty = BTreeMap::new();
+        let recipe = root.vendor_recipe_with_sources(closure, drv, &go, &empty)?;
         let source = LargeSource::verify(root.nar(), root.nar_hash())?;
         if !package.outputs.contains_key(name)
             || package.json["env"]["goModules"].as_str() != Some(recipe.output)
@@ -71,14 +154,17 @@ impl<'a> GoVendorPackage<'a> {
         let sums = std::str::from_utf8(source.file("go.sum")?)
             .map_err(|_| BuildError::Invalid("expected UTF-8 go.sum".into()))?;
         proxy.check_go_sum(sums)?;
+        let vendor = GoVendorInput {
+            drv,
+            toolchain,
+            proxy,
+            sums: sums.to_owned(),
+        };
         Ok(Self {
             root,
             closure,
             name,
-            drv,
-            toolchain,
-            proxy,
-            sums,
+            vendor,
             inputs: None,
         })
     }
@@ -93,18 +179,11 @@ impl<'a> GoVendorPackage<'a> {
         self
     }
 
-    fn options(&self) -> PlanOptions<'a> {
+    fn options(&self) -> PlanOptions<'_> {
+        let options = PlanOptions::new().with_go_vendors(std::slice::from_ref(&self.vendor));
         match self.inputs {
-            Some(inputs) => PlanOptions::new().with_inputs(inputs),
-            None => PlanOptions::new(),
-        }
-    }
-
-    fn target(&self) -> Target {
-        Target::GoVendor {
-            package: self.name.to_owned(),
-            drv: self.drv.to_owned(),
-            toolchain: self.toolchain.to_owned(),
+            Some(inputs) => options.with_inputs(inputs),
+            None => options,
         }
     }
 
@@ -128,44 +207,13 @@ impl<'a> GoVendorPackage<'a> {
         modules: impl FnMut(&str) -> io::Result<M>,
     ) -> Result<RecordedPlan, BuildError> {
         let (store, builds) = directories;
-        crate::derivation::store::store_dir(store)?;
-        private_dir(builds)?;
-        let mut cache = Transport::new(fetch);
-        let output = &self.closure.derivations[self.drv].outputs["out"];
-        let target = if cache.probe(&self.closure.outputs()[self.name])? || cache.probe(output)? {
-            // Preserve ordinary signed-cache verification, including errors.
-            Target::Package(self.name.to_owned())
-        } else {
-            let (go, _) = CachedProgram::stage_checked(
-                self.toolchain,
-                Some(Path::new("bin/go")),
-                &self.closure.imported_outputs,
-                store,
-                &[client],
-                |_, key| cache.get(key),
-            )?
-            .ok_or_else(|| {
-                BuildError::Unsupported("Go toolchain missing from signed cache".into())
-            })?;
-            let proxy = self.proxy.prepare_offline(self.sums, limits.0, modules)?;
-            self.root.vendor_go_modules_trusted(
-                self.closure,
-                self.drv,
-                &go,
-                &proxy,
-                directories,
-                limits.1,
-            )?;
-            self.target()
-        };
-        RecordedPlan::prepare(
-            self.root,
-            self.closure,
-            target,
+        self.root.plan_recorded_with_go_vendors(
+            (self.closure, self.name),
             client,
             BuildDirs::new(store, builds),
             self.options(),
-            |key| cache.get(key),
+            limits,
+            (fetch, modules),
         )
     }
 
@@ -191,68 +239,218 @@ impl<'a> GoVendorPackage<'a> {
         directories: (&Path, &Path),
     ) -> Result<LocalPackage, BuildError> {
         let dirs = BuildDirs::new(directories.0, directories.1);
-        let options = self.options();
-        if matches!(receipt.0.inputs.target, Target::Package(_)) {
-            return receipt.restore_package(
-                self.root,
-                self.closure,
-                self.name,
-                client,
-                dirs,
-                options,
-            );
-        }
-        let (plan, result) = receipt.restore(
+        receipt.restore_package(
             self.root,
             self.closure,
-            self.target(),
+            self.name,
             client,
             dirs,
-            options,
-        )?;
-        Ok(LocalPackage::new(plan, result, &receipt.0.inputs))
+            self.options(),
+        )
     }
 }
 
-impl Target {
-    pub(super) fn plan_with_vendor(
-        &self,
-        root: &LocalFlake,
-        closure: &FlakeClosure,
-        client: &Client,
-        dirs: BuildDirs<'_>,
-        fetched: &super::Fetched<'_>,
-        transport: impl CacheTransport,
-    ) -> Result<ClosurePlan, BuildError> {
-        let Self::GoVendor { drv, package, .. } = self else {
-            return Err(BuildError::Invalid("expected Go vendor target".into()));
-        };
-        crate::derivation::store::store_dir(dirs.store)?;
-        let path = &closure.derivations[drv].outputs["out"];
-        // Re-encode the bounded tree, including on replay. Supplying the
-        // bytes to the planner rechecks the recursive pin and store identity.
-        let nar = nar_from_directory(&dirs.store.join(store_name(path)?), |_| true)?;
-        let fixed = FixedOutputNars::new(
-            BTreeMap::from([(path.clone(), nar.as_slice())]),
-            LargeSource::MAX_NAR,
-        )?;
-        let sources = super::with_fetched(root.plan_sources(closure)?, fetched);
-        ClosurePlan::for_goal_with_transport(
-            closure,
-            super::Goal::Package(Some(package)),
-            client,
-            dirs.as_tuple(),
-            super::LocalInputs {
-                sources: std::borrow::Cow::Owned(sources),
-                git: None,
-                fixed_nars: &fixed,
-                public_go_proxy: None,
-                sandboxed: true,
-                cores: None,
-            },
-            transport,
-        )
+pub(super) fn prepare_go_vendors<R: Read, M: Read>(
+    root: &LocalFlake,
+    closure: &FlakeClosure,
+    (target, vendors, fetched): (&Target, &[GoVendorInput<'_>], &super::Fetched<'_>),
+    client: &Client,
+    (dirs, limits): (BuildDirs<'_>, (GoProxyLimits, GoVendorLimits)),
+    cache: &mut Transport<impl FnMut(&str) -> io::Result<R>>,
+    mut modules: impl FnMut(&str) -> io::Result<M>,
+) -> Result<Vec<GoVendorRecord>, BuildError> {
+    store_dir(dirs.store)?;
+    private_dir(dirs.builds)?;
+    let by_drv = unique_vendors(vendors)?;
+    for vendor in by_drv.values() {
+        vendor.validate_for(root, closure, fetched)?;
     }
+    if let Target::Package(name) = target
+        && let Some(package_output) = closure.outputs().get(name)
+        && cache.probe(package_output)?
+    {
+        // Preserve ordinary signed-cache verification, including errors.
+        return Ok(Vec::new());
+    }
+    let mut active = Vec::new();
+    let mut vendored_outputs = BTreeSet::new();
+    for (&drv, &vendor) in &by_drv {
+        let output = &closure.derivations[drv].outputs["out"];
+        if cache.probe(output)? {
+            continue;
+        }
+        if vendored_outputs.insert(output.clone()) {
+            let (go, _) = CachedProgram::stage_checked(
+                vendor.toolchain,
+                Some(Path::new("bin/go")),
+                &closure.imported_outputs,
+                dirs.store,
+                &[client],
+                |_, key| cache.get(key),
+            )?
+            .ok_or_else(|| {
+                BuildError::Unsupported("Go toolchain missing from signed cache".into())
+            })?;
+            let proxy = vendor
+                .proxy
+                .prepare_offline(&vendor.sums, limits.0, &mut modules)?;
+            root.vendor_go_modules_trusted_with_sources(
+                (closure, drv),
+                &go,
+                &proxy,
+                dirs.as_tuple(),
+                limits.1,
+                fetched,
+            )?;
+        }
+        active.push(GoVendorRecord {
+            drv: drv.to_owned(),
+            toolchain: vendor.toolchain.to_owned(),
+        });
+    }
+    Ok(active)
+}
+
+pub(super) fn verify_approved_vendors(
+    root: &LocalFlake,
+    closure: &FlakeClosure,
+    extra_sources: &super::Fetched<'_>,
+    recorded: &[GoVendorRecord],
+    approved: &[GoVendorInput<'_>],
+) -> Result<(), BuildError> {
+    if recorded.windows(2).any(|pair| pair[0].drv >= pair[1].drv) {
+        return Err(BuildError::Invalid(
+            "invalid Go vendor records in local receipt".into(),
+        ));
+    }
+    let by_drv = unique_vendors(approved)?;
+    for record in recorded {
+        let Some(&vendor) = by_drv.get(record.drv.as_str()) else {
+            return Err(BuildError::Invalid(
+                "local receipt selection mismatch".into(),
+            ));
+        };
+        if vendor.toolchain != record.toolchain {
+            return Err(BuildError::Invalid(
+                "local receipt selection mismatch".into(),
+            ));
+        }
+        vendor.validate_for(root, closure, extra_sources)?;
+    }
+    Ok(())
+}
+
+pub(super) fn load_vendor_nars(
+    closure: &FlakeClosure,
+    store: &Path,
+    records: &[GoVendorRecord],
+) -> Result<BTreeMap<String, Vec<u8>>, BuildError> {
+    if records.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    store_dir(store)?;
+    let mut remaining = MAX_VENDOR_NARS_BYTES;
+    let mut nars = BTreeMap::new();
+    for record in records {
+        let path = closure
+            .derivations
+            .get(&record.drv)
+            .and_then(|node| node.outputs.get("out"))
+            .ok_or_else(|| {
+                BuildError::Invalid(format!("unknown Go vendor derivation {}", record.drv))
+            })?;
+        if !nars.contains_key(path) {
+            // Re-encode the bounded tree, including on replay. Supplying the
+            // bytes to the planner rechecks the recursive pin and store identity.
+            let nar = nar_from_directory(&store.join(store_name(path)?), |_| true)?;
+            remaining = remaining.checked_sub(nar.len()).ok_or_else(|| {
+                BuildError::Invalid(format!(
+                    "fixed output NARs exceed the byte budget at {path}"
+                ))
+            })?;
+            nars.insert(path.clone(), nar);
+        }
+    }
+    Ok(nars)
+}
+
+fn unique_vendors<'a>(
+    vendors: &'a [GoVendorInput<'a>],
+) -> Result<BTreeMap<&'a str, &'a GoVendorInput<'a>>, BuildError> {
+    let mut by_drv = BTreeMap::new();
+    for vendor in vendors {
+        if by_drv.insert(vendor.drv, vendor).is_some() {
+            return Err(BuildError::Invalid(format!(
+                "duplicate Go vendor derivation {}",
+                vendor.drv
+            )));
+        }
+    }
+    Ok(by_drv)
+}
+
+fn validate_vendor_recipe(
+    root: &LocalFlake,
+    closure: &FlakeClosure,
+    drv: &str,
+    toolchain: &str,
+    proxy: &PublicGoProxy,
+    extra_sources: &super::Fetched<'_>,
+) -> Result<String, BuildError> {
+    if !is_reachable_drv(closure, drv) {
+        return Err(BuildError::Unsupported(
+            "expected a reachable Go vendor derivation".into(),
+        ));
+    }
+    store_name(toolchain)?;
+    let go = Path::new(toolchain).join("bin/go");
+    let recipe = root.vendor_recipe_with_sources(closure, drv, &go, extra_sources)?;
+    verify_source_identity(recipe.source, recipe.source_nar)?;
+    let source = LargeSource::verify(recipe.source_nar, &nar_hash(recipe.source_nar))?;
+    let sums = std::str::from_utf8(source.file("go.sum")?)
+        .map_err(|_| BuildError::Invalid("expected UTF-8 go.sum".into()))?;
+    proxy.check_go_sum(sums)?;
+    Ok(sums.to_owned())
+}
+
+fn verify_source_identity(store_path: &str, nar: &[u8]) -> Result<(), BuildError> {
+    let base = store_name(store_path)?;
+    let (_, name) = base
+        .split_once('-')
+        .ok_or_else(|| BuildError::Invalid(format!("invalid source store path {store_path}")))?;
+    let expected = identity::nar(name, Sha256::digest(nar).into(), &[])?;
+    if expected != store_path {
+        return Err(BuildError::Invalid(format!(
+            "source NAR identity mismatch for {store_path}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_reachable_drv(closure: &FlakeClosure, target_drv: &str) -> bool {
+    let mut stack = vec![closure.drv_path.as_str()];
+    let mut seen = BTreeSet::new();
+    while let Some(drv) = stack.pop() {
+        if !seen.insert(drv) {
+            continue;
+        }
+        if drv == target_drv {
+            return closure.derivations.contains_key(target_drv);
+        }
+        let Some(node) = closure.derivations.get(drv) else {
+            continue;
+        };
+        let Some(inputs) = node.json["inputs"]["drvs"].as_object() else {
+            continue;
+        };
+        for child_name in inputs.keys() {
+            let child = format!("/nix/store/{child_name}");
+            if let Some((key, _)) = closure.derivations.get_key_value(&child) {
+                stack.push(key.as_str());
+            }
+        }
+    }
+    false
 }
 
 /// Whether `filtered_nar` is an exact filtered subset of `root` that keeps

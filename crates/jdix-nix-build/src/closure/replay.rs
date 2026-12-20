@@ -62,7 +62,14 @@ const LIMIT: usize = 16 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 mod go_vendor;
 #[cfg(target_os = "linux")]
-pub use go_vendor::GoVendorPackage;
+pub use go_vendor::{GoVendorInput, GoVendorPackage};
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+struct GoVendorRecord {
+    drv: String,
+    toolchain: String,
+}
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -73,11 +80,12 @@ struct Inputs {
     drv: String,
     target: Target,
     store_path: String,
+    go_vendors: Vec<GoVendorRecord>,
     // None records an actual NotFound. An absent key is always an error.
     narinfos: BTreeMap<String, Option<String>>,
 }
 
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,11 +180,6 @@ pub struct LocalBuildReceipt(Record);
 
 #[derive(Serialize, Deserialize, PartialEq)]
 enum Target {
-    GoVendor {
-        package: String,
-        drv: String,
-        toolchain: String,
-    },
     Package(String),
     Source(String),
     /// The inputs of the selected development shell.
@@ -196,7 +199,6 @@ impl Target {
 
     fn output(&self) -> &str {
         match self {
-            Self::GoVendor { package, .. } => package,
             Self::Package(name) | Self::Source(name) => name,
             Self::DevShell => "",
         }
@@ -301,6 +303,67 @@ impl LocalFlake {
             fetch,
         )
     }
+
+    /// Like [Self::plan_recorded], also authorizing the reviewed Go vendor
+    /// derivations in [PlanOptions::with_go_vendors] to run their signed Go
+    /// toolchains offline on definite vendor cache misses.
+    ///
+    /// Combine freely with `public_go_proxy`, `shallow_git`, `inputs`, and
+    /// `fetches` in `options`. Supply the same current Go vendor approvals to
+    /// [LocalBuildReceipt::replay] or [LocalBuildReceipt::restore_package]
+    /// when replaying offline.
+    #[cfg(target_os = "linux")]
+    pub fn plan_recorded_with_go_vendors<R: Read, M: Read>(
+        &self,
+        (closure, output): (&FlakeClosure, &str),
+        client: &Client,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
+        limits: (crate::GoProxyLimits, crate::GoVendorLimits),
+        transports: (
+            impl FnMut(&str) -> io::Result<R>,
+            impl FnMut(&str) -> io::Result<M>,
+        ),
+    ) -> Result<RecordedPlan, BuildError> {
+        RecordedPlan::prepare_with_go_vendors(
+            self,
+            closure,
+            Target::Package(output.to_owned()),
+            client,
+            (dirs, options, limits),
+            transports,
+        )
+    }
+
+    /// Like [Self::plan_dev_shell_recorded], also authorizing the reviewed Go
+    /// vendor derivations in [PlanOptions::with_go_vendors] to run their
+    /// signed Go toolchains offline on definite vendor cache misses.
+    ///
+    /// Combine freely with `public_go_proxy`, `shallow_git`, `inputs`, and
+    /// `fetches` in `options`. Supply the same current Go vendor approvals to
+    /// [LocalBuildReceipt::restore_dev_shell] when restoring offline.
+    #[cfg(target_os = "linux")]
+    pub fn plan_dev_shell_recorded_with_go_vendors<R: Read, M: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        dirs: BuildDirs<'_>,
+        options: PlanOptions<'_>,
+        limits: (crate::GoProxyLimits, crate::GoVendorLimits),
+        transports: (
+            impl FnMut(&str) -> io::Result<R>,
+            impl FnMut(&str) -> io::Result<M>,
+        ),
+    ) -> Result<RecordedPlan, BuildError> {
+        RecordedPlan::prepare_with_go_vendors(
+            self,
+            closure,
+            Target::DevShell,
+            client,
+            (dirs, options, limits),
+            transports,
+        )
+    }
 }
 
 // Options together with pre-resolved evaluation-fetched trees.
@@ -335,6 +398,18 @@ impl RecordedPlan {
         )
     }
 
+    fn reject_go_vendors(options: &PlanOptions<'_>) -> Result<(), BuildError> {
+        #[cfg(target_os = "linux")]
+        if !options.go_vendors.is_empty() {
+            return Err(Unsupported(
+                "Go vendor approvals require plan_recorded_with_go_vendors or plan_dev_shell_recorded_with_go_vendors".into(),
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = options;
+        Ok(())
+    }
+
     fn prepare<R: Read>(
         root: &LocalFlake,
         closure: &FlakeClosure,
@@ -344,12 +419,13 @@ impl RecordedPlan {
         options: PlanOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
+        Self::reject_go_vendors(&options)?;
         let owned = options.plan_sources(root, closure)?;
         let fetched = borrow_fetched(&owned);
         Self::prepare_with(
             root,
             closure,
-            target,
+            (target, Vec::new()),
             client,
             dirs,
             Resolved {
@@ -357,6 +433,48 @@ impl RecordedPlan {
                 fetched: &fetched,
             },
             fetch,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_with_go_vendors<R: Read, M: Read>(
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        target: Target,
+        client: &Client,
+        (dirs, options, limits): (
+            BuildDirs<'_>,
+            PlanOptions<'_>,
+            (crate::GoProxyLimits, crate::GoVendorLimits),
+        ),
+        (fetch, modules): (
+            impl FnMut(&str) -> io::Result<R>,
+            impl FnMut(&str) -> io::Result<M>,
+        ),
+    ) -> Result<Self, BuildError> {
+        let owned = options.plan_sources(root, closure)?;
+        let fetched = borrow_fetched(&owned);
+        let mut cache = Transport::new(fetch);
+        let go_vendors = go_vendor::prepare_go_vendors(
+            root,
+            closure,
+            (&target, options.go_vendors, &fetched),
+            client,
+            (dirs, limits),
+            &mut cache,
+            modules,
+        )?;
+        Self::prepare_with(
+            root,
+            closure,
+            (target, go_vendors),
+            client,
+            dirs,
+            Resolved {
+                options,
+                fetched: &fetched,
+            },
+            |key| cache.get(key),
         )
     }
 
@@ -369,13 +487,15 @@ impl RecordedPlan {
         options: PlanOptions<'_>,
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<Self, BuildError> {
+        Self::reject_go_vendors(&options)?;
         let owned = options.plan_sources(root, closure)?;
         let fetched = borrow_fetched(&owned);
         let transport = SharedTransport::new(fetch).with_limit(LIMIT);
+        let go_vendors = Vec::new();
         let (plan, git) = Self::build_plan(
             root,
             closure,
-            &target,
+            (&target, &go_vendors),
             client,
             dirs,
             Resolved {
@@ -387,18 +507,19 @@ impl RecordedPlan {
         Self::finish_plan(
             root,
             closure,
-            target,
+            (target, go_vendors),
             plan,
             git,
             transport.into_raw_narinfos(),
         )
     }
 
-    // As [Self::prepare], using pre-resolved evaluation-fetched trees.
+    // As [Self::prepare], using pre-resolved evaluation-fetched trees and
+    // already-staged reviewed Go vendor outputs.
     fn prepare_with<R: Read>(
         root: &LocalFlake,
         closure: &FlakeClosure,
-        target: Target,
+        (target, go_vendors): (Target, Vec<GoVendorRecord>),
         client: &Client,
         dirs: BuildDirs<'_>,
         resolved: Resolved<'_>,
@@ -419,81 +540,97 @@ impl RecordedPlan {
             body
         };
         let mut limited = Transport::new(fetch);
-        let (plan, git) =
-            Self::build_plan(root, closure, &target, client, dirs, resolved, &mut limited)?;
+        let (plan, git) = Self::build_plan(
+            root,
+            closure,
+            (&target, &go_vendors),
+            client,
+            dirs,
+            resolved,
+            &mut limited,
+        )?;
         drop(limited);
-        Self::finish_plan(root, closure, target, plan, git, transport.narinfos)
+        Self::finish_plan(
+            root,
+            closure,
+            (target, go_vendors),
+            plan,
+            git,
+            transport.narinfos,
+        )
     }
 
     fn build_plan(
         root: &LocalFlake,
         closure: &FlakeClosure,
-        target: &Target,
+        (target, go_vendors): (&Target, &[GoVendorRecord]),
         client: &Client,
         dirs: BuildDirs<'_>,
         Resolved { options, fetched }: Resolved<'_>,
         transport: impl CacheTransport,
     ) -> Result<(ClosurePlan, Option<[u8; 32]>), BuildError> {
         let output = target.output();
-        let mut git = None;
-        let plan = if matches!(target, Target::GoVendor { .. }) {
-            if options.public_go_proxy.is_some() || options.shallow_git.is_some() {
-                return Err(Unsupported(
-                    "vendored Go modules with extra plan options".into(),
-                ));
-            }
-            #[cfg(target_os = "linux")]
-            {
-                target.plan_with_vendor(root, closure, client, dirs, fetched, transport)?
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                return Err(Unsupported("vendored Go modules require Linux".into()));
-            }
+        #[cfg(not(target_os = "linux"))]
+        if !go_vendors.is_empty() {
+            return Err(Unsupported("vendored Go modules require Linux".into()));
+        }
+        #[cfg(target_os = "linux")]
+        let vendor_nars = go_vendor::load_vendor_nars(closure, dirs.store, go_vendors)?;
+        #[cfg(target_os = "linux")]
+        let fixed = if vendor_nars.is_empty() {
+            FixedOutputNars::default()
         } else {
-            if let Some(trees) = options.shallow_git {
-                git = Some(trees.verify_selection(
-                    root,
-                    closure,
-                    matches!(target, Target::Source(_)),
-                )?);
-            }
-            let sources = with_fetched(root.plan_sources(closure)?, fetched);
-            let goal = if *target == Target::DevShell {
-                Goal::DevShell
-            } else {
-                Goal::Package(Some(output))
-            };
-            ClosurePlan::for_goal_with_transport(
-                closure,
-                goal,
-                client,
-                dirs.as_tuple(),
-                LocalInputs {
-                    sources: Cow::Owned(sources),
-                    git: options.shallow_git,
-                    fixed_nars: &FixedOutputNars::default(),
-                    public_go_proxy: options.public_go_proxy,
-                    sandboxed: true,
-                    cores: options.cores,
-                },
-                transport,
+            FixedOutputNars::new(
+                vendor_nars
+                    .iter()
+                    .map(|(path, nar)| (path.clone(), nar.as_slice()))
+                    .collect(),
+                go_vendor::MAX_VENDOR_NARS_BYTES,
             )?
         };
+        #[cfg(not(target_os = "linux"))]
+        let fixed = FixedOutputNars::default();
+        let mut git = None;
+        if let Some(trees) = options.shallow_git {
+            git =
+                Some(trees.verify_selection(root, closure, matches!(target, Target::Source(_)))?);
+        }
+        let sources = with_fetched(root.plan_sources(closure)?, fetched);
+        let goal = if *target == Target::DevShell {
+            Goal::DevShell
+        } else {
+            Goal::Package(Some(output))
+        };
+        let plan = ClosurePlan::for_goal_with_transport(
+            closure,
+            goal,
+            client,
+            dirs.as_tuple(),
+            LocalInputs {
+                sources: Cow::Owned(sources),
+                git: options.shallow_git,
+                fixed_nars: &fixed,
+                public_go_proxy: options.public_go_proxy,
+                sandboxed: true,
+                cores: options.cores,
+            },
+            transport,
+        )?;
         Ok((plan, git))
     }
 
     fn finish_plan(
         root: &LocalFlake,
         closure: &FlakeClosure,
-        target: Target,
+        (target, go_vendors): (Target, Vec<GoVendorRecord>),
         plan: ClosurePlan,
         git: Option<[u8; 32]>,
         raw_narinfos: std::collections::HashMap<String, Option<Vec<u8>>>,
     ) -> Result<Self, BuildError> {
-        if matches!(target, Target::Package(_) | Target::GoVendor { .. })
+        if matches!(target, Target::Package(_))
             && plan.builds().is_empty()
             && plan.fetches().is_empty()
+            && go_vendors.is_empty()
         {
             return Err(Unsupported(
                 "fully cached packages use substitution receipts".into(),
@@ -514,6 +651,7 @@ impl RecordedPlan {
             drv: closure.drv_path.clone(),
             target,
             store_path: plan.store_path().to_owned(),
+            go_vendors,
             narinfos,
         };
         // Use the actual JSON encoder before authorizing any work. Only the
@@ -645,10 +783,7 @@ impl RecordedPlan {
         self,
         upstream: impl super::execute::IntoFetcher,
     ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
-        if !matches!(
-            self.inputs.target,
-            Target::Package(_) | Target::GoVendor { .. }
-        ) {
+        if !matches!(self.inputs.target, Target::Package(_)) {
             return Err(Invalid("expected a package plan".into()));
         }
         let mut cache = BuildCache::recording();
@@ -936,7 +1071,8 @@ impl LocalBuildReceipt {
         // A tree fetched after this plan was recorded, for example by a
         // later evaluation that reaches the same producer, must not
         // displace a source the plan took from the signed cache.
-        let fetched = unprobed(fetched, &inputs.narinfos);
+        let all_fetched = fetched;
+        let fetched = unprobed(all_fetched, &inputs.narinfos);
         let fetched = &fetched;
         let output = inputs.target.output();
         let git = options.shallow_git.and_then(|trees| trees.binding);
@@ -957,6 +1093,18 @@ impl LocalBuildReceipt {
         {
             return Err(Invalid("local receipt selection mismatch".into()));
         }
+        #[cfg(not(target_os = "linux"))]
+        if !inputs.go_vendors.is_empty() {
+            return Err(Unsupported("vendored Go modules require Linux".into()));
+        }
+        #[cfg(target_os = "linux")]
+        go_vendor::verify_approved_vendors(
+            root,
+            closure,
+            all_fetched,
+            &inputs.go_vendors,
+            options.go_vendors,
+        )?;
         // A newly approved sibling may sort before the recorded fetcher for
         // the same fixed output. Only narrow the current policy here. The
         // planner still checks the entire recipe and the graph checks its drv.
@@ -969,11 +1117,13 @@ impl LocalBuildReceipt {
             public_go_proxy: restricted.as_ref(),
             shallow_git: options.shallow_git,
             cores: options.cores,
+            #[cfg(target_os = "linux")]
+            go_vendors: &[],
         };
         let recorded = RecordedPlan::prepare_with(
             root,
             closure,
-            target,
+            (target, inputs.go_vendors.clone()),
             client,
             dirs,
             Resolved {

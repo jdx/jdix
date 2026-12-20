@@ -8,6 +8,7 @@ use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::source::nar_from_directory;
 use jdix_store::{identity, install_fixed_nar, install_source};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -89,6 +90,26 @@ impl LocalFlake {
         directories: (&Path, &Path),
         limits: GoVendorLimits,
     ) -> Result<GoVendorOutput, BuildError> {
+        let empty = BTreeMap::new();
+        self.vendor_go_modules_trusted_with_sources(
+            (closure, drv),
+            toolchain,
+            proxy,
+            directories,
+            limits,
+            &empty,
+        )
+    }
+
+    pub(in crate::closure) fn vendor_go_modules_trusted_with_sources(
+        &self,
+        (closure, drv): (&FlakeClosure, &str),
+        toolchain: &CachedProgram,
+        proxy: &GoProxyInput,
+        directories: (&Path, &Path),
+        limits: GoVendorLimits,
+        extra_sources: &BTreeMap<String, &[u8]>,
+    ) -> Result<GoVendorOutput, BuildError> {
         let toolchain = &toolchain.0;
         let max_scalar = i64::MAX as u64;
         if limits.wall_time.is_zero()
@@ -124,7 +145,7 @@ impl LocalFlake {
             output,
             pin,
             environment,
-        } = self.vendor_recipe(closure, drv, &toolchain.executable)?;
+        } = self.vendor_recipe_with_sources(closure, drv, &toolchain.executable, extra_sources)?;
         check_sandbox()?;
         let source = install_source(store, source, source_nar)?;
         let proxy_path =
@@ -156,11 +177,12 @@ impl LocalFlake {
         })
     }
 
-    pub(in crate::closure) fn vendor_recipe<'a>(
+    pub(in crate::closure) fn vendor_recipe_with_sources<'a>(
         &'a self,
         closure: &'a FlakeClosure,
         drv: &str,
         executable: &'a Path,
+        extra_sources: &'a BTreeMap<String, &'a [u8]>,
     ) -> Result<VendorRecipe<'a>, BuildError> {
         let node = closure
             .derivations
@@ -213,7 +235,11 @@ impl LocalFlake {
             return Err(unsupported());
         }
         let sources = self.plan_sources(closure)?;
-        let source_nar = sources.get(source).ok_or_else(unsupported)?;
+        let source_nar = sources
+            .get(source)
+            .or_else(|| extra_sources.get(source))
+            .copied()
+            .ok_or_else(unsupported)?;
 
         let root = executable
             .parent()

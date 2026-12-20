@@ -112,7 +112,8 @@ where
 }
 
 /// Optional locked flake inputs, evaluation-fetched trees, Go module approvals,
-/// and shallow Git sources for planning or replaying a [crate::LocalFlake] closure.
+/// reviewed Go vendor derivations, and shallow Git sources for planning or
+/// replaying a [crate::LocalFlake] closure.
 #[derive(Clone, Copy, Default)]
 pub struct PlanOptions<'a> {
     pub(crate) inputs: Option<&'a FetchedSources>,
@@ -120,10 +121,13 @@ pub struct PlanOptions<'a> {
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
     pub(crate) shallow_git: Option<&'a ShallowGitSources<'a>>,
     pub(crate) cores: Option<u32>,
+    #[cfg(target_os = "linux")]
+    pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
 
 impl<'a> PlanOptions<'a> {
-    /// Default options with no extra fetched trees, Go proxy approvals, or shallow Git trees.
+    /// Default options with no extra fetched trees, Go proxy approvals,
+    /// reviewed Go vendor derivations, or shallow Git trees.
     pub const fn new() -> Self {
         Self {
             inputs: None,
@@ -131,6 +135,8 @@ impl<'a> PlanOptions<'a> {
             public_go_proxy: None,
             shallow_git: None,
             cores: None,
+            #[cfg(target_os = "linux")]
+            go_vendors: &[],
         }
     }
 
@@ -182,6 +188,25 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_shallow_git(mut self, git: &'a ShallowGitSources<'a>) -> Self {
         self.shallow_git = Some(git);
+        self
+    }
+
+    /// Supply reviewed Go vendor derivations (`*-go-modules.drv`) whose signed
+    /// Go toolchain and `go.sum` modules have been explicitly approved.
+    ///
+    /// For cold planning, pass these options to
+    /// [LocalFlake::plan_recorded_with_go_vendors] or
+    /// [LocalFlake::plan_dev_shell_recorded_with_go_vendors] along with the
+    /// restricted module-proxy transport and resource limits. For offline
+    /// replay or restoration, pass the same current approvals to
+    /// [crate::LocalBuildReceipt::replay],
+    /// [crate::LocalBuildReceipt::restore_package], or
+    /// [crate::LocalBuildReceipt::restore_dev_shell]; receipts grant no
+    /// approvals on their own.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub const fn with_go_vendors(mut self, vendors: &'a [crate::GoVendorInput<'a>]) -> Self {
+        self.go_vendors = vendors;
         self
     }
 
