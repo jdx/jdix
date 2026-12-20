@@ -294,7 +294,9 @@ pub(crate) fn record(
     let mut references: BTreeSet<_> = references.iter().cloned().collect();
     if let Some(current) = current(&registry, store_path, &meta)? {
         if references.iter().all(|r| current.references.contains(r)) {
-            return Ok(());
+            // An earlier attempt may have renamed it into place and failed
+            // before the sync.
+            return super::sync_directory(&store::open_private(&registry.join(DIRECTORY))?);
         }
         references.extend(current.references);
     }
@@ -315,6 +317,11 @@ pub(crate) fn record(
         inode,
     };
     identity(&record.object)?;
+    // Never commit a record the reader refuses: that would stop GC.
+    let encoded = encode(&record);
+    if encoded.len() as u64 > MAX_RECORD {
+        return Err(invalid("local output record too large"));
+    }
     let directory = registry.join(DIRECTORY);
     match fs::DirBuilder::new().mode(0o700).create(&directory) {
         Ok(()) => super::sync_directory(&store::open_private(&registry)?)?,
@@ -323,7 +330,7 @@ pub(crate) fn record(
     }
     let dir = store::open_private(&directory)?;
     let mut file = pending_record(&directory)?;
-    file.write_all(encode(&record).as_bytes())?;
+    file.write_all(encoded.as_bytes())?;
     file.as_file().sync_all()?;
     // A record for an entry this one replaced is stale: replace it.
     renameat_with(
@@ -338,12 +345,18 @@ pub(crate) fn record(
 }
 
 /// Remove the record for `path` if it describes the object `id`, as when
-/// that object was removed. A record a reimport wrote since stays.
-pub(super) fn forget(registry: &Path, path: &str, id: &[u8; 32]) -> io::Result<()> {
+/// that object was removed. A record a reimport wrote since stays: one of
+/// other bytes, or one for the entry at inode `live`, now at the name.
+pub(super) fn forget(
+    registry: &Path,
+    path: &str,
+    id: &[u8; 32],
+    live: Option<u64>,
+) -> io::Result<()> {
     let Some(record) = read(registry, path)? else {
         return Ok(());
     };
-    if identity(&record.object)? != *id {
+    if identity(&record.object)? != *id || live == Some(record.inode) {
         return Ok(());
     }
     let directory = registry.join(DIRECTORY);

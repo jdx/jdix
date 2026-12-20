@@ -90,23 +90,24 @@ impl Journal {
             stages.push(name);
         }
         if let Some(mut tx) = Self::open(&directory, registry, client)? {
-            // A local output's record goes with it, unless a reimport has
-            // replaced it since, before the journal goes, so a crash in
-            // between leaves this to the next recovery. A prepared-only
-            // journal rolls back, leaving the entry and its record, unless a
-            // signed install has taken the name since.
+            // A local output's record goes with it before the journal goes,
+            // so a crash in between leaves this to the next recovery. A
+            // record a reimport wrote for the entry now at the name stays,
+            // even for the same bytes. A prepared-only journal rolls back,
+            // leaving the entry and its record, unless a signed install has
+            // taken the name since.
             if let Some((path, id)) = tx.object.take() {
                 let name = &path[metadata::PREFIX.len()..];
-                let gone = tree::present(store, DETACHED)?
-                    || match rustix::fs::statat(store, name, AtFlags::SYMLINK_NOFOLLOW) {
-                        Ok(_) => {
-                            inventory::has_record(&registry.join(inventory::DIRECTORY), &path)?
-                        }
-                        Err(rustix::io::Errno::NOENT) => true,
-                        Err(e) => return Err(e.into()),
-                    };
-                if gone {
-                    super::super::local::forget(registry, &path, &id)?;
+                let live = match rustix::fs::statat(store, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => Some(stat.st_ino),
+                    Err(rustix::io::Errno::NOENT) => None,
+                    Err(e) => return Err(e.into()),
+                };
+                let signed = live.is_some() && inventory::has_record(registry, &path)?;
+                if signed {
+                    super::super::local::forget(registry, &path, &id, None)?;
+                } else if live.is_none() || tree::present(store, DETACHED)? {
+                    super::super::local::forget(registry, &path, &id, live)?;
                 }
             }
             tx.recover(store, &journal)?;

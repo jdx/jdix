@@ -578,13 +578,15 @@ fn an_output_imported_before_what_it_references_keeps_it() -> io::Result<()> {
 
 #[test]
 fn an_interrupted_removal_recovers_after_a_signed_install_at_its_name() -> io::Result<()> {
-    for phase in ["renamed", "unlinked", "purged"] {
+    for phase in ["prepared", "renamed", "unlinked", "purged"] {
         let tmp = tempfile::tempdir()?;
         let store = tmp.path().join("store");
         let registry = Registry::initialize(&store)?;
         let library = fixture();
-        // A local output at the library's name, removal of which stops.
-        import_local(&store, ROOT, "local")?;
+        // A local output at the library's name, with its bytes, removal of
+        // which stops. A signed install then takes the name, warm when the
+        // entry is still there.
+        import_local(&store, ROOT, "data")?;
         thread_local!(static PHASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
         PHASE.set(phase);
         INTERRUPT.set(|now| {
@@ -596,14 +598,87 @@ fn an_interrupted_removal_recovers_after_a_signed_install_at_its_name() -> io::R
         let interrupted = registry.reclaim(&library.client, 1, 0, 10, || Ok(vec![]));
         INTERRUPT.set(|_| Ok(()));
         assert!(interrupted.is_err(), "{phase}");
-        // The signed library takes the name before recovery.
-        install(&registry, &library);
+        // The signed library takes the name before recovery, and is
+        // rooted, so only recovery can drop the stale record.
+        let signed = install(&registry, &library);
+        let root = Root {
+            kind: RootKind::Receipt,
+            store_path: ROOT,
+            nar_hash: &signed.nar_hash,
+        };
         let mut now = 1;
-        reclaim_all(&registry, &library.client, &mut now, &[])?;
+        assert_eq!(
+            reclaim_all(&registry, &library.client, &mut now, &[root])?,
+            0,
+            "{phase}"
+        );
+        assert!(store.join(name_of(ROOT)).exists(), "{phase}");
         assert!(!store.join(TRASH).try_exists()?, "{phase}");
         let records = store.join(".mise-pkg-roots-v1/local-v1");
         assert_eq!(fs::read_dir(&records)?.count(), 0, "{phase}");
     }
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_removal_keeps_the_record_of_an_identical_reimport() -> io::Result<()> {
+    for phase in ["renamed", "unlinked", "purged"] {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let registry = Registry::initialize(&store)?;
+        let library = fixture();
+        // The top one names the other only in what its build reported.
+        let dep = [LOCAL_DEP.to_owned()];
+        import_local(&store, LOCAL_DEP, "dep")?;
+        let top = import_local_with(&store, LOCAL_TOP, "top", &dep)?;
+        thread_local!(static PHASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
+        PHASE.set(phase);
+        INTERRUPT.set(|now| {
+            if PHASE.get() == now {
+                return Err(io::Error::other("interrupted"));
+            }
+            Ok(())
+        });
+        // The top one goes first, as the other is referenced.
+        let interrupted = registry.reclaim(&library.client, 1, 0, 10, || Ok(vec![]));
+        INTERRUPT.set(|_| Ok(()));
+        assert!(interrupted.is_err(), "{phase}");
+        assert!(!store.join(name_of(LOCAL_TOP)).exists(), "{phase}");
+        // The same bytes and references are imported again, and rooted.
+        assert_eq!(import_local_with(&store, LOCAL_TOP, "top", &dep)?, top);
+        let root = Root {
+            kind: RootKind::Receipt,
+            store_path: LOCAL_TOP,
+            nar_hash: &top,
+        };
+        let mut now = 1;
+        assert_eq!(
+            reclaim_all(&registry, &library.client, &mut now, &[root])?,
+            0,
+            "{phase}"
+        );
+        assert!(!store.join(TRASH).try_exists()?, "{phase}");
+        assert!(store.join(name_of(LOCAL_DEP)).exists(), "{phase}");
+        let objects = registry.objects(&library.client)?;
+        let top_object = objects.iter().find(|o| o.store_path == LOCAL_TOP).unwrap();
+        assert_eq!(top_object.references, dep, "{phase}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_record_the_reader_would_refuse_is_never_written() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    Registry::initialize(&store)?;
+    // Enough valid references to pass the 16 MiB a record may hold.
+    let references: Vec<String> = (0..80_000)
+        .map(|i| format!("/nix/store/{}-{i:0>180}", "1".repeat(32)))
+        .collect();
+    let error = import_local_with(&store, LOCAL_UNUSED, "unused", &references).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    let records = store.join(".mise-pkg-roots-v1/local-v1");
+    assert_eq!(fs::read_dir(&records).map_or(0, |d| d.count()), 0);
     Ok(())
 }
 

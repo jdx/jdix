@@ -205,7 +205,13 @@ impl Registry {
                 INTERRUPT.get()("renamed")?;
                 // A local output's record goes with it, while the journal
                 // still names it, so a crash here leaves recovery to do it.
-                super::local::forget(&registry, &object.store_path, &super::identity(object)?)?;
+                // Nothing can be at the name it left: this pass holds the lock.
+                super::local::forget(
+                    &registry,
+                    &object.store_path,
+                    &super::identity(object)?,
+                    None,
+                )?;
                 tx.finish(store, &journal)?;
                 result.objects += 1;
                 result.nar_bytes += object.nar_size;
