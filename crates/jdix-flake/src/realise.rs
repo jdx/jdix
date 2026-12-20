@@ -787,12 +787,6 @@ impl Session {
             Ok(None) => {}
             Err(err) => self.report.debug(&format!("restoring {logical}: {err}")),
         }
-        if self.settings.offline {
-            return Err(Error::msg(format!(
-                "cannot build '{}' in offline mode",
-                closure.drv_path
-            )));
-        }
         if !is_fixed_output(closure, name) {
             require_sandbox()?;
         }

@@ -253,7 +253,7 @@ not in this table are refused with upstream's usage error,
 | `--accept-flake-config`, `--no-accept-flake-config` | The [nixConfig trust decision](#nixconfig-in-a-flake). |
 | `-v`, `--verbose`, `--quiet`, `--debug` | Raise or lower stderr verbosity. Never changes stdout. |
 | `-L`, `--print-build-logs` | Stream builder output, each line prefixed `<name>> `, as upstream. |
-| `--offline` | No network. A missing input or object fails. |
+| `--offline` | No network. Substitutes from local `file://` caches and builds locally when all required inputs are cached; a missing input fails. |
 | `--refresh` | Accepted, with no effect: jdix keeps no resolution of unlocked references and resolves them on every command. Its caches hold only hash-verified locked sources. |
 | `--impure` | `eval` only, where `builtins.getEnv` reads the process environment (see `eval`). Other impure builtins stay unsupported. Every other command refuses it (jdx/jdix#536). |
 | `--system <system>` | Evaluates for this system. Building for another system fails. |
@@ -1114,7 +1114,8 @@ documented unsupported case.
   run every phase-1 command end to end against the built `jdix` binary, invoked both as
   `jdix` and through a `nix` symlink, with an isolated `HOME` and XDG directories. No
   builder runs: every package is substituted from the signed cache, and the tests also
-  check that a bad signature, a tampered NAR and an offline cache miss fail closed. Dev
+  check that a bad signature, a tampered NAR and an uncached offline source fail closed,
+  while an offline cache miss with cached sources builds locally. Dev
   shells need a real stdenv, so CI covers them only through unit tests; the differential
   suite and the direnv demo cover them end to end.
 - **Third-party code.** Upstream Nix, real projects' flakes, their dev-shell hooks and

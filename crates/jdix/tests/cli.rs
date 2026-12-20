@@ -586,46 +586,218 @@ fn wipe_history_keeps_every_link_without_a_current_generation() {
     assert_eq!(links(), ["flake-profile-2-link"]);
 }
 
+#[cfg(target_os = "linux")]
+fn is_static_elf(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return false;
+    }
+    let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+    if phentsize < 4 || phnum == 0 {
+        return false;
+    }
+    for i in 0..phnum {
+        let Some(off) = phoff.checked_add(i * phentsize) else {
+            return false;
+        };
+        let Some(ptype) = bytes.get(off..off + 4) else {
+            return false;
+        };
+        if u32::from_le_bytes(ptype.try_into().unwrap()) == 3 {
+            // PT_INTERP: dynamically linked.
+            return false;
+        }
+    }
+    true
+}
+
+fn sandbox_shell() -> Option<Vec<u8>> {
+    if !matches!(
+        jdix_nix_build::check_sandbox(),
+        Ok(jdix_nix_build::SandboxCheck::Verified)
+    ) {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sh");
+        fs::copy("/bin/dash", &path).unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .env_clear()
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(&path)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "codesign failed");
+        Some(fs::read(path).unwrap())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let candidates = [
+            std::env::var_os("MISE_PKG_TEST_STATIC_SH").map(PathBuf::from),
+            Some(PathBuf::from("/usr/bin/busybox")),
+            Some(PathBuf::from("/bin/busybox")),
+        ];
+        for path in candidates.into_iter().flatten() {
+            if let Ok(bytes) = fs::read(&path)
+                && is_static_elf(&bytes)
+            {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+}
+
 #[test]
 fn offline_cache_miss_fails_closed() {
     let fx = Fixture::new();
-    let drv = fx.eval_raw(".#hello.drvPath");
+    more_packages(&fx);
+    let drv = fx.eval_raw(".#src.drvPath");
+    let expected = format!(
+        "these 1 paths will be fetched by pinned hash:\n  {drv}\n\
+         error: fetching https://example.invalid/src: cannot download 'https://example.invalid/src' in offline mode\n"
+    );
     let out = fx
         .shim()
-        .args(["build", ".#hello", "--offline", "--no-link"])
+        .args(["build", ".#src", "--offline", "--no-link"])
         .output()
         .unwrap();
-    assert_failure(
-        &out,
-        1,
-        &format!("error: cannot build '{drv}' in offline mode\n"),
-    );
+    assert_failure(&out, 1, &expected);
     assert!(fx.prefixes().is_empty());
 
     // A substituter directory that does not exist is a miss too.
     fs::remove_dir(&fx.cache).unwrap();
     let out = fx
         .shim()
-        .args(["build", ".#hello", "--offline", "--no-link"])
+        .args(["build", ".#src", "--offline", "--no-link"])
         .output()
         .unwrap();
-    assert_failure(
-        &out,
-        1,
-        &format!("error: cannot build '{drv}' in offline mode\n"),
-    );
+    assert_failure(&out, 1, &expected);
 
     // Offline, a network substituter is a miss rather than a failed download.
     let out = fx
         .shim()
-        .args(["build", ".#hello", "--offline", "--no-link"])
+        .args(["build", ".#src", "--offline", "--no-link"])
         .args(["--option", "substituters", "https://cache.invalid"])
         .output()
         .unwrap();
-    assert_failure(
-        &out,
-        1,
-        &format!("error: cannot build '{drv}' in offline mode\n"),
+    assert_failure(&out, 1, &expected);
+}
+
+#[test]
+fn offline_local_build_succeeds_with_cached_sources_and_fails_on_uncached() {
+    let Some(shell_bytes) = sandbox_shell() else {
+        return;
+    };
+    let fx = Fixture::new();
+    let body = b"cached-offline-body\n";
+    let body_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(body))
+    };
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text
+        .replacen(
+            "      fail = mk",
+            &format!(
+                r#"      sh = mk "sh-${{hello.name}}" {{ }};
+      stdenv = mk "stdenv-${{hello.name}}" {{ shell = "${{sh}}/bin/sh"; }};
+      cachedSrc = derivation {{
+        name = "cached-src";
+        inherit system;
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://example.invalid/cached" ];
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = "{body_hash}";
+      }};
+      uncachedSrc = derivation {{
+        name = "uncached-src";
+        inherit system;
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://example.invalid/missing" ];
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = "{body_hash}";
+      }};
+      local = derivation {{
+        name = "local-${{hello.name}}";
+        inherit system stdenv;
+        builder = "${{sh}}/bin/sh";
+        args = [ "-c" "IFS= read -r line < \"$1\"; printf '%s\\n' \"$line\" > \"$out\"" "_" "${{cachedSrc}}" ];
+      }};
+      needsUncached = derivation {{
+        name = "needs-uncached-${{hello.name}}";
+        inherit system stdenv;
+        builder = "${{sh}}/bin/sh";
+        args = [ "-c" "IFS= read -r line < \"$1\"; printf '%s\\n' \"$line\" > \"$out\"" "_" "${{uncachedSrc}}" ];
+      }};
+      fail = mk"#
+            ),
+            1,
+        )
+        .replacen(
+            "inherit hello fail;",
+            "inherit hello fail sh stdenv cachedSrc uncachedSrc local needsUncached;",
+            1,
+        );
+    fs::write(&path, text).unwrap();
+
+    fx.publish(
+        "sh",
+        &support::Node::Dir(vec![(
+            "bin",
+            support::Node::Dir(vec![("sh", support::Node::File(shell_bytes, true))]),
+        )]),
+        &fx.trusted,
+    );
+    fx.publish("stdenv", &support::Node::Dir(vec![]), &fx.trusted);
+    fx.publish(
+        "cachedSrc",
+        &support::Node::File(body.to_vec(), false),
+        &fx.trusted,
+    );
+
+    // Offline cache miss on `.#local` builds locally using the cached builder
+    // and fixed-output source, while treating the remote substituter as a miss.
+    let substituters = format!("https://cache.invalid file://{}", fx.cache.display());
+    let out = fx
+        .shim()
+        .args([
+            "build",
+            ".#local",
+            "--offline",
+            "--no-link",
+            "--print-out-paths",
+        ])
+        .args(["--option", "substituters", &substituters])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let built_path = PathBuf::from(stdout(&out).trim());
+    assert_eq!(fs::read(&built_path).unwrap(), body);
+
+    // An uncached fixed-output dependency fails closed naming the missing URL.
+    let out = fx
+        .shim()
+        .args(["build", ".#needsUncached", "--offline", "--no-link"])
+        .args(["--option", "substituters", &substituters])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "error: fetching https://example.invalid/missing: cannot download 'https://example.invalid/missing' in offline mode"
+        ),
+        "{err}"
     );
 }
 
@@ -791,18 +963,21 @@ fn empty_key_and_substituter_lists() {
             fx.out_path("hello")
         ),
     );
-    // No substituter: every narinfo is a miss, so the output is built.
+    // No substituter: every narinfo is a miss, so the output is built rather
+    // than substituted from the cache.
     let out = fx
         .shim()
         .args(["build", ".#hello", "--no-link", "--offline"])
         .args(["--option", "substituters", ""])
         .output()
         .unwrap();
-    assert_failure(
-        &out,
-        1,
-        &format!("error: cannot build '{drv}' in offline mode\n"),
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("binary cache"),
+        "expected a local build attempt, got: {}",
+        stderr(&out)
     );
+    assert!(fx.prefixes().is_empty(), "{:?}", fx.prefixes());
     let out = fx
         .shim()
         .args(["build", ".#hello", "--dry-run"])
@@ -862,8 +1037,9 @@ fn more_packages(fx: &Fixture) {
       src = derivation {
         name = "src";
         inherit system;
-        builder = "builtin:fetchurl";
-        url = "https://example.invalid/src";
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://example.invalid/src" ];
         outputHashMode = "flat";
         outputHashAlgo = "sha256";
         outputHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -905,7 +1081,7 @@ fn a_fixed_output_root_is_fetched_rather_than_substituted() {
     more_packages(&fx);
     let drv = fx.eval_raw(".#src.drvPath");
     // Substitution refuses a fixed-output root, so this reaches the local
-    // path, which offline refuses in turn.
+    // fetcher, which offline refuses naming the missing URL.
     let out = fx
         .shim()
         .args(["build", ".#src", "--no-link", "--offline"])
@@ -914,7 +1090,10 @@ fn a_fixed_output_root_is_fetched_rather_than_substituted() {
     assert_failure(
         &out,
         1,
-        &format!("error: cannot build '{drv}' in offline mode\n"),
+        &format!(
+            "these 1 paths will be fetched by pinned hash:\n  {drv}\n\
+             error: fetching https://example.invalid/src: cannot download 'https://example.invalid/src' in offline mode\n"
+        ),
     );
 }
 
