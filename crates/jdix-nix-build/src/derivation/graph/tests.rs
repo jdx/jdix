@@ -36,6 +36,7 @@ fn fixture(dir: &Path, bytes: &[u8]) -> (PathBuf, StoreInputs) {
             TOOL.into(),
         )]),
         sandbox_paths: Default::default(),
+        cores: None,
     };
     (builds, inputs)
 }
@@ -134,6 +135,7 @@ fn pass_as_file_matches_nix_and_keeps_literal_paths() {
         pool: &Pool::new(&inputs.objects).unwrap(),
         sandbox_paths: &inputs.sandbox_paths,
         sandboxed: true,
+        cores: None,
     };
     let prepare =
         |drv: &Derivation| StorePlan::prepare(drv, b"fixture", &context, &inputs.bindings);
@@ -182,6 +184,7 @@ fn text_right_after_a_bound_store_path_is_not_part_of_its_name() {
         pool: &Pool::new(&inputs.objects).unwrap(),
         sandbox_paths: &inputs.sandbox_paths,
         sandboxed: true,
+        cores: None,
     };
     let prepare = |message: String| {
         let mut doc = document();
@@ -223,6 +226,7 @@ fn an_unsandboxed_build_has_its_own_recipe_and_directory() {
             pool: &pool,
             sandbox_paths: &inputs.sandbox_paths,
             sandboxed,
+            cores: None,
         };
         StorePlan::prepare(&drv, b"fixture", &context, &inputs.bindings).unwrap()
     };
@@ -231,6 +235,39 @@ fn an_unsandboxed_build_has_its_own_recipe_and_directory() {
     assert_ne!(sandboxed.recipe_id(), unsandboxed.recipe_id());
     assert_ne!(sandboxed.directory, unsandboxed.directory);
     assert_eq!(sandboxed.recipe_id(), prepare(true).recipe_id());
+}
+
+#[test]
+fn build_cores_sets_env_without_changing_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let pool = Pool::new(&inputs.objects).unwrap();
+    let mut doc = document();
+    let drv: Derivation = serde_json::from_value(doc["derivations"][SEED].take()).unwrap();
+    let prepare = |cores| {
+        let context = Context {
+            builds: &builds,
+            pool: &pool,
+            sandbox_paths: &inputs.sandbox_paths,
+            sandboxed: true,
+            cores,
+        };
+        StorePlan::prepare(&drv, b"fixture", &context, &inputs.bindings).unwrap()
+    };
+    let default = prepare(None);
+    let four = prepare(Some(4));
+    let all = prepare(Some(0));
+    let expected_all = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .to_string();
+    assert_eq!(default.env["NIX_BUILD_CORES"], "1");
+    assert_eq!(four.env["NIX_BUILD_CORES"], "4");
+    assert_eq!(all.env["NIX_BUILD_CORES"], expected_all);
+    // Cores must not affect recipe identity or build directory, as in Nix.
+    assert_eq!(default.recipe_id(), four.recipe_id());
+    assert_eq!(default.recipe_id(), all.recipe_id());
+    assert_eq!(default.directory, four.directory);
+    assert_eq!(default.directory, all.directory);
 }
 
 #[test]

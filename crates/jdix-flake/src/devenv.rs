@@ -701,10 +701,13 @@ fn capture_plan(
                 let v = match name.as_str() {
                     "name" => format!("{v}-env"),
                     "OLDPWD" => String::new(),
-                    // As a builder sees it with `cores = 0`: every CPU.
-                    "NIX_BUILD_CORES" => std::thread::available_parallelism()
-                        .map_or(1, usize::from)
-                        .to_string(),
+                    // As a builder sees it: `0` (or unset) means every CPU.
+                    "NIX_BUILD_CORES" => match session.settings.cores {
+                        Some(0) | None => std::thread::available_parallelism()
+                            .map_or(1, usize::from)
+                            .to_string(),
+                        Some(n) => n.to_string(),
+                    },
                     _ => logical(v),
                 };
                 let kind = if matches!(var, ShellVariable::Exported(_)) {

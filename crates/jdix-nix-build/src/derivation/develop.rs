@@ -175,6 +175,7 @@ impl DevShellPlan {
             pool: &pool,
             sandbox_paths: &sandbox_paths,
             sandboxed: true,
+            cores: None,
         };
         let mut plan = StorePlan::prepare_unbuilt(&drv, b"dev-shell", &context, &bindings)?;
         let (hook, command_hook) = match &drv.structured_attrs {

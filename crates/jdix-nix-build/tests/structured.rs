@@ -64,6 +64,7 @@ fn inputs(objects: &Path, shell: &[u8]) -> StoreInputs {
             ),
         ]),
         sandbox_paths: BTreeMap::new(),
+        cores: None,
     }
 }
 

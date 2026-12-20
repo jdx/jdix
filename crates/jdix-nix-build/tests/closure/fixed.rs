@@ -668,6 +668,7 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
             MIRRORS.into(),
         )]),
         sandbox_paths: Default::default(),
+        cores: None,
     };
     assert_eq!(inputs.objects.len(), 1);
     let graph = BuildGraph::from_json(
