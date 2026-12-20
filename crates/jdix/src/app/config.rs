@@ -29,6 +29,8 @@ pub struct Config {
     /// `cores` from nix.conf, `--option cores`, or `--cores`. `0` means every
     /// available CPU, as in Nix.
     pub cores: Option<u32>,
+    /// `host[:port]=token` entries from `access-tokens` / `extra-access-tokens`.
+    pub access_tokens: Vec<String>,
     /// `offline = true` in jdix's own configuration.
     pub offline: bool,
     /// Settings jdix read but does not use, for `-v`.
@@ -49,6 +51,7 @@ impl Default for Config {
             bash_prompt_suffix: None,
             connect_timeout: 10,
             cores: None,
+            access_tokens: Vec::new(),
             offline: false,
             ignored: BTreeSet::new(),
         }
@@ -113,6 +116,7 @@ impl Config {
             substituters: nix.substituters,
             trusted_public_keys: nix.trusted_public_keys,
             cores: nix.cores,
+            access_tokens: nix.access_tokens,
             ..Self::default()
         };
         let user = xdg_config().map(|dir| dir.join("jdix").join("config.toml"));
@@ -222,6 +226,7 @@ impl Config {
         match base {
             "substituters" => list(&mut self.substituters),
             "trusted-public-keys" => list(&mut self.trusted_public_keys),
+            "access-tokens" => list(&mut self.access_tokens),
             "require-sigs" => {
                 if !boolean(name, value)? {
                     return Err(Error::Unsupported(
@@ -425,5 +430,20 @@ mod tests {
         c.set("cores", "0").unwrap();
         assert_eq!(c.cores, Some(0));
         assert!(c.set("cores", "all").is_err());
+    }
+
+    #[test]
+    fn access_tokens_setting_is_parsed_and_netrc_file_remains_ignored() {
+        let mut c = Config::default();
+        c.read_text(
+            "access-tokens = github.com=tok1\nextra-access-tokens = gitlab.com=tok2 github.com=tok1\nnetrc-file = /tmp/netrc\n",
+            Path::new("/"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(c.access_tokens, ["github.com=tok1", "gitlab.com=tok2"]);
+        assert!(!c.ignored.contains("access-tokens"));
+        assert!(!c.ignored.contains("extra-access-tokens"));
+        assert!(c.ignored.contains("netrc-file"));
     }
 }

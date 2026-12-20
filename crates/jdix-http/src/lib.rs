@@ -348,29 +348,149 @@ fn new_agent(connect_timeout: u64, roots: RootCerts, proxy: Option<&Proxy>) -> i
         .new_agent())
 }
 
-fn request(
+fn is_redirect_stripped_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("private-token")
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+}
+
+fn resolve_redirect_url(base: &str, location: &str) -> io::Result<String> {
+    if location.is_empty() {
+        return Err(download_error(base, ureq::Error::RedirectFailed));
+    }
+    if has_uri_scheme(location) {
+        return Ok(location.to_owned());
+    }
+    if location.starts_with("//") {
+        return Ok(format!("https:{location}"));
+    }
+    let scheme_end = base
+        .find("://")
+        .map(|i| i + 3)
+        .ok_or_else(|| download_error(base, ureq::Error::RedirectFailed))?;
+    let rest = &base[scheme_end..];
+    let path_start = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let origin = &base[..scheme_end + path_start];
+    if location.starts_with('/') {
+        return Ok(format!("{origin}{location}"));
+    }
+    let base_path = rest[path_start..].split(['?', '#']).next().unwrap_or("");
+    if location.starts_with('?') {
+        let path = if base_path.is_empty() { "/" } else { base_path };
+        return Ok(format!("{origin}{path}{location}"));
+    }
+    let dir = match base_path.rfind('/') {
+        Some(i) => &base_path[..=i],
+        None => "/",
+    };
+    Ok(format!("{origin}{dir}{location}"))
+}
+
+fn send_once(
     agent: &Agent,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
-) -> io::Result<Body> {
-    let response = match body {
+    max_redirects: u32,
+    max_redirects_will_error: bool,
+) -> io::Result<ureq::http::Response<ureq::Body>> {
+    match body {
         Some(body) => {
-            let mut req = agent.post(url);
+            let mut req = agent
+                .post(url)
+                .config()
+                .max_redirects(max_redirects)
+                .max_redirects_will_error(max_redirects_will_error)
+                .build();
             for (name, value) in headers {
                 req = req.header(*name, *value);
             }
             req.send(body)
         }
         None => {
-            let mut req = agent.get(url);
+            let mut req = agent
+                .get(url)
+                .config()
+                .max_redirects(max_redirects)
+                .max_redirects_will_error(max_redirects_will_error)
+                .build();
             for (name, value) in headers {
                 req = req.header(*name, *value);
             }
             req.call()
         }
     }
-    .map_err(|err| download_error(url, err))?;
+    .map_err(|err| download_error(url, err))
+}
+
+fn request(
+    agent: &Agent,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> io::Result<Body> {
+    let has_private_token = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("private-token"));
+    let response = if has_private_token {
+        // ureq's RedirectAuthHeaders::Never only strips Authorization, not
+        // custom credential headers such as GitLab's PRIVATE-TOKEN. Handle the
+        // first hop ourselves so any redirect drops both before ureq follows
+        // the remaining hops.
+        let first = send_once(agent, url, headers, body, 0, false)?;
+        let status = first.status().as_u16();
+        let location = if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            first.headers().get("location")
+        } else {
+            None
+        };
+        if let Some(location) = location {
+            let location = location
+                .to_str()
+                .map_err(|_| download_error(url, ureq::Error::RedirectFailed))?;
+            let target = resolve_redirect_url(url, location)?;
+            if !is_https_url(&target) {
+                return Err(io::Error::other(format!(
+                    "refusing non-HTTPS URL '{}'",
+                    redact_url(&target)
+                )));
+            }
+            let next_body = match status {
+                301..=303 => None,
+                _ => body,
+            };
+            let stripped: Vec<(&str, &str)> = headers
+                .iter()
+                .copied()
+                .filter(|(name, _)| !is_redirect_stripped_header(name))
+                .collect();
+            send_once(
+                agent,
+                &target,
+                &stripped,
+                next_body,
+                MAX_REDIRECTS - 1,
+                true,
+            )?
+        } else {
+            first
+        }
+    } else {
+        send_once(agent, url, headers, body, MAX_REDIRECTS, true)?
+    };
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(io::Error::other(Status(status)));
@@ -899,5 +1019,170 @@ mod tests {
         let err = request(&agent, &server.url("/"), &[], None).unwrap_err();
         assert!(err.to_string().starts_with("unable to download"), "{err}");
         assert!(err.get_ref().unwrap().downcast_ref::<Status>().is_none());
+    }
+
+    #[test]
+    fn drops_authorization_header_on_redirect() {
+        let target_seen = Arc::new(Mutex::new(None));
+        let target_seen_clone = target_seen.clone();
+        let target = Server::start(move |req, _| {
+            *target_seen_clone.lock().unwrap() = req.header("authorization").map(str::to_owned);
+            ok("target")
+        });
+        let target_url = target.url("/dest");
+        let source_seen = Arc::new(Mutex::new(None));
+        let source_seen_clone = source_seen.clone();
+        let source = Server::start(move |req, _| {
+            *source_seen_clone.lock().unwrap() = req.header("authorization").map(str::to_owned);
+            redirect(target_url.clone())
+        });
+        let roots = RootCerts::from([
+            Certificate::from_der(&source.cert).to_owned(),
+            Certificate::from_der(&target.cert).to_owned(),
+        ]);
+        let agent = new_agent(5, roots, None).unwrap();
+        let body = request(
+            &agent,
+            &source.url("/start"),
+            &[("Authorization", "Bearer top-secret")],
+            None,
+        )
+        .unwrap();
+        assert_eq!(read_limited(body, 100).unwrap(), b"target");
+        assert_eq!(
+            source_seen.lock().unwrap().as_deref(),
+            Some("Bearer top-secret")
+        );
+        assert_eq!(target_seen.lock().unwrap().as_deref(), None);
+    }
+
+    #[test]
+    fn drops_private_token_header_on_redirect() {
+        let target_seen = Arc::new(Mutex::new((None, None, None)));
+        let target_seen_clone = target_seen.clone();
+        let target = Server::start(move |req, _| {
+            *target_seen_clone.lock().unwrap() = (
+                req.header("private-token").map(str::to_owned),
+                req.header("authorization").map(str::to_owned),
+                req.header("x-keep").map(str::to_owned),
+            );
+            ok("target")
+        });
+        let target_url = target.url("/dest");
+        let source_seen = Arc::new(Mutex::new(None));
+        let source_seen_clone = source_seen.clone();
+        let source = Server::start(move |req, _| {
+            *source_seen_clone.lock().unwrap() = req.header("private-token").map(str::to_owned);
+            redirect(target_url.clone())
+        });
+        let roots = RootCerts::from([
+            Certificate::from_der(&source.cert).to_owned(),
+            Certificate::from_der(&target.cert).to_owned(),
+        ]);
+        let agent = new_agent(5, roots, None).unwrap();
+        let body = request(
+            &agent,
+            &source.url("/start"),
+            &[
+                ("PRIVATE-TOKEN", "glpat-top-secret"),
+                ("Authorization", "Bearer top-secret"),
+                ("X-Keep", "yes"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(read_limited(body, 100).unwrap(), b"target");
+        assert_eq!(
+            source_seen.lock().unwrap().as_deref(),
+            Some("glpat-top-secret")
+        );
+        assert_eq!(
+            *target_seen.lock().unwrap(),
+            (None, None, Some("yes".to_owned()))
+        );
+    }
+
+    #[test]
+    fn private_token_redirect_enforces_limits_relative_and_https() {
+        let server = Server::start(redirect_chain);
+        let headers = [("PRIVATE-TOKEN", "glpat-top-secret")];
+        assert_eq!(fetch(&server, "/r/0?5", &headers, None).unwrap(), b"5");
+        let err = fetch(&server, "/r/0?6", &headers, None).unwrap_err();
+        assert!(err.to_string().contains("too many redirects"), "{err}");
+
+        let rel = Server::start(|req, _| match req.path.as_str() {
+            "/a/start" => redirect("dest".to_owned()),
+            "/a/dest" => ok(req.header("private-token").unwrap_or("stripped")),
+            _ => status(404),
+        });
+        assert_eq!(
+            fetch(&rel, "/a/start", &headers, None).unwrap(),
+            b"stripped"
+        );
+
+        let downgrade = Server::start(|_, port| redirect(format!("http://127.0.0.1:{port}/plain")));
+        let err = fetch(&downgrade, "/start", &headers, None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "refusing non-HTTPS URL 'http://127.0.0.1:{}/plain'",
+                downgrade.port
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_redirect_url_handles_relative_scheme_like_query_and_uppercase_https() {
+        assert_eq!(
+            resolve_redirect_url(
+                "https://example.invalid/a/start",
+                "/redirect?next=https://example.invalid"
+            )
+            .unwrap(),
+            "https://example.invalid/redirect?next=https://example.invalid"
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                "https://example.invalid/a/start",
+                "redirect?next=https://example.invalid"
+            )
+            .unwrap(),
+            "https://example.invalid/a/redirect?next=https://example.invalid"
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                "https://example.invalid/a/start",
+                "HTTPS://example.invalid/path"
+            )
+            .unwrap(),
+            "HTTPS://example.invalid/path"
+        );
+        assert!(is_https_url("https://example.invalid/path"));
+        assert!(is_https_url("HTTPS://example.invalid/path"));
+        assert!(!is_https_url("http://example.invalid/path"));
+        assert!(!is_https_url("https:example.invalid"));
+        assert!(!is_https_url("ht"));
+    }
+
+    #[test]
+    fn private_token_redirect_allows_relative_url_with_scheme_in_query_and_uppercase_https() {
+        let headers = [("PRIVATE-TOKEN", "glpat-top-secret")];
+        let server = Server::start(|req, port| match req.path.as_str() {
+            "/start-query" => redirect("/redirect?next=https://example.invalid".to_owned()),
+            "/redirect?next=https://example.invalid" => {
+                ok(req.header("private-token").unwrap_or("stripped"))
+            }
+            "/start-upper" => redirect(format!("HTTPS://127.0.0.1:{port}/upper-dest")),
+            "/upper-dest" => ok(req.header("private-token").unwrap_or("stripped")),
+            _ => status(404),
+        });
+        assert_eq!(
+            fetch(&server, "/start-query", &headers, None).unwrap(),
+            b"stripped"
+        );
+        assert_eq!(
+            fetch(&server, "/start-upper", &headers, None).unwrap(),
+            b"stripped"
+        );
     }
 }
