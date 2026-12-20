@@ -269,6 +269,36 @@ fn numeric_builtins_are_curried_and_never_concatenate() {
 }
 
 #[test]
+fn bitwise_builtins_are_curried_two_complement_integer_operations() {
+    for source in [
+        "builtins.bitAnd 12 10 == 8",
+        "builtins.bitOr 12 10 == 14",
+        "builtins.bitXor 5 3 == 6",
+        "builtins.bitXor (-1) 5 == -6",
+        "builtins.bitAnd (-9223372036854775807 - 1) (-1) == -9223372036854775807 - 1",
+        "builtins.bitOr (-9223372036854775807 - 1) 9223372036854775807 == -1",
+        "builtins.foldl' builtins.bitXor 0 [1 2 4] == 7",
+        "map (builtins.bitAnd 6) [3 5] == [2 4]",
+        "__bitXor 1 3 == 2",
+        r#"builtins.isFunction (builtins.bitAnd (throw "unused"))"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+    assert_eq!(
+        evaluate(r#"builtins.bitOr (throw "left") (throw "right")"#),
+        Err(Error::Throw("left".into()))
+    );
+    for expr in [
+        "builtins.bitAnd 1.0 1",
+        "builtins.bitOr 1 1.0",
+        r#"builtins.bitXor "1" 1"#,
+        r#"builtins.bitAnd null (throw "right")"#,
+    ] {
+        assert!(matches!(evaluate(expr), Err(Error::Type(_))), "{expr}");
+    }
+}
+
+#[test]
 fn builtin_add_preserves_negative_zero_while_infix_add_starts_at_positive_zero() {
     // A negative literal uses unary subtraction. JSON preserves the sign.
     let source = r#"let z = builtins.fromJSON "-0.0"; in
