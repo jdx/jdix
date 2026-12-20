@@ -911,3 +911,138 @@ fn inline_shell_fixed_output_plans_and_realizes_without_network() {
         b"cli128\n"
     );
 }
+
+#[test]
+fn mirror_urls_accept_legacy_mirrors_file_from_an_input_derivation() {
+    let make_closure = |url: &str| {
+        let mut closure = with_source(|drv| {
+            drv["inputs"]["srcs"] = json!([]);
+            drv["inputs"]["drvs"][base(MIRRORS_DRV)] =
+                json!({ "outputs": ["out"], "dynamicOutputs": {} });
+            drv["structuredAttrs"]["urls"] = json!([url]);
+            drv["structuredAttrs"]
+                .as_object_mut()
+                .unwrap()
+                .remove("mirrorsListFile");
+            drv["structuredAttrs"]["mirrorsFile"] = json!(MIRRORS);
+        });
+        closure.derivations.insert(
+            MIRRORS_DRV.to_owned(),
+            ClosureDerivation {
+                outputs: BTreeMap::from([("out".to_owned(), MIRRORS.to_owned())]),
+                json: derivation(
+                    "mirrors-list",
+                    Some(MIRRORS),
+                    json!({}),
+                    &[BUSYBOX_DRV],
+                    &[BUILDER],
+                ),
+            },
+        );
+        closure
+    };
+
+    // Missing from the signed binary cache: fails closed instead of building locally.
+    let closure = make_closure("mirror://hackage/pkg-1.0.tar.gz");
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+        "{error}"
+    );
+
+    // Cached legacy mirrorsFile (`write-mirror-list.sh` bash `set` format):
+    // both unquoted single-URL and single-quoted multi-URL lines expand.
+    let legacy_list = concat!(
+        "gnu='https://a.invalid/gnu/ https://b.invalid/gnu/'\n",
+        "hackage=https://hackage.invalid/package/\n",
+    );
+    cache.add(
+        MIRRORS,
+        Node::File(legacy_list.as_bytes().to_vec(), false),
+        &[],
+    );
+
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    let upstream = Upstream::new(
+        "https://hackage.invalid/package/pkg-1.0.tar.gz",
+        b"tampered\n",
+    );
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(
+        upstream.requested(),
+        ["https://hackage.invalid/package/pkg-1.0.tar.gz"]
+    );
+
+    // Multi-URL single-quoted entry tries each mirror in order.
+    let multi = make_closure("mirror://gnu/hello.tar.gz");
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&multi, &cache).unwrap();
+    let upstream = Upstream::new("https://b.invalid/gnu/hello.tar.gz", b"tampered\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(
+        upstream.requested(),
+        [
+            "https://a.invalid/gnu/hello.tar.gz",
+            "https://b.invalid/gnu/hello.tar.gz",
+        ]
+    );
+
+    // Malformed legacy mirrorsFile fails closed.
+    for bad_text in [
+        "bad_site=https://a.invalid/\n",
+        "gnu='https://a.invalid/'extra'\n",
+        "gnu='https://a.invalid/ https://b.invalid/ '\n",
+        "not-an-assignment\n",
+    ] {
+        let mut bad = FakeCache::new();
+        populate(&mut bad, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        bad.add(
+            MIRRORS,
+            Node::File(bad_text.as_bytes().to_vec(), false),
+            &[],
+        );
+        let error = Dirs::new().plan_closure(&closure, &bad).err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+            "{bad_text:?}: {error}"
+        );
+    }
+
+    // Undeclared mirrorsFile (neither in inputs.srcs nor inputs.drvs) fails closed.
+    let undeclared = with_source(|drv| {
+        drv["inputs"]["srcs"] = json!([]);
+        drv["structuredAttrs"]["urls"] = json!(["mirror://hackage/pkg-1.0.tar.gz"]);
+        drv["structuredAttrs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mirrorsListFile");
+        drv["structuredAttrs"]["mirrorsFile"] = json!(MIRRORS);
+    });
+    let error = Dirs::new().plan_closure(&undeclared, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("mirrorsFile") && m.contains(SRC_DRV)),
+        "{error}"
+    );
+}

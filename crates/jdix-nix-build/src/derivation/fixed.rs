@@ -203,8 +203,11 @@ struct MirrorList {
 
 #[derive(Clone, Copy)]
 enum ListFormat {
-    /// nixpkgs' `declare -a _mirror_<site>=(...)` lines.
+    /// nixpkgs' `declare -a _mirror_<site>=(...)` lines (`mirrorsListFile`).
     Nixpkgs,
+    /// Pre-0951abd8 nixpkgs' `write-mirror-list.sh` output (`mirrorsFile`):
+    /// `<site>=<url>` or `<site>='<url1> <url2> ...'` lines from bash `set`.
+    NixpkgsLegacy,
     /// One base URL per line, each joined to the file with `/`, as the
     /// reviewed zig-flake fetcher reads them. Its URLs use [LINES_SITE].
     Lines,
@@ -1205,6 +1208,29 @@ fn parse_mirrors(
         }
         return Ok(BTreeMap::from([(LINES_SITE.to_owned(), bases)]));
     }
+    if let ListFormat::NixpkgsLegacy = list.format {
+        let mut sites = BTreeMap::new();
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            let (site, raw) = line.split_once('=').ok_or_else(bad)?;
+            if site.is_empty() || !site.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Err(bad());
+            }
+            let words: Vec<String> =
+                if let Some(quoted) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                    if quoted.contains('\'') {
+                        return Err(bad());
+                    }
+                    quoted.split(' ').map(str::to_owned).collect()
+                } else {
+                    vec![raw.to_owned()]
+                };
+            if !words.iter().all(|word| plain_word(word)) {
+                return Err(bad());
+            }
+            sites.insert(site.to_owned(), words);
+        }
+        return Ok(sites);
+    }
     let mut sites = BTreeMap::new();
     for line in text.lines().filter(|line| !line.is_empty()) {
         let (site, words) = line
@@ -1322,7 +1348,11 @@ fn recipe(
         return Err("postFetch is unsupported".into());
     };
     let mirrors = if urls.iter().any(|url| url.starts_with("mirror://")) {
-        let list = string("mirrorsListFile")?;
+        let (attr_name, list, format) = match (string("mirrorsListFile")?, string("mirrorsFile")?) {
+            (list, _) if !list.is_empty() => ("mirrorsListFile", list, ListFormat::Nixpkgs),
+            (_, list) if !list.is_empty() => ("mirrorsFile", list, ListFormat::NixpkgsLegacy),
+            _ => ("mirrorsListFile", "", ListFormat::Nixpkgs),
+        };
         if list.is_empty() {
             urls.retain(|url| !url.starts_with("mirror://"));
             if !urls.iter().any(|url| downloadable(url)) {
@@ -1333,7 +1363,7 @@ fn recipe(
             let name = list
                 .strip_prefix(STORE)
                 .filter(|name| check_name(name).is_ok())
-                .ok_or("mirror:// URLs need mirrorsListFile among the inputs")?;
+                .ok_or_else(|| format!("mirror:// URLs need {attr_name} among the inputs"))?;
             let source = Input::Source(name.to_owned());
             let input = if inputs.contains(&source) {
                 source
@@ -1345,12 +1375,12 @@ fn recipe(
                             && input_outputs.get(*input).map(String::as_str) == Some(name)
                     })
                     .cloned()
-                    .ok_or("mirror:// URLs need mirrorsListFile among the inputs")?
+                    .ok_or_else(|| format!("mirror:// URLs need {attr_name} among the inputs"))?
             };
             Some(MirrorList {
                 input,
                 name: name.to_owned(),
-                format: ListFormat::Nixpkgs,
+                format,
             })
         }
     } else {
