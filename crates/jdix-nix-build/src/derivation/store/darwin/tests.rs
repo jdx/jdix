@@ -1161,9 +1161,33 @@ fn stale_recovery_resumes_removing_directory_on_retry() {
     assert!(!top.exists());
     assert!(store.exists());
     let left = super::Left::read(store).unwrap();
-    let removing = left.removing.expect("recorded .removing-* path");
+    let id = left.identity.expect("recorded build id");
+    let removing = left.removing.clone().expect("recorded .removing-* path");
     assert!(removing.exists(), "{}", removing.display());
     assert_eq!(fs::read_to_string(removing.join("leftover")).unwrap(), "x");
+    assert!(left.paths().contains(&removing));
+    let refusal = left.refusal();
+    let removing_text = removing.display().to_string();
+    assert!(refusal.contains(&removing_text), "{refusal}");
+    assert!(refusal.contains(&id.to_string()), "{refusal}");
+
+    // A non-private `.removing-*` directory with the recorded identity must
+    // fail closed and preserve the store directory and REMOVING_MARKER.
+    fs::set_permissions(&removing, fs::Permissions::from_mode(0o755)).unwrap();
+    let blocked = build_multi(&json);
+    assert!(
+        blocked
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("not private")),
+        "{blocked:?}"
+    );
+    assert!(removing.exists(), "{}", removing.display());
+    assert!(store.exists());
+    assert_eq!(
+        super::Left::read(store).unwrap().removing.as_deref(),
+        Some(removing.as_path())
+    );
+    fs::set_permissions(&removing, fs::Permissions::from_mode(0o700)).unwrap();
 
     let second = build_multi(&json);
     assert!(second.is_ok(), "{second:?}");

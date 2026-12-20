@@ -687,9 +687,12 @@ impl Left {
     /// canonically: what recovery looks for and the error tells to check.
     fn paths(&self) -> Vec<PathBuf> {
         let mut paths = vec![self.store.clone(), self.physical.clone()];
-        if let Some(build) = &self.build {
-            paths.push(build.clone());
-            if let (Some(tmp), Some(name)) = (self.store.parent(), build.file_name()) {
+        for dir in [self.build.as_ref(), self.removing.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            paths.push(dir.clone());
+            if let (Some(tmp), Some(name)) = (self.store.parent(), dir.file_name()) {
                 paths.push(tmp.join(name));
             }
         }
@@ -728,7 +731,12 @@ impl Left {
         {
             checks.push(format!("`pgrep -lg {group}`"));
         }
-        checks.push(format!("`pgrep -lf '{}'`", paths.join("|")));
+        let pattern = paths
+            .iter()
+            .map(|p| p.replace('.', "\\."))
+            .collect::<Vec<_>>()
+            .join("|");
+        checks.push(format!("`pgrep -lf '{pattern}'`"));
         let mut text = format!(
             "{} was left by a build that did not finish, and its builder may still run.",
             self.store.display()
@@ -759,6 +767,14 @@ impl Left {
                 build = build.display(),
             ));
         }
+        if let (Some(removing), Some(id)) = (&self.removing, self.identity) {
+            text.push_str(&format!(
+                " A previous removal also recorded {removing}; it is the directory this build \
+                 created only if `stat -f '%i %.9FB' {removing}` prints `{id}`: remove it only \
+                 then, and only while no build of this derivation runs.",
+                removing = removing.display(),
+            ));
+        }
         text
     }
 }
@@ -785,7 +801,7 @@ fn remove_if_same(
     parent: &rustix::fd::OwnedFd,
     tmp: &Path,
     name: &str,
-    device: u64,
+    device: i32,
     id: Identity,
     uid: u32,
 ) -> Result<(), BuildError> {
@@ -796,12 +812,14 @@ fn remove_if_same(
         Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
         Err(e) => return Err(io::Error::from(e).into()),
     };
-    if stat.st_dev != device
-        || Identity::of(&stat) != id
-        || stat.st_uid != uid
-        || stat.st_mode as u32 & 0o077 != 0
-    {
+    if stat.st_dev != device || Identity::of(&stat) != id {
         return Ok(());
+    }
+    if stat.st_uid != uid || stat.st_mode as u32 & 0o077 != 0 {
+        return Err(Invalid(format!(
+            "{} has the recorded identity but is not private to uid {uid}",
+            tmp.join(name).display()
+        )));
     }
     remove_tree(&tmp.join(name))?;
     Ok(())
@@ -1014,13 +1032,13 @@ fn mentioned(paths: &[PathBuf], uid: u32) -> io::Result<bool> {
             .to_str()
             .filter(|text| {
                 text.bytes()
-                    .all(|b| b"/_-".contains(&b) || b.is_ascii_alphanumeric())
+                    .all(|b| b"/_-.".contains(&b) || b.is_ascii_alphanumeric())
             })
             .ok_or_else(|| io::Error::other(format!("unexpected path {}", path.display())))?;
         if !pattern.is_empty() {
             pattern.push('|');
         }
-        pattern.push_str(text);
+        pattern.push_str(&text.replace('.', "\\."));
     }
     let status = Command::new("/usr/bin/pgrep")
         .env_clear()
