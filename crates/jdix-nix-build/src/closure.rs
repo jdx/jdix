@@ -424,8 +424,21 @@ impl ClosurePlan {
                 // BuildGraph parses every fixed derivation, so one it cannot
                 // parse fails now. Only an unsupported fetcher can be left to
                 // a sibling with the same output path.
+                let mut input_outputs = BTreeMap::new();
+                for (input_drv, names) in &derivations.edges[drv].drvs {
+                    for out_name in names {
+                        let out_path = derivations.output(input_drv, out_name)?;
+                        input_outputs.insert(
+                            Input::Output {
+                                drv: base(input_drv).to_owned(),
+                                output: out_name.clone(),
+                            },
+                            store_name(out_path)?.to_owned(),
+                        );
+                    }
+                }
                 let proxy = public_go_proxy.filter(|policy| policy.permits_derivation(drv));
-                let mirrors = fetch_input(base(drv), &json, declared, proxy)
+                let mirrors = fetch_input(base(drv), &json, declared, &input_outputs, proxy)
                     .map_err(|e| match e {
                         Unsupported(reason) => {
                             Unsupported(format!("{drv} is not in the binary cache: {reason}"))
@@ -557,16 +570,22 @@ impl ClosurePlan {
                         continue;
                     }
                 };
-                // A list among the local sources is read from its NAR here
+                // A source list among the local sources is read from its NAR here
                 // and installed with them, after its store identity is checked.
+                // An input-derivation output list must come from the signed
+                // binary cache before the fetch runs.
                 let list = match download.mirrors() {
                     None => None,
-                    Some(src) => {
-                        let path = format!("{STORE}{src}");
-                        let text = if let Some(nar) = sources.get(&path) {
+                    Some((mirror_input, name)) => {
+                        let path = format!("{STORE}{name}");
+                        let (text, from_local_sources) = if matches!(mirror_input, Input::Source(_))
+                            && let Some(nar) = sources.get(&path)
+                        {
                             // Bound it as a cached list's read is, before copying.
                             match local_file(nar) {
-                                Some(text) if text.len() as u64 <= MAX_MIRRORS => text.to_vec(),
+                                Some(text) if text.len() as u64 <= MAX_MIRRORS => {
+                                    (text.to_vec(), true)
+                                }
                                 _ => {
                                     reason.get_or_insert_with(|| {
                                         format!("{drv}: unsupported mirrors list {path}")
@@ -577,7 +596,7 @@ impl ClosurePlan {
                         } else if cache.probe(&path)? {
                             cache.install(&path)?;
                             match read_list(&cache.objects[&path].path) {
-                                Ok(text) => text,
+                                Ok(text) => (text, false),
                                 Err(_) => {
                                     reason.get_or_insert_with(|| {
                                         format!("{drv}: unsupported mirrors list {path}")
@@ -591,12 +610,12 @@ impl ClosurePlan {
                             });
                             continue;
                         };
-                        Some((src, path, text))
+                        Some((mirror_input, path, text, from_local_sources))
                     }
                 };
                 // An unusable mirrors list leaves the choice to a sibling, as
                 // the download is hash-checked whichever one is used.
-                match download.has_url(list.as_ref().map(|(_, _, text)| text.as_slice())) {
+                match download.has_url(list.as_ref().map(|(_, _, text, _)| text.as_slice())) {
                     Ok(true) => {}
                     Ok(false) => {
                         reason.get_or_insert_with(|| {
@@ -610,11 +629,26 @@ impl ClosurePlan {
                     }
                     Err(e) => return Err(e),
                 }
-                if let Some((src, path, _)) = list {
-                    if sources.contains_key(&path) {
+                if let Some((mirror_input, path, _, from_local_sources)) = list {
+                    if from_local_sources {
                         required_sources.insert(path.clone());
+                    } else if let Input::Output {
+                        drv: mirror_drv,
+                        output: mirror_out,
+                    } = mirror_input
+                    {
+                        let full_drv = format!("{STORE}{mirror_drv}");
+                        if !cached.iter().any(|c| {
+                            c.drv == full_drv && c.output == *mirror_out && c.store_path == path
+                        }) {
+                            cached.push(CachedOutput {
+                                drv: full_drv,
+                                output: mirror_out.clone(),
+                                store_path: path.clone(),
+                            });
+                        }
                     }
-                    bindings.insert(Input::Source(src.to_owned()), path);
+                    bindings.insert(mirror_input.clone(), path);
                 }
                 preferred.insert(base(drv).to_owned());
                 chosen = true;
