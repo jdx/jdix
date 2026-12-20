@@ -1,4 +1,4 @@
-use super::fixed::{Fetcher, Fixed, FixedSource, is_fixed};
+use super::fixed::{Fetcher, Fixed, FixedSource, declared_out, is_fixed};
 use super::store::nix32;
 use super::store::{Built, Context, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
@@ -187,6 +187,11 @@ impl BuildGraph {
                 drvs.insert(name, Recipe::Build(drv));
             }
         }
+        for (name, value) in &raw_fixed {
+            if let Some(out) = declared_out(value.get()) {
+                input_outputs.entry(edge(name, "out")).or_insert(out);
+            }
+        }
         for (name, value) in raw_fixed {
             let fixed = Fixed::parse(&name, value.get(), &input_outputs)?;
             drvs.insert(name, Recipe::Fixed(fixed));
@@ -214,12 +219,18 @@ impl BuildGraph {
         let mut aliases: BTreeMap<String, String> = BTreeMap::new();
         let mut aliased = Vec::new();
         for names in by_out.into_values().filter(|names| names.len() > 1) {
-            let ready = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.ready(inputs));
+            let has_local_output = |drv: &str, output: &str, expected: &str| {
+                let resolved = aliases.get(drv).map(String::as_str).unwrap_or(drv);
+                drvs.get(resolved)
+                    .and_then(|recipe| recipe.outputs().get(output).copied())
+                    == Some(expected)
+            };
+            let ready = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.ready(inputs, has_local_output));
             // With none ready, only a binary cache can realize the output, so
             // pick one whose inputs are all bound.
             let bound = |name: &String| {
                 matches!(&drvs[name], Recipe::Fixed(f)
-                    if f.mirrors().is_none_or(|m| inputs.bindings.contains_key(&m)))
+                    if f.required_input().is_none_or(|(input, _)| inputs.bindings.contains_key(input)))
             };
             let fallback = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.fallback());
             let canonical = names
@@ -398,8 +409,9 @@ impl BuildGraph {
                 Recipe::Build(drv) => drv,
                 Recipe::Fixed(fixed) => {
                     // A fixed output never runs its builder, so none of its
-                    // inputs are mounted or built. Bound ones count as used.
-                    // Only a mirrors list is read, and it must be bound.
+                    // inputs are mounted or built, except a single input read
+                    // natively (a mirrors list or cargo-vendor-staging src).
+                    // Bound inputs count as used.
                     used.extend(
                         fixed
                             .inputs
@@ -407,12 +419,24 @@ impl BuildGraph {
                             .filter(|input| leaf_names.contains_key(input))
                             .cloned(),
                     );
-                    if let Some((input, expected)) = fixed.mirrors_binding()
-                        && leaf_names.get(input).copied() != Some(expected)
-                    {
-                        return Err(Invalid(format!("missing graph input {input:?}")));
-                    }
                     pending.push((name, true));
+                    if let Some((input, expected)) = fixed.required_input() {
+                        if leaf_names.get(input).copied() == Some(expected) {
+                            // Bound leaf input.
+                        } else if let Input::Output { drv, output } = input
+                            && drvs
+                                .get(&resolve(drv))
+                                .and_then(|c| c.outputs().get(output.as_str()).copied())
+                                == Some(expected)
+                        {
+                            if let Some((alias, _)) = aliases.get_key_value(drv) {
+                                reached_aliases.insert(alias);
+                            }
+                            pending.push((resolve(drv), false));
+                        } else {
+                            return Err(Invalid(format!("missing graph input {input:?}")));
+                        }
+                    }
                     continue;
                 }
             };
@@ -502,7 +526,11 @@ impl BuildGraph {
             let recipe = drvs.remove(&name).unwrap();
             let edges = match &recipe {
                 Recipe::Build(drv) => drv.inputs.required()?,
-                Recipe::Fixed(fixed) => fixed.mirrors().into_iter().collect(),
+                Recipe::Fixed(fixed) => fixed
+                    .required_input()
+                    .map(|(input, _)| input.clone())
+                    .into_iter()
+                    .collect(),
             };
             let kept = kept.remove(&name).unwrap_or_default();
             let aliases = aliases

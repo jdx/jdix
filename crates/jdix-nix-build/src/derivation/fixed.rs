@@ -20,7 +20,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod cargo_vendor;
 mod go_proxy;
+use cargo_vendor::CargoVendorStaging;
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -179,6 +181,8 @@ enum Kind {
     GoModule(GoModule),
     /// Pure inline file contents realized locally without a download or builder.
     Inline(Vec<u8>),
+    /// nixpkgs `rustPlatform.fetchCargoVendor` staging directory.
+    CargoVendorStaging(CargoVendorStaging),
 }
 
 struct Recipe {
@@ -253,6 +257,20 @@ pub(super) fn is_fixed(json: &str) -> bool {
     }
     serde_json::from_str::<Probe>(json)
         .is_ok_and(|probe| probe.outputs.values().any(|o| o.hash.is_some()))
+}
+
+/// Extract the declared `out` store base name of a fixed-output derivation so
+/// sibling fixed-output derivations (such as `fetchCargoVendor` staging reading
+/// an uncached `fetchCrate` `src`) can resolve `Input::Output` edges.
+pub(super) fn declared_out(json: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Probe {
+        env: BTreeMap<String, String>,
+    }
+    let probe: Probe = serde_json::from_str(json).ok()?;
+    let name = probe.env.get("out")?.strip_prefix(STORE)?;
+    check_name(name).ok()?;
+    Some(name.to_owned())
 }
 
 /// Check that the fixed-output derivation `drv` (a bare `.drv` name), whose
@@ -333,6 +351,17 @@ impl Download {
             .map(|list| (&list.input, list.name.as_str()))
     }
 
+    /// Declared `src` input and store base name of a `fetchCargoVendor`
+    /// staging derivation, if any.
+    pub(crate) fn cargo_vendor_src(&self) -> Option<(&Input, &str)> {
+        match &self.recipe.kind {
+            Kind::CargoVendorStaging(staging) => {
+                Some((&staging.src_input, staging.src_name.as_str()))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether it has a URL the transport may be asked for, once `mirror://`
     /// URLs are expanded with the mirrors list's contents `list`.
     pub(crate) fn has_url(&self, list: Option<&[u8]>) -> Result<bool, BuildError> {
@@ -391,7 +420,7 @@ impl Recipe {
     /// Whether [Self::urls] is nonempty with the mirrors list's contents `list`,
     /// or the recipe produces its output locally without downloading.
     fn has_url(&self, drv: &str, list: Option<&[u8]>) -> Result<bool, BuildError> {
-        if matches!(self.kind, Kind::Inline(_)) {
+        if matches!(self.kind, Kind::Inline(_) | Kind::CargoVendorStaging(_)) {
             return Ok(true);
         }
         let mirrors = match (&self.mirrors, list) {
@@ -502,6 +531,8 @@ impl Fixed {
                     recipe(attrs, method, hash, &inputs, input_outputs)
                 } else if is_fetchgit_builder(&json, attrs, &inputs) {
                     fetchgit_recipe(&json, attrs, method, hash)
+                } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
+                    cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
                 } else {
                     Err("unsupported fetcher without fetchurl's urls".into())
                 }
@@ -531,19 +562,17 @@ impl Fixed {
         })
     }
 
-    /// The input this realization reads, if any.
-    pub(super) fn mirrors(&self) -> Option<Input> {
+    /// The input and expected store base name this realization reads, if any
+    /// (either a mirrors list or a `fetchCargoVendor` staging `src`).
+    pub(super) fn required_input(&self) -> Option<(&Input, &str)> {
         let recipe = self.recipe.as_ref().ok()?;
-        recipe.mirrors.as_ref().map(|list| list.input.clone())
-    }
-
-    /// The input and expected store base name of the mirrors list, if any.
-    pub(super) fn mirrors_binding(&self) -> Option<(&Input, &str)> {
-        let recipe = self.recipe.as_ref().ok()?;
-        recipe
-            .mirrors
-            .as_ref()
-            .map(|list| (&list.input, list.name.as_str()))
+        if let Some(list) = recipe.mirrors.as_ref() {
+            return Some((&list.input, list.name.as_str()));
+        }
+        if let Kind::CargoVendorStaging(staging) = &recipe.kind {
+            return Some((&staging.src_input, staging.src_name.as_str()));
+        }
+        None
     }
 
     /// Whether another ready recipe for the same output should be used
@@ -554,13 +583,32 @@ impl Fixed {
 
     /// Whether it can be fetched with `inputs`: its fetcher is supported and
     /// it has a URL to download once its bound mirrors list is expanded.
-    pub(super) fn ready(&self, inputs: &StoreInputs) -> bool {
+    /// `has_local_output` reports whether an `Input::Output` producer exists in
+    /// the graph with the expected output base name.
+    pub(super) fn ready(
+        &self,
+        inputs: &StoreInputs,
+        has_local_output: impl Fn(&str, &str, &str) -> bool,
+    ) -> bool {
         let Ok(recipe) = &self.recipe else {
             return false;
         };
         if !recipe.authorized(None) {
             // The closure planner can explicitly prefer an authorized recipe.
             return false;
+        }
+        if let Kind::CargoVendorStaging(staging) = &recipe.kind {
+            let expected = format!("{STORE}{}", staging.src_name);
+            if inputs.bindings.get(&staging.src_input).map(String::as_str)
+                == Some(expected.as_str())
+            {
+                return true;
+            }
+            return matches!(
+                &staging.src_input,
+                Input::Output { drv, output }
+                    if has_local_output(drv, output, &staging.src_name)
+            );
         }
         let list = match &recipe.mirrors {
             None => None,
@@ -700,6 +748,20 @@ impl Fixed {
         if let Kind::Inline(bytes) = &recipe.kind {
             let object = self.write_inline(bytes, directory)?;
             return Ok((object, FixedSource::Download));
+        }
+        if let Kind::CargoVendorStaging(staging) = &recipe.kind {
+            let path = directory.join(&self.out);
+            cargo_vendor::realize(&self.drv, staging, pool, &path, &mut fetcher.upstream)?;
+            self.verify(&path)?;
+            return Ok((
+                LocalObject {
+                    store_path: self.store_path(),
+                    nar_hash: nix32(&nar_digest::<Sha256>(&path)?.into()),
+                    path,
+                    references: BTreeSet::new(),
+                },
+                FixedSource::Download,
+            ));
         }
         let mirrors = match &recipe.mirrors {
             Some(list) => mirror_list(pool, list)?,
@@ -910,6 +972,9 @@ impl Fixed {
             }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
+            Kind::CargoVendorStaging(_) => {
+                unreachable!("cargo-vendor-staging outputs are handled in fill")
+            }
             Kind::GoModule(module) => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {

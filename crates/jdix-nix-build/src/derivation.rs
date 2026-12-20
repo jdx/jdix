@@ -626,6 +626,11 @@ impl BuildPlan {
 }
 
 /// What a derivation is validated for.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn validate_store_build_json(name: &str, text: &str) -> Result<(), BuildError> {
+    Derivation::parse(name, text)?.validate_store_build(name)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     /// A build in the Linux program sandbox, which does not audit the
