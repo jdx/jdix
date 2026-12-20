@@ -103,9 +103,7 @@ impl Release<'_> {
         fetch(&url)?
             .take(self.size as u64 + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() != self.size
-            || format!("{:x}", Sha256::digest(&bytes)) != self.archive_sha256
-        {
+        if bytes.len() != self.size || hex_encode(&Sha256::digest(&bytes)) != self.archive_sha256 {
             return Err(invalid("Nix runtime archive size or SHA-256 mismatch"));
         }
 
@@ -237,6 +235,28 @@ fn create_file(path: &Path, mode: u32) -> io::Result<File> {
 
 fn invalid(message: &'static str) -> Error {
     Error::new(ErrorKind::InvalidData, message)
+}
+
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 #[cfg(test)]

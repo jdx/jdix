@@ -15,7 +15,7 @@ jdix-index = { version = "=0.0.4", path = "../jdix-index" }
 jdix-store = { version = "=0.0.4", path = "../jdix-store" }
 serde.workspace = true
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 usage-rs = { version = "7", features = ["diagnostics"] }
 

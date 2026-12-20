@@ -805,7 +805,7 @@ fn brew_install_reuses_the_manifests_it_verified() {
     const TAG: &str = "x86_64_linux";
     // Not a bottle: installation stops after every manifest lookup.
     let archive = b"not a bottle".to_vec();
-    let archive_sha256 = format!("{:x}", Sha256::digest(&archive));
+    let archive_sha256 = hex::encode(Sha256::digest(&archive));
     let tab = json!({
         "arch": "x86_64",
         "runtime_dependencies": [],
@@ -832,7 +832,7 @@ fn brew_install_reuses_the_manifests_it_verified() {
         }]
     }))
     .unwrap();
-    let manifest_sha256 = format!("{:x}", Sha256::digest(&manifest));
+    let manifest_sha256 = hex::encode(Sha256::digest(&manifest));
     let formula = json!([{
         "name": "zlib",
         "versions": {"stable": "1.4"},

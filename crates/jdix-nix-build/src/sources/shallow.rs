@@ -205,7 +205,7 @@ impl ShallowGitSources<'_> {
         }
         grants.sort_unstable();
         serde_json::to_writer(
-            &mut digest,
+            HashWriter(&mut digest),
             &(
                 "shallow-git-build-v1",
                 root,
@@ -220,13 +220,13 @@ impl ShallowGitSources<'_> {
         )?;
         for (path, nar) in &graph.generated_sources {
             serde_json::to_writer(
-                &mut digest,
+                HashWriter(&mut digest),
                 &("source", path, hex::encode(Sha256::digest(nar))),
             )?;
         }
         for (path, aterm) in &graph.source_derivations {
             serde_json::to_writer(
-                &mut digest,
+                HashWriter(&mut digest),
                 &(
                     "source-drv",
                     path,
@@ -235,8 +235,25 @@ impl ShallowGitSources<'_> {
             )?;
         }
         for (path, drv) in &graph.derivations {
-            serde_json::to_writer(&mut digest, &("drv", path, &drv.outputs, &drv.json))?;
+            serde_json::to_writer(
+                HashWriter(&mut digest),
+                &("drv", path, &drv.outputs, &drv.json),
+            )?;
         }
         Ok(digest.finalize().into())
+    }
+}
+
+struct HashWriter<'a>(&'a mut sha2::Sha256);
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

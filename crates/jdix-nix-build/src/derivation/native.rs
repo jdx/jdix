@@ -162,10 +162,23 @@ impl BuildPlan {
             }
         }
         let mut hash = Sha256::new();
-        std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+        std::io::copy(&mut fs::File::open(path)?, &mut HashWriter(&mut hash))?;
         if hash.finalize()[..] != expected {
             return Err(Invalid("private builder digest mismatch".into()));
         }
+        Ok(())
+    }
+}
+
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
