@@ -65,6 +65,8 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod activation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod capture_cache;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closure;
 mod derivation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

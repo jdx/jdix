@@ -300,6 +300,56 @@ phaseFunction() { :; }
     ));
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn capture_cache_binds_linux_host_visible_inputs_to_slot_fill() {
+    use jdix_nix_build::capture_cache::{CaptureCache, CaptureKey};
+
+    let temp_a = tempfile::tempdir().unwrap();
+    let (closure_a, objects_a) = fixture(temp_a.path());
+    stage_bash(&objects_a[1]);
+    fs::write(objects_a[0].path.join("setup"), "export SHELL_ID=alpha\n").unwrap();
+    let plan_a = DevShellPlan::new(&closure_a, &objects_a).unwrap();
+
+    let temp_b = tempfile::tempdir().unwrap();
+    let (closure_b, objects_b) = fixture(temp_b.path());
+    stage_bash(&objects_b[1]);
+    fs::write(objects_b[0].path.join("setup"), "export SHELL_ID=beta\n").unwrap();
+    let plan_b = DevShellPlan::new(&closure_b, &objects_b).unwrap();
+
+    let cache_root = tempfile::tempdir().unwrap();
+    fs::set_permissions(cache_root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let cache = CaptureCache::open(&cache_root.path().join("c")).unwrap();
+
+    let key_a = CaptureKey {
+        flake_lock: b"lock-a",
+        derivation: &closure_a.drv_path,
+        trust: b"trust",
+        salt: b"linux",
+    };
+    let key_b = CaptureKey {
+        flake_lock: b"lock-b",
+        derivation: &closure_b.drv_path,
+        trust: b"trust",
+        salt: b"linux",
+    };
+
+    let cap_a = cache.capture_or_load("00", key_a, &plan_a).unwrap();
+    assert_eq!(cap_a.env.variables["SHELL_ID"], "alpha");
+    let fill_a = cap_a.fill.clone();
+    drop(cap_a);
+
+    // Refilling the same slot with another shell invalidates Shell A's record.
+    let cap_b = cache.capture_or_load("00", key_b, &plan_b).unwrap();
+    assert_eq!(cap_b.env.variables["SHELL_ID"], "beta");
+    assert_ne!(cap_b.fill, fill_a);
+    drop(cap_b);
+
+    assert!(cache.lookup(key_a).unwrap().is_none());
+    let hit_b = cache.lookup(key_b).unwrap().expect("Shell B should hit");
+    assert_eq!(hit_b.env.variables["SHELL_ID"], "beta");
+}
+
 fn walk(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
