@@ -340,6 +340,11 @@ LOG_TAIL_LINES = 40
 LOG_TAIL_READ_BYTES = 64 * 1024
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+DRV_PATH_RE = re.compile(r"/nix/store/[a-z0-9]{32}-[^\s:'\",)]+\.drv")
+DRV_CONTEXT_LIMIT = 4
+DRV_CONTEXT_ENV_KEYS = 64
+DRV_CONTEXT_VALUE_CHARS = 512
+DRV_CONTEXT_ARGS_LIMIT = 16
 
 
 def sanitize_log_text(text):
@@ -388,6 +393,100 @@ def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):
                 trimmed = trimmed[newline + 1:]
         text = trimmed
     return text
+
+
+def _truncate_clean(value, limit=DRV_CONTEXT_VALUE_CHARS):
+    text = "\n".join(sanitize_log_text(str(value)))
+    if len(text) > limit:
+        return text[:limit] + "...[truncated]"
+    return text
+
+
+def _error_drv_paths(value):
+    texts = []
+    if value.get("error"):
+        texts.append(str(value["error"]))
+    if isinstance(value.get("before"), dict) and value["before"].get("error"):
+        texts.append(str(value["before"]["error"]))
+    for run in value.get("runs", []) or []:
+        if isinstance(run, dict) and run.get("error"):
+            texts.append(str(run["error"]))
+    if value.get("log_tail"):
+        texts.append(str(value["log_tail"]))
+    seen = []
+    for text in texts:
+        for match in DRV_PATH_RE.findall(text):
+            if match not in seen:
+                seen.append(match)
+    return seen
+
+
+def _summarize_drv(drv):
+    if not isinstance(drv, dict):
+        return None
+    inputs = drv.get("inputs") if isinstance(drv.get("inputs"), dict) else {}
+    srcs = inputs.get("srcs", drv.get("inputSrcs", []))
+    drvs = inputs.get("drvs", drv.get("inputDrvs", {}))
+    drvs_keys = sorted(drvs.keys()) if isinstance(drvs, dict) else list(drvs)
+    summary = {
+        "builder": drv.get("builder"),
+        "args": [_truncate_clean(a) for a in (drv.get("args") or [])[:DRV_CONTEXT_ARGS_LIMIT]],
+        "outputs": drv.get("outputs"),
+        "inputs": {
+            "srcs": list(srcs)[:DRV_CONTEXT_ARGS_LIMIT],
+            "drvs": drvs_keys[:DRV_CONTEXT_ENV_KEYS],
+        },
+    }
+    env = drv.get("env")
+    if isinstance(env, dict):
+        env_out = {}
+        for key in sorted(env.keys())[:DRV_CONTEXT_ENV_KEYS]:
+            env_out[key] = _truncate_clean(env[key])
+        summary["env"] = env_out
+    if "structuredAttrs" in drv:
+        sa = drv["structuredAttrs"]
+        encoded = json.dumps(sa, sort_keys=True)
+        summary["structuredAttrs"] = sa if len(encoded) <= 2048 else _truncate_clean(encoded, 2048)
+    return summary
+
+
+def failing_drv_context(ctx, selection, value):
+    """Return bounded .drv metadata from compare/ for derivations named in a failure.
+
+    Preserves builder, args, outputs, inputs (srcs/drvs), and bounded env so
+    ephemeral scoreboard runs still record enough context to classify
+    unsupported fixed-output derivations (e.g. #642, #654) after work dirs are
+    cleaned up.
+    """
+    paths = _error_drv_paths(value)
+    if not paths:
+        return {}
+    compare_dir = ctx.results / "compare" / selection.pid / selection.tag
+    candidates = [
+        compare_dir / f"{selection.kind}.native.json",
+        compare_dir / f"{selection.kind}.nix.json",
+    ]
+    found = {}
+    for candidate in candidates:
+        if len(found) >= DRV_CONTEXT_LIMIT or not candidate.exists():
+            continue
+        try:
+            doc = json.loads(candidate.read_text())
+        except (OSError, ValueError):
+            continue
+        derivations = doc.get("derivations", doc)
+        if not isinstance(derivations, dict):
+            continue
+        for drv_path in paths:
+            if len(found) >= DRV_CONTEXT_LIMIT:
+                break
+            name = h.strip(drv_path)
+            if name in found or name not in derivations:
+                continue
+            summary = _summarize_drv(derivations[name])
+            if summary is not None:
+                found[name] = summary
+    return found
 
 
 # --- enumerate ---------------------------------------------------------------
@@ -1094,6 +1193,10 @@ def native_selection(ctx, selection, row, work_root):
             err_tail = log_tail(out / f"{mode}.err")
             if err_tail:
                 value["log_tail"] = err_tail
+        if value.get("status") != "ok" and "drv_context" not in value:
+            drv_ctx = failing_drv_context(ctx, selection, value)
+            if drv_ctx:
+                value["drv_context"] = drv_ctx
         value["exit"] = rc
         value["wall_seconds"] = round(time.monotonic() - start, 2)
         value["peak_rss_mib"] = peak

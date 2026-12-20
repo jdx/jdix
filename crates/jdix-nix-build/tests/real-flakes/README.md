@@ -107,6 +107,17 @@ and text), and never execute anything a run produced elsewhere. Give each
 build of the tool its own data directory: every stage installs its
 binary into `bin/` there.
 
+When running the scoreboard behind a default-deny egress allowlist on a
+disposable host, include these upstream artifact hosts so online fetchers
+and fixed-output derivations do not fail solely on egress blocks (without
+weakening container isolation or offline audits):
+
+- `static.rust-lang.org`
+- `ziglang.org`
+- `pkg.alexrp.com`
+- `deps.files.ghostty.org`
+- `proxy.golang.org`
+
 Use Linux x86-64 with working Bubblewrap user namespaces, Rust and Cargo,
 Git, curl, Python 3, GNU time, `prlimit` and `ps`. The tool builds offline, so
 run `cargo fetch --locked` in the repository first. Get the official
