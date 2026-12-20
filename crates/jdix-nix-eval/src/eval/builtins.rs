@@ -349,9 +349,9 @@ impl<'a> Eval<'a> {
                             }) =>
                     {
                         // The origin is the copy's root: a read resolves the
-                        // whole text against it again. Work-budget and
-                        // archive-capacity limits share one error, so both
-                        // stop the evaluation rather than hide the budget.
+                        // whole text against it again. A full archive capacity
+                        // falls back to plain text, while work-budget
+                        // exhaustion still stops the evaluation.
                         match self.archive_string_path(value.clone(), depth) {
                             Ok(origin) => origin.and_then(|path| {
                                 crate::bundle::SourcePath::archive_entry(path.target().0, "")
@@ -677,5 +677,38 @@ impl<'a> Eval<'a> {
         }
         self.charge(text.len() + 1)?;
         Ok(Some(rest.rsplit('/').next().unwrap_or(rest).into()))
+    }
+}
+
+#[cfg(all(test, feature = "verified-sources"))]
+#[test]
+fn discard_string_context_falls_back_to_plain_text_on_archive_capacity() {
+    use crate::archive::Limits;
+    use crate::bundle::Bundle;
+    use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+
+    let nar = nar_from_files([
+        (
+            "flake.nix",
+            br#"builtins.unsafeDiscardStringContext "${./sub}""#.as_slice(),
+            false,
+        ),
+        ("sub/default.nix", b"1".as_slice(), false),
+    ])
+    .unwrap();
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let expected = source.copied_path("sub").unwrap();
+    let limits = Limits::verified_closure();
+    let (bundle, _) = Bundle::from_archives("1", &[&source], &limits).unwrap();
+    bundle.set_copy_index_for_test(1);
+    let expr = bundle.root().unwrap();
+    let (mut eval, globals) =
+        Eval::new_archive(expr, &bundle, crate::CompatibilityTarget::Nix2_36, &limits).unwrap();
+    match eval.evaluate(expr, &globals, 0).unwrap() {
+        Head::String(plain) => {
+            assert_eq!(plain.text.as_ref(), expected);
+            assert!(plain.origin.is_none());
+        }
+        _ => panic!("expected plain string"),
     }
 }
