@@ -462,6 +462,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
         store,
         dependencies: HashSet::new(),
         verbatim: true,
+        check_root_reference: true,
         fingerprinted: false,
     };
     let size = cache.file.len() as u64;
@@ -647,17 +648,23 @@ fn stalled_cleanup_does_not_block_an_unrelated_install() {
 #[test]
 fn file_and_directory_stages_match_the_final_path_length() {
     let store = tempfile::tempdir().unwrap();
+    let dep_name = &DEP[PREFIX.len()..];
+    fs::create_dir(store.path().join(dep_name)).unwrap();
+    let mut dependencies = HashSet::new();
+    dependencies.insert(dep_name);
     for bytes in [
         nar(&["(", "type", "regular", "contents", "data", ")"]),
         nar(&["(", "type", "directory", ")"]),
+        nar(&["(", "type", "symlink", "target", DEP, ")"]),
     ] {
         for len in [34, 244] {
             let (_stage, tree) = nar::extract(
                 bytes.as_slice(),
                 &nar::Links {
                     store: store.path(),
-                    dependencies: HashSet::new(),
+                    dependencies: dependencies.clone(),
                     verbatim: false,
+                    check_root_reference: true,
                     fingerprinted: false,
                 },
                 len,
@@ -1156,6 +1163,229 @@ fn verified_objects_are_durable() {
     }
 }
 
+#[test]
+fn batched_verbatim_install_flushes_device_once() {
+    let dep_name = &DEP[PREFIX.len()..];
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let bytes = tree("bin", &format!("{DEP}/file"));
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let install = || {
+        DEVICE_FLUSHES.with(|n| n.set(0));
+        SYNC_LOG.with(|log| log.borrow_mut().clear());
+        root.client
+            .install_roots(
+                &[ROOT],
+                &store,
+                |key| {
+                    if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                        Ok(dep.fetch(key))
+                    } else {
+                        Ok(root.fetch(key))
+                    }
+                },
+                true,
+                |event| {
+                    if let InstallEvent::Verified(object, _) = event {
+                        let name = &object.store_path[PREFIX.len()..];
+                        SYNC_LOG.with(|log| log.borrow_mut().push(format!("verified {name}")));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        (
+            DEVICE_FLUSHES.with(|n| n.get()),
+            SYNC_LOG.with(|log| log.take()),
+        )
+    };
+    let (flushes, log) = install();
+    let at = |entry: &str| log.iter().position(|e| e == entry).unwrap();
+    for name in [dep_name, NAME] {
+        let (renamed, verified) = (
+            at(&format!("rename {name}")),
+            at(&format!("verified {name}")),
+        );
+        assert!(
+            log[renamed..verified].iter().any(|e| e == "sync"),
+            "{name}: {log:?}"
+        );
+    }
+    assert!(at(&format!("verified {dep_name}")) < at(&format!("verified {NAME}")));
+    #[cfg(target_os = "linux")]
+    {
+        let batched = super::batched_sync(&fs::File::open(&store).unwrap()).unwrap();
+        if batched {
+            // One batch syncfs before both renames, and one closing fsync after.
+            assert_eq!(flushes, 1, "{log:?}");
+            assert_eq!(log.iter().filter(|e| *e == "sync").count(), 2, "{log:?}");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    assert_eq!(flushes, 2, "{log:?}");
+    // Warm reuse flushes nothing.
+    let (flushes, _) = install();
+    assert_eq!(flushes, 0);
+}
+
+#[test]
+fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
+    let dep_name = &DEP[PREFIX.len()..];
+    let reused_path = "/nix/store/22222222222222222222222222222222-reused";
+    let reused_name = &reused_path[PREFIX.len()..];
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let dep_bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &dep_bytes, &dep_bytes);
+    let reused_bytes = tree("file", &format!("{DEP}/file"));
+    let reused = Cache::signed(reused_path, DEP, &reused_bytes, &reused_bytes);
+    let root_bytes = tree("bin", &format!("{reused_path}/file"));
+    let root = Cache::signed(ROOT, reused_path, &root_bytes, &root_bytes);
+
+    let fetch = |key: &str| {
+        if key == format!("{}.narinfo", &DEP[PREFIX.len()..PREFIX.len() + 32])
+            || dep.info.contains(&format!("URL: {key}\n"))
+        {
+            Ok(dep.fetch(key))
+        } else if key == format!("{}.narinfo", &reused_path[PREFIX.len()..PREFIX.len() + 32])
+            || reused.info.contains(&format!("URL: {key}\n"))
+        {
+            Ok(reused.fetch(key))
+        } else {
+            Ok(root.fetch(key))
+        }
+    };
+
+    // Pre-populate the middle object so `dep` and `root` are staged while
+    // `reused` takes the existing-object path between them.
+    let _activity = private_dir(&store).unwrap();
+    let links = nar::Links {
+        store: &store,
+        dependencies: HashSet::new(),
+        verbatim: true,
+        check_root_reference: true,
+        fingerprinted: false,
+    };
+    let reused_hash = nix_hash(&Sha256::digest(&reused_bytes).into());
+    install_archive(
+        &store.join(reused_name),
+        &links,
+        (reused_bytes.len() as u64, reused_hash.as_str()),
+        false,
+        None,
+        || Ok(()),
+        || Ok(reused_bytes.as_slice()),
+    )
+    .unwrap();
+    drop(_activity);
+
+    SYNC_LOG.with(|log| log.borrow_mut().clear());
+    root.client
+        .install_roots(&[ROOT], &store, fetch, true, |event| {
+            if let InstallEvent::Verified(object, _) = event {
+                let name = &object.store_path[PREFIX.len()..];
+                SYNC_LOG.with(|log| log.borrow_mut().push(format!("verified {name}")));
+            }
+            Ok(())
+        })
+        .unwrap();
+    let log = SYNC_LOG.with(|log| log.take());
+    let at = |entry: &str| {
+        log.iter()
+            .position(|e| e == entry)
+            .unwrap_or_else(|| panic!("missing {entry:?} in {log:?}"))
+    };
+    for name in [dep_name, NAME] {
+        let (renamed, verified) = (
+            at(&format!("rename {name}")),
+            at(&format!("verified {name}")),
+        );
+        assert!(
+            log[renamed..verified].iter().any(|e| e == "sync"),
+            "{name}: {log:?}"
+        );
+    }
+    assert!(
+        at(&format!("verified {dep_name}")) < at(&format!("verified {reused_name}")),
+        "{log:?}"
+    );
+    assert!(
+        at(&format!("verified {reused_name}")) < at(&format!("verified {NAME}")),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn dropping_staged_restores_sealed_dirs_before_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let _activity = private_dir(&store).unwrap();
+    let bytes = nar(&[
+        "(",
+        "type",
+        "directory",
+        "entry",
+        "(",
+        "name",
+        "sub",
+        "node",
+        "(",
+        "type",
+        "directory",
+        "entry",
+        "(",
+        "name",
+        "file",
+        "node",
+        "(",
+        "type",
+        "regular",
+        "executable",
+        "",
+        "contents",
+        "data",
+        ")",
+        ")",
+        ")",
+        ")",
+        ")",
+    ]);
+    let links = nar::Links {
+        store: &store,
+        dependencies: HashSet::new(),
+        verbatim: true,
+        check_root_reference: true,
+        fingerprinted: false,
+    };
+    let staged = stage_archive(&links, NAME.len(), false, || Ok(bytes.as_slice())).unwrap();
+    let stage_path = staged.stage.dir.path().to_path_buf();
+    assert!(stage_path.exists());
+    assert_eq!(
+        fs::symlink_metadata(&staged.tree)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert_eq!(
+        fs::symlink_metadata(staged.tree.join("sub"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    drop(staged);
+    assert!(
+        !stage_path.exists(),
+        "sealed stage directory left behind at {}",
+        stage_path.display()
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn one_device_flush_publishes_an_object_with_many_files() {
@@ -1239,4 +1469,196 @@ fn a_refused_store_keeps_its_stages_and_is_never_created() {
     assert!(stage.exists());
     drop(super::locked_existing(&store, || Ok(())).unwrap());
     assert!(!stage.exists());
+}
+
+#[test]
+fn root_symlinks_into_verified_dependencies_install_and_rehash_as_signed() {
+    let dep_name = &DEP[PREFIX.len()..];
+    let dep_bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &dep_bytes, &dep_bytes);
+    let root_nar = |target: &str| nar(&["(", "type", "symlink", "target", target, ")"]);
+
+    for (target, local_target) in [
+        (format!("{DEP}/file"), format!("{dep_name}/file")),
+        (DEP.to_owned(), dep_name.to_owned()),
+    ] {
+        let bytes = root_nar(&target);
+        let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+        let fetch = |key: &str| -> io::Result<&[u8]> {
+            if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                Ok(dep.fetch(key))
+            } else {
+                Ok(root.fetch(key))
+            }
+        };
+
+        // Relocating private store layout: relative to the store directory,
+        // and re-encoded byte-for-byte as signed on warm reuse.
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let installed = root.client.install(ROOT, &store, fetch).unwrap();
+        assert!(installed[0].path.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(
+            fs::read_link(&installed[0].path).unwrap(),
+            PathBuf::from(&local_target)
+        );
+        if target.ends_with("/file") {
+            assert_eq!(fs::read(&installed[0].path).unwrap(), b"data");
+        } else {
+            assert_eq!(fs::read(installed[0].path.join("file")).unwrap(), b"data");
+        }
+        assert_eq!(root.client.install(ROOT, &store, fetch).unwrap(), installed);
+        // Never interchangeable with the verbatim layout.
+        assert!(root.client.install_verbatim(ROOT, &store, fetch).is_err());
+        fs::set_permissions(&installed[1].path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Verbatim store layout: keeps the signed /nix/store target.
+        let verbatim_store = temp.path().join("verbatim");
+        let verbatim = root
+            .client
+            .install_verbatim(ROOT, &verbatim_store, fetch)
+            .unwrap();
+        assert_eq!(
+            fs::read_link(&verbatim[0].path).unwrap(),
+            PathBuf::from(&target)
+        );
+        assert_eq!(
+            root.client
+                .install_verbatim(ROOT, &verbatim_store, fetch)
+                .unwrap(),
+            verbatim
+        );
+        assert!(root.client.install(ROOT, &verbatim_store, fetch).is_err());
+        fs::set_permissions(&verbatim[1].path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Refuse unreferenced dependencies, self links, external targets,
+    // relative root links and noncanonical suffixes in both layouts.
+    for (target, reference) in [
+        (format!("{DEP}/file"), ""),
+        (DEP.to_owned(), ""),
+        (ROOT.to_owned(), ROOT),
+        ("/etc/passwd".to_owned(), DEP),
+        ("file".to_owned(), DEP),
+        (format!("{dep_name}/file"), DEP),
+        (format!("../{dep_name}/file"), DEP),
+        (format!("./{dep_name}/file"), DEP),
+        (format!("{DEP}/"), DEP),
+        (format!("{DEP}/."), DEP),
+        (format!("{DEP}/file/."), DEP),
+        (format!("{DEP}//file"), DEP),
+        (format!("{DEP}/../{dep_name}/file"), DEP),
+    ] {
+        let bytes = root_nar(&target);
+        let root = Cache::signed(ROOT, reference, &bytes, &bytes);
+        let fetch = |key: &str| -> io::Result<&[u8]> {
+            if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                Ok(dep.fetch(key))
+            } else {
+                Ok(root.fetch(key))
+            }
+        };
+        for verbatim in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = temp.path().join("store");
+            let result = if verbatim {
+                root.client.install_verbatim(ROOT, &store, fetch)
+            } else {
+                root.client.install(ROOT, &store, fetch)
+            };
+            assert!(result.is_err(), "verbatim={verbatim} target={target}");
+            assert!(!store.join(NAME).exists());
+            if let Ok(entries) = fs::read_dir(&store) {
+                for entry in entries {
+                    let path = entry.unwrap().path();
+                    if path.symlink_metadata().unwrap().is_dir() {
+                        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                    }
+                }
+            }
+        }
+    }
+
+    // Reference-free source NARs never accept a symlink root.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("sources");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let link_nar = root_nar(DEP);
+    let digest: [u8; 32] = Sha256::digest(&link_nar).into();
+    let fixed = crate::identity::FixedOutput::from_hash("link", FixedHash::Nar(digest)).unwrap();
+    assert!(install_source(&store, &fixed.path, &link_nar).is_err());
+}
+
+#[test]
+fn links_through_symlink_root_dependencies_install_and_rehash_as_signed() {
+    const MID: &str = "/nix/store/22222222222222222222222222222222-mid";
+    let dep_bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &dep_bytes, &dep_bytes);
+    let root_nar = |target: &str| nar(&["(", "type", "symlink", "target", target, ")"]);
+    let mid_whole = root_nar(DEP);
+    let mid_file = root_nar(&format!("{DEP}/file"));
+
+    for (mid_bytes, root_bytes, is_file) in [
+        // Whole-object root link to a whole-object symlink-root dependency.
+        (mid_whole.clone(), root_nar(MID), false),
+        // Subpath root link to a suffix beneath a whole-object symlink-root dependency.
+        (mid_whole.clone(), root_nar(&format!("{MID}/file")), true),
+        // Whole-object root link to a file symlink-root dependency.
+        (mid_file.clone(), root_nar(MID), true),
+        // Interior link inside a directory root pointing into a symlink-root dependency.
+        (
+            mid_whole.clone(),
+            tree("file", &format!("{MID}/file")),
+            true,
+        ),
+    ] {
+        let mid = Cache::signed(MID, DEP, &mid_bytes, &mid_bytes);
+        let root = Cache::signed(ROOT, MID, &root_bytes, &root_bytes);
+        let fetch = |key: &str| -> io::Result<&[u8]> {
+            if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                Ok(dep.fetch(key))
+            } else if key.starts_with('2') || mid.info.contains(&format!("URL: {key}\n")) {
+                Ok(mid.fetch(key))
+            } else {
+                Ok(root.fetch(key))
+            }
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let installed = root.client.install(ROOT, &store, fetch).unwrap();
+        if root_bytes == tree("file", &format!("{MID}/file")) {
+            assert_eq!(fs::read(installed[0].path.join("link")).unwrap(), b"data");
+        } else if is_file {
+            assert_eq!(fs::read(&installed[0].path).unwrap(), b"data");
+        } else {
+            assert_eq!(fs::read(installed[0].path.join("file")).unwrap(), b"data");
+        }
+        // Warm reuse re-encodes through check_dependency and matches the signed NAR.
+        assert_eq!(root.client.install(ROOT, &store, fetch).unwrap(), installed);
+        for entry in &installed {
+            if entry.path.symlink_metadata().unwrap().is_dir() {
+                let _ = fs::set_permissions(&entry.path, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    // Traversing a suffix beneath a file symlink-root dependency fails closed.
+    let mid = Cache::signed(MID, DEP, &mid_file, &mid_file);
+    let bad_root = root_nar(&format!("{MID}/extra"));
+    let root = Cache::signed(ROOT, MID, &bad_root, &bad_root);
+    let fetch = |key: &str| -> io::Result<&[u8]> {
+        if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+            Ok(dep.fetch(key))
+        } else if key.starts_with('2') || mid.info.contains(&format!("URL: {key}\n")) {
+            Ok(mid.fetch(key))
+        } else {
+            Ok(root.fetch(key))
+        }
+    };
+    let temp = tempfile::tempdir().unwrap();
+    assert!(
+        root.client
+            .install(ROOT, &temp.path().join("store"), fetch)
+            .is_err()
+    );
 }

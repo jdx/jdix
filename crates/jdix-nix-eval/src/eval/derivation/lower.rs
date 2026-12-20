@@ -365,8 +365,7 @@ impl<'a> Eval<'a> {
         }
         let encoded;
         let variables = if structured {
-            encoded =
-                serde_json::to_string(&json).map_err(|_| Error::Unsupported("derivation JSON"))?;
+            encoded = crate::eval::json::encode_object(&json);
             BTreeMap::from([("__json", encoded.as_str())])
         } else {
             // Nix evaluates shadowed fields for their dependencies before

@@ -83,6 +83,7 @@ pub struct BuildGraph {
     pool: Pool,
     leaves: BTreeMap<Input, String>,
     sandbox_paths: BTreeMap<String, String>,
+    pinned_outputs: BTreeMap<String, String>,
     nodes: Vec<Node>,
 }
 
@@ -517,8 +518,20 @@ impl BuildGraph {
             pool,
             leaves: leaves.clone(),
             sandbox_paths: inputs.sandbox_paths.clone(),
+            pinned_outputs: BTreeMap::new(),
             nodes,
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_pinned_outputs(
+        mut self,
+        pinned_outputs: BTreeMap<String, String>,
+    ) -> Result<Self, BuildError> {
+        crate::closure::validate_imported_outputs(&pinned_outputs)?;
+        self.pool.check_pinned(&pinned_outputs)?;
+        self.pinned_outputs = pinned_outputs;
+        Ok(self)
     }
 
     /// Each local .drv key appears once, with the requested root last.
@@ -783,6 +796,18 @@ impl BuildGraph {
                     (outputs, None)
                 }
             };
+            for output in outputs.values() {
+                for object in std::iter::once(&output.object).chain(&output.runtime_closure) {
+                    if let Some(expected) = self.pinned_outputs.get(&object.store_path)
+                        && &object.nar_hash != expected
+                    {
+                        return Err(Invalid(format!(
+                            "realized object {} has NAR hash {}, expected {expected} from evaluation",
+                            object.store_path, object.nar_hash
+                        )));
+                    }
+                }
+            }
             if index + 1 < self.nodes.len() {
                 for (name, output) in &outputs {
                     pool.insert(output.object.clone())?;

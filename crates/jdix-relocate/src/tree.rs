@@ -4,6 +4,7 @@ use crate::{
     unsupported,
 };
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -60,6 +61,7 @@ const VERIFY_BATCH: usize = 32;
 #[derive(Default)]
 pub struct CopyState {
     pub report: Report,
+    pub(crate) roots: BTreeMap<String, PathBuf>,
     pub(crate) existing: Option<Existing>,
     /// Comparisons with an existing tree, run while the walk goes on.
     pub(crate) checks: Option<Checks>,
@@ -927,7 +929,7 @@ pub fn copy(
         #[cfg(not(test))]
         let off = false;
         if !off {
-            state.unchanged = clone::scan(input, paths);
+            state.unchanged = clone::scan(input, paths, source, &state.roots);
         }
     }
     let node = copy_node(input, output, paths, source, state, 0);
@@ -988,7 +990,7 @@ fn copy_node(
         })
         .map(Copied::Ready)
     } else if meta.is_symlink() {
-        check_linked_python_cache(input, depth, paths)
+        check_linked_python_cache(input, depth, paths, source, &state.roots)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         let old = fs::read_link(input)?;
         let target = paths
@@ -1049,19 +1051,32 @@ fn copy_node(
     }
 }
 
+const MAX_PYTHON_CACHE_LINKS: usize = 16;
+
 // CPython reaches a cache through a link at its name or a linked
 // `__pycache__` directory, but the linked files are relocated under their
 // own names and keep their recorded hashes, and copied sources get new
-// mtimes. Refuse a linked `__pycache__`, and a link at the name of a cache
-// whose source relocation changes. Renaming the store directory keeps every
-// name, and a cache it changes records its source's new hash, so a link
-// there reaches a consistent cache.
-fn check_linked_python_cache(link: &Path, depth: usize, paths: &Paths) -> io::Result<()> {
+// mtimes. In prefix mode, accept a linked `__pycache__` only when it links
+// into another verified closure object `D` (`E/<dir>/__pycache__` ->
+// `D/<dir'>/__pycache__`) and every `*.pyc` in `D/<dir'>/__pycache__` has a
+// sibling `E/<dir>/<stem>.py` that is either absent or resolves through
+// accepted links to `D/<dir'>/<stem>.py`; refuse any other linked
+// `__pycache__`, and a link at the name of a cache whose source relocation
+// changes. Renaming the store directory keeps every name, and a cache it
+// changes records its source's new hash, so a link there reaches a
+// consistent cache.
+fn check_linked_python_cache(
+    link: &Path,
+    depth: usize,
+    paths: &Paths,
+    source: &str,
+    roots: &BTreeMap<String, PathBuf>,
+) -> io::Result<()> {
     if paths.renames_store() {
         return Ok(());
     }
     if depth >= 1 && link.file_name() == Some("__pycache__".as_ref()) {
-        return Err(unsupported("linked __pycache__ directory"));
+        return check_linked_pycache_dir(link, depth, paths, source, roots);
     }
     if let Some(source) = python_source(link, depth)?
         && paths.rewrite(&mut read_file(&source, input_limit())?)?
@@ -1071,6 +1086,142 @@ fn check_linked_python_cache(link: &Path, depth: usize, paths: &Paths) -> io::Re
         ));
     }
     Ok(())
+}
+
+fn check_linked_pycache_dir(
+    link: &Path,
+    depth: usize,
+    paths: &Paths,
+    current_source: &str,
+    roots: &BTreeMap<String, PathBuf>,
+) -> io::Result<()> {
+    let refused = || unsupported("linked __pycache__ directory");
+    let e_root = link.ancestors().nth(depth).ok_or_else(refused)?;
+    let at = link.strip_prefix(e_root).map_err(|_| refused())?;
+    let e_dir = at.parent().ok_or_else(refused)?;
+
+    let mut cur_source = current_source;
+    let mut cur_at = at.to_owned();
+    let mut target_cache = None;
+    for _ in 0..MAX_PYTHON_CACHE_LINKS {
+        let cur_root = roots.get(cur_source).ok_or_else(refused)?;
+        let raw = fs::read_link(cur_root.join(&cur_at))?;
+        let Some(next) = paths.resolve_link(cur_source, &cur_at, &raw) else {
+            return Err(refused());
+        };
+        if next.source == current_source || next.path.file_name() != Some("__pycache__".as_ref()) {
+            return Err(refused());
+        }
+        let next_root = roots.get(next.source).ok_or_else(refused)?;
+        let meta = match unlinked_metadata(next_root, &next.path) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Err(refused()),
+            Err(e) if e.kind() == ErrorKind::Unsupported => return Err(refused()),
+            Err(e) => return Err(e),
+        };
+        if meta.is_dir() {
+            target_cache = Some((next.source, next_root.as_path(), next.path));
+            break;
+        }
+        if !meta.is_symlink() {
+            return Err(refused());
+        }
+        cur_source = next.source;
+        cur_at = next.path;
+    }
+    let Some((dep_source, dep_root, dep_cache_rel)) = target_cache else {
+        return Err(refused());
+    };
+    let dep_dir = dep_cache_rel.parent().ok_or_else(refused)?;
+
+    let check = LinkedPycache {
+        paths,
+        roots,
+        current_source,
+        e_root,
+        dep_source,
+        dep_root,
+    };
+    let mut checked_stems = BTreeSet::new();
+    for name in directory_names(&dep_root.join(&dep_cache_rel), None)? {
+        let Some(stem) = python_cache_stem(name.as_bytes()) else {
+            continue;
+        };
+        if !checked_stems.insert(stem.to_vec()) {
+            continue;
+        }
+        let py_name = OsStr::from_bytes(&[stem, b".py"].concat()).to_owned();
+        let e_py_rel = e_dir.join(&py_name);
+        let dep_py_rel = dep_dir.join(&py_name);
+        if !check.sibling_resolves(&e_py_rel, &dep_py_rel)? {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
+struct LinkedPycache<'a> {
+    paths: &'a Paths,
+    roots: &'a BTreeMap<String, PathBuf>,
+    current_source: &'a str,
+    e_root: &'a Path,
+    dep_source: &'a str,
+    dep_root: &'a Path,
+}
+
+impl LinkedPycache<'_> {
+    fn sibling_resolves(&self, e_py_rel: &Path, dep_py_rel: &Path) -> io::Result<bool> {
+        let meta = match unlinked_metadata(self.e_root, e_py_rel) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::Unsupported => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !meta.is_symlink() {
+            return Ok(false);
+        }
+        let mut cur_source = self.current_source;
+        let mut cur_rel = e_py_rel.to_owned();
+        for _ in 0..MAX_PYTHON_CACHE_LINKS {
+            let Some(cur_root) = self.roots.get(cur_source) else {
+                return Ok(false);
+            };
+            let raw = fs::read_link(cur_root.join(&cur_rel))?;
+            let Some(next) = self.paths.resolve_link(cur_source, &cur_rel, &raw) else {
+                return Ok(false);
+            };
+            if next.directory_only || next.path.as_os_str().is_empty() {
+                return Ok(false);
+            };
+            let Some(next_root) = self.roots.get(next.source) else {
+                return Ok(false);
+            };
+            let next_meta = match unlinked_metadata(next_root, &next.path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::Unsupported => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            if next.source == self.dep_source && next.path == dep_py_rel {
+                return Ok(true);
+            }
+            match next_meta {
+                Some(meta) if meta.is_symlink() => {
+                    cur_source = next.source;
+                    cur_rel = next.path;
+                }
+                Some(meta) if meta.is_file() && next.source == self.dep_source => {
+                    let d_source = match python_file(self.dep_root, dep_py_rel) {
+                        Ok(found) => found,
+                        Err(e) if e.kind() == ErrorKind::Unsupported => return Ok(false),
+                        Err(e) => return Err(e),
+                    };
+                    return Ok(d_source.as_deref() == Some(&self.dep_root.join(&next.path)));
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
 }
 
 // The source whose hash a checked cache records. Renaming the store
@@ -1095,24 +1246,26 @@ fn cache_source(pyc: &Path, depth: usize, paths: &Paths) -> io::Result<Option<Pa
 // where the stem may contain dots and any other bytes, and the tag does not.
 fn python_source(pyc: &Path, depth: usize) -> io::Result<Option<PathBuf>> {
     let cache = pyc.parent().unwrap();
-    let name = pyc.file_name().unwrap().as_bytes();
-    let Some(name) = name
-        .strip_suffix(b".pyc")
-        .filter(|_| depth >= 2 && cache.file_name() == Some("__pycache__".as_ref()))
-    else {
+    if depth < 2 || cache.file_name() != Some("__pycache__".as_ref()) {
         return Ok(None);
-    };
-    let name = match split_last_dot(name) {
-        Some((name, opt)) if opt.starts_with(b"opt-") => name,
-        _ => name,
-    };
-    let Some((stem, _)) = split_last_dot(name).filter(|(stem, _)| !stem.is_empty()) else {
+    }
+    let Some(stem) = python_cache_stem(pyc.file_name().unwrap().as_bytes()) else {
         return Ok(None);
     };
     let root = pyc.ancestors().nth(depth).unwrap();
     let dir = cache.parent().unwrap().strip_prefix(root).unwrap();
     let source = OsStr::from_bytes(&[stem, b".py"].concat()).to_owned();
     python_file(root, &dir.join(source))
+}
+
+fn python_cache_stem(name: &[u8]) -> Option<&[u8]> {
+    let name = name.strip_suffix(b".pyc")?;
+    let name = match split_last_dot(name) {
+        Some((name, opt)) if opt.starts_with(b"opt-") => name,
+        _ => name,
+    };
+    let (stem, _) = split_last_dot(name)?;
+    (!stem.is_empty()).then_some(stem)
 }
 
 fn split_last_dot(name: &[u8]) -> Option<(&[u8], &[u8])> {

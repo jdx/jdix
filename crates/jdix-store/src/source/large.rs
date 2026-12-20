@@ -98,6 +98,13 @@ impl<'a> LargeSource<'a> {
         self.0.nar_hash()
     }
 
+    /// Canonical SHA-256 of the complete NAR in Nix's `sha256:<base32>` store format.
+    pub fn nix_nar_hash(&self) -> String {
+        let mut hash = String::from("sha256:");
+        crate::identity::append_nix32(&mut hash, &self.0.digest);
+        hash
+    }
+
     /// Logical path of the complete archive with Nix's default fetchTree name.
     /// This computes an identity without writing to the host store.
     pub fn source_path(&self) -> Result<String, crate::Error> {

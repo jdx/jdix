@@ -1,8 +1,10 @@
 //! Directory and option types for planning and replaying closures.
 use crate::{
-    BuildError, FixedOutputNars, LockedFetches, PublicGoProxy, Request, ShallowGitSources,
+    BuildError, FetchedSources, FixedOutputNars, LocalFlake, LockedFetches, PublicGoProxy, Request,
+    ShallowGitSources,
 };
 use jdix_nix_eval::verified::FlakeClosure;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
@@ -96,10 +98,11 @@ where
     }
 }
 
-/// Optional evaluation-fetched trees, Go module approvals, and shallow Git
-/// sources for planning or replaying a [crate::LocalFlake] closure.
+/// Optional locked flake inputs, evaluation-fetched trees, Go module approvals,
+/// and shallow Git sources for planning or replaying a [crate::LocalFlake] closure.
 #[derive(Clone, Copy, Default)]
 pub struct PlanOptions<'a> {
+    pub(crate) inputs: Option<&'a FetchedSources>,
     pub(crate) fetches: Option<&'a (dyn PlanFetches + 'a)>,
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
     pub(crate) shallow_git: Option<&'a ShallowGitSources<'a>>,
@@ -109,10 +112,20 @@ impl<'a> PlanOptions<'a> {
     /// Default options with no extra fetched trees, Go proxy approvals, or shallow Git trees.
     pub const fn new() -> Self {
         Self {
+            inputs: None,
             fetches: None,
             public_go_proxy: None,
             shallow_git: None,
         }
+    }
+
+    /// Supply the verified locked flake inputs evaluated for the closure.
+    ///
+    /// Supply the same inputs when restoring or replaying a recorded receipt.
+    #[must_use]
+    pub const fn with_inputs(mut self, inputs: &'a FetchedSources) -> Self {
+        self.inputs = Some(inputs);
+        self
     }
 
     /// Supply the verified trees fetched while evaluating the closure.
@@ -151,11 +164,25 @@ impl<'a> PlanOptions<'a> {
 
     pub(crate) fn plan_sources(
         &self,
+        root: &LocalFlake,
         closure: &FlakeClosure,
-    ) -> Result<BTreeMap<String, &'a [u8]>, BuildError> {
-        match self.fetches {
-            Some(fetches) => fetches.plan_sources(closure),
-            None => Ok(BTreeMap::new()),
+    ) -> Result<BTreeMap<String, Cow<'a, [u8]>>, BuildError> {
+        let mut sources = match self.inputs {
+            Some(inputs) => {
+                if root.lock() != inputs.lock() {
+                    return Err(BuildError::Invalid(
+                        "local flake lock does not match fetched inputs".into(),
+                    ));
+                }
+                inputs.plan_sources(closure)?
+            }
+            None => BTreeMap::new(),
+        };
+        if let Some(fetches) = self.fetches {
+            for (path, nar) in fetches.plan_sources(closure)? {
+                sources.entry(path).or_insert(Cow::Borrowed(nar));
+            }
         }
+        Ok(sources)
     }
 }

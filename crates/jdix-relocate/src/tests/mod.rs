@@ -294,15 +294,30 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
     let objects = jq();
     let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
     for link in [
-        "/etc/passwd",
+        "/var/empty",
+        "/usr/bin/env",
+        "/home/user/secret",
+        "/dev/sda",
+        "/dev/null/",
+        "/etcetera/config",
+        "/runner/socket",
+        "/etc/../var/empty",
         "../../outside",
         "dir/../outside",
         "/nix/store/missing",
     ] {
-        assert!(paths.link(Path::new(link), 2).is_err());
+        assert!(paths.link(Path::new(link), 2).is_err(), "{link}");
     }
-    // A relative link that climbs out of the store says so.
-    for (link, depth) in [("../../../../../etc/environment", 3), ("../../..", 2)] {
+    assert!(paths.link(Path::new("/dev/null"), 0).is_err());
+    assert!(paths.link(Path::new("/etc/environment"), 0).is_err());
+    // Disallowed relative links that climb out of the store still say so.
+    for (link, depth) in [
+        ("../../../../../var/empty", 3),
+        ("../../../../../etc/../var/empty", 3),
+        ("../../../../../dev/sda", 3),
+        ("../../..", 2),
+        ("../../../..", 2),
+    ] {
         let error = paths.link(Path::new(link), depth).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{link}");
         assert!(
@@ -310,6 +325,27 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
                 .to_string()
                 .contains(&format!("symlink to {link} leaves the Nix store")),
             "{link}: {error}"
+        );
+    }
+    // Allowlisted external targets (/etc, /run, /dev/null), whether absolute
+    // or climbing out of /nix/store/<object>/..., become absolute links.
+    for (link, depth, expected) in [
+        ("../../../../../etc/environment", 3, "/etc/environment"),
+        ("./../../../../../etc/./environment", 3, "/etc/environment"),
+        (
+            "../../../../../run/systemd/notify",
+            3,
+            "/run/systemd/notify",
+        ),
+        ("../../../../../dev/null", 3, "/dev/null"),
+        ("/etc/environment", 3, "/etc/environment"),
+        ("/run/opengl-driver", 2, "/run/opengl-driver"),
+        ("/dev/null", 2, "/dev/null"),
+    ] {
+        assert_eq!(
+            paths.link(Path::new(link), depth).unwrap(),
+            Path::new(expected),
+            "{link}"
         );
     }
     let path = &objects[0].store_path;
@@ -335,6 +371,122 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
             .kind(),
         ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn non_utf8_data_without_nuls_relocates_only_when_references_have_ascii_boundaries() {
+    let objects = &jq()[..2];
+    let dep = &objects[0].store_path;
+    let out = &objects[1].store_path;
+
+    // A synthetic non-UTF-8 derivation fixture: invalid UTF-8 away from store
+    // references, no NUL bytes, and ASCII quotes/slashes around every path.
+    let mut fixture = Vec::new();
+    fixture.extend_from_slice(b"Derive([(\"out\",\"");
+    fixture.extend_from_slice(out.as_bytes());
+    fixture.extend_from_slice(b"\",\"\",\"\")],[],[],\"x86_64-linux\",\"");
+    fixture.extend_from_slice(dep.as_bytes());
+    fixture.extend_from_slice(b"/bin/sh\",[\"-c\",\"echo \xff\xfe\"],[(\"out\",\"");
+    fixture.extend_from_slice(out.as_bytes());
+    fixture.extend_from_slice(b"\")])\n");
+
+    let source = private();
+    fs::create_dir(input(source.path(), &objects[0])).unwrap();
+    let root = input(source.path(), &objects[1]);
+    fs::create_dir_all(root.join("tests/fixtures")).unwrap();
+    fs::write(root.join("tests/fixtures/non-utf8-1.drv"), &fixture).unwrap();
+
+    let prefix = private();
+    let report = relocate(source.path(), prefix.path(), prefix.path(), objects).unwrap();
+    assert_eq!(report.text_files_changed, 1);
+    report.verify_at(prefix.path()).unwrap();
+    assert_eq!(
+        crate::verify_relocated(source.path(), prefix.path(), objects).unwrap(),
+        report
+    );
+    let rewritten = fs::read(report.objects[1].path.join("tests/fixtures/non-utf8-1.drv")).unwrap();
+    assert_eq!(rewritten.len(), fixture.len());
+    assert!(
+        rewritten
+            .windows(b"echo \xff\xfe".len())
+            .any(|w| w == b"echo \xff\xfe")
+    );
+    assert!(!rewritten.windows(dep.len()).any(|w| w == dep.as_bytes()));
+
+    // Works with a non-ASCII UTF-8 prefix as well, while still refusing NULs,
+    // binary magics, and non-ASCII bytes directly abutting a store reference.
+    let unicode = Paths::new(Path::new("/home/é/.p"), objects).unwrap();
+    let mut copy = fixture.clone();
+    assert!(!binary::rewrite(&mut copy, &unicode, &mut Report::default()).unwrap());
+    assert_eq!(copy.len(), fixture.len());
+
+    let paths = Paths::new(Path::new("/home/user/.p"), objects).unwrap();
+    for bad in [
+        [b"\xff".as_slice(), dep.as_bytes()].concat(),
+        [dep.as_bytes(), b"\xff".as_slice()].concat(),
+        [b"\xff\0\n".as_slice(), dep.as_bytes()].concat(),
+        [b"\xca\xfe\xba\xbe ".as_slice(), dep.as_bytes()].concat(),
+    ] {
+        let mut data = bad;
+        let err = binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+    }
+}
+
+#[test]
+fn climbing_and_allowlisted_external_symlinks_relocate_as_absolute_links() {
+    let objects = &jq()[..1];
+    let source = private();
+    let root = input(source.path(), &objects[0]);
+    fs::create_dir_all(root.join("lib/environment.d")).unwrap();
+    fs::create_dir_all(root.join("lib/systemd/system")).unwrap();
+    symlink(
+        "../../../../../etc/environment",
+        root.join("lib/environment.d/99-environment.conf"),
+    )
+    .unwrap();
+    symlink("/dev/null", root.join("lib/systemd/system/masked.service")).unwrap();
+    symlink("../../../../../run/systemd", root.join("lib/systemd/run")).unwrap();
+
+    let deep = private();
+    let prefix = deep.path().join("a/b/c");
+    std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
+        .create(&prefix)
+        .unwrap();
+
+    let report = relocate(source.path(), &prefix, &prefix, objects).unwrap();
+    assert_eq!(report.links_changed, 2);
+    report.verify_at(&prefix).unwrap();
+    assert_eq!(
+        crate::verify_relocated(source.path(), &prefix, objects).unwrap(),
+        report
+    );
+    let dest = &report.objects[0].path;
+    assert_eq!(
+        fs::read_link(dest.join("lib/environment.d/99-environment.conf")).unwrap(),
+        Path::new("/etc/environment")
+    );
+    assert_eq!(
+        fs::read_link(dest.join("lib/systemd/system/masked.service")).unwrap(),
+        Path::new("/dev/null")
+    );
+    assert_eq!(
+        fs::read_link(dest.join("lib/systemd/run")).unwrap(),
+        Path::new("/run/systemd")
+    );
+
+    // Disallowed climbing links still name the offending link path on failure.
+    symlink(
+        "../../../../../var/lib/secret",
+        root.join("lib/environment.d/bad.conf"),
+    )
+    .unwrap();
+    let out = private();
+    let err = relocate(source.path(), out.path(), out.path(), objects).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+    let msg = err.to_string();
+    assert!(msg.contains("bad.conf"), "{msg}");
+    assert!(msg.contains("leaves the Nix store"), "{msg}");
 }
 
 #[test]

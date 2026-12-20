@@ -47,11 +47,11 @@ where
     let client = Client::default();
     let directories = (store, builds);
     let start = Instant::now();
-    let mut imports = DerivationImports::realize(
+    let mut imports = DerivationImports::realize_with_requests(
         &client,
         directories,
         |key| mirror.borrow_mut().cache(key),
-        |url| mirror.borrow_mut().get("upstream", url, url),
+        |request| mirror.borrow_mut().upstream(request),
     )
     .with_fetches(fetches);
     let resolved =
