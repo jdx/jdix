@@ -95,6 +95,37 @@ fn boolean(name: &str, value: &str) -> Result<bool> {
     }
 }
 
+/// Parse a Nix byte-size setting (`min-free`, `max-free`), supporting plain
+/// integers, binary unit suffixes (`K`/`M`/`G`/`T` and `KiB`/`MiB`/`GiB`/`TiB`),
+/// and `-1` (unlimited, `u64::MAX`) when `allow_unlimited` is true.
+fn parse_nix_bytes(name: &str, value: &str, allow_unlimited: bool) -> Result<u64> {
+    let trimmed = value.trim();
+    if allow_unlimited && trimmed == "-1" {
+        return Ok(u64::MAX);
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (digits, suffix) = trimmed.split_at(split);
+    let base: u64 = digits
+        .parse()
+        .map_err(|_| Error::msg(format!("invalid value '{value}' for setting '{name}'")))?;
+    let multiplier: u64 = match suffix.to_ascii_lowercase().as_str() {
+        "" => 1,
+        "k" | "kib" => 1 << 10,
+        "m" | "mib" => 1 << 20,
+        "g" | "gib" => 1 << 30,
+        "t" | "tib" => 1 << 40,
+        _ => {
+            return Err(Error::msg(format!(
+                "invalid value '{value}' for setting '{name}'"
+            )));
+        }
+    };
+    base.checked_mul(multiplier)
+        .ok_or_else(|| Error::msg(format!("invalid value '{value}' for setting '{name}'")))
+}
+
 impl Config {
     pub fn load(globals: &Globals) -> Result<Self> {
         let mut config = Self::default();
@@ -103,6 +134,23 @@ impl Config {
         }
         if let Some(text) = std::env::var_os("NIX_CONFIG") {
             config.read_text(&text.to_string_lossy(), Path::new("."), 0)?;
+        }
+        if let Ok(gc) = super::settings::load_global_gc_overrides() {
+            if let Some(v) = gc.auto_gc {
+                config.auto_gc = v;
+            }
+            if let Some(v) = gc.gc_grace_days {
+                config.gc_grace_days = v;
+            }
+            if let Some(v) = gc.gc_interval_hours {
+                config.gc_interval_hours = v;
+            }
+            if let Some(v) = gc.min_free {
+                config.min_free = v;
+            }
+            if let Some(v) = gc.max_free {
+                config.max_free = v;
+            }
         }
         for (name, value) in &globals.options {
             config.set(name, value)?;
@@ -119,15 +167,6 @@ impl Config {
         }
         if let Some(system) = &globals.system {
             config.system = Some(system.clone());
-        }
-        if let Some(val) = std::env::var_os("JDIX_AUTO_GC") {
-            let s = val.to_string_lossy();
-            let trimmed = s.trim();
-            if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
-                config.auto_gc = false;
-            } else if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
-                config.auto_gc = true;
-            }
         }
         if globals.verbosity >= 1 {
             for name in &config.ignored {
@@ -218,16 +257,8 @@ impl Config {
                     Error::msg(format!("invalid value '{value}' for setting '{name}'"))
                 })?)
             }
-            "min-free" => {
-                self.min_free = value.parse().map_err(|_| {
-                    Error::msg(format!("invalid value '{value}' for setting '{name}'"))
-                })?
-            }
-            "max-free" => {
-                self.max_free = value.parse().map_err(|_| {
-                    Error::msg(format!("invalid value '{value}' for setting '{name}'"))
-                })?
-            }
+            "min-free" => self.min_free = parse_nix_bytes(name, value, false)?,
+            "max-free" => self.max_free = parse_nix_bytes(name, value, true)?,
             "experimental-features" => {}
             _ => {
                 self.ignored.insert(name.to_owned());
@@ -546,7 +577,20 @@ mod tests {
         assert_eq!(c.max_free, 4_294_967_296);
         assert!(!c.ignored.contains("min-free"));
         assert!(!c.ignored.contains("max-free"));
+
+        c.set("min-free", "512M").unwrap();
+        assert_eq!(c.min_free, 512 << 20);
+        c.set("min-free", "2G").unwrap();
+        assert_eq!(c.min_free, 2 << 30);
+        c.set("min-free", "1024KiB").unwrap();
+        assert_eq!(c.min_free, 1024 << 10);
+        c.set("max-free", "1T").unwrap();
+        assert_eq!(c.max_free, 1 << 40);
+        c.set("max-free", "-1").unwrap();
+        assert_eq!(c.max_free, u64::MAX);
+
+        assert!(c.set("min-free", "-1").is_err());
         assert!(c.set("min-free", "lots").is_err());
-        assert!(c.set("max-free", "-1").is_err());
+        assert!(c.set("max-free", "5Z").is_err());
     }
 }

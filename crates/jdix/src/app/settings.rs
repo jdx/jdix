@@ -645,6 +645,54 @@ pub fn read_project_caches(path: &Path) -> Result<(Vec<String>, Vec<String>)> {
     Ok((subs, keys))
 }
 
+/// Explicitly configured global automatic-GC overrides from XDG
+/// `jdix/config.toml` and `JDIX_*` environment variables, used by the `nix`
+/// shim so opt-outs and thresholds apply consistently across both CLIs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalGcOverrides {
+    pub auto_gc: Option<bool>,
+    pub gc_grace_days: Option<u64>,
+    pub gc_interval_hours: Option<u64>,
+    pub min_free: Option<u64>,
+    pub max_free: Option<u64>,
+}
+
+pub fn load_global_gc_overrides() -> Result<GlobalGcOverrides> {
+    let env_layer = process_env_layer();
+    let xdg_files = xdg_config_files(|name| std::env::var(name).ok());
+    load_global_gc_overrides_with(&env_layer, &xdg_files)
+}
+
+pub(crate) fn load_global_gc_overrides_with(
+    env_layer: &EnvLayer,
+    xdg_files: &[(PathBuf, FileScope)],
+) -> Result<GlobalGcOverrides> {
+    let xdg_layers: Vec<FileLayer> = xdg_files
+        .iter()
+        .rev()
+        .map(|(path, scope)| FileLayer::at(path.clone(), *scope))
+        .collect();
+    let mut layers = Layers::new().then(env_layer);
+    for layer in &xdg_layers {
+        layers = layers.then(layer);
+    }
+    let resolved =
+        resolve(Settings::SETTINGS_REGISTRY, layers).map_err(|err| Error::msg(err.to_string()))?;
+    let settings = Settings::read(&resolved).map_err(|err| Error::msg(err.to_string()))?;
+    let is_explicit = |key: &str| {
+        resolved
+            .origin_key(key)
+            .is_some_and(|origin| origin.kind != SourceKind::DEFAULTS)
+    };
+    Ok(GlobalGcOverrides {
+        auto_gc: is_explicit("auto-gc").then_some(settings.auto_gc),
+        gc_grace_days: is_explicit("gc-grace-days").then_some(settings.gc_grace_days),
+        gc_interval_hours: is_explicit("gc-interval-hours").then_some(settings.gc_interval_hours),
+        min_free: is_explicit("min-free").then_some(settings.min_free),
+        max_free: is_explicit("max-free").then_some(settings.max_free),
+    })
+}
+
 /// Record granted project caches onto `resolved` so `jdix config` / `explain`
 /// reflect the exact active substituters and trusted public keys.
 pub fn record_granted_caches(

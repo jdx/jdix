@@ -239,10 +239,23 @@ pub fn logical_for(root: &Path, text: &str) -> Option<String> {
 /// Update the last-used timestamp on a prefix's marker so routine automatic GC
 /// keeps recently reused unrooted prefixes warm. Errors are ignored so a
 /// read-only or missing marker never disrupts reuse.
-pub(crate) fn touch_prefix(dir: &Path) {
+pub fn touch_prefix(dir: &Path) {
+    touch_prefix_at(dir, unix_now());
+}
+
+/// Update the last-used timestamp on each prefix's marker, e.g. when a
+/// long-running process holding those prefixes exits.
+pub fn touch_prefixes(dirs: &[PathBuf]) {
+    let now = unix_now();
+    for dir in dirs {
+        touch_prefix_at(dir, now);
+    }
+}
+
+fn touch_prefix_at(dir: &Path, now: u64) {
     let path = dir.join(MARKER);
     if let Ok(file) = File::options().write(true).open(&path) {
-        let _ = file.set_modified(SystemTime::now());
+        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(now));
     }
 }
 
@@ -470,6 +483,20 @@ fn available_bytes(root: &Path) -> Option<u64> {
     Some(stat.f_bavail.saturating_mul(block))
 }
 
+fn low_space_bytes_needed(
+    root: &Path,
+    policy: &AutoGcPolicy,
+    available_override: Option<u64>,
+) -> Option<u64> {
+    if policy.min_free == 0 {
+        return None;
+    }
+    available_override
+        .or_else(|| available_bytes(root))
+        .filter(|&avail| avail < policy.min_free)
+        .map(|avail| policy.max_free.max(policy.min_free).saturating_sub(avail))
+}
+
 /// Opportunistically reclaim unrooted, unlocked prefixes according to `policy`.
 ///
 /// The hot path checks only `<root>/gc.last` (and `statvfs` when `min_free > 0`).
@@ -486,18 +513,20 @@ fn auto_gc_at(
     now: u64,
     available_override: Option<u64>,
 ) -> Result<AutoGcReport> {
+    auto_gc_with(root, policy, now, || available_override)
+}
+
+fn auto_gc_with(
+    root: &Path,
+    policy: &AutoGcPolicy,
+    now: u64,
+    mut available_override: impl FnMut() -> Option<u64>,
+) -> Result<AutoGcReport> {
     if !policy.enabled {
         return Ok(AutoGcReport::default());
     }
-    let low_space_target = if policy.min_free > 0 {
-        available_override
-            .or_else(|| available_bytes(root))
-            .filter(|&avail| avail < policy.min_free)
-            .map(|avail| policy.max_free.max(policy.min_free).saturating_sub(avail))
-    } else {
-        None
-    };
-    if low_space_target.is_none()
+    let initial_low_space = low_space_bytes_needed(root, policy, available_override());
+    if initial_low_space.is_none()
         && let Some(last) = last_gc(root)
         && now.saturating_sub(last) < policy.interval_secs
     {
@@ -513,8 +542,9 @@ fn auto_gc_at(
         Err(err) => return Err(err.into()),
     };
 
-    // Re-check the throttle timestamp under the lock in case a concurrent
-    // process just completed a pass.
+    // Re-measure free space and re-check the throttle timestamp under the
+    // exclusive lock in case a concurrent process just freed space or ran GC.
+    let low_space_target = low_space_bytes_needed(root, policy, available_override());
     if low_space_target.is_none()
         && let Some(last) = last_gc(root)
         && now.saturating_sub(last) < policy.interval_secs
@@ -535,7 +565,12 @@ fn auto_gc_at(
         };
         match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
-            Err(rustix::io::Errno::WOULDBLOCK) => continue,
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                // Refresh last-used time while actively held so a long-running
+                // shell or command still gets a full grace window after exit.
+                touch_prefix_at(&dir, now);
+                continue;
+            }
             Err(err) => return Err(io::Error::from(err).into()),
         }
         let last_used = prefix_last_used(&dir);
@@ -846,5 +881,61 @@ mod tests {
         assert_eq!(prefix_last_used(&dir), old_time);
         touch_prefix(&dir);
         assert!(prefix_last_used(&dir) > old_time);
+    }
+
+    #[test]
+    fn locked_prefix_observed_during_auto_gc_refreshes_grace_window() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let policy = AutoGcPolicy {
+            enabled: true,
+            interval_secs: 3600,
+            grace_secs: 86_400,
+            min_free: 0,
+            max_free: 0,
+            max_deletions: 64,
+        };
+        let active = make_prefix(&root, "aa", "/nix/store/active", b"1234", now - 90_000);
+        let lock = File::open(&active).unwrap();
+        rustix::fs::flock(&lock, FlockOperation::LockShared).unwrap();
+
+        let report = auto_gc_at(&root, &policy, now, None).unwrap();
+        assert_eq!(report.deleted, 0);
+        assert_eq!(prefix_last_used(&active), now);
+        drop(lock);
+
+        // After the long-running process exits, the prefix still gets a full
+        // grace window from when it was last active.
+        let soon_after = auto_gc_at(&root, &policy, now + 4000, None).unwrap();
+        assert_eq!(soon_after.deleted, 0);
+        assert!(active.exists());
+
+        let after_grace = auto_gc_at(&root, &policy, now + 90_000, None).unwrap();
+        assert_eq!(after_grace.deleted, 1);
+        assert!(!active.exists());
+    }
+
+    #[test]
+    fn low_space_remeasures_under_lock_before_evicting() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let policy = AutoGcPolicy {
+            enabled: true,
+            interval_secs: 86_400,
+            grace_secs: 7 * 86_400,
+            min_free: 10_000,
+            max_free: 20_000,
+            max_deletions: 64,
+        };
+        let fresh = make_prefix(&root, "aa", "/nix/store/fresh", b"1234", now - 10);
+        record_last_gc(&root, now - 60);
+
+        // First sample (before lock) looks low; second sample (under lock)
+        // shows space was freed concurrently -> skip without deleting fresh.
+        let mut samples = [Some(5_000), Some(50_000)].into_iter();
+        let report = auto_gc_with(&root, &policy, now, || samples.next().flatten()).unwrap();
+        assert_eq!(report.deleted, 0);
+        assert!(!report.triggered_by_low_space);
+        assert!(fresh.exists());
     }
 }
