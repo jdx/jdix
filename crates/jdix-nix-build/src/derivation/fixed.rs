@@ -1646,9 +1646,14 @@ fn zig_mirrors(
     })())
 }
 
-/// The reviewed `fetchers/fetch-from-pypi.sh` of nix-community/poetry2nix,
-/// by its store base name, which fixes its contents.
-const PYPI_FETCH_SCRIPTS: &[&str] = &["6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh"];
+/// Reviewed `fetchers/fetch-from-pypi.sh` revisions of poetry2nix,
+/// by their store base names, which fix their contents:
+/// - `6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh`: nix-community/poetry2nix (`7f304a86`)
+/// - `cpvmgsf60c4x7wy7zqyh590pihg47ndd-fetch-from-pypi.sh`: sdaqo/poetry2nix (`b5f2cc99`, `${NIX_CURL_FLAGS:-}`)
+const PYPI_FETCH_SCRIPTS: &[&str] = &[
+    "6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh",
+    "cpvmgsf60c4x7wy7zqyh590pihg47ndd-fetch-from-pypi.sh",
+];
 
 /// Recognize poetry2nix's PyPI download, which runs its script directly
 /// through bash. The script downloads `predictedURL` with `curlOpts`, and
