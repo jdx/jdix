@@ -771,6 +771,49 @@ mod tests {
         }
     }
 
+    /// `command` in a new session, without a controlling terminal. An
+    /// interactive Bash given a pipe opens the terminal the tests run
+    /// under for job control, and in a background process group of it, as
+    /// nextest runs each test on a CI pseudo-terminal, Bash stops there
+    /// until it is brought to the foreground, which never happens. The
+    /// crate forbids the `unsafe` a `setsid` before `exec` needs, so a
+    /// helper calls it: util-linux `setsid`, or Perl where there is none,
+    /// as on macOS.
+    fn detached(launcher: Command) -> Command {
+        let mut command = match ["/usr/bin/setsid", "/bin/setsid"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+        {
+            Some(setsid) => {
+                let mut command = Command::new(setsid);
+                command.arg("-w");
+                command
+            }
+            None => {
+                let mut command = Command::new("/usr/bin/perl");
+                command.args([
+                    "-MPOSIX",
+                    "-e",
+                    r#"POSIX::setsid() >= 0 or die "setsid: $!"; exec { $ARGV[0] } @ARGV or die "exec: $!""#,
+                ]);
+                command
+            }
+        };
+        command
+            .arg(launcher.get_program())
+            .args(launcher.get_args())
+            .env_clear()
+            .envs(
+                launcher
+                    .get_envs()
+                    .filter_map(|(name, value)| Some((name, value?))),
+            );
+        if let Some(dir) = launcher.get_current_dir() {
+            command.current_dir(dir);
+        }
+        command
+    }
+
     fn argv(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
     }
@@ -1005,6 +1048,7 @@ set -- replaced
         );
         let mut child = session
             .command(DevShellProgram::Bash)
+            .map(detached)
             .unwrap()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1233,6 +1277,7 @@ set -- replaced
         fresh(&fixture);
         let mut child = launch(&fixture, Some("export X=hook; ulimit -n 3"), false)
             .command(DevShellProgram::Bash)
+            .map(detached)
             .unwrap()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1322,6 +1367,7 @@ set -- replaced
         fixture.env.insert("ENV".into(), env_file.into());
         let mut child = launch(&fixture, None, false)
             .command(DevShellProgram::Bash)
+            .map(detached)
             .unwrap()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1390,6 +1436,7 @@ set -- replaced
         fresh(&fixture);
         let mut child = launch(&fixture, Some("set -x"), true)
             .command(DevShellProgram::Bash)
+            .map(detached)
             .unwrap()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1426,6 +1473,7 @@ set -- replaced
         let fixture = fixture();
         let mut child = launch(&fixture, Some("shopt -s nocasematch; set -E"), true)
             .command(DevShellProgram::Bash)
+            .map(detached)
             .unwrap()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1545,6 +1593,7 @@ set -- replaced
         let launcher = launch(&fixture, Some("umask 0477; [[ abc =~ (abc) ]]"), true);
         let mut child = launcher
             .command(DevShellProgram::Bash)
+            .map(detached)
             .unwrap()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
