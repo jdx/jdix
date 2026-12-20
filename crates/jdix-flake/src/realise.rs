@@ -573,10 +573,7 @@ impl Session {
         }
         // A fixed output is never substituted as a root. The local planner
         // fetches it by its pinned hash.
-        let fixed = closure
-            .derivations
-            .get(&closure.drv_path)
-            .is_some_and(|drv| drv.json["outputs"][name].get("hash").is_some());
+        let fixed = is_fixed_output(closure, name);
         if substituted.is_none() && !fixed {
             let task = Task::start(format!("substituting {}", short_name(&logical)));
             let substituter = self.substituter();
@@ -705,14 +702,8 @@ impl Session {
                 closure.drv_path
             )));
         }
-        match check_sandbox() {
-            Ok(SandboxCheck::Verified) => {}
-            Ok(_) => return Err(Error::msg("could not verify the build sandbox")),
-            Err(err) => {
-                return Err(Error::msg(format!(
-                    "the build sandbox is unavailable: {err}"
-                )));
-            }
+        if !is_fixed_output(closure, name) {
+            require_sandbox()?;
         }
         // Fresh state: an earlier failed attempt leaves nothing to trust.
         remove_tree(&work)?;
@@ -744,6 +735,7 @@ impl Session {
         substituter.flush_debug(&*self.report);
         let recorded = recorded?;
         task.finish();
+        check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
         announce(&*self.report, recorded.plan());
         let mut send = self.sender();
         let (package, receipt) = recorded.realize_trusted_with_requests(|request| send(request))?;
@@ -755,6 +747,30 @@ impl Session {
         })?;
         Ok(report)
     }
+}
+
+fn is_fixed_output(closure: &jdix_nix_eval::verified::FlakeClosure, name: &str) -> bool {
+    closure
+        .derivations
+        .get(&closure.drv_path)
+        .is_some_and(|drv| drv.json["outputs"][name].get("hash").is_some())
+}
+
+fn require_sandbox() -> Result<()> {
+    match check_sandbox() {
+        Ok(SandboxCheck::Verified) => Ok(()),
+        Ok(_) => Err(Error::msg("could not verify the build sandbox")),
+        Err(err) => Err(Error::msg(format!(
+            "the build sandbox is unavailable: {err}"
+        ))),
+    }
+}
+
+fn check_sandbox_for_plan(builds: &[String], probe: impl FnOnce() -> Result<()>) -> Result<()> {
+    if builds.is_empty() {
+        return Ok(());
+    }
+    probe()
 }
 
 pub(crate) struct Substituter {
@@ -1247,6 +1263,34 @@ mod tests {
         assert_eq!(
             matching_access_token(&tokens, "https://github.com/other/repo"),
             None
+        );
+    }
+
+    #[test]
+    fn sandbox_check_is_skipped_when_plan_has_no_builds() {
+        let mut probed = false;
+        let result = check_sandbox_for_plan(&[], || {
+            probed = true;
+            Err(Error::msg("sandbox unavailable"))
+        });
+        assert!(result.is_ok());
+        assert!(!probed);
+    }
+
+    #[test]
+    fn sandbox_check_fails_closed_when_plan_has_builds() {
+        let mut probed = false;
+        let builds = vec!["/nix/store/00000000000000000000000000000000-pkg.drv".to_owned()];
+        let result = check_sandbox_for_plan(&builds, || {
+            probed = true;
+            Err(Error::msg("sandbox unavailable"))
+        });
+        assert!(probed);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("sandbox unavailable")
         );
     }
 }
