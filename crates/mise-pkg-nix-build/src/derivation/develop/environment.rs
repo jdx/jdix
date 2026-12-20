@@ -1,7 +1,7 @@
 //! The Bash environment a development shell's setup leaves behind, captured
 //! as typed records for use outside the sandbox, like `nix print-dev-env`.
 
-use super::environment_value;
+use super::reuse::environment_value;
 use crate::derivation::store::store_name;
 use crate::{BuildError, BuildError::Invalid};
 use serde::Serialize;

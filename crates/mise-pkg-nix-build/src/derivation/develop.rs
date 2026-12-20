@@ -1,8 +1,6 @@
 //! Explicit development commands over already realised, unrelocated inputs.
 
-use super::store::{
-    Context, LocalObject, Pool, StorePlan, bound_name, check_sandbox_paths, references,
-};
+use super::store::{Context, LocalObject, Pool, StorePlan, check_sandbox_paths};
 use super::{Derivation, STORE};
 use crate::{BuildError, Input};
 #[cfg(target_os = "linux")]
@@ -21,6 +19,7 @@ use std::{
 mod capture;
 #[cfg(target_os = "macos")]
 mod darwin;
+mod reuse;
 pub use capture::{DataVariables, DevShellEnv};
 mod environment;
 #[cfg(target_os = "linux")]
@@ -569,6 +568,80 @@ impl DevShellPlan {
         self.launch(checkout, hook.map(Hook::Run), ("", EXEC), argv, run)
     }
 
+    /// Like [Self::capture_env], over a durable relocated copy of the inputs
+    /// in `inputs` instead of the original store paths, so the captured
+    /// variables name paths that exist on the host. An empty `inputs`
+    /// receives a read-only relocation. A populated one is verified against
+    /// the inputs and is never changed. It skips reading every byte only when
+    /// a usable fingerprint kept beside it, as `.mise-pkg-fingerprint-<name>`
+    /// in the same private parent (see [mise_pkg_relocate::Check]), shows the
+    /// directory unchanged since its relocation or last full check. Without
+    /// one, every byte is read. Remove that file with the directory. A
+    /// mismatch is an error and leaves the directory as found. An empty
+    /// directory that no later run could verify, such as one carrying an
+    /// SELinux label, is refused as `Unsupported` before anything is written,
+    /// and one whose relocated files the host labels is refused the same way
+    /// and emptied again, before setup runs.
+    ///
+    /// Supply a canonical, private (0700), user-owned directory dedicated
+    /// to this exact input closure, outside the inputs, and short enough
+    /// for every store path to relocate into (see
+    /// [mise_pkg_relocate::relocate_trees]). Hold exclusive access while it
+    /// may be empty. Setup runs in Bubblewrap as for [Self::capture_env],
+    /// with only `inputs` mounted, read-only, at its own path.
+    pub fn capture_env_reused(&self, inputs: &Path) -> Result<DevShellEnv, BuildError> {
+        use super::rewrite;
+        use super::store::{private_dir, store_name};
+
+        // The sandbox's build directory is private and every value naming
+        // it is dropped, so inputs there would lose their variables.
+        if inputs.starts_with("/build") {
+            return Err(Invalid(format!(
+                "the reused inputs cannot be under /build: {}",
+                inputs.display()
+            )));
+        }
+        private_dir(inputs)?;
+        let plan = &self.plan;
+        if plan
+            .closure
+            .values()
+            .any(|object| inputs.starts_with(&object.path) || object.path.starts_with(inputs))
+        {
+            return Err(Invalid("the reused inputs overlap a shell input".into()));
+        }
+        check_sandbox()?;
+        let objects = reuse::reused_inputs(plan, inputs)?;
+        let mut names = BTreeMap::new();
+        for object in &objects {
+            names.insert(
+                store_name(&object.source.store_path)?,
+                super::physical(&object.path)?,
+            );
+        }
+        let shell = rewrite(&plan.builder, &names)?;
+        let mut env = BTreeMap::new();
+        for (key, value) in &plan.env {
+            env.insert(key.clone(), reuse::environment_value(value, &names)?);
+        }
+        env.insert("NIX_STORE".into(), super::physical(inputs)?.to_owned());
+        let mut files = Vec::with_capacity(plan.build_files.len());
+        for (name, text) in &plan.build_files {
+            files.push((name.clone(), reuse::environment_value(text, &names)?));
+        }
+        let etc = tempfile::tempdir()?;
+        StorePlan::write_etc(etc.path())?;
+        let mut command = plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files)?;
+        let output = command
+            .arg(format!("{SETUP}{}", capture::CAPTURE))
+            .arg("mise-develop")
+            .arg("/build")
+            .arg("/workspace")
+            .output()
+            .map_err(SandboxError::Launch)?;
+        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
+    }
+
     /// Run the fixed `head` fragment, setup and then the fixed `tail`
     /// fragment, which receives `argv`: [EXEC] for a command, or a capture
     /// script for the environment.
@@ -734,77 +807,4 @@ impl<'a> Checkout<'a> {
             cwd: directory,
         })
     }
-}
-
-// A shell environment can also contain plain text mentioning the store
-// directory. Replace only complete references, once, in the original value.
-// Like Nix, and like Linux dev shells, leave a store path outside the
-// closure as it is: without string context it is text, and the sandbox
-// hides the host's store.
-pub(super) fn environment_value(
-    value: &str,
-    names: &BTreeMap<&str, &str>,
-) -> Result<String, BuildError> {
-    let mut result = String::with_capacity(value.len());
-    let mut copied = 0;
-    // Bind references as planning checked them, so text right after a
-    // store path stays text.
-    for (start, name) in references(value)? {
-        let Some(bound) = bound_name(name, |name| names.contains_key(name)) else {
-            continue;
-        };
-        // Relocated aliases are chosen per width, so an alias followed by
-        // that text could spell another selected object's path. The text
-        // then means something other than in the store: refuse it. Default
-        // macOS volumes ignore case, and store names are ASCII, so compare
-        // ignoring ASCII case; that only refuses more on other volumes.
-        let relocated = names[bound];
-        let text = &name[bound.len()..];
-        let spelled = format!("{relocated}{text}");
-        if !text.is_empty()
-            && names
-                .values()
-                .any(|path| path.eq_ignore_ascii_case(&spelled))
-        {
-            return Err(Invalid(format!(
-                "{STORE}{name} would name another relocated object"
-            )));
-        }
-        result.push_str(&value[copied..start]);
-        result.push_str(relocated);
-        copied = start + STORE.len() + bound.len();
-    }
-    result.push_str(&value[copied..]);
-    Ok(result)
-}
-
-#[test]
-fn rewrites_only_complete_selected_references() {
-    let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
-    let names = BTreeMap::from([(name, "/private/tool")]);
-    let value = format!("/nix/store/:/nix/store/x:/nix/store{STORE}{name}/bin:{STORE}{name}");
-    assert_eq!(
-        environment_value(&value, &names).unwrap(),
-        "/nix/store/:/nix/store/x:/nix/store/private/tool/bin:/private/tool"
-    );
-    // Text right after a bound path stays, as in `Build with ${ghc}.`.
-    assert_eq!(
-        environment_value(&format!("{STORE}{name}. {STORE}{name}-other"), &names).unwrap(),
-        "/private/tool. /private/tool-other"
-    );
-    let other = "cccccccccccccccccccccccccccccccc-tool";
-    // A path outside the closure is text.
-    let outside = format!("{STORE}{other}/bin:{STORE}{name}");
-    assert_eq!(
-        environment_value(&outside, &names).unwrap(),
-        format!("{STORE}{other}/bin:/private/tool")
-    );
-    // Text that would turn one alias into another selected one is refused.
-    let names = BTreeMap::from([(name, "/private/AB"), (other, "/private/ABX")]);
-    assert!(environment_value(&format!("{STORE}{name}X"), &names).is_err());
-    assert!(environment_value(&format!("{STORE}{name}x"), &names).is_err());
-    assert_eq!(
-        environment_value(&format!("{STORE}{name}Y"), &names).unwrap(),
-        "/private/ABY"
-    );
 }

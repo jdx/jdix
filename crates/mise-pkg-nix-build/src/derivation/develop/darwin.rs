@@ -5,11 +5,11 @@ mod snapshot;
 
 use self::snapshot::Snapshot;
 use super::environment::{self, DevEnvironment, DevShellOutput};
-use super::{DevShellPlan, SETUP, environment_value};
+use super::reuse::environment_value;
+use super::{DevShellPlan, SETUP};
 use crate::derivation::store::{private_dir, relocation_trees, remove_tree, store_name};
 use crate::derivation::{physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
-use mise_pkg_relocate::RelocatedObject;
 use mise_pkg_store::source::LargeSource;
 use mise_pkg_store::system;
 use std::collections::BTreeMap;
@@ -100,7 +100,11 @@ impl DevShellPlan {
     /// parent (see [mise_pkg_relocate::Check]), shows the directory unchanged
     /// since its relocation or last full check. Without one, as when that
     /// file is missing or the parent is not private, every byte is read.
-    /// Remove that file with the directory. Only the
+    /// Remove that file with the directory. An empty `inputs` that no later
+    /// run could verify, such as one carrying a provenance label, is refused
+    /// as `Unsupported` before anything is written, and one whose relocated
+    /// files the host labels is refused the same way and emptied again,
+    /// before setup runs. Only the
     /// command's build directory is created under `scratch` and removed.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated
@@ -215,33 +219,6 @@ impl DevShellPlan {
         self.invoke(scratch, argv, snapshot, inputs)
     }
 
-    // Relocate the inputs durably into an empty directory, or verify an
-    // earlier relocation there.
-    fn reused_inputs(&self, inputs: &Path) -> Result<Vec<RelocatedObject>, BuildError> {
-        let trees = relocation_trees(self.plan.closure.values());
-        if inputs.read_dir()?.next().is_some() {
-            let manifest = fingerprint(inputs);
-            let check = manifest.as_deref().map_or(
-                mise_pkg_relocate::Check::Full,
-                mise_pkg_relocate::Check::Fingerprint,
-            );
-            let report = mise_pkg_relocate::verify_relocated_trees_with(&trees, inputs, check)?;
-            return Ok(report.objects);
-        }
-        // Tidiness only: a fingerprint of an earlier relocation can never
-        // vouch for this one, whose entries all have new inodes or change
-        // times. So a manifest that cannot be removed, as in a parent
-        // another user can write to, does not stop the relocation.
-        forget_fingerprint(inputs);
-        match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
-            Ok(report) => {
-                record_fingerprint(inputs, &report);
-                Ok(report.objects)
-            }
-            Err(err) => Err(rolled_back(inputs, err)),
-        }
-    }
-
     /// Run `argv` after setup, or capture the environment without one.
     fn invoke(
         &self,
@@ -346,7 +323,7 @@ impl DevShellPlan {
             }
         }
         let objects = match source {
-            Inputs::Reused(inputs) => self.reused_inputs(inputs)?,
+            Inputs::Reused(inputs) => super::reuse::reused_inputs(&self.plan, inputs)?,
             Inputs::Scratch => {
                 let trees = relocation_trees(plan.closure.values());
                 mise_pkg_relocate::relocate_scratch(&trees, &prefix)?
@@ -455,86 +432,6 @@ fn an_abandoned_scratch_removes_its_sealed_trees() {
     }
     drop(Scratch(Some(directory.clone())));
     assert!(!directory.exists());
-}
-
-/// Empty `inputs` after a failed relocation into it. Report the relocation
-/// error, and also any failure to empty the directory: what remains fails
-/// the next run's verification until it is removed.
-/// The reserved name of the fingerprint kept beside a prefix, which
-/// [mise_pkg_relocate::Check::Fingerprint] compares before reading every
-/// byte. Never a staging name (`@`, `.mise-pkg-install-`), and reserved
-/// against prefix names in the same way.
-const FINGERPRINT: &str = ".mise-pkg-fingerprint-";
-
-/// Where reuse keeps the fingerprint of `prefix`: beside it, as
-/// `.mise-pkg-fingerprint-<name>`, in the caller's directory. A parent that
-/// is not private to its owner leaves it unused, and every reuse reads every
-/// byte. A prefix removed and made again at the same path has new inodes
-/// and ctimes, so a manifest left behind never matches it, and could only
-/// ever vouch for the same relocation of the same closure at that path.
-fn fingerprint(prefix: &Path) -> Option<PathBuf> {
-    let mut name = std::ffi::OsString::from(FINGERPRINT);
-    name.push(prefix.file_name()?);
-    Some(prefix.with_file_name(name))
-}
-
-/// Record the fingerprint of a relocation that has just finished directly
-/// into `prefix` and sealed it. Failing to costs only the next reuse a full
-/// check.
-fn record_fingerprint(prefix: &Path, report: &mise_pkg_relocate::Report) {
-    if let Some(manifest) = fingerprint(prefix) {
-        let _ = mise_pkg_relocate::record_fingerprint(prefix, report, &manifest);
-    }
-}
-
-/// Remove the fingerprint of `prefix`, which is being emptied or replaced,
-/// if it can. A file at that name that is not a fingerprint is left alone.
-fn forget_fingerprint(prefix: &Path) {
-    if let Some(manifest) = fingerprint(prefix) {
-        mise_pkg_relocate::forget_fingerprint(&manifest);
-    }
-}
-
-fn rolled_back(inputs: &Path, err: std::io::Error) -> BuildError {
-    let empty = || -> std::io::Result<()> {
-        for entry in inputs.read_dir()? {
-            remove_tree(&entry?.path())?;
-        }
-        Ok(())
-    };
-    match empty() {
-        Ok(()) => err.into(),
-        Err(cleanup) => BuildError::Io(std::io::Error::new(
-            cleanup.kind(),
-            format!(
-                "relocating development inputs failed ({err}), and {} could not be \
-                 emptied again: {cleanup}",
-                inputs.display()
-            ),
-        )),
-    }
-}
-
-#[test]
-fn a_failed_relocation_empties_the_inputs_or_says_it_could_not() {
-    let tmp = tempfile::tempdir().unwrap();
-    let inputs = tmp.path().join("inputs");
-    let object = inputs.join("object");
-    fs::create_dir_all(&object).unwrap();
-    fs::write(object.join("file"), b"sealed").unwrap();
-    for path in [object.join("file"), object.clone()] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
-    }
-    let failed = || std::io::Error::other("relocation failed");
-    let error = rolled_back(&inputs, failed());
-    assert_eq!(error.to_string(), BuildError::from(failed()).to_string());
-    assert_eq!(inputs.read_dir().unwrap().count(), 0);
-    // A directory that cannot be listed keeps both errors.
-    let file = tmp.path().join("file");
-    fs::write(&file, b"").unwrap();
-    let message = rolled_back(&file, failed()).to_string();
-    assert!(message.contains("relocation failed"), "{message}");
-    assert!(message.contains("could not be emptied again"), "{message}");
 }
 
 fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output, BuildError> {

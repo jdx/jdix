@@ -1,5 +1,5 @@
 use super::{Path, Report, StoreObject, fs, input, private, relocate, support, symlink};
-use crate::{tree, verify_relocated};
+use crate::{check_reusable_prefix, check_reusable_tree, tree, verify_relocated};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 // Probe the clean fixture independently so an unexpected verification
@@ -555,4 +555,40 @@ fn reports_the_first_mismatch_in_walk_order() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn a_labeled_or_shared_prefix_is_refused_before_relocating() {
+    let prefix = private();
+    if !supports_reuse(prefix.path()) {
+        return;
+    }
+    check_reusable_prefix(prefix.path()).unwrap();
+    tree::LABELED.set(true);
+    let labeled = check_reusable_prefix(prefix.path());
+    tree::LABELED.set(false);
+    assert_eq!(labeled.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(check_reusable_prefix(prefix.path()).is_err());
+}
+
+#[test]
+fn files_labeled_as_they_are_relocated_are_refused_before_first_use() {
+    let source = private();
+    let output = private();
+    let objects = objects();
+    for object in &objects {
+        fs::write(input(source.path(), object), b"inert").unwrap();
+    }
+    let prefix = output.path();
+    relocate(source.path(), prefix, prefix, &objects).unwrap();
+    if !supports_reuse(prefix) {
+        return;
+    }
+    check_reusable_tree(prefix).unwrap();
+    // As if the host had labeled what relocation wrote.
+    tree::LABELED.set(true);
+    let labeled = check_reusable_tree(prefix);
+    tree::LABELED.set(false);
+    assert_eq!(labeled.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
 }
