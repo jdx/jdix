@@ -145,7 +145,7 @@ pub fn develop(args: &[String]) -> Value {
         (Err(err), _) | (_, Err(err)) => return super::error_json("directories", &err),
     };
     let dirs = BuildDirs::new(&store, &builds);
-    let options = PlanOptions::new().with_fetches(&fetches);
+    let options = PlanOptions::new().with_inputs(&inputs).with_fetches(&fetches);
     let start = Instant::now();
     let planned = match root.plan_dev_shell_recorded(&closure, &client, dirs, options, |key| {
         mirror.get("cache", key, &format!("{CACHE}{key}"))

@@ -20,9 +20,16 @@ mod imports;
 mod persistence;
 pub use imports::DerivationImports;
 
-// Trees fetched during evaluation, as [crate::LockedFetches::plan_sources]
-// selects them for one closure. The planner verifies each store identity.
+// Trees fetched during evaluation or from locked flake inputs, selected for
+// one closure. The planner verifies each store identity.
 type Fetched<'a> = BTreeMap<String, &'a [u8]>;
+
+fn borrow_fetched<'a>(fetched: &'a BTreeMap<String, Cow<'a, [u8]>>) -> Fetched<'a> {
+    fetched
+        .iter()
+        .map(|(path, nar)| (path.clone(), nar.as_ref()))
+        .collect()
+}
 
 // The fetched trees whose cache metadata `narinfos` did not record. Planning
 // probes the cache only for sources nobody supplied.
@@ -292,7 +299,8 @@ impl RecordedPlan {
         options: PlanOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        let fetched = options.plan_sources(closure)?;
+        let owned = options.plan_sources(root, closure)?;
+        let fetched = borrow_fetched(&owned);
         Self::prepare_with(
             root,
             closure,
@@ -794,7 +802,8 @@ impl LocalBuildReceipt {
         dirs: BuildDirs<'_>,
         options: PlanOptions<'_>,
     ) -> Result<(ClosurePlan, Realization), BuildError> {
-        let fetched = options.plan_sources(closure)?;
+        let owned = options.plan_sources(root, closure)?;
+        let fetched = borrow_fetched(&owned);
         self.restore_with(
             root,
             closure,
@@ -850,6 +859,7 @@ impl LocalBuildReceipt {
             proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()))
         });
         let narrowed = PlanOptions {
+            inputs: None,
             fetches: None,
             public_go_proxy: restricted.as_ref(),
             shallow_git: options.shallow_git,
