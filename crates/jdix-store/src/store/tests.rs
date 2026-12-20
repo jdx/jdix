@@ -1223,6 +1223,160 @@ fn batched_verbatim_install_flushes_device_once() {
     assert_eq!(flushes, 0);
 }
 
+#[test]
+fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
+    let dep_name = &DEP[PREFIX.len()..];
+    let reused_path = "/nix/store/22222222222222222222222222222222-reused";
+    let reused_name = &reused_path[PREFIX.len()..];
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let dep_bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &dep_bytes, &dep_bytes);
+    let reused_bytes = tree("file", &format!("{DEP}/file"));
+    let reused = Cache::signed(reused_path, DEP, &reused_bytes, &reused_bytes);
+    let root_bytes = tree("bin", &format!("{reused_path}/file"));
+    let root = Cache::signed(ROOT, reused_path, &root_bytes, &root_bytes);
+
+    let fetch = |key: &str| {
+        if key == format!("{}.narinfo", &DEP[PREFIX.len()..PREFIX.len() + 32])
+            || dep.info.contains(&format!("URL: {key}\n"))
+        {
+            Ok(dep.fetch(key))
+        } else if key == format!("{}.narinfo", &reused_path[PREFIX.len()..PREFIX.len() + 32])
+            || reused.info.contains(&format!("URL: {key}\n"))
+        {
+            Ok(reused.fetch(key))
+        } else {
+            Ok(root.fetch(key))
+        }
+    };
+
+    // Pre-populate the middle object so `dep` and `root` are staged while
+    // `reused` takes the existing-object path between them.
+    let _activity = private_dir(&store).unwrap();
+    let links = nar::Links {
+        store: &store,
+        dependencies: HashSet::new(),
+        verbatim: true,
+        fingerprinted: false,
+    };
+    let reused_hash = nix_hash(&Sha256::digest(&reused_bytes).into());
+    install_archive(
+        &store.join(reused_name),
+        &links,
+        (reused_bytes.len() as u64, reused_hash.as_str()),
+        false,
+        None,
+        || Ok(()),
+        || Ok(reused_bytes.as_slice()),
+    )
+    .unwrap();
+    drop(_activity);
+
+    SYNC_LOG.with(|log| log.borrow_mut().clear());
+    root.client
+        .install_roots(&[ROOT], &store, fetch, true, |event| {
+            if let InstallEvent::Verified(object, _) = event {
+                let name = &object.store_path[PREFIX.len()..];
+                SYNC_LOG.with(|log| log.borrow_mut().push(format!("verified {name}")));
+            }
+            Ok(())
+        })
+        .unwrap();
+    let log = SYNC_LOG.with(|log| log.take());
+    let at = |entry: &str| {
+        log.iter()
+            .position(|e| e == entry)
+            .unwrap_or_else(|| panic!("missing {entry:?} in {log:?}"))
+    };
+    for name in [dep_name, NAME] {
+        let (renamed, verified) = (
+            at(&format!("rename {name}")),
+            at(&format!("verified {name}")),
+        );
+        assert!(
+            log[renamed..verified].iter().any(|e| e == "sync"),
+            "{name}: {log:?}"
+        );
+    }
+    assert!(
+        at(&format!("verified {dep_name}")) < at(&format!("verified {reused_name}")),
+        "{log:?}"
+    );
+    assert!(
+        at(&format!("verified {reused_name}")) < at(&format!("verified {NAME}")),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn dropping_staged_restores_sealed_dirs_before_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let _activity = private_dir(&store).unwrap();
+    let bytes = nar(&[
+        "(",
+        "type",
+        "directory",
+        "entry",
+        "(",
+        "name",
+        "sub",
+        "node",
+        "(",
+        "type",
+        "directory",
+        "entry",
+        "(",
+        "name",
+        "file",
+        "node",
+        "(",
+        "type",
+        "regular",
+        "executable",
+        "",
+        "contents",
+        "data",
+        ")",
+        ")",
+        ")",
+        ")",
+        ")",
+    ]);
+    let links = nar::Links {
+        store: &store,
+        dependencies: HashSet::new(),
+        verbatim: true,
+        fingerprinted: false,
+    };
+    let staged = stage_archive(&links, NAME.len(), false, || Ok(bytes.as_slice())).unwrap();
+    let stage_path = staged.stage.dir.path().to_path_buf();
+    assert!(stage_path.exists());
+    assert_eq!(
+        fs::symlink_metadata(&staged.tree)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert_eq!(
+        fs::symlink_metadata(staged.tree.join("sub"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    drop(staged);
+    assert!(
+        !stage_path.exists(),
+        "sealed stage directory left behind at {}",
+        stage_path.display()
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn one_device_flush_publishes_an_object_with_many_files() {

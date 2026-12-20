@@ -629,6 +629,17 @@ impl Client {
             if batch_stage {
                 match check_existing(object, &path, &links, false).map_err(local)? {
                     Some(publication) => {
+                        // Publish earlier staged dependencies before finishing a
+                        // reused dependent, preserving postorder durability.
+                        flush_staged_batch(
+                            &mut staged_batch,
+                            &store_dir,
+                            &install_ctx,
+                            trusted,
+                            &mut unsynced,
+                            &mut verified,
+                            &mut check,
+                        )?;
                         finish_one(
                             object,
                             &install_ctx,
@@ -1044,9 +1055,10 @@ impl Drop for SealedDirs {
 }
 
 struct Staged {
+    // Restore sealed directories to writable before `stage` removes the tree.
+    directories: SealedDirs,
     stage: Stage,
     tree: PathBuf,
-    directories: SealedDirs,
 }
 
 fn restore_writable(directories: &[PathBuf]) -> io::Result<()> {
@@ -1147,9 +1159,9 @@ fn stage_archive<R: Read>(
     let mut directories = Vec::new();
     let (stage, tree) = nar::extract(open()?, links, basename_len, &mut directories, batched)?;
     let staged = Staged {
+        directories: SealedDirs(directories),
         stage,
         tree,
-        directories: SealedDirs(directories),
     };
     for dir in &staged.directories.0 {
         // Extraction records directories in postorder. Seal them after the
