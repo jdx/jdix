@@ -23,8 +23,8 @@
 //!   that shared lock. Any mismatch, missing slot, or damaged record is a miss.
 //! - [CaptureCache::capture_or_load] reuses a matching cached capture under the
 //!   shared lock, or acquires the exclusive lock to verify or refill the slot,
-//!   record a fresh [FillId] and capture, and atomically downgrade to a shared
-//!   lock before returning.
+//!   record a fresh [FillId] and capture, downgrade to a shared lock, and
+//!   re-verify the [FillId] under that shared lock before returning.
 //! - [SlotLock::keep_across_exec] clears `FD_CLOEXEC` and hands over the locked
 //!   file without unlocking it, so callers such as `--flake` keep the shared
 //!   lock held across `exec` until the launched process exits.
@@ -33,6 +33,8 @@ use crate::{BuildError, DevShellEnv, DevShellPlan};
 use rustix::io::{FdFlags, fcntl_setfd};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -44,6 +46,43 @@ const DOMAIN: &[u8] = b"jdix-capture-cache-v1\0";
 const MAX_RECORD: u64 = 16 << 20;
 const FILL_BYTES: usize = 16;
 const FINGERPRINT_PREFIX: &str = ".mise-pkg-fingerprint-";
+const MAX_DOWNGRADE_RETRIES: usize = 8;
+
+type FileId = (u64, u64);
+
+thread_local! {
+    // Track lock files currently held by this thread so an exclusive lock
+    // request on a slot this thread already holds fails fast instead of
+    // self-deadlocking on flock(2).
+    static HELD_SLOTS: RefCell<HashMap<FileId, usize>> = RefCell::new(HashMap::new());
+}
+
+fn file_id(file: &File) -> io::Result<FileId> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn mark_held(id: FileId) {
+    HELD_SLOTS.with(|held| {
+        *held.borrow_mut().entry(id).or_insert(0) += 1;
+    });
+}
+
+fn unmark_held(id: FileId) {
+    HELD_SLOTS.with(|held| {
+        let mut map = held.borrow_mut();
+        if let Some(count) = map.get_mut(&id) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&id);
+            }
+        }
+    });
+}
+
+fn is_held_by_current_thread(id: FileId) -> bool {
+    HELD_SLOTS.with(|held| held.borrow().contains_key(&id))
+}
 
 /// What selects a cached dev-shell environment capture.
 ///
@@ -115,6 +154,15 @@ impl FillId {
     }
 }
 
+/// Outcome of a capture callback passed to [CaptureCache::capture_with].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CaptureAttempt {
+    /// The slot matched (or was populated) and produced this environment.
+    Captured(DevShellEnv),
+    /// The populated slot held different inputs; empty it and retry once.
+    SlotMismatch,
+}
+
 /// A held shared `flock(2)` lock on a reused input slot.
 ///
 /// Dropping this guard explicitly unlocks the file description (like
@@ -124,16 +172,47 @@ impl FillId {
 #[derive(Debug)]
 pub struct SlotLock {
     file: Option<File>,
+    id: FileId,
 }
 
 impl SlotLock {
     fn shared(file: File) -> io::Result<Self> {
+        let id = file_id(&file)?;
         file.lock_shared()?;
-        Ok(Self { file: Some(file) })
+        mark_held(id);
+        Ok(Self {
+            file: Some(file),
+            id,
+        })
     }
 
-    fn held(file: File) -> Self {
-        Self { file: Some(file) }
+    fn exclusive(file: File, slot: &str) -> Result<Self, BuildError> {
+        let id = file_id(&file)?;
+        if is_held_by_current_thread(id) {
+            return Err(BuildError::Invalid(format!(
+                "capture slot {slot:?} is already locked by this thread; drop any live \
+                 CachedCapture before refilling or emptying it"
+            )));
+        }
+        file.lock()?;
+        mark_held(id);
+        Ok(Self {
+            file: Some(file),
+            id,
+        })
+    }
+
+    /// Convert an exclusive lock to a shared lock.
+    ///
+    /// Note that `flock(2)` conversion is not guaranteed to be atomic across
+    /// platforms (notably macOS), so callers must re-verify the slot's
+    /// [FillId] after calling this.
+    fn downgrade_to_shared(&mut self) -> io::Result<()> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("slot lock already consumed"))?;
+        file.lock_shared()
     }
 
     /// Clear `FD_CLOEXEC` and return the underlying locked [File] without
@@ -144,6 +223,7 @@ impl SlotLock {
             .file
             .take()
             .ok_or_else(|| io::Error::other("slot lock already consumed"))?;
+        unmark_held(self.id);
         if let Err(err) = fcntl_setfd(&file, FdFlags::empty()) {
             let _ = file.unlock();
             return Err(io::Error::from(err));
@@ -156,6 +236,7 @@ impl Drop for SlotLock {
     fn drop(&mut self) {
         if let Some(file) = self.file.take() {
             let _ = file.unlock();
+            unmark_held(self.id);
         }
     }
 }
@@ -275,11 +356,13 @@ impl CaptureCache {
     /// Acquire `slot`'s exclusive lock, remove its fill identity, invalidate
     /// every cached capture bound to it, forget its relocation fingerprint, and
     /// empty its input directory.
+    ///
+    /// Callers must drop any live [CachedCapture] for `slot` held by the same
+    /// thread before calling this.
     pub fn empty_slot(&self, slot: &str) -> Result<(), BuildError> {
         validate_slot(slot)?;
         let lock_file = self.open_lock_for_write(slot)?;
-        lock_file.lock()?;
-        let _guard = SlotLock::held(lock_file);
+        let _guard = SlotLock::exclusive(lock_file, slot)?;
         self.empty_slot_locked(slot)?;
         Ok(())
     }
@@ -294,7 +377,12 @@ impl CaptureCache {
         key: CaptureKey<'_>,
         plan: &DevShellPlan,
     ) -> Result<CachedCapture, BuildError> {
-        self.capture_with(slot, key, |inputs| plan.capture_env_reused(inputs))
+        self.capture_with(slot, key, |inputs| {
+            if dir_has_entries(inputs) && plan.verify_reused_inputs(inputs).is_err() {
+                return Ok(CaptureAttempt::SlotMismatch);
+            }
+            Ok(CaptureAttempt::Captured(plan.capture_env_reused(inputs)?))
+        })
     }
 
     /// Return a cached capture for `key` in `slot` under its shared lock, or
@@ -308,18 +396,30 @@ impl CaptureCache {
         plan: &DevShellPlan,
         scratch: &Path,
     ) -> Result<CachedCapture, BuildError> {
-        self.capture_with(slot, key, |inputs| plan.capture_env_reused(inputs, scratch))
+        self.capture_with(slot, key, |inputs| {
+            if dir_has_entries(inputs) && plan.verify_reused_inputs(inputs).is_err() {
+                return Ok(CaptureAttempt::SlotMismatch);
+            }
+            Ok(CaptureAttempt::Captured(
+                plan.capture_env_reused(inputs, scratch)?,
+            ))
+        })
     }
 
     /// Like [Self::capture_or_load], using a caller-provided capture callback
     /// over the slot's input directory.
     ///
     /// On a cache miss, the exclusive slot lock is held while `capture` runs.
-    /// If the slot is already populated and `capture` fails (for example,
-    /// because the slot holds a different shell's closure), the slot is emptied
-    /// — invalidating its old fill identity and cached records — and `capture`
-    /// is retried once on the empty slot. Before returning, the exclusive lock
-    /// is atomically downgraded to a shared lock.
+    /// If the slot is already populated and `capture` returns
+    /// [CaptureAttempt::SlotMismatch], the slot is emptied — invalidating its
+    /// old fill identity and cached records — and `capture` is retried once on
+    /// the empty slot. Any other error leaves a verified slot intact. Before
+    /// returning, the exclusive lock is downgraded to a shared lock and the
+    /// slot's [FillId] is re-verified under that shared lock (retrying if a
+    /// concurrent writer changed the slot during downgrade).
+    ///
+    /// Callers must drop any live [CachedCapture] for `slot` held by the same
+    /// thread before calling this.
     pub fn capture_with<F>(
         &self,
         slot: &str,
@@ -327,88 +427,100 @@ impl CaptureCache {
         mut capture: F,
     ) -> Result<CachedCapture, BuildError>
     where
-        F: FnMut(&Path) -> Result<DevShellEnv, BuildError>,
+        F: FnMut(&Path) -> Result<CaptureAttempt, BuildError>,
     {
         validate_slot(slot)?;
-        if let Some(hit) = self.lookup(key)?
-            && hit.slot == slot
-        {
-            return Ok(hit);
-        }
-
         let key_hex = key.digest();
-        let lock_file = self.open_lock_for_write(slot)?;
-        lock_file.lock()?;
-        // Guard unlocks on any early error return.
-        let mut guard = SlotLock::held(lock_file);
+        let inputs_dir = self.slots.join(slot);
 
-        // Re-check under the exclusive lock in case another writer just filled
-        // and recorded this exact key while we waited.
-        if let Some(record) = self.read_record(&key_hex)
-            && record.slot == slot
-            && self.slot_matches_locked(slot, &record.fill)
-        {
-            let lock = downgrade_to_shared(&mut guard)?;
-            return Ok(CachedCapture {
-                env: record.env,
-                slot: record.slot,
-                fill: record.fill,
-                inputs_dir: self.slots.join(slot),
-                lock,
-            });
+        for _ in 0..MAX_DOWNGRADE_RETRIES {
+            if let Some(hit) = self.lookup(key)?
+                && hit.slot == slot
+            {
+                return Ok(hit);
+            }
+
+            let lock_file = self.open_lock_for_write(slot)?;
+            let mut lock = SlotLock::exclusive(lock_file, slot)?;
+
+            // Re-check under the exclusive lock in case another writer just
+            // filled and recorded this exact key while we waited.
+            if let Some(record) = self.read_record(&key_hex)
+                && record.slot == slot
+                && self.slot_matches_locked(slot, &record.fill)
+            {
+                lock.downgrade_to_shared()?;
+                if self.slot_matches_locked(slot, &record.fill) {
+                    return Ok(CachedCapture {
+                        env: record.env,
+                        slot: record.slot,
+                        fill: record.fill,
+                        inputs_dir,
+                        lock,
+                    });
+                }
+                continue;
+            }
+
+            let populated = dir_has_entries(&inputs_dir);
+            let (env, fill) = if populated {
+                match capture(&inputs_dir)? {
+                    CaptureAttempt::Captured(env) => {
+                        let fill = match self.read_fill(slot) {
+                            Some(existing) => existing,
+                            None => {
+                                let fresh = FillId::generate()?;
+                                self.write_fill_locked(slot, &fresh)?;
+                                fresh
+                            }
+                        };
+                        (env, fill)
+                    }
+                    CaptureAttempt::SlotMismatch => {
+                        self.empty_slot_locked(slot)?;
+                        ensure_private_dir(&inputs_dir)?;
+                        let env = capture_into_empty(&inputs_dir, &mut capture)?;
+                        let fill = FillId::generate()?;
+                        self.write_fill_locked(slot, &fill)?;
+                        (env, fill)
+                    }
+                }
+            } else {
+                self.empty_slot_locked(slot)?;
+                ensure_private_dir(&inputs_dir)?;
+                let env = capture_into_empty(&inputs_dir, &mut capture)?;
+                let fill = FillId::generate()?;
+                self.write_fill_locked(slot, &fill)?;
+                (env, fill)
+            };
+
+            let record = Record {
+                format: FORMAT,
+                key: key_hex.clone(),
+                slot: slot.to_owned(),
+                fill: fill.clone(),
+                env: env.clone(),
+            };
+            self.write_record(&key_hex, &record)?;
+
+            // flock(2) downgrade from exclusive to shared is not guaranteed to
+            // be atomic (notably on macOS), so re-verify the slot fill while
+            // holding the shared lock before returning it.
+            lock.downgrade_to_shared()?;
+            if self.slot_matches_locked(slot, &fill) {
+                return Ok(CachedCapture {
+                    env,
+                    slot: slot.to_owned(),
+                    fill,
+                    inputs_dir,
+                    lock,
+                });
+            }
         }
 
-        let inputs_dir = self.slots.join(slot);
-        let populated = dir_has_entries(&inputs_dir);
-        let (env, fill) = if populated {
-            match capture(&inputs_dir) {
-                Ok(env) => {
-                    let fill = match self.read_fill(slot) {
-                        Some(existing) => existing,
-                        None => {
-                            let fresh = FillId::generate()?;
-                            self.write_fill_locked(slot, &fresh)?;
-                            fresh
-                        }
-                    };
-                    (env, fill)
-                }
-                Err(err @ BuildError::Sandbox(_)) => return Err(err),
-                Err(_) => {
-                    self.empty_slot_locked(slot)?;
-                    ensure_private_dir(&inputs_dir)?;
-                    let env = capture(&inputs_dir)?;
-                    let fill = FillId::generate()?;
-                    self.write_fill_locked(slot, &fill)?;
-                    (env, fill)
-                }
-            }
-        } else {
-            self.empty_slot_locked(slot)?;
-            ensure_private_dir(&inputs_dir)?;
-            let env = capture(&inputs_dir)?;
-            let fill = FillId::generate()?;
-            self.write_fill_locked(slot, &fill)?;
-            (env, fill)
-        };
-
-        let record = Record {
-            format: FORMAT,
-            key: key_hex.clone(),
-            slot: slot.to_owned(),
-            fill: fill.clone(),
-            env: env.clone(),
-        };
-        self.write_record(&key_hex, &record)?;
-
-        let lock = downgrade_to_shared(&mut guard)?;
-        Ok(CachedCapture {
-            env,
-            slot: slot.to_owned(),
-            fill,
-            inputs_dir,
-            lock,
-        })
+        Err(BuildError::Io(io::Error::other(format!(
+            "capture slot {slot:?} changed concurrently during lock downgrade"
+        ))))
     }
 
     fn lock_path(&self, slot: &str) -> PathBuf {
@@ -514,16 +626,17 @@ impl CaptureCache {
     }
 }
 
-fn downgrade_to_shared(guard: &mut SlotLock) -> io::Result<SlotLock> {
-    let file = guard
-        .file
-        .take()
-        .ok_or_else(|| io::Error::other("slot lock already consumed"))?;
-    if let Err(err) = file.lock_shared() {
-        let _ = file.unlock();
-        return Err(err);
+fn capture_into_empty<F>(inputs_dir: &Path, capture: &mut F) -> Result<DevShellEnv, BuildError>
+where
+    F: FnMut(&Path) -> Result<CaptureAttempt, BuildError>,
+{
+    match capture(inputs_dir)? {
+        CaptureAttempt::Captured(env) => Ok(env),
+        CaptureAttempt::SlotMismatch => Err(BuildError::Invalid(format!(
+            "capture callback reported slot mismatch on empty slot {}",
+            inputs_dir.display()
+        ))),
     }
-    Ok(SlotLock::held(file))
 }
 
 fn read_record_file(path: &Path) -> Option<Record> {

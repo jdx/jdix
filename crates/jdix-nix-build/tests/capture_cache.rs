@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use jdix_nix_build::capture_cache::{CaptureCache, CaptureKey};
+use jdix_nix_build::capture_cache::{CaptureAttempt, CaptureCache, CaptureKey};
 use jdix_nix_build::{BuildError, DevShellEnv, SandboxError};
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
@@ -57,7 +57,7 @@ fn cache_hit_holds_shared_lock_and_verifies_fill_identity() {
         .capture_with("00", key_a, |inputs| {
             captures += 1;
             fs::write(inputs.join("shell-a"), b"a").unwrap();
-            Ok(fake_env(inputs, "shell-a"))
+            Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-a")))
         })
         .unwrap();
     assert_eq!(captures, 1);
@@ -102,7 +102,7 @@ fn refilling_slot_with_another_shell_rejects_old_record() {
     let cap_a = cache
         .capture_with("00", key_a, |inputs| {
             fs::write(inputs.join("marker"), b"shell-a").unwrap();
-            Ok(fake_env(inputs, "shell-a"))
+            Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-a")))
         })
         .unwrap();
     let fill_a = cap_a.fill.clone();
@@ -118,17 +118,17 @@ fn refilling_slot_with_another_shell_rejects_old_record() {
         .expect("record for Shell A");
     let record_a_bytes = fs::read(&record_a_path).unwrap();
 
-    // Refill slot 00 with Shell B: first call sees Shell A's contents and fails
-    // verification; capture_with empties the slot and retries on the empty dir.
+    // Refill slot 00 with Shell B: first call sees Shell A's contents and reports
+    // SlotMismatch; capture_with empties the slot and retries on the empty dir.
     let mut attempts = 0usize;
     let cap_b = cache
         .capture_with("00", key_b, |inputs| {
             attempts += 1;
             if inputs.join("marker").exists() {
-                return Err(BuildError::Invalid("slot holds a different shell".into()));
+                return Ok(CaptureAttempt::SlotMismatch);
             }
             fs::write(inputs.join("marker"), b"shell-b").unwrap();
-            Ok(fake_env(inputs, "shell-b"))
+            Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-b")))
         })
         .unwrap();
     assert_eq!(attempts, 2);
@@ -160,7 +160,7 @@ fn emptying_slot_invalidates_its_records_and_preserves_other_slots() {
     let cap_a = cache
         .capture_with("00", key_a, |inputs| {
             fs::write(inputs.join("a"), b"a").unwrap();
-            Ok(fake_env(inputs, "shell-a"))
+            Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-a")))
         })
         .unwrap();
     drop(cap_a);
@@ -168,7 +168,7 @@ fn emptying_slot_invalidates_its_records_and_preserves_other_slots() {
     let cap_b = cache
         .capture_with("01", key_b, |inputs| {
             fs::write(inputs.join("b"), b"b").unwrap();
-            Ok(fake_env(inputs, "shell-b"))
+            Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-b")))
         })
         .unwrap();
     let fill_b = cap_b.fill.clone();
@@ -212,7 +212,7 @@ fn lookup_never_fills_or_mutates_slots_for_activation() {
     let cap_a = cache
         .capture_with("00", key_a, |inputs| {
             fs::write(inputs.join("a"), b"a").unwrap();
-            Ok(fake_env(inputs, "shell-a"))
+            Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-a")))
         })
         .unwrap();
     let inputs_dir = cap_a.inputs_dir.clone();
@@ -232,7 +232,7 @@ fn keep_across_exec_holds_shared_lock_for_child_lifetime() {
     let cap = cache
         .capture_with("00", key_a, |inputs| {
             fs::write(inputs.join("a"), b"a").unwrap();
-            Ok(fake_env(inputs, "shell-a"))
+            Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-a")))
         })
         .unwrap();
 
@@ -268,7 +268,7 @@ fn capture_key_separates_flake_lock_derivation_trust_and_salt() {
     let cap = cache
         .capture_with("00", base, |inputs| {
             fs::write(inputs.join("a"), b"a").unwrap();
-            Ok(fake_env(inputs, "base"))
+            Ok(CaptureAttempt::Captured(fake_env(inputs, "base")))
         })
         .unwrap();
     drop(cap);
@@ -297,7 +297,7 @@ fn capture_key_separates_flake_lock_derivation_trust_and_salt() {
 }
 
 #[test]
-fn sandbox_error_does_not_destroy_existing_slot() {
+fn setup_and_sandbox_errors_do_not_destroy_existing_slot() {
     let temp = tempfile::tempdir().unwrap();
     let cache = make_cache(temp.path());
     let key_a = key(b"lock-a", "/nix/store/aaa-shell-a.drv", b"trust-a");
@@ -306,7 +306,7 @@ fn sandbox_error_does_not_destroy_existing_slot() {
     let cap_a = cache
         .capture_with("00", key_a, |inputs| {
             fs::write(inputs.join("a"), b"a").unwrap();
-            Ok(fake_env(inputs, "shell-a"))
+            Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-a")))
         })
         .unwrap();
     let fill_a = cap_a.fill.clone();
@@ -321,12 +321,50 @@ fn sandbox_error_does_not_destroy_existing_slot() {
         .unwrap_err();
     assert!(matches!(err, BuildError::Sandbox(_)));
 
-    // Slot 00 and Shell A's cached record remain intact.
+    // A setup error (BuildError::Invalid) on a verified slot also leaves the
+    // slot and its existing cached records intact.
+    let err = cache
+        .capture_with("00", key_b, |_| {
+            Err(BuildError::Invalid("stdenv setup failed".into()))
+        })
+        .unwrap_err();
+    assert!(matches!(err, BuildError::Invalid(_)));
+
     let hit_a = cache
         .lookup(key_a)
         .unwrap()
         .expect("Shell A should survive");
     assert_eq!(hit_a.fill, fill_a);
+}
+
+#[test]
+fn same_thread_exclusive_operation_while_holding_capture_fails_instead_of_deadlocking() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = make_cache(temp.path());
+    let key_a = key(b"lock-a", "/nix/store/aaa-shell-a.drv", b"trust-a");
+    let key_b = key(b"lock-b", "/nix/store/bbb-shell-b.drv", b"trust-b");
+
+    let cap_a = cache
+        .capture_with("00", key_a, |inputs| {
+            fs::write(inputs.join("a"), b"a").unwrap();
+            Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-a")))
+        })
+        .unwrap();
+
+    // Holding cap_a on this thread must fail fast rather than self-deadlocking
+    // on flock(2) when attempting a miss refill or empty_slot on the same slot.
+    assert!(matches!(
+        cache.capture_with("00", key_b, |_| Ok(CaptureAttempt::SlotMismatch)),
+        Err(BuildError::Invalid(_))
+    ));
+    assert!(matches!(
+        cache.empty_slot("00"),
+        Err(BuildError::Invalid(_))
+    ));
+
+    // Dropping cap_a releases the thread's lock, allowing empty_slot to succeed.
+    drop(cap_a);
+    cache.empty_slot("00").unwrap();
 }
 
 #[test]
