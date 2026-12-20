@@ -202,53 +202,55 @@ mise_dev_exclude=()
 } < "$mise_dev_dir/exclude_dirs" || builtin exit 125
 # When excluded directories are configured and the command name has no `/`,
 # look it up on the post-hook `PATH` while skipping those directories, without
-# altering the `PATH` passed to the executed command.
+# altering the `PATH` passed to the executed command. An unset `PATH` falls back
+# to `.`, matching Bash's `exec` lookup.
+mise_dev_resolved=
 if builtin test "${#mise_dev_exclude[@]}" -gt 0 &&
     builtin test "${mise_dev_argv[0]}" = "${mise_dev_argv[0]#*/}"; then
-    mise_dev_resolved=
-    if builtin test -n "${PATH+set}"; then
-        mise_dev_rest=${PATH}:
-        while builtin test -n "$mise_dev_rest"; do
-            mise_dev_entry=${mise_dev_rest%%:*}
-            mise_dev_rest=${mise_dev_rest#*:}
-            if builtin test -z "$mise_dev_entry"; then
-                mise_dev_norm=.
-            else
-                mise_dev_norm=$mise_dev_entry
-                while builtin test "${#mise_dev_norm}" -gt 1 &&
-                    builtin test "${mise_dev_norm%/}" != "$mise_dev_norm"; do
-                    mise_dev_norm=${mise_dev_norm%/}
-                done
-            fi
-            mise_dev_skip=
-            for mise_dev_excl in "${mise_dev_exclude[@]}"; do
-                if builtin test "$mise_dev_norm" = "$mise_dev_excl" ||
-                    builtin test "$mise_dev_norm" -ef "$mise_dev_excl"; then
-                    mise_dev_skip=1
-                    builtin break
-                fi
+    mise_dev_rest=${PATH-}:
+    while builtin test -n "$mise_dev_rest"; do
+        mise_dev_entry=${mise_dev_rest%%:*}
+        mise_dev_rest=${mise_dev_rest#*:}
+        if builtin test -z "$mise_dev_entry"; then
+            mise_dev_norm=.
+        else
+            mise_dev_norm=$mise_dev_entry
+            while builtin test "${#mise_dev_norm}" -gt 1 &&
+                builtin test "${mise_dev_norm%/}" != "$mise_dev_norm"; do
+                mise_dev_norm=${mise_dev_norm%/}
             done
-            if builtin test -n "$mise_dev_skip"; then
-                builtin continue
-            fi
-            if builtin test "$mise_dev_norm" = /; then
-                mise_dev_cand=/${mise_dev_argv[0]}
-            else
-                mise_dev_cand=$mise_dev_norm/${mise_dev_argv[0]}
-            fi
-            if builtin test -f "$mise_dev_cand" && builtin test -x "$mise_dev_cand"; then
-                mise_dev_resolved=$mise_dev_cand
+        fi
+        mise_dev_skip=
+        for mise_dev_excl in "${mise_dev_exclude[@]}"; do
+            if builtin test "$mise_dev_norm" = "$mise_dev_excl" ||
+                builtin test "$mise_dev_norm" -ef "$mise_dev_excl"; then
+                mise_dev_skip=1
                 builtin break
             fi
         done
-    fi
+        if builtin test -n "$mise_dev_skip"; then
+            builtin continue
+        fi
+        if builtin test "$mise_dev_norm" = /; then
+            mise_dev_cand=/${mise_dev_argv[0]}
+        else
+            mise_dev_cand=$mise_dev_norm/${mise_dev_argv[0]}
+        fi
+        if builtin test -f "$mise_dev_cand" && builtin test -x "$mise_dev_cand"; then
+            mise_dev_resolved=$mise_dev_cand
+            builtin break
+        fi
+    done
     if builtin test -z "$mise_dev_resolved"; then
         builtin printf '%s: command not found\n' "${mise_dev_argv[0]}" >&2
         builtin exit 127
     fi
-    mise_dev_argv[0]=$mise_dev_resolved
 fi
-builtin unset mise_dev_arg mise_dev_count mise_dev_opts mise_dev_exclude mise_dev_excl mise_dev_rest mise_dev_entry mise_dev_norm mise_dev_skip mise_dev_cand mise_dev_resolved
+builtin unset mise_dev_arg mise_dev_count mise_dev_opts mise_dev_exclude mise_dev_excl mise_dev_rest mise_dev_entry mise_dev_norm mise_dev_skip mise_dev_cand
+if builtin test -n "$mise_dev_resolved"; then
+    builtin exec -a "${mise_dev_argv[0]}" -- "$mise_dev_resolved" "${mise_dev_argv[@]:1}"
+fi
+builtin unset mise_dev_resolved
 builtin exec -- "${mise_dev_argv[@]}"
 "#
 );
@@ -2098,5 +2100,115 @@ set -- replaced
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&path, &bytes).unwrap();
         assert_eq!(command.status().unwrap().code(), Some(125));
+    }
+
+    #[test]
+    fn filtered_lookup_preserves_argv0_and_arguments() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shim_dir = root.join("shims");
+        let real_dir = root.join("real");
+        fs::create_dir(&shim_dir).unwrap();
+        fs::create_dir(&real_dir).unwrap();
+
+        write_script(&shim_dir, "mysh", "printf 'from-shim'");
+        std::os::unix::fs::symlink("/bin/sh", real_dir.join("mysh")).unwrap();
+        write_script(
+            &real_dir,
+            "argcheck",
+            r#"printf 'argc=%d|%s|%s' "$#" "${1-UNSET}" "${2-UNSET}""#,
+        );
+
+        fixture.env.insert(
+            "PATH".into(),
+            format!(
+                "{}:{}:/usr/bin:/bin",
+                shim_dir.display(),
+                real_dir.display()
+            )
+            .into(),
+        );
+
+        // Multi-call / symlinked binaries observe the original bare command
+        // name as argv[0], matching normal Bash PATH lookup.
+        let args = argv(&["mysh", "-c", r#"printf '%s' "$0""#]);
+        let output = launch(&fixture, Some(":"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&args), [&shim_dir])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"mysh", "{output:?}");
+
+        // Zero-argument invocation does not pass a spurious empty argument.
+        fresh(&fixture);
+        let no_args = argv(&["argcheck"]);
+        let output = launch(&fixture, Some(":"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&no_args), [&shim_dir])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"argc=0|UNSET|UNSET", "{output:?}");
+
+        // Empty arguments after argv[0] are preserved verbatim.
+        fresh(&fixture);
+        let with_empty = argv(&["argcheck", "", "two"]);
+        let output = launch(&fixture, Some(":"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&with_empty), [&shim_dir])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"argc=2||two", "{output:?}");
+    }
+
+    #[test]
+    fn filtered_lookup_handles_unset_path() {
+        let mut fixture = fixture();
+        let root = fixture.runtime.parent().unwrap().to_path_buf();
+        let shim_dir = root.join("shims");
+        let real_dir = root.join("real");
+        fs::create_dir(&shim_dir).unwrap();
+        fs::create_dir(&real_dir).unwrap();
+
+        write_script(&shim_dir, "mytool", "printf 'from-shim'");
+        write_script(&real_dir, "mytool", "printf 'from-cwd'");
+
+        // When the hook unsets PATH, filtered lookup falls back to `.` (matching
+        // Bash's `exec`), while still honoring `exclude_dirs`.
+        let args = argv(&["mytool"]);
+        let output = launch(&fixture, Some("unset PATH"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&args), [&shim_dir])
+            .unwrap()
+            .current_dir(&real_dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"from-cwd", "{output:?}");
+
+        // When `.` is an excluded directory, unset PATH fails closed with 127.
+        fresh(&fixture);
+        let output = launch(&fixture, Some("unset PATH"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&args), [&shim_dir])
+            .unwrap()
+            .current_dir(&shim_dir)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+
+        // When PATH is absent from the environment, Bash supplies its default
+        // PATH and filtered lookup finds standard commands on it.
+        fresh(&fixture);
+        fixture.env.remove(OsStr::new("PATH"));
+        let sh_args = argv(&["sh", "-c", "printf 'default-path-ok'"]);
+        let output = launch(&fixture, Some(":"), false)
+            .command_excluding_dirs(DevShellProgram::Command(&sh_args), [&shim_dir])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"default-path-ok", "{output:?}");
     }
 }
