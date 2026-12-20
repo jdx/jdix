@@ -56,7 +56,7 @@
 13	package	book	--version	y	
 13	package	crane-utils	--version	n	
 14	package	-	--version	y	packages
-14	shell	-	git --version	y	devShells
+14	shell	-	-	y	devShells
 14	package	action-validator	--version	n	
 14	package	actionlint	--version	n	
 14	package	air	--version	n	

@@ -7,7 +7,7 @@
 use super::{DirCache, git_snapshot, hex, installable, offline};
 use mise_pkg_nix_build::{
     BuildDirs, BuildError, ClosurePlan, LocalBuildReceipt, LocalFlake, LockedFetchPolicy,
-    LockedFetches, PlanOptions, Request,
+    LockedFetches, PlanOptions, Request, SubstitutionReceipt,
 };
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::Client;
@@ -146,15 +146,26 @@ pub(crate) fn plan_json(plan: &ClosurePlan) -> Value {
     })
 }
 
-/// The cold run: plan with a receipt, fetch and build into empty private
-/// store and build directories, then relocate into the empty prefix.
+/// What the cold run recorded, for the warm run to check against.
+enum Receipt {
+    /// The whole closure came from the binary cache.
+    Substitution(SubstitutionReceipt),
+    /// Something was fetched or built here.
+    Local(LocalBuildReceipt),
+}
+
+/// The cold run: a package the binary cache has whole is substituted into
+/// the empty private store and relocated into the empty prefix, as the
+/// library requires for a fully cached package. Otherwise plan with a
+/// receipt, fetch and build into empty private store and build
+/// directories, then relocate.
 fn cold(
     root: &LocalFlake,
     package: (&FlakeClosure, &str),
     fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
     mirror: &mut Mirror,
     work: &Path,
-) -> Result<(Value, LocalBuildReceipt), (Value, BuildError)> {
+) -> Result<(Value, Receipt), (Value, BuildError)> {
     let client = Client::default();
     let store = private_dir(&work.join("s")).map_err(|e| (json!({}), e.into()))?;
     let builds = private_dir(&work.join("b")).map_err(|e| (json!({}), e.into()))?;
@@ -162,6 +173,46 @@ fn cold(
     // every store path in the closure, so the name stays short.
     let prefix = private_dir(&work.join("c")).map_err(|e| (json!({}), e.into()))?;
     let start = Instant::now();
+    // None only when the cache definitely lacks the root: anything else
+    // fails closed rather than falling back to a local build.
+    let substituted = ClosurePlan::substitute_recorded(
+        package.0,
+        package.1,
+        &client,
+        &store,
+        &prefix,
+        &prefix,
+        |key| mirror.cache(key),
+    )
+    .map_err(|e| (json!({"plan_seconds": start.elapsed().as_secs_f64()}), e))?;
+    if let Some((report, receipt)) = substituted {
+        let seconds = start.elapsed().as_secs_f64();
+        let object = &report.objects[0];
+        return Ok((
+            json!({
+                "plan": {
+                    "output": package.1,
+                    "store_path": object.source.store_path,
+                    "cached": report.objects.len(),
+                    "fetches": 0,
+                    "builds": 0,
+                    "build_drvs": [],
+                    "fetch_drvs": [],
+                },
+                // Substitution plans and installs in one step.
+                "plan_seconds": seconds,
+                "seconds": seconds,
+                "substituted": true,
+                "cached": report.objects.len(),
+                "fetched": 0,
+                "built": 0,
+                "objects": report.objects.len(),
+                "package_path": object.path,
+                "package_store_path": object.source.store_path,
+            }),
+            Receipt::Substitution(receipt),
+        ));
+    }
     let plan = root
         .plan_recorded(
             package.0,
@@ -197,7 +248,7 @@ fn cold(
             "package_path": object.path,
             "package_store_path": object.source.store_path,
         }),
-        receipt,
+        Receipt::Local(receipt),
     ))
 }
 
@@ -205,12 +256,13 @@ fn cold(
 /// receipt offline against the same store and build directories, which
 /// checks that every input is still in place and builds or fetches
 /// nothing, and reuse the prefix the cold run relocated into, as a host
-/// keeps its install. Nothing is relocated again.
+/// keeps its install. Nothing is relocated again. A substituted package is
+/// checked offline against its signed narinfos and the prefix instead.
 fn warm(
     root: &LocalFlake,
     package: (&FlakeClosure, &str),
     fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
-    receipt: &LocalBuildReceipt,
+    receipt: &Receipt,
     work: &Path,
     cold: &Value,
 ) -> Result<Value, (Value, BuildError)> {
@@ -224,16 +276,26 @@ fn warm(
         .canonicalize()
         .map_err(|e| (json!({}), e.into()))?;
     let start = Instant::now();
-    receipt
-        .restore_package(
-            root,
-            package.0,
-            package.1,
-            &client,
-            BuildDirs::new(&store, &builds),
-            PlanOptions::new().with_fetches(fetches),
-        )
-        .map_err(|e| (json!({"seconds": start.elapsed().as_secs_f64()}), e))?;
+    let checked = || -> Result<(), BuildError> {
+        match receipt {
+            Receipt::Local(receipt) => {
+                receipt.restore_package(
+                    root,
+                    package.0,
+                    package.1,
+                    &client,
+                    BuildDirs::new(&store, &builds),
+                    PlanOptions::new().with_fetches(fetches),
+                )?;
+            }
+            Receipt::Substitution(receipt) => {
+                let prefix = work.join("c").canonicalize()?;
+                receipt.verify_relocated(package.0, package.1, &client, &store, &prefix)?;
+            }
+        }
+        Ok(())
+    };
+    checked().map_err(|e| (json!({"seconds": start.elapsed().as_secs_f64()}), e))?;
     let installed = cold["package_path"].as_str().map(Path::new);
     if !installed.is_some_and(Path::exists) {
         return Err((

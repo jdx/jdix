@@ -452,8 +452,10 @@ def drv_label(path):
 
 
 def shell_inputs(ctx, pid, tag):
-    """The names of a compared shell's inputs, from official Nix's
-    derivation: its build inputs, else its direct input derivations."""
+    """The names of what a compared shell puts on PATH, from official Nix's
+    derivation: its build inputs. Not its other input derivations: a hook
+    may name a tool by its path without putting it on PATH, so a smoke
+    command picked from those fails on both sides."""
     try:
         document = json.loads((ctx.results / "compare" / pid / tag / "shell.nix.json").read_text())
     except (OSError, ValueError):
@@ -468,8 +470,6 @@ def shell_inputs(ctx, pid, tag):
         value = structured.get(key, env.get(key, ""))
         paths += value if isinstance(value, list) else value.split()
     paths = [p for p in paths if isinstance(p, str) and p.startswith("/nix/store/")]
-    if not paths:
-        paths = ["/nix/store/" + d for d in drv.get("inputs", {}).get("drvs", drv.get("inputDrvs", {}))]
     return [drv_label(p.removesuffix(".drv")) for p in paths]
 
 
@@ -842,6 +842,10 @@ EXECVE = re.compile(r'^(\d+)\s+execve\("([^"]*)"')
 LOOPBACK = re.compile(r'inet_addr\("127\.|inet_pton\(AF_INET6, "::1"|"::ffff:127\.')
 
 
+# strace's own failure, as opposed to the traced tool's.
+STRACE_FAILURE = re.compile(r"^strace: ptrace\(.*$", re.M)
+
+
 def audit(trace):
     """Read an strace log of the offline invocation. Any non-loopback
     internet connection that was not refused for lack of a route is network
@@ -910,7 +914,10 @@ def native_selection(ctx, selection, row, work_root):
     # The library refuses directories others can write to, up to its own.
     work_root.mkdir(mode=0o700, exist_ok=True)
     os.chmod(work_root, 0o700)
-    for mode in ("online", "offline"):
+    # (mode, whether strace filters with seccomp-bpf). The list grows by one
+    # retry if strace itself fails the offline run.
+    attempts = [("online", True), ("offline", True)]
+    for mode, seccomp in attempts:
         work = work_root / f"{mode[:2]}"
         h.clear(work)
         work.mkdir(parents=True, mode=0o700)
@@ -932,8 +939,8 @@ def native_selection(ctx, selection, row, work_root):
             env["REAL_FLAKES_SMOKE"] = selection.smoke_script()
         trace = out / f"{mode}.strace"
         if mode == "offline" and linux_audit:
-            cmd = ["strace", "-f", "-qq", "--seccomp-bpf", "-e", "trace=connect,execve", "-e", "signal=none",
-                   "-o", str(trace), *cmd]
+            cmd = ["strace", "-f", "-qq", *(["--seccomp-bpf"] if seccomp else []),
+                   "-e", "trace=connect,execve", "-e", "signal=none", "-o", str(trace), *cmd]
         start = time.monotonic()
         with tempfile.TemporaryDirectory() as report, \
                 open(out / f"{mode}.out", "wb") as so, open(out / f"{mode}.err", "wb") as se:
@@ -949,6 +956,17 @@ def native_selection(ctx, selection, row, work_root):
         except (IndexError, ValueError):
             value = {"status": "error", "stage": "timeout" if rc == 124 else "crash",
                      "error": f"exit {rc}: {tail(out / f'{mode}.err', 1500)}"}
+            failed = STRACE_FAILURE.search(tail(out / f"{mode}.err", 10 ** 6))
+            if failed and mode == "offline" and linux_audit:
+                # strace itself failed (ptrace PTRACE_LISTEN EIO in a deep
+                # build tree), not the tool: retry once without seccomp-bpf,
+                # then count it as the audit's failure.
+                if seccomp:
+                    result["audit_retry"] = {"exit": rc, "error": failed.group(0)}
+                    attempts.append(("offline", False))
+                    h.clear(work)
+                    continue
+                value.update(stage="audit", error=f"strace failed: {failed.group(0)}")
         if value.get("status") != "ok" and "log" not in value:
             # A builder's own output goes to stderr: without it, "builder
             # failed with exit status: 1" names no cause.
