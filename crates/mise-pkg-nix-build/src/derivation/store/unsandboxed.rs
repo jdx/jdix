@@ -212,7 +212,11 @@ impl StorePlan {
         // holds fewer, or the processes can't be listed, keep the claims and
         // the build directory locked until this process exits. Either way,
         // the next build and the next sweep remove what is left after that.
-        if let Err(error) = child.settle() {
+        let settled = child.settle();
+        if let Some(capture) = &mut capture {
+            let _ = capture.drain_after_exit();
+        }
+        if let Err(error) = settled {
             if child.survivors_hold_every_lock {
                 for (_, claim) in claims {
                     claim.abandon();
@@ -229,9 +233,6 @@ impl StorePlan {
                 *keep = Keep::UntilExit;
             }
             return Err(error.into());
-        }
-        if let Some(capture) = &mut capture {
-            let _ = capture.drain_after_exit();
         }
         // Nothing reads the inputs any more: they leave the store.
         let inputs = release_inputs(inputs);
