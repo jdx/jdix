@@ -39,6 +39,12 @@ pub(super) fn reused_inputs(
     mise_pkg_relocate::check_reusable_prefix(inputs)?;
     match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
         Ok(report) => {
+            // Files the host labels as they are made, under a prefix it did
+            // not label, would pass this run and fail every later one, so
+            // they are refused now, while the directory can be emptied.
+            if let Err(err) = mise_pkg_relocate::check_reusable_tree(inputs) {
+                return Err(rolled_back(inputs, err));
+            }
             record_fingerprint(inputs, &report);
             Ok(report.objects)
         }
