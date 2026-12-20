@@ -991,7 +991,9 @@ fn copy_node(
         check_linked_python_cache(input, depth, paths)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         let old = fs::read_link(input)?;
-        let target = paths.link(&old, depth)?;
+        let target = paths
+            .link(&old, depth)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         if let Some(existing) = &state.existing {
             existing.link(output, &target)?;
         } else {
