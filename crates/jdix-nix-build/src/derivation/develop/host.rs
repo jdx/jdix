@@ -268,6 +268,10 @@ pub struct DevShellLaunch<'a> {
     /// `nix develop`. They are code: never exported, so a command or the
     /// user's shell started after the hook does not get them.
     pub functions: &'a str,
+    /// Names of the captured functions as reported by Bash (the captured
+    /// [super::DevShellEnv::function_names]), used to drop inherited
+    /// `BASH_FUNC_<name>%%` exports without scanning [Self::functions].
+    pub function_names: &'a [String],
     /// What the layers above the shell set in [Self::env], such as project
     /// tools, `[env]` and a task's variables. After the hook they are set
     /// again, so the hook cannot override them; a hook that keeps one from
@@ -383,7 +387,7 @@ impl DevShellLaunch<'_> {
             // A captured function replaces an inherited one of the same
             // name, but Bash would keep the inherited one's export, and so
             // pass the captured code to every command.
-            for name in function_names(self.functions) {
+            for name in self.function_names {
                 env.remove(OsStr::new(&format!("BASH_FUNC_{name}%%")));
             }
         }
@@ -649,19 +653,6 @@ fn path_change<'a>(
         .then(|| (prepend.to_vec(), remove))
 }
 
-/// The functions `declare -f` defines in `functions`: each starts with a
-/// line `name () ` at the start of a line, or `function name () `, a form
-/// some Bash versions may use for a reserved word. A here-document line of
-/// either form also counts, which only drops an inherited export of that
-/// name.
-fn function_names(functions: &str) -> impl Iterator<Item = &str> {
-    functions
-        .lines()
-        .filter_map(|line| line.strip_suffix(" () "))
-        .map(|name| name.strip_prefix("function ").unwrap_or(name))
-        .filter(|name| !name.is_empty() && !name.starts_with(char::is_whitespace))
-}
-
 fn is_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     chars
@@ -746,6 +737,7 @@ mod tests {
         runtime: std::path::PathBuf,
         env: BTreeMap<OsString, OsString>,
         above: BTreeMap<OsString, OsString>,
+        function_names: Vec<String>,
     }
 
     fn fixture() -> Fixture {
@@ -766,6 +758,7 @@ mod tests {
             runtime,
             env,
             above: BTreeMap::new(),
+            function_names: vec!["greet".into()],
         }
     }
 
@@ -775,6 +768,7 @@ mod tests {
             bash: Path::new("/bin/bash"),
             hook,
             functions: "greet () \n{ \n    echo \"hello $1\"\n}\n",
+            function_names: &fixture.function_names,
             above: &fixture.above,
             record,
             runtime: &fixture.runtime,
@@ -1696,10 +1690,30 @@ set -- replaced
     }
 
     #[test]
-    fn function_names_accept_the_function_keyword() {
-        let names: Vec<_> =
-            function_names("if () \n{ \n    :\n}\nfunction do () \n{ \n    :\n}\n").collect();
-        assert_eq!(names, ["if", "do"]);
+    fn heredoc_function_line_does_not_drop_inherited_export() {
+        let mut fixture = fixture();
+        fixture
+            .env
+            .insert("BASH_FUNC_greet%%".into(), "() {  echo caller\n}".into());
+        fixture
+            .env
+            .insert("BASH_FUNC_fake%%".into(), "() {  echo inherited\n}".into());
+        let functions = "greet () \n{ \n    cat <<'EOF'\nfake () \nEOF\n}\n";
+        let args = argv(&[
+            "/bin/bash",
+            "-c",
+            "type greet >/dev/null 2>&1 && echo greet; fake",
+        ]);
+        let launcher = DevShellLaunch {
+            functions,
+            ..launch(&fixture, Some(":"), false)
+        };
+        let output = launcher
+            .command(DevShellProgram::Command(&args))
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, b"inherited\n", "{output:?}");
     }
 
     #[test]

@@ -281,6 +281,10 @@ impl<'a> Eval<'a> {
             Head::Path(literal) if matches!(mode, Coercion::Explicit | Coercion::PathName) => {
                 // toString preserves the lexical suffix, even for a symlink
                 // or missing file. Plain text alone grants no import authority.
+                // A set starting `+` concatenation via a typed `outPath`
+                // (`PathName`) keeps the private origin so `flake-compat.nix`
+                // patterns like `import (sourceInfo + "" + "/flake.nix")`
+                // stay confined to the verified source tree.
                 self.charge(literal.target_len() + 128)?;
                 let (tree, path) = literal.target();
                 let root = if let Some(local) = self
@@ -294,6 +298,9 @@ impl<'a> Eval<'a> {
                         .map_err(|_| Error::Unsupported("path string coercion"))?
                         .1
                 };
+                if matches!(mode, Coercion::PathName) && output.is_empty() {
+                    output.origin = Some(literal.clone());
+                }
                 output.push_str(root);
                 if !path.is_empty() {
                     output.push('/');

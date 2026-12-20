@@ -106,6 +106,7 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) git: Option<&'a crate::ShallowGitSources<'a>>,
     pub(crate) fixed_nars: &'a FixedOutputNars<'a>,
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
+    pub(crate) cores: Option<u32>,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -282,6 +283,7 @@ impl ClosurePlan {
                 git: None,
                 fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
                 public_go_proxy: options.public_go_proxy,
+                cores: None,
             },
             fetch,
         )
@@ -300,6 +302,7 @@ impl ClosurePlan {
             git,
             fixed_nars,
             public_go_proxy,
+            cores,
         } = inputs;
         for path in sources.keys() {
             if !closure.sources.contains(path)
@@ -804,6 +807,7 @@ impl ClosurePlan {
             objects: cache.objects.values().cloned().collect(),
             bindings,
             sandbox_paths,
+            cores,
         };
         let json = serde_json::to_vec(&serde_json::json!({
             "version": 4,

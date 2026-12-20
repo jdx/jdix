@@ -71,6 +71,7 @@ impl ClosurePlan {
                 git: None,
                 fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
                 public_go_proxy: options.public_go_proxy,
+                cores: None,
             },
             fetch,
         )
@@ -155,6 +156,7 @@ impl LocalFlake {
                 git: options.shallow_git,
                 fixed_nars: &FixedOutputNars::default(),
                 public_go_proxy: options.public_go_proxy,
+                cores: options.cores,
             },
             fetch,
         )

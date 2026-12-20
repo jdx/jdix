@@ -151,6 +151,7 @@ fn mirrors(s: &Scratch, text: &str) -> StoreInputs {
         }],
         bindings: BTreeMap::from([(Input::Source(MIRRORS[11..].into()), MIRRORS.into())]),
         sandbox_paths: Default::default(),
+        cores: None,
     }
 }
 
@@ -551,6 +552,7 @@ fn tool(s: &Scratch, shell: &[u8]) -> StoreInputs {
             TOOL.into(),
         )]),
         sandbox_paths: Default::default(),
+        cores: None,
     }
 }
 
@@ -976,6 +978,7 @@ fn zig_mirrors(s: &Scratch, text: &str) -> StoreInputs {
         }],
         bindings: BTreeMap::from([(Input::Source(ZIG_MIRRORS[11..].into()), ZIG_MIRRORS.into())]),
         sandbox_paths: Default::default(),
+        cores: None,
     }
 }
 
@@ -1472,6 +1475,7 @@ fn realizes_the_pinned_hello_source_natively() {
         }],
         bindings: BTreeMap::from([(Input::Source(MIRRORS[11..].into()), MIRRORS.into())]),
         sandbox_paths: Default::default(),
+        cores: None,
     };
     let graph = BuildGraph::from_json(HELLO.as_bytes(), HELLO_DRV, &s.builds, &inputs).unwrap();
     // No binary cache: download from the GNU mirrors and check the hash.

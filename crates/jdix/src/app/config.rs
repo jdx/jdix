@@ -26,6 +26,9 @@ pub struct Config {
     pub bash_prompt_prefix: Option<String>,
     pub bash_prompt_suffix: Option<String>,
     pub connect_timeout: u64,
+    /// `cores` from nix.conf, `--option cores`, or `--cores`. `0` means every
+    /// available CPU, as in Nix.
+    pub cores: Option<u32>,
     /// `offline = true` in jdix's own configuration.
     pub offline: bool,
     /// Settings jdix read but does not use, for `-v`.
@@ -45,6 +48,7 @@ impl Default for Config {
             bash_prompt_prefix: None,
             bash_prompt_suffix: None,
             connect_timeout: 10,
+            cores: None,
             offline: false,
             ignored: BTreeSet::new(),
         }
@@ -81,10 +85,8 @@ impl Config {
             config.accept_flake_config = accept;
         }
         config.refuse_flake_config = refused(globals);
-        if let Some(cores) = globals.cores.filter(|&n| n != 1) {
-            super::warn(&format!(
-                "jdix ignores 'cores = {cores}': builders always see NIX_BUILD_CORES=1"
-            ));
+        if let Some(cores) = globals.cores {
+            config.cores = Some(cores);
         }
         if globals.no_warn_dirty {
             config.warn_dirty = false;
@@ -110,6 +112,7 @@ impl Config {
         let mut config = Self {
             substituters: nix.substituters,
             trusted_public_keys: nix.trusted_public_keys,
+            cores: nix.cores,
             ..Self::default()
         };
         let user = xdg_config().map(|dir| dir.join("jdix").join("config.toml"));
@@ -125,6 +128,9 @@ impl Config {
         }
         if globals.no_warn_dirty {
             config.warn_dirty = false;
+        }
+        if let Some(cores) = globals.cores {
+            config.cores = Some(cores);
         }
         if let Some(system) = &globals.system {
             config.system = Some(system.clone());
@@ -233,6 +239,11 @@ impl Config {
                 self.connect_timeout = value.parse().map_err(|_| {
                     Error::msg(format!("invalid value '{value}' for setting '{name}'"))
                 })?
+            }
+            "cores" => {
+                self.cores = Some(value.parse().map_err(|_| {
+                    Error::msg(format!("invalid value '{value}' for setting '{name}'"))
+                })?)
             }
             "experimental-features" => {}
             _ => {
@@ -403,5 +414,16 @@ mod tests {
         c.read_text("include other.conf\n!include missing.conf\n", dir.path(), 0)
             .unwrap();
         assert!(!c.warn_dirty);
+    }
+
+    #[test]
+    fn cores_setting_is_parsed_and_not_ignored() {
+        let mut c = Config::default();
+        c.read_text("cores = 4\n", Path::new("/"), 0).unwrap();
+        assert_eq!(c.cores, Some(4));
+        assert!(!c.ignored.contains("cores"));
+        c.set("cores", "0").unwrap();
+        assert_eq!(c.cores, Some(0));
+        assert!(c.set("cores", "all").is_err());
     }
 }

@@ -66,6 +66,10 @@ pub struct StoreInputs {
     /// as well. Paths under `/nix`, `/build`, `/proc`, `/dev` and `/etc` are
     /// reserved.
     pub sandbox_paths: BTreeMap<String, String>,
+    /// Parallelism exposed to builders as `NIX_BUILD_CORES`. `0` means every
+    /// available CPU, as in Nix. `None` defaults to `1`. Not part of the
+    /// recipe ID or build directory.
+    pub cores: Option<u32>,
 }
 
 /// One isolated build that sees its inputs at their original store paths:
@@ -404,6 +408,14 @@ impl Pool {
     }
 }
 
+pub(crate) fn build_cores(cores: Option<u32>) -> usize {
+    match cores {
+        Some(0) => std::thread::available_parallelism().map_or(1, usize::from),
+        Some(n) => n as usize,
+        None => 1,
+    }
+}
+
 /// Shared inputs of a store-path build. Validated by the caller.
 pub(crate) struct Context<'a> {
     pub builds: &'a Path,
@@ -413,6 +425,9 @@ pub(crate) struct Context<'a> {
     /// outputs then get their own recipe ID and build directory, so a
     /// sandboxed plan never reuses them.
     pub sandboxed: bool,
+    /// Parallelism exposed as `NIX_BUILD_CORES` (`0` = every CPU, `None` = 1).
+    /// Excluded from recipe IDs and build directories, as in Nix.
+    pub cores: Option<u32>,
 }
 
 impl StorePlan {
@@ -450,6 +465,7 @@ impl StorePlan {
             pool: &pool,
             sandbox_paths: &inputs.sandbox_paths,
             sandboxed: true,
+            cores: inputs.cores,
         };
         Self::prepare(&drv, &json, &context, &inputs.bindings)
     }
@@ -545,12 +561,13 @@ impl StorePlan {
             &sandbox_paths,
         ))?);
 
+        let cores = build_cores(context.cores).to_string();
         // Nix's order: defaults, the derivation, then forced build variables.
         let mut env: BTreeMap<String, String> = [
             ("PATH", "/path-not-set"),
             ("HOME", "/homeless-shelter"),
             ("NIX_STORE", "/nix/store"),
-            ("NIX_BUILD_CORES", "1"),
+            ("NIX_BUILD_CORES", cores.as_str()),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))

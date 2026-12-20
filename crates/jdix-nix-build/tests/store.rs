@@ -96,6 +96,7 @@ fn inputs(objects: &Path, shell: &[u8]) -> StoreInputs {
             ),
         ]),
         sandbox_paths: BTreeMap::from([("/bin/sh".into(), format!("{BUSYBOX}/bin/sh"))]),
+        cores: None,
     }
 }
 
@@ -467,6 +468,7 @@ fn builds_and_stages_symlink_root_outputs_in_bubblewrap() {
             ),
         ]),
         sandbox_paths: BTreeMap::new(),
+        cores: None,
     };
 
     const WRAP_DRV: &str = "88888888888888888888888888888888-wrap.drv";

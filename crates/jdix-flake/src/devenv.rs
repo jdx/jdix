@@ -533,6 +533,17 @@ fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Capt
         attribute: closure.attribute.clone(),
     };
     let with_origin = |mut captured: Captured| {
+        if let Some(var) = captured
+            .env
+            .get_mut("variables")
+            .and_then(|v| v.get_mut("NIX_BUILD_CORES"))
+            .and_then(Value::as_object_mut)
+        {
+            var.insert(
+                "value".into(),
+                Value::String(build_cores(session.settings.cores)),
+            );
+        }
         captured.origin = Some(origin.clone());
         captured
     };
@@ -646,13 +657,17 @@ fn local_plan(
     let (store, builds) = (work.join("store"), work.join("builds"));
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
+    let mut options = jdix_nix_build::PlanOptions::new()
+        .with_inputs(inputs)
+        .with_fetches(fetches);
+    if let Some(cores) = session.settings.cores {
+        options = options.with_cores(cores);
+    }
     let recorded = snapshot.plan_dev_shell_recorded(
         closure,
         &session.client.borrow(),
         jdix_nix_build::BuildDirs::new(&store, &builds),
-        jdix_nix_build::PlanOptions::new()
-            .with_inputs(inputs)
-            .with_fetches(fetches),
+        options,
         |key: &str| session.substitute(key),
     )?;
     crate::realise::announce(&*session.report, recorded.plan());
@@ -660,6 +675,15 @@ fn local_plan(
     let (plan, _receipt) =
         recorded.realize_dev_shell_trusted_with_requests(closure, |request| send(request))?;
     Ok(plan)
+}
+
+fn build_cores(cores: Option<u32>) -> String {
+    match cores {
+        Some(0) | None => std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .to_string(),
+        Some(n) => n.to_string(),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -701,10 +725,8 @@ fn capture_plan(
                 let v = match name.as_str() {
                     "name" => format!("{v}-env"),
                     "OLDPWD" => String::new(),
-                    // As a builder sees it with `cores = 0`: every CPU.
-                    "NIX_BUILD_CORES" => std::thread::available_parallelism()
-                        .map_or(1, usize::from)
-                        .to_string(),
+                    // As a builder sees it: `0` (or unset) means every CPU.
+                    "NIX_BUILD_CORES" => build_cores(session.settings.cores),
                     _ => logical(v),
                 };
                 let kind = if matches!(var, ShellVariable::Exported(_)) {
