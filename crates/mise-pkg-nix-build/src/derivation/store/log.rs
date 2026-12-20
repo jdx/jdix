@@ -76,6 +76,9 @@ mod linux {
     pub(in super::super) struct Capture {
         task: Task,
         reader: PipeReader,
+        line: LineBuffer,
+        pending: Vec<u8>,
+        eof: bool,
     }
 
     impl Capture {
@@ -91,58 +94,89 @@ mod linux {
             let task = Task::start(format!("building {name}"));
             let (reader, writer) = io::pipe()?;
             command.stdout(writer.try_clone()?).stderr(writer);
-            Ok(Some(Self { task, reader }))
+            Ok(Some(Self {
+                task,
+                reader,
+                line: LineBuffer::default(),
+                pending: Vec::new(),
+                eof: false,
+            }))
         }
 
-        /// Drain the pipe while waiting for `child` to exit.
-        pub(in super::super) fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+        /// Drain the pipe while `child` runs and return as soon as `child`
+        /// exits, before waiting for leftover pipe holders or emitting the
+        /// final buffered burst, so callers such as unsandboxed builds can
+        /// terminate leftover processes first.
+        pub(in super::super) fn wait_running(
+            &mut self,
+            child: &mut Child,
+        ) -> io::Result<ExitStatus> {
             // Reading non-blockingly on this thread avoids a detached reader
             // thread that would leak if a background process kept the pipe open.
             let flags = fcntl_getfl(&self.reader).map_err(io::Error::from)?;
             fcntl_setfl(&self.reader, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
 
-            let mut line = LineBuffer::default();
-            let mut exited: Option<(ExitStatus, Instant)> = None;
-            let mut last_check = Instant::now();
+            let mut buffer = [0u8; 8192];
             loop {
-                let eof = if exited.is_some() {
-                    drain_bounded(&mut self.reader, &mut line, &self.task)?
-                } else {
-                    drain_running(
-                        &mut self.reader,
-                        &mut line,
-                        &self.task,
-                        child,
-                        &mut exited,
-                        &mut last_check,
-                    )?
-                };
-                if eof {
-                    break;
-                }
-                if exited.is_none() {
-                    if let Some(status) = child.try_wait()? {
-                        exited = Some((status, Instant::now()));
-                        continue;
-                    }
-                    last_check = Instant::now();
-                }
-                let wait = match exited {
-                    Some((_, at)) => match DRAIN.checked_sub(at.elapsed()) {
-                        Some(left) if !left.is_zero() => left.min(POLL),
-                        _ => {
-                            let _ = drain_bounded(&mut self.reader, &mut line, &self.task)?;
+                while !self.eof {
+                    match self.reader.read(&mut buffer) {
+                        Ok(0) => {
+                            self.eof = true;
                             break;
                         }
-                    },
-                    None => POLL,
-                };
-                wait_readable(&self.reader, wait);
+                        Ok(read) => {
+                            self.pending.extend_from_slice(&buffer[..read]);
+                            // Check whether the builder exited before invoking a
+                            // potentially slow progress sink.
+                            if let Some(status) = child.try_wait()? {
+                                return Ok(status);
+                            }
+                            self.flush_pending();
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+                if self.eof {
+                    return child.wait();
+                }
+                wait_readable(&self.reader, POLL);
             }
-            line.finish(|text| self.task.log(text));
-            match exited {
-                Some((status, _)) => Ok(status),
-                None => child.wait(),
+        }
+
+        /// Drain any remaining output after the builder (and any settled
+        /// descendants) have exited, waiting at most [DRAIN] if an untracked
+        /// process still holds the pipe open.
+        pub(in super::super) fn drain_after_exit(&mut self) -> io::Result<()> {
+            self.flush_pending();
+            let started = Instant::now();
+            while !self.eof {
+                self.eof = drain_bounded(&mut self.reader, &mut self.line, &self.task)?;
+                if self.eof {
+                    break;
+                }
+                let Some(left) = DRAIN.checked_sub(started.elapsed()) else {
+                    let _ = drain_bounded(&mut self.reader, &mut self.line, &self.task)?;
+                    break;
+                };
+                if left.is_zero() {
+                    let _ = drain_bounded(&mut self.reader, &mut self.line, &self.task)?;
+                    break;
+                }
+                wait_readable(&self.reader, left.min(POLL));
+            }
+            self.line.finish(|text| self.task.log(text));
+            Ok(())
+        }
+
+        fn flush_pending(&mut self) {
+            if !self.pending.is_empty() {
+                self.line.push(&self.pending, |text| self.task.log(text));
+                self.pending.clear();
             }
         }
 
@@ -166,38 +200,12 @@ mod linux {
         let mut child = command.spawn().map_err(SandboxError::Launch)?;
         // Our copies of the write end, so the pipe ends with the builder's.
         drop(command);
-        let status = capture.wait(&mut child)?;
+        let status = capture.wait_running(&mut child)?;
+        capture.drain_after_exit()?;
         if status.success() {
             capture.finish();
         }
         Ok(status)
-    }
-
-    fn drain_running(
-        reader: &mut PipeReader,
-        line: &mut LineBuffer,
-        task: &Task,
-        child: &mut Child,
-        exited: &mut Option<(ExitStatus, Instant)>,
-        last_check: &mut Instant,
-    ) -> io::Result<bool> {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => return Ok(true),
-                Ok(read) => line.push(&buffer[..read], |text| task.log(text)),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Err(e) => return Err(e),
-            }
-            if last_check.elapsed() >= POLL {
-                if let Some(status) = child.try_wait()? {
-                    *exited = Some((status, Instant::now()));
-                    return Ok(false);
-                }
-                *last_check = Instant::now();
-            }
-        }
     }
 
     fn drain_bounded(

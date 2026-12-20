@@ -230,6 +230,9 @@ impl StorePlan {
             }
             return Err(error.into());
         }
+        if let Some(capture) = &mut capture {
+            let _ = capture.drain_after_exit();
+        }
         // Nothing reads the inputs any more: they leave the store.
         let inputs = release_inputs(inputs);
         let status = status?;
@@ -602,7 +605,7 @@ impl Reap {
             .take()
             .ok_or_else(|| io::Error::other("builder already waited for"))?;
         match capture {
-            Some(capture) => capture.wait(&mut child),
+            Some(capture) => capture.wait_running(&mut child),
             None => child.wait(),
         }
     }
