@@ -11,6 +11,12 @@
 //! cookies and no proxy variables. A caller that honors a proxy passes it as
 //! [Proxy], whose credentials go only to the proxy. Bodies are returned as sent, without content decoding. Callers
 //! verify what they download against a signature or a pinned hash.
+//!
+//! Each response body is a [mise_pkg_core::progress] task labeled
+//! `downloading <url>`, counting bytes against the `Content-Length` when the
+//! server sends one. It ends when the body is dropped, as failed if a read
+//! failed.
+use mise_pkg_core::progress::Task;
 use std::fmt;
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -172,11 +178,34 @@ pub fn is_not_found(err: &io::Error) -> bool {
 /// A response body, read from the connection as the caller reads it.
 pub struct Body {
     reader: BodyReader<'static>,
+    task: Option<Task>,
 }
 
 impl Read for Body {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.reader.read(buf)
+        match self.reader.read(buf) {
+            Ok(n) => {
+                if let Some(task) = &self.task {
+                    task.advance(n as u64);
+                }
+                Ok(n)
+            }
+            Err(err) => {
+                if let Some(task) = self.task.take() {
+                    task.fail();
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        // A caller may stop reading once it has what it needs.
+        if let Some(task) = self.task.take() {
+            task.finish();
+        }
     }
 }
 
@@ -346,8 +375,14 @@ fn request(
     if !(200..300).contains(&status) {
         return Err(io::Error::other(Status(status)));
     }
+    let body = response.into_body();
+    let task = Task::bytes(
+        format!("downloading {}", redact_url(url)),
+        body.content_length(),
+    );
     Ok(Body {
-        reader: response.into_body().into_reader(),
+        reader: body.into_reader(),
+        task: Some(task),
     })
 }
 
@@ -577,6 +612,41 @@ mod tests {
     ) -> io::Result<Vec<u8>> {
         let body = request(&server.agent(), &server.url(path), headers, body)?;
         read_limited(body, 1 << 20)
+    }
+
+    #[test]
+    fn a_download_reports_its_bytes() {
+        use mise_pkg_core::progress::{Event, Outcome, Recorder, Unit, outcomes};
+        let server = Server::start(|_, _| ok(vec![7; 3000]));
+        let url = server.url("/nar");
+        let (bytes, events) = Recorder::record(|| fetch(&server, "/nar", &[], None).unwrap());
+        assert_eq!(bytes.len(), 3000);
+        assert!(matches!(
+            &events[0],
+            Event::Start { label, unit: Unit::Bytes, total: Some(3000), parent: None, .. }
+                if *label == format!("downloading {url}")
+        ));
+        let counted: u64 = events
+            .iter()
+            .map(|event| match event {
+                Event::Advance { by, .. } => *by,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(counted, 3000);
+        assert_eq!(
+            outcomes(&events),
+            [(format!("downloading {url}"), Outcome::Done)]
+        );
+    }
+
+    #[test]
+    fn a_failed_request_reports_nothing() {
+        use mise_pkg_core::progress::Recorder;
+        let server = Server::start(|_, _| status(404));
+        let (result, events) = Recorder::record(|| fetch(&server, "/missing", &[], None));
+        assert!(result.is_err());
+        assert_eq!(events, []);
     }
 
     #[test]

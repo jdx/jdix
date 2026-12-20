@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Blocking HTTPS-only downloads with rustls and the system's root certificates"
 
 [dependencies]
+mise-pkg-core.workspace = true
 # ring rather than aws-lc-rs, whose OpenSSL-licensed code deny.toml does not allow.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # The system's roots. webpki-roots carries CDLA-licensed data.

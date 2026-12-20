@@ -171,6 +171,8 @@ impl Fixture {
             .env("XDG_CONFIG_DIRS", &self.config)
             .env("NIX_CONF_DIR", &self.config)
             .env("JDIX_ROOT", &self.root)
+            // Exact stderr: no progress lines, however slow the host.
+            .env("JDIX_PROGRESS", "0")
             .env(
                 "NIX_CONFIG",
                 format!(

@@ -8,6 +8,7 @@ use super::{Built, STORE, StorePlan, bound_name, references, relocation_trees, r
 use crate::BuildError::{self, Invalid, Unsupported};
 use crate::{SandboxError, output, sandbox};
 use mise_pkg_core::FileLock;
+use mise_pkg_core::progress::{self, Task};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal};
 use std::collections::BTreeSet;
@@ -425,6 +426,15 @@ impl StorePlan {
         };
         let mut sandboxed =
             sandbox::isolate_store_command(&read, &write, store, build, grants, &command)?;
+        // With progress shown, the builder's lines are reported, not
+        // copied to stderr: the host shows them.
+        let task = progress::enabled().then(|| {
+            Task::start(format!(
+                "building {}",
+                super::log::display_name(self.outputs.values().map(String::as_str))
+            ))
+        });
+        let logger = task.as_ref().map(Task::logger);
         // Like Nix, give the builder a pipe for its output, never this
         // process's stderr: LLVM tools fail when they cannot inspect their
         // output stream, and a log file outside the sandbox hides it.
@@ -450,7 +460,10 @@ impl StorePlan {
         let reader = thread::spawn({
             let stop = stop.clone();
             move || {
-                forward(log, &stop);
+                match logger {
+                    Some(logger) => report(log, &stop, &logger),
+                    None => forward(log, &stop),
+                }
                 let _ = finished.send(());
             }
         });
@@ -483,6 +496,9 @@ impl StorePlan {
         }
         if !status.success() {
             return Err(BuildError::Failed(status));
+        }
+        if let Some(task) = task {
+            task.finish();
         }
 
         // The sandbox lets the builder create only its outputs, but check
@@ -1047,6 +1063,22 @@ fn forward(log: io::PipeReader, stop: &AtomicBool) {
             }
         }
     }
+}
+
+/// Report the builder's output as log lines until it ends or `stop` is set.
+fn report(log: io::PipeReader, stop: &AtomicBool, logger: &progress::Logger) {
+    let mut buffer = [0; 8192];
+    let mut line = super::log::LineBuffer::default();
+    while wait(&log, PollFlags::IN, stop) {
+        let read = match (&log).read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        line.push(&buffer[..read], |text| logger.log(text));
+    }
+    line.finish(|text| logger.log(text));
 }
 
 /// Wait until `fd` is ready for `events`, checking `stop` every 100 ms.

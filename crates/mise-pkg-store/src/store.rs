@@ -5,6 +5,7 @@ use crate::{
     derivation::FixedHash,
     metadata::{MAX_CLOSURE_SIZE, MAX_FILE_SIZE, PREFIX},
 };
+use mise_pkg_core::progress::Task;
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{HashMap, HashSet};
@@ -474,9 +475,12 @@ impl Client {
             }
             .into());
         }
+        let task = Task::start("looking up store paths");
         let Some(objects) = resolve_caches(roots, caches)? else {
+            task.finish();
             return Ok(None);
         };
+        task.finish();
         validate(&objects)?;
         // Cover stage cleanup, publication and warm verification. Concurrent
         // installers share this lock. Only a GC snapshot needs exclusivity.
@@ -575,6 +579,7 @@ impl Client {
         } else {
             known
         };
+        let task = Task::counted("installing store paths", objects.len() as u64);
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
         let mut transfer_budget = MAX_CLOSURE_SIZE;
@@ -591,6 +596,7 @@ impl Client {
                 continue;
             }
             let name = &object.store_path[PREFIX.len()..];
+            task.message(object.store_path.clone());
             let path = store.join(name);
             let links = nar::Links {
                 store: &store,
@@ -670,6 +676,7 @@ impl Client {
             // A dependent's own sync precedes its rename, so it can never
             // be durable without this object.
             verified.insert(object.store_path.as_str());
+            task.advance(1);
         }
         // Each object's contents were synced before its rename, so syncing
         // the store directory, which holds every rename, covers them all.
@@ -683,6 +690,7 @@ impl Client {
                 })?;
             }
         }
+        task.finish();
         let installed = objects
             .into_iter()
             .map(|record| Installed {

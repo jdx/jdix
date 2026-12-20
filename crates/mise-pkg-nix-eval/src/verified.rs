@@ -509,6 +509,29 @@ enum Job<'r> {
     Print(AttributeRequest<'r>),
 }
 
+impl Job<'_> {
+    /// What evaluating this job is called in progress.
+    fn label(&self) -> String {
+        let fragment = |name: &Option<&str>| match name {
+            Some(name) if !name.is_empty() => format!(" {name}"),
+            _ => String::new(),
+        };
+        match self {
+            Job::Closure { installable, .. } => match installable {
+                Installable::Package("") => "evaluating the default package".into(),
+                Installable::Package(name) => format!("evaluating {name}"),
+                Installable::DevShell(name) => format!("evaluating dev shell{}", fragment(name)),
+                Installable::App(name) => format!("evaluating app{}", fragment(name)),
+            },
+            Job::Print(request) => match request.attribute {
+                Attribute::Fragment("") => "evaluating the default package".into(),
+                Attribute::Fragment(name) => format!("evaluating {name}"),
+                Attribute::Outputs => "evaluating flake outputs".into(),
+            },
+        }
+    }
+}
+
 enum Outcome {
     Closure(closure::Selection, BTreeSet<String>),
     Printed(Option<String>, crate::Printed),
@@ -600,7 +623,8 @@ fn run_locked(
         sources.push(archive);
     }
     let limits = options.profile.limits();
-    on_worker(&limits, || {
+    let task = mise_pkg_core::progress::Task::start(job.label());
+    let result = on_worker(&limits, || {
         let (mut bundle, expr) = Bundle::from_archives_with_extras(
             "null",
             &sources,
@@ -700,7 +724,11 @@ fn run_locked(
             }
         }
         Ok((Outcome::Closure(result, imported_outputs), ignored))
-    })
+    });
+    if result.is_ok() {
+        task.finish();
+    }
+    result
 }
 
 // Revision metadata for a locked input.

@@ -1275,6 +1275,7 @@ version = "0.0.3"
 dependencies = [
  "hex",
  "md-5",
+ "mise-pkg-core",
  "serde",
  "serde_json",
  "sha1",
@@ -1290,6 +1291,7 @@ dependencies = [
  "data-encoding",
  "exacl",
  "memchr",
+ "mise-pkg-core",
  "object",
  "rustix",
  "sha2 0.11.3",

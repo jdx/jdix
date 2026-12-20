@@ -150,10 +150,29 @@ fn mixed_cache_install_keeps_each_archive_on_its_signing_origin() {
 
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");
-    let installed = Client::install_verbatim_from_caches(ROOT, &store, &mut caches)
-        .unwrap()
-        .unwrap();
+    let (installed, events) = mise_pkg_core::progress::Recorder::record(|| {
+        Client::install_verbatim_from_caches(ROOT, &store, &mut caches)
+    });
+    let installed = installed.unwrap().unwrap();
     assert_eq!(installed.len(), 2);
+    // Dependencies install first, each counted once.
+    use mise_pkg_core::progress::{Event, Outcome, outcomes};
+    let progress: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Message { message, .. } => Some(message.clone()),
+            Event::Advance { by, .. } => Some(format!("+{by}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(progress, [DEP, "+1", ROOT, "+1"]);
+    assert_eq!(
+        outcomes(&events),
+        [
+            ("looking up store paths".to_owned(), Outcome::Done),
+            ("installing store paths".to_owned(), Outcome::Done),
+        ]
+    );
     assert_eq!(fs::read(installed[0].path.join("bin")).unwrap(), b"data");
     assert_eq!(fs::read(&installed[1].path).unwrap(), b"dependency");
 }

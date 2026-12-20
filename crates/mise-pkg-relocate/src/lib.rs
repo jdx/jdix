@@ -13,6 +13,7 @@ mod terminfo;
 mod tests;
 mod tree;
 
+use mise_pkg_core::progress::Task;
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -633,7 +634,16 @@ fn copy_all(
     if sealing {
         tree::clear_acl(output)?;
     }
+    let task = Task::counted(
+        if sealing {
+            "relocating store paths"
+        } else {
+            "verifying store paths"
+        },
+        sources.len() as u64,
+    );
     for (source, input) in sources {
+        task.message(source.store_path.clone());
         #[cfg(target_os = "linux")]
         if let Some(linkable) = &state.linkable {
             state.link = linkable.contains(&source.store_path);
@@ -661,18 +671,21 @@ fn copy_all(
             path: path.clone(),
             tree_sha256,
         });
+        task.advance(1);
     }
     state.report.dangling = paths.dangling();
     // Seal before the device cache flush, which then covers the sealed
     // modes and cleared ACLs too.
-    state.finish(output, |report| {
+    let report = state.finish(output, |report| {
         if sealing {
             for object in &report.objects {
                 tree::seal(&output.join(object.path.file_name().unwrap()))?;
             }
         }
         Ok(())
-    })
+    })?;
+    task.finish();
+    Ok(report)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
