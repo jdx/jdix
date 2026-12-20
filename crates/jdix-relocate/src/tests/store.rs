@@ -1095,3 +1095,155 @@ fn store_renaming_counts_bytecode_renamed_before_a_parse_failure() {
     assert_eq!(data, expected);
     assert_eq!(report.python_bytecode_changed, 1);
 }
+
+#[test]
+fn store_relocation_preserves_allowlisted_climbing_symlinks() {
+    let source = tempfile::tempdir().unwrap();
+    let tool = source.path().join("tool");
+    fs::create_dir_all(tool.join("lib/environment.d")).unwrap();
+    symlink(
+        "../../../../../etc/environment",
+        tool.join("lib/environment.d/99-environment.conf"),
+    )
+    .unwrap();
+    symlink(
+        "../../../../../../dev/null",
+        tool.join("lib/environment.d/masked.conf"),
+    )
+    .unwrap();
+    let trees = vec![(object(TOOL), tool)];
+
+    let store = store_dir();
+    let physical_depth = store
+        .path()
+        .canonicalize()
+        .unwrap()
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    let report = relocate_store(&trees, store.path()).unwrap();
+    let env_d = store
+        .path()
+        .join(&TOOL["/nix/store/".len()..])
+        .join("lib/environment.d");
+    // Six parents at depth 3 (`extra == 3`) reaches `/` even when `/tmp` is a
+    // symlink to `/private/tmp` on macOS (`physical_depth == 3`).
+    assert_eq!(
+        fs::read_link(env_d.join("masked.conf")).unwrap(),
+        Path::new("../../../../../../dev/null")
+    );
+    // Five parents at depth 3 (`extra == 2`) stays relative when the canonical
+    // store has two components (Linux `/tmp/<5>`) and rewrites to the absolute
+    // target when a symlinked parent such as macOS `/private/tmp` makes the
+    // physical path deeper.
+    if physical_depth <= 2 {
+        assert_eq!(report.links_changed, 0);
+        assert_eq!(
+            fs::read_link(env_d.join("99-environment.conf")).unwrap(),
+            Path::new("../../../../../etc/environment")
+        );
+    } else {
+        assert_eq!(report.links_changed, 1);
+        assert_eq!(
+            fs::read_link(env_d.join("99-environment.conf")).unwrap(),
+            Path::new("/etc/environment")
+        );
+    }
+
+    // Check both physical depths directly via `Paths::store_at`.
+    let two_deep = crate::paths::Paths::store_at(
+        Path::new("/tmp/abcde"),
+        Path::new("/tmp/abcde"),
+        &[object(TOOL)],
+    )
+    .unwrap();
+    assert_eq!(
+        two_deep
+            .link(Path::new("../../../../../etc/environment"), 3)
+            .unwrap(),
+        Path::new("../../../../../etc/environment")
+    );
+    let macos_physical = crate::paths::Paths::store_at(
+        Path::new("/tmp/abcde"),
+        Path::new("/private/tmp/abcde"),
+        &[object(TOOL)],
+    )
+    .unwrap();
+    assert_eq!(
+        macos_physical
+            .link(Path::new("../../../../../dev/null"), 3)
+            .unwrap(),
+        Path::new("/dev/null")
+    );
+    assert_eq!(
+        macos_physical
+            .link(Path::new("../../../../../../dev/null"), 3)
+            .unwrap(),
+        Path::new("../../../../../../dev/null")
+    );
+    let deeper = crate::paths::Paths::store_at(
+        Path::new("/tmp/a/b/c"),
+        Path::new("/tmp/a/b/c"),
+        &[object(TOOL)],
+    )
+    .unwrap();
+    assert_eq!(
+        deeper
+            .link(Path::new("../../../../../etc/environment"), 3)
+            .unwrap(),
+        Path::new("/etc/environment")
+    );
+
+    // Disallowed climbing links are still refused in store-rename mode.
+    symlink(
+        "../../../../../var/lib/secret",
+        trees[0].1.join("lib/environment.d/bad.conf"),
+    )
+    .unwrap();
+    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(
+        error.to_string().contains("leaves the Nix store"),
+        "{error}"
+    );
+}
+
+#[test]
+fn store_relocation_and_restore_handle_symlink_root_objects() {
+    const WRAPPER: &str = "/nix/store/0000000000000000000000000000000d-wrapper";
+    let source = tempfile::tempdir().unwrap();
+    let mut trees = sources(source.path());
+    let wrapper = source.path().join("wrapper");
+    symlink(format!("{TOOL}/bin/run"), &wrapper).unwrap();
+    trees.push((object(WRAPPER), wrapper));
+
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    let name = |path: &str| path.strip_prefix("/nix/store/").unwrap().to_owned();
+    let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
+    assert_eq!(
+        fs::read_link(&report.objects[2].path).unwrap(),
+        Path::new(&format!("{}/bin/run", local(TOOL)))
+    );
+
+    // Built outputs whose root is a symlink (with suffix and whole-object).
+    for (suffix, built_name) in [("/bin/run", "built-sub"), ("", "built-whole")] {
+        let built = dir.join(built_name);
+        symlink(format!("{}{suffix}", local(TOOL)), &built).unwrap();
+        let target = source.path().join(built_name);
+        let restored = restore_store(&built, &target, dir, &[&name(TOOL)]).unwrap();
+        assert_eq!(
+            restored,
+            Restored {
+                files_changed: 0,
+                links_changed: 1,
+                macho_files_signed: 0,
+            }
+        );
+        assert_eq!(
+            fs::read_link(&target).unwrap(),
+            Path::new(&format!("{TOOL}{suffix}"))
+        );
+    }
+}

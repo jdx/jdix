@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/jdx/jdix/compare/mise-pkg-store-v0.0.3...mise-pkg-store-v0.0.4) - 2026-12-20
+
+### Added
+
+- show progress for fetches, substitution, builds, evaluation and store work ([#571](https://github.com/jdx/jdix/pull/571))
+- *(gc)* record local outputs at import and collect them once unused ([#532](https://github.com/jdx/jdix/pull/532))
+- *(store)* copy a claimed output out across file systems ([#541](https://github.com/jdx/jdix/pull/541))
+- *(jdix)* native CLI and Nix 2.36 shim over a shared flake layer ([#523](https://github.com/jdx/jdix/pull/523))
+- *(store)* claim a store name for a build that writes it in place ([#501](https://github.com/jdx/jdix/pull/501))
+- *(nix-build)* reuse local flake evaluations when nothing they read changed ([#464](https://github.com/jdx/jdix/pull/464))
+- *(store)* give the system store its state directory ([#498](https://github.com/jdx/jdix/pull/498))
+- *(store)* encrypt the system store volume when FileVault is on ([#489](https://github.com/jdx/jdix/pull/489))
+- *(store)* opt-in system store at /nix/store with no relocation ([#463](https://github.com/jdx/jdix/pull/463))
+- *(store)* hard-link unchanged files from opted-in stores into prefixes ([#421](https://github.com/jdx/jdix/pull/421))
+
+### Fixed
+
+- *(nix-build)* lease signed and unrecorded inputs an unsandboxed build uses in place ([#574](https://github.com/jdx/jdix/pull/574))
+- *(gc)* keep local outputs and what they name instead of stopping reclaim ([#526](https://github.com/jdx/jdix/pull/526))
+- share one explicitly unlocked file lock across crates ([#540](https://github.com/jdx/jdix/pull/540))
+- *(relocate,store,nix-build)* bound descriptors in deep tree walks ([#436](https://github.com/jdx/jdix/pull/436))
+- *(store)* leave leased trees untouched and count unlistable directories as unverifiable ([#430](https://github.com/jdx/jdix/pull/430))
+- *(store)* keep and report objects another user owns ([#425](https://github.com/jdx/jdix/pull/425))
+- *(relocate)* map suffixed store references and links into sibling objects ([#403](https://github.com/jdx/jdix/pull/403))
+
+### Other
+
+- *(store)* fingerprint verbatim objects when published and check each once per plan ([#544](https://github.com/jdx/jdix/pull/544))
+- *(store)* sweep at each point of a live claim instead of racing 400 times ([#546](https://github.com/jdx/jdix/pull/546))
+- *(store)* match every verbatim fingerprint at once on shared threads ([#508](https://github.com/jdx/jdix/pull/508))
+- *(store)* reuse an unchanged verbatim object by its fingerprint ([#491](https://github.com/jdx/jdix/pull/491))
+- *(store)* cover each published rename with the next object's sync ([#456](https://github.com/jdx/jdix/pull/456))
+- *(store)* sync each installed object once on Linux ([#445](https://github.com/jdx/jdix/pull/445))
+- *(store,relocate)* flush the macOS device cache once per tree ([#423](https://github.com/jdx/jdix/pull/423))
+- *(store)* hash only the objects GC may remove ([#419](https://github.com/jdx/jdix/pull/419))
+
 ## [0.0.3](https://github.com/jdx/mise-pkg/compare/mise-pkg-store-v0.0.2...mise-pkg-store-v0.0.3) - 2026-12-19
 
 ### Added

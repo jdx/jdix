@@ -123,13 +123,69 @@ pub(super) struct Dependencies {
 #[derive(Default)]
 pub(super) struct StringBuffer {
     pub text: String,
+    bytes: Option<Vec<u8>>,
     #[cfg(feature = "verified-sources")]
     pub origin: Option<Rc<crate::bundle::SourcePath>>,
     pub context: Context,
 }
 
 impl StringBuffer {
+    pub(super) fn is_empty(&self) -> bool {
+        self.as_bytes().is_empty()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.as_bytes().len()
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_deref().unwrap_or(self.text.as_bytes())
+    }
+
+    pub(super) fn push(&mut self, ch: char) {
+        if let Some(bytes) = &mut self.bytes {
+            let mut tmp = [0_u8; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+        } else {
+            self.text.push(ch);
+        }
+    }
+
+    pub(super) fn push_str(&mut self, part: &str) {
+        if let Some(bytes) = &mut self.bytes {
+            bytes.extend_from_slice(part.as_bytes());
+        } else {
+            self.text.push_str(part);
+        }
+    }
+
+    pub(super) fn push_bytes(&mut self, part: &[u8]) {
+        #[cfg(feature = "verified-sources")]
+        {
+            self.origin = None;
+        }
+        let bytes = self
+            .bytes
+            .get_or_insert_with(|| std::mem::take(&mut self.text).into_bytes());
+        bytes.extend_from_slice(part);
+    }
+
+    pub(super) fn into_text(self) -> Result<(String, Context)> {
+        match self.bytes {
+            Some(bytes) => String::from_utf8(bytes)
+                .map(|text| (text, self.context))
+                .map_err(|_| crate::Error::Unsupported("non-UTF-8 string")),
+            None => Ok((self.text, self.context)),
+        }
+    }
+
     pub(super) fn finish<'a>(self) -> Head<'a> {
+        if let Some(bytes) = self.bytes {
+            return match String::from_utf8(bytes) {
+                Ok(text) => contextual(text.into(), self.context),
+                Err(err) => contextual_bytes(err.into_bytes().into(), self.context),
+            };
+        }
         #[cfg(feature = "verified-sources")]
         if self.context.is_empty() && self.origin.is_some() {
             return Head::String(super::Plain {
@@ -149,12 +205,37 @@ pub(super) fn contextual<'a>(text: Rc<str>, context: Context) -> Head<'a> {
     }
 }
 
+pub(super) fn contextual_bytes<'a>(bytes: Rc<[u8]>, context: Context) -> Head<'a> {
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => contextual(text.into(), context),
+        Err(_) if context.is_empty() => Head::ByteString(bytes, None),
+        Err(_) => Head::ByteString(bytes, Some(Rc::new(context))),
+    }
+}
+
 impl<'a> Head<'a> {
     // Use only where Nix consumes the text independently of its dependencies.
     pub(super) fn without_context(self) -> Self {
         match self {
             Self::ContextString(text, _) => Self::String(text.into()),
+            Self::ByteString(bytes, _) => Self::ByteString(bytes, None),
             other => other,
+        }
+    }
+
+    pub(super) fn plain_string(self, expected: &'static str) -> Result<super::Plain> {
+        match self {
+            Self::String(text) => Ok(text),
+            Self::ByteString(_, None) => Err(crate::Error::Unsupported("non-UTF-8 string")),
+            _ => Err(crate::Error::Type(expected)),
+        }
+    }
+
+    pub(super) fn plain_key(self, expected: &'static str) -> Result<super::FieldName<'static>> {
+        match self {
+            Self::String(text) => Ok(super::FieldName::from(text.text.as_ref())),
+            Self::ByteString(bytes, None) => Ok(super::FieldName::from(bytes.as_ref())),
+            _ => Err(crate::Error::Type(expected)),
         }
     }
 }
@@ -178,7 +259,7 @@ impl Eval<'_> {
     pub(super) fn merge_context(&mut self, dest: &mut Context, source: &Context) -> Result<()> {
         for (path, deps) in source.iter() {
             // Charge even repeated dependencies and output comparisons.
-            self.charge_insert(path, dest.len())?;
+            self.charge_insert(path.as_ref(), dest.len())?;
             let entry = dest.dependencies(path.clone());
             entry.path |= deps.path;
             // An ordinary grant can copy anything a filtered one with the
@@ -193,7 +274,7 @@ impl Eval<'_> {
             }
             entry.all_outputs |= deps.all_outputs;
             for name in &deps.outputs {
-                self.charge_insert(name, entry.outputs.len())?;
+                self.charge_insert(name.as_ref(), entry.outputs.len())?;
                 entry.outputs.insert(name.clone());
             }
         }
@@ -203,7 +284,7 @@ impl Eval<'_> {
 
 #[cfg(feature = "verified-sources")]
 mod operations {
-    use super::{Context, Eval, Head, contextual};
+    use super::{Context, Eval, Head, contextual, contextual_bytes};
     use crate::eval::{Fields, Id, Primitive, Thunk};
     use crate::{Error, Result};
     use std::rc::Rc;
@@ -217,13 +298,14 @@ mod operations {
             body: Id,
             depth: usize,
         ) -> Result<Head<'a>> {
-            let Head::String(name) = self.force(name, depth)? else {
-                return Err(Error::Type("context-free text object name"));
-            };
+            let name = self
+                .force(name, depth)?
+                .plain_string("context-free text object name")?;
             let value = self.force(body, depth)?;
             let (text, context) = match &value {
                 Head::String(s) => (&s.text, None),
                 Head::ContextString(s, c) => (s, Some(c.as_ref())),
+                Head::ByteString(..) => return Err(Error::Unsupported("non-UTF-8 string")),
                 _ => return Err(Error::Type("text object contents")),
             };
             self.charge(512 + name.len() + text.len())?;
@@ -264,9 +346,10 @@ mod operations {
                 _ => (arg, false),
             };
             let value = self.force(id, depth)?;
-            let (text, context) = match &value {
-                Head::String(text) => (&text.text, None),
-                Head::ContextString(text, context) => (text, Some(context.as_ref())),
+            let context = match &value {
+                Head::String(_) => None,
+                Head::ContextString(_, context) => Some(context.as_ref()),
+                Head::ByteString(_, context) => context.as_deref(),
                 _ => return Err(Error::Type("string for context operation")),
             };
             if !append {
@@ -284,8 +367,9 @@ mod operations {
                 // Nix checks store validity even for a false path flag. The
                 // complete archives are our only verified objects, never
                 // one of their files.
-                let complete = self
-                    .archive_tree_of(path)
+                let complete = path
+                    .as_str()
+                    .and_then(|path| self.archive_tree_of(path))
                     .is_some_and(|(_, rest)| rest.is_empty());
                 if !complete {
                     return Err(Error::Unsupported("unverified string context"));
@@ -314,12 +398,18 @@ mod operations {
             let mut result = Context::new();
             for root in roots {
                 self.charge(128 + root.len())?;
-                result.dependencies(root.as_ref().into()).path = true;
+                let root = root.try_str()?;
+                result.dependencies(root.into()).path = true;
             }
             if let Some(old) = context {
                 self.merge_context(&mut result, old)?;
             }
-            Ok(contextual(text.clone(), result))
+            Ok(match value {
+                Head::String(text) => contextual(text.text, result),
+                Head::ContextString(text, _) => contextual(text, result),
+                Head::ByteString(bytes, _) => contextual_bytes(bytes, result),
+                _ => unreachable!("matched above"),
+            })
         }
 
         fn context_flag(&mut self, fields: &Fields<'a>, name: &str, depth: usize) -> Result<bool> {

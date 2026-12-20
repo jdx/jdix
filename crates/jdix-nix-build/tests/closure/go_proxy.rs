@@ -8,9 +8,15 @@ const MODULE: &str = "github.com/Example/Lib";
 const VERSION: &str = "v1.2.3";
 const URL: &str = "https://proxy.golang.org/github.com/!example/!lib/@v/v1.2.3.zip";
 const FETCH: &str = "q76cvp13zqrwsa3mg29zxf3171f15w2s-fetch.sh";
+const FETCH_EARLY_DS_STORE: &str = "qyiynyc5g9vbwwwv4vni9h1l2dn46n35-fetch.sh";
+const FETCH_UNREVIEWED: &str = "9ssdwclnwmvfysikzsr9acmdrdlmfzd3-fetch.sh";
 const WRAPPER: &str = "44444444444444444444444444444444-source-stdenv.sh";
 
 fn fixture() -> (FlakeClosure, String) {
+    fixture_with_script(FETCH, true)
+}
+
+fn fixture_with_script(script: &str, with_wrapper: bool) -> (FlakeClosure, String) {
     let nar = nar_from_files([("go.mod", SRC_TEXT, false)]).unwrap();
     let hash = FixedHash::Nar(Sha256::digest(&nar).into());
     let name = "Lib_v1.2.3";
@@ -19,13 +25,18 @@ fn fixture() -> (FlakeClosure, String) {
         drv.as_object_mut().unwrap().remove("structuredAttrs");
         drv["name"] = json!(name);
         drv["builder"] = json!(format!("{BUSYBOX}/bin/bash"));
-        drv["args"] = json!([
-            "-e",
-            format!("/nix/store/{WRAPPER}"),
-            format!("/nix/store/{FETCH}")
-        ]);
+        if with_wrapper {
+            drv["args"] = json!([
+                "-e",
+                format!("/nix/store/{WRAPPER}"),
+                format!("/nix/store/{script}")
+            ]);
+            drv["inputs"]["srcs"] = json!([script, WRAPPER]);
+        } else {
+            drv["args"] = json!(["-e", format!("/nix/store/{script}")]);
+            drv["inputs"]["srcs"] = json!([script]);
+        }
         drv["env"] = json!({"out": path, "goPackagePath": MODULE, "version": VERSION});
-        drv["inputs"]["srcs"] = json!([FETCH, WRAPPER]);
         drv["outputs"]["out"] = json!({"hash": hash.sri(), "method": hash.method()});
     });
     closure.drv_path = SRC_DRV.into();
@@ -95,6 +106,74 @@ fn public_go_proxy_is_opt_in_for_exact_module_versions() {
         plan(&dirs, &closure, &cache, &approved),
         Err(BuildError::Unsupported(m)) if m.contains("unsupported fetcher")
     ));
+}
+
+#[test]
+fn allowlists_gomod2nix_fetch_scripts_across_both_stdenv_arg_shapes() {
+    let approved = PublicGoProxy::new([(MODULE, VERSION)]).unwrap();
+    let wrong = PublicGoProxy::new([(MODULE, "v1.2.4")]).unwrap();
+    for with_wrapper in [true, false] {
+        let (unreviewed, _) = fixture_with_script(FETCH_UNREVIEWED, with_wrapper);
+        let dirs = Dirs::new();
+        let cache = FakeCache::new();
+        assert!(matches!(
+            plan(&dirs, &unreviewed, &cache, &approved),
+            Err(BuildError::Unsupported(m)) if m.contains("unsupported fetcher")
+        ));
+
+        for script in [FETCH, FETCH_EARLY_DS_STORE] {
+            let (closure, path) = fixture_with_script(script, with_wrapper);
+            let dirs = Dirs::new();
+            let cache = FakeCache::new();
+            assert!(matches!(
+                dirs.plan_closure(&closure, &cache),
+                Err(BuildError::Unsupported(m)) if m.contains("requires host approval")
+            ));
+            assert!(matches!(
+                plan(&dirs, &closure, &cache, &wrong),
+                Err(BuildError::Unsupported(m)) if m.contains("requires host approval")
+            ));
+
+            let mut unbound = closure.clone();
+            unbound.derivations.get_mut(SRC_DRV).unwrap().json["inputs"]["srcs"] = if with_wrapper {
+                json!([WRAPPER])
+            } else {
+                json!([])
+            };
+            assert!(matches!(
+                plan(&dirs, &unbound, &cache, &approved),
+                Err(BuildError::Unsupported(m)) if m.contains("unsupported fetcher")
+            ));
+            if with_wrapper {
+                let mut unbound_wrapper = closure.clone();
+                unbound_wrapper.derivations.get_mut(SRC_DRV).unwrap().json["inputs"]["srcs"] =
+                    json!([script]);
+                assert!(matches!(
+                    plan(&dirs, &unbound_wrapper, &cache, &approved),
+                    Err(BuildError::Unsupported(m)) if m.contains("unsupported fetcher")
+                ));
+            }
+
+            let planned = plan(&dirs, &closure, &cache, &approved).unwrap();
+            assert_eq!(planned.fetches(), [SRC_DRV]);
+            assert!(!cache.requested(&format!("/nix/store/{script}")));
+            let upstream = Upstream::new(URL, &archive("go.mod", SRC_TEXT));
+            let report = planned
+                .execute_trusted(
+                    &mut BuildCache::default(),
+                    |url| upstream.get(url),
+                    &dirs.prefix,
+                    &dirs.prefix,
+                )
+                .unwrap();
+            assert_eq!(upstream.requested(), [URL]);
+            assert_eq!(report.origins[&path], Origin::Fetched);
+            assert_eq!(
+                fs::read(report.relocation.objects[0].path.join("go.mod")).unwrap(),
+                SRC_TEXT
+            );
+        }
+    }
 }
 
 #[test]

@@ -39,6 +39,8 @@ const NOT_IN_SCRIPT: &[&str] = &[
 #[cfg(target_os = "linux")]
 const SANDBOX_ONLY: &[&str] = &[
     "HOSTNAME",
+    "NIX_ATTRS_JSON_FILE",
+    "NIX_ATTRS_SH_FILE",
     "NIX_SSL_CERT_FILE",
     "OPTIND",
     "PWD",
@@ -543,7 +545,14 @@ fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Capt
         return Ok(with_origin(saved));
     }
 
-    let plan = dev_shell_plan(session, &flake.snapshot, closure, &runtime, &fetches)?;
+    let plan = dev_shell_plan(
+        session,
+        &flake.snapshot,
+        &inputs,
+        closure,
+        &runtime,
+        &fetches,
+    )?;
     capture_plan(session, &plan, closure.drv_path.as_str(), &runtime).map(with_origin)
 }
 
@@ -578,6 +587,7 @@ fn unsupported() -> Error {
 fn dev_shell_plan(
     session: &Session,
     snapshot: &jdix_nix_build::LocalFlake,
+    inputs: &jdix_nix_build::FetchedSources,
     closure: &jdix_nix_build::FlakeClosure,
     runtime: &Runtime,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
@@ -609,7 +619,7 @@ fn dev_shell_plan(
             session.report.debug(&format!(
                 "building the development shell's inputs: {substitution}"
             ));
-            local_plan(session, snapshot, closure, fetches)
+            local_plan(session, snapshot, inputs, closure, fetches)
         }
     }
 }
@@ -617,6 +627,7 @@ fn dev_shell_plan(
 fn local_plan(
     session: &Session,
     snapshot: &jdix_nix_build::LocalFlake,
+    inputs: &jdix_nix_build::FetchedSources,
     closure: &jdix_nix_build::FlakeClosure,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
 ) -> Result<DevShellPlan> {
@@ -639,13 +650,15 @@ fn local_plan(
         closure,
         &session.client.borrow(),
         jdix_nix_build::BuildDirs::new(&store, &builds),
-        jdix_nix_build::PlanOptions::new().with_fetches(fetches),
+        jdix_nix_build::PlanOptions::new()
+            .with_inputs(inputs)
+            .with_fetches(fetches),
         |key: &str| session.substitute(key),
     )?;
     crate::realise::announce(&*session.report, recorded.plan());
-    let http = session.http.clone();
+    let mut send = session.sender();
     let (plan, _receipt) =
-        recorded.realize_dev_shell_trusted_with_downloads(closure, |url: &str| http.get(url))?;
+        recorded.realize_dev_shell_trusted_with_requests(closure, |request| send(request))?;
     Ok(plan)
 }
 

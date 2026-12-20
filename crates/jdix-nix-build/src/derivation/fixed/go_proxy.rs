@@ -23,9 +23,14 @@ pub use offline::{GoProxyInput, GoProxyLimits};
 
 const PROXY: &str = "https://proxy.golang.org/";
 
-// Verified copied store identity of the gomod2nix Go module fetch script
-// at 6df2d275f3b204b528f41ae9679b30e08e183a70. The script is never run.
-const FETCH_SCRIPT: &str = "q76cvp13zqrwsa3mg29zxf3171f15w2s-fetch.sh";
+// Verified copied store identities of the gomod2nix Go module fetch script
+// that strips .DS_Store (973b050adf35d7ed6cf47a6aef0e337729fc2739 through
+// 6df2d275f3b204b528f41ae9679b30e08e183a70, and the preceding
+// d7830bd5b2b18689bafb763f7198315831d082c6). The script is never run.
+const FETCH_SCRIPTS: &[&str] = &[
+    "q76cvp13zqrwsa3mg29zxf3171f15w2s-fetch.sh",
+    "qyiynyc5g9vbwwwv4vni9h1l2dn46n35-fetch.sh",
+];
 
 /// Explicit host approval to request exact, publicly available Go modules
 /// from proxy.golang.org. Supply only module and version pairs the host
@@ -251,24 +256,30 @@ fn zip_directory(bytes: &[u8], max_entries: usize) -> io::Result<(usize, usize)>
 }
 
 pub(super) fn recipe(json: &Json, inputs: &BTreeSet<Input>) -> Option<Recipe> {
-    let [flag, wrapper, script] = json.args.as_slice() else {
-        return None;
-    };
-    let wrapper = wrapper.strip_prefix(STORE)?;
-    let script = script.strip_prefix(STORE)?;
     let shell = json
         .builder
         .strip_prefix(STORE)?
         .strip_suffix("/bin/bash")?;
-    if flag != "-e"
-        || script != FETCH_SCRIPT
-        || !wrapper.ends_with("-source-stdenv.sh")
-        || check_name(wrapper).is_err()
-        || check_name(shell).is_err()
-        || ![wrapper, script]
-            .into_iter()
-            .all(|name| inputs.contains(&Input::Source(name.to_owned())))
-    {
+    if check_name(shell).is_err() {
+        return None;
+    }
+    let script = match json.args.as_slice() {
+        [flag, wrapper, script] if flag == "-e" => {
+            let wrapper = wrapper.strip_prefix(STORE)?;
+            if !wrapper.ends_with("-source-stdenv.sh")
+                || check_name(wrapper).is_err()
+                || !inputs.contains(&Input::Source(wrapper.to_owned()))
+            {
+                return None;
+            }
+            script.strip_prefix(STORE)?
+        }
+        // Before nixpkgs introduced source-stdenv.sh, mkDerivation passed a
+        // builder script directly to `bash -e`; fetch.sh sources $stdenv/setup.
+        [flag, script] if flag == "-e" => script.strip_prefix(STORE)?,
+        _ => return None,
+    };
+    if !FETCH_SCRIPTS.contains(&script) || !inputs.contains(&Input::Source(script.to_owned())) {
         return None;
     }
     let module = GoModule::new(json.env.get("goPackagePath")?, json.env.get("version")?)?;

@@ -108,7 +108,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 17;
+pub const TRANSFORM_VERSION: u32 = 18;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -266,6 +266,10 @@ impl Report {
 /// Inputs are limited to 256 MiB per file. Signed Mach-O images may grow
 /// to 272 MiB. Verification streams the final bytes with the same upper bound.
 /// Unrecognized binaries without store references are copied unchanged.
+/// Symlinks inside an object that target `/etc`, `/run` or `/dev/null`
+/// (either directly or by climbing out of `/nix/store/<object>/…` with
+/// leading `..` components, as systemd's `lib/environment.d/99-environment.conf`
+/// does) are kept as absolute links; other external targets are refused.
 ///
 /// [ErrorKind::Unsupported] indicates a relocation limitation. Invalid inputs,
 /// signing failures and I/O errors must stop the install.
@@ -416,7 +420,7 @@ pub fn verify_relocated_trees(
     let existing = tree::Existing::open(prefix, &paths)?;
     let mut sources = Vec::with_capacity(objects.len());
     for (source, tree) in objects {
-        let tree = tree.canonicalize()?;
+        let tree = canonical_object(tree)?;
         check_overlap(&tree, prefix, prefix)?;
         if tree.starts_with(prefix) {
             return Err(invalid("relocation contains its source tree"));
@@ -469,8 +473,9 @@ fn walk_store_with(
 /// Like [relocate], but read each object from its own unrelocated tree rather
 /// than from one shared extracted directory. Use it for closures that mix
 /// verified cached objects with local build outputs. Each tree is the object
-/// root itself: a directory, or a regular file for a file object. The same
-/// requirements apply to `output` and `prefix`, and to the tree contents.
+/// root itself: a directory, a regular file for a file object, or a symlink.
+/// The same requirements apply to `output` and `prefix`, and to the tree
+/// contents.
 pub fn relocate_trees(
     objects: &[(StoreObject, PathBuf)],
     output: &Path,
@@ -530,11 +535,11 @@ pub fn relocate_scratch(
 pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::Result<Report> {
     let physical = store_directory(store)?;
     let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
-    let paths = paths::Paths::store(store, &closure)?;
+    let paths = paths::Paths::store_at(store, &physical, &closure)?;
     tree::check_private(&physical)?;
     let mut sources = Vec::with_capacity(objects.len());
     for (source, tree) in objects {
-        let tree = tree.canonicalize()?;
+        let tree = canonical_object(tree)?;
         check_overlap(&tree, &physical, &physical)?;
         sources.push((source, tree));
     }
@@ -589,11 +594,26 @@ fn copy_trees(
     check_targets(output, prefix)?;
     let mut sources = Vec::with_capacity(objects.len());
     for (source, tree) in objects {
-        let tree = tree.canonicalize()?;
+        let tree = canonical_object(tree)?;
         check_overlap(&tree, output, prefix)?;
         sources.push((source, tree));
     }
     copy_all(&sources, &paths, output, state)
+}
+
+fn canonical_object(tree: &Path) -> io::Result<PathBuf> {
+    if tree.symlink_metadata()?.is_symlink() {
+        let (Some(parent), Some(name)) = (tree.parent(), tree.file_name()) else {
+            return Err(invalid("expected a named store object path"));
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        return Ok(parent.canonicalize()?.join(name));
+    }
+    tree.canonicalize()
 }
 
 fn check_targets(output: &Path, prefix: &Path) -> io::Result<()> {

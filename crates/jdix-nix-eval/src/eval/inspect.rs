@@ -86,9 +86,9 @@ impl<'a> Eval<'a> {
         let mut shadows_outputs = false;
         for &name in names.iter() {
             self.charge(32)?;
-            let Head::String(name) = self.force(name, depth)? else {
-                return Err(Error::Type("string derivation output name"));
-            };
+            let name = self
+                .force(name, depth)?
+                .plain_string("string derivation output name")?;
             shadows_outputs |= &*name == "outputs";
         }
         Ok(shadows_outputs)
@@ -139,7 +139,10 @@ impl<'a> Eval<'a> {
             Head::Bool(_) => Kind::Bool,
             Head::Int(_) => Kind::Int,
             Head::Float(_) => Kind::Float,
-            Head::String(_) | Head::ContextString(..) | Head::RawPath(..) => Kind::String,
+            Head::String(_)
+            | Head::ContextString(..)
+            | Head::ByteString(..)
+            | Head::RawPath(..) => Kind::String,
             Head::Path(_) => Kind::Path,
             #[cfg(feature = "verified-sources")]
             Head::LexicalPath(..) => Kind::Path,

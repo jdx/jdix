@@ -137,7 +137,10 @@ impl<'a> Eval<'a> {
         let mut request = Request::default();
         for (key, _) in args.iter() {
             self.charge(64 + key.len())?;
-            let text = match key.as_ref() {
+            let Some(key) = key.as_str() else {
+                return Err(GIT);
+            };
+            let text = match key {
                 "url" => &mut request.url,
                 "name" => &mut request.name,
                 "rev" => &mut request.rev,

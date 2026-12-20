@@ -168,7 +168,10 @@ fn sandboxed_local_app_uses_only_its_original_runtime_closure() {
         matches!(replay().unwrap().sandboxed_app(&wrong), Err(BuildError::Invalid(reason)) if reason.contains("does not match"))
     );
     let mut replaced = resolved.clone();
-    replaced.closure.imported_outputs.insert(runtime.to_owned());
+    replaced.closure.imported_outputs.insert(
+        runtime.to_owned(),
+        crate::node_nar_hash(&crate::Node::File(b"different".to_vec(), false)),
+    );
     assert!(replay().unwrap().sandboxed_app(&replaced).is_err());
     let mut escaped = resolved.clone();
     escaped.program = Some(format!("{}/../other", app.store_path()));
