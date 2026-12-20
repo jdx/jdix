@@ -149,6 +149,7 @@ pub(crate) fn plan_json(plan: &ClosurePlan) -> Value {
 /// store and build directories, then relocate into the empty prefix.
 fn cold(
     root: &LocalFlake,
+    inputs: &FetchedSources,
     package: (&FlakeClosure, &str),
     fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
     mirror: &mut Mirror,
@@ -167,7 +168,7 @@ fn cold(
             package.1,
             &client,
             BuildDirs::new(&store, &builds),
-            PlanOptions::new().with_fetches(fetches),
+            PlanOptions::new().with_inputs(inputs).with_fetches(fetches),
             |key| mirror.cache(key),
         )
         .map_err(|e| (json!({"plan_seconds": start.elapsed().as_secs_f64()}), e))?;
@@ -207,6 +208,7 @@ fn cold(
 /// keeps its install. Nothing is relocated again.
 fn warm(
     root: &LocalFlake,
+    inputs: &FetchedSources,
     package: (&FlakeClosure, &str),
     fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
     receipt: &LocalBuildReceipt,
@@ -230,7 +232,7 @@ fn warm(
             package.1,
             &client,
             BuildDirs::new(&store, &builds),
-            PlanOptions::new().with_fetches(fetches),
+            PlanOptions::new().with_inputs(inputs).with_fetches(fetches),
         )
         .map_err(|e| (json!({"seconds": start.elapsed().as_secs_f64()}), e))?;
     let installed = cold["package_path"].as_str().map(Path::new);
@@ -301,10 +303,10 @@ pub fn realize(args: &[String]) -> Value {
     };
     let package = (&closure, output.as_str());
     let mut runs = Vec::new();
-    match cold(&root, package, &fetches, &mut mirror, work) {
+    match cold(&root, &inputs, package, &fetches, &mut mirror, work) {
         Ok((mut value, receipt)) => {
             value["run"] = json!("cold");
-            let warm = warm(&root, package, &fetches, &receipt, work, &value);
+            let warm = warm(&root, &inputs, package, &fetches, &receipt, work, &value);
             runs.push(value);
             runs.push(match warm {
                 Ok(mut value) => {

@@ -192,7 +192,7 @@ impl LocalFlake {
                 GitDemands::default(),
                 |_| -> io::Result<io::Empty> { Err(io::ErrorKind::PermissionDenied.into()) },
                 |_, outputs| plan(&[], outputs),
-                |producer, _| imports.realize_output(self, producer),
+                |producer, _| imports.realize_output(self, inputs, producer),
             )
             .map(|answer| answer.resolved)
         })

@@ -543,7 +543,14 @@ fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Capt
         return Ok(with_origin(saved));
     }
 
-    let plan = dev_shell_plan(session, &flake.snapshot, closure, &runtime, &fetches)?;
+    let plan = dev_shell_plan(
+        session,
+        &flake.snapshot,
+        &inputs,
+        closure,
+        &runtime,
+        &fetches,
+    )?;
     capture_plan(session, &plan, closure.drv_path.as_str(), &runtime).map(with_origin)
 }
 
@@ -578,6 +585,7 @@ fn unsupported() -> Error {
 fn dev_shell_plan(
     session: &Session,
     snapshot: &jdix_nix_build::LocalFlake,
+    inputs: &jdix_nix_build::FetchedSources,
     closure: &jdix_nix_build::FlakeClosure,
     runtime: &Runtime,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
@@ -609,7 +617,7 @@ fn dev_shell_plan(
             session.report.debug(&format!(
                 "building the development shell's inputs: {substitution}"
             ));
-            local_plan(session, snapshot, closure, fetches)
+            local_plan(session, snapshot, inputs, closure, fetches)
         }
     }
 }
@@ -617,6 +625,7 @@ fn dev_shell_plan(
 fn local_plan(
     session: &Session,
     snapshot: &jdix_nix_build::LocalFlake,
+    inputs: &jdix_nix_build::FetchedSources,
     closure: &jdix_nix_build::FlakeClosure,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
 ) -> Result<DevShellPlan> {
@@ -639,7 +648,9 @@ fn local_plan(
         closure,
         &session.client.borrow(),
         jdix_nix_build::BuildDirs::new(&store, &builds),
-        jdix_nix_build::PlanOptions::new().with_fetches(fetches),
+        jdix_nix_build::PlanOptions::new()
+            .with_inputs(inputs)
+            .with_fetches(fetches),
         |key: &str| session.substitute(key),
     )?;
     crate::realise::announce(&*session.report, recorded.plan());

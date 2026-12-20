@@ -1,8 +1,8 @@
 //! Import from derivation: realize each derivation output evaluation reads.
 use super::{LocalBuildReceipt, RecordedPlan, Resolved, Target};
 use crate::{
-    BuildCache, BuildDirs, BuildError, LocalFlake, LockedFetcher, LockedFetches, PlanOptions,
-    Request,
+    BuildCache, BuildDirs, BuildError, FetchedSources, LocalFlake, LockedFetcher, LockedFetches,
+    PlanOptions, Request,
 };
 use jdix_nix_eval::verified::{FetchedArchive, FlakeClosure, LockedFetch};
 use jdix_store::{Client, source::SourceSnapshot};
@@ -214,12 +214,18 @@ impl<'a> DerivationImports<'a> {
     pub(crate) fn realize_output(
         &mut self,
         root: &LocalFlake,
+        inputs: &FetchedSources,
         producer: &FlakeClosure,
     ) -> Result<(String, SourceSnapshot), BuildError> {
-        let fetched = match self.fetches {
-            Some(fetches) => fetches.sources(producer)?,
-            None => BTreeMap::new(),
-        };
+        let owned = PlanOptions::new()
+            .with_inputs(inputs)
+            .plan_sources(root, producer)?;
+        let mut fetched = super::borrow_fetched(&owned);
+        if let Some(fetches) = self.fetches {
+            for (path, nar) in fetches.sources(producer)? {
+                fetched.entry(path).or_insert(nar);
+            }
+        }
         let target = Target::source(producer)?;
         match &mut self.mode {
             Mode::Disabled => Err(BuildError::Invalid(
