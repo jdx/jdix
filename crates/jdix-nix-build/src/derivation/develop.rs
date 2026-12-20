@@ -114,7 +114,7 @@ const EXEC: &str = r#"
 exec -- "${mise_dev_argv[@]}"
 "#;
 
-/// A development shell for a single-output stdenv derivation using Bash.
+/// A development shell for a stdenv derivation using Bash.
 /// Structured shell roots are unsupported. A structured stdenv input may
 /// still provide the shell used to run a conventional root.
 ///
@@ -135,10 +135,10 @@ pub struct DevShellPlan {
 struct Checked {
     shell: String,
     drv: Derivation,
-    /// The shell's output path, which Linux rewrites to /build/out here.
-    /// macOS rewrites it at execution, once the work directory is known.
+    /// The shell's output paths, which Linux rewrites to /build/<output> here.
+    /// macOS rewrites them at execution, once the work directory is known.
     #[cfg(target_os = "linux")]
-    out: String,
+    outputs: BTreeMap<String, String>,
     bindings: BTreeMap<Input, String>,
 }
 
@@ -158,7 +158,7 @@ impl DevShellPlan {
             shell,
             drv,
             #[cfg(target_os = "linux")]
-            out,
+            outputs,
             bindings,
         } = Self::checked(closure)?;
         let pool = Pool::new(objects)?;
@@ -175,7 +175,10 @@ impl DevShellPlan {
         let mut plan = StorePlan::prepare_unbuilt(&drv, b"dev-shell", &context, &bindings)?;
         // Never let passAsFile turn the withheld hook into a readable
         // shellHookPath, or replace a required setup binding by a file.
-        for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
+        for key in ["shellHook", "stdenv", "IN_NIX_SHELL"]
+            .into_iter()
+            .chain(drv.outputs.keys().map(String::as_str))
+        {
             if drv.env.contains_key(key) && !plan.env.contains_key(key) {
                 return Err(Unsupported(format!("passAsFile for {key}")));
             }
@@ -193,14 +196,17 @@ impl DevShellPlan {
         // the resolved output placeholders there along with the inputs.
         #[cfg(target_os = "linux")]
         {
-            let output = format!("{STORE}{out}");
-            for value in plan
-                .env
-                .values_mut()
-                .chain(plan.build_files.iter_mut().map(|(_, text)| text))
-            {
-                if value.contains(&output) {
-                    *value = value.replace(&output, "/build/out");
+            for (name, out) in &outputs {
+                let output = format!("{STORE}{out}");
+                let target = format!("/build/{name}");
+                for value in plan
+                    .env
+                    .values_mut()
+                    .chain(plan.build_files.iter_mut().map(|(_, text)| text))
+                {
+                    if value.contains(&output) {
+                        *value = value.replace(&output, &target);
+                    }
                 }
             }
         }
@@ -255,11 +261,20 @@ impl DevShellPlan {
         // Never built, so lists that only check its outputs do not apply.
         drv.validate_dev_root(name)?;
         #[cfg(target_os = "macos")]
-        let out = drv.without_build_files()?;
-        #[cfg(target_os = "linux")]
-        let out = drv.single_out()?;
-        if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
-            return Err(Invalid(format!("inconsistent shell output {out}")));
+        if drv.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
+            return Err(Unsupported("passAsFile".into()));
+        }
+        let outputs: BTreeMap<String, String> = drv
+            .outputs
+            .iter()
+            .map(|(name, output)| (name.clone(), output.path.clone()))
+            .collect();
+        if root.outputs.len() != outputs.len()
+            || outputs
+                .keys()
+                .any(|name| root.outputs.get(name) != drv.env.get(name))
+        {
+            return Err(Invalid("inconsistent shell outputs".into()));
         }
         for key in drv.env.keys() {
             if matches!(key.as_str(), "BASH_ENV" | "ENV" | "SHELLOPTS" | "BASHOPTS")
@@ -276,7 +291,10 @@ impl DevShellPlan {
             .into_iter()
             .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
             .collect();
-        for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
+        for key in ["shellHook", "stdenv", "IN_NIX_SHELL"]
+            .into_iter()
+            .chain(outputs.keys().map(String::as_str))
+        {
             if drv.env.contains_key(key) && pass_as_file.contains(&key) {
                 return Err(Unsupported(format!("passAsFile for {key}")));
             }
@@ -307,7 +325,7 @@ impl DevShellPlan {
         }
         Ok(Checked {
             #[cfg(target_os = "linux")]
-            out: out.to_string(),
+            outputs,
             shell,
             drv,
             bindings,
@@ -455,13 +473,15 @@ impl DevShellPlan {
             return Err(BuildError::Failed(output.status));
         }
         let mut environment = environment::parse(&output.stdout)?;
-        environment.outputs.insert(
-            "out".into(),
-            DevShellOutput {
-                store_path: format!("{STORE}{}", self.plan.outputs["out"]),
-                path: "/build/out".into(),
-            },
-        );
+        for (name, path) in &self.plan.outputs {
+            environment.outputs.insert(
+                name.clone(),
+                DevShellOutput {
+                    store_path: format!("{STORE}{path}"),
+                    path: format!("/build/{name}"),
+                },
+            );
+        }
         Ok(environment)
     }
 

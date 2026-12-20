@@ -480,3 +480,101 @@ exit 37
     fs::set_permissions(root.join(cwd), fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(status.code(), Some(125));
 }
+
+#[test]
+fn multi_output_and_non_out_dev_shells_plan_and_validate_outputs() {
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let make_closure = |outputs_expr: &str, extra: &str| {
+        let flake = format!(
+            r#"{{
+              outputs = {{ self }}:
+                let
+                  system = "{system}";
+                  boot = derivation {{ name = "boot"; inherit system; builder = "/never"; }};
+                  shell = "${{boot}}/bin/sh";
+                  stdenv = derivation {{ name = "stdenv"; inherit system shell; builder = shell; }};
+                in {{
+                  devShells.{system}.default = derivation {{
+                    name = "dev"; inherit system stdenv;
+                    builder = shell;
+                    args = [ "-c" "exit 99" ];
+                    outputs = {outputs_expr};
+                    {extra}
+                  }};
+                }};
+            }}"#
+        );
+        let nar = nar_from_files([("flake.nix", flake.as_bytes(), false)]).unwrap();
+        let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+        installable_closure(
+            r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+            &root,
+            &BTreeMap::new(),
+            &system,
+            Installable::DevShell(None),
+        )
+        .unwrap()
+    };
+    let make_objects = |dir: &Path, closure: &FlakeClosure| {
+        let objects: Vec<_> = ["stdenv", "boot"]
+            .into_iter()
+            .map(|name| {
+                let drv = closure
+                    .derivations
+                    .values()
+                    .find(|drv| drv.json["name"] == name)
+                    .unwrap();
+                let path = dir.join(name);
+                fs::create_dir_all(path.join("bin")).unwrap();
+                LocalObject {
+                    store_path: drv.outputs["out"].clone(),
+                    nar_hash: format!("sha256:{}", "0".repeat(52)),
+                    path,
+                    references: Default::default(),
+                }
+            })
+            .collect();
+        fs::write(objects[1].path.join("bin/sh"), "").unwrap();
+        objects
+    };
+
+    // Multiple outputs: ["out" "dev"]
+    let temp = tempfile::tempdir().unwrap();
+    let mut closure = make_closure(
+        r#"[ "out" "dev" ]"#,
+        r#"DEV_PREFIX = builtins.placeholder "dev";"#,
+    );
+    let objects = make_objects(temp.path(), &closure);
+    let plan = DevShellPlan::new(&closure, &objects);
+    assert!(plan.is_ok(), "unexpected error: {:?}", plan.err());
+
+    // passAsFile for a declared non-`out` output must be rejected.
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["passAsFile"] =
+        json!("dev");
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects),
+        Err(BuildError::Unsupported(_))
+    ));
+
+    // Single non-`out` output: ["bin"]
+    let temp2 = tempfile::tempdir().unwrap();
+    let mut closure2 = make_closure(r#"[ "bin" ]"#, "");
+    let objects2 = make_objects(temp2.path(), &closure2);
+    let plan2 = DevShellPlan::new(&closure2, &objects2);
+    assert!(plan2.is_ok(), "unexpected error: {:?}", plan2.err());
+
+    // Inconsistent root.outputs must be rejected.
+    closure2
+        .derivations
+        .get_mut(&closure2.drv_path)
+        .unwrap()
+        .outputs
+        .insert(
+            "bin".into(),
+            "/nix/store/00000000000000000000000000000000-wrong".into(),
+        );
+    assert!(matches!(
+        DevShellPlan::new(&closure2, &objects2),
+        Err(BuildError::Invalid(_))
+    ));
+}

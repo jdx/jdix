@@ -166,13 +166,15 @@ impl DevShellPlan {
             return Err(BuildError::Failed(output.status));
         }
         let mut environment = environment::parse(&output.stdout)?;
-        environment.outputs.insert(
-            "out".into(),
-            DevShellOutput {
-                store_path: format!("{}{}", crate::derivation::STORE, self.plan.outputs["out"]),
-                path: relocated.out,
-            },
-        );
+        for (name, path) in &self.plan.outputs {
+            environment.outputs.insert(
+                name.clone(),
+                DevShellOutput {
+                    store_path: format!("{}{}", crate::derivation::STORE, path),
+                    path: relocated.outputs[name].clone(),
+                },
+            );
+        }
         Ok(environment)
     }
 
@@ -341,12 +343,15 @@ impl DevShellPlan {
         if !paths::resolve(Path::new(&shell), &inputs)?.is_file() {
             return Err(Invalid("expected a relocated stdenv shell".into()));
         }
-        let out = work.join("out");
-        // A development shell has only `out`.
-        names.insert(plan.outputs["out"].as_str(), physical(&out)?);
-        let relocated = Relocated {
-            out: physical(&out)?.to_owned(),
-        };
+        let mut outputs = BTreeMap::new();
+        for name in plan.outputs.keys() {
+            let path = work.join(name);
+            outputs.insert(name.clone(), physical(&path)?.to_owned());
+        }
+        for (name, store_name) in &plan.outputs {
+            names.insert(store_name.as_str(), outputs[name].as_str());
+        }
+        let relocated = Relocated { outputs };
         let mut command = Command::new(shell);
         command
             .env_clear()
@@ -383,8 +388,8 @@ impl DevShellPlan {
 
 /// What a relocated invocation substituted for the shell's own paths.
 struct Relocated {
-    /// The shell's output in the build directory.
-    out: String,
+    /// The shell's outputs in the build directory.
+    outputs: BTreeMap<String, String>,
 }
 
 /// Where a command's inputs come from.
