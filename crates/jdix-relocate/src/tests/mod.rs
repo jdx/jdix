@@ -727,18 +727,37 @@ fn checked_cpython_bytecode_records_the_relocated_source_hash() {
     for name in names() {
         assert_eq!(fs::read(lib.join(name)).unwrap(), pyc(&relocated));
     }
-    // Every other shape fails closed: a stale cache, a source linked by its
-    // store path, through the store directory, into another object, through
-    // another link or a linked directory, to a missing file or through a
-    // file, a linked cache whose source relocates, and a linked
-    // `__pycache__`.
+    // A cache that is already stale (for example, when nixpkgs patches a
+    // script's shebang after compiling it) stays stale in prefix mode too:
+    // its hash is left alone while the source is relocated.
+    let (stale_source, _) = tree(b"#!/nix/store/unpatched/bin/python\nPATH = None\n");
+    let stale_output = private();
+    let stale_report = relocate(
+        stale_source.path(),
+        stale_output.path(),
+        private().path(),
+        &objects,
+    )
+    .unwrap();
+    assert_eq!(stale_report.python_source_hashes_changed, 0);
+    let stale_alias = stale_report.objects[5].path.file_name().unwrap();
+    let stale_lib = stale_output.path().join(stale_alias).join("lib");
+    let stale_relocated = fs::read(stale_lib.join("x.py")).unwrap();
+    assert_ne!(stale_relocated, text.as_bytes());
+    let stale_pyc = pyc(b"#!/nix/store/unpatched/bin/python\nPATH = None\n");
+    for name in names() {
+        assert_eq!(fs::read(stale_lib.join(name)).unwrap(), stale_pyc);
+    }
+    // Every other shape fails closed: a source linked by its store path,
+    // through the store directory, into another object, through another
+    // link or a linked directory, to a missing file or through a file, a
+    // linked cache whose source relocates, and a linked `__pycache__`.
     let own = jq.store_path.strip_prefix("/nix/store/").unwrap();
     let relink = |lib: &Path, target: &str| {
         fs::remove_file(lib.join("y.py")).unwrap();
         symlink(target, lib.join("y.py")).unwrap();
     };
     for shape in [
-        "stale",
         "absolute",
         "store-relative",
         "other object",
@@ -749,11 +768,7 @@ fn checked_cpython_bytecode_records_the_relocated_source_hash() {
         "linked cache",
         "linked __pycache__",
     ] {
-        let (source, lib) = tree(if shape == "stale" {
-            b"PATH = None\n"
-        } else {
-            text.as_bytes()
-        });
+        let (source, lib) = tree(text.as_bytes());
         match shape {
             "absolute" => relink(&lib, &format!("{}/lib/x.py", jq.store_path)),
             "store-relative" => relink(&lib, &format!("../../{own}/lib/x.py")),
