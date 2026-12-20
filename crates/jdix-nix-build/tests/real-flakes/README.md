@@ -137,6 +137,11 @@ Files:
 - `prepare.sh`: fetches the projects and inputs.
 - `cohort.tsv`: the frozen project list and commits: id, repository,
   commit, ecosystem, flake styles and why it was picked.
+- `go-sums.tsv`: reviewed root `go.sum` SHA-256 digests for the frozen Go
+  projects. `realize` and `develop-local` pass the matching digest to
+  `LocalFlake::reviewed_go_modules` to grant `PlanOptions::with_public_go_proxy`
+  (and on Linux use `GoVendorPackage` for qualifying direct `goModules`
+  packages), measuring what a consenting user gets.
 - `scoreboard.py`, `selections.tsv`, [SCOREBOARD.md](SCOREBOARD.md) (Linux),
   [SCOREBOARD-darwin.md](SCOREBOARD-darwin.md) (a 20-project
   aarch64-darwin subset) and `regressions.tsv`: the per-selection

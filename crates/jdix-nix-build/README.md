@@ -594,7 +594,7 @@ A generated input can be needed before evaluation has requested all the Git tree
 
 ### Record a package with a pinned Go vendor input on Linux
 
-For a direct `goModules` input from the same root-module snapshot, independently approve the exact vendor derivation, signed Go store path and every public module/version pair. The package and vendor recipes must use ordinary environment attributes. A project’s `go.sum` supplies checksums and cannot grant permission to share module names.
+For a direct `goModules` input from the same root-module snapshot (or a filtered subset retaining regular root `go.mod` and `go.sum` files verbatim), independently approve the exact vendor derivation, signed Go store path and every public module/version pair. The package and vendor recipes must use ordinary environment attributes. A project’s `go.sum` supplies checksums and cannot grant permission to share module names.
 
 For a large list, a user can review the complete root `go.sum` once and save its SHA-256 outside the project. Call `root.reviewed_go_modules(expected_sha256)` with that independent digest to get the exact module and version pairs from the snapshot. Every name, including a module with only a `go.mod` checksum, must be safe to send to the public proxy. Never derive approval from the checkout at launch. Changing one byte requires a new review.
 
