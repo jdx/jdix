@@ -8,7 +8,7 @@ use crate::{
 use jdix_store::{CacheSource, Client, Installed};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -51,8 +51,8 @@ struct Narinfo {
 
 impl AppProgram<'_> {
     /// Stage an evaluated app as in [CachedProgram::stage_recorded].
-    /// Reject a signed closure that would replace a generated import
-    /// before installing any objects.
+    /// Reject a signed closure whose generated imports differ from the NAR
+    /// digests read during evaluation before installing any objects.
     pub fn stage_recorded<R: Read>(
         &self,
         store: &Path,
@@ -108,13 +108,13 @@ impl CachedProgram {
         clients: &[&Client],
         fetch: impl FnMut(usize, &str) -> io::Result<R>,
     ) -> Result<Option<(Self, CachedProgramReceipt)>, BuildError> {
-        Self::stage_checked(root, executable, &BTreeSet::new(), store, clients, fetch)
+        Self::stage_checked(root, executable, &BTreeMap::new(), store, clients, fetch)
     }
 
     pub(super) fn stage_checked<R: Read>(
         root: &str,
         executable: Option<&Path>,
-        imported_outputs: &BTreeSet<String>,
+        imported_outputs: &BTreeMap<String, String>,
         store: &Path,
         clients: &[&Client],
         fetch: impl FnMut(usize, &str) -> io::Result<R>,
@@ -193,13 +193,16 @@ impl SandboxedProgram {
         app: &AppProgram<'_>,
         objects: Vec<LocalObject>,
     ) -> Result<Self, BuildError> {
+        super::validate_imported_outputs(app.imported_outputs)?;
         let executable = executable_path(app.store_path(), app.relative_executable())?;
         if objects
             .first()
             .is_none_or(|root| root.store_path != app.store_path())
-            || objects
-                .iter()
-                .any(|object| app.imported_outputs.contains(&object.store_path))
+            || objects.iter().any(|object| {
+                app.imported_outputs
+                    .get(&object.store_path)
+                    .is_some_and(|expected| expected != &object.nar_hash)
+            })
         {
             return Err(BuildError::Invalid(
                 "unexpected local app runtime closure".into(),
@@ -276,14 +279,14 @@ impl CachedProgramReceipt {
         store: &Path,
         clients: &[&Client],
     ) -> Result<CachedProgram, BuildError> {
-        self.replay_checked(root, executable, &BTreeSet::new(), store, clients)
+        self.replay_checked(root, executable, &BTreeMap::new(), store, clients)
     }
 
     fn replay_checked(
         &self,
         root: &str,
         executable: Option<&Path>,
-        imported_outputs: &BTreeSet<String>,
+        imported_outputs: &BTreeMap<String, String>,
         store: &Path,
         clients: &[&Client],
     ) -> Result<CachedProgram, BuildError> {

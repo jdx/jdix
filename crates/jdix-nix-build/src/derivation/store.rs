@@ -195,7 +195,7 @@ fn in_system_store(path: &Path) -> Result<bool, BuildError> {
     Ok(true)
 }
 
-fn check_nar_hash(hash: &str) -> bool {
+pub(crate) fn check_nar_hash(hash: &str) -> bool {
     hash.strip_prefix("sha256:").is_some_and(|nix32| {
         nix32.len() == 52
             && nix32.as_bytes()[0] <= b'1'
@@ -343,6 +343,20 @@ impl Pool {
 
     pub(crate) fn get(&self, name: &str) -> Option<&LocalObject> {
         self.0.get(name)
+    }
+
+    pub(crate) fn check_pinned(&self, pinned: &BTreeMap<String, String>) -> Result<(), BuildError> {
+        for object in self.0.values() {
+            if let Some(expected) = pinned.get(&object.store_path)
+                && &object.nar_hash != expected
+            {
+                return Err(Invalid(format!(
+                    "object {} has NAR hash {}, expected {expected} from evaluation",
+                    object.store_path, object.nar_hash
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The roots and every object they reference, transitively.

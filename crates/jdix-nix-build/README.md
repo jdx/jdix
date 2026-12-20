@@ -705,7 +705,7 @@ For an evaluated flake app, use `let app = AppProgram::new(&resolved)?` and
 `app.stage_recorded(store, clients, fetch)?`. For offline use, call
 `app.replay(&receipt, store, clients)?` with the current selection. Both
 paths reject signed runtime references that overlap generated imports
-used during evaluation. Passing just the store path and executable to
+with a different NAR digest than evaluation read. Passing just the store path and executable to
 the standalone API loses that information. An app can name the output file itself.
 
 The program gets inherited standard streams, a fresh 64 MiB scratch directory, and only its signed runtime objects mounted read-only. Bubblewrap clears the environment and isolates networking. Package and development commands close inherited descriptors above standard streams at launch. This requires Linux 5.11 or later with `close_range` permitted by the host or container policy. Keep the private verbatim store immutable through execution. Pass only trusted programs and safe streams, and impose execution limits in the caller. The receipt uses the same ordered signing clients for offline replay. Keep it private and bound its serialized size as for `SubstitutionReceipt`.

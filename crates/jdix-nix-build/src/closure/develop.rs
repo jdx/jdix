@@ -195,6 +195,7 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
             return Err(Invalid(format!("undeclared local source {path}")));
         }
     }
+    super::validate_imported_outputs(&closure.imported_outputs)?;
 
     let mut cache = Cache {
         imported_outputs: closure.imported_outputs.clone(),
