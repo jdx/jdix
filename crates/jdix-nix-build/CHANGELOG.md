@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v0.0.4...jdix-nix-build-v1.0.0) - 2026-12-20
+
+### Added
+
+- *(nix-build)* support nixpkgs fetchpatch fixed outputs ([#694](https://github.com/jdx/jdix/pull/694)) ([#701](https://github.com/jdx/jdix/pull/701))
+- *(nix-eval)* support pure builtins.fetchurl with pinned sha256 ([#698](https://github.com/jdx/jdix/pull/698))
+- *(jdix)* port jdx.dev CLI features, completions, effects, schema, self-update, and MCP ([#691](https://github.com/jdx/jdix/pull/691))
+- *(nix-build)* support fetchgit submodules ([#692](https://github.com/jdx/jdix/pull/692))
+- *(nix-build)* realize cargo-deps-vendor-staging fixed outputs natively ([#684](https://github.com/jdx/jdix/pull/684))
+- *(nix-build)* support excluding PATH dirs in dev shell command lookup ([#665](https://github.com/jdx/jdix/pull/665))
+- *(flake)* support remote flake installables and built-in nixpkgs alias ([#663](https://github.com/jdx/jdix/pull/663))
+- *(nix-build)* bind cached dev-shell captures to slot fill generation ([#506](https://github.com/jdx/jdix/pull/506)) ([#660](https://github.com/jdx/jdix/pull/660))
+- *(nix-build)* generalize Go vendor outputs across targets and receipts ([#675](https://github.com/jdx/jdix/pull/675))
+- *(nix-build)* allowlist poetry2nix fetch-from-pypi.sh revision ([#662](https://github.com/jdx/jdix/pull/662))
+- *(eval,flake,cli)* honor --impure (builtins.getEnv) in evaluating flake commands ([#659](https://github.com/jdx/jdix/pull/659))
+- *(nix-eval)* evaluate locked generic git and git+file inputs ([#629](https://github.com/jdx/jdix/pull/629))
+- *(store)* raise source archive and NAR limits ([#591](https://github.com/jdx/jdix/pull/591)) ([#614](https://github.com/jdx/jdix/pull/614))
+- *(relocate)* expose and enforce early prefix length checks ([#615](https://github.com/jdx/jdix/pull/615))
+- *(jdix,nix-build,flake)* pass --cores / cores to builders as NIX_BUILD_CORES ([#618](https://github.com/jdx/jdix/pull/618))
+- *(nix-build)* support multi-output and non-out dev shell roots ([#604](https://github.com/jdx/jdix/pull/604))
+- *(nix-eval,nix-build)* materialize .drv recipes referenced as derivation sources ([#589](https://github.com/jdx/jdix/pull/589))
+- *(nix-build)* allow filtered root GoVendorPackage sources and reviewed scoreboard go.sum approvals ([#584](https://github.com/jdx/jdix/pull/584))
+- *(nix-build)* supply fetched flake input trees during closure planning ([#581](https://github.com/jdx/jdix/pull/581))
+- *(nix-eval,nix-build)* bind reused IFD outputs to evaluated NAR digests ([#588](https://github.com/jdx/jdix/pull/588))
+- *(store,nix-build)* support store objects whose root is a symlink ([#586](https://github.com/jdx/jdix/pull/586))
+- *(nix-build)* realize nixpkgs fetchgit fixed outputs natively ([#585](https://github.com/jdx/jdix/pull/585))
+- *(nix-build)* recognize two-arg and earlier gomod2nix fetch.sh recipes ([#583](https://github.com/jdx/jdix/pull/583))
+- *(nix-build)* support development shells with structured attributes ([#582](https://github.com/jdx/jdix/pull/582))
+- *(nix-build)* accept derivation-output and absent mirrorsListFile ([#575](https://github.com/jdx/jdix/pull/575))
+
+### Fixed
+
+- *(nix-build)* support Cloudef/zig2nix fetch_builder.sh fixed outputs ([#681](https://github.com/jdx/jdix/pull/681)) ([#697](https://github.com/jdx/jdix/pull/697))
+- *(store)* raise LargeSource::MAX_NAR to 1 GiB on 64-bit ([#693](https://github.com/jdx/jdix/pull/693)) ([#696](https://github.com/jdx/jdix/pull/696))
+- *(store,nix-build)* install local and fixed sources verbatim in build stores ([#689](https://github.com/jdx/jdix/pull/689)) ([#690](https://github.com/jdx/jdix/pull/690))
+- *(nix-build)* support legacy mirrorsFile in structured fetchurl ([#682](https://github.com/jdx/jdix/pull/682)) ([#685](https://github.com/jdx/jdix/pull/685))
+- *(deps)* update base64, sha1, and sha2 ([#678](https://github.com/jdx/jdix/pull/678))
+- *(nix-build)* discard stray builder entries in Linux sandbox /nix/store ([#676](https://github.com/jdx/jdix/pull/676))
+- *(nix-build)* realize pure inline shell fixed-output derivations natively ([#664](https://github.com/jdx/jdix/pull/664))
+- *(nix-build)* raise aggregate flake-input entry and NAR budget ([#666](https://github.com/jdx/jdix/pull/666)) ([#670](https://github.com/jdx/jdix/pull/670))
+- *(nix-build)* raise IFD output retry limit from 8 to 64 ([#674](https://github.com/jdx/jdix/pull/674))
+- *(relocate,nix-build)* treat same-hash mismatched-name references as dangling ([#656](https://github.com/jdx/jdix/pull/656))
+- *(nix-eval)* export local root subpath copies from builtins.path ([#645](https://github.com/jdx/jdix/pull/645))
+- *(real-flakes)* address deferred scoreboard harness follow-ups ([#442](https://github.com/jdx/jdix/pull/442)) ([#644](https://github.com/jdx/jdix/pull/644))
+- *(nix-build)* mount private tmpfs at /tmp in Linux store builds ([#637](https://github.com/jdx/jdix/pull/637))
+- *(nix-build)* allow /bin/sh builder when sandbox provides it ([#635](https://github.com/jdx/jdix/pull/635))
+- *(nix-eval)* export subpath and filtered copies of fetched trees and grants ([#627](https://github.com/jdx/jdix/pull/627))
+- *(nix-build)* record .removing-* build dir for macOS stale recovery retry ([#625](https://github.com/jdx/jdix/pull/625))
+- *(nix-build)* skip sandbox shell resolution for unsandboxed plans ([#619](https://github.com/jdx/jdix/pull/619))
+- *(nix-build)* take captured function names from Bash declare -F ([#623](https://github.com/jdx/jdix/pull/623))
+- *(nix-build)* release retained cache files before low-headroom downloads ([#620](https://github.com/jdx/jdix/pull/620))
+- *(main)* BTreeMap in install_many test and cfg-gate Paths::store ([#610](https://github.com/jdx/jdix/pull/610))
+
+### Other
+
+- *(real-flakes)* record failing drv_context and document egress allowlist ([#655](https://github.com/jdx/jdix/pull/655))
+- *(nix-build)* stream Go module ZIPs to a tempfile instead of buffering ([#646](https://github.com/jdx/jdix/pull/646))
+- *(nix-build,flake)* wire concurrent narinfo resolution into plan and devenv callers ([#638](https://github.com/jdx/jdix/pull/638))
+- *(nix-build,flake)* wire concurrent narinfo resolution into substitution callers ([#636](https://github.com/jdx/jdix/pull/636))
+- *(real-flakes)* persist bounded sanitized stderr log_tail in native.json ([#611](https://github.com/jdx/jdix/pull/611))
+- *(nix-build)* batch closure output and source installs via install_many ([#607](https://github.com/jdx/jdix/pull/607))
+- *(real-flakes)* substitute cached packages with SubstitutionReceipt ([#603](https://github.com/jdx/jdix/pull/603))
+- *(real-flakes)* quote non-identifier fragments for native eval and realize ([#602](https://github.com/jdx/jdix/pull/602))
+
 ## [0.0.4](https://github.com/jdx/jdix/compare/mise-pkg-nix-build-v0.0.3...mise-pkg-nix-build-v0.0.4) - 2026-12-20
 
 ### Added

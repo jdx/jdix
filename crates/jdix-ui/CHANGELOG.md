@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0](https://github.com/jdx/jdix/compare/jdix-ui-v0.0.4...jdix-ui-v1.0.0) - 2026-12-20
+
+### Added
+
+- *(jdix)* port jdx.dev CLI features, completions, effects, schema, self-update, and MCP ([#691](https://github.com/jdx/jdix/pull/691))
+
 ## [0.0.4](https://github.com/jdx/jdix/compare/jdix-ui-v0.0.0...jdix-ui-v0.0.4) - 2026-12-20
 
 ### Added

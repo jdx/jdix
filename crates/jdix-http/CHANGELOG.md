@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0](https://github.com/jdx/jdix/compare/jdix-http-v0.0.4...jdix-http-v1.0.0) - 2026-12-20
+
+### Added
+
+- *(flake)* scope access-tokens to exact matching hosts ([#630](https://github.com/jdx/jdix/pull/630))
+
 ## [0.0.4](https://github.com/jdx/jdix/compare/mise-pkg-http-v0.0.0...mise-pkg-http-v0.0.4) - 2026-12-20
 
 ### Added
