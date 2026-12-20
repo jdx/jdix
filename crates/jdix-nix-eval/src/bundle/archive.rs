@@ -89,9 +89,10 @@ impl<'a> Bundle<'a> {
             .is_some_and(|archive| archive.source == super::ROOT_TREE.0)
     }
 
-    /// A locked flake input other than the root. Nothing outside the
-    /// evaluation holds a copy of it under another name, so the closure
-    /// must export each copy it references.
+    /// A locked flake input, explicit `fetchTree` grant or tree fetched
+    /// during evaluation (anything other than the root or an imported
+    /// output). Nothing outside the evaluation holds a copy of it under
+    /// another name, so the closure must export each copy it references.
     pub(crate) fn is_locked_input_tree(&self, tree: TreeId) -> bool {
         self.archive.as_ref().is_some_and(|archives| {
             archives
@@ -101,7 +102,8 @@ impl<'a> Bundle<'a> {
                 .is_some_and(|archive| {
                     archive.filtered.is_none()
                         && archive.source != super::ROOT_TREE.0
-                        && archive.source < archives.visible_sources
+                        && !(archives.first_import..archives.first_fetched)
+                            .contains(&archive.source)
                 })
         })
     }
