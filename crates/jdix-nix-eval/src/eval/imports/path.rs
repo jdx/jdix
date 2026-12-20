@@ -238,9 +238,12 @@ impl<'a> Eval<'a> {
                     let imported = imports.bundle.is_import_tree(tree);
                     let input = imports.bundle.is_locked_input_tree(tree);
                     // Whole-root copies are planned from the snapshot itself,
-                    // matching string coercion in `strings.rs`.
-                    let local_subpath =
-                        !resolved.is_empty() && imports.bundle.is_local_root_tree(tree);
+                    // matching string coercion in `strings.rs`. Mounted
+                    // subdirectories share `source == ROOT_TREE` but have
+                    // `Storage::Directory`, so recopying their root must be
+                    // exported too.
+                    let local_subpath = imports.bundle.is_local_root_tree(tree)
+                        && (!resolved.is_empty() || !imports.bundle.is_local_root_snapshot(tree));
                     if imported || input || local_subpath {
                         let locked = input && !imported;
                         self.identities

@@ -89,6 +89,17 @@ impl<'a> Bundle<'a> {
             .is_some_and(|archive| archive.source == super::ROOT_TREE.0)
     }
 
+    /// True when `tree` is backed by the full local root snapshot itself
+    /// (not a mounted subdirectory copy or a filtered view).
+    pub(crate) fn is_local_root_snapshot(&self, tree: TreeId) -> bool {
+        self.archive
+            .as_ref()
+            .and_then(|archives| archives.trees.get(tree.0)?.get())
+            .is_some_and(|archive| {
+                archive.source == super::ROOT_TREE.0 && matches!(archive.storage, Storage::Input(_))
+            })
+    }
+
     /// A locked flake input, explicit `fetchTree` grant or tree fetched
     /// during evaluation (anything other than the root or an imported
     /// output). Nothing outside the evaluation holds a copy of it under
