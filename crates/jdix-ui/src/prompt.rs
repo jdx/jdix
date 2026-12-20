@@ -247,7 +247,7 @@ fn restore_cursor() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::situation::tests::{attended, unattended};
+    use crate::situation::tests::{attended, env, unattended};
 
     fn read(input: &str, default_yes: bool) -> io::Result<Answer> {
         read_answer(&mut input.as_bytes(), &mut Vec::new(), "go?", default_yes)
@@ -333,23 +333,24 @@ mod tests {
                 .unwrap();
             assert_eq!(answer, Answer::Unavailable, "{situation:?}");
         }
-        // Built from an environment full of approvals, still nobody.
-        let situation = Situation::detect_with(true, true, |name| {
-            matches!(
-                name,
-                "CI" | "JDIX_YES" | "MISE_YES" | "YES" | "JDIX_PROMPT" | "CLAUDECODE"
-            )
-            .then(|| match name {
-                "JDIX_PROMPT" => "false".into(),
-                _ => "1".into(),
-            })
-        });
-        assert_eq!(
-            Prompter::new(situation)
-                .confirm_trust("run the hook?", false)
-                .unwrap(),
-            Answer::Unavailable
-        );
+        // No variable approves: with stdin closed, yes-style variables
+        // leave nobody to ask, and CI or an agent on a terminal does too.
+        let yes = env(&[("JDIX_YES", "1"), ("MISE_YES", "1"), ("YES", "1")]);
+        for (stdin_tty, env) in [
+            (false, yes),
+            (true, env(&[("CI", "true"), ("MISE_YES", "1")])),
+            (true, env(&[("CLAUDECODE", "1"), ("JDIX_YES", "1")])),
+            (true, env(&[("JDIX_PROMPT", "false"), ("MISE_YES", "1")])),
+        ] {
+            let situation = Situation::detect_with(stdin_tty, true, env);
+            assert_eq!(
+                Prompter::new(situation)
+                    .confirm_trust("run the hook?", false)
+                    .unwrap(),
+                Answer::Unavailable,
+                "{situation:?}"
+            );
+        }
         // Only the explicit flag approves without a person.
         assert_eq!(
             Prompter::unattended()

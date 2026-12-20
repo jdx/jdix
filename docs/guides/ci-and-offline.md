@@ -31,6 +31,8 @@ Cache `~/.local/share/jdix/store` and `~/.cache/jdix` across runs for fast warm 
 
 In non-interactive shells and CI, `jdix` never prompts and always fails closed if a required grant (`project`, `hook`, `nix-config`, `go-proxy`, or `env:<VAR>`) is missing, printing the exact `jdix trust --allow <grant>` (or `mise trust --allow <grant>`) command needed.
 
+`jdix` asks a question only when stdin and stderr are both terminals, `CI` is unset or `0`/`false`, no AI coding agent runs the command, and `JDIX_PROMPT` (or `MISE_PROMPT`) is not `false`. CI systems such as Buildkite give steps a pseudo-terminal that nobody types into, which is why `CI` alone turns questions off. A command that needs a confirmation it cannot get fails with the exact command to run, such as `jdix store setup --yes`. No variable ever approves a trust question. In CI and for agents, progress is printed as plain lines instead of spinners.
+
 ### Linux containers & Bubblewrap
 
 On Linux, local builds run inside Bubblewrap (`/usr/bin/bwrap`) with unprivileged user namespaces (`--unshare-all --unshare-user`).
