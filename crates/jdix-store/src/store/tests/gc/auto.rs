@@ -316,12 +316,17 @@ fn plain_store_low_space_batches_by_max_deletions() -> io::Result<()> {
         max_deletions: 1,
     };
 
+    // Initial pre-lock and under-lock samples are below min_free (10_000);
+    // after batch 1 frees an object, space rises to 15_000 (>= min_free,
+    // < max_free = 20_000), so batch 2 must stay in low-space mode and delete
+    // the second object too.
+    let mut samples = [Some(5_000), Some(5_000), Some(15_000), Some(25_000)].into_iter();
     let mut calls = 0usize;
     let report = auto_collect_garbage_with(
         &store,
         &policy,
         1_700_000_000,
-        || Some(5_000),
+        || samples.next().flatten(),
         || {
             calls += 1;
             Ok(BTreeSet::new())

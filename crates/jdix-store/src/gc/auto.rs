@@ -513,6 +513,7 @@ pub(crate) fn auto_collect_garbage_with(
         triggered_by_low_space: initial_low_space.is_some(),
         ..AutoGcReport::default()
     };
+    let mut active_low_space_target: Option<u64> = None;
 
     loop {
         let dir = match store::open_private(&store) {
@@ -538,16 +539,22 @@ pub(crate) fn auto_collect_garbage_with(
             ));
         }
 
-        // Re-check disk space and throttle timestamp under the exclusive lock
-        // in case a concurrent process just freed space or ran GC.
-        let low_space_target = low_space_goal(&store, policy, available_override());
-        if report.deleted == 0 {
-            report.triggered_by_low_space = low_space_target.is_some();
-            if low_space_target.is_none() && is_throttled(&store, policy, now) {
+        // Re-check disk space and throttle timestamp on the first lock
+        // acquisition in case a concurrent process just freed space or ran GC.
+        // Once low-space mode is active, keep pursuing `max_free` across
+        // subsequent batches even after free space crosses `min_free`.
+        let low_space_target = if report.deleted == 0 {
+            let target = low_space_goal(&store, policy, available_override());
+            active_low_space_target = target;
+            report.triggered_by_low_space = target.is_some();
+            if target.is_none() && is_throttled(&store, policy, now) {
                 report.skipped_throttled = true;
                 return Ok(report);
             }
-        }
+            target
+        } else {
+            active_low_space_target
+        };
 
         let raw_roots = match live_roots() {
             Ok(roots) => roots,
