@@ -134,15 +134,29 @@ fn foreign_child() -> io::Result<()> {
     checked
 }
 
+// Whether this process can list and search `dir`, regardless of uid:
+// root without DAC capabilities cannot.
+fn can_examine_hidden(dir: &Path) -> bool {
+    let listable = fs::read_dir(dir).is_ok_and(|mut entries| entries.all(|e| e.is_ok()));
+    let searchable = match fs::symlink_metadata(dir.join("f")) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => false,
+        Err(_) => true,
+    };
+    listable && searchable
+}
+
 // Checks a store set up for `case`, with the foreign node in place.
 fn check(store: &Path, case: Case) -> io::Result<()> {
     let registry = Registry::open(store)?;
     let cache = case.cache();
     let object = identity(&cache);
     let root = store.join(NAME);
-    // What the owner walk finds: root sees through a hidden directory.
+    let hidden_unreadable = case.hidden().is_some() && !can_examine_hidden(&root.join("d"));
+    // What the owner walk finds depends on whether this process can list
+    // and search a hidden directory (root without DAC capabilities cannot).
     let found = match case {
-        _ if case.hidden().is_some() && !as_root() => Some(RootKind::Unverifiable),
+        _ if hidden_unreadable => Some(RootKind::Unverifiable),
         HiddenDamage | ListableDamage => None,
         _ => Some(RootKind::Foreign),
     };

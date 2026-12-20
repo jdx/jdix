@@ -66,6 +66,14 @@ fn unverifiable(path: &Path) -> io::Error {
 /// reaches them, so a damaged mode hides nothing. Only repair, which moves
 /// such a tree aside anyway, restores.
 pub(crate) fn ownership(path: &Path, restore: bool) -> io::Result<Ownership> {
+    ownership_with(path, restore, restore_directory)
+}
+
+fn ownership_with(
+    path: &Path,
+    restore: bool,
+    mut restorer: impl FnMut(&File, &OsStr, &Stat) -> io::Result<()>,
+) -> io::Result<Ownership> {
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
     let (parent, name) = match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => (parent, name),
@@ -109,16 +117,18 @@ pub(crate) fn ownership(path: &Path, restore: bool) -> io::Result<Ownership> {
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             continue;
         }
-        // A failed restore leaves the directory as it was, and the open
-        // below then decides.
-        if restore
-            && let Err(e) = restore_directory(&parent, &entry, &stat)
-            && !e
-                .raw_os_error()
+        // A refused restore (for example, an immutable directory) makes the
+        // tree unverifiable even if this process can still traverse it.
+        // Keep walking so a foreign node below still wins.
+        if restore && let Err(e) = restorer(&parent, &entry, &stat) {
+            if e.raw_os_error()
                 .map(Errno::from_raw_os_error)
                 .is_some_and(denied)
-        {
-            return Err(e);
+            {
+                hidden.get_or_insert_with(|| path.clone());
+            } else {
+                return Err(e);
+            }
         }
         let child = match openat(&parent, &entry, flags, Mode::empty()) {
             Ok(child) => File::from(child),
@@ -222,4 +232,33 @@ fn walks_deep_trees_with_few_descriptors() {
     assert!(matches!(ownership(&top, true).unwrap(), Ownership::Own));
     let mode = std::fs::metadata(&deepest).unwrap().permissions().mode();
     assert_eq!(mode & 0o700, 0o700);
+}
+
+#[test]
+fn refused_restore_marks_tree_unverifiable_even_when_traversable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let top = tmp.path().join("object");
+    let sub = top.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    // Simulate a refused restore (e.g. EPERM on an immutable directory) on a
+    // directory the process can still open and list.
+    let result = ownership_with(&top, true, |_, name, _| {
+        if name == OsStr::new("sub") {
+            Err(io::Error::from_raw_os_error(Errno::PERM.raw_os_error()))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(result, Ownership::Unverifiable(sub.clone()));
+    // Non-denied restore errors still propagate immediately.
+    let err = ownership_with(&top, true, |_, name, _| {
+        if name == OsStr::new("sub") {
+            Err(io::Error::from_raw_os_error(Errno::IO.raw_os_error()))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(Errno::IO.raw_os_error()));
 }
