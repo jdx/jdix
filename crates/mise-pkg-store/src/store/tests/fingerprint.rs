@@ -277,6 +277,91 @@ fn untrusted_manifests_are_ignored() {
     }
 }
 
+// What lets a plan skip checking an object it verified is a manifest that
+// a check would trust, bound to the signed NAR, not whatever sits at its
+// name.
+#[test]
+fn only_a_trusted_bound_manifest_is_evidence() {
+    let fixture = Fixture::new();
+    let object = fixture.install().unwrap().remove(0).object;
+    let signed = (object.nar_size, object.nar_hash.as_str());
+    let name = OsStr::new(NAME);
+    let manifest = fixture.manifest();
+    let recorded = fs::read(&manifest).unwrap();
+    let directory = manifest.parent().unwrap().to_owned();
+    let state = directory.parent().unwrap().to_owned();
+    let evidence = |signed| manifests::evidence(&fixture.store, name, signed);
+    let restore = || {
+        for path in [&state, &directory] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        match manifest.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => fs::remove_dir(&manifest).unwrap(),
+            Ok(_) => fs::remove_file(&manifest).unwrap(),
+            Err(_) => {}
+        }
+        fs::write(&manifest, &recorded).unwrap();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    assert!(evidence(signed).is_some());
+    let other = nix_hash(&[0; 32]);
+    assert!(evidence((signed.0, &other)).is_none());
+    assert!(evidence((signed.0 + 1, signed.1)).is_none());
+    let elsewhere = fixture.store.parent().unwrap().join("elsewhere");
+    let cases: [(&str, &dyn Fn()); 8] = [
+        ("absent", &|| fs::remove_file(&manifest).unwrap()),
+        ("a directory", &|| {
+            fs::remove_file(&manifest).unwrap();
+            fs::create_dir(&manifest).unwrap();
+        }),
+        ("not a manifest", &|| fs::write(&manifest, b"data").unwrap()),
+        ("group-writable", &|| {
+            fs::set_permissions(&manifest, fs::Permissions::from_mode(0o620)).unwrap();
+        }),
+        ("hard-linked", &|| {
+            let _ = fs::remove_file(&elsewhere);
+            fs::hard_link(&manifest, &elsewhere).unwrap();
+        }),
+        ("symlinked", &|| {
+            let _ = fs::remove_file(&elsewhere);
+            fs::rename(&manifest, &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &manifest).unwrap();
+        }),
+        ("readable directory", &|| {
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).unwrap();
+        }),
+        ("readable state directory", &|| {
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).unwrap();
+        }),
+    ];
+    for (case, break_it) in cases {
+        restore();
+        assert!(evidence(signed).is_some(), "{case}");
+        break_it();
+        assert!(evidence(signed).is_none(), "{case}");
+    }
+    restore();
+    manifests::forget_all(&fixture.store).unwrap();
+    assert!(evidence(signed).is_none());
+}
+
+// Nor through a symlinked state directory.
+#[test]
+fn a_symlinked_state_directory_is_no_evidence() {
+    let fixture = Fixture::at(|temp| temp.join("store"));
+    let object = fixture.install().unwrap().remove(0).object;
+    let signed = (object.nar_size, object.nar_hash.as_str());
+    let state = manifests::directory(&fixture.store)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let elsewhere = fixture.store.with_file_name("elsewhere");
+    fs::rename(&state, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &state).unwrap();
+    assert!(manifests::evidence(&fixture.store, OsStr::new(NAME), signed).is_none());
+}
+
 // A stale manifest must never vouch for a new object at the same path.
 #[test]
 fn an_object_made_again_at_the_same_path_is_hashed_again() {

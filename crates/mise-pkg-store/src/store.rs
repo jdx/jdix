@@ -64,7 +64,7 @@ impl VerifiedObjects {
     /// manifest is not kept, and is checked each time.
     fn record(&mut self, object: &Object, store: &Path) {
         let name = OsStr::new(&object.store_path[PREFIX.len()..]);
-        match fingerprint::evidence(store, name) {
+        match fingerprint::evidence(store, name, (object.nar_size, &object.nar_hash)) {
             Some(evidence) => {
                 let verified = (object.nar_size, object.nar_hash.clone(), evidence);
                 self.0.insert(object.store_path.clone(), verified);
@@ -78,12 +78,13 @@ impl VerifiedObjects {
     /// Whether `object` in `store` was verified against the same signed NAR,
     /// and its root and manifest are the ones there then.
     fn vouches_for(&self, object: &Object, store: &Path) -> bool {
+        let name = OsStr::new(&object.store_path[PREFIX.len()..]);
+        let signed = (object.nar_size, object.nar_hash.as_str());
         self.0
             .get(&object.store_path)
             .is_some_and(|(size, hash, evidence)| {
-                *size == object.nar_size
-                    && *hash == object.nar_hash
-                    && fingerprint::evidence(store, OsStr::new(&object.store_path[PREFIX.len()..]))
+                (*size, hash.as_str()) == signed
+                    && fingerprint::evidence(store, name, signed)
                         .is_some_and(|now| now == *evidence)
             })
     }

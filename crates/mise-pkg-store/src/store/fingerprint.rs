@@ -127,18 +127,27 @@ pub(super) fn verify(
 /// inode, and [forget_all] removes the manifest, so either voids it.
 pub(super) type Evidence = [(u64, u64, i64, i64); 2];
 
-/// The [Evidence] for the object `name` in `store` as it is now. None if
-/// the object or its manifest is absent.
-pub(super) fn evidence(store: &Path, name: &OsStr) -> Option<Evidence> {
+/// The [Evidence] for the object `name` in `store` as it is now. None
+/// unless the object is present and has a manifest that [read] trusts and
+/// that is bound to the signed NAR, as one [verify] would match.
+pub(super) fn evidence(
+    store: &Path,
+    name: &OsStr,
+    (nar_size, nar_hash): (u64, &str),
+) -> Option<Evidence> {
     let directory = directory(store).ok()?;
-    let identity = |path: &Path| {
-        let meta = path.symlink_metadata().ok()?;
-        Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
-    };
-    Some([
-        identity(&store.join(name))?,
-        identity(&directory.join(name))?,
-    ])
+    let binding = binding(name, nar_size, nar_hash);
+    let (file, manifest) = open_trusted(&directory, &directory.join(name)).ok()?;
+    let mut start = Vec::with_capacity(binding.len());
+    file.take(binding.len() as u64)
+        .read_to_end(&mut start)
+        .ok()?;
+    if start != binding {
+        return None;
+    }
+    let root = store.join(name).symlink_metadata().ok()?;
+    let identity = |meta: &fs::Metadata| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+    Some([identity(&root), identity(&manifest)])
 }
 
 /// A freshly extracted tree's snapshot, taken before its full hash, for
@@ -878,6 +887,22 @@ fn read(directory: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
 /// Like [read], failing with [io::ErrorKind::FileTooLarge] before reading
 /// a manifest larger than `limit`.
 fn read_within(directory: &Path, manifest: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let (file, meta) = open_trusted(directory, manifest)?;
+    let too_large = || io::Error::from(io::ErrorKind::FileTooLarge);
+    if meta.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    // It grew while being read.
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// Open the manifest at `manifest` if [read] may trust it, with its metadata.
+fn open_trusted(directory: &Path, manifest: &Path) -> io::Result<(File, fs::Metadata)> {
     use rustix::fs::{Mode, OFlags};
 
     open(directory)?;
@@ -893,17 +918,7 @@ fn read_within(directory: &Path, manifest: &Path, limit: u64) -> io::Result<Vec<
     {
         return Err(invalid("untrusted store fingerprint"));
     }
-    let too_large = || io::Error::from(io::ErrorKind::FileTooLarge);
-    if meta.len() > limit {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    // It grew while being read.
-    if bytes.len() as u64 > limit {
-        return Err(too_large());
-    }
-    Ok(bytes)
+    Ok((file, meta))
 }
 
 // Neither the file nor the rename is synced: a manifest lost or cut short
