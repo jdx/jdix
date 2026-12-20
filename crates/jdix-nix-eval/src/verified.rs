@@ -507,7 +507,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
     };
     match run_locked(lock, root, root_dir, inputs, system, job, options)? {
         (Outcome::Closure(found, imported_outputs), ignored_nix_config) => Ok(
-            EvaluationStep::from_selection(found, ignored_nix_config, imported_outputs),
+            EvaluationStep::from_selection(*found, ignored_nix_config, imported_outputs),
         ),
         (Outcome::Printed(..), _) => unreachable!("a closure job prints nothing"),
     }
@@ -546,7 +546,7 @@ impl Job<'_> {
 }
 
 enum Outcome {
-    Closure(closure::Selection, BTreeMap<String, String>),
+    Closure(Box<closure::Selection>, BTreeMap<String, String>),
     Printed(Option<String>, crate::Printed),
 }
 
@@ -729,7 +729,10 @@ fn run_locked(
                     .map_err(|_| Error::Unsupported("generated source with unconfined links"))?;
             }
         }
-        Ok((Outcome::Closure(result, imported_outputs), ignored))
+        Ok((
+            Outcome::Closure(Box::new(result), imported_outputs),
+            ignored,
+        ))
     });
     if result.is_ok() {
         task.finish();
