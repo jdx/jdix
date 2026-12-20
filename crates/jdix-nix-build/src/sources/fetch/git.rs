@@ -472,15 +472,11 @@ pub(crate) fn fetch_fixed<R: Read>(
             let sub_url = submodules::resolve_url(req.repo_url, &entry.url).map_err(fail)?;
             fetched_submodules += 1;
             let sub_rev = hex::encode(req.oid);
-            let sub_limits = TarballLimits {
-                nar_bytes: req.remaining.bytes,
-                entries: req.remaining.entries,
-            };
             let (sub_objects, sub_tree) = fetch_commit_tree(
                 send,
                 &sub_url,
                 &sub_rev,
-                sub_limits,
+                limits,
                 &mut remaining_transfer,
                 drv,
             )?;

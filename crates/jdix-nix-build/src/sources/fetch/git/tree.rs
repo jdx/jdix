@@ -117,7 +117,6 @@ pub(super) struct SubmoduleRequest<'a> {
     pub repo_url: &'a str,
     pub path: &'a [&'a [u8]],
     pub oid: Oid,
-    pub remaining: Limits,
     pub sub_depth: usize,
 }
 
@@ -289,10 +288,6 @@ where
                     repo_url: repo.url,
                     path,
                     oid: *oid,
-                    remaining: Limits {
-                        bytes: self.limits.bytes - self.out.len(),
-                        entries: self.limits.entries - self.entries,
-                    },
                     sub_depth: repo.sub_depth,
                 };
                 match (self.resolve)(req)? {

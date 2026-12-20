@@ -78,7 +78,7 @@ pub(super) fn parse_gitmodules(data: &[u8]) -> io::Result<BTreeMap<String, Submo
                 } else if key.eq_ignore_ascii_case("url") {
                     entry.url = Some(value);
                 } else if key.eq_ignore_ascii_case("update") {
-                    entry.update_none = value.eq_ignore_ascii_case("none");
+                    entry.update_none = value == "none";
                 }
             }
         }
@@ -382,21 +382,27 @@ fn resolve_relative(parent_url: &str, relative: &str) -> io::Result<String> {
         .split_once('/')
         .ok_or_else(|| invalid("parent repository URL has no path for relative submodule"))?;
     let mut segments: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
-    for seg in relative.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if segments.pop().is_none() {
-                    return Err(invalid("relative submodule URL escapes repository root"));
-                }
+    let mut tail = relative;
+    loop {
+        if let Some(after) = tail.strip_prefix("./") {
+            tail = after;
+        } else if let Some(after) = tail.strip_prefix("../") {
+            if segments.pop().is_none() {
+                return Err(invalid("relative submodule URL escapes repository root"));
             }
-            other => segments.push(other),
+            tail = after;
+        } else {
+            break;
         }
     }
-    if segments.is_empty() {
+    if tail.is_empty() {
         return Err(invalid("relative submodule URL resolves to empty path"));
     }
-    Ok(format!("https://{authority}/{}", segments.join("/")))
+    if segments.is_empty() {
+        Ok(format!("https://{authority}/{tail}"))
+    } else {
+        Ok(format!("https://{authority}/{}/{tail}", segments.join("/")))
+    }
 }
 
 #[cfg(test)]
@@ -421,6 +427,11 @@ mod tests {
 [submodule \"skipped\"]
     path = optional/skip
     url = ssh://git@example.invalid/skip.git
+    update = none
+
+[submodule \"case-sensitive-update\"]
+    path = optional/not-skipped
+    url = https://git.example.invalid/org/keep.git
     update = None
 
 [submodule.legacy]
@@ -428,7 +439,7 @@ mod tests {
     url = ./legacy.git
 ";
         let map = parse_gitmodules(input).unwrap();
-        assert_eq!(map.len(), 4);
+        assert_eq!(map.len(), 5);
         assert_eq!(
             map["vendor/foo"],
             Submodule {
@@ -448,6 +459,13 @@ mod tests {
             Submodule {
                 url: "ssh://git@example.invalid/skip.git".into(),
                 update_none: true,
+            }
+        );
+        assert_eq!(
+            map["optional/not-skipped"],
+            Submodule {
+                url: "https://git.example.invalid/org/keep.git".into(),
+                update_none: false,
             }
         );
         assert_eq!(
@@ -489,6 +507,10 @@ mod tests {
         assert_eq!(
             resolve_url(parent, "../../other-org/lib.git").unwrap(),
             "https://git.example.invalid/other-org/lib.git"
+        );
+        assert_eq!(
+            resolve_url(parent, "./nested/../lib.git").unwrap(),
+            "https://git.example.invalid/org/repo.git/nested/../lib.git"
         );
 
         for bad in [
