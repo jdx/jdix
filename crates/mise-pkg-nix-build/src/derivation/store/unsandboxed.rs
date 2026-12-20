@@ -180,6 +180,10 @@ impl StorePlan {
             ));
         }
         let mut command = self.host_command(&build, &locks)?;
+        let mut capture = super::log::Capture::attach(
+            &mut command,
+            super::log::display_name(self.outputs.values().map(String::as_str)),
+        )?;
         let subreaper = Subreaper::hold()?;
         let spawned = command
             .spawn()
@@ -199,7 +203,7 @@ impl StorePlan {
         // Close this process's copies of the builder's descriptors.
         drop(command);
         let status = child
-            .wait()
+            .wait(capture.as_mut())
             .map_err(|error| self.builder_error("wait for", error));
         // Nothing the builder started may write once a claim is released.
         // If something outlives SIGKILL and holds every lock the builder
@@ -233,6 +237,9 @@ impl StorePlan {
             release(claims)?;
             inputs?;
             return Err(BuildError::Failed(status));
+        }
+        if let Some(capture) = capture {
+            capture.finish();
         }
         if let Err(error) = inputs {
             release(claims)?;
@@ -542,6 +549,7 @@ fn warn(plan: &StorePlan) {
         .values()
         .map(|name| format!("{STORE}{name}"))
         .collect();
+    let _paused = mise_pkg_core::progress::pause();
     eprintln!(
         "warning: building {} WITHOUT A SANDBOX. The builder runs as this user with \
          the host's files, network and /bin/sh, and can change anything this user \
@@ -583,13 +591,20 @@ enum Keep {
 }
 
 impl Reap {
-    /// Wait for the builder itself to exit.
-    fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+    /// Wait for the builder itself to exit, draining its captured output when
+    /// progress is enabled.
+    fn wait(
+        &mut self,
+        capture: Option<&mut super::log::Capture>,
+    ) -> io::Result<std::process::ExitStatus> {
         let mut child = self
             .child
             .take()
             .ok_or_else(|| io::Error::other("builder already waited for"))?;
-        child.wait()
+        match capture {
+            Some(capture) => capture.wait(&mut child),
+            None => child.wait(),
+        }
     }
 
     /// Kill what the builder started until none of it is left: every live

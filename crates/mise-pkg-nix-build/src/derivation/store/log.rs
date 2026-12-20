@@ -6,8 +6,41 @@
 //! of a `building <name>` task, which the host shows or keeps as it
 //! chooses. macOS builds read their own pipe and report through
 //! [mise_pkg_core::progress::Logger] the same way.
+#[cfg(target_os = "linux")]
+pub(super) use linux::Capture;
 #[cfg(not(target_os = "macos"))]
 pub(super) use linux::run;
+
+/// Maximum bytes kept for a single builder output line without a newline,
+/// bounding memory when a builder emits binary data or `\r`-only progress.
+pub(super) const MAX_LINE_BYTES: usize = 64 << 10;
+
+/// Accumulates bytes into `\n`-delimited lines, truncating any line longer
+/// than [MAX_LINE_BYTES] until the next newline.
+#[derive(Default)]
+pub(super) struct LineBuffer {
+    bytes: Vec<u8>,
+}
+
+impl LineBuffer {
+    pub(super) fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(String)) {
+        for &byte in bytes {
+            if byte == b'\n' {
+                emit(String::from_utf8_lossy(&self.bytes).into_owned());
+                self.bytes.clear();
+            } else if self.bytes.len() < MAX_LINE_BYTES {
+                self.bytes.push(byte);
+            }
+        }
+    }
+
+    pub(super) fn finish(&mut self, mut emit: impl FnMut(String)) {
+        if !self.bytes.is_empty() {
+            emit(String::from_utf8_lossy(&self.bytes).into_owned());
+            self.bytes.clear();
+        }
+    }
+}
 
 /// The name a build is shown by: its first output's store name without the
 /// hash, as in `hello-2.12`.
@@ -21,6 +54,7 @@ pub(super) fn display_name<'a>(mut outputs: impl Iterator<Item = &'a str>) -> &'
 
 #[cfg(not(target_os = "macos"))]
 mod linux {
+    use super::LineBuffer;
     use crate::{BuildError, SandboxError};
     use mise_pkg_core::progress::{self, Task};
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -37,82 +71,111 @@ mod linux {
     /// left-behind process keeps writing past [DRAIN].
     const MAX_DRAIN_BYTES: usize = 1 << 20;
 
+    /// Captures a spawned builder's stdout and stderr into a `building <name>`
+    /// progress task when progress is enabled.
+    pub(in super::super) struct Capture {
+        task: Task,
+        reader: PipeReader,
+    }
+
+    impl Capture {
+        /// Attach a capture pipe to `command` if progress is enabled. Drop or
+        /// consume `command` after spawning so the parent closes the write end.
+        pub(in super::super) fn attach(
+            command: &mut Command,
+            name: &str,
+        ) -> io::Result<Option<Self>> {
+            if !progress::enabled() {
+                return Ok(None);
+            }
+            let task = Task::start(format!("building {name}"));
+            let (reader, writer) = io::pipe()?;
+            command.stdout(writer.try_clone()?).stderr(writer);
+            Ok(Some(Self { task, reader }))
+        }
+
+        /// Drain the pipe while waiting for `child` to exit.
+        pub(in super::super) fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+            // Reading non-blockingly on this thread avoids a detached reader
+            // thread that would leak if a background process kept the pipe open.
+            let flags = fcntl_getfl(&self.reader).map_err(io::Error::from)?;
+            fcntl_setfl(&self.reader, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+
+            let mut line = LineBuffer::default();
+            let mut exited: Option<(ExitStatus, Instant)> = None;
+            let mut last_check = Instant::now();
+            loop {
+                let eof = if exited.is_some() {
+                    drain_bounded(&mut self.reader, &mut line, &self.task)?
+                } else {
+                    drain_running(
+                        &mut self.reader,
+                        &mut line,
+                        &self.task,
+                        child,
+                        &mut exited,
+                        &mut last_check,
+                    )?
+                };
+                if eof {
+                    break;
+                }
+                if exited.is_none() {
+                    if let Some(status) = child.try_wait()? {
+                        exited = Some((status, Instant::now()));
+                        continue;
+                    }
+                    last_check = Instant::now();
+                }
+                let wait = match exited {
+                    Some((_, at)) => match DRAIN.checked_sub(at.elapsed()) {
+                        Some(left) if !left.is_zero() => left.min(POLL),
+                        _ => {
+                            let _ = drain_bounded(&mut self.reader, &mut line, &self.task)?;
+                            break;
+                        }
+                    },
+                    None => POLL,
+                };
+                wait_readable(&self.reader, wait);
+            }
+            line.finish(|text| self.task.log(text));
+            match exited {
+                Some((status, _)) => Ok(status),
+                None => child.wait(),
+            }
+        }
+
+        /// Mark the `building <name>` task finished.
+        pub(in super::super) fn finish(self) {
+            self.task.finish();
+        }
+    }
+
     /// Run a builder to completion, reporting it as building `name`.
     pub(in super::super) fn run(
         mut command: Command,
         name: &str,
     ) -> Result<ExitStatus, BuildError> {
-        if !progress::enabled() {
+        let Some(mut capture) = Capture::attach(&mut command, name)? else {
             return Ok(command
                 .stdout(io::stderr())
                 .status()
                 .map_err(SandboxError::Launch)?);
-        }
-        let task = Task::start(format!("building {name}"));
-        let (mut reader, writer) = io::pipe()?;
-        command.stdout(writer.try_clone()?).stderr(writer);
+        };
         let mut child = command.spawn().map_err(SandboxError::Launch)?;
         // Our copies of the write end, so the pipe ends with the builder's.
-        // Reading non-blockingly on this thread avoids a detached reader
-        // thread that would leak if a background process kept the pipe open.
         drop(command);
-        let flags = fcntl_getfl(&reader).map_err(io::Error::from)?;
-        fcntl_setfl(&reader, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
-
-        let mut line = Vec::new();
-        let mut exited: Option<(ExitStatus, Instant)> = None;
-        let mut last_check = Instant::now();
-        loop {
-            let eof = if exited.is_some() {
-                drain_bounded(&mut reader, &mut line, &task)?
-            } else {
-                drain_running(
-                    &mut reader,
-                    &mut line,
-                    &task,
-                    &mut child,
-                    &mut exited,
-                    &mut last_check,
-                )?
-            };
-            if eof {
-                break;
-            }
-            if exited.is_none() {
-                if let Some(status) = child.try_wait()? {
-                    exited = Some((status, Instant::now()));
-                    continue;
-                }
-                last_check = Instant::now();
-            }
-            let wait = match exited {
-                Some((_, at)) => match DRAIN.checked_sub(at.elapsed()) {
-                    Some(left) if !left.is_zero() => left.min(POLL),
-                    _ => {
-                        let _ = drain_bounded(&mut reader, &mut line, &task)?;
-                        break;
-                    }
-                },
-                None => POLL,
-            };
-            wait_readable(&reader, wait);
-        }
-        if !line.is_empty() {
-            task.log(String::from_utf8_lossy(&line).into_owned());
-        }
-        let status = match exited {
-            Some((status, _)) => status,
-            None => child.wait()?,
-        };
+        let status = capture.wait(&mut child)?;
         if status.success() {
-            task.finish();
+            capture.finish();
         }
         Ok(status)
     }
 
     fn drain_running(
         reader: &mut PipeReader,
-        line: &mut Vec<u8>,
+        line: &mut LineBuffer,
         task: &Task,
         child: &mut Child,
         exited: &mut Option<(ExitStatus, Instant)>,
@@ -122,7 +185,7 @@ mod linux {
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) => return Ok(true),
-                Ok(read) => emit_lines(&buffer[..read], line, task),
+                Ok(read) => line.push(&buffer[..read], |text| task.log(text)),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) => return Err(e),
@@ -137,7 +200,11 @@ mod linux {
         }
     }
 
-    fn drain_bounded(reader: &mut PipeReader, line: &mut Vec<u8>, task: &Task) -> io::Result<bool> {
+    fn drain_bounded(
+        reader: &mut PipeReader,
+        line: &mut LineBuffer,
+        task: &Task,
+    ) -> io::Result<bool> {
         let mut pending = Vec::new();
         let mut buffer = [0u8; 8192];
         let mut eof = false;
@@ -153,19 +220,8 @@ mod linux {
                 Err(e) => return Err(e),
             }
         }
-        emit_lines(&pending, line, task);
+        line.push(&pending, |text| task.log(text));
         Ok(eof)
-    }
-
-    fn emit_lines(bytes: &[u8], line: &mut Vec<u8>, task: &Task) {
-        for &byte in bytes {
-            if byte == b'\n' {
-                task.log(String::from_utf8_lossy(line).into_owned());
-                line.clear();
-            } else {
-                line.push(byte);
-            }
-        }
     }
 
     fn wait_readable(reader: &PipeReader, duration: Duration) {
@@ -187,6 +243,22 @@ mod tests {
         assert_eq!(display_name([hashed].into_iter()), "hello-2.12");
         assert_eq!(display_name(["plain"].into_iter()), "plain");
         assert_eq!(display_name(std::iter::empty()), "");
+    }
+
+    #[test]
+    fn overlong_lines_are_bounded() {
+        let mut buffer = LineBuffer::default();
+        let mut lines = Vec::new();
+        let chunk = vec![b'a'; 32 << 10];
+        for _ in 0..8 {
+            buffer.push(&chunk, |line| lines.push(line));
+        }
+        assert!(lines.is_empty());
+        buffer.push(b"\ntail", |line| lines.push(line));
+        buffer.finish(|line| lines.push(line));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), MAX_LINE_BYTES);
+        assert_eq!(lines[1], "tail");
     }
 }
 

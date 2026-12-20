@@ -166,9 +166,10 @@ impl Text {
         }
         let (line, root) = self.line(now)?;
         // Other work gets its line at once; the same work at most every
-        // interval.
+        // interval, and only when its line changed.
         if let Some((last, last_root, at)) = &self.last
-            && (*last == line || (*last_root == root && now.duration_since(*at) < INTERVAL))
+            && *last_root == root
+            && (*last == line || now.duration_since(*at) < INTERVAL)
         {
             return None;
         }
@@ -244,8 +245,8 @@ impl TextSink {
 
     /// Print the progress line due now, if any.
     pub fn tick(&self) {
-        let line = lock(&self.state).tick(Instant::now());
-        if let Some(line) = line {
+        let mut state = lock(&self.state);
+        if let Some(line) = state.tick(Instant::now()) {
             self.write(&[line]);
         }
     }
@@ -278,7 +279,8 @@ impl Sink for Shared<TextSink> {
         if matches!(event, Event::Start { .. }) {
             self.0.start_ticking();
         }
-        let lines = lock(&self.0.state).event(event, Instant::now());
+        let mut state = lock(&self.0.state);
+        let lines = state.event(event, Instant::now());
         self.0.write(&lines);
     }
 }
@@ -545,6 +547,19 @@ mod tests {
         assert_eq!(text.tick(at(start, 4)), None, "not before its own delay");
         assert_eq!(
             text.tick(at(start, 5)).as_deref(),
+            Some("substituting python3-3.12")
+        );
+        // A later task with the same label as an earlier finished one still prints.
+        text.event(
+            &Event::Finish {
+                id: TaskId(2),
+                outcome: Outcome::Done,
+            },
+            at(start, 6),
+        );
+        text.event(&begin(3, "substituting python3-3.12"), at(start, 6));
+        assert_eq!(
+            text.tick(at(start, 8)).as_deref(),
             Some("substituting python3-3.12")
         );
     }

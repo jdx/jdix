@@ -1068,7 +1068,7 @@ fn forward(log: io::PipeReader, stop: &AtomicBool) {
 /// Report the builder's output as log lines until it ends or `stop` is set.
 fn report(log: io::PipeReader, stop: &AtomicBool, logger: &progress::Logger) {
     let mut buffer = [0; 8192];
-    let mut line = Vec::new();
+    let mut line = super::log::LineBuffer::default();
     while wait(&log, PollFlags::IN, stop) {
         let read = match (&log).read(&mut buffer) {
             Ok(0) => break,
@@ -1076,18 +1076,9 @@ fn report(log: io::PipeReader, stop: &AtomicBool, logger: &progress::Logger) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        for &byte in &buffer[..read] {
-            if byte == b'\n' {
-                logger.log(String::from_utf8_lossy(&line));
-                line.clear();
-            } else {
-                line.push(byte);
-            }
-        }
+        line.push(&buffer[..read], |text| logger.log(text));
     }
-    if !line.is_empty() {
-        logger.log(String::from_utf8_lossy(&line));
-    }
+    line.finish(|text| logger.log(text));
 }
 
 /// Wait until `fd` is ready for `events`, checking `stop` every 100 ms.
