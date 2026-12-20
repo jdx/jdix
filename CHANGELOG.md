@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/jdx/jdix/compare/v0.0.3...v0.0.4) - 2026-12-20
+
+### Added
+
+- show progress for fetches, substitution, builds, evaluation and store work ([#571](https://github.com/jdx/jdix/pull/571))
+- *(gc)* record local outputs at import and collect them once unused ([#532](https://github.com/jdx/jdix/pull/532))
+- *(nix-build)* build without a sandbox in the system store, on request ([#496](https://github.com/jdx/jdix/pull/496))
+- *(store)* copy a claimed output out across file systems ([#541](https://github.com/jdx/jdix/pull/541))
+- *(ui)* share prompts and progress across the CLIs with demand and clx ([#551](https://github.com/jdx/jdix/pull/551))
+- *(jdix)* native CLI and Nix 2.36 shim over a shared flake layer ([#523](https://github.com/jdx/jdix/pull/523))
+- *(store)* claim a store name for a build that writes it in place ([#501](https://github.com/jdx/jdix/pull/501))
+- *(nix-build)* capture a dev shell's environment in the sandbox ([#480](https://github.com/jdx/jdix/pull/480))
+- *(store)* give the system store its state directory ([#498](https://github.com/jdx/jdix/pull/498))
+- *(store)* encrypt the system store volume when FileVault is on ([#489](https://github.com/jdx/jdix/pull/489))
+- *(catalog)* [**breaking**] review approved rows as a per-tool content-addressed tree ([#461](https://github.com/jdx/jdix/pull/461))
+- *(index)* [**breaking**] sign one snapshot over a bucketed, content-addressed index tree ([#460](https://github.com/jdx/jdix/pull/460))
+- *(store)* opt-in system store at /nix/store with no relocation ([#463](https://github.com/jdx/jdix/pull/463))
+- *(nix-build)* reuse relocated dev shell inputs on macOS ([#432](https://github.com/jdx/jdix/pull/432))
+- *(store)* hard-link unchanged files from opted-in stores into prefixes ([#421](https://github.com/jdx/jdix/pull/421))
+- *(env)* give package pkg-config files runtime paths and hide host .pc files ([#406](https://github.com/jdx/jdix/pull/406))
+- *(catalog)* make scheduled discovery and native verification sturdier ([#396](https://github.com/jdx/jdix/pull/396))
+
+### Fixed
+
+- share one explicitly unlocked file lock across crates ([#540](https://github.com/jdx/jdix/pull/540))
+- *(nix-build)* name the real cause when the Linux sandbox can't start ([#490](https://github.com/jdx/jdix/pull/490))
+- follow the repository's rename to jdx/jdix ([#509](https://github.com/jdx/jdix/pull/509))
+- *(store)* keep and report objects another user owns ([#425](https://github.com/jdx/jdix/pull/425))
+
+### Other
+
+- [**breaking**] rename the crates from mise-pkg-* to jdix-* ([#554](https://github.com/jdx/jdix/pull/554))
+- *(ci)* optimize dev crypto/decompression deps, slow tests, and Buildkite caching ([#518](https://github.com/jdx/jdix/pull/518))
+- *(store)* reuse an unchanged verbatim object by its fingerprint ([#491](https://github.com/jdx/jdix/pull/491))
+- add VitePress documentation website for jdix.jdx.dev ([#507](https://github.com/jdx/jdix/pull/507))
+- replace README for jdix ([#504](https://github.com/jdx/jdix/pull/504))
+- run the catalog check in parallel steps and cap the saved build cache ([#410](https://github.com/jdx/jdix/pull/410))
+
 ## [0.0.3](https://github.com/jdx/mise-pkg/compare/v0.0.2...v0.0.3) - 2026-12-19
 
 ### Added
