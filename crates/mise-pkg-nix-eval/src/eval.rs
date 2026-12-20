@@ -383,6 +383,7 @@ impl<'a> Eval<'a> {
             error_at: None,
         };
         let numeric = |op| Thunk::Done(Head::Primitive(Primitive::Numeric(op, None)));
+        let bitwise = |op| Thunk::Done(Head::Primitive(Primitive::Bitwise(op, None)));
         let mut globals = BTreeMap::from([
             (
                 "__hashFile",
@@ -419,6 +420,9 @@ impl<'a> Eval<'a> {
             ("__sub", numeric(Arithmetic::Subtract)),
             ("__mul", numeric(Arithmetic::Multiply)),
             ("__div", numeric(Arithmetic::Divide)),
+            ("__bitAnd", bitwise(builtins::BitOp::And)),
+            ("__bitOr", bitwise(builtins::BitOp::Or)),
+            ("__bitXor", bitwise(builtins::BitOp::Xor)),
             (
                 "__parseDrvName",
                 Thunk::Done(Head::Primitive(Primitive::ParseDrvName)),

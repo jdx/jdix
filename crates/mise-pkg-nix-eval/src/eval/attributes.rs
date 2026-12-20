@@ -182,6 +182,9 @@ impl<'a> Eval<'a> {
                 "sub" => Primitive::Numeric(crate::parse::Arithmetic::Subtract, None),
                 "mul" => Primitive::Numeric(crate::parse::Arithmetic::Multiply, None),
                 "div" => Primitive::Numeric(crate::parse::Arithmetic::Divide, None),
+                "bitAnd" => Primitive::Bitwise(super::builtins::BitOp::And, None),
+                "bitOr" => Primitive::Bitwise(super::builtins::BitOp::Or, None),
+                "bitXor" => Primitive::Bitwise(super::builtins::BitOp::Xor, None),
                 "lessThan" => Primitive::LessThan(None),
                 #[cfg(feature = "verified-sources")]
                 "convertHash" => Primitive::ConvertHash,
