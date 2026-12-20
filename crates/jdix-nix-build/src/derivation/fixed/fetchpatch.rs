@@ -145,6 +145,15 @@ impl FetchPatch {
             return None;
         }
 
+        if relative
+            .as_deref()
+            .is_some_and(|rel| !is_supported_glob(rel.as_bytes()))
+            || excludes.iter().any(|p| !is_supported_glob(p.as_bytes()))
+            || includes.iter().any(|p| !is_supported_glob(p.as_bytes()))
+        {
+            return None;
+        }
+
         Some(Self {
             relative,
             strip_len,
@@ -473,8 +482,9 @@ fn transform_path(
 
 /// Non-recursive POSIX `fnmatch`-style glob matcher supporting `*` (matching
 /// any byte sequence including `/`), `?` (matching any single byte),
-/// `[...]` / `[!...]` / `[^...]` bracket expressions (including ranges and
-/// literal leading `]`), and `\` escapes.
+/// `[...]` / `[!...]` / `[^...]` bracket expressions (including ranges,
+/// POSIX C-locale character classes like `[:digit:]`, and literal leading `]`),
+/// and `\` escapes.
 fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     let (mut pi, mut ti) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -526,6 +536,123 @@ enum BracketMatch {
     Unclosed,
 }
 
+/// If `pattern[i..]` starts a POSIX bracket sub-expression (`[:...:]`,
+/// `[....]`, or `[=...=]`), return `(delimiter, inner_bytes, next_index)`.
+fn parse_posix_bracket_elem(pattern: &[u8], i: usize) -> Option<(u8, &[u8], usize)> {
+    if pattern.get(i) != Some(&b'[') {
+        return None;
+    }
+    let delim = *pattern.get(i + 1)?;
+    if !matches!(delim, b':' | b'.' | b'=') {
+        return None;
+    }
+    let rel_end = pattern[i + 2..]
+        .windows(2)
+        .position(|w| w == [delim, b']'])?;
+    let name = &pattern[i + 2..i + 2 + rel_end];
+    let after = i + 2 + rel_end + 2;
+    Some((delim, name, after))
+}
+
+/// Match one of the 12 POSIX C-locale (ASCII) character classes.
+/// Returns `None` for unknown class names.
+fn match_posix_class(name: &[u8], ch: u8) -> Option<bool> {
+    Some(match name {
+        b"alnum" => ch.is_ascii_alphanumeric(),
+        b"alpha" => ch.is_ascii_alphabetic(),
+        b"blank" => matches!(ch, b' ' | b'\t'),
+        b"cntrl" => ch.is_ascii_control(),
+        b"digit" => ch.is_ascii_digit(),
+        b"graph" => ch.is_ascii_graphic(),
+        b"lower" => ch.is_ascii_lowercase(),
+        b"print" => ch.is_ascii_graphic() || ch == b' ',
+        b"punct" => ch.is_ascii_punctuation(),
+        b"space" => matches!(ch, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'),
+        b"upper" => ch.is_ascii_uppercase(),
+        b"xdigit" => ch.is_ascii_hexdigit(),
+        _ => return None,
+    })
+}
+
+/// Returns `false` if `pattern` uses POSIX bracket features not supported by
+/// `glob_match` (collating symbols `[.a.]`, equivalence classes `[=a=]`,
+/// unknown `[:...:]` classes, or ranges whose endpoint is a POSIX bracket
+/// element). `FetchPatch::parse` uses this to fail closed.
+fn is_supported_glob(pattern: &[u8]) -> bool {
+    let mut i = 0;
+    while i < pattern.len() {
+        match pattern[i] {
+            b'\\' => {
+                i += if i + 1 < pattern.len() { 2 } else { 1 };
+            }
+            b'[' => {
+                let mut j = i + 1;
+                if j >= pattern.len() {
+                    break;
+                }
+                if pattern[j] == b'!' || pattern[j] == b'^' {
+                    j += 1;
+                }
+                let mut first = true;
+                let mut found_close = false;
+                let mut has_unsupported = false;
+                while j < pattern.len() {
+                    if !first && pattern[j] == b']' {
+                        found_close = true;
+                        j += 1;
+                        break;
+                    }
+                    first = false;
+
+                    if let Some((delim, name, after)) = parse_posix_bracket_elem(pattern, j) {
+                        if delim != b':' || match_posix_class(name, b'a').is_none() {
+                            has_unsupported = true;
+                        }
+                        j = after;
+                        continue;
+                    }
+
+                    if pattern[j] == b'\\' {
+                        if j + 1 < pattern.len() {
+                            j += 2;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        j += 1;
+                    }
+
+                    if j + 1 < pattern.len() && pattern[j] == b'-' && pattern[j + 1] != b']' {
+                        j += 1;
+                        if let Some((_, _, after)) = parse_posix_bracket_elem(pattern, j) {
+                            has_unsupported = true;
+                            j = after;
+                        } else if pattern[j] == b'\\' {
+                            if j + 1 < pattern.len() {
+                                j += 2;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            j += 1;
+                        }
+                    }
+                }
+                if found_close {
+                    if has_unsupported {
+                        return false;
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
 fn match_bracket(pattern: &[u8], start: usize, ch: u8) -> BracketMatch {
     let mut i = start + 1;
     if i >= pattern.len() {
@@ -549,6 +676,19 @@ fn match_bracket(pattern: &[u8], start: usize, ch: u8) -> BracketMatch {
         }
         first = false;
 
+        if let Some((delim, name, after)) = parse_posix_bracket_elem(pattern, i) {
+            if delim == b':'
+                && let Some(class_match) = match_posix_class(name, ch)
+            {
+                if class_match {
+                    matched = true;
+                }
+                i = after;
+                continue;
+            }
+            return BracketMatch::NotMatched;
+        }
+
         let lo = if pattern[i] == b'\\' {
             if i + 1 < pattern.len() {
                 i += 1;
@@ -566,6 +706,9 @@ fn match_bracket(pattern: &[u8], start: usize, ch: u8) -> BracketMatch {
 
         if i + 1 < pattern.len() && pattern[i] == b'-' && pattern[i + 1] != b']' {
             i += 1;
+            if parse_posix_bracket_elem(pattern, i).is_some() {
+                return BracketMatch::NotMatched;
+            }
             let hi = if pattern[i] == b'\\' {
                 if i + 1 < pattern.len() {
                     i += 1;
@@ -838,5 +981,53 @@ index 3333333..4444444 100644
 +d
 "
         );
+    }
+
+    #[test]
+    fn glob_match_supports_posix_character_classes() {
+        assert!(glob_match(b"[[:digit:]].txt", b"7.txt"));
+        assert!(!glob_match(b"[[:digit:]].txt", b"a.txt"));
+        assert!(!glob_match(b"[[:digit:]].txt", b":.txt"));
+        assert!(!glob_match(b"[[:digit:]].txt", b"d.txt"));
+
+        assert!(glob_match(b"[![:digit:]].txt", b"a.txt"));
+        assert!(!glob_match(b"[![:digit:]].txt", b"7.txt"));
+
+        assert!(glob_match(b"[[:alpha:]_][[:alnum:]].rs", b"_9.rs"));
+        assert!(glob_match(b"[[:upper:]][[:lower:]].rs", b"Az.rs"));
+        assert!(!glob_match(b"[[:upper:]][[:lower:]].rs", b"aZ.rs"));
+        assert!(glob_match(b"[[:xdigit:]]", b"f"));
+        assert!(glob_match(b"[[:xdigit:]]", b"A"));
+        assert!(!glob_match(b"[[:xdigit:]]", b"g"));
+        assert!(glob_match(b"[[:blank:]]", b"\t"));
+        assert!(!glob_match(b"[[:blank:]]", b"\n"));
+        assert!(glob_match(b"[[:space:]]", b"\x0b"));
+        assert!(glob_match(b"[[:punct:]]", b"-"));
+        assert!(glob_match(b"[[:print:]]", b" "));
+        assert!(!glob_match(b"[[:graph:]]", b" "));
+        assert!(glob_match(b"[[:graph:]]", b"!"));
+        assert!(glob_match(b"[[:cntrl:]]", b"\x1f"));
+        assert!(!glob_match(b"[[:cntrl:]]", b" "));
+
+        // Unsupported POSIX bracket elements do not falsely match
+        assert!(!glob_match(b"[[.a.]]", b"a"));
+        assert!(!glob_match(b"[[=a=]]", b"a"));
+        assert!(!glob_match(b"[[:unknown:]]", b"a"));
+        assert!(!glob_match(b"[![.a.]]", b"b"));
+    }
+
+    #[test]
+    fn parse_accepts_posix_classes_and_rejects_collating_and_equivalence() {
+        let with_include = |pat: &str| {
+            format!(
+                "{HEAD}{EMPTY_CONT}{AFTER_LSDIFF}{XARGS_DELIM}{FILTERDIFF_HEAD}0 \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}  -i '{pat}' \\\n{EMPTY_CONT}{TAIL}"
+            )
+        };
+        assert!(FetchPatch::parse(&with_include("[[:digit:]].txt")).is_some());
+        assert!(FetchPatch::parse(&with_include("[[:alpha:]_]*")).is_some());
+        assert!(FetchPatch::parse(&with_include("[[.a.]].txt")).is_none());
+        assert!(FetchPatch::parse(&with_include("[[=a=]].txt")).is_none());
+        assert!(FetchPatch::parse(&with_include("[[:bogus:]].txt")).is_none());
+        assert!(FetchPatch::parse(&with_include("[a-[:digit:]].txt")).is_none());
     }
 }
