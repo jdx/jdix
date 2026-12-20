@@ -36,6 +36,7 @@ pub struct ClosureOptions<'a> {
     pub(crate) sources: Option<&'a BTreeMap<String, &'a [u8]>>,
     pub(crate) fixed_nars: Option<&'a FixedOutputNars<'a>>,
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
+    pub(crate) without_sandbox: bool,
 }
 
 impl<'a> ClosureOptions<'a> {
@@ -45,7 +46,19 @@ impl<'a> ClosureOptions<'a> {
             sources: None,
             fixed_nars: None,
             public_go_proxy: None,
+            without_sandbox: false,
         }
+    }
+
+    /// Plan builds to run on the host without a sandbox, skipping sandbox
+    /// `/bin/sh` resolution during planning.
+    ///
+    /// Has the same Linux, system-store, and non-dev-shell requirements as
+    /// [super::ClosurePlan::without_sandbox].
+    #[must_use]
+    pub const fn without_sandbox(mut self) -> Self {
+        self.without_sandbox = true;
+        self
     }
 
     /// Supply caller-authenticated source NARs keyed by original store path.
