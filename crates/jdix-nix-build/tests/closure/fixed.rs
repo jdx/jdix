@@ -849,3 +849,65 @@ fn a_local_mirrors_list_is_staged_with_the_sources() {
     let plan = plan_with(&large, &dirs).unwrap();
     assert_eq!(plan.fetches(), [SRC2_DRV]);
 }
+
+#[test]
+fn inline_shell_fixed_output_plans_and_realizes_without_network() {
+    const INLINE_DRV: &str = "/nix/store/b5fp44kdp69c5dwk2nnh41zp0l77r1cg-cli-128-fixed-empty.drv";
+    const INLINE_OUT: &str = "/nix/store/xfigz788kjqvyyxdnyvycs0bfc6cdjp3-cli-128-fixed-empty";
+    const INLINE_HASH: &str = "sha256-bu6MtKc2APyhK/ltUbl1StrFDn2ZfBHWnbtm3whPSn8=";
+
+    let mut closure = closure();
+    closure.drv_path = INLINE_DRV.to_owned();
+    closure.derivations = BTreeMap::from([(
+        INLINE_DRV.to_owned(),
+        ClosureDerivation {
+            outputs: BTreeMap::from([("out".to_owned(), INLINE_OUT.to_owned())]),
+            json: json!({
+                "version": 4,
+                "name": "cli-128-fixed-empty",
+                "system": "x86_64-linux",
+                "builder": "/bin/sh",
+                "args": ["-c", "echo cli128 > $out"],
+                "env": {
+                    "builder": "/bin/sh",
+                    "name": "cli-128-fixed-empty",
+                    "out": INLINE_OUT,
+                    "outputHash": INLINE_HASH,
+                    "outputHashAlgo": "sha256",
+                    "outputHashMode": "flat",
+                    "system": "x86_64-linux"
+                },
+                "inputs": { "drvs": {}, "srcs": [] },
+                "outputs": {
+                    "out": {
+                        "hash": INLINE_HASH,
+                        "method": "flat"
+                    }
+                }
+            }),
+        },
+    )]);
+    closure.sources.clear();
+
+    let empty = FakeCache::new();
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &empty).unwrap();
+    assert_eq!(plan.fetches(), [INLINE_DRV]);
+    assert!(plan.builds().is_empty());
+
+    let report = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url: &str| -> io::Result<&'static [u8]> { panic!("unexpected upstream fetch {url}") },
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    assert_eq!(report.fetched.len(), 1);
+    assert_eq!(report.fetched[0].drv, INLINE_DRV);
+    assert_eq!(report.fetched[0].store_path, INLINE_OUT);
+    assert_eq!(
+        fs::read(&report.relocation.objects[0].path).unwrap(),
+        b"cli128\n"
+    );
+}

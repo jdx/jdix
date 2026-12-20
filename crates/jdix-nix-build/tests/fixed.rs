@@ -1514,3 +1514,97 @@ fn realizes_the_pinned_hello_source_natively() {
     assert_eq!(output.object.store_path, PATH);
     assert_eq!(output.object.nar_hash, NAR_HASH);
 }
+
+#[test]
+fn realizes_inline_shell_fixed_output_without_network() {
+    const DRV: &str = "b5fp44kdp69c5dwk2nnh41zp0l77r1cg-cli-128-fixed-empty.drv";
+    const OUT: &str = "/nix/store/xfigz788kjqvyyxdnyvycs0bfc6cdjp3-cli-128-fixed-empty";
+    const HASH: &str = "sha256-bu6MtKc2APyhK/ltUbl1StrFDn2ZfBHWnbtm3whPSn8=";
+
+    let make_graph = |script: &str| {
+        serde_json::to_vec(&json!({
+            "version": 4,
+            "derivations": {
+                DRV: {
+                    "version": 4,
+                    "name": "cli-128-fixed-empty",
+                    "system": "x86_64-linux",
+                    "builder": "/bin/sh",
+                    "args": ["-c", script],
+                    "env": {
+                        "builder": "/bin/sh",
+                        "name": "cli-128-fixed-empty",
+                        "out": OUT,
+                        "outputHash": HASH,
+                        "outputHashAlgo": "sha256",
+                        "outputHashMode": "flat",
+                        "system": "x86_64-linux"
+                    },
+                    "inputs": { "drvs": {}, "srcs": [] },
+                    "outputs": {
+                        "out": {
+                            "hash": HASH,
+                            "method": "flat"
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap()
+    };
+
+    let s = scratch();
+    let doc = make_graph("echo cli128 > $out");
+    let graph = BuildGraph::from_json(&doc, DRV, &s.builds, &StoreInputs::default()).unwrap();
+    let output = graph
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| -> io::Result<&'static [u8]> {
+                panic!("unexpected upstream fetch {url}")
+            }),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(output.object.store_path, OUT);
+    assert_eq!(fs::read(&output.object.path).unwrap(), b"cli128\n");
+    assert!(output.object.references.is_empty());
+
+    // Mismatched hash fails closed and cleans up the build reservation.
+    let s = scratch();
+    let bad_doc = make_graph("echo wrong > $out");
+    let graph = BuildGraph::from_json(&bad_doc, DRV, &s.builds, &StoreInputs::default()).unwrap();
+    let error = graph
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| -> io::Result<&'static [u8]> {
+                panic!("unexpected upstream fetch {url}")
+            }),
+        )
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Fixed { drv, reason } if drv == DRV && reason.contains("hash mismatch")),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(&s.builds).unwrap().count(), 0);
+
+    // Arbitrary shell commands remain unsupported.
+    let s = scratch();
+    let unsupported_doc = make_graph("echo $HOME > $out");
+    let graph =
+        BuildGraph::from_json(&unsupported_doc, DRV, &s.builds, &StoreInputs::default()).unwrap();
+    let error = graph
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| -> io::Result<&'static [u8]> {
+                panic!("unexpected upstream fetch {url}")
+            }),
+        )
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(DRV)),
+        "{error}"
+    );
+}
