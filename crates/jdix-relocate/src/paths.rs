@@ -181,6 +181,14 @@ struct Dangling {
     found: Mutex<(BTreeSet<String>, usize)>,
 }
 
+/// A closure object and normalized in-object path a symlink accepted by
+/// [Paths::link] points to, with whether its spelling requires a directory.
+pub(crate) struct ResolvedLink<'a> {
+    pub source: &'a str,
+    pub path: PathBuf,
+    pub directory_only: bool,
+}
+
 impl Paths {
     pub fn new(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
         let root = prefix.as_os_str().as_bytes();
@@ -596,6 +604,92 @@ impl Paths {
         relocated.extend_from_slice(local.file_name().unwrap().as_bytes());
         relocated.extend_from_slice(suffix.as_bytes());
         Ok(PathBuf::from(OsStr::from_bytes(&relocated)))
+    }
+
+    /// Resolve a symlink `target` at normalized relative path `at` inside
+    /// `current_source` to a closure object and normalized in-object path,
+    /// accepting only links that [Self::link] accepts.
+    pub(crate) fn resolve_link<'a>(
+        &'a self,
+        current_source: &'a str,
+        at: &Path,
+        target: &Path,
+    ) -> Option<ResolvedLink<'a>> {
+        let depth = at.components().count();
+        if depth == 0 || !at.components().all(|c| matches!(c, Component::Normal(_))) {
+            return None;
+        }
+        self.link(target, depth).ok()?;
+
+        if let Some(path) = target
+            .to_str()
+            .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
+        {
+            if path == ".." || path.starts_with("../") {
+                return None;
+            }
+            return self.resolve_store_target(Path::new(&format!("{STORE}{path}")));
+        }
+        if target.is_absolute() {
+            return self.resolve_store_target(target);
+        }
+        if let Some(signed) = target.as_os_str().as_bytes().strip_prefix(SIBLING)
+            && let Some(offset) = sibling(signed, depth)
+        {
+            let (_, path) = signed.split_at(offset);
+            let path = std::str::from_utf8(path).ok()?;
+            return self.resolve_store_target(Path::new(&format!("{STORE}{path}")));
+        }
+
+        let (source, _) = self.by_source.get_key_value(current_source)?;
+        let mut path = at.parent()?.to_owned();
+        for part in target.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !path.pop() {
+                        return None;
+                    }
+                }
+                Component::Normal(part) => path.push(part),
+                _ => return None,
+            }
+        }
+        let raw = target.as_os_str().as_bytes();
+        let directory_only = raw.ends_with(b"/") || raw.ends_with(b"/.");
+        Some(ResolvedLink {
+            source: source.as_str(),
+            path,
+            directory_only,
+        })
+    }
+
+    fn resolve_store_target(&self, target: &Path) -> Option<ResolvedLink<'_>> {
+        if target.components().any(|c| c == Component::ParentDir) {
+            return None;
+        }
+        let relative = target.strip_prefix(STORE).ok()?;
+        let mut parts = relative.components();
+        let Some(Component::Normal(name)) = parts.next() else {
+            return None;
+        };
+        let key = format!("{STORE}{}", name.to_str()?);
+        let (source, _) = self.by_source.get_key_value(&key)?;
+        let mut path = PathBuf::new();
+        for part in parts {
+            match part {
+                Component::CurDir => {}
+                Component::Normal(part) => path.push(part),
+                _ => return None,
+            }
+        }
+        let raw = target.as_os_str().as_bytes();
+        let directory_only = raw.ends_with(b"/") || raw.ends_with(b"/.");
+        Some(ResolvedLink {
+            source: source.as_str(),
+            path,
+            directory_only,
+        })
     }
 }
 

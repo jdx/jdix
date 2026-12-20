@@ -108,7 +108,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 18;
+pub const TRANSFORM_VERSION: u32 = 19;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -638,6 +638,10 @@ fn copy_all(
     mut state: tree::CopyState,
 ) -> io::Result<Report> {
     state.report.transform_version = TRANSFORM_VERSION;
+    state.roots = sources
+        .iter()
+        .map(|(source, input)| (source.store_path.clone(), input.clone()))
+        .collect();
     // The caller checked that the output is private.
     #[cfg(target_os = "macos")]
     {

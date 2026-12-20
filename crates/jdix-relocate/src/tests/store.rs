@@ -363,15 +363,29 @@ fn store_relocation_renames_references_in_any_format() {
 }
 
 /// Python environments (`buildEnv`) link `__pycache__` directories and
-/// cache files of other objects. Prefix relocation refuses these, because
-/// aliases change names. Renaming the store directory keeps every name.
+/// sources of a dependency object. Prefix relocation accepts the linked
+/// `__pycache__` when every cached module's sibling `.py` is absent or
+/// resolves to the matching dependency `.py`. Renaming the store directory
+/// keeps every name.
 #[test]
 fn store_relocation_keeps_linked_python_caches() {
     let source = tempfile::tempdir().unwrap();
     let trees = sources(source.path());
     let lib = &trees[1].1;
     fs::create_dir_all(lib.join("lib/py/__pycache__")).unwrap();
-    fs::write(lib.join("lib/py/x.py"), format!("PATH = '{LIB}'\n")).unwrap();
+    let py_src = format!("PATH = '{LIB}'\n");
+    fs::write(lib.join("lib/py/x.py"), &py_src).unwrap();
+    fs::write(lib.join("lib/py/absent.py"), &py_src).unwrap();
+    fs::write(
+        lib.join("lib/py/__pycache__/x.cpython-312.pyc"),
+        super::checked_pyc(py_src.as_bytes()),
+    )
+    .unwrap();
+    fs::write(
+        lib.join("lib/py/__pycache__/absent.cpython-312.pyc"),
+        super::checked_pyc(py_src.as_bytes()),
+    )
+    .unwrap();
     let tool = &trees[0].1;
     fs::create_dir_all(tool.join("env")).unwrap();
     symlink(
@@ -381,9 +395,17 @@ fn store_relocation_keeps_linked_python_caches() {
     .unwrap();
     symlink(format!("{LIB}/lib/py/x.py"), tool.join("env/x.py")).unwrap();
     let prefix = super::private_prefix(20);
-    let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-    assert!(error.to_string().contains("linked __pycache__"), "{error}");
+    let report = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap();
+    report.verify_at(prefix.path()).unwrap();
+    assert_eq!(
+        crate::verify_relocated_trees(&trees, prefix.path()).unwrap(),
+        report
+    );
+    assert_eq!(report.python_source_hashes_changed, 2);
+    assert_eq!(
+        fs::read_link(report.objects[0].path.join("env/__pycache__")).unwrap(),
+        report.objects[1].path.join("lib/py/__pycache__")
+    );
 
     let store = store_dir();
     let dir = store.path();
@@ -394,6 +416,86 @@ fn store_relocation_keeps_linked_python_caches() {
         fs::read_link(env.join("__pycache__")).unwrap(),
         Path::new(&format!("{local}/lib/py/__pycache__"))
     );
+}
+
+#[test]
+fn prefix_relocation_refuses_mismatched_linked_python_caches() {
+    let setup = || {
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        let lib = &trees[1].1;
+        fs::create_dir_all(lib.join("lib/py/__pycache__")).unwrap();
+        let py_src = format!("PATH = '{LIB}'\n");
+        fs::write(lib.join("lib/py/x.py"), &py_src).unwrap();
+        fs::write(lib.join("lib/py/other.py"), "PATH = 'other'\n").unwrap();
+        fs::write(
+            lib.join("lib/py/__pycache__/x.cpython-312.pyc"),
+            super::checked_pyc(py_src.as_bytes()),
+        )
+        .unwrap();
+        let tool = &trees[0].1;
+        fs::create_dir_all(tool.join("env")).unwrap();
+        symlink(
+            format!("{LIB}/lib/py/__pycache__"),
+            tool.join("env/__pycache__"),
+        )
+        .unwrap();
+        (source, trees)
+    };
+
+    // Real sibling `x.py` in `E` with different content must stay refused.
+    {
+        let (_source, trees) = setup();
+        fs::write(trees[0].1.join("env/x.py"), "PATH = 'tampered'\n").unwrap();
+        let prefix = super::private_prefix(20);
+        let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        assert!(error.to_string().contains("linked __pycache__"), "{error}");
+    }
+
+    // Even byte-identical regular sibling `x.py` in `E` is refused (not linked to `D`).
+    {
+        let (_source, trees) = setup();
+        fs::write(trees[0].1.join("env/x.py"), format!("PATH = '{LIB}'\n")).unwrap();
+        let prefix = super::private_prefix(20);
+        let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        assert!(error.to_string().contains("linked __pycache__"), "{error}");
+    }
+
+    // Sibling `x.py` linking to a different module in `D` is refused.
+    {
+        let (_source, trees) = setup();
+        symlink(
+            format!("{LIB}/lib/py/other.py"),
+            trees[0].1.join("env/x.py"),
+        )
+        .unwrap();
+        let prefix = super::private_prefix(20);
+        let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        assert!(error.to_string().contains("linked __pycache__"), "{error}");
+    }
+
+    // Private-store relative dependency link form succeeds when matching.
+    {
+        let (_source, trees) = setup();
+        let lib_name = &LIB["/nix/store/".len()..];
+        fs::remove_file(trees[0].1.join("env/__pycache__")).unwrap();
+        symlink(
+            format!("../../{lib_name}/lib/py/__pycache__"),
+            trees[0].1.join("env/__pycache__"),
+        )
+        .unwrap();
+        symlink(
+            format!("../../{lib_name}/lib/py/x.py"),
+            trees[0].1.join("env/x.py"),
+        )
+        .unwrap();
+        let prefix = super::private_prefix(20);
+        let report = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap();
+        report.verify_at(prefix.path()).unwrap();
+    }
 }
 
 /// Hand out a few bytes at a time, as a pipe or a network file might.
