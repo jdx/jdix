@@ -1,0 +1,18 @@
+[package]
+name = "jdix-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Terminal prompts and progress output shared by the jdix and mise-pkg command-line tools"
+
+# Only the command-line crates depend on this one. Library crates stay free
+# of terminal dependencies.
+[dependencies]
+clx = "3"
+console = "0.16"
+demand = "2.4"
+mise-agent-env = "2026.12"
+
+[lints]
+workspace = true
