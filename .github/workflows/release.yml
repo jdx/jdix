@@ -71,7 +71,6 @@ jobs:
           # native dependencies (ring, zstd-sys) compile C/assembly with the
           # target's C compiler, and the runner has no x86_64-linux-musl-gcc.
           build-tool: ${{ (startsWith(matrix.target, 'aarch64-unknown-linux') || endsWith(matrix.target, '-linux-musl')) && 'cross' || 'cargo' }}
-          token: ${{ secrets.GITHUB_TOKEN }}
           dry-run: true
 
       - name: Upload build artifact
