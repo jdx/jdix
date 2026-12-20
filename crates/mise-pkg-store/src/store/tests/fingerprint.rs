@@ -978,6 +978,63 @@ fn objects_the_caller_verified_are_not_checked_again() {
     make_writable(&store, 0).unwrap();
 }
 
+// Removing an object, as collection does, needs the store to itself, so a
+// removal started while an install verifies and records the object waits
+// until that install returns. Published again afterwards under another
+// signed NAR, the object is checked, not taken on the earlier record.
+#[test]
+fn an_object_replaced_while_it_is_recorded_is_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let (dep, root) = closure();
+    let fetch = fetch_closure(&dep, &root);
+    let other_bytes = tree("file", "..");
+    let other = Cache::signed(DEP, "", &other_bytes, &other_bytes);
+    let object = store.join(&DEP[PREFIX.len()..]);
+    let mut removal = None;
+    let mut verified = VerifiedObjects::default();
+    dep.client
+        .install_verbatim_many_checked_after(
+            &[DEP],
+            &store,
+            &mut verified,
+            |key| {
+                // Before the object is verified, with the store held.
+                if !key.starts_with("nar/") {
+                    return fetch(key);
+                }
+                let removing = removal.get_or_insert_with(|| {
+                    let (store, object) = (store.clone(), object.clone());
+                    std::thread::spawn(move || {
+                        let store = File::open(&store).unwrap();
+                        let _alone = StoreLock::exclusive(store).unwrap();
+                        make_writable(&object, 0).unwrap();
+                        fs::remove_dir_all(&object).unwrap();
+                    })
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(!removing.is_finished());
+                fetch(key)
+            },
+            |_| Ok::<_, Error>(()),
+        )
+        .unwrap();
+    removal.unwrap().join().unwrap();
+    assert!(!object.exists());
+    other
+        .client
+        .install_verbatim(DEP, &store, |key| Ok(other.fetch(key)))
+        .unwrap();
+    let error = root
+        .client
+        .install_verbatim_many_checked_after(&[ROOT], &store, &mut verified, &fetch, |_| {
+            Ok::<_, Error>(())
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
+    make_writable(&store, 0).unwrap();
+}
+
 // A file root's change time also covers its bytes, and the rename sets it,
 // so a published file is recorded by its first reuse instead.
 #[test]
