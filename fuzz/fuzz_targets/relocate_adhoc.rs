@@ -4,8 +4,8 @@
 //! length, and signing it again changes nothing.
 #![no_main]
 
+use jdix_relocate::fuzzing::adhoc_resign;
 use libfuzzer_sys::fuzz_target;
-use mise_pkg_relocate::fuzzing::adhoc_resign;
 
 fuzz_target!(|data: &[u8]| {
     let mut bytes = data.to_vec();

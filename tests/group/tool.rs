@@ -1,10 +1,10 @@
 use super::{
     SYSTEM, base64, directory, directory_with_mode, fresh_root, private_dir, signed_cache, writable,
 };
-use mise_pkg::nix::nixpkgs::{
+use jdix_lib::nix::nixpkgs::{
     LargeSource, SelectError, ToolRecord, select, select_tool, select_tool_locked,
 };
-use mise_pkg::nix::{Client, InstallError};
+use jdix_lib::nix::{Client, InstallError};
 use sha2::{Digest, Sha256};
 use std::io;
 

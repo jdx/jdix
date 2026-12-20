@@ -1,0 +1,338 @@
+//! Realize one package through a recorded `ClosurePlan`: cache hits from a
+//! local mirror of cache.nixos.org, local builds for the rest, then
+//! relocation into a private prefix (cold). Then restore the receipt against
+//! the same directories and reuse that prefix, as a second build of an
+//! installed package would (warm). `online` fills the mirror; `offline`
+//! fails closed on any key the mirror lacks.
+use super::{DirCache, git_snapshot, hex, installable, offline};
+use jdix_nix_build::{
+    BuildDirs, BuildError, ClosurePlan, LocalBuildReceipt, LocalFlake, LockedFetchPolicy,
+    LockedFetches, PlanOptions, Request,
+};
+use jdix_nix_eval::verified::FlakeClosure;
+use jdix_store::Client;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{self, Cursor};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+pub(crate) const CACHE: &str = "https://cache.nixos.org/";
+
+pub(crate) struct Mirror {
+    pub(crate) dir: PathBuf,
+    pub(crate) online: bool,
+    pub(crate) requests: usize,
+    pub(crate) downloads: usize,
+}
+
+impl Mirror {
+    /// A narinfo or NAR from the mirror of cache.nixos.org.
+    pub(crate) fn cache(&mut self, key: &str) -> io::Result<Cursor<Vec<u8>>> {
+        self.get("cache", key, &format!("{CACHE}{key}"))
+    }
+
+    fn file(&self, namespace: &str, key: &str) -> PathBuf {
+        self.dir
+            .join(namespace)
+            .join(hex(&Sha256::digest(key.as_bytes())))
+    }
+
+    /// NotFound only for a definite 404, as the planner requires.
+    pub(crate) fn get(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        url: &str,
+    ) -> io::Result<Cursor<Vec<u8>>> {
+        self.requests += 1;
+        let file = self.file(namespace, key);
+        let missing = file.with_extension("404");
+        if let Ok(bytes) = fs::read(&file) {
+            return Ok(Cursor::new(bytes));
+        }
+        if missing.exists() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if !self.online {
+            return Err(io::Error::other(format!("offline mirror lacks {url}")));
+        }
+        fs::create_dir_all(file.parent().unwrap())?;
+        let tmp = file.with_extension(format!("part{}", std::process::id()));
+        // Retry transport failures (curl's 000) and server errors only.
+        let mut tries = 0;
+        let (status, code) = loop {
+            tries += 1;
+            let status = Command::new("curl")
+                .args([
+                    // First, so no .curlrc is read.
+                    "--disable",
+                    "-sSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--max-redirs",
+                    "3",
+                    "--max-time",
+                    "1800",
+                    "--netrc-file",
+                    "/dev/null",
+                    "-w",
+                    "%{http_code}",
+                    "-o",
+                ])
+                .arg(&tmp)
+                .arg("--")
+                .arg(url)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .output()?;
+            let code = String::from_utf8_lossy(&status.stdout).to_string();
+            let transient = code == "000" || code.starts_with('5') || !status.status.success();
+            if !transient || code == "404" || tries == 3 {
+                break (status, code);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5 * tries));
+        };
+        // curl still reports 200 for a body cut short (exit 18), so only a
+        // successful exit counts as a complete download.
+        match code.as_str() {
+            "200" if !status.status.success() => {
+                let _ = fs::remove_file(&tmp);
+                Err(io::Error::other(format!(
+                    "GET {url}: curl {}: {}",
+                    status.status,
+                    String::from_utf8_lossy(&status.stderr).trim()
+                )))
+            }
+            "200" => {
+                fs::rename(&tmp, &file)?;
+                self.downloads += 1;
+                Ok(Cursor::new(fs::read(&file)?))
+            }
+            "404" => {
+                let _ = fs::remove_file(&tmp);
+                fs::write(missing, b"")?;
+                Err(io::ErrorKind::NotFound.into())
+            }
+            _ => {
+                let _ = fs::remove_file(&tmp);
+                Err(io::Error::other(format!("GET {url}: HTTP {code}")))
+            }
+        }
+    }
+}
+
+pub(crate) fn private_dir(path: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    path.canonicalize()
+}
+
+pub(crate) fn plan_json(plan: &ClosurePlan) -> Value {
+    json!({
+        "output": plan.output(),
+        "store_path": plan.store_path(),
+        "cached": plan.cached().len(),
+        "fetches": plan.fetches().len(),
+        "builds": plan.builds().len(),
+        "build_drvs": plan.builds(),
+        "fetch_drvs": plan.fetches(),
+    })
+}
+
+/// The cold run: plan with a receipt, fetch and build into empty private
+/// store and build directories, then relocate into the empty prefix.
+fn cold(
+    root: &LocalFlake,
+    package: (&FlakeClosure, &str),
+    fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
+    mirror: &mut Mirror,
+    work: &Path,
+) -> Result<(Value, LocalBuildReceipt), (Value, BuildError)> {
+    let client = Client::default();
+    let store = private_dir(&work.join("s")).map_err(|e| (json!({}), e.into()))?;
+    let builds = private_dir(&work.join("b")).map_err(|e| (json!({}), e.into()))?;
+    // Relocation needs an existing, empty, private prefix, shorter than
+    // every store path in the closure, so the name stays short.
+    let prefix = private_dir(&work.join("c")).map_err(|e| (json!({}), e.into()))?;
+    let start = Instant::now();
+    let plan = root
+        .plan_recorded(
+            package.0,
+            package.1,
+            &client,
+            BuildDirs::new(&store, &builds),
+            PlanOptions::new().with_fetches(fetches),
+            |key| mirror.cache(key),
+        )
+        .map_err(|e| (json!({"plan_seconds": start.elapsed().as_secs_f64()}), e))?;
+    let plan_seconds = start.elapsed().as_secs_f64();
+    let summary = plan_json(plan.plan());
+    let failed = |e| {
+        (
+            json!({"plan": summary.clone(), "plan_seconds": plan_seconds}),
+            e,
+        )
+    };
+    let (local, receipt) = plan
+        .realize_trusted_with_downloads(|url| mirror.get("upstream", url, url))
+        .map_err(failed)?;
+    let report = local.relocate(&prefix, &prefix).map_err(failed)?;
+    let object = &report.relocation.objects[0];
+    Ok((
+        json!({
+            "plan": summary,
+            "plan_seconds": plan_seconds,
+            "seconds": start.elapsed().as_secs_f64(),
+            "cached": report.cached.len(),
+            "fetched": report.fetched.len(),
+            "built": report.built.len(),
+            "objects": report.relocation.objects.len(),
+            "package_path": object.path,
+            "package_store_path": object.source.store_path,
+        }),
+        receipt,
+    ))
+}
+
+/// The warm run, as a second build of an installed package: restore the
+/// receipt offline against the same store and build directories, which
+/// checks that every input is still in place and builds or fetches
+/// nothing, and reuse the prefix the cold run relocated into, as a host
+/// keeps its install. Nothing is relocated again.
+fn warm(
+    root: &LocalFlake,
+    package: (&FlakeClosure, &str),
+    fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
+    receipt: &LocalBuildReceipt,
+    work: &Path,
+    cold: &Value,
+) -> Result<Value, (Value, BuildError)> {
+    let client = Client::default();
+    let store = work
+        .join("s")
+        .canonicalize()
+        .map_err(|e| (json!({}), e.into()))?;
+    let builds = work
+        .join("b")
+        .canonicalize()
+        .map_err(|e| (json!({}), e.into()))?;
+    let start = Instant::now();
+    receipt
+        .restore_package(
+            root,
+            package.0,
+            package.1,
+            &client,
+            BuildDirs::new(&store, &builds),
+            PlanOptions::new().with_fetches(fetches),
+        )
+        .map_err(|e| (json!({"seconds": start.elapsed().as_secs_f64()}), e))?;
+    let installed = cold["package_path"].as_str().map(Path::new);
+    if !installed.is_some_and(Path::exists) {
+        return Err((
+            json!({"seconds": start.elapsed().as_secs_f64()}),
+            BuildError::Invalid("the cold run's prefix no longer holds the package".into()),
+        ));
+    }
+    Ok(json!({
+        "seconds": start.elapsed().as_secs_f64(),
+        "reused_prefix": true,
+        "objects": cold["objects"],
+        "package_path": cold["package_path"],
+        "package_store_path": cold["package_store_path"],
+    }))
+}
+
+/// `realize <nars> <mirror> <online|offline> <work> <system> <kind> <name> <project> <tracked> <rev> <lastModified>`
+pub fn realize(args: &[String]) -> Value {
+    let [nars, mirror, mode, work, system, kind, name, git @ ..] = args else {
+        panic!(
+            "realize <nars> <mirror> <online|offline> <work> <system> <kind> <name> <project> <tracked> <rev> <lastModified>"
+        )
+    };
+    let nars = DirCache(nars.into());
+    let root = match git_snapshot(git) {
+        Ok(root) => root,
+        Err(err) => return super::error_json("snapshot", &err),
+    };
+    let inputs = match root.fetch_with(&nars, offline) {
+        Ok(inputs) => inputs,
+        Err(err) => return super::error_json("inputs", &err),
+    };
+    // Sources the evaluation locks itself come from the cache `eval` filled.
+    let fetches = LockedFetches::new(&nars, LockedFetchPolicy::default(), offline);
+    // With `REAL_FLAKES_IFD`, import from derivation as `eval` did, so a
+    // selection that matched that way is realized from the same closure.
+    let mut imports = Value::Null;
+    let resolved = match super::resolve_selection(
+        &root,
+        &inputs,
+        system,
+        installable(kind, name),
+        &fetches,
+        (Some(Path::new(mirror)), mode == "online"),
+        &mut imports,
+    ) {
+        Ok(Ok(resolved)) => resolved,
+        Ok(Err(err)) => return super::error_json("eval", &err),
+        Err(err) => return super::error_json("setup", &err),
+    };
+    let closure = resolved.closure;
+    let mut mirror = Mirror {
+        dir: mirror.into(),
+        online: mode == "online",
+        requests: 0,
+        downloads: 0,
+    };
+    let work = Path::new(work);
+    let Some(output) = closure.output_name.clone() else {
+        let mut value = super::error_json(
+            "realize",
+            &"the package names no output to build (`outputName` is not a string)",
+        );
+        value["drv_path"] = json!(closure.drv_path);
+        return value;
+    };
+    let package = (&closure, output.as_str());
+    let mut runs = Vec::new();
+    match cold(&root, package, &fetches, &mut mirror, work) {
+        Ok((mut value, receipt)) => {
+            value["run"] = json!("cold");
+            let warm = warm(&root, package, &fetches, &receipt, work, &value);
+            runs.push(value);
+            runs.push(match warm {
+                Ok(mut value) => {
+                    value["run"] = json!("warm");
+                    value
+                }
+                Err((mut value, err)) => {
+                    value["run"] = json!("warm");
+                    value["error"] = json!(err.to_string());
+                    value
+                }
+            });
+        }
+        Err((mut value, err)) => {
+            value["run"] = json!("cold");
+            value["error"] = json!(err.to_string());
+            runs.push(value);
+        }
+    }
+    let ok = runs.iter().all(|r| r.get("error").is_none());
+    json!({
+        "status": if ok { "ok" } else { "error" },
+        "stage": "realize",
+        "drv_path": closure.drv_path,
+        "program": resolved.program,
+        "runs": runs,
+        "mirror_requests": mirror.requests,
+        "mirror_downloads": mirror.downloads,
+        "generated_sources": closure.generated_sources.keys().collect::<Vec<_>>(),
+    })
+}

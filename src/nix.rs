@@ -14,12 +14,12 @@ mod tests;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use {
-    mise_pkg_relocate::{Report, has_safe_prefix_chars},
-    mise_pkg_store::{CacheSource, CachedObject, Client, Installed, Object, gc, system},
+    jdix_relocate::{Report, has_safe_prefix_chars},
+    jdix_store::{CacheSource, CachedObject, Client, Installed, Object, gc, system},
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
-    mise_pkg_relocate::{StoreObject, relocate},
+    jdix_relocate::{StoreObject, relocate},
     paths::{same_dir, validate_paths, verify_names},
     stage::{Stage, recover_stage},
     std::io::{self, Read},
@@ -30,7 +30,7 @@ use {
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
     #[error(transparent)]
-    Cache(#[from] mise_pkg_store::Error),
+    Cache(#[from] jdix_store::Error),
     #[error("cannot publish a private Nix closure: {0}")]
     Local(#[from] io::Error),
 }
@@ -111,7 +111,7 @@ pub fn install<R: Read>(
     let report = if linkable.is_empty() {
         relocate(store, &stage.tree, prefix, &closure)?
     } else {
-        mise_pkg_relocate::relocate_linked(store, &stage.tree, prefix, &closure, &linkable)?
+        jdix_relocate::relocate_linked(store, &stage.tree, prefix, &closure, &linkable)?
     };
     #[cfg(not(target_os = "linux"))]
     let report = relocate(store, &stage.tree, prefix, &closure)?;

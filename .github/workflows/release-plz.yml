@@ -1,4 +1,4 @@
-name: Release mise-pkg
+name: Release jdix
 
 on:
   push:
@@ -153,7 +153,8 @@ jobs:
           git show "$GITHUB_SHA:scripts/package-publishable.sh" > "$RUNNER_TEMP/package-publishable.sh"
           bash "$RUNNER_TEMP/package-publishable.sh"
       # release-plz orders runtime dependencies, but Cargo also resolves the
-      # versioned dev-dependency on store when packaging mise-pkg-nix-build.
+      # versioned dev-dependency on store when packaging jdix-nix-build.
+      # jdix-store itself depends on jdix-core, so include both here.
       # Use the same release logic for retries and leave tagging to the root.
       - name: Select the store crate before its test consumers
         run: |
@@ -165,10 +166,14 @@ jobs:
           git_release_enable = false
 
           [[package]]
-          name = "mise-pkg-store"
+          name = "jdix-core"
+          release = true
+
+          [[package]]
+          name = "jdix-store"
           release = true
           TOML
-      - name: Publish mise-pkg-store
+      - name: Publish jdix-core and jdix-store
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release
@@ -190,8 +195,8 @@ jobs:
         run: |
           set -euo pipefail
           expected=$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "mise-pkg") | "v" + .version')
-          tag=$(jq -r '.[] | select(.package_name == "mise-pkg") | .tag // empty' <<<"$RELEASES")
+            jq -er '.packages[] | select(.name == "jdix-lib") | "v" + .version')
+          tag=$(jq -r '.[] | select(.package_name == "jdix-lib") | .tag // empty' <<<"$RELEASES")
           if [[ -z "$tag" ]]; then
             # On a rerun release-plz skips crates it already published. The full
             # checkout includes the earlier tag. Never use a different commit.

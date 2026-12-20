@@ -4,7 +4,7 @@ use super::flakeref::Installable;
 use super::realise::Purpose;
 use super::realise::select_outputs;
 use super::{Context, Error, Result, devenv, store};
-use mise_pkg_nix_build::{AppProgram, Installable as Select};
+use jdix_nix_build::{AppProgram, Installable as Select};
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -264,7 +264,7 @@ pub fn print_dev_env(ctx: &Context, cmd: PrintDevEnv) -> Result<()> {
 
 /// `bash-prompt` replaces PS1; the prefix and suffix wrap it. A flake's
 /// setting wins over nix.conf.
-fn prompt(ctx: &Context, applied: &mise_pkg_flake::nix_config::Applied) -> String {
+fn prompt(ctx: &Context, applied: &jdix_flake::nix_config::Applied) -> String {
     let pick =
         |flake: &Option<String>, conf: &Option<String>| flake.clone().or_else(|| conf.clone());
     let mut out = String::new();

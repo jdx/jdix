@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg::nix::{Client, gc::Registry, install};
+use jdix_lib::nix::{Client, gc::Registry, install};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Cursor};
@@ -131,7 +131,7 @@ impl Cache {
         registry: &Registry,
         store: &Path,
         prefix: &Path,
-    ) -> Result<mise_pkg::nix::Report, String> {
+    ) -> Result<jdix_lib::nix::Report, String> {
         let _lease = registry
             .install(&self.client, ROOT, |key| self.fetch(key))
             .map_err(|e| e.to_string())?;

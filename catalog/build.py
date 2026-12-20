@@ -82,7 +82,7 @@ if __name__ == "__main__":
     if args.check:
         # Resolve both targets together so mbx never has to overwrite a
         # read-only artifact from a different feature set in a second build.
-        artifacts = build("-p", "mise-pkg", "--example", "check_platform")
+        artifacts = build("-p", "jdix-lib", "--example", "check_platform")
         checker = executable(artifacts, "example", "check_platform")
         cli = executable(artifacts, "bin", "mise-pkg")
         args.check.write_text(json.dumps(check_rows(cli, args.since, args.shard)) + "\n")

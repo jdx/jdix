@@ -1,0 +1,43 @@
+[package]
+name = "jdix-nix-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Private execution of trusted Nix derivations with staged inputs"
+
+[dependencies]
+jdix-core.workspace = true
+base64 = "0.23"
+flate2 = "1"
+hex = "0.4"
+memchr = "2"
+jdix-nix-eval = { version = "=0.0.3", path = "../jdix-nix-eval", features = ["verified-sources"] }
+jdix-nix-runtime = { version = "=0.0.3", path = "../jdix-nix-runtime" }
+jdix-store = { version = "=0.0.3", path = "../jdix-store" }
+serde.workspace = true
+serde_json = { version = "1", features = ["raw_value"] }
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+jdix-relocate = { version = "=0.0.3", path = "../jdix-relocate" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+command-fds = "0.3"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+agent-bridle-fdguard = "=0.8.0-rc.8"
+gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision"] }
+rustix = { version = "1", features = ["event", "fs", "param", "process"] }
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "3", default-features = false }
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -4,7 +4,7 @@
 pub mod group;
 pub mod nix;
 
-pub use mise_pkg_core::{
+pub use jdix_core::{
     Availability, PackageEnvironment, PackageRequest, Provider, Selection, select_group,
 };
 

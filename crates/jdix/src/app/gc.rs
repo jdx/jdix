@@ -1,4 +1,4 @@
-//! `jdix store gc`: collection is mise-pkg-flake's, the output upstream's.
+//! `jdix store gc`: collection is jdix-flake's, the output upstream's.
 use super::args::StoreGc;
 use super::{Context, Error, Result, dirs, store};
 use jdix_ui::progress::Status;

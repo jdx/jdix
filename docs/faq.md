@@ -7,7 +7,7 @@ description: Answers to common questions about jdix — coexistence with Nix, mi
 
 ## Do I need to install `jdix` separately if I already use `mise`?
 
-No. `mise` embeds the `jdix` engine (`mise-pkg` and `mise-pkg-flake`) directly under one unified `mise nix <cmd>` namespace mirroring `jdix <cmd>` 1:1. If you install standalone `jdix` as well (for example to provide a `nix` symlink for `direnv` or Makefiles), both tools share the exact same store and persistent trust grants.
+No. `mise` embeds the `jdix` engine (`jdix-lib` and `jdix-flake`) directly under one unified `mise nix <cmd>` namespace mirroring `jdix <cmd>` 1:1. If you install standalone `jdix` as well (for example to provide a `nix` symlink for `direnv` or Makefiles), both tools share the exact same store and persistent trust grants.
 
 ## Can `jdix` coexist with an existing Nix or Lix installation?
 

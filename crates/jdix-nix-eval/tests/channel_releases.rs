@@ -1,0 +1,191 @@
+use jdix_nix_eval::locked_inputs::{Forge, Location, fetch_pins, nixos_release_path, reconcile};
+use serde_json::{Value, json};
+
+const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+const STABLE: &str = "https://channels.nixos.org/nixos-25.05/nixexprs.tar.xz";
+const ARCHIVE: &str =
+    "https://releases.nixos.org/nixos/25.05/nixos-25.05.813814.0123456789ab/nixexprs.tar.xz";
+const CHANNEL: &str = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
+const RELEASE: &str =
+    "https://releases.nixos.org/nixos/unstable/nixos-26.11pre1234.0123456789ab/nixexprs.tar.xz";
+
+fn lock(channel: &str, release: &str) -> Value {
+    json!({"version":7,"root":"root","nodes":{
+        "root":{"inputs":{"pkgs":"source"}},
+        "source":{
+            "original":{"type":"tarball","url":channel},
+            "locked":{"type":"tarball","url":release,"rev":REV,"lastModified":123,
+                "narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+        }
+    }})
+}
+
+fn flake(url: &str) -> String {
+    format!(r#"{{ inputs.pkgs.url = "{url}"; outputs = {{ self, pkgs }}: {{}}; }}"#)
+}
+
+#[test]
+fn channel_declarations_match_only_the_corresponding_release() {
+    let nixpkgs = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
+    let release =
+        "https://releases.nixos.org/nixpkgs/nixpkgs-26.11pre1234.0123456789ab/nixexprs.tar.zst";
+    for (channel, url) in [
+        (CHANNEL, RELEASE),
+        (nixpkgs, release),
+        (STABLE, ARCHIVE),
+        (
+            "https://channels.nixos.org/nixos-26.11/nixexprs.tar.zst",
+            "https://releases.nixos.org/nixos/26.11/nixos-26.11.1234.0123456789ab/nixexprs.tar.zst",
+        ),
+        (
+            "https://channels.nixos.org/nixos-unstable-small/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixos/unstable-small/nixos-26.05pre982961.0123456789ab/nixexprs.tar.xz",
+        ),
+        // The older spelling redirects to the same channel.
+        (
+            "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixpkgs/nixpkgs-27.05pre1133810.0123456789ab/nixexprs.tar.xz",
+        ),
+    ] {
+        let text = lock(channel, url).to_string();
+        let graph = reconcile(&flake(channel), &text).unwrap();
+        let pin = graph.nodes["source"].source.as_ref().unwrap();
+        assert_eq!(pin.forge, Forge::NixosReleases);
+        assert_eq!(format!("https://releases.nixos.org/{}", pin.repo), url);
+        assert_eq!(nixos_release_path(url), Some(pin.repo.as_str()));
+        assert_eq!(nixos_release_path(channel), None);
+        assert_eq!(pin.rev, REV);
+        assert_eq!(pin.last_modified, Some(123));
+        assert_eq!(
+            fetch_pins(&text).unwrap()["source"].location,
+            Location::Tarball { url: url.into() }
+        );
+        assert!(reconcile(&flake(url), &text).is_err());
+    }
+    for wrong in [
+        nixpkgs.to_string(),
+        CHANNEL.replace(".xz", ".zst"),
+        CHANNEL.replace("channels.", "other."),
+        CHANNEL.replace("channels.nixos.org", "nixos.org/channel"),
+        CHANNEL.replace("unstable", "unstable-small"),
+    ] {
+        assert!(reconcile(&flake(&wrong), &lock(&wrong, RELEASE).to_string()).is_err());
+    }
+}
+
+#[test]
+fn an_indirect_nixpkgs_channel_must_match_the_lock() {
+    let mut data = lock(CHANNEL, &RELEASE.replace(".xz", ".zst"));
+    data["nodes"]["source"]["original"] =
+        json!({"type":"indirect","id":"nixpkgs","ref":"nixos-unstable"});
+    let source = flake("nixpkgs/nixos-unstable");
+    reconcile(&source, &data.to_string()).unwrap();
+    for (key, value) in [("id", "other"), ("ref", "nixpkgs-unstable"), ("dir", "lib")] {
+        let mut bad = data.clone();
+        bad["nodes"]["source"]["original"][key] = json!(value);
+        assert!(reconcile(&source, &bad.to_string()).is_err());
+    }
+}
+
+#[test]
+fn stable_series_must_match_the_original_and_the_flake() {
+    let mut data = lock(STABLE, ARCHIVE);
+    for wrong in [
+        STABLE.replace("25.05", "25.11"),
+        STABLE.replace(".xz", ".zst"),
+        STABLE.replace("channels.", "other."),
+        CHANNEL.to_string(),
+    ] {
+        assert!(reconcile(&flake(&wrong), &lock(&wrong, ARCHIVE).to_string()).is_err());
+        assert!(reconcile(&flake(&wrong), &data.to_string()).is_err());
+    }
+    data["nodes"]["source"]["original"] =
+        json!({"type":"indirect","id":"nixpkgs","ref":"nixos-25.05"});
+    let source = flake("nixpkgs/nixos-25.05");
+    let graph = reconcile(&source, &data.to_string()).unwrap();
+    assert_eq!(
+        graph.nodes["source"].source.as_ref().unwrap().owner,
+        "nixos-25.05"
+    );
+    for channel in ["nixos-25.11", "nixos-unstable", "nixpkgs-25.05"] {
+        let wrong = flake(&format!("nixpkgs/{channel}"));
+        assert!(reconcile(&wrong, &data.to_string()).is_err());
+        let mut bad = data.clone();
+        bad["nodes"]["source"]["original"]["ref"] = json!(channel);
+        assert!(reconcile(&wrong, &bad.to_string()).is_err());
+    }
+    // A well-formed key still has to agree with the full revision in the lock.
+    let different = ARCHIVE.replace("0123456789ab", "0123456789ac");
+    assert!(nixos_release_path(&different).is_some());
+    assert!(reconcile(&flake(STABLE), &lock(STABLE, &different).to_string()).is_err());
+}
+
+#[test]
+fn transport_and_lock_reject_malformed_release_keys() {
+    for url in [
+        STABLE.to_string(),
+        ARCHIVE.replace("https:", "http:"),
+        ARCHIVE.replace(".org/", ".org:443/"),
+        ARCHIVE.replace(".org/", ".org.invalid/"),
+        ARCHIVE.replace(".org/", ".org@other.invalid/"),
+        ARCHIVE.replace("25.05/", "25.11/"),
+        ARCHIVE.replace("25.05/", "unstable/"),
+        ARCHIVE.replace("25.05/", "25.05/../25.05/"),
+        ARCHIVE.replace("25.05", "25.06"),
+        ARCHIVE.replace("25.05", "5.05"),
+        ARCHIVE.replace(".813814", "pre813814"),
+        ARCHIVE.replace("813814", ""),
+        ARCHIVE.replace("813814", "8%2f14"),
+        ARCHIVE.replace("813814", &"1".repeat(4096)),
+        ARCHIVE.replace("89ab", "89AB"),
+        ARCHIVE.replace("89ab", "89ag"),
+        ARCHIVE.replace("89ab", "89a"),
+        ARCHIVE.replace("nixexprs", "other"),
+        ARCHIVE.replace(".xz", ".gz"),
+        format!("{ARCHIVE}?q"),
+        format!("{ARCHIVE}#frag"),
+    ] {
+        assert_eq!(nixos_release_path(&url), None, "{url}");
+        assert!(
+            reconcile(&flake(STABLE), &lock(STABLE, &url).to_string()).is_err(),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn reject_ambiguous_locations_or_weakened_pins() {
+    for url in [
+        RELEASE.replace("https:", "http:"),
+        RELEASE.replace("nixos.org/", "nixos.org.invalid/"),
+        RELEASE.replace("nixos.org/", "nixos.org@other.invalid/"),
+        RELEASE.replace("unstable/", "unstable/../"),
+        RELEASE.replace("pre1234", "pre1%2f"),
+        RELEASE.replace("1234.", &format!("{}.", "1".repeat(4096))),
+        RELEASE.replace("0123456789ab", "0123456789ac"),
+        RELEASE.replace("0123456789ab", "0123456"),
+        format!("{RELEASE}?dir=lib"),
+    ] {
+        assert!(
+            reconcile(&flake(CHANNEL), &lock(CHANNEL, &url).to_string()).is_err(),
+            "{url}"
+        );
+    }
+    for (section, key, value) in [
+        ("locked", "rev", json!("0123456789ab")),
+        ("locked", "narHash", json!("sha256-bad")),
+        ("locked", "lastModified", json!(-1)),
+        ("locked", "lastModified", json!(u64::MAX)),
+        ("locked", "revCount", json!(23)),
+        ("locked", "dir", json!("lib")),
+        ("locked", "unpack", json!(false)),
+        ("original", "host", json!("other.invalid")),
+    ] {
+        let mut data = lock(CHANNEL, RELEASE);
+        data["nodes"]["source"][section][key] = value;
+        assert!(
+            reconcile(&flake(CHANNEL), &data.to_string()).is_err(),
+            "{key}"
+        );
+    }
+}

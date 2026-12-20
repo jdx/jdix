@@ -1,4 +1,4 @@
-# mise-pkg
+# jdix
 
 A Rust library for mise. Keep provider behavior independent of the host CLI.
 The first target is a cached jq installation in a private prefix without system Nix.
@@ -7,7 +7,7 @@ Development is pre-1.0. Keep changes focused and testable. No external PRs.
 ## Workspace
 
 - The root crate exposes the public API. Shared types and group selection live in
-  mise-pkg-core. Each subsystem owns its own crate under crates/. Cargo automatically
+  jdix-core. Each subsystem owns its own crate under crates/. Cargo automatically
   includes new crates. Inherit workspace version, license, repository and edition.
   Use path and version dependencies between crates. Regenerate Cargo.lock with Cargo,
   preserving unrelated resolutions. The integration lead owns shared interfaces,

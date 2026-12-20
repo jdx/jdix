@@ -27,7 +27,7 @@ while (($#)); do
     shift 2
 done
 
-cargo test --locked -p mise-pkg -p mise-pkg-cli --example check_platform
+cargo test --locked -p jdix-lib -p mise-pkg-cli --example check_platform
 
 # macOS TMPDIR can exceed the relocation budget. Both supported hosts have
 # a sticky /tmp, and the installer checks the canonical parents and ownership.

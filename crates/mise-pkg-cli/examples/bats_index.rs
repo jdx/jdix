@@ -1,6 +1,6 @@
 //! Create an offline signed catalog in a fresh Bats test directory.
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg_index::{InstallRecord, Resolution, feed::encode_snapshot, generate_install};
+use jdix_index::{InstallRecord, Resolution, feed::encode_snapshot, generate_install};
 use std::fs;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

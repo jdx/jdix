@@ -12,7 +12,7 @@
 //! [select_library] and [select_library_locked].
 //!
 //! ```no_run
-//! use mise_pkg::nix::{Client, nixpkgs};
+//! use jdix_lib::nix::{Client, nixpkgs};
 //! # use std::{fs::File, path::Path};
 //! # fn example(nar: &[u8], pin: &str, cache: &Path, store: &Path, prefix: &Path)
 //! # -> Result<(), Box<dyn std::error::Error>> {
@@ -32,8 +32,8 @@ pub use tool::{Tool, ToolRecord, select_tool, select_tool_locked};
 
 use super::{Client, InstallError, Object, Report};
 use crate::group;
-use mise_pkg_nix_eval::{ArchiveProfile, CompatibilityTarget, Value};
-pub use mise_pkg_store::source::LargeSource;
+use jdix_nix_eval::{ArchiveProfile, CompatibilityTarget, Value};
+pub use jdix_store::source::LargeSource;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 use std::path::Path;
@@ -43,7 +43,7 @@ pub enum SelectError {
     #[error("invalid nixpkgs system, attribute path or output name")]
     InvalidRequest,
     #[error("cannot evaluate nixpkgs: {0}")]
-    Evaluation(#[from] mise_pkg_nix_eval::Error),
+    Evaluation(#[from] jdix_nix_eval::Error),
     #[error("expected a versioned derivation matching the requested system and output")]
     InvalidOutput,
     #[error("evaluated nixpkgs output differs from the locked selection")]
@@ -288,7 +288,7 @@ impl Output {
 /// A dependency shared between outputs can have multiple relocated copies.
 /// Discard the entire root on failure. Only the selected outputs contribute
 /// search paths. Their verified dependencies can satisfy directory links.
-/// Pass the returned environment to `mise_pkg_env::activation` for scoped
+/// Pass the returned environment to `jdix_env::activation` for scoped
 /// pkg-config and CMake discovery. This never runs setup hooks or builders.
 pub fn install_group<R: Read>(
     outputs: &[Output],

@@ -1,0 +1,429 @@
+//! Build a trusted Nix package in a private prefix.
+//!
+//! [StorePlan::from_runtime] and [BuildGraph] mount verified, unrelocated
+//! [LocalObject]s read-only at their original `/nix/store` paths inside Linux
+//! Bubblewrap, as Nix's sandbox does. Builders keep their real store paths in
+//! shebangs, rpaths and wrappers, and create every output at its original
+//! path. The executor maps those paths to a private build directory, scans
+//! each output for references like Nix, including references between
+//! outputs, and rejects cycles between outputs and unmappable references:
+//! a different name with an input's hash part. Like Nix, a store path whose
+//! hash names no input or output is text, in the environment as in outputs.
+//! It is never mounted or added to a closure, and [StoreOutput::dangling]
+//! lists it. [StoreOutput::relocate] then copies one output and its
+//! runtime closure into a private prefix with `jdix_relocate`, which
+//! points such text at paths that never exist. macOS
+//! has no `/nix/store` without root, so there each build runs under Seatbelt
+//! in a relocated copy of its closure in a private store directory exactly as
+//! long as `/nix/store`, keeping every `<hash>-<name>`, and its outputs are
+//! restored to their original paths before the same audit. Text naming a
+//! store path outside the closure moves with that directory, where nothing
+//! exists, and is restored with the rest.
+//!
+//! [BuildPlan] and [RelocatedBuildGraph] are the older mode for self-contained
+//! builders. Their inputs are relocated before the build and mounted at their
+//! private paths, and the audit rejects any literal scratch or `/nix/store/`
+//! reference. The caller owns evaluation, verification, relocation (including
+//! scripts and symlinks) and publication for pre-evaluated plans.
+//! [BuildPlan::from_locked_flake] and [BuildPlan::from_locked_flake_bundle]
+//! evaluate pinned inputs in memory. These constructors, [BuildPlan::from_runtime]
+//! and [RelocatedBuildGraph] require the host sandbox: Bubblewrap on Linux,
+//! `sandbox-exec` (Seatbelt) on macOS.
+//! [BuildPlan::from_json] relies on caller-provided isolation.
+//!
+//! [check_sandbox] reports whether the host sandbox works and why not.
+//! [FetchedSources] downloads pinned flake inputs through a caller-supplied
+//! transport, and [FetchedSources::closure] evaluates a package from them
+//! offline into the complete derivation closure that [BuildGraph] schedules.
+//! [FlakeSources] checks the declarations of smaller input sets.
+//! On Linux and macOS, `FlakeLocker` creates and updates a flake's
+//! `flake.lock` through the same kind of transport, and `prefetch_flake`
+//! resolves one flake reference.
+//! [ClosurePlan] installs what a binary cache has from such a closure,
+//! fetches uncached fixed outputs, builds the rest as a [BuildGraph] and
+//! relocates the package.
+//! Only execute trusted code. The caller owns resource limits. Keep input
+//! objects immutable and live for the lifetime of the output.
+//!
+//! [RelocatedBuildGraph] schedules a v4 graph on Linux or macOS from staged,
+//! pre-relocated inputs of the same verified graph. Return values describe
+//! local builds only.
+//!
+//! [BuildGraph::execute_trusted_with_fetcher] realizes fixed-output
+//! derivations without running their builders: from a binary cache, or by
+//! downloading nixpkgs' `fetchurl` and `fetchzip` sources through a [Fetcher]
+//! and checking the pinned hash. Builds otherwise exclude dynamic inputs,
+//! fixed and content-addressed outputs, custom sandbox requests and the
+//! reference constraints of ordinary derivations such as `allowedReferences`.
+//! Store-path builds support input-addressed derivations with several
+//! outputs, and structured attributes as Nix 2.36 does: the builder gets
+//! `.attrs.json` and `.attrs.sh` instead of environment variables, and each
+//! `outputChecks.<output>` is enforced. Pre-relocated builds support only a
+//! single output `out` and reject structured attributes. Outputs must be a regular file or directory. The byte
+//! scans cannot discover computed runtime references.
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod activation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod closure;
+mod derivation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod local;
+mod output;
+mod paths;
+mod runtime;
+mod sandbox;
+mod sources;
+#[cfg(test)]
+mod test_support;
+#[cfg(target_os = "linux")]
+pub use closure::GoVendorPackage;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::SubstitutionReceipt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use local::{LocalFlake, TracedResolution};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use sources::ShallowGitSources;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::{
+    BuildDirs, CachedOutput, ClosureOptions, ClosurePlan, ClosureReport, FetchedOutput,
+    FixedOutputNars, LocalBuild, Origin, PlanOptions, SystemReport,
+};
+#[cfg(target_os = "linux")]
+pub use closure::{
+    CachedProgram, CachedProgramReceipt, GoVendorLimits, GoVendorOutput, SandboxedProgram,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::{DevShellInputs, DevShellReceipt, dev_shell_inputs};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use derivation::AppProgram;
+#[cfg(target_os = "linux")]
+pub use derivation::DevShellLibraries;
+pub use derivation::PublicGoProxy;
+pub use derivation::{
+    BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
+    RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput,
+    StoreOutputs, StorePlan,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use derivation::{
+    DataVariables, DevEnvironment, DevShellEnv, DevShellLaunch, DevShellOutput, DevShellPlan,
+    DevShellProgram, HookExports, ShellVariable,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use derivation::{GoProxyInput, GoProxyLimits};
+pub use jdix_nix_eval::locked_inputs::{FetchPin, Location as FetchLocation, nixos_release_path};
+pub use jdix_nix_eval::verified::{
+    ClosureProfile, EvaluationStep, FetchTree, FetchedArchive, FlakeClosure, ImportedOutput,
+    Installable, LocalGitRevision, LockedFetch, LockedFetcher, ResolvedInstallable,
+};
+pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
+pub use sources::{
+    BoundSource, FetchedSources, FlakeSources, GitSourceInfo, LockedFetchPolicy, LockedFetches,
+    Request, SourceCache,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use sources::{
+    FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, locked_flake_url, prefetch_flake,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
+
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Stdio};
+
+/// Cleanup failed after attempting a development command. Inspect the
+/// captured result before retrying a command that may have completed.
+#[cfg(target_os = "macos")]
+#[derive(thiserror::Error)]
+#[error("could not remove development shell directory {directory}: {source}")]
+pub struct DevShellCleanup {
+    pub directory: PathBuf,
+    pub outcome: std::io::Result<std::process::Output>,
+    #[source]
+    pub source: std::io::Error,
+}
+
+// Captured output can contain private data. Keep it out of error logs.
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for DevShellCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevShellCleanup")
+            .field("directory", &self.directory)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure to remove the private input copy after attempting a Linux
+/// snapshot command. Check `outcome` before retrying a command.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+#[error("development command outcome {outcome:?}, could not remove snapshot {directory}: {source}")]
+pub struct SnapshotCleanup {
+    pub directory: PathBuf,
+    /// Whether the command was started. When it was not, `outcome` is the
+    /// error that kept it from starting.
+    pub started: bool,
+    pub outcome: std::io::Result<ExitStatus>,
+    #[source]
+    pub source: std::io::Error,
+}
+
+#[cfg(target_os = "linux")]
+impl From<SnapshotCleanup> for BuildError {
+    fn from(error: SnapshotCleanup) -> Self {
+        Self::Io(std::io::Error::new(error.source.kind(), error))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl BuildError {
+    /// Inspect the command result when snapshot cleanup failed. This is
+    /// carried by [BuildError::Io] so existing exhaustive matches still work.
+    pub fn snapshot_cleanup(&self) -> Option<&SnapshotCleanup> {
+        let Self::Io(error) = self else { return None };
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl BuildError {
+    /// Whether a development command may have started before this error:
+    /// starting it or waiting for it failed ([SandboxError::Command]), or
+    /// removing its scratch or snapshot failed after it was started. Any other error
+    /// from running a development shell's command was raised before the
+    /// command started, so a caller can undo what it prepared for it, such
+    /// as a marker that the command is running.
+    pub fn may_have_launched(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if matches!(self, Self::DevShellCleanup(_)) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(cleanup) = self.snapshot_cleanup() {
+            return cleanup.started;
+        }
+        matches!(self, Self::Sandbox(SandboxError::Command(_)))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    #[cfg(target_os = "macos")]
+    #[error(transparent)]
+    DevShellCleanup(Box<DevShellCleanup>),
+    #[error("invalid or unsupported derivation JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid or unsupported derivation JSON in {drv}: {source}")]
+    DerivationJson {
+        drv: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("unsupported derivation: {0}")]
+    Unsupported(String),
+    /// Evaluation failed. The evaluator's error is kept as it is, so a
+    /// caller can match [jdix_nix_eval::Error::MissingAttribute].
+    #[error(transparent)]
+    Eval(jdix_nix_eval::Error),
+    #[error("invalid build input: {0}")]
+    Invalid(String),
+    #[error("private build directory already exists: {0}")]
+    Occupied(PathBuf),
+    #[error("builder failed with {0}")]
+    Failed(ExitStatus),
+    #[error("invalid private output: {0}")]
+    Output(PathBuf),
+    #[error("output {output} references {reference}, which relocation cannot map")]
+    Reference { output: PathBuf, reference: String },
+    /// Like Nix, outputs of one derivation may refer to each other only
+    /// without a cycle.
+    #[error("cycle detected in the references of output {output} from output {from}")]
+    OutputCycle { output: String, from: String },
+    #[error("output {output} is not allowed to refer to {}", .paths.join(", "))]
+    Disallowed { output: String, paths: Vec<String> },
+    #[error("output {output} is too large at {size} bytes; the limit is {limit} bytes")]
+    TooLarge {
+        output: String,
+        size: u64,
+        limit: u64,
+    },
+    #[error(transparent)]
+    Sandbox(#[from] SandboxError),
+    #[error("private build I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("fixed-output derivation {drv}: {reason}")]
+    Fixed { drv: String, reason: String },
+    #[error("binary cache: {0}")]
+    Cache(#[from] jdix_store::Error),
+    #[error("fetching {url}: {source}")]
+    Fetch {
+        url: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Identifies the input edge in the official derivation. Use the base names
+/// exactly as shown under `inputs.srcs` and `inputs.drvs`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum Input {
+    Source(String),
+    Output { drv: String, output: String },
+}
+
+/// Caller-verified binding of one direct input. The derivation does not itself
+/// contain the mapping from input derivations to their resolved store paths.
+#[derive(Debug, Clone, Serialize)]
+pub struct StagedInput {
+    pub input: Input,
+    /// Original store base name, including its full Nix hash.
+    pub store_name: String,
+    /// Existing absolute path below the private store.
+    pub path: PathBuf,
+    /// Other verified object roots in this input's transitive closure. Include
+    /// every object needed to follow builder and output symlinks. Never add
+    /// the entire store. These paths must also be covered by the receipt.
+    pub closure: BTreeSet<PathBuf>,
+    /// SHA-256 of the private staging receipt, covering immutable content,
+    /// transitive dependencies, their locations and the relocation policy.
+    pub receipt_sha256: [u8; 32],
+}
+
+/// A local recipe, specific to an absolute store location. No portable lock data.
+#[derive(Debug)]
+pub struct BuildPlan {
+    id: String,
+    isolated: bool,
+    directory: PathBuf,
+    builder: PathBuf,
+    builder_sha256: Option<[u8; 32]>,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    inputs: Vec<PathBuf>,
+}
+
+/// A successfully built local artifact. Neither digest is an upstream NAR hash.
+#[derive(Debug)]
+pub struct BuiltOutput {
+    pub path: PathBuf,
+    pub recipe_id: String,
+    pub tree_sha256: [u8; 32],
+}
+
+impl BuildPlan {
+    /// SHA-256 over the executor policy, private prefix, staged bindings and
+    /// the recipe for this input format (v4 derivation or pinned flake).
+    pub fn recipe_id(&self) -> &str {
+        &self.id
+    }
+
+    /// The builder writes directly to this final path so embedded paths survive.
+    /// Existence alone never indicates a successful build.
+    pub fn output_path(&self) -> PathBuf {
+        self.directory.join("out")
+    }
+
+    /// Run synchronously, inheriting stdout and stderr. The caller must trust
+    /// the entire plan, isolate the process as required and prevent concurrent
+    /// modification of the store. Builders must wait for their children.
+    ///
+    /// An existing directory (including an interrupted build) is never reused
+    /// or deleted. Only publish the returned artifact after success.
+    pub fn execute_trusted(self) -> Result<BuiltOutput, BuildError> {
+        if let Some(expected) = self.builder_sha256 {
+            self.verify_builder(expected)?;
+        }
+        if self.isolated {
+            check_sandbox()?;
+        }
+        match fs::create_dir(&self.directory) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(BuildError::Occupied(self.directory));
+            }
+            result => result?,
+        }
+        let result = self.run();
+        if result.is_err() {
+            // Only clean a reservation this invocation created. A cleanup
+            // failure leaves the directory occupied, never a cache hit.
+            let _ = fs::remove_dir_all(&self.directory);
+        }
+        result
+    }
+
+    fn run(&self) -> Result<BuiltOutput, BuildError> {
+        let work = self.directory.join("work");
+        fs::create_dir(&work)?;
+        let mut command = Command::new(&self.builder);
+        command
+            .args(&self.args)
+            .current_dir(&work)
+            .env_clear()
+            .envs(&self.env)
+            .env("HOME", "/homeless-shelter")
+            .env("PATH", "/path-not-set")
+            .env("NIX_BUILD_CORES", "1")
+            .env("NIX_STORE", self.directory.parent().unwrap());
+        for name in ["PWD", "NIX_BUILD_TOP", "TMP", "TEMP", "TMPDIR", "TEMPDIR"] {
+            command.env(name, &work);
+        }
+        let status = if self.isolated {
+            self.isolate(&command)?
+                .stdin(Stdio::null())
+                .status()
+                .map_err(SandboxError::Launch)?
+        } else {
+            command.stdin(Stdio::null()).status()?
+        };
+        if !status.success() {
+            return Err(BuildError::Failed(status));
+        }
+        fs::remove_dir_all(&work)?;
+        let path = self.output_path();
+        let tree_sha256 = output::digest(&path, &self.inputs)?;
+        Ok(BuiltOutput {
+            path,
+            recipe_id: self.id.clone(),
+            tree_sha256,
+        })
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::{BuildError, SandboxError};
+    use std::io::ErrorKind;
+
+    #[test]
+    fn only_errors_once_a_command_runs_may_have_launched() {
+        let started = BuildError::from(SandboxError::Command(ErrorKind::Other.into()));
+        assert!(started.may_have_launched());
+        // A sandbox tool that fails its probe, or any check before the
+        // command, never started it.
+        let probe = BuildError::from(SandboxError::Launch(ErrorKind::NotFound.into()));
+        assert!(!probe.may_have_launched());
+        assert!(!BuildError::Invalid("expected a development command".into()).may_have_launched());
+        #[cfg(target_os = "linux")]
+        {
+            let cleanup = |started| {
+                BuildError::from(super::SnapshotCleanup {
+                    directory: "/snapshot".into(),
+                    started,
+                    outcome: Err(ErrorKind::Other.into()),
+                    source: ErrorKind::Other.into(),
+                })
+            };
+            assert!(cleanup(true).may_have_launched());
+            // Bubblewrap's recheck refused the command, and the staged
+            // snapshot could not be removed: nothing started.
+            assert!(!cleanup(false).may_have_launched());
+        }
+    }
+}

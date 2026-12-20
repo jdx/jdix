@@ -2,7 +2,7 @@
 //! command-line tools.
 //!
 //! Library crates must not depend on this crate: they report progress as
-//! [mise_pkg_core::progress] events and leave the terminal to the CLI.
+//! [jdix_core::progress] events and leave the terminal to the CLI.
 //!
 //! - [Situation] says who is at the terminal: whether stdin and stderr are
 //!   terminals, whether `CI` is set, whether an AI agent runs the command,

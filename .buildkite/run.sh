@@ -61,8 +61,8 @@ pr_only_docs() {
 catalog_install_paths=(
   .buildkite Cargo.lock Cargo.toml mise.toml mise.lock src
   catalog/build.py catalog/rows.py catalog/r2.py catalog/select.py catalog/check-platform.sh
-  examples/check_platform.rs crates/mise-pkg-core crates/mise-pkg-index crates/mise-pkg-store
-  crates/mise-pkg-relocate crates/mise-pkg-nix-runtime crates/mise-pkg-catalog crates/mise-pkg-cli
+  examples/check_platform.rs crates/jdix-core crates/jdix-index crates/jdix-store
+  crates/jdix-relocate crates/jdix-nix-runtime crates/jdix-catalog crates/mise-pkg-cli
 )
 
 pr_catalog_unchanged() {

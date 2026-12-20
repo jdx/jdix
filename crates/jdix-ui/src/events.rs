@@ -1,5 +1,5 @@
 //! Show the progress events library crates report through
-//! [mise_pkg_core::progress].
+//! [jdix_core::progress].
 //!
 //! On a person's terminal each task is a `clx` job: a spinner line, with a
 //! count or a byte bar when the task has one, nested under the task it runs
@@ -16,7 +16,7 @@
 //! A builder's output is shown as it arrives in plain output and with
 //! `--print-build-logs`, as it always was. Otherwise its latest line is the
 //! build's status, and if the build fails its last [TAIL] lines are printed.
-use mise_pkg_core::progress::{Event, Outcome, Sink, TaskId, Unit};
+use jdix_core::progress::{Event, Outcome, Sink, TaskId, Unit};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -449,7 +449,7 @@ pub fn text_sink(out: Box<dyn Write + Send>) -> (Arc<dyn Sink>, Arc<TextSink>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mise_pkg_core::progress::{Recorder, Task};
+    use jdix_core::progress::{Recorder, Task};
 
     fn at(start: Instant, seconds: u64) -> Instant {
         start + Duration::from_secs(seconds)
@@ -600,7 +600,7 @@ mod tests {
         let (_running, events) = Recorder::record(|| {
             (
                 Task::start("setting up the system store"),
-                mise_pkg_core::progress::pause(),
+                jdix_core::progress::pause(),
             )
         });
         feed(&mut text, &events, start);
@@ -627,7 +627,7 @@ mod tests {
         }
         let buffer = Buffer::default();
         let (sink, text) = text_sink(Box::new(buffer.clone()));
-        mise_pkg_core::progress::scoped(sink, || {
+        jdix_core::progress::scoped(sink, || {
             let task = Task::start("building hello");
             task.log("make: all");
             // A quick task: the heartbeat has nothing to say yet.

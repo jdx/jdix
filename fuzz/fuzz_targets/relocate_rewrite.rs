@@ -2,9 +2,9 @@
 //! the ELF and Mach-O checks. Rewrites must never change the file length.
 #![no_main]
 
+use jdix_relocate::StoreObject;
+use jdix_relocate::fuzzing::rewrite;
 use libfuzzer_sys::fuzz_target;
-use mise_pkg_relocate::StoreObject;
-use mise_pkg_relocate::fuzzing::rewrite;
 use std::path::Path;
 
 fn object(store_path: &str) -> StoreObject {

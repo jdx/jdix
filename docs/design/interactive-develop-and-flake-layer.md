@@ -260,7 +260,7 @@ concept.
 11. **Host-visible paths.** The env layer has to work outside any namespace, so
     the shell's inputs live at paths the host can see. By default that is a
     durable relocated copy under the private Nix root, on Linux as well as
-    macOS. With the opt-in system store (jdx/mise-pkg#463), it is
+    macOS. With the opt-in system store (jdx/jdix#463), it is
     `/nix/store` itself, with no relocation.
 12. **Delivery.** mise-pkg comes first, in five small PRs: env capture, Linux
     host-visible inputs, the interactive launcher, hook capture, and layer
@@ -320,7 +320,7 @@ concept.
 - `mise flake develop` is in `src/cli/flake/develop.rs` and
   `src/backend/nix_backend/flake/develop.rs`. It requires `-- cmd` and runs it
   in mise-pkg's `DevShellPlan`
-  (`crates/mise-pkg-nix-build/src/derivation/develop.rs`):
+  (`crates/jdix-nix-build/src/derivation/develop.rs`):
   - **Linux:** Bubblewrap with a fresh `/build` home, the private store
     mounted at `/nix/store`, no network, and a read-only checkout at
     `/workspace` (`status_trusted_in`).
@@ -372,13 +372,13 @@ concept.
   - `exec`, `run` and `install` implicitly trust the active config outside CI
     and paranoid mode (`src/cli/mod.rs:538-555`).
   - hook-env skips untrusted configs with a warning and never prompts.
-- mise-pkg#464 (open) adds `ActivationCache`. It reuses an evaluation when
+- jdix#464 (open) adds `ActivationCache`. It reuses an evaluation when
   nothing it read has changed. A hit costs about 0.4 ms to check, and callers
   can store their own `payload`.
 - The cold-run-speed work adds stat-fingerprint reuse of relocated prefixes.
   It records fingerprints after the seal and verifies fail-closed, falling back
   to reading bytes.
-- mise-pkg#463 (open) adds the opt-in user-owned `/nix/store`, plus
+- jdix#463 (open) adds the opt-in user-owned `/nix/store`, plus
   `DevShellPlan::run_in_system_store_trusted` on macOS.
 
 ## Part 1: interactive `mise nix dev`
@@ -484,7 +484,7 @@ Filtering, in mise-pkg (`DevShellEnv`):
 Setup can export a variable whose value makes a shell or an unrelated host
 program run code as soon as it starts, without the user starting anything
 from the shell. A data-only consumer must not apply those. mise-pkg
-classifies them in `mise_pkg_core::is_code_bearing` (`crates/mise-pkg-core/src/env_code.rs`), and `DevShellEnv` and
+classifies them in `jdix_core::is_code_bearing` (`crates/jdix-core/src/env_code.rs`), and `DevShellEnv` and
 `HookExports` mark them (`code_bearing()`, `data_variables(policy)`).
 
 | Group | Names | Why |
@@ -512,7 +512,7 @@ like `PATH`, they choose what runs only when the user starts that program.
 The Python, Perl and Ruby paths above are the exception, because every run
 of the interpreter loads startup code from them.
 
-Code-bearing names come in two classes (`mise_pkg_core::code_class(name) ->
+Code-bearing names come in two classes (`jdix_core::code_class(name) ->
 Option<CodeClass>`):
 
 - **`CodeClass::RuntimePath`**: a list of directories a runtime or the loader
@@ -787,7 +787,7 @@ shell is at layer 2 or layer 7, never both (see "Opt-in").
 | 2 | **Flake shell, persistent** | captured setup env (+ captured hook exports if `hook = "capture"`, or the live hook's exports with `--hook`) | `PATH`, `XDG_DATA_DIRS` prepend; others replace; code-bearing ones only with `--hook` or an `env:<VAR>` grant |
 | 3 | Project tools | `[tools]` from configs in the anchor directory or below: bins and `exec_env` (`GOROOT`, `JAVA_HOME`, …) | tool bins go **before** a layer-2 flake's `PATH` |
 | 4 | `[env]`, all configs | non-tool directives, global first and closest last, then `tools = true` directives, as today | templates see layers 0–3 (`{{env.PKG_CONFIG_PATH}}` includes a layer-2 flake's); `_.path` stays ahead of tool bins |
-| 5 | `[packages]` | where mise applies them today (`mise x`, tasks; not hook-env); under `mise nix dev` only with `--with-packages` | prepends pkg-config/CMake dirs onto what 0–4 produced (`mise_pkg_env::activation`) |
+| 5 | `[packages]` | where mise applies them today (`mise x`, tasks; not hook-env); under `mise nix dev` only with `--with-packages` | prepends pkg-config/CMake dirs onto what 0–4 produced (`jdix_env::activation`) |
 | 6 | Task | task tools, `env`, task `[packages]`, task `flake =` override | computed per task from a fresh base, as `prepare_task_context` does today |
 | 7 | **Flake shell, explicit** | as layer 2, selected by `--flake`, `MISE_FLAKE` or `mise nix dev` | the same prepend and replace rules over 0–6, so its `PATH` entries come first and its variables win |
 
@@ -1100,7 +1100,7 @@ on top of the `project` grant.
 
 ### Where it lives
 
-- **Crate:** `mise-pkg-trust`, a new crate (name pending the integration
+- **Crate:** `jdix-trust`, a new crate (name pending the integration
   lead's reservation). It holds the file format, matching, locking and
   revocation, and has no CLI, prompt or evaluation code. Each CLI owns its
   prompts and its `trust` command. Its dependencies are serde, sha2 and file
@@ -1284,13 +1284,13 @@ What mise-pkg owns (CLI-independent, synthetic-fixture tested):
   returns a `Command` with no sandbox and inherited stdio, and writes the
   launcher or rcfile to a caller-supplied private dir. It defines the
   functions before the hook and sets `above` again after it.
-- **`mise-pkg-trust`**, the trust and grant store (Part 3).
-- **`mise_pkg_core::is_code_bearing`, `code_class` and `EnvPolicy`**, used by
+- **`jdix-trust`**, the trust and grant store (Part 3).
+- **`jdix_core::is_code_bearing`, `code_class` and `EnvPolicy`**, used by
   `DevShellEnv::data_variables`, `HookExports::data_variables` and
   `DevShellLayer::policy`.
 - **`DevShellEnv::capture_hook(cwd)`** runs the hook on the live checkout in a
   non-interactive bash and returns the exported diff.
-- **`mise_pkg_env::flake_layer(inherited, &DevShellEnv) -> overrides`** applies
+- **`jdix_env::flake_layer(inherited, &DevShellEnv) -> overrides`** applies
   the prepend and replace rules. It is a pure function, so it's unit-testable,
   and it composes with the existing `activation()` for `[packages]`.
 
@@ -1353,12 +1353,12 @@ superseded (open question 8).
    and its key.
    - Tests: only exports recorded; a hook that edits files is not replayed by
      anything; the key changes with the hook text.
-5. **`feat(env): compose a dev shell layer`.** `mise_pkg_env::flake_layer`.
+5. **`feat(env): compose a dev shell layer`.** `jdix_env::flake_layer`.
    - Tests: PATH and XDG_DATA_DIRS prepend, others replace, composes under
      `activation()` so package dirs come first.
 
 6. **`feat(trust): one trust and grant store for mise and jdix`.** The new
-   `mise-pkg-trust` crate (Part 3).
+   `jdix-trust` crate (Part 3).
    - Tests: round trip; pins checked on `--allow`; unknown kinds kept on
      rewrite; an unknown format, a foreign owner, group-writable files and a
      symlinked directory fail closed; concurrent writers to one project lose
@@ -1397,7 +1397,7 @@ added on top of it.
   - Watch files, the payload fast path and stale handling.
   - `flake.activate`, `mise env --explain`.
 - **nix/22 `feat(trust): one trust store for directories, hooks and build approvals`.**
-  - `mise trust` on `mise-pkg-trust`: every grant kind, `--allow`,
+  - `mise trust` on `jdix-trust`: every grant kind, `--allow`,
     `--show`, `--revoke`, `--untrust`, and the `env:<VAR>` prompt.
   - `nix.eval_memory`, `nix.import_from_derivation`, `nix.go_proxy`.
   - Removes the flags.

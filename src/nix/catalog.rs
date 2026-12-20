@@ -5,15 +5,15 @@
 //! freshness and rollback, and chooses the target system and version order.
 //!
 //! ```no_run
-//! use mise_pkg::nix::catalog;
+//! use jdix_lib::nix::catalog;
 //! # fn example(shard: &catalog::Shard, store: &std::path::Path, prefix: &std::path::Path,
 //! # cache: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
 //! let output = catalog::select(shard, "jq", "x86_64-linux", "jq", ["1.8.2"], "bin")?;
 //! let record = output.record();
-//! let key = mise_pkg::narinfo_path(&record.resolution.store_path).unwrap();
+//! let key = jdix_lib::narinfo_path(&record.resolution.store_path).unwrap();
 //! # #[cfg(any(target_os = "linux", target_os = "macos"))]
 //! # {
-//! let report = output.install(&mise_pkg::nix::Client::default(), store, prefix, |key| {
+//! let report = output.install(&jdix_lib::nix::Client::default(), store, prefix, |key| {
 //!     std::fs::File::open(cache.join(key))
 //! })?;
 //! let root = &report.objects[0].path;
@@ -22,7 +22,7 @@
 //! # }
 //! ```
 
-pub use mise_pkg_index::{Bucket, Index, InstallRecord, Shard, feed};
+pub use jdix_index::{Bucket, Index, InstallRecord, Shard, feed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     super::{Client, InstallError, Object, Report, invalid},
@@ -36,7 +36,7 @@ mod tests;
 #[derive(Debug, thiserror::Error)]
 pub enum SelectError {
     #[error(transparent)]
-    Index(#[from] mise_pkg_index::Error),
+    Index(#[from] jdix_index::Error),
     #[error("no matching version and output in catalog shard")]
     NoMatch,
     #[error("catalog shard does not match the requested tool and system")]
@@ -80,12 +80,12 @@ pub fn select<'a, 'v>(
 ///
 /// ```no_run
 /// # #[cfg(unix)]
-/// # fn use_lock(client: &mise_pkg::nix::catalog::feed::Client,
-/// #     pin: &mise_pkg::nix::catalog::InstallRecord,
+/// # fn use_lock(client: &jdix_lib::nix::catalog::feed::Client,
+/// #     pin: &jdix_lib::nix::catalog::InstallRecord,
 /// #     clock: impl FnMut() -> std::io::Result<u64>,
-/// #     install: impl FnOnce(mise_pkg::nix::catalog::Output<'_>) -> Result<(), Box<dyn std::error::Error>>,
+/// #     install: impl FnOnce(jdix_lib::nix::catalog::Output<'_>) -> Result<(), Box<dyn std::error::Error>>,
 /// # ) -> Result<(), Box<dyn std::error::Error>> {
-/// use mise_pkg::nix::catalog::select_locked;
+/// use jdix_lib::nix::catalog::select_locked;
 /// client.with_cached("jq", "x86_64-linux", clock, |shard| {
 ///     let output = select_locked(shard, "jq", "x86_64-linux", "jq", "1.8.2", "bin", pin)?;
 ///     install(output)

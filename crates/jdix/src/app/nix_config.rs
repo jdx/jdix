@@ -1,8 +1,8 @@
 //! A flake's `nixConfig`, applied only after an explicit trust decision.
 //! The evaluator has already checked that every value is a literal.
 use super::{Result, trust, warn};
-use mise_pkg_flake::nix_config::Applied;
-use mise_pkg_flake::source::Flake;
+use jdix_flake::nix_config::Applied;
+use jdix_flake::source::Flake;
 use std::collections::BTreeMap;
 
 /// Only change an interactive prompt, so upstream applies them unasked.
@@ -105,13 +105,13 @@ pub struct Trust {
     pub conf_prompts: [bool; 3],
 }
 
-impl mise_pkg_flake::TrustPolicy for Trust {
+impl jdix_flake::TrustPolicy for Trust {
     fn decide(
         &self,
         flake: &Flake,
         settings: &BTreeMap<String, String>,
-    ) -> mise_pkg_flake::Result<Applied> {
-        decide(self, flake, settings).map_err(|err| mise_pkg_flake::Error::msg(err.to_string()))
+    ) -> jdix_flake::Result<Applied> {
+        decide(self, flake, settings).map_err(|err| jdix_flake::Error::msg(err.to_string()))
     }
 }
 

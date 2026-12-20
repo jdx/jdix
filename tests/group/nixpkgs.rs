@@ -2,11 +2,11 @@
 mod tool;
 
 use super::{SYSTEM, base64, fresh_root, nar_tokens, private_dir, signed_cache};
-use mise_pkg::group::{Error, Local};
-use mise_pkg::nix::nixpkgs::{
+use jdix_lib::group::{Error, Local};
+use jdix_lib::nix::nixpkgs::{
     LargeSource, Output, SelectError, install_group, select, select_library, select_library_locked,
 };
-use mise_pkg::nix::{Client, InstallError};
+use jdix_lib::nix::{Client, InstallError};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -130,7 +130,7 @@ fn only_an_absent_development_output_permits_out_alone() {
         Err(SelectError::InvalidOutput)
     ));
     assert!(matches!(
-        mise_pkg::nix::nixpkgs::select_tool(&source, SYSTEM, "rejectedTool"),
+        jdix_lib::nix::nixpkgs::select_tool(&source, SYSTEM, "rejectedTool"),
         Err(SelectError::InvalidOutput)
     ));
     for attr in ["forged", "invalid", "missing", "rejected"] {
@@ -227,7 +227,7 @@ fn discovers_selected_outputs_without_activating_transitive_dependencies() {
     );
     // The group's pkg-config directory adds runtime paths and leaves the
     // relocated outputs as installed.
-    let overlay = root.join(mise_pkg::group::NIX_PKG_CONFIG_DIR);
+    let overlay = root.join(jdix_lib::group::NIX_PKG_CONFIG_DIR);
     assert_eq!(
         fs::read_to_string(overlay.join("demo.pc")).unwrap(),
         format!(
@@ -242,7 +242,7 @@ fn discovers_selected_outputs_without_activating_transitive_dependencies() {
         package.library_dirs,
         [headers.join("lib"), libs.join("lib")]
     );
-    let env = mise_pkg_env::activation(&[package], &BTreeMap::new()).unwrap();
+    let env = jdix_env::activation(&[package], &BTreeMap::new()).unwrap();
     assert_eq!(
         env,
         BTreeMap::from([
@@ -297,7 +297,7 @@ fn a_bad_signature_on_the_second_output_fails_the_group() {
     let (client, mut cache) =
         signed_cache(&[(dev, directory(&[]), &[]), (out, directory(&[]), &[])]);
     let info = cache
-        .get_mut(&mise_pkg::narinfo_path(out).unwrap())
+        .get_mut(&jdix_lib::narinfo_path(out).unwrap())
         .unwrap();
     let i = info.len() - 8;
     info[i] = if info[i] == b'A' { b'B' } else { b'A' };

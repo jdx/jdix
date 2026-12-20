@@ -28,7 +28,7 @@ pub fn init_for(situation: Situation) {
     // With progress off, nothing receives the events, and a builder's
     // output goes to stderr directly.
     if situation.progress() {
-        mise_pkg_core::progress::set_global(crate::events::sink(output == ProgressOutput::UI));
+        jdix_core::progress::set_global(crate::events::sink(output == ProgressOutput::UI));
     }
 }
 
