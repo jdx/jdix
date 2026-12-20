@@ -141,3 +141,30 @@ fn durable_relocation_of_directories_and_links_flushes_the_device_cache() {
     relocate_scratch(&trees, scratch.path()).unwrap();
     assert_eq!(DEVICE_FLUSHES.with(|n| n.get()), 1);
 }
+
+/// A durable Linux copy of only directories and symbolic links, which are
+/// never synced, still ends with one syncfs on both the batched and the
+/// fallback path.
+#[cfg(target_os = "linux")]
+#[test]
+fn durable_relocation_of_directories_and_links_syncs() {
+    use crate::tree::sync::{FORCE_BATCHED, SYNCS};
+
+    let objects = jq();
+    let source = private();
+    for object in &objects {
+        let root = input(source.path(), object);
+        fs::create_dir_all(root.join("share/empty")).unwrap();
+        std::os::unix::fs::symlink("share", root.join("link")).unwrap();
+    }
+    for batched in [true, false] {
+        let output = private();
+        let prefix = output.path();
+        SYNCS.with(|n| n.set(0));
+        FORCE_BATCHED.with(|b| b.set(Some(batched)));
+        let result = relocate(source.path(), prefix, prefix, &objects);
+        FORCE_BATCHED.with(|b| b.set(None));
+        result.unwrap();
+        assert_eq!(SYNCS.with(|n| n.get()), 1, "batched={batched}");
+    }
+}
