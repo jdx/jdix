@@ -541,7 +541,7 @@ impl super::Registry {
             .store
             .join(&store_path[metadata::PREFIX.len()..])
             .symlink_metadata()?;
-        if !entry.is_file() && !entry.is_dir() {
+        if !entry.is_file() && !entry.is_dir() && !entry.is_symlink() {
             return Err(invalid("unexpected store object type"));
         }
         if current(&registry, store_path, &entry)?.is_some()

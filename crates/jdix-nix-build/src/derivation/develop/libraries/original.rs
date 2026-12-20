@@ -89,6 +89,19 @@ impl Mounts {
                 let mut next = mappings.iter().map(|m| m.child_fd).max().unwrap_or(3);
                 for entry in additional(shell, group)? {
                     let object = &entry.object;
+                    if entry.path.symlink_metadata()?.is_symlink() {
+                        let target = std::fs::read_link(&entry.path)?;
+                        let resolved = if target.is_absolute() {
+                            target
+                        } else {
+                            Path::new(crate::derivation::STORE).join(target)
+                        };
+                        command
+                            .arg("--symlink")
+                            .arg(resolved)
+                            .arg(&object.store_path);
+                        continue;
+                    }
                     next = next
                         .checked_add(1)
                         .ok_or_else(|| Invalid("library descriptor overflow".into()))?;

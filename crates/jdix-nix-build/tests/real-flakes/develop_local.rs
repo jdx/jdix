@@ -145,7 +145,7 @@ pub fn develop(args: &[String]) -> Value {
         (Err(err), _) | (_, Err(err)) => return super::error_json("directories", &err),
     };
     let dirs = BuildDirs::new(&store, &builds);
-    let options = PlanOptions::new().with_fetches(&fetches);
+    let options = PlanOptions::new().with_inputs(&inputs).with_fetches(&fetches);
     let start = Instant::now();
     let planned = match root.plan_dev_shell_recorded(&closure, &client, dirs, options, |key| {
         mirror.get("cache", key, &format!("{CACHE}{key}"))
@@ -161,8 +161,8 @@ pub fn develop(args: &[String]) -> Value {
     let plan_seconds = start.elapsed().as_secs_f64();
     let summary = plan_json(planned.plan());
     let realized =
-        planned.realize_dev_shell_trusted_with_downloads(&closure, |url| {
-            mirror.get("upstream", url, url)
+        planned.realize_dev_shell_trusted_with_requests(&closure, |request| {
+            mirror.upstream(request)
         });
     let realize_seconds = start.elapsed().as_secs_f64();
     let (shell, receipt) = match realized {

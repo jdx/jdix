@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{Report, binary};
 use sha2::Digest as _;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::os::macos::fs::MetadataExt as _;
@@ -45,17 +45,35 @@ const STORE_MTIME: i64 = 1;
 pub(super) type Unchanged = HashMap<PathBuf, ([u8; 32], Identity)>;
 
 /// Find the entries of the object at `root` that can be cloned whole.
-pub(super) fn scan(root: &Path, paths: &Paths) -> Unchanged {
+pub(super) fn scan(
+    root: &Path,
+    paths: &Paths,
+    source: &str,
+    roots: &BTreeMap<String, PathBuf>,
+) -> Unchanged {
     let mut found = Unchanged::new();
     let uid = rustix::process::geteuid().as_raw();
+    let ctx = ScanContext {
+        paths,
+        source,
+        roots,
+        uid,
+    };
     if let Some(Node {
         digest,
         clone: Some(identity),
-    }) = node(root, 0, paths, uid, &mut found)
+    }) = node(root, 0, &ctx, &mut found)
     {
         found.insert(root.to_owned(), (digest, identity));
     }
     found
+}
+
+struct ScanContext<'a> {
+    paths: &'a Paths,
+    source: &'a str,
+    roots: &'a BTreeMap<String, PathBuf>,
+    uid: u32,
 }
 
 struct Node {
@@ -67,18 +85,12 @@ struct Node {
 /// A node that relocation leaves unchanged and that qualifies for cloning,
 /// with its digest. A directory that does not qualify still records its
 /// children that do.
-fn node(
-    input: &Path,
-    depth: usize,
-    paths: &Paths,
-    uid: u32,
-    found: &mut Unchanged,
-) -> Option<Node> {
+fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged) -> Option<Node> {
     if depth > 256 {
         return None;
     }
     let meta = input.symlink_metadata().ok()?;
-    let plain = meta.uid() == uid && meta.st_flags() == 0 && no_attributes(input);
+    let plain = meta.uid() == ctx.uid && meta.st_flags() == 0 && no_attributes(input);
     let stored = meta.mtime() == STORE_MTIME && meta.mtime_nsec() == 0;
     if meta.is_dir() {
         let names = directory_names(input, None).ok()?;
@@ -87,7 +99,7 @@ fn node(
         let mut whole = plain && stored && meta.mode() & 0o7777 == 0o555;
         for name in &names {
             let path = input.join(name);
-            let child = node(&path, depth + 1, paths, uid, found);
+            let child = node(&path, depth + 1, ctx, found);
             match &child {
                 Some(child) => digest.add(name, child.digest),
                 None => whole = false,
@@ -115,9 +127,9 @@ fn node(
         return None;
     }
     if meta.is_symlink() {
-        check_linked_python_cache(input, depth, paths).ok()?;
+        check_linked_python_cache(input, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
         let target = fs::read_link(input).ok()?;
-        if paths.link(&target, depth).ok()? != target {
+        if ctx.paths.link(&target, depth).ok()? != target {
             return None;
         }
         return Some(Node {
@@ -140,8 +152,8 @@ fn node(
     }
     let mut rewritten = data.clone();
     let mut report = Report::default();
-    let sign = binary::rewrite_file(&mut rewritten, paths, &mut report, || {
-        cache_source(input, depth, paths)?
+    let sign = binary::rewrite_file(&mut rewritten, ctx.paths, &mut report, || {
+        cache_source(input, depth, ctx.paths)?
             .map(|py| read_file(&py, limit))
             .transpose()
     })

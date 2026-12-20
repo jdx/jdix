@@ -174,7 +174,13 @@ impl Derivation {
                 ("name", self.name.as_str()),
                 ("system", self.system.as_str()),
             ];
-            return structured::validate(attrs, &self.env, fields, &outputs);
+            return structured::validate(
+                attrs,
+                &self.env,
+                fields,
+                &outputs,
+                purpose != Purpose::DevRoot,
+            );
         }
         // Without an `outputs` attribute, Nix declares only `out`. With one,
         // the variable lists every output once, the first being the default.

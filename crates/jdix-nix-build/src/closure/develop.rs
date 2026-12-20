@@ -85,6 +85,24 @@ impl ClosurePlan {
         cache: &mut BuildCache,
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<DevShellInputs, BuildError> {
+        self.execute_dev_shell_with_fetcher(cache, super::execute::get_upstream(upstream))
+    }
+
+    /// Like [Self::execute_dev_shell_trusted] with a [crate::Request]
+    /// transport as for [crate::Fetcher::with_requests].
+    pub fn execute_dev_shell_trusted_with_requests<R: Read>(
+        &self,
+        cache: &mut BuildCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<DevShellInputs, BuildError> {
+        self.execute_dev_shell_with_fetcher(cache, super::execute::send_upstream(send))
+    }
+
+    fn execute_dev_shell_with_fetcher(
+        &self,
+        cache: &mut BuildCache,
+        upstream: impl super::execute::IntoFetcher,
+    ) -> Result<DevShellInputs, BuildError> {
         if self.shell_inputs.is_none() {
             return Err(Invalid("expected a development shell plan".into()));
         }
@@ -95,7 +113,7 @@ impl ClosurePlan {
                 "a development shell plan must build in the sandbox".into(),
             ));
         }
-        let result = self.realize(cache, upstream)?;
+        let result = self.realize_with_fetcher(cache, upstream)?;
         Ok(DevShellInputs {
             objects: result.closure,
             cached: result.cached,
@@ -122,9 +140,10 @@ impl LocalFlake {
         if let Some(trees) = options.shallow_git {
             trees.verify_selection(self, closure, false)?;
         }
+        let fetched = options.plan_sources(self, closure)?;
         let mut sources = self.plan_sources(closure)?;
-        for (path, nar) in options.plan_sources(closure)? {
-            sources.entry(path).or_insert(nar);
+        for (path, nar) in &fetched {
+            sources.entry(path.clone()).or_insert(nar.as_ref());
         }
         ClosurePlan::for_goal(
             closure,
@@ -195,6 +214,7 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
             return Err(Invalid(format!("undeclared local source {path}")));
         }
     }
+    super::validate_imported_outputs(&closure.imported_outputs)?;
 
     let mut cache = Cache {
         imported_outputs: closure.imported_outputs.clone(),

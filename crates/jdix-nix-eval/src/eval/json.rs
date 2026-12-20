@@ -1,6 +1,8 @@
 mod encode;
 #[cfg(feature = "verified-sources")]
 mod manifest;
+pub(crate) mod to_chars;
+pub(in crate::eval) use encode::encode_object;
 #[cfg(feature = "verified-sources")]
 pub(super) use manifest::Manifest;
 

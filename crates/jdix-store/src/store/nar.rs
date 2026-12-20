@@ -31,13 +31,57 @@ pub(super) fn normalize_mtime(path: &Path) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-// The NAR has no symlink roots, so a link always sits inside a directory
-// the extractor created. Nothing here or in re-encoding follows it.
+// Nothing here or in re-encoding follows a verbatim link. Interior links keep
+// any non-empty target; root links are checked by [Links::verbatim_root].
 fn verbatim(target: &Path) -> io::Result<PathBuf> {
     if target.as_os_str().is_empty() {
         return Err(invalid("invalid symlink"));
     }
     Ok(target.to_owned())
+}
+
+fn check_dependency_syntax(path: &str, allow_whole: bool) -> io::Result<(&str, Option<&str>)> {
+    let (name, suffix) = match path.split_once('/') {
+        Some((name, suffix)) => (name, Some(suffix)),
+        None if allow_whole && !path.is_empty() => (path, None),
+        None => return Err(invalid("missing dependency file")),
+    };
+    if let Some(suffix) = suffix {
+        // Interior "." components are inert after checking the preceding
+        // directory. Keep their exact spelling for signed NAR re-encoding.
+        if suffix.ends_with("/.") || suffix == "." {
+            return Err(invalid("invalid dependency leaf"));
+        }
+        if suffix.split('/').any(|c| matches!(c, "" | "..")) {
+            return Err(invalid("invalid dependency directory"));
+        }
+    }
+    Ok((name, suffix))
+}
+
+/// Whether `path` is a symlink whose target is an absolute `/nix/store/<dep>`
+/// or `/nix/store/<dep>/<suffix>` link, as a local build output writes.
+pub(crate) fn is_local_root_link(path: &Path) -> io::Result<bool> {
+    let target = fs::read_link(path)?;
+    Ok(target
+        .to_str()
+        .and_then(|s| s.strip_prefix(PREFIX))
+        .and_then(|rest| check_dependency_syntax(rest, true).ok())
+        .is_some_and(|(name, _)| crate::metadata::path_hash(&format!("{PREFIX}{name}")).is_some()))
+}
+
+/// Whether `path` is a symlink whose target has a valid store root link form,
+/// either relative to the store (`<dep>[/<suffix>]`, as [super::Client::install]
+/// writes) or verbatim (`/nix/store/<dep>[/<suffix>]`).
+pub(crate) fn is_store_root_link(path: &Path) -> io::Result<bool> {
+    let target = fs::read_link(path)?;
+    let Some(raw) = target.to_str() else {
+        return Ok(false);
+    };
+    let rest = raw.strip_prefix(PREFIX).unwrap_or(raw);
+    Ok(check_dependency_syntax(rest, true)
+        .ok()
+        .is_some_and(|(name, _)| crate::metadata::path_hash(&format!("{PREFIX}{name}")).is_some()))
 }
 
 /// Starts a relative link that the NAR spells with exactly enough parents to
@@ -50,26 +94,67 @@ pub(super) struct Links<'a> {
     pub dependencies: HashSet<&'a str>,
     /// Keep every target exactly as signed, without checking or following it.
     pub verbatim: bool,
+    /// Require a root symlink's `/nix/store/<dep>` target to be in `dependencies`.
+    pub check_root_reference: bool,
     /// The object's fingerprint already matched ([super::fingerprint::matched]).
     pub fingerprinted: bool,
 }
 
 impl Links<'_> {
-    fn check_dependency(&self, path: &str) -> io::Result<()> {
-        let (name, suffix) = path
-            .split_once('/')
-            .ok_or_else(|| invalid("missing dependency file"))?;
+    fn verbatim_root(&self, target: &Path) -> io::Result<PathBuf> {
+        let path = target
+            .to_str()
+            .and_then(|s| s.strip_prefix(PREFIX))
+            .ok_or_else(|| invalid("invalid symlink"))?;
+        let (name, _) = check_dependency_syntax(path, true)?;
+        if self.check_root_reference {
+            if !self.dependencies.contains(name) {
+                return Err(invalid("unverified symlink dependency"));
+            }
+        } else if crate::metadata::path_hash(&format!("{PREFIX}{name}")).is_none() {
+            return Err(invalid("invalid symlink"));
+        }
+        Ok(target.to_owned())
+    }
+
+    fn check_dependency(&self, path: &str, allow_whole: bool) -> io::Result<()> {
+        const MAX_ROOT_HOPS: usize = 16;
+
+        let (name, suffix) = check_dependency_syntax(path, allow_whole)?;
         if !self.dependencies.contains(name) {
             return Err(invalid("unverified symlink dependency"));
         }
-        // Interior "." components are inert after checking the preceding
-        // directory. Keep their exact spelling for signed NAR re-encoding.
-        if suffix.ends_with("/.") || suffix == "." {
-            return Err(invalid("invalid dependency leaf"));
-        }
         let mut local = self.store.join(name);
-        for component in suffix.split('/') {
-            if matches!(component, "" | "..") || !local.symlink_metadata()?.is_dir() {
+        let mut tail: Vec<String> = suffix
+            .map(|s| s.split('/').map(str::to_owned).collect())
+            .unwrap_or_default();
+        // A dependency's own root may be a verified store symlink (`<dep>` or
+        // `<dep>/<suffix>`). Resolve bounded root-symlink hops before checking
+        // directory components and the leaf target.
+        for _ in 0..MAX_ROOT_HOPS {
+            if !local.symlink_metadata()?.is_symlink() {
+                break;
+            }
+            let target = fs::read_link(&local)?;
+            let raw = target
+                .to_str()
+                .ok_or_else(|| invalid("unsupported dependency symlink target"))?;
+            let (next_name, next_suffix) = check_dependency_syntax(raw, true)?;
+            if crate::metadata::path_hash(&format!("{PREFIX}{next_name}")).is_none() {
+                return Err(invalid("unsupported dependency symlink target"));
+            }
+            local = self.store.join(next_name);
+            if let Some(next_suffix) = next_suffix {
+                let mut combined: Vec<String> = next_suffix.split('/').map(str::to_owned).collect();
+                combined.extend(tail);
+                tail = combined;
+            }
+        }
+        if local.symlink_metadata()?.is_symlink() {
+            return Err(invalid("unsupported dependency symlink target"));
+        }
+        for component in &tail {
+            if !local.symlink_metadata()?.is_dir() {
                 return Err(invalid("invalid dependency directory"));
             }
             local.push(component);
@@ -93,12 +178,21 @@ impl Links<'_> {
 
     fn local(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
         if self.verbatim {
+            if depth == 0 {
+                return self.verbatim_root(target);
+            }
             return verbatim(target);
         }
-        if depth > 0
-            && let Some(path) = target.to_str().and_then(|s| s.strip_prefix(PREFIX))
-        {
-            self.check_dependency(path)?;
+        if depth == 0 {
+            let path = target
+                .to_str()
+                .and_then(|s| s.strip_prefix(PREFIX))
+                .ok_or_else(|| invalid("invalid symlink"))?;
+            self.check_dependency(path, true)?;
+            return Ok(path.into());
+        }
+        if let Some(path) = target.to_str().and_then(|s| s.strip_prefix(PREFIX)) {
+            self.check_dependency(path, false)?;
             return Ok(format!("{}{path}", "../".repeat(depth)).into());
         }
         let raw = target.as_os_str().as_bytes();
@@ -118,22 +212,30 @@ impl Links<'_> {
     /// absolute link's exact `../` form when encoding the object again.
     fn check_sibling(&self, path: &[u8]) -> io::Result<()> {
         let path = std::str::from_utf8(path).map_err(|_| invalid("invalid sibling symlink"))?;
-        self.check_dependency(path)
+        self.check_dependency(path, false)
     }
 
     // Exactly depth parents reaches the private store. Ordinary relative
     // links permit at most depth - 1, and links into another object start
-    // with [SIBLING], so these representations are disjoint.
+    // with [SIBLING], so these representations are disjoint. At depth 0,
+    // only an absolute dependency link is permitted, stored without parents.
     fn upstream(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
         if self.verbatim {
+            if depth == 0 {
+                return self.verbatim_root(target);
+            }
             return verbatim(target);
         }
-        if depth > 0
-            && let Some(path) = target
-                .to_str()
-                .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
+        if depth == 0 {
+            let path = target.to_str().ok_or_else(|| invalid("invalid symlink"))?;
+            self.check_dependency(path, true)?;
+            return Ok(format!("{PREFIX}{path}").into());
+        }
+        if let Some(path) = target
+            .to_str()
+            .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
         {
-            self.check_dependency(path)?;
+            self.check_dependency(path, false)?;
             return Ok(format!("{PREFIX}{path}").into());
         }
         let raw = target.as_os_str().as_bytes();
@@ -160,14 +262,14 @@ pub(super) fn extract(
 ) -> io::Result<(Stage, PathBuf)> {
     let extracted = nar::decode(input, |root| {
         // Match final path lengths even while staging. Directory roots fill
-        // the stage itself. File roots require one extra path component.
+        // the stage itself. File and symlink roots require one extra path component.
         let suffix = match root {
-            nar::Root::File => FILE_SUFFIX_LEN,
+            nar::Root::File | nar::Root::Symlink => FILE_SUFFIX_LEN,
             nar::Root::Directory => 0,
         };
         let stage = Stage::new(links.store, basename_len - suffix)?;
         let tree = match root {
-            nar::Root::File => stage.dir.path().join(FILE_ROOT),
+            nar::Root::File | nar::Root::Symlink => stage.dir.path().join(FILE_ROOT),
             nar::Root::Directory => stage.dir.path().to_owned(),
         };
         Ok(Extraction {
@@ -259,7 +361,7 @@ fn sync_file(file: &File) -> io::Result<()> {
 }
 
 // Check only the root node as [encode] would: owner, sealed mode, store
-// timestamp and type. A store object root is never a link.
+// timestamp and type.
 pub(super) fn check_root(path: &Path, shared: bool) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
     check_owner(path, &meta)?;
@@ -267,7 +369,8 @@ pub(super) fn check_root(path: &Path, shared: bool) -> io::Result<()> {
     if meta.mtime() != STORE_MTIME.tv_sec
         || meta.mtime_nsec() != STORE_MTIME.tv_nsec
         || !(meta.is_dir() && mode == 0o555
-            || meta.is_file() && matches!(mode, 0o444 | 0o555) && (shared || meta.nlink() == 1))
+            || meta.is_file() && matches!(mode, 0o444 | 0o555) && (shared || meta.nlink() == 1)
+            || meta.is_symlink() && meta.nlink() == 1)
     {
         return Err(invalid("unexpected store object root"));
     }

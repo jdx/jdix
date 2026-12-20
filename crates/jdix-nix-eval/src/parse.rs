@@ -737,6 +737,7 @@ impl<'a> Parser<'a> {
             if !identifier(next)
                 && !lexer::relative_path(next)
                 && !lexer::absolute_path(next)
+                && !lexer::uri_token(next)
                 && lexer::lookup_token(next).is_none()
                 && !matches!(next, "rec" | "{" | "(" | "[")
                 && !next.starts_with('"')
@@ -808,6 +809,7 @@ impl<'a> Parser<'a> {
                 self.take();
                 Expr::LookupPath(lexer::lookup_token(text).unwrap_or_default().to_owned())
             }
+            text if lexer::uri_token(text) => Expr::String(Rc::from(self.take())),
             text if lexer::absolute_path(text) || lexer::relative_path(text) => {
                 self.path_literal(depth)?
             }

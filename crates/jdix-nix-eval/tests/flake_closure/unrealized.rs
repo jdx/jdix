@@ -176,7 +176,10 @@ fn replays_a_directory_import_with_the_producer_output_as_its_logical_root() {
     let EvaluationStep::Resolved(selected) = &mut expected else {
         panic!()
     };
-    selected.closure.imported_outputs.insert(path.clone());
+    selected
+        .closure
+        .imported_outputs
+        .insert(path.clone(), source.nix_nar_hash());
     assert_eq!(with_imports(expr, inputs).unwrap(), expected);
     assert_eq!(
         with_imports(r#"mk (builtins.readFile "${generated.dev}/data")"#, inputs).unwrap(),
@@ -266,11 +269,11 @@ fn a_second_demand_uses_a_distinct_graph_and_archive() {
     };
     assert_eq!(
         second.imported_outputs,
-        [first.outputs()["dev"].clone()].into()
+        [(first.outputs()["dev"].clone(), source.nix_nar_hash())].into()
     );
     selected.closure.imported_outputs = [
-        first.outputs()["dev"].clone(),
-        second.outputs()["out"].clone(),
+        (first.outputs()["dev"].clone(), source.nix_nar_hash()),
+        (second.outputs()["out"].clone(), answer.nix_nar_hash()),
     ]
     .into();
     assert_eq!(
@@ -284,13 +287,13 @@ fn a_build_cannot_choose_another_realization_of_an_import() {
     let EvaluationStep::NeedsOutput { producer, .. } = step("import generated.dev").unwrap() else {
         panic!()
     };
+    let path = producer.outputs()["dev"].clone();
     let nar = archive(&[("default.nix", "\"answer\"")]);
     let source = LargeSource::verify(&nar.nar, &nar.hash).unwrap();
-    let imports =
-        &[
-            ImportedOutput::from_trusted_output(&producer, &producer.outputs()["dev"], &source)
-                .unwrap(),
-        ];
+    let other_nar = archive(&[("default.nix", "\"answer\""), ("extra", "different")]);
+    let other_source = LargeSource::verify(&other_nar.nar, &other_nar.hash).unwrap();
+    assert_ne!(source.nix_nar_hash(), other_source.nix_nar_hash());
+    let imports = &[ImportedOutput::from_trusted_output(&producer, &path, &source).unwrap()];
     // Even if the output is available, lazy branches never ask to read it.
     assert_eq!(
         with_imports("let unused = import generated.dev; in generated", imports).unwrap(),
@@ -302,16 +305,53 @@ fn a_build_cannot_choose_another_realization_of_an_import() {
         system = "x86_64-linux";
         builder = "/never-run";
     }"#;
-    for expr in [consumer.to_string(), format!("mk (import ({consumer}))")] {
-        let error = with_imports(&expr, imports).unwrap_err();
-        assert!(
-            matches!(
-                error.root(),
-                Error::Unsupported("a generated import is also required by the build graph")
-            ),
-            "{error}"
-        );
-    }
+    let EvaluationStep::Resolved(found) = with_imports(consumer, imports).unwrap() else {
+        panic!("expected consumer closure")
+    };
+    assert_eq!(
+        found.closure.derivations[&found.closure.drv_path].json["name"],
+        "answer"
+    );
+    assert!(found.closure.derivations.contains_key(&producer.drv_path));
+    assert_eq!(
+        found.closure.imported_outputs,
+        [(path.clone(), source.nix_nar_hash())].into()
+    );
+
+    // An intermediate producer graph that also depends on an earlier imported
+    // output carries the evaluated NAR digest forward for its own build.
+    let EvaluationStep::NeedsOutput {
+        producer: chained, ..
+    } = with_imports(&format!("mk (import ({consumer}))"), imports).unwrap()
+    else {
+        panic!("expected chained producer")
+    };
+    assert_eq!(chained.drv_path, found.closure.drv_path);
+    assert!(chained.derivations.contains_key(&producer.drv_path));
+    assert_eq!(
+        chained.imported_outputs,
+        [(path.clone(), source.nix_nar_hash())].into()
+    );
+
+    // Another realization of the same input-addressed path records a distinct
+    // evaluated NAR digest in FlakeClosure.imported_outputs, even when the Nix
+    // expression read from it yields the exact same derivation graph.
+    let other_imports =
+        &[ImportedOutput::from_trusted_output(&producer, &path, &other_source).unwrap()];
+    let EvaluationStep::Resolved(other_found) = with_imports(consumer, other_imports).unwrap()
+    else {
+        panic!("expected consumer closure")
+    };
+    assert_eq!(other_found.closure.drv_path, found.closure.drv_path);
+    assert_eq!(other_found.closure.to_json(), found.closure.to_json());
+    assert_ne!(
+        other_found.closure.imported_outputs,
+        found.closure.imported_outputs
+    );
+    assert_eq!(
+        other_found.closure.imported_outputs,
+        [(path, other_source.nix_nar_hash())].into()
+    );
 }
 
 #[test]
