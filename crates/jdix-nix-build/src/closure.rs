@@ -551,7 +551,13 @@ impl ClosurePlan {
         let Some(&first) = local.first() else {
             for (owner, src_path) in &extra_sources {
                 if !supplied.contains_key(src_path.as_str()) {
-                    cache.source(src_path, owner, &sources, &mut required_sources)?;
+                    cache.source(
+                        src_path,
+                        owner,
+                        &sources,
+                        &mut required_sources,
+                        &mut cached_sources,
+                    )?;
                 }
             }
             let shell = match output {
@@ -744,7 +750,13 @@ impl ClosurePlan {
         }
         for (owner, src_path) in &extra_sources {
             if !supplied.contains_key(src_path.as_str()) {
-                cache.source(src_path, owner, sources, &mut required_sources)?;
+                cache.source(
+                    src_path,
+                    owner,
+                    sources,
+                    &mut required_sources,
+                    &mut cached_sources,
+                )?;
             }
         }
         // Only a sandboxed build or a development shell needs a shell.
