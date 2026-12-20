@@ -14,11 +14,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const AUTO_GC_STAMP: &str = "gc.last";
 const DETACHED_PREFIX: &str = ".gc-removing-";
+static DETACH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default minimum seconds between routine automatic GC checks (24 hours).
 pub const DEFAULT_AUTO_GC_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -331,14 +333,17 @@ fn gone(err: &io::Error) -> bool {
 pub fn forget_stale_roots(root: &Path) -> Result<()> {
     // No root is registered meanwhile, so a record rewritten for a link
     // that came back is never dropped.
-    let _store = store_lock(root, FlockOperation::LockExclusive)?;
-    for record in roots(root)?.stale {
-        match fs::remove_file(&record) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
-            _ => {}
+    {
+        let _store = store_lock(root, FlockOperation::LockExclusive)?;
+        for record in roots(root)?.stale {
+            match fs::remove_file(&record) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            }
         }
+        record_last_gc(root, unix_now());
     }
-    record_last_gc(root, unix_now());
+    sweep_detached(root);
     Ok(())
 }
 
@@ -418,27 +423,36 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
     Ok(garbage)
 }
 
-/// Invalidate `dir` by removing its marker and detaching it to a hidden sibling
-/// name under `root`. Must be called while holding the exclusive store lock and
-/// an exclusive lock on `dir`. Once detached, no concurrent reader or `link_root`
-/// can observe or reuse the prefix, so recursive deletion can proceed after
-/// releasing the store lock.
+/// Detach `dir` to a unique hidden sibling name under `root`, then unlink its
+/// marker. Must be called while holding the exclusive store lock and an
+/// exclusive lock on `dir`. Because the rename runs before unlinking the marker,
+/// a failed rename leaves `dir` intact; once renamed, no concurrent reader or
+/// `link_root` can observe or reuse the prefix, so recursive deletion can
+/// proceed after releasing the store lock.
 fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBuf>> {
-    match fs::remove_file(dir.join(MARKER)) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
     let name = dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "prefix".to_owned());
-    let detached = root.join(format!("{DETACHED_PREFIX}{name}-{}", std::process::id()));
+    let pid = std::process::id();
+    let detached = loop {
+        let seq = DETACH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = root.join(format!("{DETACHED_PREFIX}{name}-{pid}-{seq}"));
+        if candidate.symlink_metadata().is_err() {
+            break candidate;
+        }
+    };
     match fs::rename(dir, &detached) {
-        Ok(()) => Ok(Some(detached)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
     }
+    match fs::remove_file(detached.join(MARKER)) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    Ok(Some(detached))
 }
 
 /// Remove any detached `.gc-removing-*` directories left behind by a previously
@@ -620,7 +634,6 @@ fn auto_gc_with(
                 _ => {}
             }
         }
-        record_last_gc(root, now);
         (low_space_target, candidates)
     };
 
@@ -634,6 +647,7 @@ fn auto_gc_with(
         freed_bytes: 0,
         triggered_by_low_space: low_space_target.is_some(),
     };
+    let mut preempted = false;
     for (last_used, dir) in candidates {
         if let Some(target_free) = low_space_target {
             if report.deleted > 0
@@ -653,12 +667,15 @@ fn auto_gc_with(
         }
 
         // Reacquire the store lock briefly only to recheck roots, lock this
-        // single prefix, invalidate its marker, and detach it. Recursive sizing
+        // single prefix, detach it, and unlink its marker. Recursive sizing
         // and removal run outside the store lock.
         let detached = {
             let _store = match store_lock(root, FlockOperation::NonBlockingLockExclusive) {
                 Ok(lock) => lock,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    preempted = true;
+                    break;
+                }
                 Err(err) => return Err(err.into()),
             };
             if roots(root)?.live.contains(&dir) {
@@ -702,6 +719,9 @@ fn auto_gc_with(
         }
     }
 
+    if !preempted {
+        record_last_gc(root, now);
+    }
     Ok(report)
 }
 
@@ -1025,5 +1045,14 @@ mod tests {
         assert_eq!(report.deleted, 0);
         assert!(!report.triggered_by_low_space);
         assert!(fresh.exists());
+    }
+
+    #[test]
+    fn manual_gc_sweeps_leftover_detached_prefixes() {
+        let (_dir, root) = private_root();
+        let leftover = root.join(format!("{DETACHED_PREFIX}aa-99999-0"));
+        fs::create_dir_all(leftover.join("r/out")).unwrap();
+        forget_stale_roots(&root).unwrap();
+        assert!(!leftover.exists());
     }
 }
