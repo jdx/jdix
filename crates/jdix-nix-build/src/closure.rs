@@ -364,6 +364,7 @@ impl ClosurePlan {
             }
         };
         let mut cached = Vec::new();
+        let mut found_paths: Vec<&str> = Vec::new();
         let mut local: Vec<&str> = Vec::new();
         // Uncached fixed outputs, with the mirrors list each one reads, or
         // why its fetcher is unsupported. A sibling with the same output may
@@ -390,7 +391,7 @@ impl ClosurePlan {
                 derivations.check_buildable(drv)?;
             }
             for (name, path) in found {
-                cache.install(path)?;
+                found_paths.push(path);
                 cached.push(CachedOutput {
                     drv: drv.to_owned(),
                     output: name.to_owned(),
@@ -459,6 +460,7 @@ impl ClosurePlan {
             }
             local.push(drv);
         }
+        cache.install_many_or_each(&found_paths)?;
 
         let store_path = match output {
             Some(output) => derivations.output(root, output)?.to_owned(),
@@ -494,6 +496,7 @@ impl ClosurePlan {
             }
         }
         let mut required_sources = BTreeSet::new();
+        let mut cached_sources = Vec::new();
         // A development shell also mounts its own sources and runs stdenv's
         // shell, even when nothing is built.
         let shell_inputs = match output {
@@ -508,7 +511,13 @@ impl ClosurePlan {
                 }
                 for src in &edges.srcs {
                     let path = format!("{STORE}{src}");
-                    cache.source(&path, root, &sources, &mut required_sources)?;
+                    cache.source(
+                        &path,
+                        root,
+                        &sources,
+                        &mut required_sources,
+                        &mut cached_sources,
+                    )?;
                     paths.insert(path);
                 }
                 let shell = derivations.shell(root)?;
@@ -521,8 +530,12 @@ impl ClosurePlan {
                 Some(_) => None,
                 None => Some(derivations.shell(root)?),
             };
-            let mut local_sources =
-                cache.finish_inputs(shell.as_deref(), required_sources, &sources)?;
+            let mut local_sources = cache.finish_inputs(
+                shell.as_deref(),
+                cached_sources,
+                required_sources,
+                &sources,
+            )?;
             cache.install_fixed_nars(supplied, &mut local_sources)?;
             return Ok(Self {
                 output: output.unwrap_or_default().to_owned(),
@@ -671,7 +684,13 @@ impl ClosurePlan {
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
                 if !supplied.contains_key(path.as_str()) {
-                    cache.source(&path, drv, sources, &mut required_sources)?;
+                    cache.source(
+                        &path,
+                        drv,
+                        sources,
+                        &mut required_sources,
+                        &mut cached_sources,
+                    )?;
                 }
                 bindings.insert(Input::Source(src.clone()), path);
             }
@@ -693,7 +712,8 @@ impl ClosurePlan {
             true => Some(derivations.shell(root)?),
             false => None,
         };
-        let mut local_sources = cache.finish_inputs(shell.as_deref(), required_sources, sources)?;
+        let mut local_sources =
+            cache.finish_inputs(shell.as_deref(), cached_sources, required_sources, sources)?;
         cache.install_fixed_nars(supplied, &mut local_sources)?;
         let sandbox_paths = shell
             .into_iter()
@@ -1236,6 +1256,7 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         drv: &str,
         sources: &BTreeMap<String, &[u8]>,
         local: &mut BTreeSet<String>,
+        cached: &mut Vec<String>,
     ) -> Result<(), BuildError> {
         if sources.contains_key(path) {
             local.insert(path.to_owned());
@@ -1246,12 +1267,16 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
                 "source {path} of {drv} is not in the binary cache"
             )));
         }
-        self.install(path)
+        if !self.objects.contains_key(path) {
+            cached.push(path.to_owned());
+        }
+        Ok(())
     }
 
     fn finish_inputs(
         &mut self,
         shell: Option<&str>,
+        mut cached_sources: Vec<String>,
         required_sources: BTreeSet<String>,
         sources: &BTreeMap<String, &[u8]>,
     ) -> Result<BTreeSet<String>, BuildError> {
@@ -1262,8 +1287,10 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
                     "sandbox /bin/sh: {shell} is not in the binary cache"
                 )));
             }
-            self.install(&shell_object)?;
+            cached_sources.push(shell_object);
         }
+        let paths: Vec<&str> = cached_sources.iter().map(String::as_str).collect();
+        self.install_many_or_each(&paths)?;
         self.install_sources(required_sources, sources)
     }
 
@@ -1345,8 +1372,17 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
     }
 
     fn install_many(&mut self, paths: &[&str]) -> Result<(), BuildError> {
+        let mut seen = BTreeSet::new();
+        let pending: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|path| !self.objects.contains_key(*path) && seen.insert(*path))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
         let installed = self.client.install_verbatim_many_checked_after(
-            paths,
+            &pending,
             self.store,
             &mut self.verified,
             |key| self.transport.get(key),
@@ -1357,6 +1393,42 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
             self.objects.insert(object.store_path.clone(), object);
         }
         Ok(())
+    }
+
+    /// Install a batch of independently planned paths, falling back to
+    /// per-path installs only if the combined batch exceeds store closure or
+    /// transfer limits. Integrity, signature, and network failures stay fatal.
+    fn install_many_or_each(&mut self, paths: &[&str]) -> Result<(), BuildError> {
+        let mut seen = BTreeSet::new();
+        let pending: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|path| !self.objects.contains_key(*path) && seen.insert(*path))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        match self.install_many(&pending) {
+            Ok(()) => Ok(()),
+            Err(err) if pending.len() > 1 && is_closure_limit(&err) => {
+                for path in pending {
+                    self.install(path)?;
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn is_closure_limit(err: &BuildError) -> bool {
+    match err {
+        BuildError::Cache(jdix_store::Error::Limit) => true,
+        BuildError::Cache(jdix_store::Error::Store { source, .. }) => {
+            source.kind() == io::ErrorKind::InvalidData
+                && source.to_string() == "closure transfer limit exceeded"
+        }
+        _ => false,
     }
 }
 
@@ -1429,5 +1501,92 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
             .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
         self.narinfos.insert(key.to_owned(), Some(bytes.clone()));
         Ok(Body::Memo(Cursor::new(bytes)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closure_limit_matches_only_limit_errors() {
+        assert!(is_closure_limit(&BuildError::Cache(
+            jdix_store::Error::Limit
+        )));
+        assert!(is_closure_limit(&BuildError::Cache(
+            jdix_store::Error::Store {
+                path: "/nix/store/test".into(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "closure transfer limit exceeded",
+                ),
+            }
+        )));
+        assert!(!is_closure_limit(&BuildError::Cache(
+            jdix_store::Error::Fetch {
+                key: "abc.narinfo".into(),
+                source: io::Error::new(io::ErrorKind::ConnectionReset, "reset"),
+            }
+        )));
+        assert!(!is_closure_limit(&BuildError::Cache(
+            jdix_store::Error::Metadata {
+                path: "/nix/store/test".into(),
+                reason: "invalid signature",
+            }
+        )));
+        assert!(!is_closure_limit(&BuildError::Cache(
+            jdix_store::Error::Store {
+                path: "/nix/store/test".into(),
+                source: io::Error::new(io::ErrorKind::InvalidData, "NAR hash mismatch"),
+            }
+        )));
+    }
+
+    #[test]
+    fn install_many_falls_back_per_path_on_closure_limit() {
+        const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let store = tempfile::tempdir().unwrap();
+        let mut fetched = Vec::new();
+        let client = Client::default();
+        let mut cache = Cache {
+            client: &client,
+            store: store.path(),
+            transport: Transport::new(|key: &str| {
+                fetched.push(key.to_owned());
+                Err::<Cursor<Vec<u8>>, _>(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "synthetic fetch failure",
+                ))
+            }),
+            objects: BTreeMap::new(),
+            imported_outputs: BTreeSet::new(),
+            verified: VerifiedObjects::default(),
+        };
+        // More than the 4096-path closure resolve limit triggers Error::Limit
+        // before any fetch in the batched call.
+        let paths: Vec<String> = (0..4097usize)
+            .map(|i| {
+                let mut hash = [b'0'; 32];
+                let mut n = i;
+                for slot in hash.iter_mut().rev() {
+                    *slot = ALPHABET[n % ALPHABET.len()];
+                    n /= ALPHABET.len();
+                    if n == 0 {
+                        break;
+                    }
+                }
+                format!("{STORE}{}-p{i}", std::str::from_utf8(&hash).unwrap())
+            })
+            .collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let err = cache.install_many_or_each(&refs).unwrap_err();
+        // The fallback attempted the first path individually and surfaced its
+        // fetch error instead of the batched Error::Limit.
+        assert!(!is_closure_limit(&err), "unexpected limit error: {err}");
+        assert!(
+            matches!(err, BuildError::Cache(jdix_store::Error::Fetch { .. })),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fetched.len(), 1);
     }
 }
