@@ -1093,3 +1093,43 @@ fn accepts_multiple_large_inputs_exceeding_400k_aggregate_entries() {
     assert_eq!(fetched.nar("nixpkgs_shared").unwrap().unwrap(), nar_a);
     assert_eq!(fetched.nar("nixpkgs_2").unwrap().unwrap(), nar_b);
 }
+
+#[test]
+fn input_limits_cap_each_archive_while_allowing_aggregate_budget() {
+    let per_archive = TarballLimits::default();
+    assert_eq!(per_archive.nar_bytes, LargeSource::MAX_NAR);
+    assert_eq!(per_archive.entries, 400_000);
+    const { assert!(MAX_ENTRIES == 2_000_000) };
+
+    // First input from the full aggregate budget is still clamped to the
+    // per-archive cap (so git pack parsing and tree serialization cannot
+    // exceed 400,000 entries for a single input).
+    assert_eq!(input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 1), per_archive);
+    // Two labels sharing a pin still fit under the per-archive cap when the
+    // aggregate budget has room.
+    assert_eq!(input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 2), per_archive);
+    // Enough shared copies divide the aggregate budget below the per-archive
+    // cap.
+    assert_eq!(
+        input_limits(MAX_NAR_BYTES, MAX_ENTRIES, 6).entries,
+        MAX_ENTRIES / 6
+    );
+
+    // Remaining aggregate budget after earlier inputs still bounds later ones.
+    let remaining_nar = 200 << 20;
+    let remaining_entries = 250_000;
+    assert_eq!(
+        input_limits(remaining_nar, remaining_entries, 1),
+        TarballLimits {
+            nar_bytes: remaining_nar,
+            entries: remaining_entries,
+        }
+    );
+    assert_eq!(
+        input_limits(remaining_nar, remaining_entries, 2),
+        TarballLimits {
+            nar_bytes: remaining_nar / 2,
+            entries: remaining_entries / 2,
+        }
+    );
+}

@@ -125,7 +125,7 @@ impl FetchedSources {
     /// Each archive is limited to 512 MiB of NAR bytes and 400,000 entries,
     /// which fits nixpkgs, and each transfer to its NAR limit plus a quarter
     /// and 1 MiB for archive overhead. Across all labels the limits are
-    /// 1 GiB of NAR bytes and 400,000 entries. [super::FlakeSources::verify]
+    /// 4 GiB of NAR bytes (1 GiB on 32-bit targets) and 2,000,000 entries. [super::FlakeSources::verify]
     /// accepts only 64 MiB in total. Gzip, xz and uncompressed tar archives
     /// are accepted. Linux and macOS also support zstd.
     pub fn fetch<R: Read>(
@@ -282,10 +282,7 @@ impl FetchedSources {
         for ((url, nar_hash, file), pin, shared, absent) in groups {
             task.message(shared[0]);
             let copies = shared.len();
-            let limits = TarballLimits {
-                nar_bytes: (nar_bytes / copies).min(LargeSource::MAX_NAR),
-                entries: entries / copies,
-            };
+            let limits = input_limits(nar_bytes, entries, copies);
             // A group present at the start that has since gone is downloaded.
             let cached = if absent {
                 None
@@ -464,6 +461,17 @@ impl FetchedSources {
             }
         }
         Ok(sources)
+    }
+}
+
+// Cap each input to the store's per-archive bounds (512 MiB NAR, 400,000
+// entries) while dividing the remaining aggregate budget across labels
+// sharing the same download.
+fn input_limits(nar_bytes: usize, entries: usize, copies: usize) -> TarballLimits {
+    let per_archive = TarballLimits::default();
+    TarballLimits {
+        nar_bytes: (nar_bytes / copies).min(per_archive.nar_bytes),
+        entries: (entries / copies).min(per_archive.entries),
     }
 }
 
