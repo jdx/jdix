@@ -2,6 +2,7 @@
 use super::*;
 use crate::gc::{Inventory, Registry};
 use crate::store::{StoreLock, open_private};
+use std::ffi::CStr;
 use std::fs::File;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -773,6 +774,57 @@ fn a_copy_out_to_a_name_like_its_temporary_one_succeeds() {
     crate::store::FORCE_COPY.set(false);
     moved.unwrap();
     check_sealed_output(&out);
+}
+
+/// Before the rename, swap the copy for a substitute, as a writer in the
+/// destination's directory could.
+fn substitute(parent: &File, name: &CStr) {
+    rustix::fs::renameat(parent, name, parent, "moved-away").unwrap();
+    rustix::fs::mkdirat(parent, name, rustix::fs::Mode::RWXU).unwrap();
+}
+
+#[test]
+fn a_copy_out_never_publishes_a_substitute_for_its_copy() {
+    for fail_reseal in [false, true] {
+        let root = store_root();
+        let store = SystemStore::open_in(root.path()).unwrap();
+        let mut claim = store.claim(BUILT).unwrap();
+        let path = claim.path();
+        sealed_output(&path);
+        crate::store::FORCE_COPY.set(true);
+        crate::store::BEFORE_RENAME.set(substitute);
+        crate::store::FAIL_RESEAL.set(fail_reseal);
+        let out = root.path().join("out");
+        let error = claim.move_out(&out).unwrap_err();
+        crate::store::BEFORE_RENAME.set(|_, _| {});
+        crate::store::FAIL_RESEAL.set(false);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains("replaced the copy"), "{error}");
+        // The output stays in the store, claimed.
+        assert!(path.join("lib/sealed/half").exists());
+        assert_eq!(
+            import(&store).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let retry = claim.move_out(&root.path().join("again"));
+        crate::store::FORCE_COPY.set(false);
+        if fail_reseal {
+            // Its modes may not be the build's, so it never moves.
+            let error = retry.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+            assert!(error.to_string().contains("could not seal"), "{error}");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            claim.release().unwrap();
+        } else {
+            // Sealed again as the build left it, so a retry copies that.
+            retry.unwrap();
+            check_sealed_output(&root.path().join("again"));
+        }
+        let moved_away = root.path().join("moved-away");
+        for dir in [moved_away.join("lib/sealed"), moved_away.clone()] {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
+    }
 }
 
 #[test]

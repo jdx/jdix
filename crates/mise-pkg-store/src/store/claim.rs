@@ -354,6 +354,9 @@ pub struct Claim {
     /// The locked marker. [Self::finish] unlocks it explicitly, which
     /// unlocks every duplicate of it too. [Self::abandon] only closes it.
     marker: Option<File>,
+    /// A failed copy could not seal the output again, so its modes may no
+    /// longer be the ones the build left, and it is never moved.
+    unsealed: bool,
 }
 
 impl std::fmt::Debug for Claim {
@@ -451,6 +454,7 @@ pub(crate) fn take(
         name: name.to_owned(),
         claims,
         marker: Some(lock),
+        unsealed: false,
     })
 }
 
@@ -641,6 +645,10 @@ thread_local! {
     /// Run just before a copy creates its temporary name, with the
     /// directory and the name, as another writer could.
     pub(crate) static BEFORE_COPY: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
+    /// Run between a copy and its rename into place, likewise.
+    pub(crate) static BEFORE_RENAME: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
+    /// Make [reseal] fail, as on a file system gone read-only.
+    pub(crate) static FAIL_RESEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A directory below a copy's top, by its names from the top, each with the
@@ -681,7 +689,7 @@ struct Loosened {
 /// source as needed, each noted in `loosened` so that [reseal] can seal
 /// them again. `to_name` is made before anything in the source changes,
 /// and `created` says whether it was: if not, the entry there is someone
-/// else's, never to be removed. Links are copied, never followed. A directory is reached
+/// else's, never to be removed. Returns the stat of the entry made there. Links are copied, never followed. A directory is reached
 /// again from the top for each one copied rather than held open, so a tree
 /// of any depth is copied with a few descriptors open at once.
 fn copy_tree_at(
@@ -691,7 +699,7 @@ fn copy_tree_at(
     to_name: &CStr,
     loosened: &mut Vec<Loosened>,
     created: &mut bool,
-) -> io::Result<()> {
+) -> io::Result<rustix::fs::Stat> {
     *created = false;
     let stat = rustix::fs::statat(from, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
@@ -719,6 +727,7 @@ fn copy_tree_at(
         OFlags::RDONLY | OFlags::DIRECTORY,
         Mode::empty(),
     )?;
+    let made = rustix::fs::fstat(&target).map_err(errno)?;
     // Each directory still to copy, below the source and the target.
     let mut pending: Vec<(Below, Below)> = vec![(Vec::new(), Vec::new())];
     let mut modes: Vec<(Below, Mode)> = Vec::new();
@@ -755,7 +764,8 @@ fn copy_tree_at(
         dir.sync_all()?;
     }
     rustix::fs::fchmod(&target, mode_of(&stat)).map_err(errno)?;
-    target.sync_all()
+    target.sync_all()?;
+    Ok(made)
 }
 
 /// Give each entry in `loosened`, which [copy_tree_at] opened up in the
@@ -763,6 +773,10 @@ fn copy_tree_at(
 /// so that a later copy sees the modes the build left. Returns the first
 /// error, after trying every entry.
 fn reseal(from: &File, name: &CStr, loosened: &[Loosened]) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_RESEAL.get() {
+        return Err(io::Error::other("forced to fail"));
+    }
     let top = loosened.first().filter(|entry| entry.below.is_none());
     let mut result = Ok(());
     for entry in loosened.iter().rev() {
@@ -797,7 +811,8 @@ struct Notes<'a> {
 }
 
 /// Copy the file or link at `name` in `from`, which `stat` found there, to
-/// a new `to_name` in `to`, noting in `notes` what it opens up. A directory
+/// a new `to_name` in `to`, noting in `notes` what it opens up. Returns
+/// the stat of the entry made. A directory
 /// is only made, empty and this user's, and added to `dirs` with its stat
 /// and the new one's, to be filled later. Anything else fails with
 /// InvalidData.
@@ -809,7 +824,7 @@ fn copy_entry(
     to_name: &CStr,
     notes: Notes<'_>,
     dirs: &mut Vec<(CString, rustix::fs::Stat, rustix::fs::Stat)>,
-) -> io::Result<()> {
+) -> io::Result<rustix::fs::Stat> {
     let Notes { below, loosened } = notes;
     let mut note = || {
         loosened.push(Loosened {
@@ -826,7 +841,7 @@ fn copy_entry(
             rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
             let made = rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
             dirs.push((name.to_owned(), *stat, made));
-            Ok(())
+            Ok(made)
         }
         FileType::RegularFile => {
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
@@ -849,11 +864,13 @@ fn copy_entry(
             same(&source, stat)?;
             io::copy(&mut source, &mut target)?;
             rustix::fs::fchmod(&target, mode_of(stat)).map_err(errno)?;
-            target.sync_all()
+            target.sync_all()?;
+            rustix::fs::fstat(&target).map_err(errno)
         }
         FileType::Symlink => {
             let link = rustix::fs::readlinkat(from, name, Vec::new()).map_err(errno)?;
-            rustix::fs::symlinkat(&link, to, to_name).map_err(errno)
+            rustix::fs::symlinkat(&link, to, to_name).map_err(errno)?;
+            rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)
         }
         _ => Err(invalid(
             "a claimed tree holds something other than a directory, file or link",
@@ -904,7 +921,21 @@ impl Claim {
     /// dropping it does nothing. Make sure nothing still writes at the path
     /// first. This waits for installations into the store to finish, so
     /// never call it while this process holds a lock on the same store.
+    ///
+    /// A copy is made of new entries in `to`'s directory, so they get what
+    /// that directory gives new entries, such as inherited ACLs: use one
+    /// whose ACLs you control. Only the copy made here is published: if
+    /// another entry takes its temporary name, this fails and the output
+    /// stays. An error that says the output is at `to` came after the
+    /// rename: `to` holds it, but may not be durable yet. If a failed copy
+    /// cannot seal the output again, later moves fail with InvalidData.
     pub fn move_out(&mut self, to: &Path) -> io::Result<()> {
+        if self.unsealed {
+            return Err(invalid(
+                "a failed copy could not seal this output again, so its modes may not \
+                 be the ones the build left: release the claim and build again",
+            ));
+        }
         let marker = self
             .marker
             .as_ref()
@@ -1058,36 +1089,68 @@ impl Claim {
                 &mut loosened,
                 &mut created,
             );
-            if let Err(error) = copied {
+            match copied {
+                Ok(made) => {
+                    copy = Some((tmp, made));
+                    break;
+                }
                 // Another writer made the name first: it is theirs, and
                 // nothing in the output changed yet.
-                if !created && error.kind() == io::ErrorKind::AlreadyExists {
-                    continue;
+                Err(error) if !created && error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    if created {
+                        let _ = remove_tree_at(parent, &tmp);
+                    }
+                    self.reseal(store_lock, c, &loosened);
+                    return Err(context(error));
                 }
-                if created {
-                    let _ = remove_tree_at(parent, &tmp);
-                }
-                let _ = reseal(store_lock.file(), c, &loosened);
-                return Err(context(error));
             }
-            copy = Some(tmp);
-            break;
         }
-        let copy = copy.ok_or_else(|| context(io::ErrorKind::AlreadyExists.into()))?;
+        let (copy, made) = copy.ok_or_else(|| context(io::ErrorKind::AlreadyExists.into()))?;
+        #[cfg(test)]
+        BEFORE_RENAME.get()(parent, &copy);
+        // The temporary name is in a directory the store does not lock:
+        // only the entry made here is ever removed or published.
+        let ours = |at: &CStr| {
+            rustix::fs::statat(parent, at, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|now| (now.st_dev, now.st_ino) == (made.st_dev, made.st_ino))
+        };
         if let Err(error) =
             rustix::fs::renameat_with(parent, &copy, parent, name, RenameFlags::NOREPLACE)
         {
-            let _ = remove_tree_at(parent, &copy);
-            let _ = reseal(store_lock.file(), c, &loosened);
+            if ours(&copy) {
+                let _ = remove_tree_at(parent, &copy);
+            }
+            self.reseal(store_lock, c, &loosened);
             return Err(context(errno(error)));
         }
-        parent.sync_all()?;
+        if !ours(&c_name(name.as_bytes())?) {
+            self.reseal(store_lock, c, &loosened);
+            return Err(context(invalid(
+                "something replaced the copy before it was renamed into place, so the \
+                 output stays in the store",
+            )));
+        }
+        parent.sync_all().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("the output is at {}, but {error}", to.display()),
+            )
+        })?;
         // From here the output is out. A failure leaves the claim, and a
         // later sweep removes what is left at the path.
         remove_tree_at(store_lock.file(), c)?;
         store_lock.file().sync_all()?;
         let marker = StoreLock::held(self.marker.take().expect("checked by move_out"));
         retire(marker.file(), &self.claims, c, true)
+    }
+
+    /// Seal again what a failed copy opened up in the output, or, if that
+    /// fails, never move it.
+    fn reseal(&mut self, store_lock: &StoreLock, c: &CStr, loosened: &[Loosened]) {
+        if reseal(store_lock.file(), c, loosened).is_err() {
+            self.unsealed = true;
+        }
     }
 
     /// Whether the claim still covers its name, under the store lock
