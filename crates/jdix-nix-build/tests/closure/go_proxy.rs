@@ -314,14 +314,15 @@ fn replays_approved_go_module_from_authenticated_receipt_offline() {
         SRC_TEXT
     );
 
-    let recipe = dirs
+    let mut recipes: Vec<_> = dirs
         .builds
         .read_dir()
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|entry| entry.unwrap().path())
+        .filter(|dir| dir.join(base(&path)).exists())
+        .collect();
+    assert_eq!(recipes.len(), 1);
+    let recipe = recipes.pop().unwrap();
     let module = recipe.join(base(&path));
     let hidden = dirs.tmp.path().join("removed");
     fs::rename(&recipe, &hidden).unwrap();
