@@ -1,12 +1,13 @@
-use super::{ClosurePlan, Transport};
+use super::{Body, ClosurePlan, MAX_NARINFO, Transport};
 use crate::BuildError;
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_relocate::{Check, Report, StoreObject, TRANSFORM_VERSION, relocate};
 use jdix_store::{CacheSource, Client};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, Cursor, Read};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 /// Original cache metadata for one successful [ClosurePlan::substitute_recorded].
 /// Keep this private and separate from the verbatim store and portable locks.
@@ -48,6 +49,39 @@ impl ClosurePlan {
         };
         // The client has already parsed every body as UTF-8, checked the
         // aggregate metadata budget and verified the whole closure.
+        let receipt = SubstitutionReceipt {
+            root: report.objects[0].source.store_path.clone(),
+            narinfos: transport.into_narinfos()?,
+            transform_version: report.transform_version,
+        };
+        Ok(Some((report, receipt)))
+    }
+
+    /// Like [Self::substitute_recorded], but fetches and verifies reachable
+    /// narinfos concurrently level by level with up to
+    /// [jdix_store::DEFAULT_CONCURRENCY] in-flight requests.
+    pub fn substitute_recorded_concurrent<R: Read>(
+        closure: &FlakeClosure,
+        name: &str,
+        client: &Client,
+        store: &Path,
+        destination: &Path,
+        prefix: &Path,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<Option<(Report, SubstitutionReceipt)>, BuildError> {
+        let transport = SharedTransport::new(fetch);
+        let Some(report) = Self::substitute_concurrent(
+            closure,
+            name,
+            client,
+            store,
+            destination,
+            prefix,
+            |key| transport.get(key),
+        )?
+        else {
+            return Ok(None);
+        };
         let receipt = SubstitutionReceipt {
             root: report.objects[0].source.store_path.clone(),
             narinfos: transport.into_narinfos()?,
@@ -178,19 +212,84 @@ impl SubstitutionReceipt {
     }
 }
 
+struct SharedTransport<F> {
+    fetch: F,
+    narinfos: Mutex<HashMap<String, Option<Vec<u8>>>>,
+}
+
+impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> SharedTransport<F> {
+    fn new(fetch: F) -> Self {
+        Self {
+            fetch,
+            narinfos: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get(&self, key: &str) -> io::Result<Body<R>> {
+        if !key.ends_with(".narinfo") {
+            return (self.fetch)(key).map(Body::Live);
+        }
+        {
+            let guard = self.narinfos.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(memo) = guard.get(key) {
+                return match memo {
+                    Some(bytes) => Ok(Body::Memo(Cursor::new(bytes.clone()))),
+                    None => Err(io::ErrorKind::NotFound.into()),
+                };
+            }
+        }
+        // Only the transport's own answer can be a definite miss. A failure
+        // while reading the body is a transfer error, whatever its kind.
+        // Do not hold the mutex across network I/O.
+        let reader = match (self.fetch)(key) {
+            Ok(reader) => reader,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.narinfos
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key.to_owned(), None);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_NARINFO)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
+        self.narinfos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_owned(), Some(bytes.clone()));
+        Ok(Body::Memo(Cursor::new(bytes)))
+    }
+
+    fn into_narinfos(self) -> Result<BTreeMap<String, String>, BuildError> {
+        let map = self
+            .narinfos
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        narinfos_from_map(map)
+    }
+}
+
 impl<F> Transport<F> {
     fn into_narinfos(self) -> Result<BTreeMap<String, String>, BuildError> {
-        let mut narinfos = BTreeMap::new();
-        for (key, body) in self.narinfos {
-            let text = body
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    BuildError::Invalid(format!("missing verified metadata for {key}"))
-                })?;
-            narinfos.insert(key, text);
-        }
-        Ok(narinfos)
+        narinfos_from_map(self.narinfos)
     }
+}
+
+fn narinfos_from_map(
+    map: HashMap<String, Option<Vec<u8>>>,
+) -> Result<BTreeMap<String, String>, BuildError> {
+    let mut narinfos = BTreeMap::new();
+    for (key, body) in map {
+        let text = body
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| BuildError::Invalid(format!("missing verified metadata for {key}")))?;
+        narinfos.insert(key, text);
+    }
+    Ok(narinfos)
 }
 
 fn offline<'a>(narinfos: &'a BTreeMap<String, String>, key: &str) -> io::Result<&'a [u8]> {
