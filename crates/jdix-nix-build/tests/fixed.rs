@@ -1087,19 +1087,22 @@ fn zig_flake_downloads_try_each_bound_mirror() {
     }
 }
 
-const PYPI_SCRIPT: &str = "/nix/store/6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh";
+const PYPI_SCRIPTS: &[&str] = &[
+    "/nix/store/6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh",
+    "/nix/store/cpvmgsf60c4x7wy7zqyh590pihg47ndd-fetch-from-pypi.sh",
+];
 const PYPI_FILE: &str = "pynixutil-0.5.0.tar.gz";
 const PYPI_URL: &str =
     "https://files.pythonhosted.org/packages/source/p/pynixutil/pynixutil-0.5.0.tar.gz";
 
-/// A PyPI download as nix-community/poetry2nix's `fetchFromPypi` writes it,
+/// A PyPI download as poetry2nix's `fetchFromPypi` writes it,
 /// with a synthetic hash.
-fn pypi(hash: FixedHash) -> (Value, String) {
+fn pypi(script: &str, hash: FixedHash) -> (Value, String) {
     let (mut doc, _) = unstructured(&[], hash);
     let node = doc["derivations"][HELLO_DRV].as_object_mut().unwrap();
     node["name"] = json!(PYPI_FILE);
-    node["args"] = json!(["-e", PYPI_SCRIPT]);
-    node["inputs"]["srcs"] = json!([&PYPI_SCRIPT[11..]]);
+    node["args"] = json!(["-e", script]);
+    node["inputs"]["srcs"] = json!([&script[11..]]);
     node["env"] = json!({
         "builder": node["builder"].clone(),
         "curlOpts": "",
@@ -1125,40 +1128,42 @@ fn pypi(hash: FixedHash) -> (Value, String) {
 fn poetry2nix_pypi_downloads_use_only_the_predicted_url() {
     let data = b"synthetic sdist";
     let hash = FixedHash::Flat(sha256(data));
-    let (doc, path) = pypi(hash);
-    let s = scratch();
-    let server = Server::new(&[(PYPI_URL, data)]);
-    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
-        .unwrap()
-        .execute_trusted_with_fetcher(
-            &mut BuildCache::default(),
-            &mut Fetcher::new(|url: &str| server.get(url)),
-        )
-        .unwrap()
-        .remove("out")
-        .unwrap();
-    assert_eq!(server.requests(), [PYPI_URL]);
-    assert_eq!(output.object.store_path, path);
-    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+    for &script in PYPI_SCRIPTS {
+        let (doc, path) = pypi(script, hash);
+        let s = scratch();
+        let server = Server::new(&[(PYPI_URL, data)]);
+        let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+            .unwrap()
+            .remove("out")
+            .unwrap();
+        assert_eq!(server.requests(), [PYPI_URL], "{script}");
+        assert_eq!(output.object.store_path, path, "{script}");
+        assert_eq!(fs::read(&output.object.path).unwrap(), data, "{script}");
 
-    // Other bytes fail closed. PyPI's JSON API is never asked instead.
-    let s = scratch();
-    let server = Server::new(&[(PYPI_URL, b"tampered")]);
-    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
-        .unwrap()
-        .execute_trusted_with_fetcher(
-            &mut BuildCache::default(),
-            &mut Fetcher::new(|url: &str| server.get(url)),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("mismatch")),
-        "{error}"
-    );
-    assert_eq!(server.requests(), [PYPI_URL]);
-    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+        // Other bytes fail closed. PyPI's JSON API is never asked instead.
+        let s = scratch();
+        let server = Server::new(&[(PYPI_URL, b"tampered")]);
+        let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("mismatch")),
+            "{script}: {error}"
+        );
+        assert_eq!(server.requests(), [PYPI_URL], "{script}");
+        assert_eq!(s.builds.read_dir().unwrap().count(), 0, "{script}");
+    }
 
-    // Only the reviewed script, run directly, and only a plain flat
+    // Only the reviewed scripts, run directly, and only a plain flat
     // download without curl options.
     let never = |_: &str| -> io::Result<&'static [u8]> { panic!("no request expected") };
     let edits: [fn(&mut Value); 7] = [
@@ -1168,7 +1173,7 @@ fn poetry2nix_pypi_downloads_use_only_the_predicted_url() {
             node["inputs"]["srcs"][0] =
                 json!("00000000000000000000000000000000-fetch-from-pypi.sh");
         },
-        |node| node["args"] = json!(["-e", STDENV_WRAPPER, PYPI_SCRIPT]),
+        |node| node["args"] = json!(["-e", STDENV_WRAPPER, PYPI_SCRIPTS[0]]),
         |node| node["env"]["curlOpts"] = json!("--insecure"),
         |node| node["env"]["predictedURL"] = json!(PYPI_URL.replace("https", "http")),
         |node| node["env"]["predictedURL"] = json!(format!("{PYPI_URL} https://a.invalid/x")),
@@ -1178,12 +1183,12 @@ fn poetry2nix_pypi_downloads_use_only_the_predicted_url() {
     let mut cases: Vec<Value> = edits
         .iter()
         .map(|edit| {
-            let mut doc = pypi(hash).0;
+            let mut doc = pypi(PYPI_SCRIPTS[0], hash).0;
             edit(&mut doc["derivations"][HELLO_DRV]);
             doc
         })
         .collect();
-    cases.push(pypi(FixedHash::Nar(sha256(data))).0);
+    cases.push(pypi(PYPI_SCRIPTS[0], FixedHash::Nar(sha256(data))).0);
     for doc in cases {
         let s = scratch();
         let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
