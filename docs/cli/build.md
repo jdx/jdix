@@ -2,6 +2,7 @@
 # `jdix build`
 
 - **Usage:** `jdix build [FLAGS] [REFS]…`
+- **Effect:** modifies state
 
 Build outputs and print their paths
 
@@ -13,4 +14,7 @@ Build outputs and print their paths
 - **`--json`** — Print JSON
 - **`--dry-run`** — Show what would be built
 - **`-k --keep-going`** — Continue after a failed build
+- **`-L --print-build-logs`** — Stream builder logs to stderr
+- **`--no-build`** — Substitute from binary caches only; fail rather than building locally
+- **`--override-input <INPUT> <REF>`** — Override a flake input for this command
 - **`-h --help`** — Print help

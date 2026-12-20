@@ -2,6 +2,7 @@
 # `jdix prefetch`
 
 - **Usage:** `jdix prefetch [--json] <FLAKE>`
+- **Effect:** modifies state
 
 Fetch a source and print its locked reference and hash
 

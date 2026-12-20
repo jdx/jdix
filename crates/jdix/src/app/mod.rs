@@ -14,15 +14,21 @@ mod eval;
 mod flake;
 mod gc;
 mod hold;
+mod mcp;
 mod native;
 mod nix_config;
 mod path_info;
 mod profile;
+mod schema;
+mod self_update;
 mod settings;
 mod settings_cli;
 mod shell;
+mod shim;
+mod sponsors;
 mod system;
 mod trust;
+mod update_check;
 #[cfg(test)]
 #[path = "../../tests/support/watchdog.rs"]
 mod watchdog;
@@ -139,7 +145,9 @@ pub struct Context {
 
 impl Context {
     pub fn warn(&self, message: &str) {
-        warn(message);
+        if self.globals.verbosity >= 0 {
+            warn(message);
+        }
     }
 
     /// Where jdix-flake's warnings and progress go.
@@ -157,6 +165,7 @@ impl Context {
             ));
         }
         let mut session = self.session_for_lock()?;
+        session.no_build = self.globals.no_build;
         if self.globals.impure {
             session.environment = Some(eval::environment(std::env::vars_os()));
         }
@@ -223,11 +232,15 @@ pub struct Report {
 
 impl jdix_flake::Reporter for Report {
     fn warn(&self, message: &str) {
-        warn(message);
+        if self.verbosity >= 0 {
+            warn(message);
+        }
     }
 
     fn progress(&self, message: &str) {
-        jdix_ui::progress::eprintln(message);
+        if self.verbosity >= 0 {
+            jdix_ui::progress::eprintln(message);
+        }
     }
 
     fn debug(&self, message: &str) {
@@ -265,6 +278,7 @@ pub fn main() -> ExitCode {
         Some(shim) => (Program::Nix, run(Program::Nix, &shim)),
         None if argv.len() == 2 && matches!(argv[1].to_str(), Some("--version" | "-V")) => {
             println!("{}", version_line(Program::Jdix));
+            update_check::check_and_notify(None, false, false);
             (Program::Jdix, Ok(()))
         }
         None => (Program::Jdix, native::run(&argv[1..])),
@@ -293,7 +307,8 @@ fn shim_argv(argv: &[OsString]) -> Option<Vec<OsString>> {
         let word = words.next()?;
         match word.to_str()? {
             "nix" => break,
-            "--offline" | "--no-warn-dirty" | "--verbose" => shim.push(word.clone()),
+            "--offline" | "--no-warn-dirty" | "--verbose" | "--quiet" => shim.push(word.clone()),
+            "-q" => shim.push("--quiet".into()),
             "--system" => {
                 shim.push(word.clone());
                 shim.push(words.next()?.clone());

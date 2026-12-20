@@ -46,6 +46,18 @@
             "global": false
           },
           {
+            "name": "no-hook",
+            "usage": "--no-hook",
+            "help": "Do not run the dev shell's shellHook",
+            "help_first_line": "Do not run the dev shell's shellHook",
+            "short": [],
+            "long": [
+              "no-hook"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "deny-net",
             "usage": "--deny-net",
             "help": "Block all network access",
@@ -153,6 +165,58 @@
             "global": false
           },
           {
+            "name": "print-build-logs",
+            "usage": "-L --print-build-logs",
+            "help": "Stream builder logs to stderr",
+            "help_first_line": "Stream builder logs to stderr",
+            "short": [
+              "L"
+            ],
+            "long": [
+              "print-build-logs"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "no-build",
+            "usage": "--no-build",
+            "help": "Substitute from binary caches only; fail rather than building locally",
+            "help_first_line": "Substitute from binary caches only; fail rather than building locally",
+            "short": [],
+            "long": [
+              "no-build"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "override-input",
+            "usage": "--override-input <INPUT> <REF>",
+            "help": "Override a flake input for this command",
+            "help_first_line": "Override a flake input for this command",
+            "short": [],
+            "long": [
+              "override-input"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "INPUT",
+              "value_names": [
+                "INPUT",
+                "REF"
+              ],
+              "usage": "<INPUT> <REF>",
+              "required": true,
+              "double_dash": "Optional",
+              "var": true,
+              "var_min": 2,
+              "var_max": 2,
+              "hide": false
+            }
+          },
+          {
             "name": "deny-net",
             "usage": "--deny-net",
             "help": "Block all network access",
@@ -246,6 +310,58 @@
           }
         ],
         "flags": [
+          {
+            "name": "print-build-logs",
+            "usage": "-L --print-build-logs",
+            "help": "Stream builder logs to stderr",
+            "help_first_line": "Stream builder logs to stderr",
+            "short": [
+              "L"
+            ],
+            "long": [
+              "print-build-logs"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "no-build",
+            "usage": "--no-build",
+            "help": "Substitute from binary caches only; fail rather than building locally",
+            "help_first_line": "Substitute from binary caches only; fail rather than building locally",
+            "short": [],
+            "long": [
+              "no-build"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "override-input",
+            "usage": "--override-input <INPUT> <REF>",
+            "help": "Override a flake input for this command",
+            "help_first_line": "Override a flake input for this command",
+            "short": [],
+            "long": [
+              "override-input"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "INPUT",
+              "value_names": [
+                "INPUT",
+                "REF"
+              ],
+              "usage": "<INPUT> <REF>",
+              "required": true,
+              "double_dash": "Optional",
+              "var": true,
+              "var_min": 2,
+              "var_max": 2,
+              "hide": false
+            }
+          },
           {
             "name": "deny-net",
             "usage": "--deny-net",
@@ -406,6 +522,7 @@
           }
         ],
         "mounts": [],
+        "effect": "read",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
@@ -495,6 +612,58 @@
             "global": false
           },
           {
+            "name": "print-build-logs",
+            "usage": "-L --print-build-logs",
+            "help": "Stream builder logs to stderr",
+            "help_first_line": "Stream builder logs to stderr",
+            "short": [
+              "L"
+            ],
+            "long": [
+              "print-build-logs"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "no-build",
+            "usage": "--no-build",
+            "help": "Substitute from binary caches only; fail rather than building locally",
+            "help_first_line": "Substitute from binary caches only; fail rather than building locally",
+            "short": [],
+            "long": [
+              "no-build"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "override-input",
+            "usage": "--override-input <INPUT> <REF>",
+            "help": "Override a flake input for this command",
+            "help_first_line": "Override a flake input for this command",
+            "short": [],
+            "long": [
+              "override-input"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "INPUT",
+              "value_names": [
+                "INPUT",
+                "REF"
+              ],
+              "usage": "<INPUT> <REF>",
+              "required": true,
+              "double_dash": "Optional",
+              "var": true,
+              "var_min": 2,
+              "var_max": 2,
+              "hide": false
+            }
+          },
+          {
             "name": "help",
             "usage": "-h --help",
             "help": "Print help",
@@ -512,6 +681,7 @@
           }
         ],
         "mounts": [],
+        "effect": "write",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
@@ -653,6 +823,7 @@
           }
         ],
         "mounts": [],
+        "effect": "read",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
@@ -711,6 +882,7 @@
           }
         ],
         "mounts": [],
+        "effect": "read",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
@@ -781,6 +953,7 @@
           }
         ],
         "mounts": [],
+        "effect": "read",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
@@ -795,7 +968,7 @@
         "full_cmd": [
           "lock"
         ],
-        "usage": "lock [FLAKE]",
+        "usage": "lock [--override-input <INPUT> <REF>] [FLAKE]",
         "subcommands": {},
         "args": [
           {
@@ -809,6 +982,32 @@
           }
         ],
         "flags": [
+          {
+            "name": "override-input",
+            "usage": "--override-input <INPUT> <REF>",
+            "help": "Override a flake input when writing flake.lock",
+            "help_first_line": "Override a flake input when writing flake.lock",
+            "short": [],
+            "long": [
+              "override-input"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "INPUT",
+              "value_names": [
+                "INPUT",
+                "REF"
+              ],
+              "usage": "<INPUT> <REF>",
+              "required": true,
+              "double_dash": "Optional",
+              "var": true,
+              "var_min": 2,
+              "var_max": 2,
+              "hide": false
+            }
+          },
           {
             "name": "help",
             "usage": "-h --help",
@@ -827,6 +1026,7 @@
           }
         ],
         "mounts": [],
+        "effect": "write",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
@@ -841,7 +1041,7 @@
         "full_cmd": [
           "update"
         ],
-        "usage": "update [--flake <FLAKE>] [INPUTS]…",
+        "usage": "update [--flake <FLAKE>] [--override-input <INPUT> <REF>] [INPUTS]…",
         "subcommands": {},
         "args": [
           {
@@ -876,6 +1076,32 @@
             }
           },
           {
+            "name": "override-input",
+            "usage": "--override-input <INPUT> <REF>",
+            "help": "Override a flake input when updating flake.lock",
+            "help_first_line": "Override a flake input when updating flake.lock",
+            "short": [],
+            "long": [
+              "override-input"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "INPUT",
+              "value_names": [
+                "INPUT",
+                "REF"
+              ],
+              "usage": "<INPUT> <REF>",
+              "required": true,
+              "double_dash": "Optional",
+              "var": true,
+              "var_min": 2,
+              "var_max": 2,
+              "hide": false
+            }
+          },
+          {
             "name": "help",
             "usage": "-h --help",
             "help": "Print help",
@@ -893,6 +1119,7 @@
           }
         ],
         "mounts": [],
+        "effect": "write",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
@@ -951,6 +1178,7 @@
           }
         ],
         "mounts": [],
+        "effect": "write",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
@@ -972,10 +1200,22 @@
               "store",
               "setup"
             ],
-            "usage": "store setup [--yes]",
+            "usage": "store setup [--dry-run] [--yes]",
             "subcommands": {},
             "args": [],
             "flags": [
+              {
+                "name": "dry-run",
+                "usage": "--dry-run",
+                "help": "Print the plan without running it",
+                "help_first_line": "Print the plan without running it",
+                "short": [],
+                "long": [
+                  "dry-run"
+                ],
+                "hide": false,
+                "global": false
+              },
               {
                 "name": "yes",
                 "usage": "--yes",
@@ -986,7 +1226,8 @@
                   "yes"
                 ],
                 "hide": false,
-                "global": false
+                "global": false,
+                "effect": "destructive"
               },
               {
                 "name": "help",
@@ -1006,6 +1247,7 @@
               }
             ],
             "mounts": [],
+            "effect": "write",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
@@ -1043,6 +1285,7 @@
               }
             ],
             "mounts": [],
+            "effect": "read",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
@@ -1058,10 +1301,22 @@
               "store",
               "teardown"
             ],
-            "usage": "store teardown [--yes]",
+            "usage": "store teardown [--dry-run] [--yes]",
             "subcommands": {},
             "args": [],
             "flags": [
+              {
+                "name": "dry-run",
+                "usage": "--dry-run",
+                "help": "Print the plan without running it",
+                "help_first_line": "Print the plan without running it",
+                "short": [],
+                "long": [
+                  "dry-run"
+                ],
+                "hide": false,
+                "global": false
+              },
               {
                 "name": "yes",
                 "usage": "--yes",
@@ -1072,7 +1327,8 @@
                   "yes"
                 ],
                 "hide": false,
-                "global": false
+                "global": false,
+                "effect": "destructive"
               },
               {
                 "name": "help",
@@ -1092,6 +1348,7 @@
               }
             ],
             "mounts": [],
+            "effect": "destructive",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
@@ -1160,6 +1417,7 @@
               }
             ],
             "mounts": [],
+            "effect": "write",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
@@ -1234,11 +1492,60 @@
               }
             ],
             "mounts": [],
+            "effect": "read",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
             "help": "Show verified metadata of realised objects",
             "name": "info",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "forget-receipt": {
+            "full_cmd": [
+              "store",
+              "forget-receipt"
+            ],
+            "usage": "store forget-receipt <SELECTION>",
+            "subcommands": {},
+            "args": [
+              {
+                "name": "SELECTION",
+                "usage": "<SELECTION>",
+                "help": "Receipt selection (store path, `devshell:<drv>`, or `output:<path>`)",
+                "help_first_line": "Receipt selection (store path, `devshell:<drv>`, or `output:<path>`)",
+                "required": true,
+                "double_dash": "Optional",
+                "hide": false
+              }
+            ],
+            "flags": [
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "effect": "write",
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Discard a recorded signed receipt so the next run re-verifies afresh",
+            "name": "forget-receipt",
             "aliases": [],
             "hidden_aliases": [],
             "examples": [],
@@ -1271,6 +1578,120 @@
         "args_override_self": true,
         "help": "Manage jdix's store",
         "name": "store",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "shim": {
+        "full_cmd": [
+          "shim"
+        ],
+        "usage": "shim <SUBCOMMAND>",
+        "subcommands": {
+          "install": {
+            "full_cmd": [
+              "shim",
+              "install"
+            ],
+            "usage": "shim install",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "effect": "write",
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Symlink `nix` alongside `jdix` for direnv and scripts",
+            "name": "install",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "remove": {
+            "full_cmd": [
+              "shim",
+              "remove"
+            ],
+            "usage": "shim remove",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "effect": "destructive",
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Remove the `nix` symlink alongside `jdix`",
+            "name": "remove",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          }
+        },
+        "args": [],
+        "flags": [
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "subcommand_required": true,
+        "args_override_self": true,
+        "help": "Manage the optional `nix` symlink next to `jdix`",
+        "name": "shim",
         "aliases": [],
         "hidden_aliases": [],
         "examples": [],
@@ -1366,7 +1787,8 @@
               "untrust"
             ],
             "hide": false,
-            "global": false
+            "global": false,
+            "effect": "destructive"
           },
           {
             "name": "help",
@@ -1386,6 +1808,7 @@
           }
         ],
         "mounts": [],
+        "effect": "write",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
@@ -1441,6 +1864,7 @@
               }
             ],
             "mounts": [],
+            "effect": "read",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
@@ -1502,6 +1926,7 @@
               }
             ],
             "mounts": [],
+            "effect": "read",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
@@ -1594,6 +2019,7 @@
               }
             ],
             "mounts": [],
+            "effect": "write",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
@@ -1677,6 +2103,7 @@
               }
             ],
             "mounts": [],
+            "effect": "destructive",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
@@ -1724,6 +2151,7 @@
               }
             ],
             "mounts": [],
+            "effect": "read",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
@@ -1775,6 +2203,7 @@
               }
             ],
             "mounts": [],
+            "effect": "read",
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
@@ -1818,6 +2247,7 @@
           }
         ],
         "mounts": [],
+        "effect": "read",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
@@ -1831,11 +2261,11 @@
         "examples": [],
         "headings": []
       },
-      "doctor": {
+      "schema": {
         "full_cmd": [
-          "doctor"
+          "schema"
         ],
-        "usage": "doctor",
+        "usage": "schema",
         "subcommands": {},
         "args": [],
         "flags": [
@@ -1857,11 +2287,276 @@
           }
         ],
         "mounts": [],
+        "effect": "read",
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Emit JSON Schema for jdix.toml and config.toml",
+        "name": "schema",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "doctor": {
+        "full_cmd": [
+          "doctor"
+        ],
+        "usage": "doctor [--json]",
+        "subcommands": {},
+        "args": [],
+        "flags": [
+          {
+            "name": "json",
+            "usage": "--json",
+            "help": "Print JSON",
+            "help_first_line": "Print JSON",
+            "short": [],
+            "long": [
+              "json"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "effect": "read",
         "unknown_flags": null,
         "hide": false,
         "args_override_self": true,
         "help": "Check the sandbox, store, caches and the nix symlink",
         "name": "doctor",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "sponsors": {
+        "full_cmd": [
+          "sponsors"
+        ],
+        "usage": "sponsors",
+        "subcommands": {},
+        "args": [],
+        "flags": [
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "effect": "read",
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Show sponsors supporting jdix and jdx.dev",
+        "name": "sponsors",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "self-update": {
+        "full_cmd": [
+          "self-update"
+        ],
+        "usage": "self-update [FLAGS]",
+        "subcommands": {},
+        "args": [],
+        "flags": [
+          {
+            "name": "version",
+            "usage": "--version <VERSION>",
+            "help": "Install a specific version (e.g. 0.1.0 or v0.1.0)",
+            "help_first_line": "Install a specific version (e.g. 0.1.0 or v0.1.0)",
+            "short": [],
+            "long": [
+              "version"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "VERSION",
+              "usage": "<VERSION>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "check",
+            "usage": "--check",
+            "help": "Check for an available update without installing",
+            "help_first_line": "Check for an available update without installing",
+            "short": [],
+            "long": [
+              "check"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "yes",
+            "usage": "-y --yes",
+            "help": "Skip the confirmation prompt",
+            "help_first_line": "Skip the confirmation prompt",
+            "short": [
+              "y"
+            ],
+            "long": [
+              "yes"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "effect": "write",
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Download and install the latest jdix release",
+        "name": "self-update",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "mcp": {
+        "full_cmd": [
+          "mcp"
+        ],
+        "usage": "mcp",
+        "subcommands": {},
+        "args": [],
+        "flags": [
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "effect": "read",
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Run a read-only MCP server over standard input/output",
+        "name": "mcp",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "completion": {
+        "full_cmd": [
+          "completion"
+        ],
+        "usage": "completion <SHELL>",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "SHELL",
+            "usage": "<SHELL>",
+            "help": "Shell to generate completions for",
+            "help_first_line": "Shell to generate completions for",
+            "required": true,
+            "double_dash": "Optional",
+            "hide": false,
+            "choices": {
+              "choices": [
+                "bash",
+                "elvish",
+                "zsh",
+                "fish",
+                "nu",
+                "nushell",
+                "powershell",
+                "pwsh"
+              ]
+            }
+          }
+        ],
+        "flags": [
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "effect": "read",
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Generate a self-contained shell completion script",
+        "name": "completion",
         "aliases": [],
         "hidden_aliases": [],
         "examples": [],
@@ -1940,6 +2635,7 @@
           }
         ],
         "mounts": [],
+        "effect": "read",
         "unknown_flags": null,
         "hide": true,
         "args_override_self": true,
@@ -1999,6 +2695,20 @@
         "hide": false,
         "global": true,
         "count": true
+      },
+      {
+        "name": "quiet",
+        "usage": "-q --quiet",
+        "help": "Suppress warnings and progress output on stderr",
+        "help_first_line": "Suppress warnings and progress output on stderr",
+        "short": [
+          "q"
+        ],
+        "long": [
+          "quiet"
+        ],
+        "hide": false,
+        "global": true
       },
       {
         "name": "no-warn-dirty",

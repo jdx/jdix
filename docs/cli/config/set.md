@@ -2,6 +2,7 @@
 # `jdix config set`
 
 - **Usage:** `jdix config set [FLAGS] <KEY> <VALUE>`
+- **Effect:** modifies state
 
 Set a setting in a TOML configuration file
 

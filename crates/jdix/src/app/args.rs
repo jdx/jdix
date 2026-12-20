@@ -14,6 +14,7 @@ pub struct Globals {
     pub accept_flake_config: Option<bool>,
     pub verbosity: i32,
     pub print_build_logs: bool,
+    pub no_build: bool,
     pub offline: bool,
     pub impure: bool,
     pub system: Option<String>,

@@ -2,6 +2,7 @@
 # `jdix ls`
 
 - **Usage:** `jdix ls [--json] [--all-systems] [FLAKE]`
+- **Effect:** read-only
 
 List a flake's outputs
 

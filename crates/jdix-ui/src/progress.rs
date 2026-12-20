@@ -49,6 +49,13 @@ fn output_for(situation: Situation) -> ProgressOutput {
     }
 }
 
+/// Silence progress UI and library progress events (for `-q`/`--quiet`).
+pub fn disable() {
+    stop();
+    progress::set_output(ProgressOutput::Text);
+    crate::events::set_quiet(true);
+}
+
 /// Finish drawing: leave the last frame on screen and show the cursor.
 /// Call before printing an error or exiting. Nothing to do in plain
 /// output.

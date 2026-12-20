@@ -2,6 +2,7 @@
 # `jdix env`
 
 - **Usage:** `jdix env [FLAGS] [FLAKE]`
+- **Effect:** read-only
 
 Print a dev shell's environment as shell code or JSON
 

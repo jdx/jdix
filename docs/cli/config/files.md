@@ -2,6 +2,7 @@
 # `jdix config files`
 
 - **Usage:** `jdix config files [--json]`
+- **Effect:** read-only
 
 List active configuration files in load order (lowest to highest precedence)
 

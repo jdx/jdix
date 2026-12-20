@@ -1953,7 +1953,9 @@ name = "jdix"
 version = "0.0.4"
 dependencies = [
  "base64",
+ "console",
  "ed25519-dalek",
+ "flate2",
  "gix",
  "hex",
  "jdix-flake",
@@ -1968,6 +1970,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
  "toml",
  "usage-config",

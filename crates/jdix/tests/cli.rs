@@ -2230,3 +2230,139 @@ fn build_and_path_info_read_environment_only_with_impure() {
         stderr(&info)
     );
 }
+
+#[test]
+fn native_completion_schema_sponsors_and_doctor_json() {
+    let fx = Fixture::new();
+
+    // Shell completion script and dynamic __complete_word__
+    let comp = fx.jdix().args(["completion", "bash"]).output().unwrap();
+    assert_success(&comp);
+    assert!(stdout(&comp).contains("__complete_word__"));
+
+    let dyn_comp = fx
+        .jdix()
+        .args(["__complete_word__", "--shell", "bash", "--line", "jdix sch"])
+        .output()
+        .unwrap();
+    assert_success(&dyn_comp);
+    assert!(
+        stdout(&dyn_comp).contains("schema"),
+        "{}",
+        stdout(&dyn_comp)
+    );
+
+    // JSON Schema
+    let schema_out = fx.jdix().arg("schema").output().unwrap();
+    assert_success(&schema_out);
+    let schema: serde_json::Value = serde_json::from_str(&stdout(&schema_out)).unwrap();
+    assert_eq!(
+        schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert!(schema["properties"]["substituters"].is_object());
+    assert!(schema["properties"]["offline"].is_object());
+
+    // Sponsors
+    let sponsors = fx.jdix().arg("sponsors").output().unwrap();
+    assert_success(&sponsors);
+    assert!(stdout(&sponsors).contains("https://jdx.dev/sponsors.html"));
+
+    // Doctor --json
+    let doctor = fx.jdix().args(["doctor", "--json"]).output().unwrap();
+    let doc_json: serde_json::Value = serde_json::from_str(&stdout(&doctor)).unwrap();
+    assert!(doc_json["healthy"].is_boolean());
+    assert_eq!(doc_json["checks"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn native_build_no_build_substitutes_or_fails_closed() {
+    let fx = Fixture::cached();
+
+    // Cached package succeeds with --no-build.
+    let ok = fx
+        .jdix()
+        .args(["build", "--no-build", ".#hello"])
+        .output()
+        .unwrap();
+    assert_success(&ok);
+    assert!(!stdout(&ok).trim().is_empty());
+
+    // With no binary caches, an unbuilt derivation fails closed under --no-build.
+    let fx_empty = Fixture::new();
+    let fail = fx_empty
+        .jdix()
+        .args(["build", "--no-build", ".#hello"])
+        .output()
+        .unwrap();
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(
+        stderr(&fail).contains("--no-build"),
+        "stderr: {}",
+        stderr(&fail)
+    );
+}
+
+#[test]
+fn native_self_update_offline_fails_closed() {
+    let fx = Fixture::new();
+    let out = fx
+        .jdix()
+        .args(["--offline", "self-update", "--check"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("offline"), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn native_mcp_stdio_round_trip() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let fx = Fixture::new();
+    let mut child = fx
+        .jdix()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"eval","arguments":{{"expr":"1 + 2"}}}}}}"#
+        )
+        .unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert_success(&output);
+    let out = stdout(&output);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "unexpected MCP stdout:\n{out}");
+
+    let init: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "jdix");
+
+    let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+
+    let eval: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(eval["result"]["isError"], false);
+    assert_eq!(eval["result"]["content"][0]["text"], "3");
+}

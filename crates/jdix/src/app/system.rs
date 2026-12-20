@@ -17,15 +17,15 @@ pub fn status(ctx: &Context) -> Result<()> {
     }
 }
 
-pub fn setup(_ctx: &Context, yes: bool) -> Result<()> {
-    change(Action::Setup, yes)
+pub fn setup(_ctx: &Context, dry_run: bool, yes: bool) -> Result<()> {
+    change(Action::Setup, dry_run, yes)
 }
 
-pub fn teardown(_ctx: &Context, yes: bool) -> Result<()> {
-    change(Action::Teardown, yes)
+pub fn teardown(_ctx: &Context, dry_run: bool, yes: bool) -> Result<()> {
+    change(Action::Teardown, dry_run, yes)
 }
 
-fn change(action: Action, yes: bool) -> Result<()> {
+fn change(action: Action, dry_run: bool, yes: bool) -> Result<()> {
     let verb = match action {
         Action::Setup => "set up",
         Action::Teardown => "remove",
@@ -47,6 +47,10 @@ fn change(action: Action, yes: bool) -> Result<()> {
         eprintln!("     {}", step.command);
     }
     notes(&mut std::io::stderr().lock(), &plan.notes)?;
+    if dry_run {
+        println!("Dry run: nothing was changed.");
+        return Ok(());
+    }
     let command = match action {
         Action::Setup => "jdix store setup",
         Action::Teardown => "jdix store teardown",

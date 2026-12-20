@@ -31,11 +31,21 @@ pub const INTERVAL: Duration = Duration::from_secs(5);
 pub const TAIL: usize = 25;
 
 static BUILD_LOGS: AtomicBool = AtomicBool::new(false);
+static QUIET: AtomicBool = AtomicBool::new(false);
 
 /// Show every line of builder output as it arrives, as
 /// `--print-build-logs` asks.
 pub fn show_build_logs(show: bool) {
     BUILD_LOGS.store(show, Ordering::Relaxed);
+}
+
+/// Suppress progress events on stderr, as `-q`/`--quiet` asks.
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
+
+fn is_quiet() -> bool {
+    QUIET.load(Ordering::Relaxed)
 }
 
 fn build_logs() -> bool {
@@ -276,6 +286,9 @@ struct Shared<T>(Arc<T>);
 
 impl Sink for Shared<TextSink> {
     fn event(&self, event: &Event) {
+        if is_quiet() {
+            return;
+        }
         if matches!(event, Event::Start { .. }) {
             self.0.start_ticking();
         }
@@ -320,6 +333,9 @@ pub(crate) fn body(unit: Unit, total: Option<u64>) -> &'static str {
 impl Sink for Ui {
     fn event(&self, event: &Event) {
         use clx::progress::{ProgressJobBuilder, ProgressJobDoneBehavior, ProgressStatus};
+        if is_quiet() {
+            return;
+        }
         match event {
             Event::Start {
                 id,

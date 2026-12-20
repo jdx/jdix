@@ -2,6 +2,7 @@
 # `jdix config unset`
 
 - **Usage:** `jdix config unset [FLAGS] <KEY>`
+- **Effect:** destructive — may delete or irreversibly overwrite
 
 Remove a setting from a TOML configuration file
 

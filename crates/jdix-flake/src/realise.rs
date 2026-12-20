@@ -46,6 +46,9 @@ pub struct Session {
     /// Variables `builtins.getEnv` reads, as with `--impure`. `None` keeps
     /// evaluation pure: every name reads as `""`.
     pub environment: Option<BTreeMap<String, String>>,
+    /// Refuse local builds; only realised outputs and signed substitutions
+    /// may succeed.
+    pub no_build: bool,
 }
 
 impl Session {
@@ -75,6 +78,7 @@ impl Session {
             root: settings.root.clone(),
             cache: Cache::open(&settings.cache_dir)?,
             environment: None,
+            no_build: false,
             settings,
             report,
             trust,
@@ -700,6 +704,12 @@ impl Session {
             return Ok(Realised { path });
         }
         drop(runtime);
+        if self.no_build {
+            return Err(Error::msg(format!(
+                "refusing to build '{}' locally (--no-build) and no binary cache substituted it",
+                closure.drv_path
+            )));
+        }
         let report = self.build_locally(flake, inputs, resolved, name, fetches, &prefix)?;
         let path = match purpose {
             Purpose::Run(app) => app.path(&report, &prefix)?,

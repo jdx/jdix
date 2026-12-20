@@ -2,6 +2,7 @@
 # `jdix trust`
 
 - **Usage:** `jdix trust [FLAGS] [PATH]`
+- **Effect:** modifies state
 
 Show, grant or revoke trust for a project
 
@@ -13,4 +14,6 @@ Show, grant or revoke trust for a project
 - **`--allow <ALLOW>`** — Grant: project, hook[:&lt;flake>#&lt;attr>=sha256:&lt;hex>], nix-config[=sha256:&lt;hex>], env:&lt;VAR>, ...
 - **`--revoke <REVOKE>`** — Remove matching grants
 - **`--untrust`** — Remove every grant for the project
+
+  **Effect:** destructive — may delete or irreversibly overwrite
 - **`-h --help`** — Print help
