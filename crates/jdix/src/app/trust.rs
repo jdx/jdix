@@ -194,6 +194,27 @@ pub fn hook_allowed(captured: &Captured) -> Result<bool> {
 }
 
 fn hook_allowed_in(store: &TrustStore, captured: &Captured) -> Result<bool> {
+    let Some(hook) = captured.shell_hook() else {
+        return Ok(false);
+    };
+    if captured.origin.is_none() {
+        let prompter = super::prompter();
+        if prompter.can_ask() {
+            eprintln!(
+                "This dev shell has a shellHook with no local project:\n{}\n",
+                visible(hook.trim_end())
+            );
+            if prompter
+                .confirm_trust("Run this shellHook once?", false)?
+                .is_yes()
+            {
+                return Ok(true);
+            }
+        }
+        return Err(Error::msg(
+            "not running the shellHook: this dev shell has no local project to grant trust to (pass '--no-hook' to enter without running it)",
+        ));
+    }
     let Some((root, grant)) = hook_grant(captured)? else {
         return Ok(false);
     };
