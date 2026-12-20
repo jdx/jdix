@@ -1132,6 +1132,66 @@ fn stale_recovery_keeps_build_directories_it_did_not_create() {
     fs::remove_dir_all(top).unwrap();
 }
 
+/// When removing a stale build directory fails after renaming it to
+/// `.removing-*`, the name stays recorded on the store directory and the
+/// next attempt finishes removing it instead of orphaning the tree.
+#[test]
+fn stale_recovery_resumes_removing_directory_on_retry() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let json = multi(None);
+    let store = Path::new(MULTI_STORE);
+    let top = build_top();
+    let top = Path::new(&top);
+    let ours = top.file_name().unwrap().to_str().unwrap();
+
+    fs::DirBuilder::new().mode(0o700).create(top).unwrap();
+    fs::write(top.join("leftover"), "x").unwrap();
+    leave_store(Some(ours));
+    record_created(top);
+
+    *super::FAIL_REMOVE.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    let first = build_multi(&json);
+    assert!(
+        first
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("injected removal failure")),
+        "{first:?}"
+    );
+    assert!(!top.exists());
+    assert!(store.exists());
+    let left = super::Left::read(store).unwrap();
+    let removing = left.removing.expect("recorded .removing-* path");
+    assert!(removing.exists(), "{}", removing.display());
+    assert_eq!(fs::read_to_string(removing.join("leftover")).unwrap(), "x");
+
+    let second = build_multi(&json);
+    assert!(second.is_ok(), "{second:?}");
+    assert!(!removing.exists(), "{}", removing.display());
+    assert!(!top.exists());
+    assert!(!store.exists());
+}
+
+#[test]
+fn valid_removing_names_require_exact_build_prefix_and_digits() {
+    let build = "mise-pkg-build-0123456789abcdef0123456789abcdef";
+    assert!(super::is_valid_removing_name(
+        build,
+        &format!("{build}.removing-123-456789")
+    ));
+    for bad in [
+        format!("{build}.removing--456"),
+        format!("{build}.removing-123-"),
+        format!("{build}.removing-abc-456"),
+        format!("{build}.removing-123-456/x"),
+        format!("{build}-other.removing-123-456"),
+        "other.removing-123-456".to_owned(),
+        build.to_owned(),
+    ] {
+        assert!(!super::is_valid_removing_name(build, &bad), "{bad}");
+    }
+}
+
 /// When the build fails after starting its builder, here as recording its
 /// process group runs out of space once the builder runs, the builder is
 /// stopped before the directories are removed.
