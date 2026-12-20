@@ -3,11 +3,13 @@
 //! verified archive. No input is fetched and no builder runs.
 mod app;
 mod selector;
+pub(crate) use selector::components;
 
 use super::context::{Context, Dependencies, contextual};
 use super::{Eval, FieldName, Fields, Head, Id, Thunk};
 use crate::bundle::{Bundle, TreeId};
-use crate::verified::{Installable, TreePin};
+use crate::print::Printed;
+use crate::verified::{Attribute, Installable, TreePin};
 use crate::{Error, Result};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,6 +109,43 @@ pub(crate) fn evaluate<'a>(
     }
 }
 
+/// What to print from a locked flake.
+pub(crate) struct Printing<'r, 'a> {
+    pub attribute: Attribute<'r>,
+    pub apply: Option<&'a crate::parse::Expr>,
+    pub environment: Option<&'a BTreeMap<String, String>>,
+    pub output: crate::Output,
+}
+
+/// Print an attribute of a locked flake, as `nix eval` does.
+pub(crate) fn print<'a>(
+    bundle: &'a Bundle<'a>,
+    expr: &crate::parse::Expr,
+    inputs: Inputs<'_, 'a>,
+    system: &str,
+    request: Printing<'_, 'a>,
+    limits: &crate::archive::Limits,
+) -> Result<(Option<String>, Printed)> {
+    let (mut eval, _) =
+        Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
+    eval.identities.records = Some(BTreeMap::new());
+    eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
+    eval.environment = request.environment;
+    for (offset, extra) in inputs.extras.iter().enumerate() {
+        let tree = TreeId::archive(inputs.nodes.len() + offset);
+        eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
+    }
+    eval.print_locked(
+        inputs.nodes,
+        inputs.root,
+        system,
+        request.attribute,
+        request.apply,
+        request.output,
+    )
+    .map_err(|error| eval.located(error))
+}
+
 impl<'a> Eval<'a> {
     fn locked_package(
         &mut self,
@@ -115,18 +154,7 @@ impl<'a> Eval<'a> {
         system: &str,
         installable: Installable<'_>,
     ) -> Result<Evaluated> {
-        // Reserve one thunk per label before linking any edges, so an
-        // input shared through follows is a single value.
-        let mut ids = BTreeMap::new();
-        for label in nodes.keys() {
-            self.charge(128 + label.len())?;
-            ids.insert(label.as_str(), self.push(Thunk::Busy));
-        }
-        for (label, node) in nodes {
-            let thunk = self.locked_node(node, &ids)?;
-            self.heap[ids[label.as_str()]] = thunk;
-        }
-        let flake = self.force(ids[root], 0)?;
+        let flake = self.locked_root(nodes, root)?;
         let (attribute, value) = self.installable(flake, system, installable)?;
         if matches!(installable, Installable::App(_)) {
             let (drv_path, program, output) = self.app(&attribute, value)?;
@@ -139,6 +167,53 @@ impl<'a> Eval<'a> {
             _ => self.package_output(&value)?,
         };
         self.closure(attribute, drv_path, output, None)
+    }
+
+    // The root flake, with every lock node bound to its archive.
+    fn locked_root(
+        &mut self,
+        nodes: &BTreeMap<String, LockedNode<'_>>,
+        root: &str,
+    ) -> Result<Head<'a>> {
+        // Reserve one thunk per label before linking any edges, so an
+        // input shared through follows is a single value.
+        let mut ids = BTreeMap::new();
+        for label in nodes.keys() {
+            self.charge(128 + label.len())?;
+            ids.insert(label.as_str(), self.push(Thunk::Busy));
+        }
+        for (label, node) in nodes {
+            let thunk = self.locked_node(node, &ids)?;
+            self.heap[ids[label.as_str()]] = thunk;
+        }
+        self.force(ids[root], 0)
+    }
+
+    // Select as `nix eval` does, then print the value or the result of
+    // applying a function to it. Only the demanded fields are forced.
+    fn print_locked(
+        &mut self,
+        nodes: &BTreeMap<String, LockedNode<'_>>,
+        root: &str,
+        system: &str,
+        attribute: Attribute<'_>,
+        apply: Option<&'a crate::parse::Expr>,
+        output: crate::Output,
+    ) -> Result<(Option<String>, Printed)> {
+        let flake = self.locked_root(nodes, root)?;
+        // Search the actual outputs, excluding the call-flake metadata.
+        let outputs = self.select(flake, "outputs", 0)?;
+        let (attribute, value) = match attribute {
+            Attribute::Outputs => (None, outputs),
+            Attribute::Fragment(fragment) => {
+                let candidates = selector::candidates(system, Installable::Package(fragment))?;
+                let (path, value) = self
+                    .search(outputs, &candidates)?
+                    .ok_or(Error::MissingAttribute(candidates))?;
+                (Some(path), value)
+            }
+        };
+        Ok((attribute, self.print_value(value, apply, output)?))
     }
 
     /// The package's `outputName`, the output `nix build` selects when

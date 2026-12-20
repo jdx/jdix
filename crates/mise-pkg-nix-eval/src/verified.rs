@@ -9,10 +9,12 @@
 //! across at most 64 MiB of NAR data, 100,000 entries and 8 MiB of indexed
 //! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
+mod attribute;
 mod fetch_tree;
 mod fetcher;
 mod import;
 mod plan;
+pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
 pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
@@ -486,6 +488,43 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
     installable: Installable<'_>,
     options: SourceOptions<'_>,
 ) -> Result<EvaluationStep> {
+    let job = Job::Closure {
+        installable,
+        plan_imports: PLAN_IMPORTS,
+    };
+    match run_locked(lock, root, root_dir, inputs, system, job, options)? {
+        (Outcome::Closure(found, imported_outputs), ignored_nix_config) => Ok(
+            EvaluationStep::from_selection(found, ignored_nix_config, imported_outputs),
+        ),
+        (Outcome::Printed(..), _) => unreachable!("a closure job prints nothing"),
+    }
+}
+
+// Evaluation work on a checked lock graph.
+enum Job<'r> {
+    Closure {
+        installable: Installable<'r>,
+        plan_imports: bool,
+    },
+    Print(AttributeRequest<'r>),
+}
+
+enum Outcome {
+    Closure(closure::Selection, BTreeSet<String>),
+    Printed(Option<String>, crate::Printed),
+}
+
+// Check the lock against the root and inputs, then run one job on a
+// scoped worker. Also returns the ignored nixConfig setting names.
+fn run_locked(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    job: Job<'_>,
+    options: SourceOptions<'_>,
+) -> Result<(Outcome, Vec<&'static str>)> {
     let (resolved, _) = root
         .resolve(root_dir)
         .map_err(|_| Error::InvalidSourcePath)?;
@@ -561,7 +600,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
         sources.push(archive);
     }
     let limits = options.profile.limits();
-    let (found, ignored_nix_config, imported_outputs) = on_worker(&limits, || {
+    on_worker(&limits, || {
         let (mut bundle, expr) = Bundle::from_archives_with_extras(
             "null",
             &sources,
@@ -603,19 +642,42 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
                 },
             );
         }
+        let closure_inputs = closure::Inputs {
+            nodes: &nodes,
+            root: &graph.root,
+            extras: options.fetch_trees,
+            fetcher: options.fetcher,
+        };
+        let (installable, plan_imports) = match job {
+            Job::Closure {
+                installable,
+                plan_imports,
+            } => (installable, plan_imports),
+            Job::Print(request) => {
+                // Nix parses an --apply function as its own «string».
+                let apply = request
+                    .apply
+                    .map(|text| bundle.parse_expression(text, "«string»"))
+                    .transpose()?;
+                let printing = closure::Printing {
+                    attribute: request.attribute,
+                    apply: apply.as_ref(),
+                    environment: request.environment,
+                    output: request.output,
+                };
+                let (attribute, value) =
+                    closure::print(&bundle, &expr, closure_inputs, system, printing, &limits)?;
+                return Ok((Outcome::Printed(attribute, value), ignored));
+            }
+        };
         let result = closure::evaluate(
             &bundle,
             &expr,
-            closure::Inputs {
-                nodes: &nodes,
-                root: &graph.root,
-                extras: options.fetch_trees,
-                fetcher: options.fetcher,
-            },
+            closure_inputs,
             system,
             installable,
             &limits,
-            PLAN_IMPORTS,
+            plan_imports,
         )?;
         let graph = match &result {
             closure::Selection::Ready(found) => found,
@@ -637,13 +699,8 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
                     .map_err(|_| Error::Unsupported("generated source with unconfined links"))?;
             }
         }
-        Ok((result, ignored, imported_outputs))
-    })?;
-    Ok(EvaluationStep::from_selection(
-        found,
-        ignored_nix_config,
-        imported_outputs,
-    ))
+        Ok((Outcome::Closure(result, imported_outputs), ignored))
+    })
 }
 
 // Revision metadata for a locked input.

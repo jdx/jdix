@@ -4,13 +4,12 @@
 mod snapshot;
 
 use self::snapshot::Snapshot;
-use super::DevShellPlan;
-use crate::derivation::store::{
-    bound_name, private_dir, references, relocation_trees, remove_tree, store_name,
-};
-use crate::derivation::{STORE, physical, rewrite};
+use super::environment::{self, DevEnvironment, DevShellOutput};
+use super::reuse::environment_value;
+use super::{DevShellPlan, SETUP};
+use crate::derivation::store::{private_dir, relocation_trees, remove_tree, store_name};
+use crate::derivation::{physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
-use mise_pkg_relocate::RelocatedObject;
 use mise_pkg_store::source::LargeSource;
 use mise_pkg_store::system;
 use std::collections::BTreeMap;
@@ -39,7 +38,7 @@ impl DevShellPlan {
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
     ) -> Result<Output, BuildError> {
-        self.invoke_relocated(scratch, argv, None, None)
+        Ok(self.invoke_relocated(scratch, Some(argv), None, None)?.0)
     }
 
     /// Run stdenv setup once over the reused inputs in `inputs`, as
@@ -53,8 +52,9 @@ impl DevShellPlan {
         inputs: &Path,
         scratch: &Path,
     ) -> Result<super::DevShellEnv, BuildError> {
-        let output = self.launch_relocated(
-            super::capture::CAPTURE,
+        let (output, _) = self.launch_relocated(
+            ("", super::capture::CAPTURE),
+            false,
             scratch,
             &[] as &[&OsStr],
             None,
@@ -84,7 +84,10 @@ impl DevShellPlan {
         snapshot: &LargeSource<'_>,
         cwd: &Path,
     ) -> Result<Output, BuildError> {
-        self.invoke_relocated(scratch, argv, Some(Snapshot::new(snapshot, cwd)?), None)
+        let snapshot = Some(Snapshot::new(snapshot, cwd)?);
+        Ok(self
+            .invoke_relocated(scratch, Some(argv), snapshot, None)?
+            .0)
     }
 
     /// Like [Self::run_relocated_trusted], keeping the relocated inputs in
@@ -97,7 +100,11 @@ impl DevShellPlan {
     /// parent (see [mise_pkg_relocate::Check]), shows the directory unchanged
     /// since its relocation or last full check. Without one, as when that
     /// file is missing or the parent is not private, every byte is read.
-    /// Remove that file with the directory. Only the
+    /// Remove that file with the directory. An empty `inputs` that no later
+    /// run could verify, such as one carrying a provenance label, is refused
+    /// as `Unsupported` before anything is written, and one whose relocated
+    /// files the host labels is refused the same way and emptied again,
+    /// before setup runs. Only the
     /// command's build directory is created under `scratch` and removed.
     ///
     /// Supply a canonical, private (0700), user-owned directory dedicated
@@ -117,7 +124,9 @@ impl DevShellPlan {
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
     ) -> Result<Output, BuildError> {
-        self.invoke_relocated(scratch, argv, None, Some(inputs))
+        Ok(self
+            .invoke_relocated(scratch, Some(argv), None, Some(inputs))?
+            .0)
     }
 
     /// Like [Self::run_reused_trusted], with a disposable writable copy of
@@ -131,7 +140,40 @@ impl DevShellPlan {
         cwd: &Path,
     ) -> Result<Output, BuildError> {
         let snapshot = Some(Snapshot::new(snapshot, cwd)?);
-        self.invoke_relocated(scratch, argv, snapshot, Some(inputs))
+        Ok(self
+            .invoke_relocated(scratch, Some(argv), snapshot, Some(inputs))?
+            .0)
+    }
+
+    /// Like [Self::run_reused_trusted], recording the environment setup
+    /// left instead of running a command, as `environment_trusted` does on
+    /// Linux. Setup's stderr is inherited. Values
+    /// already name the relocated objects in `inputs`, ready for a host
+    /// shell for as long as `inputs` stays in place and unchanged: do not
+    /// apply [DevEnvironment::relocate]. The shell's output is a path in the
+    /// removed build directory, as [DevEnvironment::outputs] reports, and so
+    /// are `HOME`, `TMPDIR` and the like. Setup sees the hook, with the
+    /// same paths, as `shellHook`, which is recorded as setup left it. The
+    /// hook never runs.
+    pub fn environment_reused_trusted(
+        &self,
+        inputs: &Path,
+        scratch: &Path,
+    ) -> Result<DevEnvironment, BuildError> {
+        let none: Option<&[&str]> = None;
+        let (output, relocated) = self.invoke_relocated(scratch, none, None, Some(inputs))?;
+        if !output.status.success() {
+            return Err(BuildError::Failed(output.status));
+        }
+        let mut environment = environment::parse(&output.stdout)?;
+        environment.outputs.insert(
+            "out".into(),
+            DevShellOutput {
+                store_path: format!("{}{}", crate::derivation::STORE, self.plan.outputs["out"]),
+                path: relocated.out,
+            },
+        );
+        Ok(environment)
     }
 
     /// Like [Self::run_relocated_trusted] for inputs in the user's system
@@ -144,7 +186,7 @@ impl DevShellPlan {
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
     ) -> Result<Output, BuildError> {
-        self.invoke(scratch, argv, None, Inputs::System)
+        Ok(self.invoke(scratch, Some(argv), None, Inputs::System)?.0)
     }
 
     /// Like [Self::run_in_system_store_trusted], with a disposable writable
@@ -158,16 +200,18 @@ impl DevShellPlan {
         cwd: &Path,
     ) -> Result<Output, BuildError> {
         let snapshot = Some(Snapshot::new(snapshot, cwd)?);
-        self.invoke(scratch, argv, snapshot, Inputs::System)
+        Ok(self
+            .invoke(scratch, Some(argv), snapshot, Inputs::System)?
+            .0)
     }
 
     fn invoke_relocated(
         &self,
         scratch: &Path,
-        argv: &[impl AsRef<OsStr>],
+        argv: Option<&[impl AsRef<OsStr>]>,
         snapshot: Option<Snapshot<'_>>,
         reuse: Option<&Path>,
-    ) -> Result<Output, BuildError> {
+    ) -> Result<(Output, Relocated), BuildError> {
         let inputs = match reuse {
             Some(inputs) => Inputs::Reused(inputs),
             None => Inputs::Scratch,
@@ -175,58 +219,49 @@ impl DevShellPlan {
         self.invoke(scratch, argv, snapshot, inputs)
     }
 
-    // Relocate the inputs durably into an empty directory, or verify an
-    // earlier relocation there.
-    fn reused_inputs(&self, inputs: &Path) -> Result<Vec<RelocatedObject>, BuildError> {
-        let trees = relocation_trees(self.plan.closure.values());
-        if inputs.read_dir()?.next().is_some() {
-            let manifest = fingerprint(inputs);
-            let check = manifest.as_deref().map_or(
-                mise_pkg_relocate::Check::Full,
-                mise_pkg_relocate::Check::Fingerprint,
-            );
-            let report = mise_pkg_relocate::verify_relocated_trees_with(&trees, inputs, check)?;
-            return Ok(report.objects);
-        }
-        // Tidiness only: a fingerprint of an earlier relocation can never
-        // vouch for this one, whose entries all have new inodes or change
-        // times. So a manifest that cannot be removed, as in a parent
-        // another user can write to, does not stop the relocation.
-        forget_fingerprint(inputs);
-        match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
-            Ok(report) => {
-                record_fingerprint(inputs, &report);
-                Ok(report.objects)
-            }
-            Err(err) => Err(rolled_back(inputs, err)),
-        }
-    }
-
+    /// Run `argv` after setup, or capture the environment without one.
     fn invoke(
         &self,
         scratch: &Path,
-        argv: &[impl AsRef<OsStr>],
+        argv: Option<&[impl AsRef<OsStr>]>,
         snapshot: Option<Snapshot<'_>>,
         source: Inputs<'_>,
-    ) -> Result<Output, BuildError> {
-        if argv.first().is_none_or(|arg| {
-            let program = arg.as_ref().as_encoded_bytes();
-            program.is_empty() || program.starts_with(b"-") || program.contains(&b'/')
+    ) -> Result<(Output, Relocated), BuildError> {
+        if argv.is_some_and(|argv| {
+            argv.first().is_none_or(|arg| {
+                let program = arg.as_ref().as_encoded_bytes();
+                program.is_empty() || program.starts_with(b"-") || program.contains(&b'/')
+            })
         }) {
             return Err(Invalid("expected a development command name".into()));
         }
-        self.launch_relocated(super::EXEC, scratch, argv, snapshot, source)
+        match argv {
+            Some(argv) => {
+                self.launch_relocated(("", super::EXEC), false, scratch, argv, snapshot, source)
+            }
+            None => self.launch_relocated(
+                (environment::KEEP_STDOUT, environment::CAPTURE),
+                true,
+                scratch,
+                &[] as &[&OsStr],
+                snapshot,
+                source,
+            ),
+        }
     }
 
-    /// Run setup, then the fixed `tail` script, over relocated inputs.
+    /// Run the fixed `head` fragment, setup and then the fixed `tail`
+    /// fragment, which receives `argv`, over relocated inputs. Inherit
+    /// stderr if asked, as an environment capture does.
     fn launch_relocated(
         &self,
-        tail: &str,
+        (head, tail): (&str, &str),
+        inherit_stderr: bool,
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
         snapshot: Option<Snapshot<'_>>,
         source: Inputs<'_>,
-    ) -> Result<Output, BuildError> {
+    ) -> Result<(Output, Relocated), BuildError> {
         let reuse = match source {
             Inputs::Reused(inputs) => Some(inputs),
             Inputs::Scratch | Inputs::System => None,
@@ -288,7 +323,7 @@ impl DevShellPlan {
             }
         }
         let objects = match source {
-            Inputs::Reused(inputs) => self.reused_inputs(inputs)?,
+            Inputs::Reused(inputs) => super::reuse::reused_inputs(&self.plan, inputs)?,
             Inputs::Scratch => {
                 let trees = relocation_trees(plan.closure.values());
                 mise_pkg_relocate::relocate_scratch(&trees, &prefix)?
@@ -309,11 +344,14 @@ impl DevShellPlan {
         let out = work.join("out");
         // A development shell has only `out`.
         names.insert(plan.outputs["out"].as_str(), physical(&out)?);
+        let relocated = Relocated {
+            out: physical(&out)?.to_owned(),
+        };
         let mut command = Command::new(shell);
         command
             .env_clear()
             .args(&plan.args)
-            .arg(format!("{}{tail}", super::SETUP))
+            .arg(format!("{head}{SETUP}{tail}"))
             .arg("mise-develop")
             .arg(cwd)
             .arg(workspace)
@@ -321,17 +359,32 @@ impl DevShellPlan {
         for (key, value) in &plan.env {
             command.env(key, environment_value(value, &names)?);
         }
+        // A capture shows setup the hook, as `nix print-dev-env` does. Only
+        // a capture rewrites it, so a hook that cannot be relocated never
+        // stops a command.
+        if inherit_stderr && let Some(hook) = &self.command_hook {
+            command.env("shellHook", environment_value(hook, &names)?);
+        }
         command.env("NIX_STORE", &prefix);
         for name in ["PWD", "NIX_BUILD_TOP", "TMP", "TEMP", "TMPDIR", "TEMPDIR"] {
             command.env(name, &work);
         }
-        let output = sandbox::isolate_command(&inputs, &build, &command)?
-            .stdin(Stdio::null())
-            .output();
+        let mut sandboxed = sandbox::isolate_command(&inputs, &build, &command)?;
+        sandboxed.stdin(Stdio::null());
+        if inherit_stderr {
+            sandboxed.stderr(Stdio::inherit());
+        }
+        let output = sandboxed.output();
         // Setup and the command can leave populated read-only directories.
         // Use the build cleaner even when collecting the output failed.
-        temp.finish(output)
+        Ok((temp.finish(output)?, relocated))
     }
+}
+
+/// What a relocated invocation substituted for the shell's own paths.
+struct Relocated {
+    /// The shell's output in the build directory.
+    out: String,
 }
 
 /// Where a command's inputs come from.
@@ -381,86 +434,6 @@ fn an_abandoned_scratch_removes_its_sealed_trees() {
     assert!(!directory.exists());
 }
 
-/// Empty `inputs` after a failed relocation into it. Report the relocation
-/// error, and also any failure to empty the directory: what remains fails
-/// the next run's verification until it is removed.
-/// The reserved name of the fingerprint kept beside a prefix, which
-/// [mise_pkg_relocate::Check::Fingerprint] compares before reading every
-/// byte. Never a staging name (`@`, `.mise-pkg-install-`), and reserved
-/// against prefix names in the same way.
-const FINGERPRINT: &str = ".mise-pkg-fingerprint-";
-
-/// Where reuse keeps the fingerprint of `prefix`: beside it, as
-/// `.mise-pkg-fingerprint-<name>`, in the caller's directory. A parent that
-/// is not private to its owner leaves it unused, and every reuse reads every
-/// byte. A prefix removed and made again at the same path has new inodes
-/// and ctimes, so a manifest left behind never matches it, and could only
-/// ever vouch for the same relocation of the same closure at that path.
-fn fingerprint(prefix: &Path) -> Option<PathBuf> {
-    let mut name = std::ffi::OsString::from(FINGERPRINT);
-    name.push(prefix.file_name()?);
-    Some(prefix.with_file_name(name))
-}
-
-/// Record the fingerprint of a relocation that has just finished directly
-/// into `prefix` and sealed it. Failing to costs only the next reuse a full
-/// check.
-fn record_fingerprint(prefix: &Path, report: &mise_pkg_relocate::Report) {
-    if let Some(manifest) = fingerprint(prefix) {
-        let _ = mise_pkg_relocate::record_fingerprint(prefix, report, &manifest);
-    }
-}
-
-/// Remove the fingerprint of `prefix`, which is being emptied or replaced,
-/// if it can. A file at that name that is not a fingerprint is left alone.
-fn forget_fingerprint(prefix: &Path) {
-    if let Some(manifest) = fingerprint(prefix) {
-        mise_pkg_relocate::forget_fingerprint(&manifest);
-    }
-}
-
-fn rolled_back(inputs: &Path, err: std::io::Error) -> BuildError {
-    let empty = || -> std::io::Result<()> {
-        for entry in inputs.read_dir()? {
-            remove_tree(&entry?.path())?;
-        }
-        Ok(())
-    };
-    match empty() {
-        Ok(()) => err.into(),
-        Err(cleanup) => BuildError::Io(std::io::Error::new(
-            cleanup.kind(),
-            format!(
-                "relocating development inputs failed ({err}), and {} could not be \
-                 emptied again: {cleanup}",
-                inputs.display()
-            ),
-        )),
-    }
-}
-
-#[test]
-fn a_failed_relocation_empties_the_inputs_or_says_it_could_not() {
-    let tmp = tempfile::tempdir().unwrap();
-    let inputs = tmp.path().join("inputs");
-    let object = inputs.join("object");
-    fs::create_dir_all(&object).unwrap();
-    fs::write(object.join("file"), b"sealed").unwrap();
-    for path in [object.join("file"), object.clone()] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
-    }
-    let failed = || std::io::Error::other("relocation failed");
-    let error = rolled_back(&inputs, failed());
-    assert_eq!(error.to_string(), BuildError::from(failed()).to_string());
-    assert_eq!(inputs.read_dir().unwrap().count(), 0);
-    // A directory that cannot be listed keeps both errors.
-    let file = tmp.path().join("file");
-    fs::write(&file, b"").unwrap();
-    let message = rolled_back(&file, failed()).to_string();
-    assert!(message.contains("relocation failed"), "{message}");
-    assert!(message.contains("could not be emptied again"), "{message}");
-}
-
 fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output, BuildError> {
     if let Err(source) = remove_tree(&directory) {
         return Err(BuildError::DevShellCleanup(Box::new(
@@ -471,7 +444,7 @@ fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output
             },
         )));
     }
-    Ok(outcome.map_err(SandboxError::Launch)?)
+    Ok(outcome.map_err(SandboxError::Command)?)
 }
 
 #[test]
@@ -494,74 +467,4 @@ fn cleanup_failure_preserves_the_command_result_without_logging_it() {
     };
     assert_eq!(cleanup.directory, directory);
     assert_eq!(cleanup.outcome.unwrap(), output);
-}
-
-// The shell environment can also contain plain text mentioning the store
-// directory. Replace only complete references, once, in the original value.
-// Like Nix, and like Linux dev shells, leave a store path outside the
-// closure as it is: without string context it is text, and the sandbox
-// hides the host's store.
-fn environment_value(value: &str, names: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
-    let mut result = String::with_capacity(value.len());
-    let mut copied = 0;
-    // Bind references as planning checked them, so text right after a
-    // store path stays text.
-    for (start, name) in references(value)? {
-        let Some(bound) = bound_name(name, |name| names.contains_key(name)) else {
-            continue;
-        };
-        // Relocated aliases are chosen per width, so an alias followed by
-        // that text could spell another selected object's path. The text
-        // then means something other than in the store: refuse it. Default
-        // macOS volumes ignore case, and store names are ASCII, so compare
-        // ignoring ASCII case; that only refuses more on other volumes.
-        let relocated = names[bound];
-        let text = &name[bound.len()..];
-        let spelled = format!("{relocated}{text}");
-        if !text.is_empty()
-            && names
-                .values()
-                .any(|path| path.eq_ignore_ascii_case(&spelled))
-        {
-            return Err(Invalid(format!(
-                "{STORE}{name} would name another relocated object"
-            )));
-        }
-        result.push_str(&value[copied..start]);
-        result.push_str(relocated);
-        copied = start + STORE.len() + bound.len();
-    }
-    result.push_str(&value[copied..]);
-    Ok(result)
-}
-
-#[test]
-fn rewrites_only_complete_selected_references() {
-    let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
-    let names = BTreeMap::from([(name, "/private/tool")]);
-    let value = format!("/nix/store/:/nix/store/x:/nix/store{STORE}{name}/bin:{STORE}{name}");
-    assert_eq!(
-        environment_value(&value, &names).unwrap(),
-        "/nix/store/:/nix/store/x:/nix/store/private/tool/bin:/private/tool"
-    );
-    // Text right after a bound path stays, as in `Build with ${ghc}.`.
-    assert_eq!(
-        environment_value(&format!("{STORE}{name}. {STORE}{name}-other"), &names).unwrap(),
-        "/private/tool. /private/tool-other"
-    );
-    let other = "cccccccccccccccccccccccccccccccc-tool";
-    // A path outside the closure is text.
-    let outside = format!("{STORE}{other}/bin:{STORE}{name}");
-    assert_eq!(
-        environment_value(&outside, &names).unwrap(),
-        format!("{STORE}{other}/bin:/private/tool")
-    );
-    // Text that would turn one alias into another selected one is refused.
-    let names = BTreeMap::from([(name, "/private/AB"), (other, "/private/ABX")]);
-    assert!(environment_value(&format!("{STORE}{name}X"), &names).is_err());
-    assert!(environment_value(&format!("{STORE}{name}x"), &names).is_err());
-    assert_eq!(
-        environment_value(&format!("{STORE}{name}Y"), &names).unwrap(),
-        "/private/ABY"
-    );
 }

@@ -127,6 +127,13 @@ const PURE_NAMES: &[&str] = &[
 impl<'a> Eval<'a> {
     // The namespace is immutable. Share the individual lazy selections across
     // overlays, so inspecting a key or overriding it cannot run the builtin.
+    /// Whether `builtins` is the whole pure Nix 2.36 set: it can be listed
+    /// and updated, and a name it lacks is a missing attribute. True in
+    /// verified closures and when printing a value.
+    pub(super) fn builtin_namespace(&self) -> bool {
+        self.namespace || self.identities.records.is_some()
+    }
+
     pub(super) fn builtin_fields(&mut self) -> Result<Rc<Fields<'a>>> {
         if let Some(fields) = &self.builtin_fields {
             return Ok(fields.clone());

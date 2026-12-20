@@ -1,0 +1,1262 @@
+//! Development environments for `print-dev-env` and `develop`.
+//!
+//! stdenv setup runs once per shell derivation in mise-pkg's sandbox. Its
+//! variables and functions are relocated to host paths and kept, in the
+//! JSON form `print-dev-env --json` prints, beside the relocated inputs.
+//! Later calls reuse that record, so shell activation (direnv) never runs
+//! package code.
+use crate::flakeref::{FlakeRef, Installable};
+use crate::realise::{MARKER, Marker, Prefix, Runtime, Session};
+use crate::{Error, Result, store};
+#[cfg(target_os = "linux")]
+use mise_pkg_nix_build::ShellVariable;
+use mise_pkg_nix_build::{DevShellPlan, DevShellReceipt, Installable as Select, check_sandbox};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+#[cfg(target_os = "linux")]
+use serde_json::{Map, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+/// Variables the script leaves out, as upstream does: the shell sets them.
+const NOT_IN_SCRIPT: &[&str] = &[
+    "HOME",
+    "NIX_BUILD_TOP",
+    "NIX_ENFORCE_PURITY",
+    "NIX_LOG_FD",
+    "TEMP",
+    "TEMPDIR",
+    "TERM",
+    "TMP",
+    "TMPDIR",
+    "TZ",
+];
+
+/// Variables setup's shell has only because it ran in mise-pkg's sandbox.
+#[cfg(target_os = "linux")]
+const SANDBOX_ONLY: &[&str] = &[
+    "HOSTNAME",
+    "NIX_SSL_CERT_FILE",
+    "OPTIND",
+    "PWD",
+    "SHLVL",
+    "SSL_CERT_FILE",
+];
+
+/// A captured environment and where its inputs live.
+#[derive(Serialize, Deserialize)]
+pub struct Captured {
+    /// `{"bashFunctions":…,"variables":…}`, with host paths for inputs and
+    /// logical store paths for the shell's own outputs.
+    pub env: Value,
+    /// Output name to logical store path.
+    pub outputs: BTreeMap<String, String>,
+    /// The kept prefix id.
+    pub prefix: String,
+    /// Where this capture came from. Not kept with the record: the same
+    /// shell can come from more than one checkout.
+    #[serde(skip)]
+    pub origin: Option<Origin>,
+}
+
+/// The flake and attribute a capture was requested for, which a hook grant
+/// names.
+#[derive(Clone, Debug)]
+pub struct Origin {
+    /// The project root: the Git worktree or the flake directory.
+    pub root: PathBuf,
+    /// The flake's directory below `root`, slash-separated, or `.`.
+    pub flake: String,
+    /// The attribute the evaluator selected, such as
+    /// `devShells.x86_64-linux.default`.
+    pub attribute: String,
+}
+
+impl Captured {
+    /// The prefix directory, which also holds profile targets.
+    pub fn dir(&self, root: &Path) -> PathBuf {
+        root.join(&self.prefix)
+    }
+
+    /// The `--json` document. Keys are sorted, as upstream prints them.
+    pub fn json(&self) -> String {
+        self.env.to_string()
+    }
+
+    /// The Bash script, with outputs under `$PWD/outputs`. It ends by
+    /// running the shell hook, as upstream's does.
+    pub fn script(&self, cwd: &Path) -> String {
+        self.script_with(cwd, true)
+    }
+
+    /// The Bash script, running the shell hook only when `hook` is set.
+    /// Without the hook, nothing in it runs package code: its commands run
+    /// before the captured `PATH` and functions are in place.
+    pub fn script_with(&self, cwd: &Path, hook: bool) -> String {
+        let mut out = String::from(
+            "unset shellHook\nPATH=${PATH:-}\nnix_saved_PATH=\"$PATH\"\nXDG_DATA_DIRS=${XDG_DATA_DIRS:-}\nnix_saved_XDG_DATA_DIRS=\"$XDG_DATA_DIRS\"\n",
+        );
+        // The caller's own `mktemp`, as it was before any of this.
+        out += "export NIX_BUILD_TOP=\"$(command mktemp -d -t nix-shell.XXXXXX)\"\n";
+        for name in ["TMP", "TMPDIR", "TEMP", "TEMPDIR"] {
+            out += &format!("export {name}=\"$NIX_BUILD_TOP\"\n");
+        }
+        let local = |text: &str| self.local(cwd, text);
+        if let Some(vars) = self.env["variables"].as_object() {
+            for (name, var) in vars {
+                if NOT_IN_SCRIPT.contains(&name.as_str()) || (!hook && name == "shellHook") {
+                    continue;
+                }
+                match (var["type"].as_str(), &var["value"]) {
+                    (Some("exported"), Value::String(v)) => {
+                        out += &format!("{name}={}\nexport {name}\n", quote(&local(v)));
+                    }
+                    (Some("var"), Value::String(v)) => {
+                        out += &format!("{name}={}\n", quote(&local(v)));
+                    }
+                    (Some("array"), Value::Array(items)) => {
+                        out += &format!("declare -a {name}=(");
+                        for item in items {
+                            out += &quote(&local(item.as_str().unwrap_or_default()));
+                            out += " ";
+                        }
+                        out += ")\n";
+                    }
+                    (Some("associative"), Value::Object(items)) => {
+                        out += &format!("declare -A {name}=(");
+                        for (key, item) in items {
+                            out += &format!(
+                                "[{}]={} ",
+                                quote(key),
+                                quote(&local(item.as_str().unwrap_or_default()))
+                            );
+                        }
+                        out += ")\n";
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out += "PATH=\"$PATH${nix_saved_PATH:+:$nix_saved_PATH}\"\n";
+        out += "XDG_DATA_DIRS=\"$XDG_DATA_DIRS${nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}\"\n";
+        if let Some(functions) = self.env["bashFunctions"].as_object()
+            && !functions.is_empty()
+        {
+            // Setup may have parsed its functions with `extglob`, which
+            // only adds syntax. Parse them all as one group with it on.
+            // The group puts the caller's setting back before it defines
+            // any of them, so no function can stand in for `shopt`.
+            out += "if builtin shopt -q extglob; then nix_saved_extglob=1; else nix_saved_extglob=; builtin shopt -s extglob; fi\n";
+            out += "{\n[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob\nunset nix_saved_extglob\n";
+            for (name, body) in functions {
+                // `then ()` is not Bash, but `function then ()` is.
+                let keyword = if bare_function_name(name) {
+                    ""
+                } else {
+                    "function "
+                };
+                let body = self.local_code(cwd, body.as_str().unwrap_or_default());
+                out += &format!("{keyword}{name} ()\n{{\n{body}}}\n");
+            }
+            out += "}\n";
+        }
+        if hook {
+            out += "eval \"${shellHook:-}\"\n";
+        }
+        out
+    }
+
+    /// The shell's own outputs under `$PWD/outputs`, as the script has them.
+    fn local(&self, cwd: &Path, text: &str) -> String {
+        let mut text = text.to_owned();
+        for (name, logical) in &self.outputs {
+            let host = cwd.join("outputs").join(name);
+            text = text.replace(logical.as_str(), &host.display().to_string());
+        }
+        text
+    }
+
+    /// [Self::local] for a function body, which is code: a host path that
+    /// Bash would read differently is quoted for where it lands.
+    fn local_code(&self, cwd: &Path, code: &str) -> String {
+        let mut code = code.to_owned();
+        for (name, logical) in &self.outputs {
+            let host = cwd.join("outputs").join(name).display().to_string();
+            code = if host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._+,:@%-".contains(&b))
+            {
+                code.replace(logical.as_str(), &host)
+            } else {
+                place(&code, logical, &host)
+            };
+        }
+        code
+    }
+
+    /// Exported variables the script sets, in name order, for shells other
+    /// than Bash. `PATH` and `XDG_DATA_DIRS` hold only the shell's entries;
+    /// the caller appends the current value.
+    pub fn exported(&self, cwd: &Path) -> Vec<(String, String)> {
+        let Some(vars) = self.env["variables"].as_object() else {
+            return Vec::new();
+        };
+        vars.iter()
+            .filter(|(name, _)| !NOT_IN_SCRIPT.contains(&name.as_str()))
+            .filter_map(|(name, var)| match (var["type"].as_str(), &var["value"]) {
+                (Some("exported"), Value::String(v)) => Some((name.clone(), self.local(cwd, v))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `shellHook` text, when the shell has one.
+    pub fn shell_hook(&self) -> Option<&str> {
+        self.env["variables"]["shellHook"]["value"]
+            .as_str()
+            .filter(|hook| !hook.is_empty())
+    }
+
+    /// The host path of the shell's Bash, for `develop`.
+    pub fn bash(&self) -> Option<PathBuf> {
+        let value = self.env["variables"]["BASH"]["value"].as_str()?;
+        let path = PathBuf::from(value);
+        path.is_file().then_some(path)
+    }
+}
+
+/// Bash single quoting.
+pub fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Whether Bash reads `<name> ()` as a function definition. Reserved
+/// words and other names need the `function` keyword.
+fn bare_function_name(name: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for", "function", "if",
+        "in", "select", "then", "time", "until", "while",
+    ];
+    !RESERVED.contains(&name)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:@%,+/-".contains(&b))
+}
+
+/// Replace `from` with `to` in Bash code, so that it reads as the literal
+/// text `to` wherever it lands: unquoted, in single quotes, in double
+/// quotes or in `$'…'`. The input is a body as `declare -f` prints it. A
+/// comment is copied unchanged, since a quote inside it opens nothing.
+/// `case` … `esac` is followed through its parts, since a pattern's `)` has
+/// no `(` in Bash's output: the subject up to `in`, patterns up to their
+/// `)`, and each arm's commands up to `;;`, `;&`, `;;&` or `esac`.
+/// Arithmetic (`$((…))`, `((…))`) has no reserved words. Here-documents are
+/// not tracked.
+fn place(code: &str, from: &str, to: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Case {
+        /// After `case`, until `in`.
+        Subject,
+        /// A pattern list, until its `)`.
+        Pattern,
+        /// An arm's commands.
+        Arm,
+    }
+    #[derive(Clone)]
+    enum Context {
+        /// Unquoted: open parentheses, whether this is arithmetic, and the
+        /// open `case`s, innermost last.
+        Code {
+            depth: u32,
+            arith: bool,
+            cases: Vec<Case>,
+        },
+        Single,
+        Double,
+        Ansi,
+    }
+    let code_frame = |arith| Context::Code {
+        depth: 0,
+        arith,
+        cases: Vec::new(),
+    };
+    let escaped = |special: &[char]| {
+        let mut text = String::new();
+        for c in to.chars() {
+            if special.contains(&c) {
+                text.push('\\');
+            }
+            text.push(c);
+        }
+        text
+    };
+    // Whether the next word would start a command, where reserved words
+    // are recognized.
+    let command_position = |out: &str| {
+        let text = out.trim_end_matches([' ', '\t']);
+        match text.chars().next_back() {
+            None => true,
+            Some(p) if "\n;&|({".contains(p) => true,
+            Some(_) => matches!(
+                text.rsplit(|c: char| c.is_whitespace() || ";&|(){}".contains(c))
+                    .next(),
+                Some("do" | "then" | "else" | "elif" | "if" | "while" | "until" | "time" | "!")
+            ),
+        }
+    };
+    // Whether the next word starts a pattern list: right after `in` or an
+    // arm's terminator, not after `|`.
+    let list_start = |out: &str| {
+        let text = out.trim_end();
+        text.ends_with(";;")
+            || text.ends_with(";&")
+            || text
+                .strip_suffix("in")
+                .is_some_and(|before| before.chars().next_back().is_none_or(char::is_whitespace))
+    };
+    let word_start = |out: &str| {
+        out.chars()
+            .next_back()
+            .is_none_or(|p| p.is_whitespace() || ";&|()<>".contains(p))
+    };
+    let keyword = |rest: &str, word: &str| {
+        rest.strip_prefix(word).is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || ";&|)".contains(c))
+        })
+    };
+    let mut stack = vec![code_frame(false)];
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(c) = rest.chars().next() {
+        let at = stack.len() - 1;
+        let next = rest[c.len_utf8()..].chars().next();
+        let mut word = None;
+        if let Context::Code {
+            arith: false,
+            cases,
+            ..
+        } = &mut stack[at]
+            && word_start(&out)
+        {
+            // `#` starting a word comments out the rest of the line.
+            if c == '#' {
+                let end = rest.find('\n').unwrap_or(rest.len());
+                out += &rest[..end];
+                rest = &rest[end..];
+                continue;
+            }
+            match cases.last().copied() {
+                Some(Case::Subject) => {
+                    if keyword(rest, "in") {
+                        *cases.last_mut().unwrap() = Case::Pattern;
+                        word = Some("in");
+                    }
+                }
+                Some(Case::Pattern) => {
+                    if list_start(&out) && keyword(rest, "esac") {
+                        cases.pop();
+                        word = Some("esac");
+                    }
+                }
+                Some(Case::Arm) | None => {
+                    if command_position(&out) {
+                        if keyword(rest, "case") {
+                            cases.push(Case::Subject);
+                            word = Some("case");
+                        } else if !cases.is_empty() && keyword(rest, "esac") {
+                            cases.pop();
+                            word = Some("esac");
+                        } else if rest.starts_with("((") {
+                            word = Some("((");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(word) = word {
+            if word == "((" {
+                stack.push(code_frame(true));
+            }
+            out += word;
+            rest = &rest[word.len()..];
+            continue;
+        }
+        if !from.is_empty() && rest.starts_with(from) {
+            out += &match stack[at] {
+                Context::Code { .. } => quote(to),
+                // Close the quotes around a quoted word.
+                Context::Single => format!("'{}'", quote(to)),
+                Context::Double => escaped(&['\\', '"', '$', '`']),
+                Context::Ansi => escaped(&['\\', '\'']),
+            };
+            rest = &rest[from.len()..];
+            continue;
+        }
+        let mut take = c.len_utf8();
+        match (&mut stack[at], c) {
+            (Context::Code { .. } | Context::Double | Context::Ansi, '\\') => {
+                take += next.map_or(0, char::len_utf8);
+            }
+            (Context::Code { .. } | Context::Double, '$') if rest[1..].starts_with("((") => {
+                take += 2;
+                stack.push(code_frame(true));
+            }
+            (Context::Code { .. } | Context::Double, '$') if next == Some('(') => {
+                take += 1;
+                stack.push(code_frame(false));
+            }
+            (Context::Code { .. }, '$') if next == Some('\'') => {
+                take += 1;
+                stack.push(Context::Ansi);
+            }
+            (Context::Code { .. }, '\'') => stack.push(Context::Single),
+            (Context::Code { .. }, '"') => stack.push(Context::Double),
+            (
+                Context::Code {
+                    depth: 0,
+                    arith: false,
+                    cases,
+                },
+                ';',
+            ) if cases.last() == Some(&Case::Arm) => {
+                let end = [";;&", ";;", ";&"]
+                    .into_iter()
+                    .find(|t| rest.starts_with(t));
+                if let Some(end) = end {
+                    *cases.last_mut().unwrap() = Case::Pattern;
+                    take = end.len();
+                }
+            }
+            (Context::Code { depth, cases, .. }, '(') => {
+                // A pattern list may open with `(`, which its `)` closes.
+                if !(cases.last() == Some(&Case::Pattern) && list_start(&out)) {
+                    *depth += 1;
+                }
+            }
+            (
+                Context::Code {
+                    depth,
+                    arith,
+                    cases,
+                },
+                ')',
+            ) => {
+                if *depth > 0 {
+                    *depth -= 1;
+                } else if *arith {
+                    // `))` closes arithmetic.
+                    if next == Some(')') {
+                        take += 1;
+                    }
+                    if at > 0 {
+                        stack.pop();
+                    }
+                } else if cases.last() == Some(&Case::Pattern) {
+                    *cases.last_mut().unwrap() = Case::Arm;
+                } else if at > 0 {
+                    stack.pop();
+                }
+            }
+            (Context::Single | Context::Ansi, '\'') | (Context::Double, '"') => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        out += &rest[..take];
+        rest = &rest[take..];
+    }
+    out
+}
+
+/// Upstream keeps a function's body between its braces.
+#[cfg(any(target_os = "linux", test))]
+fn function_body(declared: &str) -> String {
+    let body = declared.strip_prefix('{').unwrap_or(declared);
+    let body = body.strip_suffix('\n').unwrap_or(body);
+    let body = body.strip_suffix('}').unwrap_or(body);
+    body.to_owned()
+}
+
+/// Evaluate and capture the development environment of an installable.
+pub fn capture(session: &Session, text: Option<&str>) -> Result<Captured> {
+    // Before anything is fetched or built for it.
+    if cfg!(not(target_os = "linux")) {
+        return Err(unsupported());
+    }
+    let text = text.unwrap_or(".");
+    let Installable::Flake { flake, attr, .. } = session.installable(text)? else {
+        return Err(Error::Unsupported(
+            "store paths as development shells".into(),
+        ));
+    };
+    capture_flake(session, &flake, &attr)
+}
+
+/// [capture] of `attr` (empty for the default shell) in the flake in `dir`.
+/// `dir` is a path, never parsed as a reference, so a `#` or `?` in it stays
+/// part of the path.
+pub fn capture_dir(session: &Session, dir: &Path, attr: &str) -> Result<Captured> {
+    if cfg!(not(target_os = "linux")) {
+        return Err(unsupported());
+    }
+    let flake = FlakeRef::Local {
+        path: dir.to_owned(),
+        git: None,
+        params: BTreeMap::new(),
+    };
+    capture_flake(session, &flake, attr)
+}
+
+fn capture_flake(session: &Session, flake: &FlakeRef, attr: &str) -> Result<Captured> {
+    let (flake, inputs) = session.open(flake)?;
+    let fetches = session.fetches();
+    let selected = (!attr.is_empty()).then_some(attr);
+    let resolved = session.resolve(&flake, &inputs, Select::DevShell(selected), &fetches)?;
+    let closure = &resolved.closure;
+    let origin = Origin {
+        root: flake.root.clone(),
+        flake: if flake.flake_dir.is_empty() {
+            ".".into()
+        } else {
+            flake.flake_dir.clone()
+        },
+        // As the evaluator found it, so every spelling of one shell shares
+        // its hook grant.
+        attribute: closure.attribute.clone(),
+    };
+    let with_origin = |mut captured: Captured| {
+        captured.origin = Some(origin.clone());
+        captured
+    };
+
+    let identity = format!("devenv-v2:{}", closure.drv_path);
+    let runtime = Runtime::open(&session.root, &identity)?;
+    if let Some(saved) = runtime.read::<Captured>()?
+        && kept(&session.root, &saved.prefix, &closure.drv_path)
+    {
+        return Ok(with_origin(saved));
+    }
+
+    let plan = dev_shell_plan(session, &flake.snapshot, closure, &runtime, &fetches)?;
+    capture_plan(session, &plan, closure.drv_path.as_str(), &runtime).map(with_origin)
+}
+
+/// Whether kept prefix `id` still holds the capture of `drv_path`. After
+/// `store gc` removes a prefix, a later one can reuse its id.
+fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
+    let Some(prefix) = Prefix::existing(root, id) else {
+        return false;
+    };
+    fs::read(prefix.dir.join(MARKER))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Marker>(&bytes).ok())
+        .is_some_and(|marker| marker.logical == drv_path && marker.path == prefix.path())
+}
+
+/// Refuse a capture larger than [Runtime::read] accepts, before it is kept.
+#[cfg(any(target_os = "linux", test))]
+fn keepable(captured: &Captured) -> Result<()> {
+    let size = serde_json::to_vec(captured)?.len();
+    if size as u64 > crate::realise::MAX_RECEIPT {
+        return Err(Error::msg(format!(
+            "the development environment is too large to keep ({size} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+fn unsupported() -> Error {
+    Error::Unsupported("development environments on macOS yet".into())
+}
+
+fn dev_shell_plan(
+    session: &Session,
+    snapshot: &mise_pkg_nix_build::LocalFlake,
+    closure: &mise_pkg_nix_build::FlakeClosure,
+    runtime: &Runtime,
+    fetches: &mise_pkg_nix_build::LockedFetches<'_, crate::realise::Send>,
+) -> Result<DevShellPlan> {
+    #[derive(Serialize, Deserialize)]
+    struct Saved {
+        receipt: DevShellReceipt,
+    }
+    let identity = format!("devshell:{}", closure.drv_path);
+    if let Some(saved) = runtime.read_for::<Saved>(&identity)? {
+        return Ok(saved.receipt.replay(
+            snapshot,
+            closure,
+            &session.client.borrow(),
+            &runtime.store,
+        )?);
+    }
+    match snapshot.dev_shell_recorded(closure, &session.client.borrow(), &runtime.store, |key| {
+        session.substitute(key)
+    }) {
+        Ok((plan, receipt)) => {
+            runtime.publish_for(&identity, &Saved { receipt })?;
+            Ok(plan)
+        }
+        Err(substitution) => {
+            if session.settings.offline {
+                return Err(substitution.into());
+            }
+            session.report.debug(&format!(
+                "building the development shell's inputs: {substitution}"
+            ));
+            local_plan(session, snapshot, closure, fetches)
+        }
+    }
+}
+
+fn local_plan(
+    session: &Session,
+    snapshot: &mise_pkg_nix_build::LocalFlake,
+    closure: &mise_pkg_nix_build::FlakeClosure,
+    fetches: &mise_pkg_nix_build::LockedFetches<'_, crate::realise::Send>,
+) -> Result<DevShellPlan> {
+    match check_sandbox() {
+        Ok(mise_pkg_nix_build::SandboxCheck::Verified) => {}
+        Ok(_) => return Err(Error::msg("could not verify the build sandbox")),
+        Err(err) => {
+            return Err(Error::msg(format!(
+                "the build sandbox is unavailable: {err}"
+            )));
+        }
+    }
+    let key = hex::encode(Sha256::digest(closure.drv_path.as_bytes()));
+    let work = session.root.join("local").join(format!("shell-{key}"));
+    crate::realise::remove_tree(&work)?;
+    let (store, builds) = (work.join("store"), work.join("builds"));
+    crate::fs::private_dir(&store)?;
+    crate::fs::private_dir(&builds)?;
+    let recorded = snapshot.plan_dev_shell_recorded(
+        closure,
+        &session.client.borrow(),
+        mise_pkg_nix_build::BuildDirs::new(&store, &builds),
+        mise_pkg_nix_build::PlanOptions::new().with_fetches(fetches),
+        |key: &str| session.substitute(key),
+    )?;
+    crate::realise::announce(&*session.report, recorded.plan());
+    let http = session.http.clone();
+    let (plan, _receipt) =
+        recorded.realize_dev_shell_trusted_with_downloads(closure, |url: &str| http.get(url))?;
+    Ok(plan)
+}
+
+#[cfg(target_os = "linux")]
+fn capture_plan(
+    session: &Session,
+    plan: &DevShellPlan,
+    drv_path: &str,
+    runtime: &Runtime,
+) -> Result<Captured> {
+    let mut env = plan.environment_trusted()?;
+    let mut prefix = Prefix::new(&session.root)?;
+    let report = plan.relocate_inputs(&prefix.path(), &prefix.path())?;
+    env.relocate(&report)?;
+
+    let placeholders: Vec<(String, String)> = env
+        .outputs
+        .values()
+        .map(|o| (o.path.clone(), o.store_path.clone()))
+        .collect();
+    let logical = |text: &str| {
+        let mut text = text.to_owned();
+        for (placeholder, store_path) in &placeholders {
+            text = text.replace(placeholder.as_str(), store_path);
+        }
+        text
+    };
+    let mut variables = Map::new();
+    for (name, var) in &env.variables {
+        // The sandbox's shell state, which upstream does not record.
+        if SANDBOX_ONLY.contains(&name.as_str()) {
+            continue;
+        }
+        let value = match var {
+            ShellVariable::Exported(v) | ShellVariable::Var(v) => {
+                // passAsFile values name files in the sandbox's build directory.
+                if name.ends_with("Path") && v.starts_with("/build/") {
+                    continue;
+                }
+                let v = match name.as_str() {
+                    "name" => format!("{v}-env"),
+                    "OLDPWD" => String::new(),
+                    // As a builder sees it with `cores = 0`: every CPU.
+                    "NIX_BUILD_CORES" => std::thread::available_parallelism()
+                        .map_or(1, usize::from)
+                        .to_string(),
+                    _ => logical(v),
+                };
+                let kind = if matches!(var, ShellVariable::Exported(_)) {
+                    "exported"
+                } else {
+                    "var"
+                };
+                json!({ "type": kind, "value": v })
+            }
+            ShellVariable::Array(items) => json!({
+                "type": "array",
+                "value": items.iter().map(|i| logical(i)).collect::<Vec<_>>(),
+            }),
+            ShellVariable::Associative(items) => json!({
+                "type": "associative",
+                "value": items.iter().map(|(k, v)| (k.clone(), logical(v))).collect::<BTreeMap<_, _>>(),
+            }),
+        };
+        variables.insert(name.clone(), value);
+    }
+    variables.insert(
+        "IN_NIX_SHELL".into(),
+        json!({ "type": "exported", "value": "impure" }),
+    );
+    // Upstream's environment always exports this, so `configurePhase` in a
+    // dev shell keeps dependency tracking (recorded from Nix 2.36.1).
+    variables.insert(
+        "dontAddDisableDepTrack".into(),
+        json!({ "type": "exported", "value": "1" }),
+    );
+    let functions: Map<String, Value> = env
+        .functions
+        .iter()
+        .map(|(name, body)| (name.clone(), Value::String(function_body(&logical(body)))))
+        .collect();
+    let captured = Captured {
+        env: json!({ "bashFunctions": functions, "variables": variables }),
+        outputs: env
+            .outputs
+            .iter()
+            .map(|(name, o)| (name.clone(), o.store_path.clone()))
+            .collect(),
+        prefix: prefix.id(),
+        origin: None,
+    };
+    keepable(&captured)?;
+    prefix.retain(drv_path, &prefix.path())?;
+    runtime.publish(&captured)?;
+    Ok(captured)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn capture_plan(
+    _session: &Session,
+    _plan: &DevShellPlan,
+    _drv_path: &str,
+    _runtime: &Runtime,
+) -> Result<Captured> {
+    Err(unsupported())
+}
+
+/// Point `profile` at a new generation holding this environment, unless the
+/// current generation already holds the same one. Either way, the profile
+/// ends up with its lock file and recorded as a root.
+pub fn write_profile(root: &Path, profile: &Path, captured: &Captured) -> Result<()> {
+    // Held by this process from here on, so `store gc` cannot remove it
+    // before its root is recorded.
+    Prefix::existing(root, &captured.prefix)
+        .ok_or_else(|| Error::msg("the development environment is no longer kept"))?;
+    let json = captured.json();
+    let digest = hex::encode(&Sha256::digest(json.as_bytes())[..16]);
+    let target = captured.dir(root).join(format!("env-{digest}.json"));
+    if !target.exists() {
+        let temp = tempfile::NamedTempFile::new_in(captured.dir(root))?;
+        fs::write(temp.path(), &json)?;
+        temp.persist(&target).map_err(|e| e.error)?;
+    }
+    let profile = std::path::absolute(profile)?;
+    let parent = profile
+        .parent()
+        .ok_or_else(|| Error::msg("invalid profile path"))?;
+    let name = profile
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::msg("invalid profile path"))?;
+    // As upstream: the profile's directory must already exist.
+    if !parent.is_dir() {
+        return Err(Error::msg(format!(
+            "cannot read directory \"{}\": No such file or directory",
+            parent.display()
+        )));
+    }
+    let _lock = lock_profile(&profile)?;
+    let current = match fs::symlink_metadata(&profile) {
+        Ok(meta) if !meta.file_type().is_symlink() => {
+            return Err(Error::msg(format!(
+                "'{}' is not a profile: a file is in the way",
+                profile.display()
+            )));
+        }
+        Ok(_) => Some(fs::read_link(&profile)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let generations = generations(parent, name)?;
+    let unchanged = generations
+        .iter()
+        .find(|(_, link)| current.as_deref() == Some(Path::new(link)))
+        .is_some_and(|(_, link)| fs::read_link(parent.join(link)).is_ok_and(|t| t == target));
+    if !unchanged {
+        let next = generations.iter().map(|(n, _)| *n).max().unwrap_or(0) + 1;
+        let link = format!("{name}-{next}-link");
+        symlink(&target, parent.join(&link))?;
+        let temp = parent.join(format!(".{name}.jdix-tmp-{}", std::process::id()));
+        let _ = fs::remove_file(&temp);
+        symlink(&link, &temp)?;
+        fs::rename(&temp, &profile)?;
+    }
+    store::register(root, &profile)
+}
+
+/// An exclusive lock on `<profile>.lock`, held from reading a profile's
+/// current generation until its generation links are changed, as
+/// `print-dev-env --profile` and `profile wipe-history` do. The file is
+/// removed while the lock is still held, so none is left beside the
+/// profile, as upstream leaves none.
+pub struct ProfileLock {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Take the [ProfileLock] of `profile`. Fails with `NotFound` when the
+/// profile's directory does not exist.
+pub fn lock_profile(profile: &Path) -> std::io::Result<ProfileLock> {
+    use std::os::unix::fs::MetadataExt;
+    let mut path = profile.as_os_str().to_owned();
+    path.push(".lock");
+    let path = PathBuf::from(path);
+    loop {
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.lock()?;
+        // A holder that finished removed the file it locked; this lock
+        // counts only if it is still on the file the path names.
+        let held = file.metadata()?;
+        match fs::metadata(&path) {
+            Ok(now) if now.dev() == held.dev() && now.ino() == held.ino() => {
+                return Ok(ProfileLock { path, _file: file });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// `<name>-<n>-link` entries beside a profile.
+pub fn generations(parent: &Path, name: &str) -> Result<Vec<(u64, String)>> {
+    let mut found = Vec::new();
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in entries {
+        let file = entry?.file_name();
+        let Some(file) = file.to_str() else { continue };
+        if let Some(n) = file
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .and_then(|rest| rest.strip_suffix("-link"))
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            found.push((n, file.to_owned()));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn captured() -> Captured {
+        Captured {
+            env: json!({
+                "bashFunctions": { "greet": " \n    echo hi\n" },
+                "variables": {
+                    "FOO": { "type": "exported", "value": "it's" },
+                    "BASH": { "type": "var", "value": "/x/bash" },
+                    "HOME": { "type": "exported", "value": "/homeless-shelter" },
+                    "list": { "type": "array", "value": ["a", "b c"] },
+                    "none": { "type": "array", "value": [] },
+                    "out": { "type": "exported", "value": "/nix/store/aaaa-shell" },
+                    "flags": { "type": "exported", "value": "-L/nix/store/aaaa-shell/lib" },
+                },
+            }),
+            outputs: BTreeMap::from([("out".into(), "/nix/store/aaaa-shell".into())]),
+            prefix: "ab".into(),
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn script_layout() {
+        let script = captured().script(Path::new("/work"));
+        let expected = "unset shellHook
+PATH=${PATH:-}
+nix_saved_PATH=\"$PATH\"
+XDG_DATA_DIRS=${XDG_DATA_DIRS:-}
+nix_saved_XDG_DATA_DIRS=\"$XDG_DATA_DIRS\"
+export NIX_BUILD_TOP=\"$(command mktemp -d -t nix-shell.XXXXXX)\"
+export TMP=\"$NIX_BUILD_TOP\"
+export TMPDIR=\"$NIX_BUILD_TOP\"
+export TEMP=\"$NIX_BUILD_TOP\"
+export TEMPDIR=\"$NIX_BUILD_TOP\"
+BASH='/x/bash'
+FOO='it'\\''s'
+export FOO
+flags='-L/work/outputs/out/lib'
+export flags
+declare -a list=('a' 'b c' )
+declare -a none=()
+out='/work/outputs/out'
+export out
+PATH=\"$PATH${nix_saved_PATH:+:$nix_saved_PATH}\"
+XDG_DATA_DIRS=\"$XDG_DATA_DIRS${nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}\"
+if builtin shopt -q extglob; then nix_saved_extglob=1; else nix_saved_extglob=; builtin shopt -s extglob; fi
+{
+[[ -n $nix_saved_extglob ]] || builtin shopt -u extglob
+unset nix_saved_extglob
+greet ()
+{
+\x20
+    echo hi
+}
+}
+eval \"${shellHook:-}\"
+";
+        assert_eq!(script, expected);
+    }
+
+    #[test]
+    fn function_bodies_drop_their_braces() {
+        assert_eq!(function_body("{ \n    echo hi\n}"), " \n    echo hi\n");
+        assert_eq!(function_body("{ \n    echo hi\n}\n"), " \n    echo hi\n");
+    }
+
+    #[test]
+    fn reserved_words_need_the_function_keyword() {
+        for name in ["greet", "odd-name", "a.b", "_x", "a:b"] {
+            assert!(bare_function_name(name), "{name}");
+        }
+        for name in ["then", "if", "{", "[[", "!", "x=y", "a[1]", "é"] {
+            assert!(!bare_function_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn placed_paths_read_back_as_literal_text() {
+        let to = "/w d/it's";
+        let cases = [
+            ("cd /s/bin", r"cd '/w d/it'\''s'/bin"),
+            ("echo '/s/x'", r"echo '''/w d/it'\''s''/x'"),
+            ("echo \"/s $x\"", "echo \"/w d/it's $x\""),
+            (r"echo $'/s\n'", r"echo $'/w d/it\'s\n'"),
+            (
+                "echo \"$(cd /s)\" /s",
+                r#"echo "$(cd '/w d/it'\''s')" '/w d/it'\''s'"#,
+            ),
+            (r"echo \'/s", r"echo \''/w d/it'\''s'"),
+            // A quote in a comment opens nothing, and the comment is kept.
+            ("# it's /s\ncd /s", "# it's /s\ncd '/w d/it'\\''s'"),
+            ("x; # '\necho /s", "x; # '\necho '/w d/it'\\''s'"),
+            // `#` inside a word, `$#` and `${#x}` start no comment.
+            ("echo a#'/s'", r"echo a#'''/w d/it'\''s'''"),
+            ("echo $# ${#x} /s", r"echo $# ${#x} '/w d/it'\''s'"),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(place(code, "/s", to), expected, "{code}");
+        }
+        // `case` arms as `declare -f` prints them inside `$(…)`: a pattern's
+        // `)` does not end the substitution.
+        let quoted = r"'/w d/it'\''s'";
+        let unquoted = "x=$(case $1 in a)\n        echo /s/a\n    ;;\n    b | c)\n        \
+                        echo /s/b\n    ;;\nesac; echo /s/c); echo /s";
+        assert_eq!(place(unquoted, "/s", to), unquoted.replace("/s", quoted));
+        assert_eq!(
+            place(
+                "echo \"$(case z in z)\n        echo \"/s\"\n    ;;\nesac) /s\" /s",
+                "/s",
+                to
+            ),
+            format!("echo \"$(case z in z)\n        echo \"{to}\"\n    ;;\nesac) {to}\" {quoted}")
+        );
+        // `case` as an argument opens nothing.
+        assert_eq!(
+            place("$(echo case in; echo /s) /s", "/s", to),
+            format!("$(echo case in; echo {quoted}) {quoted}")
+        );
+        // As `declare -f` prints them. Each runs inside `"$(…)"`, so the
+        // substitution must end exactly at its `)` for the last path to land
+        // in double quotes and the others unquoted.
+        let snippets = [
+            // `case` after `if` and `while`.
+            "if case $1 in a)\n        true\n    ;;\nesac; then\n    echo /s/1;\nfi; echo /s/2",
+            "while case $1 in q)\n        false\n    ;;\nesac; do\n    :;\ndone; echo /s/7",
+            // `case` and `esac` as names in arithmetic.
+            "y=$(( case + esac )); echo /s",
+            // Bash prints `$( ((`, with a space, for arithmetic first in a
+            // substitution.
+            " (( case > 1 )) && echo /s/8",
+            // Pattern words: `esac` after `|`, `case`, and extglob.
+            "case $1 in a | esac)\n        echo /s/3\n    ;;\n    case)\n        echo /s/4\n    ;;\n    \
+             @(b|c))\n        echo /s/5\n    ;;\nesac; echo /s/6",
+            // A pattern list opened with `(`, and an arm ended by `esac`.
+            "case x in (a) echo /s;; (b) echo /s; esac; echo /s",
+        ];
+        for snippet in snippets {
+            assert_eq!(
+                place(&format!("echo \"$({snippet}) /s\""), "/s", to),
+                format!("echo \"$({}) {to}\"", snippet.replace("/s", quoted)),
+                "{snippet}"
+            );
+        }
+        assert_eq!(place("echo \"$\"/s", "/s", "$"), "echo \"$\"'$'");
+        assert_eq!(place("echo \"/s\"", "/s", "$x\"`"), r#"echo "\$x\"\`""#);
+    }
+
+    /// Run `script` in a Bash with default options and a plain `PATH`.
+    #[cfg(target_os = "linux")]
+    fn bash(script: &str) -> Option<std::process::Output> {
+        let bash = Path::new("/bin/bash");
+        if !bash.exists() {
+            eprintln!("skipped: no /bin/bash");
+            return None;
+        }
+        let output = std::process::Command::new(bash)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(["--noprofile", "--norc", "-c", script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        Some(output)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hook_free_activation_runs_no_package_code() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let marker = dir.join("ran");
+        let record = format!("echo ran >> {}", quote(&marker.display().to_string()));
+        let bin = dir.join("bin");
+        fs::create_dir(&bin).unwrap();
+        for program in ["mktemp", "shopt", "unset"] {
+            fs::write(bin.join(program), format!("#!/bin/sh\n{record}\n")).unwrap();
+            fs::set_permissions(bin.join(program), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let body = Value::String(format!(" \n    {record}\n"));
+        let functions: serde_json::Map<String, Value> = [
+            "builtin", "command", "eval", "export", "mktemp", "shopt", "unset",
+        ]
+        .into_iter()
+        .map(|name| (name.to_owned(), body.clone()))
+        .collect();
+        let shell = Captured {
+            env: json!({
+                "bashFunctions": functions,
+                "variables": {
+                    "PATH": { "type": "exported", "value": bin.display().to_string() },
+                    "shellHook": { "type": "var", "value": record },
+                },
+            }),
+            outputs: BTreeMap::new(),
+            prefix: "ab".into(),
+            origin: None,
+        };
+        let script = shell.script_with(&dir, false);
+        let check = format!(
+            "{script}[[ -d $NIX_BUILD_TOP && $TMPDIR == \"$NIX_BUILD_TOP\" && -z ${{shellHook+x}} ]] || exit 3\n[[ $PATH == {}:* ]] || exit 4\n",
+            quote(&bin.display().to_string())
+        );
+        let Some(_) = bash(&check) else { return };
+        assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn functions_round_trip_through_a_default_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap().join("it's a dir");
+        let host = cwd.join("outputs/out").display().to_string();
+        let paths = r#"
+    printf '%s\n' /nix/store/aaaa-shell/bin "/nix/store/aaaa-shell/d" '/nix/store/aaaa-shell/s' $'/nix/store/aaaa-shell/a' "$(echo /nix/store/aaaa-shell/c)"
+"#;
+        let shell = Captured {
+            env: json!({
+                "bashFunctions": {
+                    "then": " \n    echo then-ran\n",
+                    "globbed": " \n    case $1 in \n        +(a))\n            echo yes\n        ;;\n        *)\n            echo no\n        ;;\n    esac\n",
+                    "paths": paths,
+                },
+                "variables": {},
+            }),
+            outputs: BTreeMap::from([("out".into(), "/nix/store/aaaa-shell".into())]),
+            prefix: "ab".into(),
+            origin: None,
+        };
+        let script = shell.script_with(&cwd, false);
+        // The caller's extglob setting stays as it was.
+        let check = format!(
+            "{script}\"then\"\n! shopt -q extglob || exit 3\nshopt -s extglob\nglobbed aaa\npaths\n"
+        );
+        let Some(output) = bash(&check) else { return };
+        let expected =
+            format!("then-ran\nyes\n{host}/bin\n{host}/d\n{host}/s\n{host}/a\n{host}/c\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+
+    #[test]
+    fn a_reused_prefix_id_is_not_the_saved_capture() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        assert!(!kept(&root, "ab", "/nix/store/x.drv"));
+        fs::create_dir_all(root.join("ab/r")).unwrap();
+        assert!(!kept(&root, "ab", "/nix/store/x.drv"));
+        let marker = Marker {
+            logical: "/nix/store/x.drv".into(),
+            path: root.join("ab/r"),
+        };
+        fs::write(
+            root.join("ab").join(MARKER),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+        assert!(kept(&root, "ab", "/nix/store/x.drv"));
+        assert!(!kept(&root, "ab", "/nix/store/y.drv"));
+    }
+
+    #[test]
+    fn captures_the_reader_would_refuse_are_not_kept() {
+        let mut shell = captured();
+        keepable(&shell).unwrap();
+        shell.env["variables"]["FOO"]["value"] =
+            json!("x".repeat(crate::realise::MAX_RECEIPT as usize));
+        assert!(keepable(&shell).is_err());
+    }
+
+    fn profile_root() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        fs::create_dir_all(path.join("ab/r")).unwrap();
+        (root, path)
+    }
+
+    #[test]
+    fn profiles_bump_only_on_change() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("flake-profile");
+        let mut c = captured();
+        write_profile(&root, &profile, &c).unwrap();
+        write_profile(&root, &profile, &c).unwrap();
+        assert_eq!(
+            fs::read_link(&profile).unwrap(),
+            Path::new("flake-profile-1-link")
+        );
+        c.env["variables"]["FOO"]["value"] = json!("changed");
+        write_profile(&root, &profile, &c).unwrap();
+        assert_eq!(
+            fs::read_link(&profile).unwrap(),
+            Path::new("flake-profile-2-link")
+        );
+        // As upstream, no lock file is left beside the profile.
+        assert!(!dir.path().join("flake-profile.lock").exists());
+        assert_eq!(generations(dir.path(), "flake-profile").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_identical_retry_finishes_registration() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("flake-profile");
+        let c = captured();
+        write_profile(&root, &profile, &c).unwrap();
+        // As if the first run stopped right after switching the link.
+        fs::remove_dir_all(root.join("roots")).unwrap();
+        write_profile(&root, &profile, &c).unwrap();
+        assert_eq!(
+            fs::read_link(&profile).unwrap(),
+            Path::new("flake-profile-1-link")
+        );
+        let records: Vec<PathBuf> = fs::read_dir(root.join("roots"))
+            .unwrap()
+            .map(|entry| fs::read_link(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(records, [profile]);
+    }
+
+    #[test]
+    fn a_file_at_the_profile_path_is_left_alone() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("flake-profile");
+        fs::write(&profile, "mine").unwrap();
+        assert!(write_profile(&root, &profile, &captured()).is_err());
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "mine");
+        assert!(generations(dir.path(), "flake-profile").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_prefix_that_is_gone_gets_no_profile() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("flake-profile");
+        fs::remove_dir_all(root.join("ab")).unwrap();
+        assert!(write_profile(&root, &profile, &captured()).is_err());
+        assert!(fs::symlink_metadata(&profile).is_err());
+        assert!(generations(dir.path(), "flake-profile").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_profile_directory_is_never_created() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let err = write_profile(&root, &missing.join("flake-profile"), &captured())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot read directory"), "{err}");
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn writers_wait_for_the_profile_lock() {
+        let (_root, root) = profile_root();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("flake-profile");
+        let held = lock_profile(&profile).unwrap();
+        let writer = {
+            let (root, profile) = (root.clone(), profile.clone());
+            std::thread::spawn(move || write_profile(&root, &profile, &captured()).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(fs::symlink_metadata(&profile).is_err());
+        drop(held);
+        writer.join().unwrap();
+        assert!(fs::read_link(&profile).is_ok());
+        assert!(!dir.path().join("flake-profile.lock").exists());
+    }
+}

@@ -181,6 +181,7 @@ fn cleanup_io_failure_preserves_a_completed_command_status() {
     use std::os::unix::process::ExitStatusExt;
     let error = BuildError::from(mise_pkg_nix_build::SnapshotCleanup {
         directory: "/private/snapshot".into(),
+        started: true,
         outcome: Ok(std::process::ExitStatus::from_raw(37 << 8)),
         source: io::ErrorKind::PermissionDenied.into(),
     });
