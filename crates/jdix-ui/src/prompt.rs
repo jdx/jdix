@@ -198,6 +198,13 @@ impl Prompter {
         if yes_flag {
             return Ok(Answer::Yes);
         }
+        // Approval must come from a person at the terminal. `confirm` falls
+        // back to reading a line from stdin when stdin is no longer a
+        // terminal, which would let piped input approve trust, so that
+        // fallback is refused here.
+        if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+            return Ok(Answer::Unavailable);
+        }
         self.confirm(question, false)
     }
 }
@@ -248,6 +255,26 @@ fn restore_cursor() {
 mod tests {
     use super::*;
     use crate::situation::tests::{attended, env, unattended};
+
+    #[test]
+    fn trust_is_never_read_from_a_stdin_that_is_not_a_terminal() {
+        // A situation that claims both terminals, as if detected before stdin
+        // was redirected. Test runners give tests a stdin that is not a
+        // terminal, so this must not read an answer from it.
+        let prompter = Prompter::new(Situation {
+            stdin_tty: true,
+            stderr_tty: true,
+            ..Situation::default()
+        });
+        if io::stdin().is_terminal() {
+            return;
+        }
+        assert_eq!(
+            prompter.confirm_trust("trust?", false).unwrap(),
+            Answer::Unavailable
+        );
+        assert_eq!(prompter.confirm_trust("trust?", true).unwrap(), Answer::Yes);
+    }
 
     fn read(input: &str, default_yes: bool) -> io::Result<Answer> {
         read_answer(&mut input.as_bytes(), &mut Vec::new(), "go?", default_yes)
