@@ -588,13 +588,15 @@ fn run_locked(
     if inputs.len() != graph.nodes.len() - 1 - usize::from(alias.is_some()) {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
-    match root.file(&format!("{prefix}flake.lock")) {
-        Ok(text) if text == lock.as_bytes() => {}
-        Err(err)
-            if err.kind() == std::io::ErrorKind::NotFound
-                && !has_lock
-                && graph.nodes.len() == 1 => {}
-        _ => return Err(Error::InvalidPackage("root flake.lock must equal the lock")),
+    if options.overridden_inputs.is_empty() {
+        match root.file(&format!("{prefix}flake.lock")) {
+            Ok(text) if text == lock.as_bytes() => {}
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && !has_lock
+                    && graph.nodes.len() == 1 => {}
+            _ => return Err(Error::InvalidPackage("root flake.lock must equal the lock")),
+        }
     }
     options.check(&graph)?;
     // The root is the first tree. Inputs follow in label order.
@@ -647,8 +649,14 @@ fn run_locked(
             options.fetcher.is_some(),
         )?;
         bundle.ancestor_alias = alias;
-        let ignored = locked_inputs::check_archives(lock, &bundle, &trees, expanded.is_some())
-            .map_err(invalid)?;
+        let ignored = locked_inputs::check_archives(
+            lock,
+            &bundle,
+            &trees,
+            expanded.is_some(),
+            options.overridden_inputs,
+        )
+        .map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             let (tree, _) = trees[label];

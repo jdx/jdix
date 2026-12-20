@@ -134,15 +134,19 @@ fn remove_next_to(exe: &Path) -> Result<RemoveOutcome> {
 }
 
 fn points_to_jdix(link: &Path, exe: &Path) -> bool {
-    if let (Ok(link_canon), Ok(exe_canon)) = (fs::canonicalize(link), fs::canonicalize(exe))
-        && link_canon == exe_canon
-    {
-        return true;
+    match (fs::canonicalize(link), fs::canonicalize(exe)) {
+        (Ok(link_canon), Ok(exe_canon)) => link_canon == exe_canon,
+        _ => {
+            // Only fall back to filename matching when canonicalization fails
+            // (e.g. a dangling relative symlink targeting the jdix binary name).
+            fs::read_link(link).ok().is_some_and(|target| {
+                target.is_relative()
+                    && target.components().count() == 1
+                    && target.file_name() == exe.file_name()
+                    && target.file_name().is_some()
+            })
+        }
     }
-    // Also handle a symlink targeting `jdix` by filename (e.g., if dangling or relative).
-    fs::read_link(link)
-        .ok()
-        .is_some_and(|target| target.file_name() == exe.file_name() && target.file_name().is_some())
 }
 
 #[cfg(test)]
@@ -197,5 +201,15 @@ mod tests {
         assert!(install_next_to(&exe).is_err());
         assert!(remove_next_to(&exe).is_err());
         assert_eq!(fs::read_link(&nix).unwrap(), other);
+
+        // Symlink pointing to a *different* installation also named `jdix`
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_jdix = other_dir.path().join("jdix");
+        fs::write(&other_jdix, b"other-jdix").unwrap();
+        fs::remove_file(&nix).unwrap();
+        symlink(&other_jdix, &nix).unwrap();
+        assert!(install_next_to(&exe).is_err());
+        assert!(remove_next_to(&exe).is_err());
+        assert_eq!(fs::read_link(&nix).unwrap(), other_jdix);
     }
 }

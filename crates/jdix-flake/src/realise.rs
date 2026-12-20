@@ -46,9 +46,12 @@ pub struct Session {
     /// Variables `builtins.getEnv` reads, as with `--impure`. `None` keeps
     /// evaluation pure: every name reads as `""`.
     pub environment: Option<BTreeMap<String, String>>,
-    /// Refuse local builds; only realised outputs and signed substitutions
-    /// may succeed.
+    /// Refuse local builds; only realised outputs, signed substitutions, and
+    /// fixed-output fetches may succeed.
     pub no_build: bool,
+    /// In-memory `--override-input <name> <ref>` overrides applied during
+    /// `Session::open` without modifying `flake.lock` on disk.
+    pub overrides: Vec<(String, String)>,
 }
 
 impl Session {
@@ -79,6 +82,7 @@ impl Session {
             cache: Cache::open(&settings.cache_dir)?,
             environment: None,
             no_build: false,
+            overrides: Vec::new(),
             settings,
             report,
             trust,
@@ -118,10 +122,39 @@ impl Session {
     /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
         let mut send = self.sender();
-        let flake = source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
-            send(request)
-        })?;
+        let mut flake =
+            source::open_with(&*self.report, self.settings.warn_dirty, flake, |request| {
+                send(request)
+            })?;
         self.apply(self.trust.decide(&flake, &nix_config::read(&flake))?)?;
+        if !self.overrides.is_empty() {
+            let flake_nix_path = if flake.flake_dir.is_empty() {
+                "flake.nix".to_owned()
+            } else {
+                format!("{}/flake.nix", flake.flake_dir)
+            };
+            let source = flake.snapshot.source()?;
+            let flake_nix = std::str::from_utf8(source.file(&flake_nix_path)?)
+                .map_err(|_| Error::msg("flake.nix is not valid UTF-8"))?
+                .to_owned();
+            let old_lock = flake.snapshot.lock().to_owned();
+            let mut locker = jdix_nix_build::FlakeLocker::new(&flake_nix, Some(&old_lock));
+            for (input, reference) in &self.overrides {
+                locker = locker.override_input(input, reference);
+            }
+            let outcome = locker.resolve(|request| send(request))?;
+            for warning in outcome.warnings() {
+                self.report.warn(warning);
+            }
+            let overridden_inputs: Vec<String> = self
+                .overrides
+                .iter()
+                .map(|(input, _)| input.clone())
+                .collect();
+            flake
+                .snapshot
+                .set_lock_override(outcome.lock().to_owned(), overridden_inputs);
+        }
         let inputs = flake
             .snapshot
             .fetch_with(&self.cache, |request| send(request))?;
@@ -704,7 +737,8 @@ impl Session {
             return Ok(Realised { path });
         }
         drop(runtime);
-        if self.no_build {
+        // Fixed-output derivations are fetched by pinned hash rather than built locally.
+        if self.no_build && !fixed {
             return Err(Error::msg(format!(
                 "refusing to build '{}' locally (--no-build) and no binary cache substituted it",
                 closure.drv_path

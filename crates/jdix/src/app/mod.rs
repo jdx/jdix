@@ -159,13 +159,9 @@ impl Context {
 
     /// A session over jdix's store, caches and settings.
     pub fn session(&self) -> Result<realise::Session> {
-        if !self.globals.overrides.is_empty() {
-            return Err(Error::Unsupported(
-                "--override-input yet, except with 'flake lock' and 'flake update'".into(),
-            ));
-        }
         let mut session = self.session_for_lock()?;
         session.no_build = self.globals.no_build;
+        session.overrides = self.globals.overrides.clone();
         if self.globals.impure {
             session.environment = Some(eval::environment(std::env::vars_os()));
         }
@@ -278,7 +274,6 @@ pub fn main() -> ExitCode {
         Some(shim) => (Program::Nix, run(Program::Nix, &shim)),
         None if argv.len() == 2 && matches!(argv[1].to_str(), Some("--version" | "-V")) => {
             println!("{}", version_line(Program::Jdix));
-            update_check::check_and_notify(None, false, false);
             (Program::Jdix, Ok(()))
         }
         None => (Program::Jdix, native::run(&argv[1..])),

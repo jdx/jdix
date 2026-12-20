@@ -80,7 +80,7 @@ impl<'a> Prepared<'a> {
             trees,
             nar_hashes: BTreeMap::new(),
         };
-        check_declarations(&raw, &urls, prepared.graph.nodes.len(), false, |id| {
+        check_declarations(&raw, &urls, prepared.graph.nodes.len(), false, &[], |id| {
             prepared
                 .bundle
                 .load(prepared.trees[id], ROOT)
@@ -99,14 +99,22 @@ pub(crate) fn check_archives(
     bundle: &Bundle<'_>,
     trees: &BTreeMap<String, (TreeId, String)>,
     submodules: bool,
+    overridden_inputs: &[String],
 ) -> Result<Vec<&'static str>, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
     let urls = direct_urls(&raw, &graph)?;
-    check_declarations(&raw, &urls, graph.nodes.len(), submodules, |id| {
-        let (tree, path) = &trees[id];
-        bundle.load(*tree, path).map(|(_, expr)| expr)
-    })
+    check_declarations(
+        &raw,
+        &urls,
+        graph.nodes.len(),
+        submodules,
+        overridden_inputs,
+        |id| {
+            let (tree, path) = &trees[id];
+            bundle.load(*tree, path).map(|(_, expr)| expr)
+        },
+    )
 }
 
 fn check_declarations<'e>(
@@ -114,12 +122,18 @@ fn check_declarations<'e>(
     urls: &BTreeMap<&str, String>,
     nodes: usize,
     submodules: bool,
+    overridden_inputs: &[String],
     mut load: impl FnMut(&str) -> crate::Result<&'e crate::parse::Expr>,
 ) -> Result<Vec<&'static str>, Error> {
     // direct_urls rejected repeated direct targets. Visit each label
     // along its unique declaration path, never along an alias. Carry
     // input names, not labels, to compare root-relative lock paths.
-    let mut pending = vec![(&raw.root, Vec::new(), BTreeSet::new())];
+    let root_overridden: BTreeSet<String> = overridden_inputs
+        .iter()
+        .filter(|path| !path.contains('/'))
+        .cloned()
+        .collect();
+    let mut pending = vec![(&raw.root, Vec::new(), root_overridden)];
     let mut visited = 0;
     let mut ignored = BTreeSet::new();
     while let Some((id, prefix, overridden)) = pending.pop() {
@@ -150,11 +164,16 @@ fn check_declarations<'e>(
             if let wire::Input::Direct(child) = edge {
                 let mut path = prefix.clone();
                 path.push(name.as_str());
-                pending.push((
-                    child,
-                    path,
-                    checked.overrides.remove(child).unwrap_or_default(),
-                ));
+                let mut child_overridden = checked.overrides.remove(child).unwrap_or_default();
+                let child_prefix = format!("{}/", path.join("/"));
+                for spec in overridden_inputs {
+                    if let Some(rest) = spec.strip_prefix(&child_prefix)
+                        && !rest.contains('/')
+                    {
+                        child_overridden.insert(rest.to_owned());
+                    }
+                }
+                pending.push((child, path, child_overridden));
             }
         }
     }

@@ -2301,6 +2301,131 @@ fn native_build_no_build_substitutes_or_fails_closed() {
         "stderr: {}",
         stderr(&fail)
     );
+
+    // Fixed-output derivations are fetched by pinned hash, so --no-build does
+    // not reject them as local builds (offline mode reaches the fetcher).
+    more_packages(&fx_empty);
+    let fod = fx_empty
+        .jdix()
+        .args(["--offline", "build", "--no-build", ".#src"])
+        .output()
+        .unwrap();
+    assert_eq!(fod.status.code(), Some(1));
+    assert!(
+        !stderr(&fod).contains("--no-build"),
+        "expected fixed-output fetch rather than --no-build refusal; stderr: {}",
+        stderr(&fod)
+    );
+    assert!(
+        stderr(&fod).contains("cannot download 'https://example.invalid/src' in offline mode"),
+        "stderr: {}",
+        stderr(&fod)
+    );
+}
+
+#[test]
+fn native_build_override_input_applies_in_memory_without_rewriting_lock() {
+    let fx = Fixture::new();
+    let sys = system();
+
+    let init_dep = |dir: &Path, tag: &str| {
+        fs::create_dir(dir).unwrap();
+        fs::write(
+            dir.join("flake.nix"),
+            format!(r#"{{ outputs = {{ self }}: {{ tag = "{tag}"; }}; }}"#),
+        )
+        .unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "user.name", "Test"],
+            &["add", "flake.nix"],
+            &["commit", "-q", "-m", "init"],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+    };
+
+    let dep_a = fx.base.join("dep-a");
+    let dep_b = fx.base.join("dep-b");
+    let app = fx.base.join("app-flake");
+    init_dep(&dep_a, "from-a");
+    init_dep(&dep_b, "from-b");
+    fs::create_dir(&app).unwrap();
+
+    fs::write(
+        app.join("flake.nix"),
+        format!(
+            r#"{{
+  inputs.dep.url = "git+file://{}";
+  outputs = {{ self, dep }}: {{
+    packages.{sys}.default = derivation {{
+      name = "pkg-" + dep.tag;
+      system = "{sys}";
+      builder = "/never";
+    }};
+  }};
+}}"#,
+            dep_a.display()
+        ),
+    )
+    .unwrap();
+
+    // Lock the flake against dep-a first.
+    let lock = fx.jdix().current_dir(&app).args(["lock"]).output().unwrap();
+    assert_success(&lock);
+    let lock_before = fs::read_to_string(app.join("flake.lock")).unwrap();
+
+    // Without override, dry-run resolves pkg-from-a.drv.
+    let base = fx
+        .jdix()
+        .current_dir(&app)
+        .args(["build", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&base);
+    let base_json: serde_json::Value = serde_json::from_str(&stdout(&base)).unwrap();
+    assert!(
+        base_json[0]["drvPath"]
+            .as_str()
+            .unwrap()
+            .ends_with("-pkg-from-a.drv"),
+        "{base_json}"
+    );
+
+    // With --override-input dep git+file://<dep_b>, dry-run resolves pkg-from-b.drv
+    // and leaves flake.lock unchanged on disk.
+    let overridden = fx
+        .jdix()
+        .current_dir(&app)
+        .args([
+            "build",
+            "--dry-run",
+            "--json",
+            "--override-input",
+            "dep",
+            &format!("git+file://{}", dep_b.display()),
+        ])
+        .output()
+        .unwrap();
+    assert_success(&overridden);
+    let ov_json: serde_json::Value = serde_json::from_str(&stdout(&overridden)).unwrap();
+    assert!(
+        ov_json[0]["drvPath"]
+            .as_str()
+            .unwrap()
+            .ends_with("-pkg-from-b.drv"),
+        "{ov_json}"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("flake.lock")).unwrap(),
+        lock_before
+    );
 }
 
 #[test]

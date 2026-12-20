@@ -211,7 +211,11 @@ pub(super) fn check_inputs(
                     }
                     children.insert(id.clone(), replaced);
                 }
-                direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
+                if overridden.contains(name) {
+                    replaced_url(declaration)?
+                } else {
+                    direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
+                }
             }
             // The parent already checked this exact edge. Its replacement
             // has a pin, but the child's original URL does not.
