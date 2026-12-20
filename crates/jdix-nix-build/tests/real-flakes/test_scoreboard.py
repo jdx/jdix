@@ -124,5 +124,32 @@ class FragmentQuotingTest(unittest.TestCase):
                 self.assertEqual(cmd[idx + 1], '"0.10.0"')
 
 
+class LogTailTest(unittest.TestCase):
+    def test_window_starting_on_line_boundary_keeps_first_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "build.log"
+            window = scoreboard.LOG_TAIL_READ_BYTES
+            first = "a" * (window // 2)
+            second = "b" * (window // 2 - 1)
+            log.write_text("prefix\n" + first + "\n" + second + "\n")
+            tail = scoreboard.log_tail(log, max_bytes=window)
+            self.assertEqual(tail, first + "\n" + second)
+
+    def test_long_newline_terminated_final_line_is_not_dropped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "build.log"
+            window = scoreboard.LOG_TAIL_READ_BYTES
+            log.write_text("ok\n" + ("E" * (window + 100)) + "\n")
+            tail = scoreboard.log_tail(log, max_bytes=64)
+            self.assertEqual(tail, "E" * 64)
+
+    def test_byte_cap_on_line_boundary_keeps_first_complete_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "build.log"
+            log.write_text("discard\nkeep1\nkeep2\n")
+            tail = scoreboard.log_tail(log, max_bytes=len("keep1\nkeep2"))
+            self.assertEqual(tail, "keep1\nkeep2")
+
+
 if __name__ == "__main__":
     unittest.main()
