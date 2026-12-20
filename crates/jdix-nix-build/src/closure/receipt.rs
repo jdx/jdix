@@ -1,13 +1,12 @@
-use super::{Body, ClosurePlan, MAX_NARINFO, Transport};
+use super::{ClosurePlan, SharedTransport, Transport};
 use crate::BuildError;
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_relocate::{Check, Report, StoreObject, TRANSFORM_VERSION, relocate};
 use jdix_store::{CacheSource, Client};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 
 /// Original cache metadata for one successful [ClosurePlan::substitute_recorded].
 /// Keep this private and separate from the verbatim store and portable locks.
@@ -212,64 +211,9 @@ impl SubstitutionReceipt {
     }
 }
 
-struct SharedTransport<F> {
-    fetch: F,
-    narinfos: Mutex<HashMap<String, Option<Vec<u8>>>>,
-}
-
-impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> SharedTransport<F> {
-    fn new(fetch: F) -> Self {
-        Self {
-            fetch,
-            narinfos: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn get(&self, key: &str) -> io::Result<Body<R>> {
-        if !key.ends_with(".narinfo") {
-            return (self.fetch)(key).map(Body::Live);
-        }
-        {
-            let guard = self.narinfos.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(memo) = guard.get(key) {
-                return match memo {
-                    Some(bytes) => Ok(Body::Memo(Cursor::new(bytes.clone()))),
-                    None => Err(io::ErrorKind::NotFound.into()),
-                };
-            }
-        }
-        // Only the transport's own answer can be a definite miss. A failure
-        // while reading the body is a transfer error, whatever its kind.
-        // Do not hold the mutex across network I/O.
-        let reader = match (self.fetch)(key) {
-            Ok(reader) => reader,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.narinfos
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key.to_owned(), None);
-                return Err(e);
-            }
-            Err(e) => return Err(e),
-        };
-        let mut bytes = Vec::new();
-        reader
-            .take(MAX_NARINFO)
-            .read_to_end(&mut bytes)
-            .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
-        self.narinfos
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.to_owned(), Some(bytes.clone()));
-        Ok(Body::Memo(Cursor::new(bytes)))
-    }
-
+impl<F> SharedTransport<F> {
     fn into_narinfos(self) -> Result<BTreeMap<String, String>, BuildError> {
-        let map = self
-            .narinfos
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        narinfos_from_map(map)
+        narinfos_from_map(self.into_raw_narinfos())
     }
 }
 

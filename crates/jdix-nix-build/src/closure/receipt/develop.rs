@@ -1,5 +1,6 @@
 use super::offline;
-use crate::closure::develop::stage;
+use crate::closure::SharedTransport;
+use crate::closure::develop::{stage, stage_with_transport};
 use crate::{BuildError, DevShellPlan, LocalFlake};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::Client;
@@ -33,6 +34,33 @@ impl LocalFlake {
     ) -> Result<(DevShellPlan, DevShellReceipt), BuildError> {
         let sources = self.plan_sources(closure)?;
         let cache = stage(closure, client, store, &sources, fetch)?;
+        let objects: Vec<_> = cache.objects.into_values().collect();
+        let plan = DevShellPlan::new(closure, &objects)?;
+        let receipt = DevShellReceipt {
+            drv_path: closure.drv_path.clone(),
+            narinfos: cache.transport.into_narinfos()?,
+        };
+        Ok((plan, receipt))
+    }
+
+    /// Like [Self::dev_shell_recorded], but fetches and verifies reachable
+    /// narinfos concurrently level by level with up to
+    /// [jdix_store::DEFAULT_CONCURRENCY] in-flight requests.
+    pub fn dev_shell_recorded_concurrent<R: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        store: &Path,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<(DevShellPlan, DevShellReceipt), BuildError> {
+        let sources = self.plan_sources(closure)?;
+        let cache = stage_with_transport(
+            closure,
+            client,
+            store,
+            &sources,
+            SharedTransport::new(fetch),
+        )?;
         let objects: Vec<_> = cache.objects.into_values().collect();
         let plan = DevShellPlan::new(closure, &objects)?;
         let receipt = DevShellReceipt {

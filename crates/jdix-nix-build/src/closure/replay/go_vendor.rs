@@ -1,11 +1,10 @@
 //! A root-module buildGoModule dependency with explicit host approvals.
 use super::{LocalBuildReceipt, LocalPackage, RecordedPlan, Target};
-use crate::closure::Transport;
+use crate::closure::{CacheTransport, Transport};
 use crate::derivation::store::{private_dir, store_name};
 use crate::{
-    BuildDirs, BuildError, CachedProgram, ClosureOptions, ClosurePlan, ClosureReport,
-    FetchedSources, FixedOutputNars, GoProxyLimits, GoVendorLimits, LocalFlake, PlanOptions,
-    PublicGoProxy,
+    BuildDirs, BuildError, CachedProgram, ClosurePlan, ClosureReport, FetchedSources,
+    FixedOutputNars, GoProxyLimits, GoVendorLimits, LocalFlake, PlanOptions, PublicGoProxy,
 };
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{
@@ -216,14 +215,14 @@ impl<'a> GoVendorPackage<'a> {
 }
 
 impl Target {
-    pub(super) fn plan_with_vendor<R: Read>(
+    pub(super) fn plan_with_vendor(
         &self,
         root: &LocalFlake,
         closure: &FlakeClosure,
         client: &Client,
         dirs: BuildDirs<'_>,
         fetched: &super::Fetched<'_>,
-        fetch: impl FnMut(&str) -> io::Result<R>,
+        transport: impl CacheTransport,
     ) -> Result<ClosurePlan, BuildError> {
         let Self::GoVendor { drv, package, .. } = self else {
             return Err(BuildError::Invalid("expected Go vendor target".into()));
@@ -238,15 +237,20 @@ impl Target {
             LargeSource::MAX_NAR,
         )?;
         let sources = super::with_fetched(root.plan_sources(closure)?, fetched);
-        ClosurePlan::new(
+        ClosurePlan::for_goal_with_transport(
             closure,
-            Some(package),
+            super::Goal::Package(Some(package)),
             client,
-            dirs,
-            ClosureOptions::new()
-                .with_sources(&sources)
-                .with_fixed_nars(&fixed),
-            fetch,
+            dirs.as_tuple(),
+            super::LocalInputs {
+                sources: std::borrow::Cow::Owned(sources),
+                git: None,
+                fixed_nars: &fixed,
+                public_go_proxy: None,
+                sandboxed: true,
+                cores: None,
+            },
+            transport,
         )
     }
 }

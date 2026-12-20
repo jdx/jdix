@@ -2,7 +2,7 @@ use super::{
     BuildDirs, CachedOutput, ClosureOptions, ClosurePlan, FetchedOutput, FixedOutputNars, Goal,
     LocalBuild, LocalInputs, PlanOptions,
 };
-use super::{Cache, Derivations, STORE, Transport, base, object_name, store_dir};
+use super::{Cache, CacheTransport, Derivations, STORE, Transport, base, object_name, store_dir};
 use crate::{BuildCache, BuildError, LocalFlake, LocalObject};
 use BuildError::{Invalid, Unsupported};
 use jdix_nix_eval::verified::FlakeClosure;
@@ -202,7 +202,17 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
     store: &'a Path,
     sources: &BTreeMap<String, &[u8]>,
     fetch: F,
-) -> Result<Cache<'a, F>, BuildError> {
+) -> Result<Cache<'a, Transport<F>>, BuildError> {
+    stage_with_transport(closure, client, store, sources, Transport::new(fetch))
+}
+
+pub(super) fn stage_with_transport<'a, T: CacheTransport>(
+    closure: &FlakeClosure,
+    client: &'a Client,
+    store: &'a Path,
+    sources: &BTreeMap<String, &[u8]>,
+    transport: T,
+) -> Result<Cache<'a, T>, BuildError> {
     store_dir(store)?;
     let root = closure.drv_path.as_str();
     let graph = Derivations::new(closure)?;
@@ -236,7 +246,7 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
         imported_outputs: closure.imported_outputs.clone(),
         client,
         store,
-        transport: Transport::new(fetch),
+        transport,
         objects: BTreeMap::new(),
         verified: Default::default(),
     };
