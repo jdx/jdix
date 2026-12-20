@@ -283,14 +283,23 @@ pub(super) fn check_sandbox_source(source: &str) -> Result<(), BuildError> {
 pub(super) fn check_references(
     drv: &Derivation,
     allowed: impl Fn(&str) -> bool,
+    sandbox_shell: bool,
 ) -> Result<(), BuildError> {
-    let builder = drv.builder.strip_prefix(STORE).unwrap_or_default();
-    let object = builder.split('/').next().unwrap_or_default();
-    if drv.outputs.values().any(|o| o.path == object) || !allowed(object) {
-        return Err(Invalid(format!(
-            "builder outside the closure: {}",
-            drv.builder
-        )));
+    if drv.builder == "/bin/sh" {
+        if !sandbox_shell {
+            return Err(Unsupported(
+                "builder /bin/sh requires sandbox /bin/sh".into(),
+            ));
+        }
+    } else {
+        let builder = drv.builder.strip_prefix(STORE).unwrap_or_default();
+        let object = builder.split('/').next().unwrap_or_default();
+        if drv.outputs.values().any(|o| o.path == object) || !allowed(object) {
+            return Err(Invalid(format!(
+                "builder outside the closure: {}",
+                drv.builder
+            )));
+        }
     }
     let attrs = drv.structured_attrs.iter().flat_map(structured::strings);
     for value in drv
@@ -525,9 +534,11 @@ impl StorePlan {
         if let Some(out) = outputs.values().find(|out| closure.contains_key(**out)) {
             return Err(Invalid(format!("output {STORE}{out} is also an input")));
         }
-        check_references(drv, |name| {
-            outputs.values().any(|out| *out == name) || closure.contains_key(name)
-        })?;
+        check_references(
+            drv,
+            |name| outputs.values().any(|out| *out == name) || closure.contains_key(name),
+            !context.sandboxed || context.sandbox_paths.contains_key("/bin/sh"),
+        )?;
         let mut sandbox_paths = Vec::new();
         for (target, source) in context.sandbox_paths {
             sandbox_paths.push((target.clone(), mounts::resolve(source, &closure)?));

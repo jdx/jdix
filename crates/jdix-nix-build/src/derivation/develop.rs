@@ -322,7 +322,7 @@ impl DevShellPlan {
                 .chain(&closure.sources)
                 .any(|path| path.strip_prefix(STORE) == Some(name))
         };
-        super::store::check_references(&drv, declared)
+        super::store::check_references(&drv, declared, false)
     }
 
     /// [Self::preflight], returning the stdenv shell, the parsed shell
