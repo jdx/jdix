@@ -680,7 +680,11 @@ mod tests {
             .collect();
         assert_eq!(names, ["flake.lock"]);
         drop(guard);
-        rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        // Dropping the guard frees the lock. Wait for it rather than try
+        // once: a process another test is starting shares the guard's open
+        // file between its fork and its exec, which closes it. The
+        // watchdog bounds the wait.
+        rustix::fs::flock(&other, rustix::fs::FlockOperation::LockExclusive).unwrap();
     }
 
     #[test]
