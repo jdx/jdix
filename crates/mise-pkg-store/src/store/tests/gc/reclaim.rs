@@ -340,12 +340,22 @@ const LOCAL_CHAIN: &str = "/nix/store/55555555555555555555555555555555-local-cha
 /// Import a local output, a file holding `contents`, as
 /// [crate::system::SystemStore::import_nar] does. Returns its NAR hash.
 fn import_local(store: &Path, path: &str, contents: &str) -> io::Result<String> {
+    import_local_with(store, path, contents, &[])
+}
+
+/// [import_local], with the references a build reported.
+fn import_local_with(
+    store: &Path,
+    path: &str,
+    contents: &str,
+    references: &[String],
+) -> io::Result<String> {
     let archive = nar(&["(", "type", "regular", "contents", contents, ")"]);
     let mut hash = String::from("sha256:");
     let digest: [u8; 32] = sha2::Sha256::digest(&archive).into();
     crate::identity::append_nix32(&mut hash, &digest);
     let expected = (archive.len() as u64, hash.as_str());
-    crate::store::import_verbatim(store, || Ok(()), path, expected, &archive[..])?;
+    crate::store::import_verbatim(store, || Ok(()), path, expected, references, &archive[..])?;
     Ok(hash)
 }
 
@@ -513,6 +523,78 @@ fn a_caller_inventory_without_a_recorded_local_output_keeps_what_it_names() -> i
 }
 
 #[test]
+fn an_output_imported_before_what_it_references_keeps_it() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    // The top one is imported first, as a closure is, root first. Nothing
+    // in its bytes names the other, which only its build saw.
+    let top = import_local_with(&store, LOCAL_TOP, "top", &[LOCAL_DEP.to_owned()])?;
+    let root = Root {
+        kind: RootKind::Receipt,
+        store_path: LOCAL_TOP,
+        nar_hash: &top,
+    };
+    let mut now = 0;
+    assert_eq!(
+        reclaim_all(&registry, &library.client, &mut now, &[root])?,
+        0
+    );
+    import_local(&store, LOCAL_DEP, "dep")?;
+    // Only the top one is rooted, and what it references stays.
+    assert_eq!(
+        reclaim_all(&registry, &library.client, &mut now, &[root])?,
+        0
+    );
+    assert!(store.join(name_of(LOCAL_DEP)).exists());
+    let objects = registry.objects(&library.client)?;
+    let top_object = objects.iter().find(|o| o.store_path == LOCAL_TOP).unwrap();
+    assert_eq!(top_object.references, [LOCAL_DEP]);
+    // A warm import never rewrites the record roots were taken against.
+    let lease = registry.lease(top_object)?;
+    import_local_with(&store, LOCAL_TOP, "top", &[])?;
+    assert_eq!(
+        reclaim_all(&registry, &library.client, &mut now, &[root])?,
+        0
+    );
+    drop(lease);
+    assert_eq!(reclaim_all(&registry, &library.client, &mut now, &[])?, 2);
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_removal_recovers_after_a_signed_install_at_its_name() -> io::Result<()> {
+    for phase in ["renamed", "unlinked", "purged"] {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let registry = Registry::initialize(&store)?;
+        let library = fixture();
+        // A local output at the library's name, removal of which stops.
+        import_local(&store, ROOT, "local")?;
+        thread_local!(static PHASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
+        PHASE.set(phase);
+        INTERRUPT.set(|now| {
+            if PHASE.get() == now {
+                return Err(io::Error::other("interrupted"));
+            }
+            Ok(())
+        });
+        let interrupted = registry.reclaim(&library.client, 1, 0, 10, || Ok(vec![]));
+        INTERRUPT.set(|_| Ok(()));
+        assert!(interrupted.is_err(), "{phase}");
+        // The signed library takes the name before recovery.
+        install(&registry, &library);
+        let mut now = 1;
+        reclaim_all(&registry, &library.client, &mut now, &[])?;
+        assert!(!store.join(TRASH).try_exists()?, "{phase}");
+        let records = store.join(".mise-pkg-roots-v1/local-v1");
+        assert_eq!(fs::read_dir(&records)?.count(), 0, "{phase}");
+    }
+    Ok(())
+}
+
+#[test]
 fn an_interrupted_local_removal_recovers_after_a_reimport() -> io::Result<()> {
     for phase in ["staged", "prepared", "renamed", "unlinked", "purged"] {
         let tmp = tempfile::tempdir()?;
@@ -557,15 +639,14 @@ fn an_import_drops_the_record_of_an_entry_that_is_gone() -> io::Result<()> {
     import_local(&store, LOCAL_UNUSED, "unused")?;
     let records = store.join(".mise-pkg-roots-v1/local-v1");
     assert_eq!(fs::read_dir(&records)?.count(), 1);
-    // The entry goes without its record, and an import of other bytes
-    // there fails before it records anything. The old record must not
-    // remain, where a reused inode could make it look current.
+    // The entry goes without its record. An import of other bytes there
+    // publishes them, then fails before it records them, as a crash would.
+    // The old record must not remain, where a reused inode could make it
+    // look current.
     fs::remove_file(store.join(name_of(LOCAL_UNUSED)))?;
-    let archive = nar(&["(", "type", "regular", "contents", "other", ")"]);
-    let wrong = format!("sha256:{}", "0".repeat(52));
-    let expected = (archive.len() as u64, wrong.as_str());
-    crate::store::import_verbatim(&store, || Ok(()), LOCAL_UNUSED, expected, &archive[..])
-        .unwrap_err();
+    let bogus = ["not a store path".to_owned()];
+    import_local_with(&store, LOCAL_UNUSED, "other", &bogus).unwrap_err();
+    assert!(store.join(name_of(LOCAL_UNUSED)).exists());
     assert_eq!(fs::read_dir(&records)?.count(), 0);
     Ok(())
 }

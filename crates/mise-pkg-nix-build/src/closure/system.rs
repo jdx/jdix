@@ -66,10 +66,12 @@ fn import(store: &SystemStore, object: &LocalObject) -> Result<std::path::PathBu
         .into_inner()
         .map_err(io::IntoInnerError::into_error)?;
     spool.rewind()?;
+    let references: Vec<_> = object.references.iter().cloned().collect();
     let path = store.import_nar(
         &object.store_path,
         size,
         &object.nar_hash,
+        &references,
         io::BufReader::new(spool),
     )?;
     Ok(path)

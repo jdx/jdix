@@ -23,7 +23,13 @@ fn marker(root: &Path) -> PathBuf {
 
 fn import(store: &SystemStore) -> io::Result<PathBuf> {
     let archive = output_nar("#!/bin/sh\n");
-    store.import_nar(BUILT, archive.len() as u64, &hash(&archive), &archive[..])
+    store.import_nar(
+        BUILT,
+        archive.len() as u64,
+        &hash(&archive),
+        &[],
+        &archive[..],
+    )
 }
 
 fn intact(store: &SystemStore) {
@@ -292,6 +298,7 @@ fn a_file_beside_a_private_store_is_no_claim() {
             || Ok(()),
             BUILT,
             (expected.0, &expected.1),
+            &[],
             &archive[..],
         )
         .unwrap();
@@ -308,12 +315,24 @@ fn a_claim_covers_every_ascii_case_of_its_name() {
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
     let archive = output_nar("#!/bin/sh\n");
     let error = store
-        .import_nar(upper, archive.len() as u64, &hash(&archive), &archive[..])
+        .import_nar(
+            upper,
+            archive.len() as u64,
+            &hash(&archive),
+            &[],
+            &archive[..],
+        )
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
     claim.release().unwrap();
     store
-        .import_nar(upper, archive.len() as u64, &hash(&archive), &archive[..])
+        .import_nar(
+            upper,
+            archive.len() as u64,
+            &hash(&archive),
+            &[],
+            &archive[..],
+        )
         .unwrap();
 }
 
@@ -438,6 +457,7 @@ fn a_private_store_with_a_long_name_installs_without_claims() {
             || Ok(()),
             BUILT,
             (expected.0, &expected.1),
+            &[],
             &archive[..],
         )
         .unwrap();
@@ -479,6 +499,7 @@ fn an_unreadable_marker_refuses_only_its_own_name() {
             "/nix/store/11111111111111111111111111111111-other",
             archive.len() as u64,
             &hash(&archive),
+            &[],
             &archive[..],
         )
         .unwrap_err();

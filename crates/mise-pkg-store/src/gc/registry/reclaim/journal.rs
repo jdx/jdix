@@ -90,21 +90,26 @@ impl Journal {
             stages.push(name);
         }
         if let Some(mut tx) = Self::open(&directory, registry, client)? {
-            let object = tx.object.take();
-            tx.recover(store, &journal)?;
             // A local output's record goes with it, unless a reimport has
-            // replaced it since. A prepared-only journal rolls back, leaving
-            // the entry and its record in place.
-            if let Some((path, id)) = object {
+            // replaced it since, before the journal goes, so a crash in
+            // between leaves this to the next recovery. A prepared-only
+            // journal rolls back, leaving the entry and its record, unless a
+            // signed install has taken the name since.
+            if let Some((path, id)) = tx.object.take() {
                 let name = &path[metadata::PREFIX.len()..];
-                match rustix::fs::statat(store, name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(_) => {}
-                    Err(rustix::io::Errno::NOENT) => {
-                        super::super::local::forget(registry, &path, &id)?;
-                    }
-                    Err(e) => return Err(e.into()),
+                let gone = tree::present(store, DETACHED)?
+                    || match rustix::fs::statat(store, name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(_) => {
+                            inventory::has_record(&registry.join(inventory::DIRECTORY), &path)?
+                        }
+                        Err(rustix::io::Errno::NOENT) => true,
+                        Err(e) => return Err(e.into()),
+                    };
+                if gone {
+                    super::super::local::forget(registry, &path, &id)?;
                 }
             }
+            tx.recover(store, &journal)?;
         } else if tree::present(store, DETACHED)? {
             return Err(invalid("missing reclamation journal"));
         }
@@ -146,13 +151,12 @@ impl Journal {
             .ok_or_else(bad)?;
         let size =
             match inventory::authenticated(&registry.join(inventory::DIRECTORY), client, logical) {
-                // A signed proof never changes: check the journal against it.
-                Ok(object) => {
-                    if identity(&object)? != identity_bytes {
-                        return Err(bad());
-                    }
-                    object.nar_size
-                }
+                // The signed proof of the object detached.
+                Ok(object) if identity(&object)? == identity_bytes => object.nar_size,
+                // A later signed install has taken the name since the detach.
+                // The digest-checked journal still binds the detached tree:
+                // its own size counts.
+                Ok(_) => size.ok_or_else(bad)?,
                 // A local output. Its record may have been replaced since, so
                 // the journal's own size counts.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => match size {

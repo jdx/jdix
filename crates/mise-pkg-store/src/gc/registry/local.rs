@@ -259,13 +259,19 @@ pub(super) fn resolve(signed: &[Object], mut locals: Vec<Object>) -> (Vec<Object
 
 /// Record the local output just published or found at `store_path` in
 /// `store`, with NAR `(nar_size, nar_hash)`, if the store has a registry
-/// and the path has no signed proof. The caller holds the store's shared
-/// lock, so no GC pass runs until the record is in place. A crash before
-/// that leaves the output unrecorded, so kept.
+/// and the path has no signed proof. Its references are `references`, the
+/// complete set the caller authenticated, with every store entry its files
+/// name too. One not in the store yet keeps the output as if unrecorded
+/// until it is, so the order of imports never matters. A record already
+/// current for the entry stays, so a warm import never changes what roots
+/// registered against it. The caller holds the store's shared lock, so no
+/// GC pass runs until the record is in place. A crash before that leaves
+/// the output unrecorded, so kept.
 pub(crate) fn record(
     store: &Path,
     store_path: &str,
     (nar_size, nar_hash): (u64, &str),
+    references: &[String],
 ) -> io::Result<()> {
     let registry = store.join(super::DIRECTORY);
     match store::open_private(&registry) {
@@ -281,13 +287,19 @@ pub(crate) fn record(
         .strip_prefix(metadata::PREFIX)
         .ok_or_else(|| invalid("invalid local output path"))?;
     let path = store.join(name);
-    let inode = path.symlink_metadata()?.ino();
+    let meta = path.symlink_metadata()?;
+    let inode = meta.ino();
+    if current(&registry, store_path, &meta)?.is_some() {
+        return Ok(());
+    }
     let entries = entries(store)?;
     let hashes = entries.keys().copied().collect();
-    let references: BTreeSet<_> = scan_tree(&path, &hashes)?
-        .iter()
-        .map(|hash| entries[hash].clone())
-        .collect();
+    let mut references: BTreeSet<_> = references.iter().cloned().collect();
+    references.extend(
+        scan_tree(&path, &hashes)?
+            .iter()
+            .map(|hash| entries[hash].clone()),
+    );
     let record = Record {
         object: object(
             store_path,
@@ -337,7 +349,9 @@ pub(super) fn forget(registry: &Path, path: &str, id: &[u8; 32]) -> io::Result<(
 /// Before publishing a local output at `store_path` in `store`, drop a
 /// record left for an entry that is gone, so that a crash before the new
 /// record is written leaves the output unrecorded, so kept, rather than
-/// described by a record for another tree at a reused inode.
+/// described by a record for another tree at a reused inode. The caller
+/// holds the name's publication lock, through writing the new record, so
+/// no concurrent import's record is dropped.
 pub(crate) fn clear(store: &Path, store_path: &str) -> io::Result<()> {
     let registry = store.join(super::DIRECTORY);
     let name = store_path
@@ -361,6 +375,11 @@ impl super::Registry {
     /// [Self::objects] lists it, to lease, pin or root while it is in use.
     /// None if nothing is there, or what is there has no record or one for
     /// an entry it replaced: GC keeps such an entry anyway.
+    ///
+    /// This takes no lock, so GC may remove the output once it returns.
+    /// Register the lease or pin on the object it returns, then call this
+    /// again and use the output only if it returns the same object, and
+    /// hold the lease through the last use, as for any object.
     pub fn local(&self, store_path: &str) -> io::Result<Option<Object>> {
         key(store_path)?;
         let name = &store_path[metadata::PREFIX.len()..];

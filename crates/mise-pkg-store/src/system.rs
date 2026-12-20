@@ -183,8 +183,12 @@ impl SystemStore {
     /// Returns the object's path.
     ///
     /// If the store has a GC registry, the object is recorded there with
-    /// its NAR hash and the store entries it names, and GC removes it once
-    /// nothing keeps it, after the grace period, as it does signed objects.
+    /// its NAR hash and its `references`, the complete set the caller
+    /// authenticated, as a build reports them, along with every store
+    /// entry its files name. GC removes it once nothing keeps it, after the
+    /// grace period, as it does signed objects. Until every reference is in
+    /// the store, GC keeps it and what it names, so objects may be imported
+    /// in any order.
     /// Root what must stay: a caller root with its store path and NAR hash,
     /// or a lease or pin on the object [crate::gc::Registry::local] returns
     /// for it. A build that uses an imported input for longer than the
@@ -194,6 +198,7 @@ impl SystemStore {
         store_path: &str,
         nar_size: u64,
         nar_hash: &str,
+        references: &[String],
         nar: impl io::Read,
     ) -> io::Result<PathBuf> {
         // The store may have changed since it was opened. Check it again
@@ -203,7 +208,8 @@ impl SystemStore {
                 .map(drop)
                 .map_err(io::Error::from)
         };
-        crate::store::import_verbatim(&self.path(), check, store_path, (nar_size, nar_hash), nar)
+        let expected = (nar_size, nar_hash);
+        crate::store::import_verbatim(&self.path(), check, store_path, expected, references, nar)
     }
 
     /// Claim `store_path` for a build that writes it in place, such as an
