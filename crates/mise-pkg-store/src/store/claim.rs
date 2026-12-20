@@ -842,7 +842,9 @@ fn private(file: &File, made: &rustix::fs::Stat) -> io::Result<()> {
     {
         use std::os::unix::ffi::OsStrExt;
         // ACLs are read by path, so the path must still name this entry
-        // once read.
+        // once read. Only someone who can rename entries along the path
+        // could swap it away and back while it is read, and they could
+        // replace the published output anyway: see [Claim::move_out].
         let path = rustix::fs::getpath(file).map_err(errno)?;
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
         let acl = exacl::getfacl(path, exacl::AclOption::SYMLINK_ACL);
@@ -1055,9 +1057,12 @@ impl Claim {
     /// first. This waits for installations into the store to finish, so
     /// never call it while this process holds a lock on the same store.
     ///
-    /// A copy is made of new entries in `to`'s directory. On macOS a
-    /// directory that gives new entries an ACL is refused, since one could
-    /// let others change the copy before it is published. Only the copy
+    /// Use a `to` whose every directory only you can change: whoever can
+    /// rename entries along that path can replace the output once it is
+    /// moved, and nothing here can stop them. A copy is made of new entries
+    /// in `to`'s directory. On macOS a directory that gives new entries an
+    /// ACL is refused, since one could let others change the copy, even
+    /// with no say over the path. Only the copy
     /// made here is published: if another entry takes its temporary name,
     /// this fails and the output stays. An error that says the output is at
     /// `to` came after the rename: `to` holds it, but may not be durable
