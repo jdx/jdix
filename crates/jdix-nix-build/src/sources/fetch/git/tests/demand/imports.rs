@@ -188,9 +188,10 @@ fn verified_pack_does_not_authorize_a_generated_import() {
 
 #[test]
 fn git_retry_does_not_reset_the_import_budget() {
-    let expr = (0..8).fold("import producer".to_string(), |name, _| {
-        format!("import (mk {{name = {name};}})")
-    });
+    let limit = crate::sources::MAX_IMPORTED_OUTPUTS;
+    let expr = format!(
+        "let go = n: name: if n == 0 then name else go (n - 1) (import (mk {{ inherit name; }})); in go {limit} (import producer)"
+    );
     let root = nested(false, &expr);
     let inputs = root
         .fetch::<io::Empty>(|_| panic!("unexpected fetch"))
@@ -209,8 +210,8 @@ fn git_retry_does_not_reset_the_import_budget() {
         |_| -> io::Result<io::Empty> { panic!("network") },
         |producer, _| {
             calls += 1;
-            assert!(calls <= 8);
-            let bytes = if calls == 8 {
+            assert!(calls <= limit);
+            let bytes = if calls == limit {
                 generated()
             } else {
                 snapshot(format!(r#""step-{calls}""#))
@@ -221,7 +222,7 @@ fn git_retry_does_not_reset_the_import_budget() {
     let err = result.err().unwrap().to_string();
     assert!(err.contains("import from derivation limit"), "{err}");
     assert_eq!(cache.opens.get(), 1);
-    assert_eq!(calls, 8);
+    assert_eq!(calls, limit);
 }
 
 #[test]

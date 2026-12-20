@@ -38,8 +38,8 @@ impl LocalFlake {
     ///
     /// This opt-in does not enable shell hooks, builders, or network access
     /// on its own. Review all producers before realizing them. Errors from
-    /// the callback stop evaluation. At most eight distinct outputs and
-    /// 256 MiB of generated archives are retained per call.
+    /// the callback stop evaluation. At most 64 distinct outputs and
+    /// 512 MiB of generated archives are retained per call.
     pub fn resolve_with_imports_trusted(
         &self,
         inputs: &FetchedSources,
