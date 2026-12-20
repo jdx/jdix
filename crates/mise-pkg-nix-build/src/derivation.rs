@@ -11,7 +11,8 @@ mod develop;
 pub use develop::DevShellLibraries;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use develop::{
-    DataVariables, DevEnvironment, DevShellEnv, DevShellOutput, DevShellPlan, ShellVariable,
+    DataVariables, DevEnvironment, DevShellEnv, DevShellLaunch, DevShellOutput, DevShellPlan,
+    DevShellProgram, HookExports, ShellVariable,
 };
 
 mod fixed;

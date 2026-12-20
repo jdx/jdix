@@ -110,7 +110,8 @@ pub use derivation::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{
-    DataVariables, DevEnvironment, DevShellEnv, DevShellOutput, DevShellPlan, ShellVariable,
+    DataVariables, DevEnvironment, DevShellEnv, DevShellLaunch, DevShellOutput, DevShellPlan,
+    DevShellProgram, HookExports, ShellVariable,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits};

@@ -7,37 +7,53 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::process::Output;
 
-/// Run after setup instead of a command. Lists every exported scalar
-/// variable and then the shell functions on stdout, NUL-separated, using only
-/// Bash builtins. Bash values cannot contain NUL. Names start with a letter
-/// or underscore, so these 53 prefixes enumerate them all without `eval`.
-/// Names starting with [RESERVED] are the script's own and are dropped.
+/// List every exported scalar variable on stdout as `E<name>\0<value>\0`
+/// records, using only Bash builtins. Bash values cannot contain NUL. Names
+/// start with a letter or underscore, so these 53 prefixes enumerate them
+/// all without `eval`. Names starting with [RESERVED] are the scripts' own
+/// and are dropped when parsed.
 ///
-/// A `passAsFile` attribute `name` reaches setup as `namePath`, a file in
-/// the private build directory. The script also lists the file's contents
-/// as `name`, unless setup exported that name itself, and `namePath` is
-/// dropped like every other private path.
-pub(super) const CAPTURE: &str = r#"
-# Nothing setup left may write to stderr from here on: traps, tracing and
-# verbose mode only describe how setup ran, never what it left behind.
-# Setup's aliases would replace the script's own commands, such as `exec`
-# or `exit`, from the next command Bash reads on.
-builtin shopt -u expand_aliases
-builtin trap - EXIT DEBUG RETURN ERR
-builtin set +euvx
-# Setup's own exports of the script's names are listed first, so that they
-# are reported as dropped, using positional parameters rather than a
-# variable setup could have set. `declare -p` describes a nameref itself,
-# not the variable it names.
+/// With `pass_as_file`, for setup in the sandbox only: a `passAsFile`
+/// attribute `name` reaches setup as `namePath`, a file in the private build
+/// directory. The list also has the file's contents as `name`, unless setup
+/// exported that name itself, and `namePath` is dropped like every other
+/// private path. A hook on the host never gets this: its record holds only
+/// what it exported.
+macro_rules! list_exports {
+    () => {
+        concat!(
+            list_exports!(@unset),
+            list_exports!(@loop),
+            list_exports!(@end)
+        )
+    };
+    (pass_as_file) => {
+        concat!(
+            list_exports!(@unset),
+            list_exports!(@read_errors),
+            list_exports!(@loop),
+            list_exports!(@pass_as_file),
+            list_exports!(@end)
+        )
+    };
+    (@unset) => {
+        r#"
+# Exports of the list's own names are listed first, so that they are
+# reported as dropped, using positional parameters rather than a variable
+# setup or a hook could have set. `declare -p` describes a nameref itself,
+# not the variable it names. A pattern match, not `=~`, which would replace
+# a hook's `BASH_REMATCH`: the attributes are the declaration's second word.
 builtin set -- mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value mise_dev_read
 while (( $# )); do
-    if [[ $(builtin declare -p "$1" 2>/dev/null) =~ ^declare\ -[a-zA-Z]*x ]]; then
-        builtin printf 'E%s\0\0' "$1" || exit 125
+    builtin set -- "$(builtin declare -p "$1" 2>/dev/null)" "$@"
+    builtin set -- "${1#declare -}" "${@:2}"
+    if [[ ${1%% *} == *x* ]]; then
+        builtin printf 'E%s\0\0' "$2" || builtin exit 125
     fi
-    builtin shift
+    builtin shift 2
 done
-# Setup cannot make the script's own variables read-only: the loop would
-# then skip variables, or all of them, and report an empty environment.
+# Setup or a hook cannot make the list's own variables read-only: the loop
+# would then skip variables, or all of them, and report an empty list.
 # They are unset here directly: a check in a subshell with its own
 # redirection passes when no descriptor is left for it. `unset -n` clears a
 # nameref itself rather than the variable it names, and leaves an ordinary
@@ -49,9 +65,17 @@ else
     builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value mise_dev_read
 fi || {
     builtin printf 'setup made a mise_dev_ variable read-only\n' >&2
-    exit 125
+    builtin exit 125
 }
+"#
+    };
+    (@read_errors) => {
+        r#"
 mise_dev_read=
+"#
+    };
+    (@loop) => {
+        r#"
 for mise_dev_name in \
     "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}" "${!H@}" \
     "${!I@}" "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}" "${!O@}" "${!P@}" \
@@ -61,7 +85,7 @@ for mise_dev_name in \
     "${!o@}" "${!p@}" "${!q@}" "${!r@}" "${!s@}" "${!t@}" "${!u@}" "${!v@}" \
     "${!w@}" "${!x@}" "${!y@}" "${!z@}" "${!_@}"; do
     # Bash 4.4 reports attributes directly. Older Bash, such as macOS's
-    # /bin/bash in tests, needs one declare per variable.
+    # /bin/bash, needs one declare per variable.
     # A nameref is not in the environment, only what it names, and
     # `${!name@a}` reports the attributes of the variable it names. `test`,
     # not `[[`, because Bash 3.2 rejects `-R` while parsing.
@@ -72,12 +96,16 @@ for mise_dev_name in \
         mise_dev_attrs=$(builtin declare -p "$mise_dev_name" 2>/dev/null)
         # The loop just listed this name, so no attributes means the
         # command substitution failed, for example with no descriptor left.
-        [[ -n $mise_dev_attrs ]] || exit 125
+        [[ -n $mise_dev_attrs ]] || builtin exit 125
         mise_dev_attrs=${mise_dev_attrs#declare -}
         mise_dev_attrs=${mise_dev_attrs%% *}
     fi
     [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aAn]* ]] || continue
-    builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || exit 125
+    builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || builtin exit 125
+"#
+    };
+    (@pass_as_file) => {
+        r#"
     if [[ $mise_dev_name == ?*Path && -n ${NIX_BUILD_TOP-} &&
         ${!mise_dev_name} == "$NIX_BUILD_TOP"/.attr-* && -f ${!mise_dev_name} ]]; then
         # Setup's own export of the attribute wins, as in the environment,
@@ -94,7 +122,7 @@ for mise_dev_name in \
             mise_dev_attrs=$(builtin declare -p "$mise_dev_base" 2>/dev/null)
             # The name is set, so no attributes means the command
             # substitution failed.
-            [[ -n $mise_dev_attrs ]] || exit 125
+            [[ -n $mise_dev_attrs ]] || builtin exit 125
             mise_dev_attrs=${mise_dev_attrs#declare -}
             mise_dev_attrs=${mise_dev_attrs%% *}
         fi
@@ -121,45 +149,71 @@ for mise_dev_name in \
             mise_dev_value=
             mise_dev_read=open
             if builtin declare -F exec > /dev/null; then
-                mise_dev_value=$(builtin declare -f exec) || exit 125
-                [[ -n $mise_dev_value ]] || exit 125
+                mise_dev_value=$(builtin declare -f exec) || builtin exit 125
+                [[ -n $mise_dev_value ]] || builtin exit 125
                 builtin unset -f exec 2> /dev/null || mise_dev_read=each
             fi
             if [[ $mise_dev_read == open ]]; then
-                exec 2>| "$NIX_BUILD_TOP/.mise-dev-read" || exit 125
+                exec 2>| "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
                 if [[ -n $mise_dev_value ]]; then
-                    builtin eval "$mise_dev_value" || exit 125
+                    builtin eval "$mise_dev_value" || builtin exit 125
                 fi
             else
-                builtin true >| "$NIX_BUILD_TOP/.mise-dev-read" || exit 125
+                builtin true >| "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
             fi
         fi
         mise_dev_value=
         mise_dev_attrs=whole
         if [[ $mise_dev_read == open ]]; then
             { IFS= builtin read -r -d '' mise_dev_value && mise_dev_attrs=nul; builtin true; } \
-                < "${!mise_dev_name}" || exit 125
+                < "${!mise_dev_name}" || builtin exit 125
         else
             { IFS= builtin read -r -d '' mise_dev_value && mise_dev_attrs=nul; builtin true; } \
-                < "${!mise_dev_name}" 2>> "$NIX_BUILD_TOP/.mise-dev-read" || exit 125
+                < "${!mise_dev_name}" 2>> "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
         fi
-        [[ ! -s $NIX_BUILD_TOP/.mise-dev-read ]] || exit 125
+        [[ ! -s $NIX_BUILD_TOP/.mise-dev-read ]] || builtin exit 125
         if [[ $mise_dev_attrs == nul ]]; then
-            builtin printf 'D%s\0' "$mise_dev_base" || exit 125
+            builtin printf 'D%s\0' "$mise_dev_base" || builtin exit 125
         else
-            builtin printf 'E%s\0%s\0' "$mise_dev_base" "$mise_dev_value" || exit 125
+            builtin printf 'E%s\0%s\0' "$mise_dev_base" "$mise_dev_value" || builtin exit 125
         fi
     fi
+"#
+    };
+    (@end) => {
+        r#"
 done
+builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
+"#
+    };
+}
+pub(super) use list_exports;
+
+/// Run after setup instead of a command: list the exported variables, then
+/// the shell functions after an `F`, NUL-terminated.
+pub(super) const CAPTURE: &str = concat!(
+    r#"
+# Nothing setup left may write to stderr from here on: traps, tracing and
+# verbose mode only describe how setup ran, never what it left behind.
+# Setup's aliases would replace the script's own commands, such as `exec`,
+# from the next command Bash reads on. Only here: a hook's session keeps
+# its aliases.
+builtin shopt -u expand_aliases
+builtin trap - EXIT DEBUG RETURN ERR
+builtin set +euvx
+"#,
+    list_exports!(pass_as_file),
+    r#"
 builtin printf 'F' || exit 125
 builtin declare -f || exit 125
 builtin printf '\0' || exit 125
 exit 0
-"#;
+"#
+);
 
 /// Host identity, the sandbox's private directories and setup's own
 /// control variables. None of them describes the shell's inputs.
-const SANDBOX_ONLY: [&str; 21] = [
+pub(super) const SANDBOX_ONLY: [&str; 21] = [
     "HOME",
     "USER",
     "LOGNAME",
@@ -200,7 +254,7 @@ const ENTRY_LIMIT: Option<usize> = if cfg!(target_os = "linux") {
 };
 
 /// Whether no program could start with `name=value` in its environment.
-fn too_long(name: &[u8], value: &[u8]) -> bool {
+pub(super) fn too_long(name: &[u8], value: &[u8]) -> bool {
     ENTRY_LIMIT.is_some_and(|limit| name.len() + value.len() + 2 > limit)
 }
 
@@ -338,17 +392,53 @@ impl DevShellEnv {
     }
 }
 
-/// Each record is a name and its value, or no value when no variable could
-/// carry it: a `passAsFile` attribute whose contents hold a NUL, or an entry
-/// too long to launch a program with, whatever its encoding.
-type Records = Vec<(String, Option<String>)>;
+/// A variable and its value, or no value when no variable could carry it:
+/// `passAsFile` contents that hold a NUL, or an entry too long to launch a
+/// program with, whatever its encoding.
+type Record = (String, Option<String>);
 
-fn split(stdout: &[u8]) -> Result<(Records, String), BuildError> {
-    let malformed = || BuildError::Invalid("malformed development shell capture".into());
-    let text = |bytes: &[u8]| {
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| BuildError::Unsupported("non-UTF-8 development shell environment".into()))
-    };
+fn split(stdout: &[u8]) -> Result<(Vec<Record>, String), BuildError> {
+    match records(stdout)? {
+        (records, Some(functions)) => Ok((records, functions)),
+        (_, None) => Err(malformed()),
+    }
+}
+
+fn malformed() -> BuildError {
+    BuildError::Invalid("malformed development shell capture".into())
+}
+
+fn text(bytes: &[u8]) -> Result<String, BuildError> {
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| BuildError::Unsupported("non-UTF-8 development shell environment".into()))
+}
+
+/// Exported variables in order, and the functions if the stream has them.
+/// A variable has no value when no variable could carry it (see [Record]).
+pub(super) type Records = (Vec<Record>, Option<String>);
+
+/// Parse `E` and `D` records up to the end, or up to an `F` and its
+/// NUL-terminated functions.
+pub(super) fn records(stdout: &[u8]) -> Result<Records, BuildError> {
+    let (raw, functions) = raw_records(stdout)?;
+    let records = raw
+        .into_iter()
+        .map(|(name, value)| {
+            // Checked before decoding, so an entry too long to launch with
+            // is dropped whatever its encoding.
+            let value = value.filter(|value| !too_long(name, value));
+            Ok((text(name)?, value.map(text).transpose()?))
+        })
+        .collect::<Result<_, BuildError>>()?;
+    Ok((records, functions.map(text).transpose()?))
+}
+
+/// [records] as bytes, for a listing whose values need not be UTF-8.
+pub(super) type RawRecords<'a> = (Vec<(&'a [u8], Option<&'a [u8]>)>, Option<&'a [u8]>);
+
+/// Split a listing into its records and the functions, if any, without
+/// decoding them.
+pub(super) fn raw_records(stdout: &[u8]) -> Result<RawRecords<'_>, BuildError> {
     let mut records = Vec::new();
     let mut rest = stdout;
     loop {
@@ -358,25 +448,22 @@ fn split(stdout: &[u8]) -> Result<(Records, String), BuildError> {
                 let name = fields.next().ok_or_else(malformed)?;
                 let value = fields.next().ok_or_else(malformed)?;
                 rest = fields.next().ok_or_else(malformed)?;
-                let value = match too_long(name, value) {
-                    true => None,
-                    false => Some(text(value)?),
-                };
-                records.push((text(name)?, value));
+                records.push((name, Some(value)));
             }
             Some((b'D', tail)) => {
-                let (name, tail) =
-                    tail.split_at(tail.iter().position(|&b| b == 0).ok_or_else(malformed)?);
-                rest = &tail[1..];
-                records.push((text(name)?, None));
+                let mut fields = tail.splitn(2, |&b| b == 0);
+                let name = fields.next().ok_or_else(malformed)?;
+                rest = fields.next().ok_or_else(malformed)?;
+                records.push((name, None));
             }
             Some((b'F', tail)) => {
                 let functions = tail.strip_suffix(b"\0").ok_or_else(malformed)?;
                 if functions.contains(&0) {
                     return Err(malformed());
                 }
-                return Ok((records, text(functions)?));
+                return Ok((records, Some(functions)));
             }
+            None => return Ok((records, None)),
             _ => return Err(malformed()),
         }
     }
