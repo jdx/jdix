@@ -21,6 +21,35 @@ use std::path::{Path, PathBuf};
 pub use fingerprint::Check;
 pub use restore::{Restored, restore_store};
 
+/// Maximum byte length of a relocation prefix guaranteed to fit every valid
+/// store path, including any dangling reference (`/nix/store/<32>-x`).
+pub const MAX_PREFIX_LEN: usize = paths::MAX_PREFIX_LEN;
+
+/// Fail closed if `prefix` is too long for any path in `store_paths` or for
+/// the shortest possible dangling store reference ([MAX_PREFIX_LEN]).
+/// Callers should run this before fetching or realizing a closure.
+pub fn check_prefix_len<'a>(
+    prefix: &Path,
+    store_paths: impl IntoIterator<Item = &'a str>,
+) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let len = prefix.as_os_str().as_bytes().len();
+    for path in store_paths {
+        if path.len() <= len + 1 {
+            return Err(unsupported(format!(
+                "prefix cannot fit {path} (maximum {} bytes; at most {MAX_PREFIX_LEN} bytes fits every store path), use a shorter prefix",
+                path.len().saturating_sub(2)
+            )));
+        }
+    }
+    if len > MAX_PREFIX_LEN {
+        return Err(unsupported(format!(
+            "prefix ({len} bytes) exceeds the {MAX_PREFIX_LEN}-byte maximum guaranteed to fit every store reference, use a shorter prefix"
+        )));
+    }
+    Ok(())
+}
+
 /// Check only the character set of a prospective relocation prefix.
 /// Paths are embedded verbatim in shebangs, shell fragments and runpaths.
 /// Accept Unicode letters and numbers plus common decomposed accents, but
