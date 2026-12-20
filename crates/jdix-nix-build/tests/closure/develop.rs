@@ -558,6 +558,75 @@ fn a_recorded_shell_fetches_an_uncached_input_then_restores_offline() {
 }
 
 #[test]
+fn a_structured_shell_plans_and_restores_offline_on_linux_and_refuses_on_macos() {
+    let (root, _) = super::replay::package("root\n");
+    let mut shell = closure();
+    let drv = &mut shell.derivations.get_mut(ROOT_DRV).unwrap().json;
+    let mut attrs = drv["env"].take();
+    attrs.as_object_mut().unwrap().remove("out");
+    attrs["outputs"] = json!(["out"]);
+    attrs["arr"] = json!(["one", "two"]);
+    attrs["env"] = json!({"FROM_STRUCTURED": "1"});
+    drv["env"] = json!({"out": OUT});
+    drv["structuredAttrs"] = attrs;
+
+    let mut cache = FakeCache::new();
+    populate(
+        &mut cache,
+        b"not executed",
+        &[BUSYBOX, TOOL, STDENV, BUILDER],
+    );
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let planned = root.plan_dev_shell_recorded(
+        &shell,
+        &client,
+        dirs.build_dirs(),
+        PlanOptions::new(),
+        |key| cache.fetch(key),
+    );
+    if cfg!(target_os = "macos") {
+        let Err(error) = planned else {
+            panic!("macOS relocated dev shells must keep refusing structured attributes");
+        };
+        assert!(
+            matches!(&error, BuildError::Unsupported(msg) if msg.contains("structured attributes")),
+            "{error}"
+        );
+        assert!(cache.requests.borrow().is_empty());
+        return;
+    }
+
+    let planned = planned.unwrap();
+    let upstream = Upstream::new(SRC_URL, SRC_TEXT);
+    let (plan, receipt) = planned
+        .realize_dev_shell_trusted_with_downloads(&shell, |url| upstream.get(url))
+        .unwrap();
+    assert_eq!(plan.shell_hook(), None);
+    let path = dirs.store.parent().unwrap().join("structured-receipt");
+    let pin = receipt.publish(&path).unwrap();
+    let receipt = jdix_nix_build::LocalBuildReceipt::open(&path, pin).unwrap();
+    receipt
+        .restore_dev_shell(
+            &root,
+            &shell,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+        )
+        .unwrap();
+
+    // Injecting a startup variable into structuredAttrs or env.* still refuses restore.
+    let mut bad = shell.clone();
+    bad.derivations.get_mut(ROOT_DRV).unwrap().json["structuredAttrs"]["env"]["PROMPT_COMMAND"] =
+        json!("evil");
+    assert!(matches!(
+        receipt.restore_dev_shell(&root, &bad, &client, dirs.build_dirs(), PlanOptions::new()),
+        Err(BuildError::Unsupported(_))
+    ));
+}
+
+#[test]
 #[cfg_attr(
     target_os = "linux",
     ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"
