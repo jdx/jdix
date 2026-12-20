@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-conda"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "bzip2",
  "hex",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "serde",
 ]
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-index"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1271,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-nix-eval"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "hex",
  "md-5",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-relocate"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "data-encoding",
  "exacl",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-store"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
