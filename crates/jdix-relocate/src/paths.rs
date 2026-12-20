@@ -431,6 +431,15 @@ impl Paths {
     }
 
     pub fn link(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
+        // A relative link that climbs past `/nix/store` (such as systemd's
+        // `lib/environment.d/99-environment.conf -> ../../../../../etc/environment`
+        // at depth 3) would resolve inside the user's own directories under a
+        // deeper private prefix if copied verbatim. Resolve it against
+        // `/nix/store/<object>/...` and check the resulting absolute target
+        // against the external allowlist, writing it as an absolute link.
+        if let Some(resolved) = resolve_climbing(target, depth) {
+            return resolved;
+        }
         // The private cache encodes absolute dependency links with exactly
         // enough parents to reach the store. Map the original object name
         // through this closure just like an absolute Nix link.
@@ -439,17 +448,6 @@ impl Paths {
                 .to_str()
                 .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
         {
-            // More parents than reach the store: an upstream relative link
-            // that climbs out of it, such as systemd's
-            // lib/environment.d/99-environment.conf -> ../../../../../etc/environment.
-            // Under a deeper private prefix it would resolve inside the
-            // user's own directories, so it is refused, by name.
-            if path == ".." || path.starts_with("../") {
-                return Err(unsupported(format!(
-                    "symlink to {} leaves the Nix store",
-                    target.display()
-                )));
-            }
             if !path.contains('/')
                 || path.ends_with("/.")
                 || path.split('/').any(|c| matches!(c, "" | ".."))
@@ -466,6 +464,9 @@ impl Paths {
             // such as /nix//store/./<object>. Keep the suffix byte-for-byte:
             // trailing slashes and /. require a directory.
             let Ok(relative) = target.strip_prefix(STORE) else {
+                if depth > 0 && allowed_external(target) {
+                    return Ok(target.to_path_buf());
+                }
                 return Err(unsupported(format!(
                     "external symlink to {}",
                     target.display()
@@ -532,6 +533,88 @@ impl Paths {
         relocated.extend_from_slice(local.file_name().unwrap().as_bytes());
         relocated.extend_from_slice(suffix.as_bytes());
         Ok(PathBuf::from(OsStr::from_bytes(&relocated)))
+    }
+}
+
+/// Host locations outside `/nix/store` that a private object's non-root
+/// symlink may point to, always written as an absolute link without `..`.
+fn allowed_external(target: &Path) -> bool {
+    let raw = target.as_os_str().as_bytes();
+    if !target.is_absolute()
+        || target.components().any(|c| {
+            !matches!(
+                c,
+                Component::RootDir | Component::CurDir | Component::Normal(_)
+            )
+        })
+    {
+        return false;
+    }
+    if target == Path::new("/dev/null") {
+        return !raw.ends_with(b"/") && !raw.ends_with(b"/.");
+    }
+    target.starts_with("/etc") || target.starts_with("/run")
+}
+
+/// Resolve a relative symlink at `depth` (> 0) that climbs past `/nix/store`
+/// (`parents > depth`) against `/nix/store/<object>/...`, returning the
+/// allowlisted absolute target or refusing it by name.
+fn resolve_climbing(target: &Path, depth: usize) -> Option<io::Result<PathBuf>> {
+    let raw = target.as_os_str().as_bytes();
+    if depth == 0 || raw.starts_with(b"/") {
+        return None;
+    }
+    let mut parents = 0;
+    let mut offset = 0;
+    let mut has_tail = false;
+    for component in raw.split(|&b| b == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => parents += 1,
+            _ => {
+                has_tail = true;
+                break;
+            }
+        }
+        offset += component.len() + 1;
+    }
+    if parents <= depth {
+        return None;
+    }
+    let leave = || {
+        unsupported(format!(
+            "symlink to {} leaves the Nix store",
+            target.display()
+        ))
+    };
+    let tail = if has_tail { &raw[offset..] } else { &[][..] };
+    if tail.split(|&b| b == b'/').any(|c| c == b"..") {
+        return Some(Err(leave()));
+    }
+    let extra = parents - depth;
+    let mut resolved = if extra == 1 {
+        b"/nix".to_vec()
+    } else {
+        b"/".to_vec()
+    };
+    for part in tail.split(|&b| b == b'/') {
+        if matches!(part, b"" | b".") {
+            continue;
+        }
+        if !resolved.ends_with(b"/") {
+            resolved.push(b'/');
+        }
+        resolved.extend_from_slice(part);
+    }
+    if (tail.ends_with(b"/") || tail.ends_with(b"/.") || tail == b".") && !resolved.ends_with(b"/")
+    {
+        resolved.push(b'/');
+    }
+    let external = PathBuf::from(OsStr::from_bytes(&resolved));
+    if allowed_external(&external) {
+        Some(Ok(external))
+    } else {
+        Some(Err(leave()))
     }
 }
 
