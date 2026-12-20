@@ -177,6 +177,8 @@ enum Kind {
     Git(GitCheckout),
     /// Reconstruct a module's content-pinned NAR from its Go proxy ZIP.
     GoModule(GoModule),
+    /// Pure inline file contents realized locally without a download or builder.
+    Inline(Vec<u8>),
 }
 
 struct Recipe {
@@ -383,8 +385,12 @@ impl Recipe {
             .filter(|url| downloadable(url)))
     }
 
-    /// Whether [Self::urls] is nonempty with the mirrors list's contents `list`.
+    /// Whether [Self::urls] is nonempty with the mirrors list's contents `list`,
+    /// or the recipe produces its output locally without downloading.
     fn has_url(&self, drv: &str, list: Option<&[u8]>) -> Result<bool, BuildError> {
+        if matches!(self.kind, Kind::Inline(_)) {
+            return Ok(true);
+        }
         let mirrors = match (&self.mirrors, list) {
             (Some(mirrors), Some(text)) => parse_mirrors(text, mirrors)?,
             _ => BTreeMap::new(),
@@ -506,6 +512,7 @@ impl Fixed {
                     .or_else(|| zig_mirrors(&json, method, hash, &inputs))
                     .or_else(|| pypi_download(&json, method, &inputs))
                     .or_else(|| unstructured_fetchurl(&json, method, hash, &inputs, input_outputs))
+                    .or_else(|| inline_shell_file(&json, method, &inputs))
                     .unwrap_or_else(|| {
                         Err("unsupported fetcher without structured fetchurl attributes".into())
                     })
@@ -686,6 +693,10 @@ impl Fixed {
                 "{}: public Go proxy fetch requires host approval",
                 self.drv
             )));
+        }
+        if let Kind::Inline(bytes) = &recipe.kind {
+            let object = self.write_inline(bytes, directory)?;
+            return Ok((object, FixedSource::Download));
         }
         let mirrors = match &recipe.mirrors {
             Some(list) => mirror_list(pool, list)?,
@@ -895,6 +906,7 @@ impl Fixed {
                     .map_err(|_| BuildError::Output(path.clone()))?;
             }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
+            Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
             Kind::GoModule(module) => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
@@ -969,6 +981,22 @@ impl Fixed {
         // Check what landed on disk, not only the archive.
         self.verify(&path)
             .map_err(|_| BuildError::Output(path.clone()))?;
+        Ok(LocalObject {
+            store_path: self.store_path(),
+            nar_hash: nix32(&nar_digest::<Sha256>(&path)?.into()),
+            path,
+            references: BTreeSet::new(),
+        })
+    }
+
+    fn write_inline(&self, bytes: &[u8], directory: &Path) -> Result<LocalObject, BuildError> {
+        let path = directory.join(&self.out);
+        let mut file = fs::File::create_new(&path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        set_mode(&path, 0o444)?;
+        self.verify(&path)?;
         Ok(LocalObject {
             store_path: self.store_path(),
             nar_hash: nix32(&nar_digest::<Sha256>(&path)?.into()),
@@ -1710,6 +1738,112 @@ fn pypi_download(
     })())
 }
 
+/// Recognize a pure inline `/bin/sh -c` fixed-output derivation with no inputs
+/// that writes literal file contents directly to `$out` (for example,
+/// `echo cli128 > $out`, `: > $out`, or `touch $out`).
+///
+/// The bytes are synthesized natively without running a shell and verified
+/// against the derivation's pinned hash before becoming a store object.
+fn inline_shell_file(
+    json: &Json,
+    method: Method,
+    inputs: &BTreeSet<Input>,
+) -> Option<Result<Recipe, String>> {
+    if !inputs.is_empty() || json.builder != "/bin/sh" {
+        return None;
+    }
+    let [flag, script] = json.args.as_slice() else {
+        return None;
+    };
+    if flag != "-c" {
+        return None;
+    }
+    let bytes = parse_inline_shell_file(script)?;
+    Some((|| {
+        if json
+            .env
+            .get("passAsFile")
+            .is_some_and(|names| !names.is_empty())
+        {
+            return Err("passAsFile is unsupported".into());
+        }
+        let declared = match json.env.get("outputHashMode").map(String::as_str) {
+            None | Some("") => method,
+            Some("flat") => Method::Flat,
+            Some("recursive" | "nar") => Method::Nar,
+            Some(other) => return Err(format!("outputHashMode {other} is unsupported")),
+        };
+        if declared != method {
+            return Err("outputHashMode disagrees with the output".into());
+        }
+        Ok(Recipe {
+            urls: Vec::new(),
+            mirrors: None,
+            kind: Kind::Inline(bytes),
+            fallback: false,
+        })
+    })())
+}
+
+fn is_out_var(token: &str) -> bool {
+    matches!(token, "$out" | "\"$out\"" | "${out}" | "\"${out}\"")
+}
+
+/// Words whose `echo` output is identical across POSIX shells (no flags,
+/// escapes, quotes, globs or expansions).
+fn plain_echo_word(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-:@%,/".contains(&b))
+}
+
+fn parse_inline_shell_file(script: &str) -> Option<Vec<u8>> {
+    let script = script.trim();
+    if script.is_empty() || script.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+        return None;
+    }
+    let tokens: Vec<&str> = script.split_ascii_whitespace().collect();
+    if let ["touch", target] = tokens.as_slice()
+        && is_out_var(target)
+    {
+        return Some(Vec::new());
+    }
+    let (left, right) = script.split_once('>')?;
+    if right.contains('>') || !is_out_var(right.trim()) {
+        return None;
+    }
+    // In POSIX sh, a digit-only token immediately before `>` with no
+    // intervening whitespace is an IO_NUMBER file-descriptor redirection
+    // (e.g. `1>$out` or `2>$out`), not an operand.
+    if !left.is_empty() && !left.ends_with(|c: char| c.is_ascii_whitespace()) {
+        let trailing = left
+            .rsplit_once(|c: char| c.is_ascii_whitespace())
+            .map_or(left, |(_, w)| w);
+        if trailing.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let left = left.trim();
+    if left.is_empty() || matches!(left, ":" | "true") {
+        return Some(Vec::new());
+    }
+    let mut words = left.split_ascii_whitespace();
+    if words.next() != Some("echo") {
+        return None;
+    }
+    let args: Vec<&str> = words.collect();
+    if args.first().is_some_and(|w| w.starts_with('-')) {
+        return None;
+    }
+    if !args.iter().all(|w| plain_echo_word(w)) {
+        return None;
+    }
+    let mut bytes = args.join(" ").into_bytes();
+    bytes.push(b'\n');
+    Some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1726,5 +1860,53 @@ mod tests {
         assert!(!is_fetchzip(&format!(
             "{FETCHZIP_HEAD}download.tar.gz{FETCHZIP_TAIL}rm -r $out\n"
         )));
+    }
+
+    #[test]
+    fn inline_shell_file_parses_only_pure_literal_writes() {
+        assert_eq!(
+            parse_inline_shell_file("echo cli128 > $out"),
+            Some(b"cli128\n".to_vec())
+        );
+        assert_eq!(
+            parse_inline_shell_file("echo cli128>$out"),
+            Some(b"cli128\n".to_vec())
+        );
+        assert_eq!(
+            parse_inline_shell_file("echo 1 > $out"),
+            Some(b"1\n".to_vec())
+        );
+        assert_eq!(
+            parse_inline_shell_file("echo hello world > \"${out}\"\n"),
+            Some(b"hello world\n".to_vec())
+        );
+        assert_eq!(parse_inline_shell_file("echo > $out"), Some(b"\n".to_vec()));
+        assert_eq!(parse_inline_shell_file(": > $out"), Some(Vec::new()));
+        assert_eq!(parse_inline_shell_file("> \"$out\""), Some(Vec::new()));
+        assert_eq!(parse_inline_shell_file("true > ${out}"), Some(Vec::new()));
+        assert_eq!(parse_inline_shell_file("touch $out"), Some(Vec::new()));
+
+        // Reject shell flags, escapes, expansions, descriptor redirections,
+        // pipelines and other targets.
+        for rejected in [
+            "",
+            "echo -n cli128 > $out",
+            "echo 'a\\nb' > $out",
+            "echo $HOME > $out",
+            "echo 1>$out",
+            "echo foo 2>$out",
+            "echo foo 2> $out",
+            "echo cli128 >> $out",
+            "echo cli128 > $out; touch /tmp/pwn",
+            "echo cli128 > $out\necho extra > $out",
+            "curl https://example.invalid > $out",
+            "echo cli128 > /tmp/out",
+        ] {
+            assert_eq!(
+                parse_inline_shell_file(rejected),
+                None,
+                "unexpectedly accepted {rejected:?}"
+            );
+        }
     }
 }
