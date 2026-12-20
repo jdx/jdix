@@ -235,7 +235,11 @@ pub enum DevShellProgram<'a> {
     Command(&'a [OsString]),
     /// An interactive Bash whose rcfile loads [DevShellLaunch::functions]
     /// and then runs the hook. The functions stay defined in the session.
-    /// The user's own `~/.bashrc` is not read, as with `nix develop`.
+    /// The user's own `~/.bashrc` is not read, as with `nix develop`. A
+    /// Bash built to read a system bashrc, such as Debian's
+    /// `/etc/bash.bashrc`, reads it first, as it does for every interactive
+    /// shell; `--norc` would skip the rcfile too. The values in
+    /// [DevShellLaunch::above] are set again after it and the hook.
     Bash,
 }
 
