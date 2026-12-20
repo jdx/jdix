@@ -129,6 +129,9 @@ pub struct DevShellPlan {
     /// The hook with resolved placeholders. On Linux the output is
     /// `/build/out` here, as in the rest of the environment.
     command_hook: Option<String>,
+    /// Safe build-directory slot name for each declared output.
+    #[cfg(target_os = "linux")]
+    output_slots: BTreeMap<String, String>,
 }
 
 /// A shell configuration that passed [DevShellPlan::preflight].
@@ -195,10 +198,12 @@ impl DevShellPlan {
         // On macOS the work directory is only known at execution. Rewrite
         // the resolved output placeholders there along with the inputs.
         #[cfg(target_os = "linux")]
+        let output_slots = output_slots(outputs.keys().cloned());
+        #[cfg(target_os = "linux")]
         {
             for (name, out) in &outputs {
                 let output = format!("{STORE}{out}");
-                let target = format!("/build/{name}");
+                let target = format!("/build/{}", output_slots[name]);
                 for value in plan
                     .env
                     .values_mut()
@@ -216,6 +221,8 @@ impl DevShellPlan {
             command_hook: plan.env.remove("shellHook"),
             plan,
             hook,
+            #[cfg(target_os = "linux")]
+            output_slots,
         })
     }
 
@@ -393,7 +400,12 @@ impl DevShellPlan {
             &[] as &[&OsStr],
             Command::output,
         )?;
-        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
+        DevShellEnv::parse(
+            output,
+            self.hook.as_deref(),
+            "/build",
+            self.plan.outputs.keys().map(String::as_str),
+        )
     }
 
     /// Run with inherited stdin, stdout and stderr, in a fresh private /build.
@@ -478,7 +490,7 @@ impl DevShellPlan {
                 name.clone(),
                 DevShellOutput {
                     store_path: format!("{STORE}{path}"),
-                    path: format!("/build/{name}"),
+                    path: format!("/build/{}", self.output_slots[name]),
                 },
             );
         }
@@ -662,7 +674,12 @@ impl DevShellPlan {
             .arg("/workspace")
             .output()
             .map_err(SandboxError::Launch)?;
-        DevShellEnv::parse(output, self.hook.as_deref(), "/build")
+        DevShellEnv::parse(
+            output,
+            self.hook.as_deref(),
+            "/build",
+            self.plan.outputs.keys().map(String::as_str),
+        )
     }
 
     /// Run the fixed `head` fragment, setup and then the fixed `tail`
@@ -832,5 +849,55 @@ impl<'a> Checkout<'a> {
             root: Workspace::ReadOnly(root),
             cwd: directory,
         })
+    }
+}
+
+/// Assign each declared output a safe, unique directory name under the
+/// private build directory.
+///
+/// The `out` output keeps the name `out` for compatibility. Every other
+/// output gets an `out-<index>` slot so names containing `=` or `?`,
+/// relative components like `.` or `..`, or case-folded pairs like `dev`
+/// and `Dev` never fail path validation, escape the build directory, or
+/// alias on case-insensitive volumes.
+pub(super) fn output_slots(outputs: impl IntoIterator<Item = String>) -> BTreeMap<String, String> {
+    let mut slots = BTreeMap::new();
+    let mut index = 0usize;
+    for name in outputs {
+        let slot = if name == "out" {
+            "out".to_owned()
+        } else {
+            let slot = format!("out-{index}");
+            index += 1;
+            slot
+        };
+        slots.insert(name, slot);
+    }
+    slots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_slots;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn output_slots_are_safe_unique_and_case_distinct() {
+        let slots = output_slots(
+            ["out", "Out", "dev", "Dev", "a=b", "c?d", ".", "..", "out-0"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert_eq!(slots["out"], "out");
+        let lowered: BTreeSet<String> = slots.values().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(lowered.len(), slots.len());
+        for slot in slots.values() {
+            assert!(
+                slot.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "unsafe slot {slot:?}"
+            );
+            assert!(!slot.is_empty());
+        }
     }
 }

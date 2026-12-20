@@ -340,11 +340,14 @@ impl DevShellEnv {
     }
 
     /// Parse the output of [CAPTURE]. `private` is the sandbox's build
-    /// directory as the shell saw it: a value naming it is dropped.
-    pub(super) fn parse(
+    /// directory as the shell saw it: a value naming it is dropped. Every
+    /// name in `outputs` is dropped regardless of its value, so setup cannot
+    /// reassign a declared non-`out` output variable into the host capture.
+    pub(super) fn parse<'a>(
         output: Output,
         hook: Option<&str>,
         private: &str,
+        outputs: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, BuildError> {
         if !output.status.success() {
             // Setup's output is the user's own project; keep only its end.
@@ -360,6 +363,7 @@ impl DevShellEnv {
                 tail.trim_end()
             )));
         }
+        let output_names: Vec<&str> = outputs.into_iter().collect();
         let (records, functions) = split(&output.stdout)?;
         let mut variables = BTreeMap::new();
         let mut dropped = Vec::new();
@@ -372,6 +376,7 @@ impl DevShellEnv {
                 continue;
             };
             let sandbox_only = SANDBOX_ONLY.contains(&name.as_str())
+                || output_names.contains(&name.as_str())
                 || name.starts_with(RESERVED)
                 || (matches!(name.as_str(), "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE")
                     && value == NO_CERT_FILE)
@@ -549,7 +554,7 @@ mod tests {
             let mut out = b"EBIG\0".to_vec();
             out.resize(out.len() + value_len, byte);
             out.extend_from_slice(b"\0F\0");
-            DevShellEnv::parse(output(&out), None, "/build")
+            DevShellEnv::parse(output(&out), None, "/build", [])
         };
         // `BIG=` plus the value plus the NUL, at the limit and one past it.
         let env = entry(LINUX - 5, b'x').unwrap();
@@ -581,7 +586,7 @@ mod tests {
             EMULTI\0line one\nline two=x\0\
             EEMPTY\0\0\
             Fgenphase () \n{ \n    echo hi\n}\n\0";
-        let env = DevShellEnv::parse(output(stdout), Some("echo hook"), "/build").unwrap();
+        let env = DevShellEnv::parse(output(stdout), Some("echo hook"), "/build", []).unwrap();
         assert_eq!(
             env.variables.keys().collect::<Vec<_>>(),
             [
@@ -597,10 +602,23 @@ mod tests {
         assert_eq!(env.dropped, ["HOME", "out", "SSL_CERT_FILE", "LEAK"]);
         assert!(env.functions.starts_with("genphase ()"));
         assert_eq!(env.hook.as_deref(), Some("echo hook"));
-        let again = DevShellEnv::parse(output(stdout), Some("echo hook"), "/build").unwrap();
+        let again = DevShellEnv::parse(output(stdout), Some("echo hook"), "/build", []).unwrap();
         assert_eq!(env.digest(), again.digest());
-        let other = DevShellEnv::parse(output(stdout), None, "/build").unwrap();
+        let other = DevShellEnv::parse(output(stdout), None, "/build", []).unwrap();
         assert_ne!(env.digest(), other.digest());
+    }
+
+    #[test]
+    fn drops_declared_non_out_outputs_even_when_reassigned() {
+        let stdout = b"Edev\0/safe/reassigned/dev\0\
+            Ebin\0/usr/local/bin\0\
+            Edoc\0/safe/doc\0\
+            EKEEP\0value\0\
+            F\0";
+        let env =
+            DevShellEnv::parse(output(stdout), None, "/build", ["out", "dev", "bin"]).unwrap();
+        assert_eq!(env.variables.keys().collect::<Vec<_>>(), ["KEEP", "doc"]);
+        assert_eq!(env.dropped, ["dev", "bin"]);
     }
 
     #[test]
@@ -661,7 +679,7 @@ mod tests {
              local=unexported\n{CAPTURE}"
         );
         let output = run_capture(&setup, top_str);
-        let env = DevShellEnv::parse(output, None, top_str).unwrap();
+        let env = DevShellEnv::parse(output, None, top_str, []).unwrap();
         assert_eq!(env.variables["text"], "a b\nc\n");
         assert_eq!(env.variables["kept"], "own");
         assert_eq!(env.variables["PLAIN"], "1");
@@ -677,7 +695,7 @@ mod tests {
             "export NIX_BUILD_TOP=\"$1\" binPath=\"$1/.attr-3\" textPath=\"$1/.attr-0\"\n\
              printf 'x\\0' >> \"$textPath\"\nexport PLAIN=1\n{CAPTURE}"
         );
-        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
         assert_eq!(env.variables["PLAIN"], "1");
         for name in ["bin", "text", "binPath", "textPath"] {
             assert!(env.dropped.contains(&name.to_owned()), "{name}: {env:?}");
@@ -705,7 +723,7 @@ mod tests {
                  export target=t\n    declare -n ref=target\nfi\n{CAPTURE}"
         );
         let output = run_capture(&setup, top_str);
-        let env = DevShellEnv::parse(output, None, top_str).unwrap();
+        let env = DevShellEnv::parse(output, None, top_str, []).unwrap();
         assert_eq!(env.variables["a"], "one");
         assert_eq!(env.variables["b"], "two");
         assert_eq!(env.variables["arr"], "three");
@@ -737,7 +755,7 @@ mod tests {
              trap 'echo debug >&2' DEBUG\nset -v\n{CAPTURE}"
         );
         let output = run_capture(&setup, top_str);
-        let env = DevShellEnv::parse(output, None, top_str).unwrap();
+        let env = DevShellEnv::parse(output, None, top_str, []).unwrap();
         assert_eq!(env.variables["text"], "text");
         assert!(env.functions.contains("command ()"), "{}", env.functions);
         assert!(env.functions.contains("exec ()"), "{}", env.functions);
@@ -758,7 +776,7 @@ mod tests {
         for prefix in [read_only, alias, trap] {
             let setup =
                 format!("export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\n{prefix}\n{CAPTURE}");
-            let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+            let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
             assert_eq!(env.variables["text"], "text", "{prefix}");
         }
         assert!(
@@ -770,7 +788,8 @@ mod tests {
                     top_str
                 ),
                 None,
-                top_str
+                top_str,
+                []
             )
             .unwrap()
             .functions
@@ -786,7 +805,7 @@ mod tests {
                     "export NIX_BUILD_TOP=\"$1\" memPath=\"$1/.attr-1\"\n{prefix}\n{CAPTURE}"
                 );
                 assert!(
-                    DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err(),
+                    DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).is_err(),
                     "{prefix}"
                 );
             }
@@ -798,8 +817,8 @@ mod tests {
         // The read-error file is opened only for a `passAsFile` read, so a
         // build directory setup left unwritable costs nothing else.
         let setup = format!("export NIX_BUILD_TOP=/nonexistent-build-top PLAIN=value\n{CAPTURE}");
-        let env =
-            DevShellEnv::parse(run_capture(&setup, "/"), None, "/nonexistent-build-top").unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, "/"), None, "/nonexistent-build-top", [])
+            .unwrap();
         assert_eq!(env.variables["PLAIN"], "value");
     }
 
@@ -823,18 +842,18 @@ mod tests {
              if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403)); then \
              declare -nx mise_dev_value=PLAIN; fi\nset -x\n{CAPTURE}"
         );
-        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
         assert_eq!(env.variables["PLAIN"], "original");
         assert_eq!(env.variables["text"], "text");
         // Setup's own declarations of the script's names are cleared, not
         // only namerefs: an integer `mise_dev_attrs` would hide every
         // variable's attributes.
         let setup = format!("export X=one\ndeclare -ix mise_dev_attrs=1\n{CAPTURE}");
-        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
         assert_eq!(env.variables["X"], "one");
         // A nameref is not an exported variable of its own.
         let setup = format!("export X=one\ndeclare -n R=X 2>/dev/null\n{CAPTURE}");
-        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).unwrap();
         assert_eq!(env.variables["X"], "one");
         assert!(!env.variables.contains_key("R"), "{env:?}");
     }
@@ -849,27 +868,27 @@ mod tests {
             "declare -rx mise_dev_value=theirs",
         ] {
             let setup = format!("export PLAIN=1\n{prefix}\n{CAPTURE}");
-            let error = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str)
+            let error = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, [])
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("read-only"), "{prefix}: {error}");
         }
         // A read-only reserved variable when no descriptor is left either.
         let setup = format!("export PLAIN=1\nreadonly mise_dev_name=x\nulimit -n 3\n{CAPTURE}");
-        assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err());
+        assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).is_err());
         // A passAsFile file that opens but cannot be read.
         #[cfg(target_os = "linux")]
         {
             let link = top.path().join(".attr-1");
             std::os::unix::fs::symlink("/proc/self/mem", &link).unwrap();
             let setup = format!("export NIX_BUILD_TOP=\"$1\" memPath=\"$1/.attr-1\"\n{CAPTURE}");
-            assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err());
+            assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).is_err());
         }
         // A passAsFile file that cannot be opened: no descriptor is left.
         std::fs::write(top.path().join(".attr-0"), "text").unwrap();
         let setup =
             format!("export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\nulimit -n 3\n{CAPTURE}");
-        assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err());
+        assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str, []).is_err());
     }
 
     #[test]
@@ -918,12 +937,12 @@ mod tests {
             b"Fa\0b\0",
         ] {
             assert!(
-                DevShellEnv::parse(output(stdout), None, "/build").is_err(),
+                DevShellEnv::parse(output(stdout), None, "/build", []).is_err(),
                 "{stdout:?}"
             );
         }
         assert!(matches!(
-            DevShellEnv::parse(output(b"Ebad\0\xff\0F\0"), None, "/build"),
+            DevShellEnv::parse(output(b"Ebad\0\xff\0F\0"), None, "/build", []),
             Err(BuildError::Unsupported(_))
         ));
         let failed = Output {
@@ -931,7 +950,7 @@ mod tests {
             stdout: Vec::new(),
             stderr: b"setup: missing input\n".to_vec(),
         };
-        let message = DevShellEnv::parse(failed, None, "/build")
+        let message = DevShellEnv::parse(failed, None, "/build", [])
             .unwrap_err()
             .to_string();
         assert!(message.contains("setup: missing input"), "{message}");

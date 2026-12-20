@@ -577,4 +577,29 @@ fn multi_output_and_non_out_dev_shells_plan_and_validate_outputs() {
         DevShellPlan::new(&closure2, &objects2),
         Err(BuildError::Invalid(_))
     ));
+
+    // Output names containing `?` and case-folded pairs plan cleanly
+    // because build-directory slots are normalized. (`=` is already rejected
+    // as an invalid environment variable key.)
+    for expr in [r#"[ "out" "c?d" ]"#, r#"[ "dev" "Dev" ]"#] {
+        let temp3 = tempfile::tempdir().unwrap();
+        let closure3 = make_closure(expr, "");
+        let objects3 = make_objects(temp3.path(), &closure3);
+        let plan3 = DevShellPlan::new(&closure3, &objects3);
+        assert!(plan3.is_ok(), "{expr}: {:?}", plan3.err());
+    }
+
+    // Relative-component output names `.` and `..` must be rejected.
+    for expr in [r#"[ "." ]"#, r#"[ ".." ]"#] {
+        let temp3 = tempfile::tempdir().unwrap();
+        let closure3 = make_closure(expr, "");
+        let objects3 = make_objects(temp3.path(), &closure3);
+        assert!(
+            matches!(
+                DevShellPlan::new(&closure3, &objects3),
+                Err(BuildError::Unsupported(_))
+            ),
+            "expected Unsupported for {expr}"
+        );
+    }
 }

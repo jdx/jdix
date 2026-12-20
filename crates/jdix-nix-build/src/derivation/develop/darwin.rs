@@ -61,7 +61,12 @@ impl DevShellPlan {
             Inputs::Reused(inputs),
         )?;
         let private = physical(scratch)?;
-        super::DevShellEnv::parse(output, self.hook.as_deref(), private)
+        super::DevShellEnv::parse(
+            output,
+            self.hook.as_deref(),
+            private,
+            self.plan.outputs.keys().map(String::as_str),
+        )
     }
 
     /// Like [Self::run_relocated_trusted], with a disposable writable copy
@@ -343,9 +348,10 @@ impl DevShellPlan {
         if !paths::resolve(Path::new(&shell), &inputs)?.is_file() {
             return Err(Invalid("expected a relocated stdenv shell".into()));
         }
+        let slots = super::output_slots(plan.outputs.keys().cloned());
         let mut outputs = BTreeMap::new();
-        for name in plan.outputs.keys() {
-            let path = work.join(name);
+        for (name, slot) in &slots {
+            let path = work.join(slot);
             outputs.insert(name.clone(), physical(&path)?.to_owned());
         }
         for (name, store_name) in &plan.outputs {
