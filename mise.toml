@@ -16,6 +16,7 @@ communique = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
 arbitre = { version = "latest", minimum_release_age = "0s" }
 mr-boxington = { version = "latest", minimum_release_age = "0s" }
+tak = { version = "latest", minimum_release_age = "0s", lazy = true }
 
 [wrappers.cargo]
 command = "mbx"
@@ -23,6 +24,28 @@ env = { MBX_CARGO_SHIM_MODE = "1" }
 
 [tasks.build]
 run = "cargo build --locked -p mise-pkg-cli"
+
+# Instruction-counted benchmarks (see tak.toml). Needs valgrind for the counts;
+# without it tak reports wall clock only and says so, so this still works on
+# macOS where there is no usable cachegrind.
+[tasks."perf:build"]
+description = "Build the release jdix binary for performance benchmarks"
+run = "cargo build --locked --release -p jdix --bin jdix"
+
+[tasks.perf]
+description = "Build release mode and run the performance benchmarks"
+depends = ["perf:build"]
+dir = "{{config_root}}"
+run = "tak run"
+
+# Same measurement, appended to refs/notes/tak for this commit. Run by the
+# `perf` workflow on every push to main; the notes are the history. Safe to run
+# locally — nothing leaves the machine until `tak push`.
+[tasks."perf:record"]
+description = "Record the performance benchmarks in git notes"
+depends = ["perf:build"]
+dir = "{{config_root}}"
+run = "tak run --record"
 
 [tasks.render]
 description = "Regenerate the CLI specs and generated docs"

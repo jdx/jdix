@@ -1,0 +1,21 @@
+name: perf-pr-preflight
+
+# This workflow runs only on GitHub-hosted infrastructure. Its completion wakes
+# the trusted default-branch perf-pr controller; it never executes project code.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  complete:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "The default-branch controller will independently validate this pull request."
