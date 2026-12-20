@@ -697,6 +697,7 @@ impl DevShellPlan {
             if let Err(source) = lower.close() {
                 return Err(crate::SnapshotCleanup {
                     directory: path,
+                    started: true,
                     outcome: outcome.map(CommandOutcome::status),
                     source,
                 }
