@@ -172,6 +172,22 @@ fn mirror_urls_accept_a_mirrors_list_from_an_input_derivation() {
     assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
     assert_eq!(upstream.requested(), ["https://mirror.invalid/pub/src.txt"]);
 
+    // Malformed output paths on a fixed derivation's input derivations return Invalid rather than panicking.
+    for bad_path in ["x", "/nix/store—bad"] {
+        let mut malformed = make_closure();
+        malformed
+            .derivations
+            .get_mut(MIRRORS_DRV)
+            .unwrap()
+            .outputs
+            .insert("out".into(), bad_path.into());
+        let error = Dirs::new().plan_closure(&malformed, &cache).err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Invalid(m) if m.contains(bad_path)),
+            "{bad_path}: {error}"
+        );
+    }
+
     // With the fixed output itself as the root, the substituted list downloads and verifies SRC_TEXT.
     let mut root_fetch = closure;
     root_fetch.drv_path = SRC_DRV.into();

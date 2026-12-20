@@ -433,7 +433,7 @@ impl ClosurePlan {
                                 drv: base(input_drv).to_owned(),
                                 output: out_name.clone(),
                             },
-                            out_path[STORE.len()..].to_owned(),
+                            store_name(out_path)?.to_owned(),
                         );
                     }
                 }
