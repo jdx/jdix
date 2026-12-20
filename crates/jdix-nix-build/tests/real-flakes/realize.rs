@@ -139,6 +139,7 @@ impl Mirror {
                 .arg(url)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
+                .envs(super::proxy_env())
                 .stdin(if body.is_some() {
                     Stdio::piped()
                 } else {
