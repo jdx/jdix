@@ -46,7 +46,7 @@ pub use store::{
 use ed25519_dalek::VerifyingKey;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, Read};
-use std::sync::{Condvar, Mutex, mpsc};
+use std::sync::{Condvar, Mutex};
 
 // Restrict both binary substitutions and source downloads to 64 MiB windows.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -425,6 +425,23 @@ struct WindowState {
     commit: usize,
     first_err: usize,
     stop: bool,
+    results: VecDeque<(usize, NarinfoOutcome)>,
+}
+
+struct StopOnPanic<'a> {
+    window: &'a Mutex<WindowState>,
+    cvar: &'a Condvar,
+    armed: bool,
+}
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.window.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stop = true;
+            self.cvar.notify_all();
+        }
+    }
 }
 
 fn resolve_caches_concurrent<R: Read>(
@@ -464,22 +481,26 @@ fn resolve_caches_concurrent<R: Read>(
         }
 
         let batch_len = batch.len();
-        let (tx, rx) = mpsc::sync_channel::<(usize, NarinfoOutcome)>(workers);
         let window = Mutex::new(WindowState {
             next: 0,
             commit: 0,
             first_err: usize::MAX,
             stop: false,
+            results: VecDeque::with_capacity(workers),
         });
         let cvar = Condvar::new();
         let early_result = std::thread::scope(|scope| {
             let mut helpers = Vec::with_capacity(workers);
             for _ in 0..workers {
-                let tx = tx.clone();
                 let batch = &batch;
                 let window = &window;
                 let cvar = &cvar;
                 let work = move || {
+                    let mut stop_guard = StopOnPanic {
+                        window,
+                        cvar,
+                        armed: true,
+                    };
                     loop {
                         let idx = {
                             let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
@@ -488,6 +509,7 @@ fn resolve_caches_concurrent<R: Read>(
                                     || guard.next >= batch_len
                                     || guard.next >= guard.first_err
                                 {
+                                    stop_guard.armed = false;
                                     return;
                                 }
                                 if guard.next < guard.commit + workers {
@@ -499,24 +521,25 @@ fn resolve_caches_concurrent<R: Read>(
                             }
                         };
                         let outcome = fetch_narinfo_shared(&batch[idx], caches);
+                        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
                         if !matches!(outcome, Ok(Some(_))) {
-                            let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
                             guard.first_err = guard.first_err.min(idx);
                         }
-                        if tx.send((idx, outcome)).is_err() {
+                        if guard.stop {
+                            stop_guard.armed = false;
                             return;
                         }
+                        guard.results.push_back((idx, outcome));
+                        cvar.notify_all();
                     }
                 };
                 if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, work) {
                     helpers.push(handle);
                 }
             }
-            drop(tx);
 
             let mut early: Option<Result<Option<Vec<CachedObject>>, Error>> = None;
             if helpers.is_empty() {
-                drop(rx);
                 for path in &batch {
                     let outcome = fetch_narinfo_shared(path, caches);
                     match process_narinfo(roots, caches, path.clone(), outcome, &mut state) {
@@ -535,7 +558,19 @@ fn resolve_caches_concurrent<R: Read>(
                 let mut pending: BTreeMap<usize, NarinfoOutcome> = BTreeMap::new();
                 let mut commit = 0usize;
                 while commit < batch_len {
-                    let Ok((idx, outcome)) = rx.recv() else {
+                    let next = {
+                        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if guard.stop {
+                                break None;
+                            }
+                            if let Some(item) = guard.results.pop_front() {
+                                break Some(item);
+                            }
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some((idx, outcome)) = next else {
                         break;
                     };
                     if idx < commit {
@@ -567,8 +602,8 @@ fn resolve_caches_concurrent<R: Read>(
                         if early.is_some() {
                             guard.stop = true;
                         }
+                        cvar.notify_all();
                     }
-                    cvar.notify_all();
                     if early.is_some() {
                         break;
                     }
@@ -576,9 +611,8 @@ fn resolve_caches_concurrent<R: Read>(
                 {
                     let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
                     guard.stop = true;
+                    cvar.notify_all();
                 }
-                cvar.notify_all();
-                drop(rx);
             }
 
             for helper in helpers {

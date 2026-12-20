@@ -658,6 +658,41 @@ fn concurrent_resolve_stops_fetching_when_metadata_budget_exceeded() {
 }
 
 #[test]
+fn concurrent_resolve_propagates_worker_panic_without_deadlock() {
+    let fixture = build_synthetic_fixture(16, 77, "panic-cache-1");
+    let panic_path = &fixture.order[3];
+    let panic_hash = &panic_path["/nix/store/".len().."/nix/store/".len() + 32];
+    let panic_key = format!("{panic_hash}.narinfo");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture.client.resolve_concurrent(&fixture.root, 4, |key| {
+                if key == panic_key {
+                    panic!("synthetic worker panic");
+                }
+                fixture
+                    .narinfos
+                    .get(key)
+                    .map(|t| io::Cursor::new(t.clone()))
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            })
+        }));
+        let _ = done_tx.send(result);
+    });
+
+    let outcome = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("concurrent resolve hung after worker panic");
+    let panic_payload = outcome.expect_err("expected worker panic to propagate");
+    let message = panic_payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(message, Some("synthetic worker panic"));
+}
+
+#[test]
 #[ignore = "synthetic RTT benchmark"]
 fn bench_concurrent_resolve_rtt() {
     let fixture = build_synthetic_fixture(40, 42, "bench-cache-1");
