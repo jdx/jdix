@@ -30,6 +30,11 @@ class FragmentQuotingTest(unittest.TestCase):
         self.assertEqual(scoreboard.native_fragment("jq"), "jq")
         self.assertEqual(scoreboard.native_fragment("0.10.0"), '"0.10.0"')
         self.assertEqual(scoreboard.native_fragment("beta.cargo"), '"beta.cargo"')
+        self.assertEqual(scoreboard.native_fragment("café"), "café")
+        self.assertEqual(scoreboard.native_fragment(r"foo\bar"), r"foo\bar")
+        self.assertEqual(scoreboard.native_fragment("foo\tbar"), "foo\tbar")
+        with self.assertRaises(ValueError):
+            scoreboard.native_fragment('a."b')
 
     def test_attr_path_uses_same_quoting(self):
         self.assertEqual(

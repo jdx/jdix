@@ -118,8 +118,16 @@ def quote_attr(name):
 
 def native_fragment(fragment):
     """Format a selection's attribute fragment for real-flakes, keeping empty
-    (default) fragments empty and quoting non-identifier attribute names."""
-    return quote_attr(fragment) if fragment else fragment
+    (default) fragments empty and wrapping dotted names in literal quotes."""
+    if not fragment:
+        return fragment
+    if "." in fragment:
+        if '"' in fragment:
+            raise ValueError(
+                f"native selector cannot quote attribute name containing both '.' and '\"': {fragment!r}"
+            )
+        return f'"{fragment}"'
+    return fragment
 
 
 def attr_path(category, name, system):
