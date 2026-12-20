@@ -136,8 +136,9 @@ where
     /// The NARs of fetched trees that `closure` uses as sources, keyed by
     /// store path, for [crate::ClosureOptions::with_sources] next to the root's
     /// own sources. A whole tree copied under another name, as
-    /// `builtins.path` may name it, is included. Copies of a subpath or
-    /// filtered copies are not.
+    /// `builtins.path` may name it, is included. Subpath and filtered copies
+    /// are exported in [FlakeClosure::generated_sources] and included by
+    /// [crate::LocalFlake::plan].
     pub fn plan_sources(
         &self,
         closure: &FlakeClosure,

@@ -408,3 +408,90 @@ fn files_and_named_tarballs_download_once_then_resolve_offline() {
     assert_eq!(cached.downloads(), 0);
     assert_eq!(cached.plan_sources(&again).unwrap().len(), 2);
 }
+
+#[test]
+fn subpath_and_filtered_copies_of_fetched_trees_are_exported() {
+    let data = tarball(
+        "data",
+        &[
+            ("keep.txt", "kept"),
+            ("drop.txt", "dropped"),
+            ("sub/nested.txt", "inside"),
+        ],
+    );
+    let data_hash = nar_from_unpinned_tarball(&data, TarballLimits::default())
+        .unwrap()
+        .1;
+    let flake = format!(
+        r#"{{
+  outputs = {{ self }}: let
+    data = builtins.fetchTarball {{
+      url = "{TARBALL}";
+      sha256 = "{data_hash}";
+    }};
+    sub = builtins.path {{
+      path = data + "/sub";
+      name = "sub-copy";
+    }};
+    unnamedSub = builtins.path {{
+      path = data + "/sub";
+    }};
+    filtered = builtins.path {{
+      path = data;
+      name = "filtered-copy";
+      filter = path: _: builtins.baseNameOf path != "drop.txt";
+    }};
+  in {{
+    packages.x86_64-linux.default = derivation {{
+      name = "copies";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      inherit sub unnamedSub filtered;
+    }};
+  }};
+}}"#
+    );
+    let (_dir, root) = snapshot(&flake);
+    let cache = Cache::default();
+    let online = LockedFetches::new(
+        &cache,
+        LockedFetchPolicy::default(),
+        |request: &Request<'_>| {
+            assert_eq!(request.url, TARBALL);
+            Ok(Cursor::new(data.clone()))
+        },
+    );
+    let closure = resolve(&root, &online).unwrap();
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    let sub = env["sub"].as_str().unwrap();
+    let unnamed_sub = env["unnamedSub"].as_str().unwrap();
+    let filtered = env["filtered"].as_str().unwrap();
+    assert!(sub.ends_with("-sub-copy"), "{sub}");
+    assert!(unnamed_sub.ends_with("-sub"), "{unnamed_sub}");
+    assert!(filtered.ends_with("-filtered-copy"), "{filtered}");
+
+    let nars: BTreeMap<_, _> = online.fetched().collect();
+    let data_request = LockedFetch::Tarball {
+        url: TARBALL.into(),
+        nar_hash: data_hash.clone(),
+    };
+    let source = LargeSource::verify(nars[&data_request], &data_hash).unwrap();
+    let expected_sub = source
+        .copied_nar_metered("sub", |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    let (expected_filtered_path, expected_filtered) = source
+        .filtered_path("", "filtered-copy", |child, _, _| Ok(child != b"drop.txt"))
+        .unwrap();
+
+    assert_eq!(filtered, expected_filtered_path);
+    assert_eq!(closure.generated_sources.get(sub), Some(&expected_sub));
+    assert_eq!(
+        closure.generated_sources.get(unnamed_sub),
+        Some(&expected_sub)
+    );
+    assert_eq!(
+        closure.generated_sources.get(filtered),
+        Some(&expected_filtered)
+    );
+}
