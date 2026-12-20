@@ -1,0 +1,18 @@
+# A test still running after three minutes is killed and fails, so a hang shows
+# up as one named failure within minutes instead of holding a CI step until its
+# timeout. Most test binaries finish in seconds. The slowest single test, the
+# store's claim sweep, takes under a minute on CI and about two on a heavily
+# loaded host.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# nextest runs each test in its own process, so an in-process mutex no longer
+# serializes tests. The macOS builder tests share one private store directory,
+# /tmp/88888, named after their test derivation's hash, and refuse to run
+# beside each other. This group runs them one at a time.
+[test-groups]
+darwin-private-store = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(mise-pkg-nix-build) & test(/^derivation::store::darwin::tests::/)'
+test-group = 'darwin-private-store'

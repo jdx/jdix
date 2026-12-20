@@ -1,0 +1,622 @@
+//! Flake references as the attribute sets a lock stores, parsed from and
+//! rendered to the URL syntax of the published flake reference format.
+
+use crate::BuildError;
+use serde_json::{Map, Value};
+
+/// The attributes of a flake reference, keyed as in a lock's `original`
+/// and `locked` sets. JSON objects keep their keys sorted.
+pub(super) type Attrs = Map<String, Value>;
+
+const ARCHIVE_EXTENSIONS: [&str; 7] = [
+    ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
+];
+
+fn invalid(reference: &str, reason: &str) -> BuildError {
+    BuildError::Invalid(format!(
+        "flake reference '{}': {reason}",
+        redact_url(reference)
+    ))
+}
+
+fn unsupported(reference: &str, reason: &str) -> BuildError {
+    BuildError::Unsupported(format!(
+        "flake reference '{}': {reason}",
+        redact_url(reference)
+    ))
+}
+
+/// `url` with its userinfo replaced by `***`, for messages. The userinfo is
+/// what precedes the last `@` of the authority. A password with an
+/// unescaped `/`, `?` or `#` ends the authority early, so when the text
+/// before such a character is not a plain `host[:port]`, everything up to
+/// the last `@` is replaced. Text without `://` has no userinfo.
+pub(in crate::sources::fetch) fn redact_url(url: &str) -> String {
+    let Some(start) = url.find("://").map(|i| i + 3) else {
+        return url.to_owned();
+    };
+    let rest = &url[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let at = match rest[..end].rfind('@') {
+        Some(at) => at,
+        None if !plain_authority(&rest[..end]) => match rest.rfind('@') {
+            Some(at) => at,
+            None => return url.to_owned(),
+        },
+        None => return url.to_owned(),
+    };
+    format!("{}***{}", &url[..start], &rest[at..])
+}
+
+fn plain_authority(text: &str) -> bool {
+    let host_end = if text.starts_with('[') {
+        text.find(']').map_or(text.len(), |i| i + 1)
+    } else {
+        text.find(':').unwrap_or(text.len())
+    };
+    match text[host_end..].strip_prefix(':') {
+        Some(port) => port.bytes().all(|b| b.is_ascii_digit()),
+        None => host_end == text.len(),
+    }
+}
+
+/// Parse a flake reference URL into its `original` attributes.
+pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
+    if reference.contains('#') {
+        return Err(invalid(reference, "a fragment is not allowed here"));
+    }
+    let (base, query) = match reference.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (reference, None),
+    };
+    let params = match query {
+        Some(query) => params(reference, query)?,
+        None => Vec::new(),
+    };
+    let mut attrs = Attrs::new();
+    if let Some((forge, path)) = ["github", "gitlab", "sourcehut"]
+        .iter()
+        .find_map(|forge| Some((*forge, base.strip_prefix(forge)?.strip_prefix(':')?)))
+    {
+        // Path segments after the repository name one ref, as in
+        // `github:NixOS/nixpkgs/pull/357207/head`.
+        let mut parts = path.splitn(3, '/');
+        let owner = parts.next().unwrap_or_default();
+        let repo = parts.next().unwrap_or_default();
+        let named = parts.next();
+        if owner.is_empty()
+            || repo.is_empty()
+            || named.is_some_and(|named| named.split('/').any(str::is_empty))
+        {
+            return Err(invalid(reference, "expected OWNER/REPO[/REF-OR-REV]"));
+        }
+        attrs.insert("type".into(), forge.into());
+        attrs.insert("owner".into(), decode(reference, owner)?.into());
+        attrs.insert("repo".into(), decode(reference, repo)?.into());
+        if let Some(named) = named {
+            let named = decode(reference, named)?;
+            let key = if is_rev(&named) { "rev" } else { "ref" };
+            attrs.insert(key.into(), named.into());
+        }
+        for (key, value) in params {
+            match key.as_str() {
+                "ref" | "rev" if named.is_some() => {
+                    return Err(invalid(reference, "a ref or rev is given twice"));
+                }
+                "ref" | "rev" | "dir" | "host" | "narHash" => {
+                    insert_once(reference, &mut attrs, key, value.into())?;
+                }
+                _ => return Err(unsupported(reference, &format!("parameter '{key}'"))),
+            }
+        }
+        if attrs.contains_key("ref") && attrs.contains_key("rev") {
+            return Err(invalid(reference, "a ref or rev is given twice"));
+        }
+        check_rev(reference, &attrs)?;
+        return Ok(attrs);
+    }
+    if let Some(url) = base.strip_prefix("git+") {
+        if !["https://", "http://", "ssh://", "file://"]
+            .iter()
+            .any(|scheme| url.starts_with(scheme))
+        {
+            return Err(unsupported(reference, "Git URL scheme"));
+        }
+        attrs.insert("type".into(), "git".into());
+        attrs.insert("url".into(), url.into());
+        for (key, value) in params {
+            let value: Value = match key.as_str() {
+                "ref" | "rev" | "dir" | "narHash" => value.into(),
+                "shallow" | "submodules" | "allRefs" | "lfs" | "exportIgnore" => {
+                    boolean(reference, &key, &value)?.into()
+                }
+                "lastModified" | "revCount" => integer(reference, &key, &value)?.into(),
+                _ => return Err(unsupported(reference, &format!("parameter '{key}'"))),
+            };
+            insert_once(reference, &mut attrs, key, value)?;
+        }
+        check_rev(reference, &attrs)?;
+        return Ok(attrs);
+    }
+    if let Some(path) = base.strip_prefix("path:") {
+        let path = decode(reference, path)?;
+        if !path.starts_with('/') {
+            return Err(unsupported(reference, "relative path inputs"));
+        }
+        attrs.insert("type".into(), "path".into());
+        attrs.insert("path".into(), path.into());
+        for (key, value) in params {
+            let value: Value = match key.as_str() {
+                "narHash" | "dir" => value.into(),
+                "lastModified" => integer(reference, &key, &value)?.into(),
+                _ => return Err(unsupported(reference, &format!("parameter '{key}'"))),
+            };
+            insert_once(reference, &mut attrs, key, value)?;
+        }
+        return Ok(attrs);
+    }
+    for (prefix, kind) in [("tarball+", "tarball"), ("file+", "file")] {
+        if let Some(url) = reference.strip_prefix(prefix) {
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                return Err(unsupported(reference, "URL scheme"));
+            }
+            attrs.insert("type".into(), kind.into());
+            pinned_url(reference, url, &mut attrs)?;
+            return Ok(attrs);
+        }
+    }
+    if reference.starts_with("https://") || reference.starts_with("http://") {
+        let kind = if is_archive(base) { "tarball" } else { "file" };
+        attrs.insert("type".into(), kind.into());
+        pinned_url(reference, reference, &mut attrs)?;
+        return Ok(attrs);
+    }
+    let id = base.strip_prefix("flake:").unwrap_or(base);
+    let mut parts = id.splitn(3, '/');
+    let name = parts.next().unwrap_or_default();
+    if !name.is_empty()
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        attrs.insert("type".into(), "indirect".into());
+        attrs.insert("id".into(), name.into());
+        if let Some(named) = parts.next() {
+            let key = if is_rev(named) { "rev" } else { "ref" };
+            attrs.insert(key.into(), named.into());
+        }
+        if let Some(rev) = parts.next() {
+            attrs.insert("rev".into(), rev.into());
+        }
+        for (key, value) in params {
+            match key.as_str() {
+                "ref" | "rev" | "dir" => insert_once(reference, &mut attrs, key, value.into())?,
+                _ => return Err(unsupported(reference, &format!("parameter '{key}'"))),
+            }
+        }
+        return Ok(attrs);
+    }
+    if base.starts_with('/') || base.starts_with('.') {
+        return Err(unsupported(
+            reference,
+            "bare path references; use 'path:' or 'git+file://' with an absolute path",
+        ));
+    }
+    Err(unsupported(reference, "unknown reference type"))
+}
+
+/// Store a tarball or file URL. Its `narHash` parameter is the pin, as
+/// [to_url] renders it; the other parameters stay in the URL.
+fn pinned_url(reference: &str, url: &str, attrs: &mut Attrs) -> Result<(), BuildError> {
+    let Some((base, query)) = url.split_once('?') else {
+        attrs.insert("url".into(), url.into());
+        return Ok(());
+    };
+    let mut kept = Vec::new();
+    for part in query.split('&') {
+        match part.split_once('=') {
+            Some(("narHash", value)) => {
+                insert_once(
+                    reference,
+                    attrs,
+                    "narHash".into(),
+                    decode(reference, value)?.into(),
+                )?;
+            }
+            _ => kept.push(part),
+        }
+    }
+    let url = if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    attrs.insert("url".into(), url.into());
+    Ok(())
+}
+
+/// Check the attribute-set form of an input declaration.
+pub(super) fn check_attrs(name: &str, attrs: &Attrs) -> Result<(), BuildError> {
+    let kind = attrs
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BuildError::Invalid(format!("input '{name}': missing 'type'")))?;
+    let required: &[&str] = match kind {
+        "github" | "gitlab" | "sourcehut" => &["owner", "repo"],
+        "git" | "tarball" | "file" => &["url"],
+        "path" => &["path"],
+        "indirect" => &["id"],
+        other => {
+            return Err(BuildError::Unsupported(format!(
+                "input '{name}': input type '{other}'"
+            )));
+        }
+    };
+    // A pin of another type would read as no pin at all.
+    let present = attrs.contains_key("narHash").then_some("narHash");
+    for key in required.iter().copied().chain(present) {
+        if !attrs.get(key).is_some_and(Value::is_string) {
+            return Err(BuildError::Invalid(format!(
+                "input '{name}': '{key}' must be a string"
+            )));
+        }
+    }
+    check_rev(name, attrs)
+}
+
+fn check_rev(reference: &str, attrs: &Attrs) -> Result<(), BuildError> {
+    match attrs.get("rev") {
+        Some(Value::String(rev)) if is_rev(rev) => Ok(()),
+        Some(_) => Err(invalid(reference, "a rev must be a full commit hash")),
+        None => Ok(()),
+    }
+}
+
+fn insert_once(
+    reference: &str,
+    attrs: &mut Attrs,
+    key: String,
+    value: Value,
+) -> Result<(), BuildError> {
+    if attrs.insert(key.clone(), value).is_some() {
+        return Err(invalid(
+            reference,
+            &format!("parameter '{key}' is repeated"),
+        ));
+    }
+    Ok(())
+}
+
+fn boolean(reference: &str, key: &str, value: &str) -> Result<bool, BuildError> {
+    match value {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err(invalid(reference, &format!("'{key}' must be 0 or 1"))),
+    }
+}
+
+fn integer(reference: &str, key: &str, value: &str) -> Result<u64, BuildError> {
+    value
+        .parse()
+        .map_err(|_| invalid(reference, &format!("'{key}' must be an integer")))
+}
+
+/// A full 40-digit lowercase SHA-1 commit ID.
+pub(super) fn is_rev(text: &str) -> bool {
+    text.len() == 40
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_archive(url: &str) -> bool {
+    ARCHIVE_EXTENSIONS.iter().any(|ext| url.ends_with(ext))
+}
+
+fn params(reference: &str, query: &str) -> Result<Vec<(String, String)>, BuildError> {
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (key, value) = part
+                .split_once('=')
+                .ok_or_else(|| invalid(reference, "a query parameter has no value"))?;
+            Ok((decode(reference, key)?, decode(reference, value)?))
+        })
+        .collect()
+}
+
+fn decode(reference: &str, text: &str) -> Result<String, BuildError> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .and_then(|hex| std::str::from_utf8(hex).ok())
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .ok_or_else(|| invalid(reference, "invalid percent encoding"))?;
+            out.push(hex);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| invalid(reference, "invalid percent encoding"))
+}
+
+fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/:@".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn query_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => encode(text),
+        Value::Bool(flag) => if *flag { "1" } else { "0" }.to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// Render attributes as a flake reference URL, as messages show a locked
+/// input. Query parameters are sorted. A forge's `lastModified`, and a Git
+/// input's `lastModified`, `narHash` and `revCount`, are left out, as the
+/// recorded upstream messages show.
+pub(super) fn to_url(attrs: &Attrs) -> String {
+    let text = |key: &str| attrs.get(key).and_then(Value::as_str).unwrap_or_default();
+    let kind = text("type");
+    let (base, skip): (String, &[&str]) = match kind {
+        "github" | "gitlab" | "sourcehut" => {
+            let mut base = format!("{kind}:{}/{}", encode(text("owner")), encode(text("repo")));
+            let skip: &[&str] = if let Some(rev) = attrs.get("rev").and_then(Value::as_str) {
+                base += &format!("/{rev}");
+                &["type", "owner", "repo", "rev", "lastModified"]
+            } else if let Some(name) = attrs.get("ref").and_then(Value::as_str) {
+                base += &format!("/{}", encode(name));
+                &["type", "owner", "repo", "ref", "lastModified"]
+            } else {
+                &["type", "owner", "repo", "lastModified"]
+            };
+            (base, skip)
+        }
+        "git" => (
+            format!("git+{}", redact_url(text("url"))),
+            &["type", "url", "lastModified", "narHash", "revCount"],
+        ),
+        "path" => (format!("path:{}", encode(text("path"))), &["type", "path"]),
+        "tarball" | "file" => {
+            let url = redact_url(text("url"));
+            let url = url.as_str();
+            let prefix = match (kind, is_archive(url.split('?').next().unwrap_or(url))) {
+                ("tarball", false) => "tarball+",
+                ("file", true) => "file+",
+                _ => "",
+            };
+            (format!("{prefix}{url}"), &["type", "url", "lastModified"])
+        }
+        "indirect" => {
+            let mut base = format!("flake:{}", text("id"));
+            for key in ["ref", "rev"] {
+                if let Some(value) = attrs.get(key).and_then(Value::as_str) {
+                    base += &format!("/{value}");
+                }
+            }
+            (base, &["type", "id", "ref", "rev"])
+        }
+        other => (format!("{other}:"), &["type"]),
+    };
+    let query: Vec<String> = attrs
+        .iter()
+        .filter(|(key, _)| !skip.contains(&key.as_str()))
+        .map(|(key, value)| format!("{}={}", encode(key), query_value(value)))
+        .collect();
+    if query.is_empty() {
+        base
+    } else {
+        let separator = if base.contains('?') { '&' } else { '?' };
+        format!("{base}{separator}{}", query.join("&"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn attrs(value: Value) -> Attrs {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn parses_reference_types() {
+        let rev = "dd3cfcafd3168dacca0c76edcb40f60247041ade";
+        for (url, expected) in [
+            (
+                format!("github:NixOS/nixpkgs/{rev}"),
+                json!({"owner": "NixOS", "repo": "nixpkgs", "rev": rev, "type": "github"}),
+            ),
+            (
+                "github:NixOS/nixpkgs/nixos-unstable".into(),
+                json!({"owner": "NixOS", "ref": "nixos-unstable", "repo": "nixpkgs", "type": "github"}),
+            ),
+            (
+                "github:o/r?ref=release/1.0&dir=sub".into(),
+                json!({"dir": "sub", "owner": "o", "ref": "release/1.0", "repo": "r", "type": "github"}),
+            ),
+            (
+                "git+file:///work/dep".into(),
+                json!({"type": "git", "url": "file:///work/dep"}),
+            ),
+            (
+                "git+https://example.com/a.git?ref=main&shallow=1".into(),
+                json!({"ref": "main", "shallow": true, "type": "git", "url": "https://example.com/a.git"}),
+            ),
+            (
+                "path:/work/dep".into(),
+                json!({"path": "/work/dep", "type": "path"}),
+            ),
+            (
+                "https://example.com/a.tar.gz".into(),
+                json!({"type": "tarball", "url": "https://example.com/a.tar.gz"}),
+            ),
+            (
+                "tarball+https://example.com/a".into(),
+                json!({"type": "tarball", "url": "https://example.com/a"}),
+            ),
+            (
+                "https://example.com/data.json".into(),
+                json!({"type": "file", "url": "https://example.com/data.json"}),
+            ),
+            (
+                "nixpkgs".into(),
+                json!({"id": "nixpkgs", "type": "indirect"}),
+            ),
+            (
+                "flake:nixpkgs/nixos-24.05".into(),
+                json!({"id": "nixpkgs", "ref": "nixos-24.05", "type": "indirect"}),
+            ),
+        ] {
+            assert_eq!(parse(&url).unwrap(), attrs(expected), "{url}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_references() {
+        for url in [
+            "github:o",
+            "github:/r",
+            "github:o/r/",
+            "github:o/r/a//b",
+            "github:o/r/main?ref=x",
+            "github:o/r?rev=abc",
+            "git+ftp://x",
+            "path:./rel",
+            "./rel",
+            "github:o/r?foo=1",
+            "git+https://x?shallow=yes",
+            "github:o/r#x",
+        ] {
+            assert!(parse(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn github_refs_may_contain_slashes() {
+        let expected =
+            attrs(json!({"owner": "o", "ref": "release/1.0", "repo": "r", "type": "github"}));
+        assert_eq!(parse("github:o/r/release/1.0").unwrap(), expected);
+        assert_eq!(parse("github:o/r?ref=release/1.0").unwrap(), expected);
+        assert_eq!(to_url(&expected), "github:o/r/release/1.0");
+        assert!(parse("github:o/r/release/1.0?ref=x").is_err());
+    }
+
+    #[test]
+    fn a_url_nar_hash_pins_tarballs_and_files() {
+        let hash = "sha256-AAAA+A==";
+        for (url, expected) in [
+            (
+                "https://example.com/a.tar.gz?narHash=sha256-AAAA%2BA%3D%3D",
+                json!({"narHash": hash, "type": "tarball", "url": "https://example.com/a.tar.gz"}),
+            ),
+            (
+                "tarball+https://example.com/a?x=1&narHash=sha256-AAAA%2BA%3D%3D&y=2",
+                json!({"narHash": hash, "type": "tarball", "url": "https://example.com/a?x=1&y=2"}),
+            ),
+            (
+                "file+https://example.com/a.tar.gz?narHash=sha256-AAAA%2BA%3D%3D",
+                json!({"narHash": hash, "type": "file", "url": "https://example.com/a.tar.gz"}),
+            ),
+            (
+                "https://example.com/data.json?v=2&narHash=sha256-AAAA%2BA%3D%3D",
+                json!({"narHash": hash, "type": "file", "url": "https://example.com/data.json?v=2"}),
+            ),
+        ] {
+            let parsed = parse(url).unwrap();
+            assert_eq!(parsed, attrs(expected), "{url}");
+            assert_eq!(parse(&to_url(&parsed)).unwrap(), parsed, "{url}");
+        }
+        assert!(parse("https://example.com/a.tar.gz?narHash=x&narHash=y").is_err());
+    }
+
+    #[test]
+    fn messages_hide_url_credentials() {
+        for (url, expected) in [
+            ("https://example.com/a@b", "https://example.com/a@b"),
+            ("git+https://user:secret@h/r", "git+https://***@h/r"),
+            (
+                "git+https://tok@h:1/r?ref=a@b",
+                "git+https://***@h:1/r?ref=a@b",
+            ),
+            ("git+https://user:pass/secret@h/r", "git+https://***@h/r"),
+            ("github:o/r", "github:o/r"),
+        ] {
+            assert_eq!(redact_url(url), expected, "{url}");
+        }
+        let err = parse("git+https://user:secret@example.com/r?rev=abc").unwrap_err();
+        assert!(!err.to_string().contains("secret"), "{err}");
+        let locked = attrs(json!({"type": "git", "url": "https://user:secret@example.com/r"}));
+        assert_eq!(to_url(&locked), "git+https://***@example.com/r");
+        let locked = attrs(json!({"type": "tarball", "url": "https://user:secret@example.com/a"}));
+        assert_eq!(to_url(&locked), "tarball+https://***@example.com/a");
+    }
+
+    #[test]
+    fn renders_locked_urls_as_upstream_messages_do() {
+        // Recorded from Nix 2.36.1 lock messages.
+        let github = attrs(json!({
+            "lastModified": 1796288735,
+            "narHash": "sha256-T8KUB70oTLD9fjeCP0yS2gNVD4FiVTParnFUtZy42oI=",
+            "owner": "NixOS",
+            "repo": "nixpkgs",
+            "rev": "dd3cfcafd3168dacca0c76edcb40f60247041ade",
+            "type": "github"
+        }));
+        assert_eq!(
+            to_url(&github),
+            "github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade?narHash=sha256-T8KUB70oTLD9fjeCP0yS2gNVD4FiVTParnFUtZy42oI%3D"
+        );
+        let git = attrs(json!({
+            "lastModified": 1797707685,
+            "narHash": "sha256-8nlXeX5WBkeew456O4lP0fADc3HMg1rKCe7dK3UFwe0=",
+            "ref": "refs/heads/main",
+            "rev": "26a6c301df7e4765e0bc4fbf2124c8b63fe7addf",
+            "revCount": 1,
+            "type": "git",
+            "url": "file:///work/dep"
+        }));
+        assert_eq!(
+            to_url(&git),
+            "git+file:///work/dep?ref=refs/heads/main&rev=26a6c301df7e4765e0bc4fbf2124c8b63fe7addf"
+        );
+        let path = attrs(json!({
+            "lastModified": 1797707732,
+            "narHash": "sha256-MCwoPIZg8moR7ULi149Izm/YwaR6RTo6HYy0dLu/8R0=",
+            "path": "/work/dep",
+            "type": "path"
+        }));
+        assert_eq!(
+            to_url(&path),
+            "path:/work/dep?lastModified=1797707732&narHash=sha256-MCwoPIZg8moR7ULi149Izm/YwaR6RTo6HYy0dLu/8R0%3D"
+        );
+        let tarball = attrs(json!({
+            "lastModified": 1,
+            "narHash": "sha256-AAAA+A==",
+            "type": "tarball",
+            "url": "https://example.com/a.tar.gz"
+        }));
+        assert_eq!(
+            to_url(&tarball),
+            "https://example.com/a.tar.gz?narHash=sha256-AAAA%2BA%3D%3D"
+        );
+    }
+}

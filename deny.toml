@@ -27,6 +27,8 @@ allow = [
   "BSL-1.0",
   "bzip2-1.0.6",
   "CC0-1.0",
+  # jdx approved ISC on 2026-12-19 for rustls in jdix.
+  "ISC",
   "MIT",
   "MIT-0",
   "MPL-2.0",

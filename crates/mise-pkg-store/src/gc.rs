@@ -59,6 +59,11 @@ pub enum RootKind {
     /// [crate::gc::Registry::repair] restores the directory modes and then
     /// decides.
     Unverifiable,
+    /// An object that a local output refers to. A local output is a store
+    /// entry with no signed proof, such as an output built and published
+    /// here: it is kept, and so is every object whose hash part appears in
+    /// its files or link targets.
+    Local,
 }
 
 /// A live install receipt, explicit offline pin, currently held lease or

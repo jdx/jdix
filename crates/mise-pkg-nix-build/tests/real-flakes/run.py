@@ -35,6 +35,8 @@ DARWIN = platform.system() == "Darwin"
 NIX_ARCHIVE_SHA256 = "c4d1aed088f62aa729823cffa3269e880de6ce6102fecb8909f2821eedb2f2eb"
 NIX = "/nix/store/wmva6d5hsanyh2lbl08fcc5a3xhn1szq-nix-2.36.0/bin/nix"
 TIMEOUT = 900
+# The limit of a package's smoke run.
+SMOKE_TIMEOUT = 30
 MEMORY = 24 << 30
 # The selection order of `nix build`, `nix develop` and `nix run`.
 CHAINS = {
@@ -116,15 +118,17 @@ TIME_MOUNTS = [
 ]
 
 
-def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.DEVNULL, mounts=TIME_MOUNTS):
+def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.DEVNULL, mounts=TIME_MOUNTS,
+             final=()):
     """Run inner inside sandbox and return (exit code, wall seconds, peak RSS in MiB).
-    `sandbox` is a Bubblewrap command line ending before `--`."""
+    `sandbox` is a Bubblewrap command line ending before `--`; `final`
+    follows every mount, such as a read-only remount of the root."""
     with tempfile.TemporaryDirectory() as report:
         # Only the file is writable inside: with `--ifd`, Nix's builds run
         # in this sandbox, and a tree they left here would have to be removed.
         time_file = Path(report, "time")
         time_file.touch()
-        cmd = [*prlimit(), *sandbox, *mounts, "--bind", str(time_file), "/report/time", "--",
+        cmd = [*prlimit(), *sandbox, *mounts, "--bind", str(time_file), "/report/time", *final, "--",
                "/usr/bin/time", "-f", "%e %M", "-o", "/report/time", *inner]
         rc = run_limited(cmd, timeout, 5, stdout=stdout, stderr=stderr, stdin=stdin)
         return rc, *read_time(time_file)
@@ -986,7 +990,7 @@ def official(nix, dirs, project, out, kind, attribute, row):
                                 out / f"{kind}.nix.app.json", out / f"{kind}.nix.err")
         timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
         if rc:
-            nix_row = {"status": "error", "error": (out / f"{kind}.nix.err").read_text()[-3000:]}
+            nix_row = {"status": "error", "exit": rc, "error": (out / f"{kind}.nix.err").read_text()[-3000:]}
         else:
             app = json.loads((out / f"{kind}.nix.app.json").read_text())
             nix_row["program"] = app["program"]
@@ -1001,7 +1005,7 @@ def official(nix, dirs, project, out, kind, attribute, row):
                                 out / f"{kind}.nix.json", out / f"{kind}.nix.err")
         timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
         if rc:
-            nix_row.update(status="error", error=(out / f"{kind}.nix.err").read_text()[-3000:])
+            nix_row.update(status="error", exit=rc, error=(out / f"{kind}.nix.err").read_text()[-3000:])
         else:
             document = json.loads((out / f"{kind}.nix.json").read_text())
             derivations, roots = graph(document)
@@ -1200,7 +1204,17 @@ def _realize_locked(data, binary, row, project, rev, last_modified, out, result,
     offline = result.get("offline", {})
     if offline.get("status") == "ok" and command == "realize":
         result["smoke"] = smoke(offline, row)
+        declared = row.get("mainProgram") if row.get("kind") != "app" else None
+        if result["smoke"]["status"] == "no-program" and declared is not None:
+            result["smoke"] = missing_program(declared)
     return result
+
+
+def missing_program(name):
+    """A smoke command that could not run because the package declares a
+    program (`meta.mainProgram`) none of its outputs has, as `nix run`
+    fails: a failure, unlike a package that declares none."""
+    return {"status": "error", "error": f"declared mainProgram {name!r} is not an executable in any output's bin"}
 
 
 def darwin_smoke_profile(prefix, home, program):
@@ -1237,10 +1251,20 @@ def smoke(offline, row, args=("--version",)):
         store_path = runs[-1]["package_store_path"]
         program = str(package) + program[len(store_path):] if program.startswith(store_path) else None
     if not program and package and (package / "bin").is_dir():
-        programs = sorted(p for p in (package / "bin").iterdir() if os.access(p, os.X_OK))
         name = row.get("mainProgram")
-        chosen = [p for p in programs if p.name == name] or (programs if len(programs) == 1 else [])
-        program = str(chosen[0]) if chosen else None
+        if name is not None:
+            # As `nix run`: a declared program is a path under bin, nested
+            # or not, as on the Nix side; it must stay in the prefix.
+            # A declaration that is not a path (false, 0, a list) names no
+            # program. `bin/` first, so `/tool` stays under bin.
+            declared = package / f"bin/{name}" if isinstance(name, str) else None
+            real = Path(os.path.realpath(declared)) if declared else None
+            inside = real is not None and real.is_relative_to(Path(os.path.realpath(package.parent)))
+            program = str(declared) if inside and real.is_file() and os.access(real, os.X_OK) else None
+        else:
+            # Else a lone executable.
+            programs = sorted(p for p in (package / "bin").iterdir() if p.is_file() and os.access(p, os.X_OK))
+            program = str(programs[0]) if len(programs) == 1 else None
     if not program:
         return {"status": "no-program"}
     prefix = package.parent
@@ -1251,7 +1275,7 @@ def smoke(offline, row, args=("--version",)):
             # An absolute launcher: the environment's PATH is the package's.
             cmd = ["/usr/bin/sandbox-exec", "-p", profile, "--", program, *args]
             try:
-                rc = run_limited(cmd, 30, 5, stdout=output, stderr=output, cwd=home, stdin=subprocess.DEVNULL,
+                rc = run_limited(cmd, SMOKE_TIMEOUT, 5, stdout=output, stderr=output, cwd=home, stdin=subprocess.DEVNULL,
                                  env={"HOME": str(home), "PATH": str(package / "bin"), "TMPDIR": str(home)})
             except OSError as error:
                 return {"status": "error", "program": program, "output": f"launch: {error}"}
@@ -1262,7 +1286,7 @@ def smoke(offline, row, args=("--version",)):
            "--ro-bind", str(prefix), str(prefix), "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
            "--setenv", "HOME", "/tmp", "--setenv", "PATH", str(package / "bin"), "--", program, *args]
     with tempfile.TemporaryFile() as output:
-        rc = run_limited(cmd, 30, 5, stdout=output, stderr=output, stdin=subprocess.DEVNULL)
+        rc = run_limited(cmd, SMOKE_TIMEOUT, 5, stdout=output, stderr=output, stdin=subprocess.DEVNULL)
         output.seek(0)
         text = output.read().decode(errors="replace").strip()
     return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[:300]}

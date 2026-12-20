@@ -4,8 +4,9 @@
 //! After a full check passes, or a relocation is sealed, the metadata of
 //! every entry in the prefix is recorded in a manifest outside it, bound to
 //! the prefix's path, the closure it holds and [TRANSFORM_VERSION]. A later
-//! reuse walks the prefix with `lstat` alone and compares every entry and
-//! the set of entries. ctime is the field that matters: no call a user can
+//! reuse checks every recorded path with `lstat` alone, on several threads
+//! for a large prefix, without listing directories: adding, removing or
+//! renaming an entry changes its directory's ctime. ctime is the field that matters: no call a user can
 //! make sets it, so a write, chmod, rename, replacement, link, extended
 //! attribute, ACL or file flag changes it, and the device and inode change
 //! with a copy, a restore from backup or another volume. Any difference,
@@ -77,12 +78,12 @@ pub(crate) fn reuse(
     // The owner and permission checks of the full check.
     crate::tree::check_prefix(prefix).inspect_err(|_| discard())?;
     let binding = binding(prefix, closure);
-    let before = walk(prefix, false);
-    if let Ok(before) = &before
-        && let Some(report) = read(manifest, &binding, &before.bytes)
+    if let Some((report, recorded)) = read(manifest, &binding)
+        && unchanged(prefix, &recorded)
     {
         return Ok(report);
     }
+    let before = walk(prefix, false);
     // Settle before the full check reads anything, so that every later
     // change has a newer ctime than this snapshot records.
     let settled = match &before {
@@ -171,12 +172,31 @@ fn entry(path: &Path, relative: &mut Vec<u8>, depth: usize, walk: &mut Walk) -> 
     if depth > MAX_DEPTH {
         return Err(unsupported("tree is too deep"));
     }
-    let meta = path.symlink_metadata()?;
+    let meta = describe(path, relative, &mut walk.bytes)?;
     walk.newest = walk.newest.max((meta.ctime(), meta.ctime_nsec()));
     if walk.with_paths {
         walk.paths.push(path.to_owned());
     }
-    let out = &mut walk.bytes;
+    if meta.is_dir() {
+        let mut names = fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<OsString>>>()?;
+        names.sort();
+        for name in names {
+            let len = relative.len();
+            relative.push(b'/');
+            relative.extend_from_slice(name.as_bytes());
+            entry(&path.join(&name), relative, depth + 1, walk)?;
+            relative.truncate(len);
+        }
+    }
+    Ok(())
+}
+
+/// Append the metadata of the entry at `path` alone, recorded as
+/// `relative`, and return it.
+fn describe(path: &Path, relative: &[u8], out: &mut Vec<u8>) -> io::Result<fs::Metadata> {
+    let meta = path.symlink_metadata()?;
     let kind = meta.file_type();
     put_bytes(out, relative);
     out.push(match () {
@@ -207,20 +227,98 @@ fn entry(path: &Path, relative: &mut Vec<u8>, depth: usize, walk: &mut Walk) -> 
     if kind.is_symlink() {
         put_bytes(out, fs::read_link(path)?.as_os_str().as_bytes());
     }
-    if kind.is_dir() {
-        let mut names = fs::read_dir(path)?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<io::Result<Vec<OsString>>>()?;
-        names.sort();
-        for name in names {
-            let len = relative.len();
-            relative.push(b'/');
-            relative.extend_from_slice(name.as_bytes());
-            entry(&path.join(&name), relative, depth + 1, walk)?;
-            relative.truncate(len);
-        }
+    Ok(meta)
+}
+
+/// Whether every entry recorded in `entries` still has the recorded
+/// metadata, checking each recorded path under `prefix` with lstat alone.
+///
+/// No directory is listed: adding, removing or renaming an entry changes
+/// its directory's ctime, so a directory whose metadata matches holds the
+/// same names. Every entry must match, so the order of the checks does not
+/// matter, and a large prefix is checked on several threads.
+fn unchanged(prefix: &Path, entries: &[u8]) -> bool {
+    let Some(entries) = recorded(entries) else {
+        return false;
+    };
+    let check = |entries: &[Recorded<'_>]| {
+        let mut out = Vec::new();
+        entries.iter().all(|entry| {
+            out.clear();
+            let path = match entry.relative {
+                [] => prefix.to_path_buf(),
+                relative => prefix.join(std::ffi::OsStr::from_bytes(&relative[1..])),
+            };
+            describe(&path, entry.relative, &mut out).is_ok() && out == entry.bytes
+        })
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(CHECK_THREADS);
+    if threads < 2 || entries.len() < PARALLEL_ENTRIES {
+        return check(&entries);
     }
-    Ok(())
+    let chunk = entries.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        // A chunk no thread could be made for is checked here.
+        let checks: Vec<_> = entries
+            .chunks(chunk)
+            .map(|entries| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || check(entries))
+                    .map_err(|_| check(entries))
+            })
+            .collect();
+        checks.into_iter().all(|check| match check {
+            Ok(thread) => thread.join().unwrap_or(false),
+            Err(checked) => checked,
+        })
+    })
+}
+
+/// Prefixes with at least this many entries are checked on several threads.
+const PARALLEL_ENTRIES: usize = 4096;
+const CHECK_THREADS: usize = 8;
+
+/// One recorded entry: its path relative to the prefix and all its bytes.
+pub(crate) struct Recorded<'a> {
+    relative: &'a [u8],
+    bytes: &'a [u8],
+}
+
+/// Split recorded entries, the prefix itself first, each later one a path
+/// of named components that each start with `/`. None if they do not
+/// parse or name a path outside the prefix.
+pub(crate) fn recorded(entries: &[u8]) -> Option<Vec<Recorded<'_>>> {
+    let mut input = Input(entries);
+    let mut out = Vec::new();
+    while !input.0.is_empty() {
+        let start = input.0;
+        let relative = input.chunk()?;
+        let kind = input.bytes(1)?[0];
+        input.bytes(11 * 8)?;
+        if kind == b'l' {
+            input.chunk()?;
+        }
+        let inside = match relative.split_first() {
+            None => out.is_empty(),
+            Some((b'/', rest)) => {
+                !out.is_empty()
+                    && rest
+                        .split(|&byte| byte == b'/')
+                        .all(|name| !matches!(name, b"" | b"." | b".."))
+            }
+            Some(_) => false,
+        };
+        if !inside {
+            return None;
+        }
+        out.push(Recorded {
+            relative,
+            bytes: &start[..start.len() - input.0.len()],
+        });
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Longest wait for a filesystem's clock to pass a recorded change time.
@@ -273,9 +371,9 @@ fn settle_with(probe: &Path, walk: &Walk) -> io::Result<()> {
     unreachable!("an endless cycle")
 }
 
-/// The report a manifest at `path` recorded, if it is ours, bound to
-/// `binding` and records exactly `snapshot`.
-fn read(path: &Path, binding: &[u8], snapshot: &[u8]) -> Option<Report> {
+/// The report and entries a manifest at `path` recorded, if it is ours and
+/// bound to `binding`.
+fn read(path: &Path, binding: &[u8]) -> Option<(Report, Vec<u8>)> {
     private_parent(path).ok()?;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
@@ -297,7 +395,7 @@ fn read(path: &Path, binding: &[u8], snapshot: &[u8]) -> Option<Report> {
     }
     let report = report(&mut input)?;
     let recorded = input.chunk()?;
-    (recorded == snapshot && input.0.is_empty()).then_some(report)
+    input.0.is_empty().then(|| (report, recorded.to_vec()))
 }
 
 /// Replace the manifest at `path` atomically, readable by the owner alone.

@@ -47,6 +47,10 @@ const LIMIT: u64 = 64 << 20;
 thread_local! {
     /// Full hashes of existing objects on this thread.
     pub(crate) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Batches of objects matched at once on this thread.
+    pub(crate) static MATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes of manifests a batch may hold on this thread.
+    pub(crate) static BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(LIMIT) };
 }
 
 /// Verify the existing object at `path` in `store`, which `full` hashes in
@@ -116,6 +120,110 @@ pub(super) fn verify(
     Ok(())
 }
 
+/// For each of `objects` in `store`, by name and signed NAR size and hash:
+/// whether a recorded fingerprint matches it unchanged, as the fast path
+/// of [verify] checks. An object that does not match is left to [verify].
+///
+/// Every entry of every object is checked on one set of threads, so many
+/// small objects take no longer than one large one with as many entries.
+pub(super) fn matched(store: &Path, objects: &[(&OsStr, u64, &str)]) -> Vec<bool> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let Ok(directory) = directory(store) else {
+        return vec![false; objects.len()];
+    };
+    // At most one manifest's worth in all, as checking one object at a time
+    // holds. A closure whose manifests are larger is checked that way.
+    #[cfg(not(test))]
+    let mut budget = LIMIT;
+    #[cfg(test)]
+    let mut budget = BUDGET.get();
+    let mut manifests: Vec<Option<Vec<u8>>> = Vec::with_capacity(objects.len());
+    for &(name, nar_size, nar_hash) in objects {
+        // Nothing larger than what is left is read, or allocated for.
+        let recorded = match read_within(&directory, &directory.join(name), budget) {
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                return vec![false; objects.len()];
+            }
+            recorded => recorded.ok(),
+        };
+        let manifest = recorded.and_then(|mut recorded| {
+            let binding = binding(name, nar_size, nar_hash);
+            recorded.starts_with(&binding).then(|| {
+                // Draining the binding keeps the whole buffer: charge it.
+                budget = budget.saturating_sub(recorded.capacity() as u64);
+                recorded.drain(..binding.len());
+                recorded
+            })
+        });
+        manifests.push(manifest);
+    }
+    #[cfg(test)]
+    MATCHED.with(|n| n.set(n.get() + 1));
+    let parsed: Vec<Option<Vec<Recorded<'_>>>> = manifests
+        .iter()
+        .map(|manifest| recorded(manifest.as_deref()?))
+        .collect();
+    let failed: Vec<AtomicBool> = parsed
+        .iter()
+        .map(|entries| AtomicBool::new(entries.is_none()))
+        .collect();
+    // Up to this many entries of one object per job.
+    const CHUNK: usize = 512;
+    let jobs: Vec<(usize, &[Recorded<'_>])> = parsed
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entries)| Some((index, entries.as_deref()?)))
+        .flat_map(|(index, entries)| entries.chunks(CHUNK).map(move |chunk| (index, chunk)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        while let Some(&(index, entries)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if failed[index].load(Ordering::Relaxed) {
+                continue;
+            }
+            let root = store.join(objects[index].0);
+            let unchanged = entries.iter().all(|entry| {
+                out.clear();
+                let path = match entry.relative {
+                    [] => root.clone(),
+                    relative => root.join(OsStr::from_bytes(relative)),
+                };
+                describe(&path, entry.relative, &mut out).is_ok() && out == entry.bytes
+            });
+            if !unchanged {
+                failed[index].store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(CHECK_THREADS)
+        .min(jobs.len());
+    std::thread::scope(|scope| {
+        // Jobs no helper could be made for are left to this thread.
+        let helpers: Vec<_> = (1..threads)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        work();
+        // A helper that panicked leaves its jobs unchecked: match nothing.
+        // Every helper is joined, so that none's panic outlives the scope.
+        let panicked = helpers
+            .into_iter()
+            .fold(false, |panicked, helper| helper.join().is_err() | panicked);
+        if panicked {
+            for failed in &failed {
+                failed.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    failed
+        .iter()
+        .map(|failed| !failed.load(Ordering::Relaxed))
+        .collect()
+}
+
 /// Remove every fingerprint in `store`, so that the next reuse of each
 /// verbatim object hashes it in full.
 pub(crate) fn forget_all(store: &Path) -> io::Result<()> {
@@ -172,10 +280,10 @@ fn remove_recorded(directory: &Path) -> io::Result<()> {
         }
         let name = entry.file_name();
         let name = name.as_bytes();
-        let removed = if name.starts_with(b".settle-") && meta.is_dir() {
+        let removed = if is_scratch(name, SETTLE) && meta.is_dir() {
             fs::remove_dir(&path)
-        } else if (name.starts_with(b".settle-") || name.starts_with(b".tmp-")) && meta.is_file()
-            || meta.is_file() && is_manifest(&path)
+        } else if meta.is_file()
+            && (is_scratch(name, SETTLE) || is_scratch(name, TEMPORARY) || is_manifest(&path)?)
         {
             fs::remove_file(&path)
         } else {
@@ -192,18 +300,71 @@ fn remove_recorded(directory: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether the regular file at `path` starts like a manifest.
-fn is_manifest(path: &Path) -> bool {
+/// Whether the regular file at `path` starts like a manifest. A file that
+/// can't be read, as at mode 000, is an error: it may be a manifest that a
+/// later change of mode makes usable again.
+fn is_manifest(path: &Path) -> io::Result<bool> {
     use rustix::fs::{Mode, OFlags};
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let Ok(file) = rustix::fs::open(path, flags, Mode::empty()) else {
-        return false;
+    let file = match rustix::fs::open(path, flags, Mode::empty()) {
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        file => File::from(file?),
     };
     let mut start = Vec::with_capacity(MAGIC.len());
-    File::from(file)
-        .take(MAGIC.len() as u64)
-        .read_to_end(&mut start)
-        .is_ok_and(|_| start == MAGIC)
+    file.take(MAGIC.len() as u64).read_to_end(&mut start)?;
+    Ok(start == MAGIC)
+}
+
+/// Settle probes and temporary manifests: `.<kind>-<pid>-<n>`.
+const SETTLE: &str = "settle";
+const TEMPORARY: &str = "tmp";
+
+/// Whether `name` is exactly a scratch name of `kind`, as [scratch] makes.
+fn is_scratch(name: &[u8], kind: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(b".")
+        .and_then(|rest| rest.strip_prefix(kind.as_bytes()))
+        .and_then(|rest| rest.strip_prefix(b"-"))
+    else {
+        return false;
+    };
+    let number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    let mut parts = rest.split(|&byte| byte == b'-');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(pid), Some(n), None) if number(pid) && number(n))
+}
+
+/// Create a scratch entry of `kind` in `directory` with `create`, which
+/// must fail with `AlreadyExists` when the name is taken. Nothing at a
+/// name is removed: a taken one moves on to the next.
+fn scratch<T>(
+    directory: &Path,
+    kind: &str,
+    create: impl Fn(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NAMES: AtomicUsize = AtomicUsize::new(0);
+    for _ in 0..100 {
+        let n = NAMES.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(".{kind}-{}-{n}", std::process::id()));
+        match create(&path) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => return result.map(|made| (path, made)),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+/// Whether a manifest may be written or removed at `path`: nothing is
+/// there, a symlink is (replacing it leaves its target alone), or a
+/// manifest is. An unrelated file or directory at an object's name stays.
+fn replaceable(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+        Ok(meta) if meta.is_symlink() => Ok(true),
+        Ok(meta) if !meta.is_file() => Ok(false),
+        Ok(_) => is_manifest(path),
+    }
 }
 
 /// The directory of fingerprints for the objects in `store`. It may not
@@ -259,12 +420,26 @@ fn discard(directory: &Path, manifest: &Path) {
             .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0)
     };
     if owned(directory.parent().unwrap()) && owned(directory) {
-        let _ = fs::remove_file(manifest);
+        let _ = remove_manifest(manifest);
     }
 }
 
 fn forget(directory: &Path, manifest: &Path) -> io::Result<()> {
     open(directory)?;
+    remove_manifest(manifest)
+}
+
+/// Remove the manifest at `manifest` to invalidate it. A regular file
+/// there that can't be read is removed too, since it may be a manifest a
+/// later change of mode makes usable. A readable file that is not a
+/// manifest stays.
+fn remove_manifest(manifest: &Path) -> io::Result<()> {
+    match replaceable(manifest) {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(_) if !manifest.symlink_metadata().is_ok_and(|meta| meta.is_file()) => return Ok(()),
+        Err(_) => {}
+    }
     match fs::remove_file(manifest) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -503,7 +678,6 @@ const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
 /// timestamps' granularity.
 pub(super) fn settle(directory: &Path, entries: &[u8]) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let entries = self::entries(entries).ok_or_else(|| invalid("unreadable snapshot"))?;
     // Fields after the path and type: dev, ino, size, mode, uid, gid,
@@ -518,27 +692,23 @@ pub(super) fn settle(directory: &Path, entries: &[u8]) -> io::Result<()> {
         .map(|entry| (field(entry, 9), field(entry, 10)))
         .max()
         .unwrap_or_default();
-    static PROBES: AtomicUsize = AtomicUsize::new(0);
-    let probe = PROBES.fetch_add(1, Ordering::Relaxed);
-    let name = directory.join(format!(".settle-{}-{probe}", std::process::id()));
     // The same kind as the object's root: overlayfs over layers on
     // different filesystems gives files their layer's device but
     // directories its own.
     let dir = entries[0].bytes[8] == b'd';
+    let (name, ()) = scratch(directory, SETTLE, |name| match dir {
+        true => fs::DirBuilder::new().mode(0o700).create(name),
+        false => fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(name)
+            .map(drop),
+    })?;
     let remove = || match dir {
         true => fs::remove_dir(&name),
         false => fs::remove_file(&name),
     };
-    let _ = remove();
-    if dir {
-        fs::DirBuilder::new().mode(0o700).create(&name)?;
-    } else {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&name)?;
-    }
     let settled = (|| {
         // The umask may have left it unreadable.
         fs::set_permissions(
@@ -593,6 +763,12 @@ fn has_acl(path: &Path) -> bool {
 // Only a private manifest in a private directory, both owned by this user,
 // can vouch for an object.
 fn read(directory: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
+    read_within(directory, manifest, LIMIT)
+}
+
+/// Like [read], failing with [io::ErrorKind::FileTooLarge] before reading
+/// a manifest larger than `limit`.
+fn read_within(directory: &Path, manifest: &Path, limit: u64) -> io::Result<Vec<u8>> {
     use rustix::fs::{Mode, OFlags};
 
     open(directory)?;
@@ -608,8 +784,16 @@ fn read(directory: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
     {
         return Err(invalid("untrusted store fingerprint"));
     }
+    let too_large = || io::Error::from(io::ErrorKind::FileTooLarge);
+    if meta.len() > limit {
+        return Err(too_large());
+    }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    // It grew while being read.
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
     Ok(bytes)
 }
 
@@ -619,13 +803,25 @@ fn write(directory: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
     // Creates the state directory too, both 0700.
     create(directory)?;
     open(directory)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".tmp-")
-        .tempfile_in(directory)?;
-    temp.write_all(bytes)?;
-    // The umask may have left it unreadable.
-    temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    temp.persist(directory.join(name))?;
-    Ok(())
+    let manifest = directory.join(name);
+    if !replaceable(&manifest)? {
+        return Err(invalid("not a store fingerprint"));
+    }
+    let (temporary, mut file) = scratch(directory, TEMPORARY, |path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    })?;
+    let written = (|| {
+        file.write_all(bytes)?;
+        // The umask may have left it unreadable.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        fs::rename(&temporary, &manifest)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }

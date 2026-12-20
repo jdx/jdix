@@ -1,0 +1,1145 @@
+//! Locking against a synthetic transport: GitHub-shaped archives and Git
+//! protocol version 2 ref listings written here, a local repository created
+//! with gix, and expected output recorded from Nix 2.36.1.
+
+use super::graph::Graph;
+use super::*;
+use flate2::{Compression, write::GzEncoder};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::io::Write;
+use std::path::PathBuf;
+
+const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const REV_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const REV_D: &str = "dddddddddddddddddddddddddddddddddddddddd";
+const LEAF: &[u8] = b"{ outputs = { self }: { }; }\n";
+// 2026-12-03 09:05:35 UTC, as in the recorded nixpkgs lock.
+const TIME: u64 = 1_796_288_735;
+const LOCK_PATH: &str = "/work/fx/flake.lock";
+
+// Recorded from Nix 2.36.1 (`nix flake lock` in the nixpkgs fixture).
+const RECORDED_NP_LOCK: &str = r#"{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796288735,
+        "narHash": "sha256-T8KUB70oTLD9fjeCP0yS2gNVD4FiVTParnFUtZy42oI=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "dd3cfcafd3168dacca0c76edcb40f60247041ade",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "dd3cfcafd3168dacca0c76edcb40f60247041ade",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+
+// Recorded from Nix 2.36.1 (`nix flake lock` with a git+file input).
+const RECORDED_GIT_LOCK: &str = r#"{
+  "nodes": {
+    "dep": {
+      "locked": {
+        "lastModified": 1797707685,
+        "narHash": "sha256-8nlXeX5WBkeew456O4lP0fADc3HMg1rKCe7dK3UFwe0=",
+        "ref": "refs/heads/main",
+        "rev": "26a6c301df7e4765e0bc4fbf2124c8b63fe7addf",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///work/dep"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///work/dep"
+      }
+    },
+    "root": {
+      "inputs": {
+        "dep": "dep"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+
+// The recorded dependency flake. Its git tree hashes to the recorded
+// narHash and store path.
+const DEP_FLAKE: &[u8] = b"{\n  outputs = { self }: { lib.value = \"from-dep\"; };\n}\n";
+
+fn pkt(out: &mut Vec<u8>, line: &str) {
+    out.extend_from_slice(format!("{:04x}{line}\n", line.len() + 5).as_bytes());
+}
+
+fn sri(bytes: &[u8]) -> String {
+    use base64::prelude::*;
+    format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(bytes)))
+}
+
+// The NAR of a directory of regular files, written from the published format.
+fn flat_nar(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut files = files.to_vec();
+    files.sort();
+    let mut tokens: Vec<&[u8]> = vec![b"nix-archive-1", b"(", b"type", b"directory"];
+    for (name, contents) in &files {
+        tokens.extend_from_slice(&[
+            b"entry",
+            b"(",
+            b"name",
+            name.as_bytes(),
+            b"node",
+            b"(",
+            b"type",
+            b"regular",
+            b"contents",
+            contents,
+            b")",
+            b")",
+        ]);
+    }
+    tokens.push(b")");
+    let mut out = Vec::new();
+    for token in tokens {
+        out.extend_from_slice(&(token.len() as u64).to_le_bytes());
+        out.extend_from_slice(token);
+        out.resize(out.len().next_multiple_of(8), 0);
+    }
+    out
+}
+
+// Shaped like a GitHub archive: a PAX global header with the commit, then
+// everything under one "<repo>-<rev>/" directory, every mtime the commit's.
+fn github_tarball(rev: &str, files: &[(&str, &[u8])], mtime: u64) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut append = |path: &str, kind: tar::EntryType, mode: u32, data: &[u8]| {
+        let mut header = tar::Header::new_ustar();
+        header.set_path(path).unwrap();
+        header.set_entry_type(kind);
+        header.set_mode(mode);
+        header.set_mtime(mtime);
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        tar.append(&header, data).unwrap();
+    };
+    let comment = format!("52 comment={rev}\n");
+    append(
+        "pax_global_header",
+        tar::EntryType::XGlobalHeader,
+        0o666,
+        comment.as_bytes(),
+    );
+    let top = format!("repo-{rev}/");
+    append(&top, tar::EntryType::Directory, 0o775, b"");
+    for (name, data) in files {
+        append(
+            &format!("{top}{name}"),
+            tar::EntryType::Regular,
+            0o664,
+            data,
+        );
+    }
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&tar.into_inner().unwrap()).unwrap();
+    gz.finish().unwrap()
+}
+
+/// A fake HTTPS transport. Git repositories answer the protocol version 2
+/// advertisement and `ls-refs`; other URLs serve fixed bodies.
+#[derive(Default)]
+struct Fake {
+    bodies: BTreeMap<String, Vec<u8>>,
+    // Repository base URL → (name, id, symref target).
+    refs: BTreeMap<String, Vec<(String, String, Option<String>)>>,
+    log: RefCell<Vec<String>>,
+}
+
+impl Fake {
+    fn github(&mut self, owner: &str, repo: &str, rev: &str, files: &[(&str, &[u8])]) {
+        self.bodies.insert(
+            format!("https://github.com/{owner}/{repo}/archive/{rev}.tar.gz"),
+            github_tarball(rev, files, TIME),
+        );
+    }
+
+    fn head(&mut self, owner: &str, repo: &str, rev: &str) {
+        self.refs.insert(
+            format!("https://github.com/{owner}/{repo}.git"),
+            vec![
+                (
+                    "HEAD".into(),
+                    rev.into(),
+                    Some("refs/heads/main".to_owned()),
+                ),
+                ("refs/heads/main".into(), rev.into(), None),
+            ],
+        );
+    }
+
+    fn send(&self, request: &Request<'_>) -> io::Result<io::Cursor<Vec<u8>>> {
+        let url = request.url;
+        self.log.borrow_mut().push(url.to_owned());
+        if let Some(base) = url.strip_suffix("/info/refs?service=git-upload-pack")
+            && self.refs.contains_key(base)
+        {
+            assert_eq!(request.headers, [("Git-Protocol", "version=2")]);
+            let mut out = Vec::new();
+            pkt(&mut out, "# service=git-upload-pack");
+            out.extend_from_slice(b"0000");
+            for line in [
+                "version 2",
+                "ls-refs=unborn",
+                "fetch=shallow filter",
+                "object-format=sha1",
+            ] {
+                pkt(&mut out, line);
+            }
+            out.extend_from_slice(b"0000");
+            return Ok(io::Cursor::new(out));
+        }
+        if let Some(base) = url.strip_suffix("/git-upload-pack")
+            && let Some(refs) = self.refs.get(base)
+        {
+            let body = String::from_utf8_lossy(request.body.expect("a POST")).into_owned();
+            assert!(body.contains("command=ls-refs"), "{body}");
+            let prefixes: Vec<&str> = body
+                .split('\n')
+                .filter_map(|line| line.split_once("ref-prefix ").map(|(_, p)| p))
+                .collect();
+            let mut out = Vec::new();
+            for (name, id, symref) in refs {
+                if prefixes.iter().any(|p| name.starts_with(p)) {
+                    let mut line = format!("{id} {name}");
+                    if let Some(target) = symref {
+                        line += &format!(" symref-target:{target}");
+                    }
+                    pkt(&mut out, &line);
+                }
+            }
+            out.extend_from_slice(b"0000");
+            return Ok(io::Cursor::new(out));
+        }
+        match self.bodies.get(url) {
+            Some(body) => Ok(io::Cursor::new(body.clone())),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "404")),
+        }
+    }
+
+    fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut self.log.borrow_mut())
+    }
+}
+
+fn offline(request: &Request<'_>) -> io::Result<io::Empty> {
+    panic!("unexpected request for {}", request.url)
+}
+
+#[test]
+fn reserializes_recorded_locks_byte_for_byte() {
+    for recorded in [RECORDED_NP_LOCK, RECORDED_GIT_LOCK] {
+        assert_eq!(Graph::parse(recorded).unwrap().serialize(), recorded);
+    }
+    let empty = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+    assert_eq!(
+        Graph::parse(empty).unwrap().serialize(),
+        "{\n  \"nodes\": {\n    \"root\": {}\n  },\n  \"root\": \"root\",\n  \"version\": 7\n}\n"
+    );
+}
+
+#[test]
+fn formats_dates_in_utc() {
+    assert_eq!(date(0), "1970-01-01");
+    assert_eq!(date(TIME), "2026-12-03");
+    assert_eq!(date(1_797_707_685), "2026-12-19");
+    assert_eq!(date(951_782_400), "2000-02-29");
+}
+
+#[test]
+fn keeps_a_recorded_lock_without_any_request() {
+    let flake = "{\n  inputs.nixpkgs.url = \"github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade\";\n  outputs = { self, nixpkgs }: { };\n}\n";
+    let outcome = FlakeLocker::new(flake, Some(RECORDED_NP_LOCK))
+        .resolve(offline)
+        .unwrap();
+    assert!(!outcome.should_write());
+    assert!(outcome.changes().is_empty());
+    assert_eq!(outcome.message(Path::new(LOCK_PATH)), None);
+    assert_eq!(outcome.lock(), RECORDED_NP_LOCK);
+}
+
+#[test]
+fn creates_a_lock_for_a_github_branch() {
+    let mut fake = Fake::default();
+    fake.head("demo", "lib", REV_A);
+    fake.github("demo", "lib", REV_A, &[("flake.nix", LEAF)]);
+    let flake = r#"{ inputs.lib.url = "github:demo/lib"; outputs = { self, lib }: { }; }"#;
+    let outcome = FlakeLocker::new(flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert_eq!(
+        fake.take_log(),
+        [
+            "https://github.com/demo/lib.git/info/refs?service=git-upload-pack",
+            "https://github.com/demo/lib.git/git-upload-pack",
+            &format!("https://github.com/demo/lib/archive/{REV_A}.tar.gz"),
+        ]
+    );
+    let hash = sri(&flat_nar(&[("flake.nix", LEAF)]));
+    let expected = format!(
+        r#"{{
+  "nodes": {{
+    "lib": {{
+      "locked": {{
+        "lastModified": {TIME},
+        "narHash": "{hash}",
+        "owner": "demo",
+        "repo": "lib",
+        "rev": "{REV_A}",
+        "type": "github"
+      }},
+      "original": {{
+        "owner": "demo",
+        "repo": "lib",
+        "type": "github"
+      }}
+    }},
+    "root": {{
+      "inputs": {{
+        "lib": "lib"
+      }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}
+"#
+    );
+    assert_eq!(outcome.lock(), expected);
+    assert!(outcome.created() && outcome.should_write());
+    let encoded = hash.replace('=', "%3D").replace('+', "%2B");
+    assert_eq!(
+        outcome.message(Path::new(LOCK_PATH)).unwrap(),
+        format!(
+            "warning: creating lock file \"{LOCK_PATH}\": \n\
+             • Added input 'lib':\n    \
+             'github:demo/lib/{REV_A}?narHash={encoded}' (2026-12-03)\n"
+        )
+    );
+
+    // Locking again changes nothing and fetches nothing.
+    let again = FlakeLocker::new(flake, Some(outcome.lock()))
+        .resolve(offline)
+        .unwrap();
+    assert!(!again.should_write());
+
+    // A new commit on the branch: update re-resolves it.
+    fake.head("demo", "lib", REV_B);
+    let leaf_b: &[u8] = b"{ outputs = { self }: { b = 1; }; }\n";
+    fake.github("demo", "lib", REV_B, &[("flake.nix", leaf_b)]);
+    let updated = FlakeLocker::new(flake, Some(outcome.lock()))
+        .update_all()
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert!(updated.should_write() && !updated.created());
+    let hash_b = sri(&flat_nar(&[("flake.nix", leaf_b)]))
+        .replace('=', "%3D")
+        .replace('+', "%2B");
+    assert_eq!(
+        updated.message(Path::new(LOCK_PATH)).unwrap(),
+        format!(
+            "warning: updating lock file \"{LOCK_PATH}\":\n\
+             • Updated input 'lib':\n    \
+             'github:demo/lib/{REV_A}?narHash={encoded}' (2026-12-03)\n  \
+             → 'github:demo/lib/{REV_B}?narHash={hash_b}' (2026-12-03)\n"
+        )
+    );
+}
+
+// A dependency flake "a" whose own lock pins "nixpkgs" and "utils".
+fn dependency(fake: &mut Fake) -> String {
+    let child_lock = Graph::parse(&format!(
+        r#"{{"nodes": {{
+            "nixpkgs": {{"locked": {{"lastModified": 1, "narHash": "sha256-n", "owner": "o", "repo": "nixpkgs", "rev": "{REV_C}", "type": "github"}},
+                        "original": {{"owner": "o", "repo": "nixpkgs", "type": "github"}}}},
+            "utils": {{"inputs": {{"nixpkgs": ["nixpkgs"]}},
+                      "locked": {{"lastModified": 2, "narHash": "sha256-u", "owner": "o", "repo": "utils", "rev": "{REV_D}", "type": "github"}},
+                      "original": {{"owner": "o", "repo": "utils", "type": "github"}}}},
+            "root": {{"inputs": {{"nixpkgs": "nixpkgs", "utils": "utils"}}}}
+        }}, "root": "root", "version": 7}}"#
+    ))
+    .unwrap()
+    .serialize();
+    let child_flake = r#"{
+      inputs.nixpkgs.url = "github:o/nixpkgs";
+      inputs.utils = { url = "github:o/utils"; inputs.nixpkgs.follows = "nixpkgs"; };
+      outputs = _: { };
+    }"#;
+    fake.github(
+        "o",
+        "a",
+        REV_A,
+        &[
+            ("flake.nix", child_flake.as_bytes()),
+            ("flake.lock", child_lock.as_bytes()),
+        ],
+    );
+    fake.github("o", "nixpkgs", REV_B, &[("flake.nix", LEAF)]);
+    fake.github("o", "data", REV_B, &[("data.json", b"{}\n")]);
+    child_lock
+}
+
+#[test]
+fn copies_an_input_flakes_own_lock_and_renames_collisions() {
+    let mut fake = Fake::default();
+    dependency(&mut fake);
+    let flake = format!(
+        r#"{{
+          inputs.a.url = "github:o/a/{REV_A}";
+          inputs.nixpkgs.url = "github:o/nixpkgs/{REV_B}";
+          inputs.data = {{ url = "github:o/data/{REV_B}"; flake = false; }};
+          outputs = _: {{ }};
+        }}"#
+    );
+    let outcome = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    // The child's own inputs come from its lock, without a fetch.
+    let mut log = fake.take_log();
+    log.sort();
+    assert_eq!(
+        log,
+        [
+            format!("https://github.com/o/a/archive/{REV_A}.tar.gz"),
+            format!("https://github.com/o/data/archive/{REV_B}.tar.gz"),
+            format!("https://github.com/o/nixpkgs/archive/{REV_B}.tar.gz"),
+        ]
+    );
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    let nodes = &lock["nodes"];
+    assert_eq!(
+        nodes["root"]["inputs"],
+        json(r#"{"a": "a", "data": "data", "nixpkgs": "nixpkgs_2"}"#)
+    );
+    assert_eq!(
+        nodes["a"]["inputs"],
+        json(r#"{"nixpkgs": "nixpkgs", "utils": "utils"}"#)
+    );
+    assert_eq!(nodes["nixpkgs"]["locked"]["rev"], REV_C);
+    assert_eq!(nodes["nixpkgs_2"]["locked"]["rev"], REV_B);
+    // Follows paths from the child's lock are rebased below "a".
+    assert_eq!(
+        nodes["utils"]["inputs"],
+        json(r#"{"nixpkgs": ["a", "nixpkgs"]}"#)
+    );
+    assert_eq!(nodes["data"]["flake"], false);
+    assert_eq!(nodes["data"].get("inputs"), None);
+    assert_eq!(nodes["a"].get("flake"), None);
+    let changes: Vec<String> = outcome.changes().iter().map(ToString::to_string).collect();
+    assert_eq!(changes.len(), 6, "{changes:#?}");
+    assert_eq!(
+        changes[3],
+        "• Added input 'a/utils/nixpkgs':\n    follows 'a/nixpkgs'"
+    );
+
+    // A parent override replaces the child's input with a follows.
+    let with_follows = flake.replace(
+        "inputs.data",
+        "inputs.a.inputs.nixpkgs.follows = \"nixpkgs\";\n inputs.data",
+    );
+    let followed = FlakeLocker::new(&with_follows, Some(outcome.lock()))
+        .resolve(offline)
+        .unwrap();
+    let lock: Value = serde_json::from_str(followed.lock()).unwrap();
+    assert_eq!(
+        lock["nodes"]["root"]["inputs"]["nixpkgs"],
+        "nixpkgs",
+        "{}",
+        followed.lock()
+    );
+    assert_eq!(
+        lock["nodes"]["a"]["inputs"]["nixpkgs"],
+        json(r#"["nixpkgs"]"#)
+    );
+    assert_eq!(
+        followed.message(Path::new(LOCK_PATH)).unwrap(),
+        format!(
+            "warning: updating lock file \"{LOCK_PATH}\":\n\
+             • Updated input 'a/nixpkgs':\n    \
+             'github:o/nixpkgs/{REV_C}?narHash=sha256-n' (1970-01-01)\n  \
+             → follows 'nixpkgs'\n"
+        )
+    );
+
+    // Dropping the override again fetches "a" to read its declaration.
+    let restored = FlakeLocker::new(&flake, Some(followed.lock()))
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert_eq!(
+        fake.take_log(),
+        [format!("https://github.com/o/a/archive/{REV_A}.tar.gz")]
+    );
+    // Its own lock pins the input again, so the first lock comes back.
+    assert_eq!(restored.lock(), outcome.lock());
+}
+
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn updates_only_named_inputs_and_warns_about_unknown_ones() {
+    let mut fake = Fake::default();
+    fake.head("o", "x", REV_A);
+    fake.head("o", "y", REV_A);
+    fake.github("o", "x", REV_A, &[("flake.nix", LEAF)]);
+    fake.github("o", "y", REV_A, &[("flake.nix", LEAF)]);
+    let flake =
+        r#"{ inputs.x.url = "github:o/x"; inputs.y.url = "github:o/y"; outputs = _: { }; }"#;
+    let first = FlakeLocker::new(flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    fake.take_log();
+
+    let unknown = FlakeLocker::new(flake, Some(first.lock()))
+        .update_inputs(["nope"])
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(
+        unknown.warnings(),
+        ["'nope' does not match any input of this flake"]
+    );
+    assert!(!unknown.should_write());
+
+    fake.head("o", "x", REV_B);
+    fake.head("o", "y", REV_B);
+    fake.github("o", "x", REV_B, &[("flake.nix", LEAF)]);
+    let updated = FlakeLocker::new(flake, Some(first.lock()))
+        .update_inputs(["x"])
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    assert!(fake.take_log().iter().all(|url| !url.contains("/o/y")));
+    let lock: Value = serde_json::from_str(updated.lock()).unwrap();
+    assert_eq!(lock["nodes"]["x"]["locked"]["rev"], REV_B);
+    assert_eq!(lock["nodes"]["y"]["locked"]["rev"], REV_A);
+    assert_eq!(updated.changes().len(), 1);
+}
+
+#[test]
+fn writes_an_override_into_the_lock() {
+    let mut fake = Fake::default();
+    dependency(&mut fake);
+    fake.github("o", "nixpkgs", REV_D, &[("flake.nix", LEAF)]);
+    let flake =
+        format!(r#"{{ inputs.nixpkgs.url = "github:o/nixpkgs/{REV_B}"; outputs = _: {{ }}; }}"#);
+    let outcome = FlakeLocker::new(&flake, None)
+        .override_input("nixpkgs", &format!("github:o/nixpkgs/{REV_D}"))
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    assert_eq!(lock["nodes"]["nixpkgs"]["original"]["rev"], REV_D);
+    assert_eq!(lock["nodes"]["nixpkgs"]["locked"]["rev"], REV_D);
+    // Without the override, the declaration applies again.
+    let back = FlakeLocker::new(&flake, Some(outcome.lock()))
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock: Value = serde_json::from_str(back.lock()).unwrap();
+    assert_eq!(lock["nodes"]["nixpkgs"]["locked"]["rev"], REV_B);
+}
+
+#[test]
+fn fails_closed() {
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_A, &[("flake.nix", LEAF)]);
+    // A pinned narHash must match.
+    let flake = format!(
+        r#"{{ inputs.x.url = "github:o/x/{REV_A}?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; outputs = _: {{ }}; }}"#
+    );
+    let err = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap_err();
+    assert!(matches!(err, BuildError::Invalid(_)), "{err}");
+    // A transport failure stops the resolution.
+    let flake = r#"{ inputs.x.url = "github:o/x/0000000000000000000000000000000000000000"; outputs = _: { }; }"#;
+    let err = FlakeLocker::new(flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap_err();
+    assert!(matches!(err, BuildError::Fetch { .. }), "{err}");
+    // An input flake without flake.nix.
+    fake.github("o", "y", REV_A, &[("README", b"hi\n")]);
+    let flake = format!(r#"{{ inputs.y.url = "github:o/y/{REV_A}"; outputs = _: {{ }}; }}"#);
+    let err = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("does not contain a 'flake.nix'"),
+        "{err}"
+    );
+    // Registry references are never resolved, but a locked one is kept.
+    let flake = r#"{ inputs.nixpkgs = { }; outputs = _: { }; }"#;
+    let err = FlakeLocker::new(flake, None).resolve(offline).unwrap_err();
+    assert!(matches!(err, BuildError::Unsupported(_)), "{err}");
+    let registry_lock = RECORDED_NP_LOCK.replace(
+        "\"original\": {\n        \"owner\": \"NixOS\",\n        \"repo\": \"nixpkgs\",\n        \"rev\": \"dd3cfcafd3168dacca0c76edcb40f60247041ade\",\n        \"type\": \"github\"\n      }",
+        "\"original\": {\n        \"id\": \"nixpkgs\",\n        \"type\": \"indirect\"\n      }",
+    );
+    let kept = FlakeLocker::new(flake, Some(&registry_lock))
+        .resolve(offline)
+        .unwrap();
+    assert!(!kept.should_write());
+}
+
+#[test]
+fn prefetches_a_github_revision() {
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_A, &[("flake.nix", LEAF)]);
+    let prefetched =
+        prefetch_flake(&format!("github:o/x/{REV_A}"), |request| fake.send(request)).unwrap();
+    let hash = sri(&flat_nar(&[("flake.nix", LEAF)]));
+    assert_eq!(prefetched.nar_hash, hash);
+    assert_eq!(
+        prefetched.json(),
+        format!(
+            r#"{{"hash":"{hash}","locked":{{"lastModified":{TIME},"owner":"o","repo":"x","rev":"{REV_A}","type":"github"}},"original":{{"owner":"o","repo":"x","rev":"{REV_A}","type":"github"}},"storePath":"{}"}}"#,
+            prefetched.store_path
+        )
+    );
+    assert_eq!(
+        prefetched.message(),
+        format!(
+            "Downloaded 'github:o/x/{REV_A}' to '{}' (hash '{hash}').",
+            prefetched.store_path
+        )
+    );
+}
+
+#[test]
+fn locks_a_git_https_input() {
+    use super::super::git::tests::{Server, expected_nar, fixture};
+    let fixture = fixture();
+    let rev = hex::encode(fixture.rev);
+    let server = Server::new(fixture.repo);
+    let url = "https://git.example.com/team/lib.git";
+    let mut refs = Fake::default();
+    refs.refs.insert(
+        url.to_owned(),
+        vec![
+            ("HEAD".into(), rev.clone(), Some("refs/heads/main".into())),
+            ("refs/heads/main".into(), rev.clone(), None),
+        ],
+    );
+    let send = |request: &Request<'_>| {
+        let ls_refs = request
+            .body
+            .is_some_and(|body| body.windows(15).any(|w| w == b"command=ls-refs"));
+        if ls_refs {
+            refs.send(request)
+        } else {
+            server.respond(request)
+        }
+    };
+    let flake = format!(
+        r#"{{ inputs.lib = {{ url = "git+{url}"; flake = false; }}; outputs = _: {{ }}; }}"#
+    );
+    let outcome = FlakeLocker::new(&flake, None).resolve(send).unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    let hash = sri(&expected_nar());
+    assert_eq!(
+        lock["nodes"]["lib"]["locked"],
+        serde_json::json!({
+            "lastModified": fixture.time,
+            "narHash": hash,
+            "ref": "refs/heads/main",
+            "rev": rev,
+            "revCount": 4,
+            "type": "git",
+            "url": url,
+        })
+    );
+    // Shallow inputs record no revCount.
+    let flake = flake.replace(".git\"", ".git?shallow=1\"");
+    let outcome = FlakeLocker::new(&flake, None).resolve(send).unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    assert_eq!(lock["nodes"]["lib"]["locked"]["shallow"], true);
+    assert_eq!(lock["nodes"]["lib"]["locked"].get("revCount"), None);
+}
+
+struct GitRepo {
+    dir: tempfile::TempDir,
+}
+
+impl GitRepo {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        gix::init(dir.path()).unwrap();
+        Self { dir }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    // Commit `files` on top of HEAD and check them out with a matching index.
+    fn commit(&self, files: &[(&str, &[u8])], time: u64) -> String {
+        let repo = gix::open_opts(self.dir.path(), gix::open::Options::isolated()).unwrap();
+        let mut entries = Vec::new();
+        for (name, contents) in files {
+            let oid = repo.write_blob(contents).unwrap().detach();
+            entries.push(gix::objs::tree::Entry {
+                mode: gix::objs::tree::EntryKind::Blob.into(),
+                filename: (*name).into(),
+                oid,
+            });
+            std::fs::write(self.dir.path().join(name), contents).unwrap();
+        }
+        entries.sort();
+        let tree = repo
+            .write_object(gix::objs::Tree { entries })
+            .unwrap()
+            .detach();
+        let signature = gix::actor::SignatureRef {
+            name: "T".into(),
+            email: "t@example.com".into(),
+            time: &format!("{time} +0000"),
+        };
+        let parents: Vec<gix::ObjectId> = repo
+            .head_id()
+            .ok()
+            .map(|id| id.detach())
+            .into_iter()
+            .collect();
+        let id = repo
+            .commit_as(signature, signature, "HEAD", "commit", tree, parents)
+            .unwrap();
+        repo.index_from_tree(&tree)
+            .unwrap()
+            .write(Default::default())
+            .unwrap();
+        id.to_string()
+    }
+
+    fn head_ref(&self) -> String {
+        let repo = gix::open_opts(self.dir.path(), gix::open::Options::isolated()).unwrap();
+        repo.head_name().unwrap().unwrap().as_bstr().to_string()
+    }
+}
+
+#[test]
+fn locks_a_local_git_input_as_recorded() {
+    let repo = GitRepo::new();
+    let time = 1_797_707_685;
+    let rev = repo.commit(&[("flake.nix", DEP_FLAKE)], time);
+    let path = repo.path();
+    let url = format!("file://{}", path.display());
+    let flake = format!(r#"{{ inputs.dep.url = "git+{url}"; outputs = _: {{ }}; }}"#);
+    let outcome = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+    let head = repo.head_ref();
+    let recorded = RECORDED_GIT_LOCK
+        .replace("file:///work/dep", &url)
+        .replace("26a6c301df7e4765e0bc4fbf2124c8b63fe7addf", &rev)
+        .replace("refs/heads/main", &head);
+    assert_eq!(outcome.lock(), recorded);
+    assert_eq!(
+        outcome.message(Path::new("/work/fx/flake.lock")).unwrap(),
+        format!(
+            "warning: creating lock file \"/work/fx/flake.lock\": \n\
+             • Added input 'dep':\n    \
+             'git+{url}?ref={head}&rev={rev}' (2026-12-19)\n"
+        )
+    );
+
+    // The recorded prefetch: same hash and store path as upstream.
+    let prefetched = prefetch_flake(&format!("git+{url}"), offline).unwrap();
+    assert_eq!(
+        prefetched.nar_hash,
+        "sha256-8nlXeX5WBkeew456O4lP0fADc3HMg1rKCe7dK3UFwe0="
+    );
+    assert_eq!(
+        prefetched.store_path,
+        "/nix/store/qz7qjlkq4qg6l3d3p1q3gmlrr4yrlvy4-source"
+    );
+    assert_eq!(
+        prefetched.locked,
+        serde_json::json!({
+            "lastModified": time,
+            "ref": head,
+            "rev": rev,
+            "revCount": 1,
+            "type": "git",
+            "url": url,
+        })
+    );
+
+    // A dirty worktree cannot be locked.
+    std::fs::write(path.join("flake.nix"), b"{ outputs = _: { }; }\n").unwrap();
+    let err = FlakeLocker::new(&flake, None).resolve(offline).unwrap_err();
+    assert!(err.to_string().contains("dirty"), "{err}");
+
+    // A new commit: `flake update dep` reports the change.
+    let next = repo.commit(&[("flake.nix", b"{ outputs = _: { }; }\n")], time + 47);
+    let updated = FlakeLocker::new(&flake, Some(outcome.lock()))
+        .update_inputs(["dep"])
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(
+        updated.message(Path::new("/work/fx/flake.lock")).unwrap(),
+        format!(
+            "warning: updating lock file \"/work/fx/flake.lock\":\n\
+             • Updated input 'dep':\n    \
+             'git+{url}?ref={head}&rev={rev}' (2026-12-19)\n  \
+             → 'git+{url}?ref={head}&rev={next}' (2026-12-19)\n"
+        )
+    );
+    let lock: Value = serde_json::from_str(updated.lock()).unwrap();
+    assert_eq!(lock["nodes"]["dep"]["locked"]["revCount"], 2);
+}
+
+#[test]
+fn locks_a_path_input() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("flake.nix"), LEAF).unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let flake = format!(
+        r#"{{ inputs.p.url = "path:{}"; outputs = _: {{ }}; }}"#,
+        path.display()
+    );
+    let outcome = FlakeLocker::new(&flake, None).resolve(offline).unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    let locked = &lock["nodes"]["p"]["locked"];
+    assert_eq!(locked["narHash"], sri(&flat_nar(&[("flake.nix", LEAF)])));
+    assert_eq!(locked["path"], path.display().to_string());
+    assert_eq!(locked["type"], "path");
+    assert!(locked["lastModified"].as_u64().unwrap() > 0);
+    assert_eq!(
+        lock["nodes"]["p"]["original"],
+        serde_json::json!({"path": path.display().to_string(), "type": "path"})
+    );
+}
+
+#[test]
+fn a_later_override_wins_before_an_earlier_one_is_parsed() {
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_A, &[("flake.nix", LEAF)]);
+    fake.github("o", "x", REV_B, &[("flake.nix", LEAF)]);
+    let flake = format!(r#"{{ inputs.x.url = "github:o/x/{REV_A}"; outputs = _: {{ }}; }}"#);
+    let outcome = FlakeLocker::new(&flake, None)
+        .override_input("x", "git+ftp://unsupported")
+        .override_input("x", &format!("github:o/x/{REV_B}"))
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    assert_eq!(lock["nodes"]["x"]["locked"]["rev"], REV_B);
+    let err = FlakeLocker::new(&flake, None)
+        .override_input("x", "git+ftp://unsupported")
+        .resolve(|request| fake.send(request))
+        .unwrap_err();
+    assert!(matches!(err, BuildError::Unsupported(_)), "{err}");
+}
+
+#[test]
+fn follows_must_lead_to_an_input() {
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_A, &[("flake.nix", LEAF)]);
+    let x = format!(r#"inputs.x.url = "github:o/x/{REV_A}";"#);
+    // A forward reference, a chain and the root itself are fine.
+    let flake = format!(
+        r#"{{ inputs.a.follows = "b"; inputs.b.follows = "x"; {x} inputs.self_.follows = ""; outputs = _: {{ }}; }}"#
+    );
+    let outcome = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    assert_eq!(lock["nodes"]["root"]["inputs"]["a"], json(r#"["b"]"#));
+    assert_eq!(lock["nodes"]["root"]["inputs"]["self_"], json("[]"));
+    for flake in [
+        format!(r#"{{ inputs.alias.follows = "missing"; {x} outputs = _: {{ }}; }}"#),
+        format!(r#"{{ inputs.alias.follows = "x/missing"; {x} outputs = _: {{ }}; }}"#),
+        r#"{ inputs.a.follows = "b"; inputs.b.follows = "a"; outputs = _: { }; }"#.to_owned(),
+    ] {
+        let err = FlakeLocker::new(&flake, None)
+            .resolve(|request| fake.send(request))
+            .unwrap_err();
+        assert!(err.to_string().contains("which is not an input"), "{err}");
+    }
+}
+
+#[test]
+fn never_returns_a_lock_too_large_to_read_again() {
+    let mut fake = Fake::default();
+    let url = format!("https://example.com/{}.json", "x".repeat(4000));
+    fake.bodies.insert(url.clone(), b"{}\n".to_vec());
+    let mut flake = format!("let u = \"{url}\"; in {{ inputs = {{\n");
+    for i in 0..600 {
+        flake += &format!("i{i} = {{ url = u; flake = false; }};\n");
+    }
+    flake += "}; outputs = _: { }; }\n";
+    let err = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds 4 MiB"), "{err}");
+    // The source was downloaded once and reused for every input.
+    assert_eq!(fake.take_log(), [url]);
+}
+
+#[test]
+fn updates_a_nested_input_through_only_the_named_path_of_a_shared_node() {
+    let mut fake = Fake::default();
+    fake.head("o", "c", REV_D);
+    fake.github("o", "c", REV_D, &[("flake.nix", LEAF)]);
+    let old = format!(
+        r#"{{"nodes": {{
+            "c": {{"locked": {{"lastModified": 1, "narHash": "sha256-c", "owner": "o", "repo": "c", "rev": "{REV_C}", "type": "github"}},
+                  "original": {{"owner": "o", "repo": "c", "type": "github"}}}},
+            "root": {{"inputs": {{"a": "s", "b": "s"}}}},
+            "s": {{"inputs": {{"child": "c"}},
+                  "locked": {{"lastModified": 1, "narHash": "sha256-s", "owner": "o", "repo": "s", "rev": "{REV_A}", "type": "github"}},
+                  "original": {{"owner": "o", "repo": "s", "rev": "{REV_A}", "type": "github"}}}}
+        }}, "root": "root", "version": 7}}"#
+    );
+    let flake = format!(
+        r#"{{ inputs.a.url = "github:o/s/{REV_A}"; inputs.b.url = "github:o/s/{REV_A}"; outputs = _: {{ }}; }}"#
+    );
+    // Without updates, the node stays shared.
+    let kept = FlakeLocker::new(&flake, Some(&old))
+        .resolve(offline)
+        .unwrap();
+    let lock: Value = serde_json::from_str(kept.lock()).unwrap();
+    assert_eq!(
+        lock["nodes"]["root"]["inputs"],
+        json(r#"{"a": "a", "b": "a"}"#)
+    );
+    // Updating b/child leaves a/child alone, in either visiting order.
+    for (named, other) in [("b", "a"), ("a", "b")] {
+        let updated = FlakeLocker::new(&flake, Some(&old))
+            .update_inputs([format!("{named}/child")])
+            .resolve(|request| fake.send(request))
+            .unwrap();
+        assert!(updated.warnings().is_empty(), "{:?}", updated.warnings());
+        let lock: Value = serde_json::from_str(updated.lock()).unwrap();
+        let nodes = &lock["nodes"];
+        let child = |input: &str| {
+            let parent = nodes["root"]["inputs"][input].as_str().unwrap();
+            let child = nodes[parent]["inputs"]["child"].as_str().unwrap();
+            nodes[child]["locked"]["rev"].clone()
+        };
+        assert_eq!(child(named), REV_D, "{}", updated.lock());
+        assert_eq!(child(other), REV_C, "{}", updated.lock());
+    }
+}
+
+#[test]
+fn a_nar_hash_pin_must_be_a_string() {
+    for flake in [
+        format!(
+            r#"{{ inputs.x = {{ url = "github:o/x/{REV_A}"; narHash = true; }}; outputs = _: {{ }}; }}"#
+        ),
+        format!(
+            r#"{{ inputs.x = {{ type = "github"; owner = "o"; repo = "x"; rev = "{REV_A}"; narHash = 1; }}; outputs = _: {{ }}; }}"#
+        ),
+    ] {
+        let err = FlakeLocker::new(&flake, None).resolve(offline).unwrap_err();
+        assert!(
+            err.to_string().contains("'narHash' must be a string"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn a_url_nar_hash_pins_a_tarball() {
+    let mut fake = Fake::default();
+    fake.bodies.insert(
+        "https://example.com/a.tar.gz".into(),
+        github_tarball(REV_A, &[("data", b"x\n")], TIME),
+    );
+    let hash = sri(&flat_nar(&[("data", b"x\n")]));
+    let pinned = |hash: &str| {
+        let encoded = hash.replace('+', "%2B").replace('=', "%3D");
+        format!(
+            r#"{{ inputs.t = {{ url = "https://example.com/a.tar.gz?narHash={encoded}"; flake = false; }}; outputs = _: {{ }}; }}"#
+        )
+    };
+    let outcome = FlakeLocker::new(&pinned(&hash), None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    assert_eq!(lock["nodes"]["t"]["locked"]["narHash"], hash);
+    assert_eq!(lock["nodes"]["t"]["original"]["narHash"], hash);
+    assert_eq!(
+        lock["nodes"]["t"]["original"]["url"],
+        "https://example.com/a.tar.gz"
+    );
+    let other = sri(b"other");
+    let err = FlakeLocker::new(&pinned(&other), None)
+        .resolve(|request| fake.send(request))
+        .unwrap_err();
+    assert!(matches!(err, BuildError::Invalid(_)), "{err}");
+}
+
+#[test]
+fn a_local_git_input_compares_staged_gitlinks_and_counts_history_only_when_needed() {
+    use gix::objs::tree::{Entry, EntryKind};
+    let repo = GitRepo::new();
+    let path = repo.path();
+    let git = gix::open_opts(&path, gix::open::Options::isolated()).unwrap();
+    let blob = git.write_blob(LEAF).unwrap().detach();
+    std::fs::write(path.join("flake.nix"), LEAF).unwrap();
+    std::fs::create_dir(path.join("sub")).unwrap();
+    let tree_with = |link: &str| {
+        let mut entries = vec![
+            Entry {
+                mode: EntryKind::Blob.into(),
+                filename: "flake.nix".into(),
+                oid: blob,
+            },
+            Entry {
+                mode: EntryKind::Commit.into(),
+                filename: "sub".into(),
+                oid: gix::ObjectId::from_hex(link.as_bytes()).unwrap(),
+            },
+        ];
+        entries.sort();
+        git.write_object(gix::objs::Tree { entries })
+            .unwrap()
+            .detach()
+    };
+    let stage = |tree: &gix::ObjectId| {
+        git.index_from_tree(tree)
+            .unwrap()
+            .write(Default::default())
+            .unwrap();
+    };
+    let tree = tree_with(REV_A);
+    let signature = gix::actor::SignatureRef {
+        name: "T".into(),
+        email: "t@example.com".into(),
+        time: "1797707685 +0000",
+    };
+    // The parent is not in the repository, as after a partial copy.
+    let commit = gix::objs::Commit {
+        tree,
+        parents: [gix::ObjectId::from_hex(REV_B.as_bytes()).unwrap()]
+            .into_iter()
+            .collect(),
+        author: signature.to_owned().unwrap(),
+        committer: signature.to_owned().unwrap(),
+        encoding: None,
+        message: "commit".into(),
+        extra_headers: Vec::new(),
+    };
+    let id = git.write_object(&commit).unwrap().detach();
+    std::fs::write(path.join(".git").join(repo.head_ref()), format!("{id}\n")).unwrap();
+    stage(&tree);
+    let url = format!("git+file://{}", path.display());
+    let flake = |query: &str| {
+        format!(
+            r#"{{ inputs.dep = {{ url = "{url}{query}"; flake = false; }}; outputs = _: {{ }}; }}"#
+        )
+    };
+
+    // revCount needs the whole history; a shallow input does not.
+    let err = FlakeLocker::new(&flake(""), None)
+        .resolve(offline)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("reading the Git repository"),
+        "{err}"
+    );
+    let shallow = flake("?shallow=1");
+    let outcome = FlakeLocker::new(&shallow, None).resolve(offline).unwrap();
+    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
+    assert_eq!(lock["nodes"]["dep"]["locked"].get("revCount"), None);
+    assert_eq!(lock["nodes"]["dep"]["locked"]["shallow"], true);
+
+    // A staged submodule commit makes the tree dirty.
+    stage(&tree_with(REV_C));
+    let err = FlakeLocker::new(&shallow, None)
+        .resolve(offline)
+        .unwrap_err();
+    assert!(err.to_string().contains("dirty"), "{err}");
+    stage(&tree);
+
+    // So do a changed file of the same size and a file that grew.
+    let mut changed = LEAF.to_vec();
+    changed[0] = b'#';
+    for contents in [changed, [LEAF, b"# more\n"].concat()] {
+        std::fs::write(path.join("flake.nix"), contents).unwrap();
+        let err = FlakeLocker::new(&shallow, None)
+            .resolve(offline)
+            .unwrap_err();
+        assert!(err.to_string().contains("dirty"), "{err}");
+    }
+    std::fs::write(path.join("flake.nix"), LEAF).unwrap();
+    FlakeLocker::new(&shallow, None).resolve(offline).unwrap();
+}
+
+// Recorded from Nix 2.36.1 with synthetic path flakes: after the root drops
+// `inputs.dep.inputs.child.url`, a plain `nix flake lock` keeps `dep/child`
+// at the override's pin. Only an update of `dep` reads its declaration again.
+#[test]
+fn removing_a_nested_override_keeps_its_pin_until_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let flake_dir = |name: &str, text: String| {
+        let path = base.join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("flake.nix"), text).unwrap();
+        path.display().to_string()
+    };
+    let child = flake_dir("child", r#"{ outputs = _: { value = "child"; }; }"#.into());
+    let child2 = flake_dir(
+        "child2",
+        r#"{ outputs = _: { value = "child2"; }; }"#.into(),
+    );
+    let dep = flake_dir(
+        "dep",
+        format!(r#"{{ inputs.child.url = "path:{child}"; outputs = _: {{ }}; }}"#),
+    );
+    let plain = format!(r#"{{ inputs.dep.url = "path:{dep}"; outputs = _: {{ }}; }}"#);
+    let overridden = format!(
+        r#"{{ inputs.dep.url = "path:{dep}"; inputs.dep.inputs.child.url = "path:{child2}"; outputs = _: {{ }}; }}"#
+    );
+    let child_path = |lock: &str| {
+        let lock: Value = serde_json::from_str(lock).unwrap();
+        let nodes = &lock["nodes"];
+        let dep = nodes["root"]["inputs"]["dep"].as_str().unwrap();
+        let child = nodes[dep]["inputs"]["child"].as_str().unwrap();
+        assert_eq!(
+            nodes[child]["original"]["path"],
+            nodes[child]["locked"]["path"]
+        );
+        nodes[child]["original"]["path"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let with = FlakeLocker::new(&overridden, None)
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(child_path(with.lock()), child2);
+    // The override is gone, but the reused dep keeps the overridden child.
+    let without = FlakeLocker::new(&plain, Some(with.lock()))
+        .resolve(offline)
+        .unwrap();
+    assert!(!without.should_write());
+    assert_eq!(child_path(without.lock()), child2);
+    // Updating dep reads its declaration again.
+    let updated = FlakeLocker::new(&plain, Some(without.lock()))
+        .update_inputs(["dep"])
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(child_path(updated.lock()), child);
+}

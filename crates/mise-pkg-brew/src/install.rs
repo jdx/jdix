@@ -1,5 +1,5 @@
 use crate::{Bottle, Target, invalid};
-use mise_pkg_core::PackageEnvironment;
+use mise_pkg_core::{FileLock, PackageEnvironment};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::fs;
 use std::io::{self, Write};
@@ -60,7 +60,7 @@ fn open_lock(parent: &Path, directory: &fs::File) -> io::Result<fs::File> {
 
 // Serialize staging per private parent. The kernel releases the lock even
 // after a crash. Only remove marked staging containers, never a published keg.
-fn lock_parent(parent: &Path) -> io::Result<fs::File> {
+fn lock_parent(parent: &Path) -> io::Result<FileLock> {
     use rustix::fs::{Mode, OFlags, open};
 
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -77,7 +77,7 @@ fn lock_parent(parent: &Path) -> io::Result<fs::File> {
         return Err(invalid("expected a private lock file"));
     }
     lock.set_permissions(fs::Permissions::from_mode(0o600))?;
-    lock.lock()?;
+    let lock = FileLock::exclusive(lock)?;
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
         let name = entry.file_name();

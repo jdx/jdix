@@ -289,6 +289,46 @@ fn reused_inputs_are_relocated_once_then_verified_unchanged() {
 mod snapshot;
 
 #[test]
+fn environment_capture_refuses_an_old_bash_and_inputs_relocate_for_the_host() {
+    let (fixture, _) = stage("set -eu\nexport answer=40 PATH=\"$nativeBuildInputs\"\n");
+    let objects = dev_shell_inputs(
+        &fixture.closure,
+        &fixture.client,
+        &fixture.store,
+        &BTreeMap::new(),
+        |key| fixture.fetch(key),
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
+    let parent = fixture.prefix.parent().unwrap();
+    let inputs = parent.join("i");
+    fs::DirBuilder::new().mode(0o700).create(&inputs).unwrap();
+    // The fixture's shell is macOS's own Bash 3.2, which lacks `${name@a}`.
+    // stdenv's Bash is newer. Capture fails closed after relocating.
+    let result = plan.environment_reused_trusted(&inputs, &fixture.prefix);
+    assert!(
+        matches!(&result, Err(BuildError::Failed(status)) if status.code() == Some(125)),
+        "{result:?}"
+    );
+    assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
+    assert!(inputs.read_dir().unwrap().next().is_some());
+
+    let host = parent.join("h");
+    fs::DirBuilder::new().mode(0o700).create(&host).unwrap();
+    let report = plan.relocate_inputs(&host, &host).unwrap();
+    report.verify_at(&host).unwrap();
+    let mut relocated: Vec<_> = report
+        .objects
+        .iter()
+        .map(|object| object.source.store_path.as_str())
+        .collect();
+    relocated.sort();
+    let mut expected: Vec<_> = plan.inputs().map(|o| o.store_path.as_str()).collect();
+    expected.sort();
+    assert_eq!(relocated, expected);
+}
+
+#[test]
 fn reused_inputs_capture_the_setup_environment_as_data() {
     let (fixture, _) = stage(
         "set -eu\nexport answer=40 PATH=\"$nativeBuildInputs\"\n\

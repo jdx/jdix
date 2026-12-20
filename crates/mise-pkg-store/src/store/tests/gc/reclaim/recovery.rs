@@ -97,9 +97,10 @@ fn committed_cleanup_survives_an_incomplete_live_inventory() -> io::Result<()> {
     let store = interrupted(tmp.path(), "renamed")?;
     let registry = Registry::open(&store)?;
     let cache = package();
+    // An entry GC cannot account for: neither an object nor a local
+    // output.
     let live = store.join(DEP.strip_prefix(PREFIX).unwrap());
-    fs::write(&live, "unrecorded")?;
-    fs::set_permissions(&live, fs::Permissions::from_mode(0o444))?;
+    symlink("unrecorded", &live)?;
     // Observation still fails closed. Only the prior commit can complete.
     assert!(
         registry
@@ -108,7 +109,7 @@ fn committed_cleanup_survives_an_incomplete_live_inventory() -> io::Result<()> {
     );
     assert!(!store.join(RECORD).parent().unwrap().try_exists()?);
     assert!(!store.join(TRASH).try_exists()?);
-    assert_eq!(fs::read(live)?, b"unrecorded");
+    assert_eq!(fs::read_link(live)?, Path::new("unrecorded"));
     Ok(())
 }
 
@@ -337,14 +338,14 @@ fn changed_inode_requires_offline_preservation_before_retry() -> io::Result<()> 
         // its parent. Only the operator knows this fixture is theirs.
         use rustix::fs::{Mode, OFlags, fchmod, openat};
         let dir = openat(
-            &lock.0,
+            lock.file(),
             TRASH,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
         fchmod(&dir, Mode::from_raw_mode(0o755))?;
         let moved = rustix::fs::renameat_with(
-            &lock.0,
+            lock.file(),
             TRASH,
             &dest,
             "saved",
@@ -353,7 +354,7 @@ fn changed_inode_requires_offline_preservation_before_retry() -> io::Result<()> 
         fchmod(&dir, Mode::from_raw_mode(0o555))?;
         moved?;
         dest.sync_all()?;
-        lock.0.sync_all()?;
+        lock.file().sync_all()?;
     }
     assert_eq!(retry()?.objects, 0);
     assert!(!store.join(RECORD).parent().unwrap().try_exists()?);

@@ -274,6 +274,83 @@ fn a_failed_check_discards_the_manifest() {
     assert!(!fixture.manifest.exists());
 }
 
+// Enough entries for the recorded paths to be checked on several threads.
+#[test]
+fn a_large_prefix_is_checked_on_several_threads() {
+    let source = private();
+    let object = StoreObject {
+        store_path: format!("/nix/store/{}-many", "5".repeat(32)),
+        nar_hash: format!("sha256:{}", "0".repeat(52)),
+    };
+    let root = input(source.path(), &object);
+    fs::create_dir_all(&root).unwrap();
+    for i in 0..5000 {
+        fs::write(root.join(format!("f{i:05}")), b"").unwrap();
+    }
+    let trees = vec![(object, root)];
+    let prefix = private();
+    let state = private();
+    let manifest = state.path().join("manifest");
+    let report = relocate_trees(&trees, prefix.path(), prefix.path()).unwrap();
+    if !supports_reuse(prefix.path()) {
+        return;
+    }
+    record_fingerprint(prefix.path(), &report, &manifest).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let reuse = || {
+        let before = FULL_CHECKS.get();
+        let reused =
+            verify_relocated_trees_with(&trees, prefix.path(), Check::Fingerprint(&manifest));
+        (reused.map(|_| ()), FULL_CHECKS.get() != before)
+    };
+    assert!(matches!(reuse(), (Ok(()), false)));
+    // A file in the last thread's share.
+    let file = report.objects[0].path.join("f04999");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(matches!(reuse(), (Ok(()), true)));
+    assert!(matches!(reuse(), (Ok(()), false)));
+}
+
+#[test]
+fn recorded_paths_stay_inside_the_prefix() {
+    let entry = |relative: &[u8]| {
+        let mut bytes = (relative.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(relative);
+        bytes.push(b'f');
+        bytes.extend([0; 11 * 8]);
+        bytes
+    };
+    let entries = |paths: &[&[u8]]| {
+        paths
+            .iter()
+            .flat_map(|path| entry(path))
+            .collect::<Vec<_>>()
+    };
+    let recorded = |paths: &[&[u8]]| crate::fingerprint::recorded(&entries(paths)).map(|r| r.len());
+    assert_eq!(recorded(&[b"", b"/a", b"/a/b"]), Some(3));
+    for paths in [
+        &[][..],
+        &[&b"/a"[..]],
+        &[b"", b""],
+        &[b"", b"a"],
+        &[b"", b"/../a"],
+        &[b"", b"/a/.."],
+        &[b"", b"/./a"],
+        &[b"", b"//a"],
+        &[b"", b"/a/"],
+    ] {
+        assert_eq!(recorded(paths), None, "{paths:?}");
+    }
+    let whole = entries(&[b"", b"/a"]);
+    for len in (1..whole.len()).filter(|&len| len != entry(b"").len()) {
+        assert!(
+            crate::fingerprint::recorded(&whole[..len]).is_none(),
+            "{len}"
+        );
+    }
+}
+
 // A prefix that cannot even be walked goes to the full check, and when that
 // fails too the manifest goes with it.
 #[test]

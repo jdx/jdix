@@ -8,15 +8,37 @@ use crate::{
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+mod claim;
 mod fingerprint;
 mod nar;
 mod owner;
 mod replay;
+
+pub use claim::Claim;
+
+/// The private state of the store `<parent>/<name>`, such as its claims and
+/// object fingerprints, lives beside it in `<parent>/.mise-pkg-state-<name>`,
+/// never in the store, which may be `/nix/store`. Every kind of state keeps
+/// its own versioned subdirectory there. For the system store this is
+/// [crate::system::STATE], which setup creates, since only root can.
+const STATE_PREFIX: &str = ".mise-pkg-state-";
+
+/// The private state directory of `store`. See [STATE_PREFIX].
+pub(crate) fn state_directory(store: &Path) -> io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (store.parent(), store.file_name()) else {
+        return Err(invalid("expected a named store directory"));
+    };
+    let mut state = std::ffi::OsString::from(STATE_PREFIX);
+    state.push(name);
+    Ok(parent.join(state))
+}
+pub(crate) use claim::{Claimed, take as claim};
 pub use replay::VerifiedGroup;
 
 const STAGE_PREFIX: &str = ".mise-pkg-stage-";
@@ -112,6 +134,7 @@ fn install_recursive_nar(
         store,
         dependencies: HashSet::new(),
         verbatim,
+        fingerprinted: false,
     };
     let expected = (nar.len() as u64, nar_hash.as_str());
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
@@ -169,6 +192,7 @@ pub(crate) fn import_verbatim<R: Read>(
         store,
         dependencies: HashSet::new(),
         verbatim: true,
+        fingerprinted: false,
     };
     let open = || Ok(BufReader::new(nar));
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), open)?;
@@ -396,6 +420,36 @@ impl Client {
             .iter()
             .map(|record| (record.object.store_path.as_str(), record))
             .collect();
+        // Check every verbatim object's fingerprint at once, on shared
+        // threads, rather than each in turn below. The answers are used only
+        // when every object is present and matched. Then no fetch runs
+        // between this check and the reuse it allows, and the check is as
+        // recent as one made in turn. Otherwise each is checked in turn.
+        let fingerprinted: HashSet<&str> = if verbatim
+            && objects.iter().all(|record| {
+                let name = &record.object.store_path[PREFIX.len()..];
+                !missing.contains(name) && store.join(name).symlink_metadata().is_ok()
+            }) {
+            let keys: Vec<_> = objects
+                .iter()
+                .map(|record| {
+                    let object = &record.object;
+                    let name = OsStr::new(&object.store_path[PREFIX.len()..]);
+                    (name, object.nar_size, object.nar_hash.as_str())
+                })
+                .collect();
+            let matched = fingerprint::matched(&store, &keys);
+            if matched.iter().all(|matched| *matched) {
+                objects
+                    .iter()
+                    .map(|record| record.object.store_path.as_str())
+                    .collect()
+            } else {
+                HashSet::new()
+            }
+        } else {
+            HashSet::new()
+        };
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
         let mut transfer_budget = MAX_CLOSURE_SIZE;
@@ -422,6 +476,7 @@ impl Client {
                     .map(|r| &r[PREFIX.len()..])
                     .collect(),
                 verbatim,
+                fingerprinted: fingerprinted.contains(object.store_path.as_str()),
             };
             let local = |source| Error::Store {
                 path: object.store_path.clone(),
@@ -536,32 +591,10 @@ pub(crate) fn open_private(path: &Path) -> io::Result<File> {
 }
 
 // Closing a descriptor alone leaves its lock live if a concurrent spawn
-// duplicated the open file description before exec. Unlock at the end of
-// each operation. Each holder opens its own independent description.
-pub(crate) struct StoreLock(pub(crate) File);
-
-impl StoreLock {
-    pub(crate) fn shared(file: File) -> io::Result<Self> {
-        file.lock_shared()?;
-        Ok(Self(file))
-    }
-
-    pub(crate) fn exclusive(file: File) -> io::Result<Self> {
-        file.lock()?;
-        Ok(Self(file))
-    }
-
-    pub(crate) fn try_exclusive(file: File) -> io::Result<Self> {
-        file.try_lock()?;
-        Ok(Self(file))
-    }
-}
-
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
+// duplicated the open file description before exec. The guard unlocks at
+// the end of each operation. Each holder opens its own independent
+// description.
+pub(crate) type StoreLock = mise_pkg_core::FileLock;
 
 pub(crate) fn is_stage_name(name: &std::ffi::OsStr) -> bool {
     (34 - nar::FILE_SUFFIX_LEN..=244).contains(&name.len())
@@ -587,7 +620,7 @@ pub(crate) fn locked_existing(
 ) -> io::Result<StoreLock> {
     let activity = StoreLock::shared(open_private(path)?)?;
     check()?;
-    let (held, now) = (activity.0.metadata()?, path.symlink_metadata()?);
+    let (held, now) = (activity.file().metadata()?, path.symlink_metadata()?);
     if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
         return Err(invalid("the store was replaced while importing"));
     }
@@ -658,7 +691,7 @@ fn try_lock_stage(path: &Path) -> io::Result<Option<StoreLock>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let locked = lock.0.metadata()?;
+    let locked = lock.file().metadata()?;
     Ok((current.dev() == locked.dev() && current.ino() == locked.ino()).then_some(lock))
 }
 
@@ -765,10 +798,15 @@ fn install_archive<R: Read>(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
+    // A build writing this name in place owns whatever is there. The
+    // caller's store lock keeps claims from changing until this returns.
+    claim::refuse_claimed(links.store, basename)?;
     let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
     match path.symlink_metadata() {
         // Prefixes never link a verbatim object, so its fingerprint covers
-        // every link to its files.
+        // every link to its files. One that matched before the walk is
+        // reused at once.
+        Ok(_) if links.verbatim && links.fingerprinted => return Ok(Publication::Reused),
         Ok(_) if links.verbatim => {
             return fingerprint::verify(links.store, path, (nar_size, nar_hash), || verify(path))
                 .map(|()| Publication::Reused);
@@ -963,6 +1001,7 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
             .collect(),
         // The system store keeps every link as signed.
         verbatim: crate::system::is_system_store(store),
+        fingerprinted: false,
     };
     let path = store.join(&object.store_path[PREFIX.len()..]);
     verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)

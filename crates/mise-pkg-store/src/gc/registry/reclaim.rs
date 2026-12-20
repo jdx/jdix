@@ -59,6 +59,9 @@ fn check_directory(directory: &File, path: &Path) -> io::Result<()> {
 
 impl Registry {
     /// Reclaim at most `limit` objects from one dedicated regular signed store.
+    /// A local output, an entry with no recorded proof, is never removed, and
+    /// keeps every object its files or links name: see
+    /// [crate::gc::RootKind::Local].
     /// Zero only finishes interrupted cleanup and observes grace. Under one
     /// lock it authenticates the journal of any interrupted cleanup, then
     /// rechecks the signed metadata, reference graph and root metadata of
@@ -131,7 +134,7 @@ impl Registry {
         external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
     ) -> io::Result<Reclaimed> {
         let observation = self.observation()?;
-        let store = &observation.activity.0;
+        let store = observation.activity.file();
         check_directory(store, &self.store)?;
         let registry = self.store.join(super::DIRECTORY);
         let parent = store::open_private(&registry)?;

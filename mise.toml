@@ -2,6 +2,13 @@ min_version = "2026.12.0"
 
 [tools]
 bats = "1.14.0"
+# Runs the Rust tests with a per-test time limit (see .config/nextest.toml).
+cargo-nextest = "0.9.154"
+# arbitre lints workflow scripts with shellcheck. Pinned here, and passed to
+# arbitre by path in the lint task, so CI and local runs use this one, not the
+# host's or an unconfigured shim. Lazy, so tasks that never lint, such as the
+# docs build, don't install it.
+shellcheck = { version = "0.11.0", lazy = true }
 cargo-deny = { version = "latest", lazy = true }
 # Built from crates.io: the GitHub releases have no arm64 builds.
 "cargo:cargo-fuzz" = { version = "0.13.2", lazy = true, lazy_bins = ["cargo-fuzz"] }
@@ -36,7 +43,13 @@ run = [
 
 [tasks."test:cargo"]
 description = "Run the Rust workspace tests"
-run = "cargo test --workspace --all-features --locked"
+# nextest kills a test that hangs (see .config/nextest.toml) instead of letting
+# it hold the run until CI's step timeout. It doesn't run doc-tests, so cargo
+# test runs those.
+run = [
+  "cargo nextest run --workspace --all-features --locked",
+  "cargo test --workspace --all-features --locked --doc",
+]
 
 [tasks.fuzz]
 description = "Run the parser property tests with many more cases"
@@ -71,7 +84,11 @@ run = [
   "cargo fmt --manifest-path fuzz/Cargo.toml --check",
   "cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings",
   "mise x cargo-deny -- cargo-deny --manifest-path fuzz/Cargo.toml --config deny.toml --workspace --locked check -D warnings bans licenses sources",
-  "arbitre",
+  # The pinned shellcheck, by path: a host one earlier on PATH than mise's
+  # shims would win a lookup. Without the path, fail rather than pass an empty
+  # one, which turns shellcheck off.
+  "mise install -q shellcheck",
+  "sc=$(mise which shellcheck) && arbitre --shellcheck \"$sc\"",
   # Catch release packaging failures on PRs rather than mid-release. Local
   # runs may have uncommitted changes; the release itself stays strict.
   # Skip the build: until release-plz raises the versions, Cargo builds each

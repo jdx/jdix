@@ -7,6 +7,7 @@
 use super::{Built, STORE, StorePlan, bound_name, references, relocation_trees, remove_tree};
 use crate::BuildError::{self, Invalid, Unsupported};
 use crate::{SandboxError, output, sandbox};
+use mise_pkg_core::FileLock;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal};
 use std::collections::BTreeSet;
@@ -185,7 +186,7 @@ impl StorePlan {
     /// a hash. A fallback name is only ever used
     /// fresh. Returns the store directory, its lock and the name of the
     /// build directory to create, which it records.
-    fn reserve(&self) -> Result<(PathBuf, fs::File, String), BuildError> {
+    fn reserve(&self) -> Result<(PathBuf, FileLock, String), BuildError> {
         let first = self.outputs.values().next();
         let name = first
             .and_then(|name| name.get(..5))
@@ -224,6 +225,7 @@ impl StorePlan {
             .map_err(io::Error::from)?;
             let lock = fs::File::open(fresh.path())?;
             lock.lock()?;
+            let lock = FileLock::held(lock);
             let cwd = rustix::fs::CWD;
             match rustix::fs::renameat_with(
                 cwd,
@@ -270,6 +272,7 @@ impl StorePlan {
                 other => other?,
             };
             other.lock()?;
+            let _other = FileLock::held(other);
             match store.symlink_metadata() {
                 Ok(now) if (now.dev(), now.ino()) == (found.dev(), found.ino()) => {
                     let left = Left::read(&store)?;
@@ -661,7 +664,14 @@ impl Left {
             .read(true)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&alive);
-        let locked = lock.as_ref().is_ok_and(|file| file.try_lock().is_err());
+        // A probe only: unlock it at once, as the next check may take it.
+        let locked = lock.as_ref().is_ok_and(|file| match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(_) => true,
+        });
         let mut checks = Vec::new();
         if lock.is_ok() {
             checks.push(format!("`lsof {}`", alive.display()));
@@ -850,6 +860,9 @@ fn stale(left: &Left, uid: u32) -> Result<bool, BuildError> {
             if lock.try_lock().is_err() {
                 return Ok(false);
             }
+            // This process's own description, not the builder's: released
+            // explicitly, so a concurrent fork can't keep it.
+            let _probe = FileLock::held(lock);
             let text = fs::read_to_string(physical.join(BUILDER))?;
             let Some(group) = text
                 .trim_end()
