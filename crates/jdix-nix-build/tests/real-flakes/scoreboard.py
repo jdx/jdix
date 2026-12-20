@@ -335,18 +335,23 @@ def sanitize_log_text(text):
 
 def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):
     """Return the sanitized last `max_lines` lines / `max_bytes` UTF-8 bytes of `path`."""
+    prev_byte = b"\n"
     try:
         with open(path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             read_from = max(0, size - max(LOG_TAIL_READ_BYTES, max_bytes * 2))
-            fh.seek(read_from)
+            if read_from > 0:
+                fh.seek(read_from - 1)
+                prev_byte = fh.read(1)
+            else:
+                fh.seek(0)
             data = fh.read()
     except OSError:
         return ""
-    if read_from > 0:
+    if read_from > 0 and prev_byte != b"\n":
         newline = data.find(b"\n")
-        if newline != -1:
+        if newline != -1 and data[newline + 1:].strip():
             data = data[newline + 1:]
     lines = sanitize_log_text(data.decode("utf-8", errors="replace"))
     while lines and not lines[-1].strip():
@@ -356,10 +361,12 @@ def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):
     text = "\n".join(lines[-max_lines:])
     encoded = text.encode("utf-8")
     if len(encoded) > max_bytes:
-        trimmed = encoded[-max_bytes:].decode("utf-8", errors="ignore")
-        newline = trimmed.find("\n")
-        if newline != -1:
-            trimmed = trimmed[newline + 1:]
+        cut = len(encoded) - max_bytes
+        trimmed = encoded[cut:].decode("utf-8", errors="ignore")
+        if encoded[cut - 1:cut] != b"\n":
+            newline = trimmed.find("\n")
+            if newline != -1 and trimmed[newline + 1:]:
+                trimmed = trimmed[newline + 1:]
         text = trimmed
     return text
 
