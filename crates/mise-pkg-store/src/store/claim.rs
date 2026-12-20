@@ -706,12 +706,9 @@ fn copy_tree_at(
         let notes = Notes {
             below: None,
             loosened,
+            created,
         };
-        let result = copy_entry(from, name, &stat, to, to_name, notes, &mut Vec::new());
-        // A file or link copy makes its target first, so only that fails
-        // with AlreadyExists.
-        *created = !matches!(&result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists);
-        return result;
+        return copy_entry(from, name, &stat, to, to_name, notes, &mut Vec::new());
     }
     rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
     *created = true;
@@ -742,6 +739,7 @@ fn copy_tree_at(
             let notes = Notes {
                 below: Some(&path),
                 loosened: &mut *loosened,
+                created: &mut false,
             };
             copy_entry(&from, &entry, &stat, &to, &entry, notes, &mut dirs)?;
         }
@@ -808,6 +806,9 @@ fn reseal(from: &File, name: &CStr, loosened: &[Loosened]) -> io::Result<()> {
 struct Notes<'a> {
     below: Option<&'a Below>,
     loosened: &'a mut Vec<Loosened>,
+    /// Set once the entry at `to_name` is made, so that only one made
+    /// here is ever removed.
+    created: &'a mut bool,
 }
 
 /// Copy the file or link at `name` in `from`, which `stat` found there, to
@@ -825,7 +826,11 @@ fn copy_entry(
     notes: Notes<'_>,
     dirs: &mut Vec<(CString, rustix::fs::Stat, rustix::fs::Stat)>,
 ) -> io::Result<rustix::fs::Stat> {
-    let Notes { below, loosened } = notes;
+    let Notes {
+        below,
+        loosened,
+        created,
+    } = notes;
     let mut note = || {
         loosened.push(Loosened {
             below: below.cloned(),
@@ -839,6 +844,7 @@ fn copy_entry(
             note();
             set_mode(from, name, stat, mode_of(stat) | Mode::RWXU)?;
             rustix::fs::mkdirat(to, to_name, Mode::RWXU).map_err(errno)?;
+            *created = true;
             let made = rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
             dirs.push((name.to_owned(), *stat, made));
             Ok(made)
@@ -846,6 +852,7 @@ fn copy_entry(
         FileType::RegularFile => {
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
             let mut target = open_at(to, to_name, flags, Mode::RUSR | Mode::WUSR)?;
+            *created = true;
             let flags = OFlags::RDONLY | OFlags::NONBLOCK;
             let mut source = match open_at(from, name, flags, Mode::empty()) {
                 Ok(file) => file,
@@ -870,6 +877,7 @@ fn copy_entry(
         FileType::Symlink => {
             let link = rustix::fs::readlinkat(from, name, Vec::new()).map_err(errno)?;
             rustix::fs::symlinkat(&link, to, to_name).map_err(errno)?;
+            *created = true;
             rustix::fs::statat(to, to_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)
         }
         _ => Err(invalid(

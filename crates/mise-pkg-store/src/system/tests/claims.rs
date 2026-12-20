@@ -828,6 +828,33 @@ fn a_copy_out_never_publishes_a_substitute_for_its_copy() {
 }
 
 #[test]
+fn a_failed_copy_out_of_a_single_entry_never_removes_what_it_did_not_make() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    // An output no copy takes, failing before anything is made.
+    let status = std::process::Command::new("mkfifo")
+        .arg(claim.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    crate::store::FORCE_COPY.set(true);
+    crate::store::BEFORE_COPY.set(|parent, name| {
+        rustix::fs::mkdirat(parent, name, rustix::fs::Mode::RWXU).unwrap();
+    });
+    let error = claim.move_out(&root.path().join("out")).unwrap_err();
+    crate::store::FORCE_COPY.set(false);
+    crate::store::BEFORE_COPY.set(|_, _| {});
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    // Another writer's entry at the temporary name stays.
+    let theirs = root
+        .path()
+        .join(format!(".mise-pkg-copy-{}-0", std::process::id()));
+    assert!(theirs.is_dir());
+    claim.release().unwrap();
+}
+
+#[test]
 fn a_copy_out_never_removes_a_temporary_name_another_writer_took() {
     let root = store_root();
     let store = SystemStore::open_in(root.path()).unwrap();
