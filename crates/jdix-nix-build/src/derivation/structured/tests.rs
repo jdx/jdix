@@ -124,7 +124,7 @@ const FIELDS: [(&str, &str); 3] = [
 
 #[test]
 fn validation_rejects_attributes_with_unsupported_effects() {
-    let check = |attrs: Value| validate(&map(attrs), &env(), FIELDS, &outs());
+    let check = |attrs: Value| validate(&map(attrs), &env(), FIELDS, &outs(), true);
     for falsy in [
         json!({"requiredSystemFeatures": [], "passAsFile": null, "__darwinAllowLocalNetworking": false}),
         json!({"__noChroot": false}),
@@ -206,15 +206,24 @@ fn validation_rejects_attributes_with_unsupported_effects() {
     // Nix passes no environment variables but the output paths.
     let mut extra = env();
     extra.insert("FOO".into(), "bar".into());
-    assert!(validate(&Map::new(), &extra, FIELDS, &outs()).is_err());
-    assert!(validate(&Map::new(), &BTreeMap::new(), FIELDS, &outs()).is_err());
+    assert!(validate(&Map::new(), &extra, FIELDS, &outs(), true).is_err());
+    assert!(validate(&Map::new(), &BTreeMap::new(), FIELDS, &outs(), true).is_err());
+    // Unbuilt dev-shell roots skip outputChecks, matching legacy check_outputs.
+    validate(
+        &map(json!({"outputChecks": {"out": {"maxClosureSize": 1}}})),
+        &env(),
+        FIELDS,
+        &outs(),
+        false,
+    )
+    .unwrap();
 }
 
 #[test]
 fn darwin_derivations_may_declare_stdenv_host_files() {
     let mut fields = FIELDS;
     fields[2] = ("system", "aarch64-darwin");
-    let check = |attrs: Value| validate(&map(attrs), &env(), fields, &outs());
+    let check = |attrs: Value| validate(&map(attrs), &env(), fields, &outs(), true);
     let paths = ["/bin/sh", "/usr/lib/libSystem.B.dylib", "/dev/urandom"];
     check(json!({"__impureHostDeps": paths})).unwrap();
     check(json!({"__propagatedSandboxProfile": [""], "__sandboxProfile": []})).unwrap();
@@ -240,7 +249,7 @@ fn several_outputs_are_declared_once_and_checked_by_name() {
     let outputs = BTreeMap::from([("out", OUT), ("dev", DEV)]);
     let mut env = env();
     env.insert("dev".into(), format!("{STORE}{DEV}"));
-    let check = |attrs: Value| validate(&map(attrs), &env, FIELDS, &outputs);
+    let check = |attrs: Value| validate(&map(attrs), &env, FIELDS, &outputs, true);
     check(json!({"outputs": ["out", "dev"]})).unwrap();
     check(json!({"outputs": ["dev", "out"]})).unwrap();
     for bad in [
@@ -259,7 +268,8 @@ fn several_outputs_are_declared_once_and_checked_by_name() {
             &map(json!({"outputs": ["out", "dev"]})),
             &missing,
             FIELDS,
-            &outputs
+            &outputs,
+            true,
         )
         .is_err()
     );

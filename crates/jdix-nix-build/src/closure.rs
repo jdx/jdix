@@ -309,6 +309,7 @@ impl ClosurePlan {
                 return Err(Invalid(format!("undeclared local source {path}")));
             }
         }
+        validate_imported_outputs(&closure.imported_outputs)?;
         let (store, builds) = directories;
         let system = store_dir(store)?;
         private_dir(builds)?;
@@ -786,7 +787,8 @@ impl ClosurePlan {
                 .map(|drv| base(drv))
                 .collect(),
         };
-        let graph = BuildGraph::from_json_roots(&json, &roots, builds, &inputs, &preferred)?;
+        let graph = BuildGraph::from_json_roots(&json, &roots, builds, &inputs, &preferred)?
+            .with_pinned_outputs(closure.imported_outputs.clone())?;
         let (fetches, builds) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))
@@ -1262,6 +1264,18 @@ fn validate_source_derivations(
     Ok(())
 }
 
+pub(crate) fn validate_imported_outputs(used: &BTreeMap<String, String>) -> Result<(), BuildError> {
+    for (path, nar_hash) in used {
+        store_name(path)?;
+        if !crate::derivation::store::check_nar_hash(nar_hash) {
+            return Err(Invalid(format!(
+                "invalid NAR hash for generated import {path}: {nar_hash}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Collect the transitive `.drv` text-object closure and non-derivation source
 /// edges reachable from `roots` (bare source names in `/nix/store`).
 /// Returns `.drv` paths in postorder (dependencies first) and `(owner_drv, source_path)`
@@ -1349,27 +1363,29 @@ fn collect_source_derivations<'a>(
         extra_sources,
     })
 }
-
 pub(crate) fn check_imports(
-    used: &BTreeSet<String>,
+    used: &BTreeMap<String, String>,
     selected: &[jdix_store::CachedObject],
 ) -> Result<(), BuildError> {
+    validate_imported_outputs(used)?;
     // Runtime references can include paths absent from the derivation graph.
-    if let Some(path) = selected
-        .iter()
-        .map(|entry| &entry.object.store_path)
-        .find(|path| used.contains(*path))
-    {
-        return Err(Unsupported(format!(
-            "signed closure also requires generated import {path}"
-        )));
+    for entry in selected {
+        let path = &entry.object.store_path;
+        if let Some(expected) = used.get(path)
+            && &entry.object.nar_hash != expected
+        {
+            return Err(Invalid(format!(
+                "signed closure has NAR hash {} for generated import {path}, expected {expected}",
+                entry.object.nar_hash
+            )));
+        }
     }
     Ok(())
 }
 
 /// Installs objects through one transport, remembering every narinfo.
 struct Cache<'a, F> {
-    imported_outputs: BTreeSet<String>,
+    imported_outputs: BTreeMap<String, String>,
     client: &'a Client,
     store: &'a Path,
     transport: Transport<F>,
@@ -1499,6 +1515,14 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         installed: InstalledSource,
         local_sources: &mut BTreeSet<String>,
     ) -> Result<(), BuildError> {
+        if let Some(expected) = self.imported_outputs.get(&path)
+            && &installed.nar_hash != expected
+        {
+            return Err(Invalid(format!(
+                "local source {path} has NAR hash {}, expected {expected} from evaluation",
+                installed.nar_hash
+            )));
+        }
         let object = LocalObject {
             store_path: path.clone(),
             nar_hash: installed.nar_hash,

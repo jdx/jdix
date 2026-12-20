@@ -268,11 +268,12 @@ pub struct FlakeClosure {
     /// their recursive input `.drv` files, keyed by full `.drv` store path.
     /// Empty when no derivation references a `.drv` recipe among its sources.
     pub source_derivations: BTreeMap<String, String>,
-    /// Logical paths read during evaluation. They are disjoint from the
-    /// derivation graph. A planner must also exclude these paths from
-    /// transitive cache references before exposing any inputs to a build.
-    /// This is evaluation evidence, never part of a derivation hash.
-    pub imported_outputs: BTreeSet<String>,
+    /// Logical output store paths read during evaluation, mapped to the
+    /// `sha256:<base32>` NAR digest of the verified archive the evaluator read.
+    /// Any build, substitution or runtime closure that requires one of these
+    /// paths must match its evaluated digest. This is evaluation evidence,
+    /// never part of a derivation hash.
+    pub imported_outputs: BTreeMap<String, String>,
 }
 
 impl FlakeClosure {
@@ -456,8 +457,9 @@ pub fn resolve_installable_at_with_git(
 /// locked nodes, additional trees and imported outputs together may number
 /// at most 512. Supplying an [ImportedOutput] explicitly authorizes the
 /// evaluator to read that output for an exact derivation reference.
-/// If the returned graph also needs an output read during evaluation,
-/// evaluation fails before a builder can select different bytes for it.
+/// Every output actually read is recorded in [FlakeClosure::imported_outputs]
+/// with its verified NAR digest so realization can bind any reused output to
+/// the exact bytes evaluation read.
 ///
 /// With [SourceOptions::fetcher], a forced `fetchTree` of a full GitHub
 /// commit or of an HTTPS tarball with a `narHash`, or a `fetchTarball`
@@ -539,7 +541,7 @@ impl Job<'_> {
 }
 
 enum Outcome {
-    Closure(closure::Selection, BTreeSet<String>),
+    Closure(closure::Selection, BTreeMap<String, String>),
     Printed(Option<String>, crate::Printed),
 }
 
@@ -713,14 +715,7 @@ fn run_locked(
             closure::Selection::Ready(found) => found,
             closure::Selection::NeedsOutput { producer, .. } => producer,
         };
-        let imported_outputs = bundle.check_output_overlap(
-            graph.sources.iter().chain(
-                graph
-                    .derivations
-                    .values()
-                    .flat_map(|(outputs, _)| outputs.values()),
-            ),
-        )?;
+        let imported_outputs = bundle.take_read_outputs()?;
         if !imported_outputs.is_empty() {
             // Also check filtered builtins.path copies. A link can be
             // valid in the authenticated output but escape the new root.

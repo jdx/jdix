@@ -1319,7 +1319,7 @@ impl StoredResult {
                 sources: self.sources.clone(),
                 generated_sources: generated,
                 source_derivations: self.source_derivations.clone(),
-                imported_outputs: BTreeSet::new(),
+                imported_outputs: BTreeMap::new(),
             },
             program: self.program.clone(),
             ignored_nix_config,

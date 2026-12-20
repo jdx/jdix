@@ -1,6 +1,6 @@
 {
   "schema": "mise-pkg-approved-rows-v3",
-  "sha256": "cc67a5db65cd2dfafe76eaa966887ad2d92260fd707f43ea4f224df10be87ba1",
-  "rows_sha256": "238b9c41b94160e4cf00c4fbb8a384ef247d2bb4817a2011a10fd0fa8fb6a436",
-  "row_count": 407
+  "sha256": "d97a6c66b5837b613cedbb1a6cd0dc090a911082e18ec12f29a280d069619c50",
+  "rows_sha256": "422858487ea9f1c259d5d1350e9e03ef026360cacee8924f19405a22648b5b9b",
+  "row_count": 409
 }

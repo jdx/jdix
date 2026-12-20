@@ -107,6 +107,17 @@ impl LocalFlake {
         // A private store, or the system store.
         store_dir(store)?;
         private_dir(work)?;
+        crate::closure::validate_imported_outputs(&closure.imported_outputs)?;
+        for object in &toolchain.objects {
+            if let Some(expected) = closure.imported_outputs.get(&object.store_path)
+                && &object.nar_hash != expected
+            {
+                return Err(BuildError::Invalid(format!(
+                    "Go toolchain closure has NAR hash {} for generated import {}, expected {expected}",
+                    object.nar_hash, object.store_path
+                )));
+            }
+        }
         let VendorRecipe {
             source,
             source_nar,
