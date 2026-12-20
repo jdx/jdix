@@ -190,6 +190,13 @@ fn nix32(digest: &[u8]) -> String {
         .collect()
 }
 
+fn node_nar_hash(node: &Node) -> String {
+    let mut nar = Vec::new();
+    token(&mut nar, b"nix-archive-1");
+    encode(&mut nar, node);
+    format!("sha256:{}", nix32(&Sha256::digest(&nar)))
+}
+
 /// A signed cache in memory that records every request. Absent keys are
 /// definite misses.
 struct FakeCache {
@@ -413,7 +420,7 @@ fn closure() -> FlakeClosure {
         derivations,
         sources: [BUILDER, BOOT].map(String::from).into(),
         generated_sources: BTreeMap::new(),
-        imported_outputs: BTreeSet::new(),
+        imported_outputs: BTreeMap::new(),
     }
 }
 
@@ -493,7 +500,10 @@ fn store_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str
 fn a_signed_transitive_reference_cannot_replace_an_evaluated_import() {
     let mut selected = closure();
     let imported = "/nix/store/12345678901234567890123456789012-generated";
-    selected.imported_outputs.insert(imported.into());
+    let evaluated = node_nar_hash(&Node::File(b"evaluated".to_vec(), false));
+    selected
+        .imported_outputs
+        .insert(imported.into(), evaluated.clone());
     for root in [TOOL, OUT] {
         let mut cache = FakeCache::new();
         populate(&mut cache, b"", &[BUILDER, BOOT, STDENV, src(), root]);
@@ -503,10 +513,15 @@ fn a_signed_transitive_reference_cannot_replace_an_evaluated_import() {
         cache.add(imported, Node::File(b"different".to_vec(), false), &[]);
         let dirs = Dirs::new();
         assert!(matches!(dirs.plan_closure(&selected, &cache),
-            Err(BuildError::Unsupported(reason)) if reason.contains(imported)));
+            Err(BuildError::Invalid(reason)) if reason.contains(imported)));
         for path in [root, BUSYBOX, imported] {
             assert!(!dirs.store.join(base(path)).try_exists().unwrap(), "{path}");
         }
+
+        // Serving the exact NAR bytes evaluation read is accepted.
+        cache.add(imported, Node::File(b"evaluated".to_vec(), false), &[]);
+        dirs.plan_closure(&selected, &cache).unwrap();
+        assert!(dirs.store.join(base(imported)).try_exists().unwrap());
     }
 }
 
