@@ -1737,3 +1737,198 @@ fn realizes_inline_shell_fixed_output_without_network() {
         "{error}"
     );
 }
+
+#[test]
+fn realizes_fetchpatch_fixed_outputs() {
+    let raw_patch = b"\
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Test <test@example.invalid>
+Date: Mon, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] Synthetic fix
+
+---
+ src/z.txt | 2 +-
+ src/a.txt | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/z.txt b/src/z.txt
+index 1111111..2222222 100644
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@ fn zeta()
+ keep
+-old_z
++new_z
+diff --git a/src/a.txt b/src/a.txt
+index 3333333..4444444 100644
+--- a/src/a.txt
++++ b/src/a.txt
+@@ -1 +1 @@ fn alpha()
+-old_a
++new_a
+";
+
+    let normalized_all = b"\
+--- a/src/a.txt
++++ b/src/a.txt
+@@ -1 +1 @@
+-old_a
++new_a
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@
+ keep
+-old_z
++new_z
+";
+
+    let normalized_only_z = b"\
+--- a/src/z.txt
++++ b/src/z.txt
+@@ -1,2 +1,2 @@
+ keep
+-old_z
++new_z
+";
+
+    let post_fetch = |includes: &str, suffix: &str| {
+        format!(
+            "\
+tmpfile=\"$TMPDIR/patch\"
+
+if [ ! -s \"$out\" ]; then
+  echo \"error: Fetched patch file '$out' is empty!\" 1>&2
+  exit 1
+fi
+
+set +e
+cat < \"$out\" > \"$tmpfile\"
+if [ $? -ne 0 ] || [ ! -s \"$tmpfile\" ]; then
+    echo 'Failed to decode patch with command \"''cat''\"' >&2
+    echo 'Fetched file was (limited to 128 bytes):' >&2
+    od -A x -t x1z -v -N 128 \"$out\" >&2
+    exit 1
+fi
+set -e
+mv \"$tmpfile\" \"$out\"
+
+lsdiff \\
+   \\
+  \"$out\" \\
+| sort -u | sed -e 's/[*?]/\\\\&/g' \\
+| xargs -I{{}} --delimiter='\\n' \\
+  filterdiff \\
+  --include={{}} \\
+  --strip=0 \\
+   \\
+  --clean \"$out\" > \"$tmpfile\"
+
+if [ ! -s \"$tmpfile\" ]; then
+  echo \"error: Normalized patch '$tmpfile' is empty (while the fetched file was not)!\" 1>&2
+  echo \"Did you maybe fetch a HTML representation of a patch instead of a raw patch?\" 1>&2
+  echo \"Fetched file was:\" 1>&2
+  cat \"$out\" 1>&2
+  exit 1
+fi
+
+filterdiff \\
+  -p1 \\
+   \\
+  {includes} \\
+   \\
+  \"$tmpfile\" > \"$out\"
+
+if [ ! -s \"$out\" ]; then
+  echo \"error: Filtered patch '$out' is empty (while the original patch file was not)!\" 1>&2
+  echo \"Check your includes and excludes.\" 1>&2
+  echo \"Normalized patch file was:\" 1>&2
+  cat \"$tmpfile\" 1>&2
+  exit 1
+fi
+{suffix}"
+        )
+    };
+
+    // 1. Plain fetchpatch normalizes and sorts the unified diff.
+    let (mut doc, path) = hello(
+        &["https://example.invalid/fix.patch"],
+        FixedHash::Flat(sha256(normalized_all)),
+    );
+    doc["derivations"][HELLO_DRV]["structuredAttrs"]["postFetch"] = json!(post_fetch("", ""));
+    let s = scratch();
+    let server = Server::new(&[("https://example.invalid/fix.patch", raw_patch)]);
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), normalized_all);
+
+    // 2. fetchpatch with `includes` filters by -p1 path.
+    let (mut doc, path) = hello(
+        &["https://example.invalid/fix.patch"],
+        FixedHash::Flat(sha256(normalized_only_z)),
+    );
+    doc["derivations"][HELLO_DRV]["structuredAttrs"]["postFetch"] =
+        json!(post_fetch("-i 'src/z.txt'", ""));
+    let s = scratch();
+    let server = Server::new(&[("https://example.invalid/fix.patch", raw_patch)]);
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), normalized_only_z);
+
+    // 3. Mismatched hash fails closed and cleans up the build directory.
+    let (mut doc, _) = hello(
+        &["https://example.invalid/fix.patch"],
+        FixedHash::Flat(sha256(b"wrong")),
+    );
+    doc["derivations"][HELLO_DRV]["structuredAttrs"]["postFetch"] = json!(post_fetch("", ""));
+    let s = scratch();
+    let server = Server::new(&[("https://example.invalid/fix.patch", raw_patch)]);
+    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("hash mismatch")),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(&s.builds).unwrap().count(), 0);
+
+    // 4. Trailing custom postFetch commands remain unsupported.
+    let (mut doc, _) = hello(
+        &["https://example.invalid/fix.patch"],
+        FixedHash::Flat(sha256(normalized_all)),
+    );
+    doc["derivations"][HELLO_DRV]["structuredAttrs"]["postFetch"] =
+        json!(post_fetch("", "sed -i 's/a/b/' \"$out\"\n"));
+    let s = scratch();
+    let server = Server::new(&[("https://example.invalid/fix.patch", raw_patch)]);
+    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
+        "{error}"
+    );
+}
