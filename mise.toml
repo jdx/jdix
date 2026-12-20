@@ -25,8 +25,15 @@ env = { MBX_CARGO_SHIM_MODE = "1" }
 run = "cargo build --locked -p mise-pkg-cli"
 
 [tasks.render]
-description = "Regenerate the CLI spec"
-run = "cargo run --locked --quiet -p mise-pkg-cli -- usage > mise-pkg.usage.kdl"
+description = "Regenerate the CLI specs and generated docs"
+tools = { usage = { version = "latest", minimum_release_age = "0s" } }
+run = [
+  "cargo run --locked --quiet -p mise-pkg-cli -- usage > mise-pkg.usage.kdl",
+  "cargo run --locked --quiet -p jdix -- usage > jdix.usage.kdl",
+  "rm -rf docs/cli && mkdir -p docs/cli",
+  "usage generate markdown --multi --html-encode -f jdix.usage.kdl --out-dir docs/cli --url-prefix /cli --link-extension ''",
+  "usage generate json -f jdix.usage.kdl > docs/cli/commands.json",
+]
 
 [tasks.test]
 description = "Run the Rust and Bats suites"

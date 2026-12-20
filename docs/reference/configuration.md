@@ -49,20 +49,9 @@ warn-dirty = true
 
 ### Settings reference
 
-| Key | Type | Default | Scope | CLI / Env | Description |
-|---|---|---|---|---|---|
-| `substituters` | `list<string>` | `["https://cache.nixos.org"]` | any* | `JDIX_SUBSTITUTERS` | Binary cache URLs (`https://` or `file://`) consulted in order |
-| `extra-substituters` | `list<string>` | `[]` | any* | `JDIX_EXTRA_SUBSTITUTERS` | Additional binary cache URLs appended after `substituters` |
-| `trusted-public-keys` | `list<string>` | `["cache.nixos.org-1:..."]` | any* | `JDIX_TRUSTED_PUBLIC_KEYS` | Ed25519 keys (`name:base64`) trusted to sign binary cache narinfos |
-| `extra-trusted-public-keys` | `list<string>` | `[]` | any* | `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS` | Additional Ed25519 public keys appended after `trusted-public-keys` |
-| `offline` | `bool` | `false` | any | `--offline`, `JDIX_OFFLINE` | Disable network access and fail on uncached inputs or store objects |
-| `system` | `option<string>` | host system | any | `--system`, `JDIX_SYSTEM` | Nix system triple to evaluate for |
-| `connect-timeout` | `uint` | `10` | any | `JDIX_CONNECT_TIMEOUT` | Connection timeout in seconds for binary cache and source fetches |
-| `warn-dirty` | `bool` | `true` | any | `--no-warn-dirty`, `JDIX_WARN_DIRTY` | Warn when evaluating a flake from a dirty Git working tree |
-| `root` | `option<path>` | `~/.jdix` | `global` | `JDIX_ROOT` | Private store root (must be an absolute directory outside `/nix`) |
-| `cache-dir` | `option<path>` | `$XDG_CACHE_HOME/jdix` | `global` | `JDIX_CACHE_DIR` | Source and lock resolution cache directory |
+See the [generated settings reference](/cli/configuration) for the full list of settings, types, aliases, defaults, scopes, and CLI/environment bindings generated directly from `jdix.usage.kdl`.
 
-\* Project files (`jdix.toml`, `.config/jdix.toml`, `jdix.local.toml`, `.config/jdix.local.toml`) can never replace operator caches or keys: their cache and key entries apply additively only when covered by a `nix-config` trust grant.
+Project files (`jdix.toml`, `.config/jdix.toml`, `jdix.local.toml`, `.config/jdix.local.toml`) can never replace operator caches or keys: their cache and key entries apply additively only when covered by a `nix-config` trust grant.
 
 ## Inspecting and editing settings (`jdix config`)
 

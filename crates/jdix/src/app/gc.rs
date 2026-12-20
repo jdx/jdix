@@ -3,7 +3,7 @@ use super::args::StoreGc;
 use super::{Context, Error, Result, dirs, store};
 use jdix_ui::progress::Status;
 
-pub fn gc(_ctx: &Context, cmd: StoreGc) -> Result<()> {
+pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
     let max = match &cmd.max {
         Some(text) => Some(
             text.parse::<u64>()
@@ -11,7 +11,7 @@ pub fn gc(_ctx: &Context, cmd: StoreGc) -> Result<()> {
         ),
         None => None,
     };
-    let root = dirs::root()?;
+    let root = dirs::root_from(ctx.config.root.as_deref())?;
     // Plain output keeps upstream's lines; a terminal gets spinners.
     let scan = Status::start("finding garbage collector roots...");
     let dead = store::garbage(&root)?;

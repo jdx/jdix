@@ -324,12 +324,12 @@ fn target_file(target: TargetScope) -> Result<PathBuf> {
         }
         TargetScope::Local => {
             let cwd = std::env::current_dir()?;
-            let dot_local = cwd.join(".config/jdix.local.toml");
             let plain_local = cwd.join("jdix.local.toml");
-            if dot_local.is_file()
-                || (!plain_local.is_file()
-                    && !cwd.join("jdix.toml").is_file()
-                    && cwd.join(".config/jdix.toml").is_file())
+            let dot_local = cwd.join(".config/jdix.local.toml");
+            if plain_local.is_file() {
+                Ok(plain_local)
+            } else if dot_local.is_file()
+                || (!cwd.join("jdix.toml").is_file() && cwd.join(".config/jdix.toml").is_file())
             {
                 Ok(dot_local)
             } else {

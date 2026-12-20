@@ -517,7 +517,7 @@ fn current_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Vec<NixCon
         )?;
         sets.extend(flake_caches(&nix_config::read(&flake))?);
     }
-    'search: for dir in within() {
+    for dir in within() {
         for rel in super::settings::PROJECT_FILENAMES.iter().rev() {
             let file = dir.join(rel);
             if !file.is_file() {
@@ -526,7 +526,6 @@ fn current_caches(ctx: &Context, root: &Path, start: &Path) -> Result<Vec<NixCon
             let (substituters, keys) = super::settings::read_project_caches(&file)?;
             if let Some(requested) = requested_caches(substituters, keys)? {
                 sets.push(requested);
-                break 'search;
             }
         }
     }

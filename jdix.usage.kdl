@@ -1,0 +1,247 @@
+name jdix
+bin jdix
+about "Build and run flakes without Nix"
+unknown_flags error
+subcommand_required #true
+flagset deny {
+    flag --deny-net help="Block all network access"
+    flag --deny-write help="Block writes except temporary and device paths"
+    flag --deny-all help="Block reads, writes, network and inherited environment"
+}
+flag --offline help="Never use the network" global=#true
+flag --system help="Evaluate for this system" global=#true {
+    arg <SYSTEM>
+}
+flag "-v --verbose" help="More detail on stderr; repeat for more" global=#true count=#true var=#true
+flag no-warn-dirty: help="Do not warn about a dirty Git tree" global=#true negate=--no-warn-dirty default="true"
+flag "-h --help" help="Print help" action=help builtin=#true
+cmd dev help="Enter a flake's development shell" {
+    alias develop
+    flag --bash help="Start Bash with stdenv's functions instead of $SHELL"
+    use deny
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[FLAKE]" help="Flake reference with an optional attribute path"
+    arg "[COMMAND]..." help="A command to run in the shell instead of an interactive one" double_dash=required
+}
+cmd x help="Run a command with a dev shell, or packages, on PATH" {
+    alias exec
+    flag --hook help="Run the dev shell's shellHook first"
+    use deny
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[REFS]..." help="Packages to put on PATH; with none, the dev shell of the flake here"
+    arg "[COMMAND]..." help="The command" double_dash=required
+}
+cmd run help="Run a flake app or a package's main program" {
+    use deny
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[FLAKE]" help="Flake reference with an optional attribute path"
+    arg "[ARGS]..." help="Arguments for the program" double_dash=required
+}
+cmd env help="Print a dev shell's environment as shell code or JSON" {
+    flag --bash help="Bash, with stdenv's functions (the default)"
+    flag --zsh help="zsh exports"
+    flag --fish help="fish exports"
+    flag --json help=JSON
+    flag --hook help="Include the shellHook (Bash only)"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[FLAKE]" help="Flake reference with an optional attribute path"
+}
+cmd build help="Build outputs and print their paths" {
+    flag "-o --out-link" help="Link the output here" {
+        arg <OUT_LINK>
+    }
+    flag --json help="Print JSON"
+    flag --dry-run help="Show what would be built"
+    flag "-k --keep-going" help="Continue after a failed build"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[REFS]..." help="Flake references with optional attribute paths and ^outputs"
+}
+cmd eval help="Evaluate a flake attribute or an expression" {
+    flag --raw help="Print a string without quotes"
+    flag --json help="Print JSON"
+    flag --expr help="Evaluate this expression" {
+        arg <EXPR>
+    }
+    flag "-f --file" help="Evaluate this file" {
+        arg <FILE>
+    }
+    flag --apply help="Apply this function to the value" {
+        arg <APPLY>
+    }
+    flag --impure help="Let builtins.getEnv read the environment"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[TARGET]" help="Flake reference with an attribute path, or an attribute with --expr/--file"
+}
+cmd info help="Show a flake's description, locked source and inputs" {
+    flag --json help="Print JSON"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[FLAKE]" help="Flake reference"
+}
+cmd ls help="List a flake's outputs" {
+    flag --json help="Print JSON"
+    flag --all-systems help="Every system, not only this one"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[FLAKE]" help="Flake reference"
+}
+cmd lock help="Create or complete flake.lock" {
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[FLAKE]" help="Flake reference"
+}
+cmd update help="Update inputs in flake.lock" {
+    flag --flake help="The flake (default: the one here)" {
+        arg <FLAKE>
+    }
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[INPUTS]..." help="Inputs to update; all when none"
+}
+cmd prefetch help="Fetch a source and print its locked reference and hash" {
+    flag --json help="Print JSON"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg <FLAKE> help="Flake reference"
+}
+cmd store help="Manage jdix's store" subcommand_required=#true {
+    flag "-h --help" help="Print help" action=help builtin=#true
+    cmd setup help="Set up the opt-in single-user /nix/store (runs root commands with sudo)" {
+        flag --yes help="Run the root commands without asking"
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd status help="Show which store jdix uses and its health" {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd teardown help="Remove the opt-in /nix/store (runs root commands with sudo)" {
+        flag --yes help="Run the root commands without asking"
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd gc help="Remove objects no root reaches" {
+        flag --dry-run help="Show what would be removed"
+        flag --max help="Stop after freeing this many bytes" {
+            arg <MAX>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd info help="Show verified metadata of realised objects" {
+        flag "-r --recursive" help="Include the closure"
+        flag --json help="Print JSON"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[REFS]..." help="Flake references or store paths"
+    }
+}
+cmd trust help="Show, grant or revoke trust for a project" {
+    flag --show help="List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin" value_optional=#true {
+        arg "[KIND]" var_min=0 var_max=1 required=#false
+    }
+    flag --allow help="Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ..." var=#true {
+        arg <ALLOW>
+    }
+    flag --revoke help="Remove matching grants" var=#true {
+        arg <REVOKE>
+    }
+    flag --untrust help="Remove every grant for the project"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[PATH]" help="The project (default: the one here)"
+}
+cmd config help="Inspect, explain, and modify jdix configuration" args_conflicts_with_subcommands=#true {
+    alias settings
+    flag --json help="Print JSON"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    cmd list help="List every setting and its resolved value" {
+        alias ls
+        flag --json help="Print JSON"
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd get help="Print the resolved value of one setting" {
+        flag --json help="Print JSON"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <KEY> help="Setting key (e.g. offline, substituters, connect-timeout)"
+    }
+    cmd set help="Set a setting in a TOML configuration file" {
+        flag --global help="Write to the user's global config ($XDG_CONFIG_HOME/jdix/config.toml)"
+        flag --local help="Write to a local override file (jdix.local.toml or .config/jdix.local.toml)"
+        flag --project help="Write to the project file (jdix.toml or .config/jdix.toml; the default)"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <KEY> help="Setting key"
+        arg <VALUE> help="Value to write (comma-separated for list settings)"
+    }
+    cmd unset help="Remove a setting from a TOML configuration file" {
+        flag --global help="Edit the user's global config ($XDG_CONFIG_HOME/jdix/config.toml)"
+        flag --local help="Edit the local override file (jdix.local.toml or .config/jdix.local.toml)"
+        flag --project help="Edit the project file (jdix.toml or .config/jdix.toml; the default)"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <KEY> help="Setting key"
+    }
+    cmd explain help="Show where a setting's value came from and what else was considered" {
+        alias why
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <KEY> help="Setting key"
+    }
+    cmd files help="List active configuration files in load order (lowest to highest precedence)" {
+        flag --json help="Print JSON"
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+}
+cmd doctor help="Check the sandbox, store, caches and the nix symlink" {
+    flag "-h --help" help="Print help" action=help builtin=#true
+}
+cmd nix help="Run the Nix-compatible shim: jdix nix build .#hello" {
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[ARGS]..." help="Arguments exactly as for nix" double_dash=automatic
+}
+cmd usage help="Print the CLI specification" hide=#true {
+    flag "-h --help" help="Print help" action=help builtin=#true
+}
+config {
+    source "nix-conf" name="nix.conf" doc_hint="nix.conf `{key}`"
+    file "$XDG_CONFIG_DIRS/jdix/config.toml" scope="system" format="toml"
+    file "$XDG_CONFIG_HOME/jdix/config.toml" scope="global" format="toml"
+    file ".config/jdix.toml" findup=#true format="toml"
+    file ".config/jdix.local.toml" findup=#true format="toml"
+    file "jdix.toml" findup=#true format="toml"
+    file "jdix.local.toml" findup=#true format="toml"
+    prop "substituters" type="list<string>" parse="list_by_comma" help="Binary cache URLs consulted in order (`https://` or `file://`)." long_help="Binary cache URLs consulted in order (`https://` or `file://`).\n\nSetting this in global configuration or `JDIX_SUBSTITUTERS` replaces the default cache list; an empty list disables substitution so every derivation builds locally. In a project file, caches are additive only and require a `nix-config` trust grant." {
+        default "https://cache.nixos.org"
+        env "JDIX_SUBSTITUTERS"
+        source "nix-conf" "substituters"
+    }
+    prop "extra-substituters" type="list<string>" merge="union" parse="list_by_comma" help="Additional binary cache URLs appended after `substituters`." long_help="Additional binary cache URLs appended after `substituters`.\n\nIn a project file, caches require a `nix-config` trust grant before they are added." {
+        default 
+        env "JDIX_EXTRA_SUBSTITUTERS"
+        alias "extra_substituters"
+        source "nix-conf" "extra-substituters"
+    }
+    prop "trusted-public-keys" type="list<string>" parse="list_by_comma" help="Ed25519 public keys (`name:base64`) trusted to sign binary cache narinfos." long_help="Ed25519 public keys (`name:base64`) trusted to sign binary cache narinfos.\n\nSetting this in global configuration or `JDIX_TRUSTED_PUBLIC_KEYS` replaces the default key list; an empty list trusts no signatures. In a project file, keys are additive only and require a `nix-config` trust grant." {
+        default "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+        env "JDIX_TRUSTED_PUBLIC_KEYS"
+        alias "trusted_public_keys"
+        source "nix-conf" "trusted-public-keys"
+    }
+    prop "extra-trusted-public-keys" type="list<string>" merge="union" parse="list_by_comma" help="Additional Ed25519 public keys (`name:base64`) appended after `trusted-public-keys`." long_help="Additional Ed25519 public keys (`name:base64`) appended after `trusted-public-keys`.\n\nIn a project file, keys require a `nix-config` trust grant before they are added." {
+        default 
+        env "JDIX_EXTRA_TRUSTED_PUBLIC_KEYS"
+        alias "extra_trusted_public_keys"
+        source "nix-conf" "extra-trusted-public-keys"
+    }
+    prop "offline" type="bool" default=#false help="Disable network access and fail when an input or store object is not cached locally." {
+        env "JDIX_OFFLINE"
+        cli "--offline"
+    }
+    prop "system" type="option<string>" optional=#true help="Nix system triple to evaluate for (defaults to the host platform)." {
+        env "JDIX_SYSTEM"
+        cli "--system"
+    }
+    prop "connect-timeout" type="uint" default=10 help="Connection timeout in seconds for binary cache and source fetches." {
+        env "JDIX_CONNECT_TIMEOUT"
+        alias "connect_timeout"
+    }
+    prop "warn-dirty" type="bool" default=#true help="Warn when evaluating a flake from a dirty Git working tree." {
+        env "JDIX_WARN_DIRTY"
+        alias "warn_dirty"
+        cli "--no-warn-dirty"
+    }
+    prop "root" type="option<path>" default_note="~/.jdix" optional=#true scope="global" help="Root directory for jdix's private store, prefixes, and GC roots." long_help="Root directory for jdix's private store, prefixes, and GC roots.\n\nMust be an absolute path outside `/nix`, short enough to fit relocated store aliases within `/nix/store/<hash>-<name>`. Global/operator only." {
+        env "JDIX_ROOT"
+    }
+    prop "cache-dir" type="option<path>" default_note="$XDG_CACHE_HOME/jdix" optional=#true scope="global" help="Directory for downloaded sources and lock resolutions, deletable at any time." long_help="Directory for downloaded sources and lock resolutions, deletable at any time.\n\nGlobal/operator only." {
+        env "JDIX_CACHE_DIR"
+        alias "cache_dir"
+    }
+}

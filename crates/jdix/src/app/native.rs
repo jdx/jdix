@@ -15,7 +15,7 @@ use usage_rs::{Args, Cli, Subcommands};
     name = "jdix",
     bin = "jdix",
     unknown_flags = "error",
-    config = super::settings::SettingsSpec
+    config = super::settings::Settings
 )]
 pub struct Native {
     /// Never use the network

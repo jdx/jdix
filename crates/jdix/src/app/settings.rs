@@ -44,7 +44,21 @@ pub const NIX_CONF_SOURCE: SourceKind = SourceKind::new("nix-conf");
 /// Every setting the native `jdix` CLI resolves across flags, environment
 /// variables, TOML config files, and `nix.conf`.
 #[derive(usage_rs::Config, Debug, Clone, PartialEq, Eq)]
-#[usage(rename_all_keys = "kebab-case")]
+#[usage(
+    rename_all_keys = "kebab-case",
+    file_format = "toml",
+    source(kind = "nix-conf", name = "nix.conf", doc_hint = "nix.conf `{key}`"),
+    file(path = "jdix/config.toml", xdg = "config"),
+    file(
+        paths(
+            ".config/jdix.toml",
+            ".config/jdix.local.toml",
+            "jdix.toml",
+            "jdix.local.toml"
+        ),
+        findup
+    )
+)]
 pub struct Settings {
     /// Binary cache URLs consulted in order (`https://` or `file://`).
     ///
@@ -149,63 +163,6 @@ impl Default for Settings {
             .expect("resolving declared defaults cannot fail");
         Self::read(&resolved).expect("every setting has a declared default or Option")
     }
-}
-
-/// Carries [`Settings`]'s generated properties together with its source and
-/// file precedence list for `#[usage(config = ...)]` on [`super::native::Native`],
-/// avoiding `clippy::duplicated_attributes` on repeated `file(...)` metas until
-/// `usage-derive` ships `file(paths(...))` (jdx/usage#1729).
-pub enum SettingsSpec {}
-
-impl SettingsSpec {
-    pub const SETTINGS_PROPS: &'static [usage_config::PropMeta] = Settings::SETTINGS_PROPS;
-    pub const SETTINGS_SPEC: usage_config::ConfigSpec = usage_config::ConfigSpec::new(
-        Settings::SETTINGS_SPEC.props,
-        &[usage_config::SpecSource {
-            kind: "nix-conf",
-            name: Some("nix.conf"),
-            doc_hint: Some("nix.conf `{key}`"),
-            set_hint: None,
-        }],
-        &[
-            usage_config::SpecFile {
-                path: "$XDG_CONFIG_DIRS/jdix/config.toml",
-                findup: false,
-                scope: FileScope::System,
-                format: Some("toml"),
-            },
-            usage_config::SpecFile {
-                path: "$XDG_CONFIG_HOME/jdix/config.toml",
-                findup: false,
-                scope: FileScope::Global,
-                format: Some("toml"),
-            },
-            usage_config::SpecFile {
-                path: ".config/jdix.toml",
-                findup: true,
-                scope: FileScope::Project,
-                format: Some("toml"),
-            },
-            usage_config::SpecFile {
-                path: ".config/jdix.local.toml",
-                findup: true,
-                scope: FileScope::Project,
-                format: Some("toml"),
-            },
-            usage_config::SpecFile {
-                path: "jdix.toml",
-                findup: true,
-                scope: FileScope::Project,
-                format: Some("toml"),
-            },
-            usage_config::SpecFile {
-                path: "jdix.local.toml",
-                findup: true,
-                scope: FileScope::Project,
-                format: Some("toml"),
-            },
-        ],
-    );
 }
 
 /// Caches and public keys requested by one project configuration file, which
@@ -384,11 +341,19 @@ pub fn load_native(cli_layer: &CliLayer) -> Result<NativeResolution> {
     let nix = config::load_nix_caches()?;
     let env_layer = process_env_layer();
     let xdg = xdg_config_files(|name| std::env::var_os(name).and_then(|v| v.into_string().ok()));
-    resolve_native(&cwd, cli_layer, &env_layer, &xdg, &nix)
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let mut excluded: Vec<PathBuf> = xdg.iter().map(|(p, _)| p.clone()).collect();
+    if let Some(home) = &home {
+        excluded.push(home.join(".config/jdix.toml"));
+        excluded.push(home.join(".config/jdix.local.toml"));
+    }
+    resolve_native_with_excluded(&cwd, cli_layer, &env_layer, &xdg, &nix, &excluded)
 }
 
-/// Pure, injectable native resolution entry point used by both production CLI
-/// startup and unit tests.
+/// Pure, injectable native resolution entry point used by unit tests.
+#[cfg(test)]
 pub fn resolve_native(
     cwd: &Path,
     cli_layer: &CliLayer,
@@ -396,9 +361,20 @@ pub fn resolve_native(
     xdg_files: &[(PathBuf, FileScope)],
     nix_caches: &config::NixCaches,
 ) -> Result<NativeResolution> {
+    let excluded: Vec<PathBuf> = xdg_files.iter().map(|(p, _)| p.clone()).collect();
+    resolve_native_with_excluded(cwd, cli_layer, env_layer, xdg_files, nix_caches, &excluded)
+}
+
+fn resolve_native_with_excluded(
+    cwd: &Path,
+    cli_layer: &CliLayer,
+    env_layer: &EnvLayer,
+    xdg_files: &[(PathBuf, FileScope)],
+    nix_caches: &config::NixCaches,
+    excluded: &[PathBuf],
+) -> Result<NativeResolution> {
     let nix_layer = NixConfLayer::from_nix(nix_caches);
-    let xdg_paths: Vec<PathBuf> = xdg_files.iter().map(|(p, _)| p.clone()).collect();
-    let project_paths = discover_project_files(cwd, None, &xdg_paths);
+    let project_paths = discover_project_files(cwd, None, excluded);
 
     // Build file layers in descending precedence (highest first) for `Layers`.
     let project_layers: Vec<(PathBuf, PathBuf, FileLayer)> = project_paths
@@ -474,6 +450,24 @@ pub fn resolve_native(
         &op_keys,
         op_keys_origin.as_deref(),
     );
+
+    // Strip any ungranted project contributions from `extra-substituters` and
+    // `extra-trusted-public-keys` so `jdix config get` never displays ungranted
+    // project caches as active.
+    let mut op_layers = Layers::new().then(env_layer);
+    for (_, _, layer) in &xdg_layers {
+        op_layers = op_layers.then(layer);
+    }
+    op_layers = op_layers.then(&nix_layer);
+    let op_resolved = resolve(Settings::SETTINGS_REGISTRY, op_layers)
+        .map_err(|err| Error::msg(err.to_string()))?;
+    for extra_key in ["extra-substituters", "extra-trusted-public-keys"] {
+        let op_list = read_string_list(&op_resolved, extra_key).unwrap_or_default();
+        let op_note = op_resolved
+            .origin_key(extra_key)
+            .map(|o| o.describe().to_owned());
+        sync_cache_resolution(&mut resolved, extra_key, &op_list, op_note.as_deref());
+    }
 
     let settings = Settings::read(&resolved).map_err(|err| Error::msg(err.to_string()))?;
 

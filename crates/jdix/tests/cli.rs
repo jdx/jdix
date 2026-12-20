@@ -1811,19 +1811,19 @@ fn dot_config_and_local_files_integrate_with_trust_grants() {
     .unwrap();
     fs::write(fx.flake.join("jdix.local.toml"), "offline = true\n").unwrap();
 
-    // Ungranted project caches must not appear in `jdix config get substituters`.
-    let out = fx
-        .jdix()
-        .args(["config", "get", "substituters"])
-        .output()
-        .unwrap();
-    assert_success(&out);
+    // Ungranted project caches must not appear in `jdix config get substituters`
+    // or `jdix config get extra-substituters`.
+    for key in ["substituters", "extra-substituters"] {
+        let out = fx.jdix().args(["config", "get", key]).output().unwrap();
+        assert_success(&out);
+        let other_url = format!("file://{}", other.display());
+        assert!(
+            !stdout(&out).contains(&other_url),
+            "ungranted cache leaked into config get {key}: {}",
+            stdout(&out)
+        );
+    }
     let other_url = format!("file://{}", other.display());
-    assert!(
-        !stdout(&out).contains(&other_url),
-        "ungranted cache leaked into config get: {}",
-        stdout(&out)
-    );
 
     // Building fails offline without the grant and prints an allow command
     // naming the project directory (`fx.flake`), not `fx.flake/.config`.
@@ -1857,4 +1857,21 @@ fn dot_config_and_local_files_integrate_with_trust_grants() {
 
     let out = fx.jdix().args(["build", ".#hello"]).output().unwrap();
     assert_success(&out);
+
+    // When both `jdix.local.toml` and `.config/jdix.local.toml` exist,
+    // `--local` edits the higher-precedence `jdix.local.toml`.
+    fs::write(dot_dir.join("jdix.local.toml"), "connect-timeout = 33\n").unwrap();
+    let out = fx
+        .jdix()
+        .args(["config", "set", "connect-timeout", "44", "--local"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let out = fx
+        .jdix()
+        .args(["config", "get", "connect-timeout"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "44\n");
 }

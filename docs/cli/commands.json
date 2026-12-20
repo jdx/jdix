@@ -1,0 +1,2486 @@
+{
+  "name": "jdix",
+  "bin": "jdix",
+  "cmd": {
+    "full_cmd": [],
+    "usage": "[FLAGS] <SUBCOMMAND>",
+    "subcommands": {
+      "dev": {
+        "full_cmd": [
+          "dev"
+        ],
+        "usage": "dev [FLAGS] [FLAKE] [-- COMMAND]…",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "FLAKE",
+            "usage": "[FLAKE]",
+            "help": "Flake reference with an optional attribute path",
+            "help_first_line": "Flake reference with an optional attribute path",
+            "required": false,
+            "double_dash": "Optional",
+            "hide": false
+          },
+          {
+            "name": "COMMAND",
+            "usage": "[-- COMMAND]…",
+            "help": "A command to run in the shell instead of an interactive one",
+            "help_first_line": "A command to run in the shell instead of an interactive one",
+            "required": false,
+            "double_dash": "Required",
+            "var": true,
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "bash",
+            "usage": "--bash",
+            "help": "Start Bash with stdenv's functions instead of $SHELL",
+            "help_first_line": "Start Bash with stdenv's functions instead of $SHELL",
+            "short": [],
+            "long": [
+              "bash"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "deny-net",
+            "usage": "--deny-net",
+            "help": "Block all network access",
+            "help_first_line": "Block all network access",
+            "short": [],
+            "long": [
+              "deny-net"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "deny-write",
+            "usage": "--deny-write",
+            "help": "Block writes except temporary and device paths",
+            "help_first_line": "Block writes except temporary and device paths",
+            "short": [],
+            "long": [
+              "deny-write"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "deny-all",
+            "usage": "--deny-all",
+            "help": "Block reads, writes, network and inherited environment",
+            "help_first_line": "Block reads, writes, network and inherited environment",
+            "short": [],
+            "long": [
+              "deny-all"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Enter a flake's development shell",
+        "name": "dev",
+        "aliases": [
+          "develop"
+        ],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "x": {
+        "full_cmd": [
+          "x"
+        ],
+        "usage": "x [FLAGS] [REFS]… [-- COMMAND]…",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "REFS",
+            "usage": "[REFS]…",
+            "help": "Packages to put on PATH; with none, the dev shell of the flake here",
+            "help_first_line": "Packages to put on PATH; with none, the dev shell of the flake here",
+            "required": false,
+            "double_dash": "Optional",
+            "var": true,
+            "hide": false
+          },
+          {
+            "name": "COMMAND",
+            "usage": "[-- COMMAND]…",
+            "help": "The command",
+            "help_first_line": "The command",
+            "required": false,
+            "double_dash": "Required",
+            "var": true,
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "hook",
+            "usage": "--hook",
+            "help": "Run the dev shell's shellHook first",
+            "help_first_line": "Run the dev shell's shellHook first",
+            "short": [],
+            "long": [
+              "hook"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "deny-net",
+            "usage": "--deny-net",
+            "help": "Block all network access",
+            "help_first_line": "Block all network access",
+            "short": [],
+            "long": [
+              "deny-net"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "deny-write",
+            "usage": "--deny-write",
+            "help": "Block writes except temporary and device paths",
+            "help_first_line": "Block writes except temporary and device paths",
+            "short": [],
+            "long": [
+              "deny-write"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "deny-all",
+            "usage": "--deny-all",
+            "help": "Block reads, writes, network and inherited environment",
+            "help_first_line": "Block reads, writes, network and inherited environment",
+            "short": [],
+            "long": [
+              "deny-all"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Run a command with a dev shell, or packages, on PATH",
+        "name": "x",
+        "aliases": [
+          "exec"
+        ],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "run": {
+        "full_cmd": [
+          "run"
+        ],
+        "usage": "run [FLAGS] [FLAKE] [-- ARGS]…",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "FLAKE",
+            "usage": "[FLAKE]",
+            "help": "Flake reference with an optional attribute path",
+            "help_first_line": "Flake reference with an optional attribute path",
+            "required": false,
+            "double_dash": "Optional",
+            "hide": false
+          },
+          {
+            "name": "ARGS",
+            "usage": "[-- ARGS]…",
+            "help": "Arguments for the program",
+            "help_first_line": "Arguments for the program",
+            "required": false,
+            "double_dash": "Required",
+            "var": true,
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "deny-net",
+            "usage": "--deny-net",
+            "help": "Block all network access",
+            "help_first_line": "Block all network access",
+            "short": [],
+            "long": [
+              "deny-net"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "deny-write",
+            "usage": "--deny-write",
+            "help": "Block writes except temporary and device paths",
+            "help_first_line": "Block writes except temporary and device paths",
+            "short": [],
+            "long": [
+              "deny-write"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "deny-all",
+            "usage": "--deny-all",
+            "help": "Block reads, writes, network and inherited environment",
+            "help_first_line": "Block reads, writes, network and inherited environment",
+            "short": [],
+            "long": [
+              "deny-all"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Run a flake app or a package's main program",
+        "name": "run",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "env": {
+        "full_cmd": [
+          "env"
+        ],
+        "usage": "env [FLAGS] [FLAKE]",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "FLAKE",
+            "usage": "[FLAKE]",
+            "help": "Flake reference with an optional attribute path",
+            "help_first_line": "Flake reference with an optional attribute path",
+            "required": false,
+            "double_dash": "Optional",
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "bash",
+            "usage": "--bash",
+            "help": "Bash, with stdenv's functions (the default)",
+            "help_first_line": "Bash, with stdenv's functions (the default)",
+            "short": [],
+            "long": [
+              "bash"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "zsh",
+            "usage": "--zsh",
+            "help": "zsh exports",
+            "help_first_line": "zsh exports",
+            "short": [],
+            "long": [
+              "zsh"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "fish",
+            "usage": "--fish",
+            "help": "fish exports",
+            "help_first_line": "fish exports",
+            "short": [],
+            "long": [
+              "fish"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "json",
+            "usage": "--json",
+            "help": "JSON",
+            "help_first_line": "JSON",
+            "short": [],
+            "long": [
+              "json"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "hook",
+            "usage": "--hook",
+            "help": "Include the shellHook (Bash only)",
+            "help_first_line": "Include the shellHook (Bash only)",
+            "short": [],
+            "long": [
+              "hook"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Print a dev shell's environment as shell code or JSON",
+        "name": "env",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "build": {
+        "full_cmd": [
+          "build"
+        ],
+        "usage": "build [FLAGS] [REFS]…",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "REFS",
+            "usage": "[REFS]…",
+            "help": "Flake references with optional attribute paths and ^outputs",
+            "help_first_line": "Flake references with optional attribute paths and ^outputs",
+            "required": false,
+            "double_dash": "Optional",
+            "var": true,
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "out-link",
+            "usage": "-o --out-link <OUT_LINK>",
+            "help": "Link the output here",
+            "help_first_line": "Link the output here",
+            "short": [
+              "o"
+            ],
+            "long": [
+              "out-link"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "OUT_LINK",
+              "usage": "<OUT_LINK>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "json",
+            "usage": "--json",
+            "help": "Print JSON",
+            "help_first_line": "Print JSON",
+            "short": [],
+            "long": [
+              "json"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "dry-run",
+            "usage": "--dry-run",
+            "help": "Show what would be built",
+            "help_first_line": "Show what would be built",
+            "short": [],
+            "long": [
+              "dry-run"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "keep-going",
+            "usage": "-k --keep-going",
+            "help": "Continue after a failed build",
+            "help_first_line": "Continue after a failed build",
+            "short": [
+              "k"
+            ],
+            "long": [
+              "keep-going"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Build outputs and print their paths",
+        "name": "build",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "eval": {
+        "full_cmd": [
+          "eval"
+        ],
+        "usage": "eval [FLAGS] [TARGET]",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "TARGET",
+            "usage": "[TARGET]",
+            "help": "Flake reference with an attribute path, or an attribute with --expr/--file",
+            "help_first_line": "Flake reference with an attribute path, or an attribute with --expr/--file",
+            "required": false,
+            "double_dash": "Optional",
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "raw",
+            "usage": "--raw",
+            "help": "Print a string without quotes",
+            "help_first_line": "Print a string without quotes",
+            "short": [],
+            "long": [
+              "raw"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "json",
+            "usage": "--json",
+            "help": "Print JSON",
+            "help_first_line": "Print JSON",
+            "short": [],
+            "long": [
+              "json"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "expr",
+            "usage": "--expr <EXPR>",
+            "help": "Evaluate this expression",
+            "help_first_line": "Evaluate this expression",
+            "short": [],
+            "long": [
+              "expr"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "EXPR",
+              "usage": "<EXPR>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "file",
+            "usage": "-f --file <FILE>",
+            "help": "Evaluate this file",
+            "help_first_line": "Evaluate this file",
+            "short": [
+              "f"
+            ],
+            "long": [
+              "file"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "FILE",
+              "usage": "<FILE>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "apply",
+            "usage": "--apply <APPLY>",
+            "help": "Apply this function to the value",
+            "help_first_line": "Apply this function to the value",
+            "short": [],
+            "long": [
+              "apply"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "APPLY",
+              "usage": "<APPLY>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "impure",
+            "usage": "--impure",
+            "help": "Let builtins.getEnv read the environment",
+            "help_first_line": "Let builtins.getEnv read the environment",
+            "short": [],
+            "long": [
+              "impure"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Evaluate a flake attribute or an expression",
+        "name": "eval",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "info": {
+        "full_cmd": [
+          "info"
+        ],
+        "usage": "info [--json] [FLAKE]",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "FLAKE",
+            "usage": "[FLAKE]",
+            "help": "Flake reference",
+            "help_first_line": "Flake reference",
+            "required": false,
+            "double_dash": "Optional",
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "json",
+            "usage": "--json",
+            "help": "Print JSON",
+            "help_first_line": "Print JSON",
+            "short": [],
+            "long": [
+              "json"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Show a flake's description, locked source and inputs",
+        "name": "info",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "ls": {
+        "full_cmd": [
+          "ls"
+        ],
+        "usage": "ls [--json] [--all-systems] [FLAKE]",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "FLAKE",
+            "usage": "[FLAKE]",
+            "help": "Flake reference",
+            "help_first_line": "Flake reference",
+            "required": false,
+            "double_dash": "Optional",
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "json",
+            "usage": "--json",
+            "help": "Print JSON",
+            "help_first_line": "Print JSON",
+            "short": [],
+            "long": [
+              "json"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "all-systems",
+            "usage": "--all-systems",
+            "help": "Every system, not only this one",
+            "help_first_line": "Every system, not only this one",
+            "short": [],
+            "long": [
+              "all-systems"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "List a flake's outputs",
+        "name": "ls",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "lock": {
+        "full_cmd": [
+          "lock"
+        ],
+        "usage": "lock [FLAKE]",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "FLAKE",
+            "usage": "[FLAKE]",
+            "help": "Flake reference",
+            "help_first_line": "Flake reference",
+            "required": false,
+            "double_dash": "Optional",
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Create or complete flake.lock",
+        "name": "lock",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "update": {
+        "full_cmd": [
+          "update"
+        ],
+        "usage": "update [--flake <FLAKE>] [INPUTS]…",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "INPUTS",
+            "usage": "[INPUTS]…",
+            "help": "Inputs to update; all when none",
+            "help_first_line": "Inputs to update; all when none",
+            "required": false,
+            "double_dash": "Optional",
+            "var": true,
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "flake",
+            "usage": "--flake <FLAKE>",
+            "help": "The flake (default: the one here)",
+            "help_first_line": "The flake (default: the one here)",
+            "short": [],
+            "long": [
+              "flake"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "FLAKE",
+              "usage": "<FLAKE>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Update inputs in flake.lock",
+        "name": "update",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "prefetch": {
+        "full_cmd": [
+          "prefetch"
+        ],
+        "usage": "prefetch [--json] <FLAKE>",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "FLAKE",
+            "usage": "<FLAKE>",
+            "help": "Flake reference",
+            "help_first_line": "Flake reference",
+            "required": true,
+            "double_dash": "Optional",
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "json",
+            "usage": "--json",
+            "help": "Print JSON",
+            "help_first_line": "Print JSON",
+            "short": [],
+            "long": [
+              "json"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Fetch a source and print its locked reference and hash",
+        "name": "prefetch",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "store": {
+        "full_cmd": [
+          "store"
+        ],
+        "usage": "store <SUBCOMMAND>",
+        "subcommands": {
+          "setup": {
+            "full_cmd": [
+              "store",
+              "setup"
+            ],
+            "usage": "store setup [--yes]",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "yes",
+                "usage": "--yes",
+                "help": "Run the root commands without asking",
+                "help_first_line": "Run the root commands without asking",
+                "short": [],
+                "long": [
+                  "yes"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Set up the opt-in single-user /nix/store (runs root commands with sudo)",
+            "name": "setup",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "status": {
+            "full_cmd": [
+              "store",
+              "status"
+            ],
+            "usage": "store status",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Show which store jdix uses and its health",
+            "name": "status",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "teardown": {
+            "full_cmd": [
+              "store",
+              "teardown"
+            ],
+            "usage": "store teardown [--yes]",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "yes",
+                "usage": "--yes",
+                "help": "Run the root commands without asking",
+                "help_first_line": "Run the root commands without asking",
+                "short": [],
+                "long": [
+                  "yes"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Remove the opt-in /nix/store (runs root commands with sudo)",
+            "name": "teardown",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "gc": {
+            "full_cmd": [
+              "store",
+              "gc"
+            ],
+            "usage": "store gc [--dry-run] [--max <MAX>]",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "dry-run",
+                "usage": "--dry-run",
+                "help": "Show what would be removed",
+                "help_first_line": "Show what would be removed",
+                "short": [],
+                "long": [
+                  "dry-run"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "max",
+                "usage": "--max <MAX>",
+                "help": "Stop after freeing this many bytes",
+                "help_first_line": "Stop after freeing this many bytes",
+                "short": [],
+                "long": [
+                  "max"
+                ],
+                "hide": false,
+                "global": false,
+                "arg": {
+                  "name": "MAX",
+                  "usage": "<MAX>",
+                  "required": true,
+                  "double_dash": "Optional",
+                  "hide": false
+                }
+              },
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Remove objects no root reaches",
+            "name": "gc",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "info": {
+            "full_cmd": [
+              "store",
+              "info"
+            ],
+            "usage": "store info [-r --recursive] [--json] [REFS]…",
+            "subcommands": {},
+            "args": [
+              {
+                "name": "REFS",
+                "usage": "[REFS]…",
+                "help": "Flake references or store paths",
+                "help_first_line": "Flake references or store paths",
+                "required": false,
+                "double_dash": "Optional",
+                "var": true,
+                "hide": false
+              }
+            ],
+            "flags": [
+              {
+                "name": "recursive",
+                "usage": "-r --recursive",
+                "help": "Include the closure",
+                "help_first_line": "Include the closure",
+                "short": [
+                  "r"
+                ],
+                "long": [
+                  "recursive"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "json",
+                "usage": "--json",
+                "help": "Print JSON",
+                "help_first_line": "Print JSON",
+                "short": [],
+                "long": [
+                  "json"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Show verified metadata of realised objects",
+            "name": "info",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          }
+        },
+        "args": [],
+        "flags": [
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "subcommand_required": true,
+        "args_override_self": true,
+        "help": "Manage jdix's store",
+        "name": "store",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "trust": {
+        "full_cmd": [
+          "trust"
+        ],
+        "usage": "trust [FLAGS] [PATH]",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "PATH",
+            "usage": "[PATH]",
+            "help": "The project (default: the one here)",
+            "help_first_line": "The project (default: the one here)",
+            "required": false,
+            "double_dash": "Optional",
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "show",
+            "usage": "--show [KIND]",
+            "help": "List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin",
+            "help_first_line": "List the grants; with hook, nix-config or go-proxy, also that artifact now and its pin",
+            "short": [],
+            "long": [
+              "show"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "KIND",
+              "usage": "[KIND]",
+              "required": false,
+              "double_dash": "Optional",
+              "var_min": 0,
+              "var_max": 1,
+              "hide": false
+            },
+            "value_optional": true
+          },
+          {
+            "name": "allow",
+            "usage": "--allow <ALLOW>",
+            "help": "Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...",
+            "help_first_line": "Grant: project, hook[:<flake>#<attr>=sha256:<hex>], nix-config[=sha256:<hex>], env:<VAR>, ...",
+            "short": [],
+            "long": [
+              "allow"
+            ],
+            "var": true,
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "ALLOW",
+              "usage": "<ALLOW>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "revoke",
+            "usage": "--revoke <REVOKE>",
+            "help": "Remove matching grants",
+            "help_first_line": "Remove matching grants",
+            "short": [],
+            "long": [
+              "revoke"
+            ],
+            "var": true,
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "REVOKE",
+              "usage": "<REVOKE>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "untrust",
+            "usage": "--untrust",
+            "help": "Remove every grant for the project",
+            "help_first_line": "Remove every grant for the project",
+            "short": [],
+            "long": [
+              "untrust"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Show, grant or revoke trust for a project",
+        "name": "trust",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "config": {
+        "full_cmd": [
+          "config"
+        ],
+        "usage": "config [--json] [SUBCOMMAND]",
+        "subcommands": {
+          "list": {
+            "full_cmd": [
+              "config",
+              "list"
+            ],
+            "usage": "config list [--json]",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "json",
+                "usage": "--json",
+                "help": "Print JSON",
+                "help_first_line": "Print JSON",
+                "short": [],
+                "long": [
+                  "json"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "List every setting and its resolved value",
+            "name": "list",
+            "aliases": [
+              "ls"
+            ],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "get": {
+            "full_cmd": [
+              "config",
+              "get"
+            ],
+            "usage": "config get [--json] <KEY>",
+            "subcommands": {},
+            "args": [
+              {
+                "name": "KEY",
+                "usage": "<KEY>",
+                "help": "Setting key (e.g. offline, substituters, connect-timeout)",
+                "help_first_line": "Setting key (e.g. offline, substituters, connect-timeout)",
+                "required": true,
+                "double_dash": "Optional",
+                "hide": false
+              }
+            ],
+            "flags": [
+              {
+                "name": "json",
+                "usage": "--json",
+                "help": "Print JSON",
+                "help_first_line": "Print JSON",
+                "short": [],
+                "long": [
+                  "json"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Print the resolved value of one setting",
+            "name": "get",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "set": {
+            "full_cmd": [
+              "config",
+              "set"
+            ],
+            "usage": "config set [FLAGS] <KEY> <VALUE>",
+            "subcommands": {},
+            "args": [
+              {
+                "name": "KEY",
+                "usage": "<KEY>",
+                "help": "Setting key",
+                "help_first_line": "Setting key",
+                "required": true,
+                "double_dash": "Optional",
+                "hide": false
+              },
+              {
+                "name": "VALUE",
+                "usage": "<VALUE>",
+                "help": "Value to write (comma-separated for list settings)",
+                "help_first_line": "Value to write (comma-separated for list settings)",
+                "required": true,
+                "double_dash": "Optional",
+                "hide": false
+              }
+            ],
+            "flags": [
+              {
+                "name": "global",
+                "usage": "--global",
+                "help": "Write to the user's global config ($XDG_CONFIG_HOME/jdix/config.toml)",
+                "help_first_line": "Write to the user's global config ($XDG_CONFIG_HOME/jdix/config.toml)",
+                "short": [],
+                "long": [
+                  "global"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "local",
+                "usage": "--local",
+                "help": "Write to a local override file (jdix.local.toml or .config/jdix.local.toml)",
+                "help_first_line": "Write to a local override file (jdix.local.toml or .config/jdix.local.toml)",
+                "short": [],
+                "long": [
+                  "local"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "project",
+                "usage": "--project",
+                "help": "Write to the project file (jdix.toml or .config/jdix.toml; the default)",
+                "help_first_line": "Write to the project file (jdix.toml or .config/jdix.toml; the default)",
+                "short": [],
+                "long": [
+                  "project"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Set a setting in a TOML configuration file",
+            "name": "set",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "unset": {
+            "full_cmd": [
+              "config",
+              "unset"
+            ],
+            "usage": "config unset [FLAGS] <KEY>",
+            "subcommands": {},
+            "args": [
+              {
+                "name": "KEY",
+                "usage": "<KEY>",
+                "help": "Setting key",
+                "help_first_line": "Setting key",
+                "required": true,
+                "double_dash": "Optional",
+                "hide": false
+              }
+            ],
+            "flags": [
+              {
+                "name": "global",
+                "usage": "--global",
+                "help": "Edit the user's global config ($XDG_CONFIG_HOME/jdix/config.toml)",
+                "help_first_line": "Edit the user's global config ($XDG_CONFIG_HOME/jdix/config.toml)",
+                "short": [],
+                "long": [
+                  "global"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "local",
+                "usage": "--local",
+                "help": "Edit the local override file (jdix.local.toml or .config/jdix.local.toml)",
+                "help_first_line": "Edit the local override file (jdix.local.toml or .config/jdix.local.toml)",
+                "short": [],
+                "long": [
+                  "local"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "project",
+                "usage": "--project",
+                "help": "Edit the project file (jdix.toml or .config/jdix.toml; the default)",
+                "help_first_line": "Edit the project file (jdix.toml or .config/jdix.toml; the default)",
+                "short": [],
+                "long": [
+                  "project"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Remove a setting from a TOML configuration file",
+            "name": "unset",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "explain": {
+            "full_cmd": [
+              "config",
+              "explain"
+            ],
+            "usage": "config explain <KEY>",
+            "subcommands": {},
+            "args": [
+              {
+                "name": "KEY",
+                "usage": "<KEY>",
+                "help": "Setting key",
+                "help_first_line": "Setting key",
+                "required": true,
+                "double_dash": "Optional",
+                "hide": false
+              }
+            ],
+            "flags": [
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "Show where a setting's value came from and what else was considered",
+            "name": "explain",
+            "aliases": [
+              "why"
+            ],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          },
+          "files": {
+            "full_cmd": [
+              "config",
+              "files"
+            ],
+            "usage": "config files [--json]",
+            "subcommands": {},
+            "args": [],
+            "flags": [
+              {
+                "name": "json",
+                "usage": "--json",
+                "help": "Print JSON",
+                "help_first_line": "Print JSON",
+                "short": [],
+                "long": [
+                  "json"
+                ],
+                "hide": false,
+                "global": false
+              },
+              {
+                "name": "help",
+                "usage": "-h --help",
+                "help": "Print help",
+                "help_first_line": "Print help",
+                "short": [
+                  "h"
+                ],
+                "long": [
+                  "help"
+                ],
+                "hide": false,
+                "global": false,
+                "action": "help",
+                "builtin": true
+              }
+            ],
+            "mounts": [],
+            "unknown_flags": null,
+            "hide": false,
+            "args_override_self": true,
+            "help": "List active configuration files in load order (lowest to highest precedence)",
+            "name": "files",
+            "aliases": [],
+            "hidden_aliases": [],
+            "examples": [],
+            "headings": []
+          }
+        },
+        "args": [],
+        "flags": [
+          {
+            "name": "json",
+            "usage": "--json",
+            "help": "Print JSON",
+            "help_first_line": "Print JSON",
+            "short": [],
+            "long": [
+              "json"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "args_conflicts_with_subcommands": true,
+        "help": "Inspect, explain, and modify jdix configuration",
+        "name": "config",
+        "aliases": [
+          "settings"
+        ],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "doctor": {
+        "full_cmd": [
+          "doctor"
+        ],
+        "usage": "doctor",
+        "subcommands": {},
+        "args": [],
+        "flags": [
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Check the sandbox, store, caches and the nix symlink",
+        "name": "doctor",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "nix": {
+        "full_cmd": [
+          "nix"
+        ],
+        "usage": "nix [ARGS]…",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "ARGS",
+            "usage": "[ARGS]…",
+            "help": "Arguments exactly as for nix",
+            "help_first_line": "Arguments exactly as for nix",
+            "required": false,
+            "double_dash": "Automatic",
+            "var": true,
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Run the Nix-compatible shim: jdix nix build .#hello",
+        "name": "nix",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      },
+      "usage": {
+        "full_cmd": [
+          "usage"
+        ],
+        "usage": "usage",
+        "subcommands": {},
+        "args": [],
+        "flags": [
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "unknown_flags": null,
+        "hide": true,
+        "args_override_self": true,
+        "help": "Print the CLI specification",
+        "name": "usage",
+        "aliases": [],
+        "hidden_aliases": [],
+        "examples": [],
+        "headings": []
+      }
+    },
+    "args": [],
+    "flags": [
+      {
+        "name": "offline",
+        "usage": "--offline",
+        "help": "Never use the network",
+        "help_first_line": "Never use the network",
+        "short": [],
+        "long": [
+          "offline"
+        ],
+        "hide": false,
+        "global": true
+      },
+      {
+        "name": "system",
+        "usage": "--system <SYSTEM>",
+        "help": "Evaluate for this system",
+        "help_first_line": "Evaluate for this system",
+        "short": [],
+        "long": [
+          "system"
+        ],
+        "hide": false,
+        "global": true,
+        "arg": {
+          "name": "SYSTEM",
+          "usage": "<SYSTEM>",
+          "required": true,
+          "double_dash": "Optional",
+          "hide": false
+        }
+      },
+      {
+        "name": "verbose",
+        "usage": "-v --verbose",
+        "help": "More detail on stderr; repeat for more",
+        "help_first_line": "More detail on stderr; repeat for more",
+        "short": [
+          "v"
+        ],
+        "long": [
+          "verbose"
+        ],
+        "var": true,
+        "hide": false,
+        "global": true,
+        "count": true
+      },
+      {
+        "name": "no-warn-dirty",
+        "usage": "--no-warn-dirty",
+        "help": "Do not warn about a dirty Git tree",
+        "help_first_line": "Do not warn about a dirty Git tree",
+        "short": [],
+        "long": [],
+        "hide": false,
+        "global": true,
+        "default": [
+          "true"
+        ],
+        "negate": "--no-warn-dirty"
+      },
+      {
+        "name": "help",
+        "usage": "-h --help",
+        "help": "Print help",
+        "help_first_line": "Print help",
+        "short": [
+          "h"
+        ],
+        "long": [
+          "help"
+        ],
+        "hide": false,
+        "global": false,
+        "action": "help",
+        "builtin": true
+      }
+    ],
+    "mounts": [],
+    "unknown_flags": null,
+    "hide": false,
+    "subcommand_required": true,
+    "args_override_self": true,
+    "name": "jdix",
+    "aliases": [],
+    "hidden_aliases": [],
+    "examples": [],
+    "headings": []
+  },
+  "config": {
+    "props": {
+      "cache-dir": {
+        "optional": true,
+        "aliases": [
+          "cache_dir"
+        ],
+        "default": null,
+        "default_note": "$XDG_CACHE_HOME/jdix",
+        "data_type": "null",
+        "value_type": {
+          "kind": "option",
+          "of": {
+            "kind": "base",
+            "of": "path"
+          }
+        },
+        "env": "JDIX_CACHE_DIR",
+        "envs": [
+          "JDIX_CACHE_DIR"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Directory for downloaded sources and lock resolutions, deletable at any time.",
+        "long_help": "Directory for downloaded sources and lock resolutions, deletable at any time.\n\nGlobal/operator only.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "global",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "connect-timeout": {
+        "aliases": [
+          "connect_timeout"
+        ],
+        "default": 10,
+        "default_note": null,
+        "data_type": "integer",
+        "value_type": {
+          "kind": "base",
+          "of": "uint"
+        },
+        "env": "JDIX_CONNECT_TIMEOUT",
+        "envs": [
+          "JDIX_CONNECT_TIMEOUT"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Connection timeout in seconds for binary cache and source fetches.",
+        "long_help": null,
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "extra-substituters": {
+        "aliases": [
+          "extra_substituters"
+        ],
+        "default": null,
+        "default_note": null,
+        "data_type": "null",
+        "value_type": {
+          "kind": "list",
+          "of": {
+            "kind": "base",
+            "of": "string"
+          }
+        },
+        "env": "JDIX_EXTRA_SUBSTITUTERS",
+        "envs": [
+          "JDIX_EXTRA_SUBSTITUTERS"
+        ],
+        "cli": [],
+        "bindings": {
+          "nix-conf": [
+            "extra-substituters"
+          ]
+        },
+        "help": "Additional binary cache URLs appended after `substituters`.",
+        "long_help": "Additional binary cache URLs appended after `substituters`.\n\nIn a project file, caches require a `nix-config` trust grant before they are added.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "union",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": "list_by_comma",
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "extra-trusted-public-keys": {
+        "aliases": [
+          "extra_trusted_public_keys"
+        ],
+        "default": null,
+        "default_note": null,
+        "data_type": "null",
+        "value_type": {
+          "kind": "list",
+          "of": {
+            "kind": "base",
+            "of": "string"
+          }
+        },
+        "env": "JDIX_EXTRA_TRUSTED_PUBLIC_KEYS",
+        "envs": [
+          "JDIX_EXTRA_TRUSTED_PUBLIC_KEYS"
+        ],
+        "cli": [],
+        "bindings": {
+          "nix-conf": [
+            "extra-trusted-public-keys"
+          ]
+        },
+        "help": "Additional Ed25519 public keys (`name:base64`) appended after `trusted-public-keys`.",
+        "long_help": "Additional Ed25519 public keys (`name:base64`) appended after `trusted-public-keys`.\n\nIn a project file, keys require a `nix-config` trust grant before they are added.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "union",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": "list_by_comma",
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "offline": {
+        "default": false,
+        "default_note": null,
+        "data_type": "boolean",
+        "value_type": {
+          "kind": "base",
+          "of": "bool"
+        },
+        "env": "JDIX_OFFLINE",
+        "envs": [
+          "JDIX_OFFLINE"
+        ],
+        "cli": [
+          "--offline"
+        ],
+        "bindings": {},
+        "help": "Disable network access and fail when an input or store object is not cached locally.",
+        "long_help": null,
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "root": {
+        "optional": true,
+        "default": null,
+        "default_note": "~/.jdix",
+        "data_type": "null",
+        "value_type": {
+          "kind": "option",
+          "of": {
+            "kind": "base",
+            "of": "path"
+          }
+        },
+        "env": "JDIX_ROOT",
+        "envs": [
+          "JDIX_ROOT"
+        ],
+        "cli": [],
+        "bindings": {},
+        "help": "Root directory for jdix's private store, prefixes, and GC roots.",
+        "long_help": "Root directory for jdix's private store, prefixes, and GC roots.\n\nMust be an absolute path outside `/nix`, short enough to fit relocated store aliases within `/nix/store/<hash>-<name>`. Global/operator only.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "global",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "substituters": {
+        "default": null,
+        "default_note": null,
+        "data_type": "null",
+        "value_type": {
+          "kind": "list",
+          "of": {
+            "kind": "base",
+            "of": "string"
+          }
+        },
+        "env": "JDIX_SUBSTITUTERS",
+        "envs": [
+          "JDIX_SUBSTITUTERS"
+        ],
+        "cli": [],
+        "bindings": {
+          "nix-conf": [
+            "substituters"
+          ]
+        },
+        "help": "Binary cache URLs consulted in order (`https://` or `file://`).",
+        "long_help": "Binary cache URLs consulted in order (`https://` or `file://`).\n\nSetting this in global configuration or `JDIX_SUBSTITUTERS` replaces the default cache list; an empty list disables substitution so every derivation builds locally. In a project file, caches are additive only and require a `nix-config` trust grant.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": "list_by_comma",
+        "writes_to": null,
+        "examples": [],
+        "default_list": [
+          "https://cache.nixos.org"
+        ],
+        "extensions": []
+      },
+      "system": {
+        "optional": true,
+        "default": null,
+        "default_note": null,
+        "data_type": "string",
+        "value_type": {
+          "kind": "option",
+          "of": {
+            "kind": "base",
+            "of": "string"
+          }
+        },
+        "env": "JDIX_SYSTEM",
+        "envs": [
+          "JDIX_SYSTEM"
+        ],
+        "cli": [
+          "--system"
+        ],
+        "bindings": {},
+        "help": "Nix system triple to evaluate for (defaults to the host platform).",
+        "long_help": null,
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      },
+      "trusted-public-keys": {
+        "aliases": [
+          "trusted_public_keys"
+        ],
+        "default": null,
+        "default_note": null,
+        "data_type": "null",
+        "value_type": {
+          "kind": "list",
+          "of": {
+            "kind": "base",
+            "of": "string"
+          }
+        },
+        "env": "JDIX_TRUSTED_PUBLIC_KEYS",
+        "envs": [
+          "JDIX_TRUSTED_PUBLIC_KEYS"
+        ],
+        "cli": [],
+        "bindings": {
+          "nix-conf": [
+            "trusted-public-keys"
+          ]
+        },
+        "help": "Ed25519 public keys (`name:base64`) trusted to sign binary cache narinfos.",
+        "long_help": "Ed25519 public keys (`name:base64`) trusted to sign binary cache narinfos.\n\nSetting this in global configuration or `JDIX_TRUSTED_PUBLIC_KEYS` replaces the default key list; an empty list trusts no signatures. In a project file, keys are additive only and require a `nix-config` trust grant.",
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": "list_by_comma",
+        "writes_to": null,
+        "examples": [],
+        "default_list": [
+          "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+        ],
+        "extensions": []
+      },
+      "warn-dirty": {
+        "aliases": [
+          "warn_dirty"
+        ],
+        "default": true,
+        "default_note": null,
+        "data_type": "boolean",
+        "value_type": {
+          "kind": "base",
+          "of": "bool"
+        },
+        "env": "JDIX_WARN_DIRTY",
+        "envs": [
+          "JDIX_WARN_DIRTY"
+        ],
+        "cli": [
+          "--no-warn-dirty"
+        ],
+        "bindings": {},
+        "help": "Warn when evaluating a flake from a dirty Git working tree.",
+        "long_help": null,
+        "help_heading": null,
+        "choices": [],
+        "merge": "replace",
+        "scope": "any",
+        "deprecated": null,
+        "deprecated_warn_at": null,
+        "deprecated_remove_at": null,
+        "renamed_to": null,
+        "hide": false,
+        "since": null,
+        "parse": null,
+        "writes_to": null,
+        "examples": [],
+        "default_list": [],
+        "extensions": []
+      }
+    },
+    "sources": {
+      "nix-conf": {
+        "name": "nix.conf",
+        "doc_hint": "nix.conf `{key}`",
+        "set_hint": null
+      }
+    },
+    "files": [
+      {
+        "path": "$XDG_CONFIG_DIRS/jdix/config.toml",
+        "findup": false,
+        "scope": "system",
+        "format": "toml"
+      },
+      {
+        "path": "$XDG_CONFIG_HOME/jdix/config.toml",
+        "findup": false,
+        "scope": "global",
+        "format": "toml"
+      },
+      {
+        "path": ".config/jdix.toml",
+        "findup": true,
+        "scope": "project",
+        "format": "toml"
+      },
+      {
+        "path": ".config/jdix.local.toml",
+        "findup": true,
+        "scope": "project",
+        "format": "toml"
+      },
+      {
+        "path": "jdix.toml",
+        "findup": true,
+        "scope": "project",
+        "format": "toml"
+      },
+      {
+        "path": "jdix.local.toml",
+        "findup": true,
+        "scope": "project",
+        "format": "toml"
+      }
+    ]
+  },
+  "usage": "",
+  "complete": {},
+  "about": "Build and run flakes without Nix",
+  "unknown_flags": "error"
+}

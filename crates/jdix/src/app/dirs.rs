@@ -40,13 +40,7 @@ pub fn cache_from(configured: Option<&Path>) -> Result<PathBuf> {
 
 /// The store root. Relocated store paths must fit within the byte budget of
 /// `/nix/store/<hash>-<name>`, so the default is short: `~/.jdix`.
-/// `JDIX_ROOT` selects another absolute directory.
-pub fn root() -> Result<PathBuf> {
-    root_from(None)
-}
-
-/// Store root directory, preferring an explicit `root` setting when given,
-/// then `$JDIX_ROOT`, then `~/.jdix`.
+/// Prefers an explicit `root` setting when given, then `$JDIX_ROOT`, then `~/.jdix`.
 pub fn root_from(configured: Option<&Path>) -> Result<PathBuf> {
     let root = if let Some(root) = configured.filter(|p| !p.as_os_str().is_empty()) {
         if !root.is_absolute() || root.starts_with("/nix") {
