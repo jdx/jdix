@@ -38,7 +38,18 @@ pub fn reconcile_all(
     lock: &str,
     inputs: &BTreeMap<String, FlakeInput<'_>>,
 ) -> Result<Graph, Error> {
-    Ok(Prepared::new(root, lock, inputs)?.graph)
+    reconcile_all_with_overrides(root, lock, inputs, &[])
+}
+
+/// Like [reconcile_all], allowing `overridden_inputs` (from `--override-input`)
+/// to differ from their original declarations in `flake.nix`.
+pub fn reconcile_all_with_overrides(
+    root: &BTreeMap<String, String>,
+    lock: &str,
+    inputs: &BTreeMap<String, FlakeInput<'_>>,
+    overridden_inputs: &[String],
+) -> Result<Graph, Error> {
+    Ok(Prepared::new_with_overrides(root, lock, inputs, overridden_inputs)?.graph)
 }
 
 pub(crate) struct Prepared<'a> {
@@ -54,6 +65,15 @@ impl<'a> Prepared<'a> {
         root: &'a BTreeMap<String, String>,
         lock: &str,
         inputs: &'a BTreeMap<String, FlakeInput<'_>>,
+    ) -> Result<Self, Error> {
+        Self::new_with_overrides(root, lock, inputs, &[])
+    }
+
+    pub(crate) fn new_with_overrides(
+        root: &'a BTreeMap<String, String>,
+        lock: &str,
+        inputs: &'a BTreeMap<String, FlakeInput<'_>>,
+        overridden_inputs: &[String],
     ) -> Result<Self, Error> {
         let raw = wire::parse(lock)?;
         let graph = resolve_lock(&raw)?;
@@ -80,12 +100,19 @@ impl<'a> Prepared<'a> {
             trees,
             nar_hashes: BTreeMap::new(),
         };
-        check_declarations(&raw, &urls, prepared.graph.nodes.len(), false, &[], |id| {
-            prepared
-                .bundle
-                .load(prepared.trees[id], ROOT)
-                .map(|(_, expr)| expr)
-        })?;
+        check_declarations(
+            &raw,
+            &urls,
+            prepared.graph.nodes.len(),
+            false,
+            overridden_inputs,
+            |id| {
+                prepared
+                    .bundle
+                    .load(prepared.trees[id], ROOT)
+                    .map(|(_, expr)| expr)
+            },
+        )?;
         Ok(prepared)
     }
 }

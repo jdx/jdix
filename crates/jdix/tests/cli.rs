@@ -2426,6 +2426,60 @@ fn native_build_override_input_applies_in_memory_without_rewriting_lock() {
         fs::read_to_string(app.join("flake.lock")).unwrap(),
         lock_before
     );
+
+    // Also verify --override-input works when flake.nix declares inputs using
+    // attribute-style fields (type/owner/repo) and `follows`.
+    let attr_app = fx.base.join("attr-app-flake");
+    fs::create_dir(&attr_app).unwrap();
+    fs::write(
+        attr_app.join("flake.nix"),
+        format!(
+            r#"{{
+  inputs = {{
+    base = {{
+      type = "github";
+      owner = "example";
+      repo = "unused";
+    }};
+    dep.follows = "base";
+  }};
+  outputs = {{ self, base, dep }}: {{
+    packages.{sys}.default = derivation {{
+      name = "pkg-" + base.tag + "-" + dep.tag;
+      system = "{sys}";
+      builder = "/never";
+    }};
+  }};
+}}"#
+        ),
+    )
+    .unwrap();
+    let attr_override = fx
+        .jdix()
+        .current_dir(&attr_app)
+        .args([
+            "build",
+            "--dry-run",
+            "--json",
+            "--override-input",
+            "base",
+            &format!("git+file://{}", dep_b.display()),
+            "--override-input",
+            "dep",
+            &format!("git+file://{}", dep_b.display()),
+        ])
+        .output()
+        .unwrap();
+    assert_success(&attr_override);
+    let attr_json: serde_json::Value = serde_json::from_str(&stdout(&attr_override)).unwrap();
+    assert!(
+        attr_json[0]["drvPath"]
+            .as_str()
+            .unwrap()
+            .ends_with("-pkg-from-b-from-b.drv"),
+        "{attr_json}"
+    );
+    assert!(!attr_app.join("flake.lock").exists());
 }
 
 #[test]

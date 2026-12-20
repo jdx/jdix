@@ -319,7 +319,12 @@ impl LocalFlake {
         } else {
             format!("{}/flake.nix", self.flake_dir)
         };
-        FetchedSources::inspect_declarations(&self.lock, root.file(&path)?, cache)
+        FetchedSources::inspect_declarations(
+            &self.lock,
+            root.file(&path)?,
+            cache,
+            &self.overridden_inputs,
+        )
     }
 
     /// Evaluate one package from this snapshot and its verified inputs.

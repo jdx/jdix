@@ -16,6 +16,7 @@ impl FetchedSources {
         lock: &str,
         root: &[u8],
         cache: &dyn SourceCache,
+        overridden_inputs: &[String],
     ) -> Result<(), BuildError> {
         let graph = locked_inputs::resolve(lock).map_err(invalid)?;
         // Match the file-map parser's total text budget before retaining each file.
@@ -109,7 +110,8 @@ impl FetchedSources {
                 );
             }
         }
-        locked_inputs::reconcile_all(&root, lock, &inputs).map_err(invalid)?;
+        locked_inputs::reconcile_all_with_overrides(&root, lock, &inputs, overridden_inputs)
+            .map_err(invalid)?;
         Ok(())
     }
 }

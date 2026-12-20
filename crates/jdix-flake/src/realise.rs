@@ -866,6 +866,7 @@ impl Session {
         substituter.flush_debug(&*self.report);
         let recorded = recorded?;
         task.finish();
+        check_no_build_for_plan(self.no_build, recorded.plan().builds())?;
         check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
         announce(&*self.report, recorded.plan());
         let mut send = self.sender();
@@ -895,6 +896,15 @@ fn require_sandbox() -> Result<()> {
             "the build sandbox is unavailable: {err}"
         ))),
     }
+}
+
+fn check_no_build_for_plan(no_build: bool, builds: &[String]) -> Result<()> {
+    if no_build && let Some(drv) = builds.first() {
+        return Err(Error::msg(format!(
+            "refusing to build '{drv}' locally (--no-build) and no binary cache substituted it"
+        )));
+    }
+    Ok(())
 }
 
 fn check_sandbox_for_plan(builds: &[String], probe: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -1564,5 +1574,97 @@ mod tests {
                 .to_string()
                 .contains("sandbox unavailable")
         );
+    }
+
+    #[test]
+    fn no_build_allows_fetch_only_plans_and_refuses_non_fixed_builds() {
+        let builds = vec!["/nix/store/00000000000000000000000000000000-dep.drv".to_owned()];
+        assert!(check_no_build_for_plan(true, &[]).is_ok());
+        assert!(check_no_build_for_plan(false, &builds).is_ok());
+        let err = check_no_build_for_plan(true, &builds).unwrap_err();
+        assert!(err.to_string().contains("--no-build"), "{err}");
+        assert!(err.to_string().contains("dep.drv"), "{err}");
+    }
+
+    #[test]
+    fn cached_declaration_check_honors_lock_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dep = tmp.path().join("dep");
+        let app = tmp.path().join("app");
+        let root = tmp.path().join("root");
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir(&dep).unwrap();
+        fs::create_dir(&app).unwrap();
+        crate::fs::private_dir(&root).unwrap();
+
+        fs::write(
+            dep.join("flake.nix"),
+            r#"{ outputs = { self }: { v = 1; }; }"#,
+        )
+        .unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "user.name", "Test"],
+            &["add", "flake.nix"],
+            &["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&dep)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        fs::write(
+            app.join("flake.nix"),
+            r#"{
+  inputs.dep = {
+    type = "github";
+    owner = "example";
+    repo = "unused";
+  };
+  outputs = { self, dep }: { inherit (dep) v; };
+}"#,
+        )
+        .unwrap();
+
+        let settings = Settings {
+            root,
+            cache_dir,
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            offline: false,
+            connect_timeout: 5,
+            system: None,
+            warn_dirty: false,
+            proxy: None,
+            home: None,
+            cores: None,
+            access_tokens: Vec::new(),
+        };
+        let mut session = Session::new(
+            settings,
+            Box::new(crate::Quiet),
+            Box::new(crate::TrustNothing),
+        )
+        .unwrap();
+        session
+            .overrides
+            .push(("dep".to_owned(), format!("git+file://{}", dep.display())));
+
+        let flakeref = FlakeRef::Local {
+            path: app,
+            git: None,
+            params: Default::default(),
+        };
+        let (flake, _inputs) = session.open(&flakeref).unwrap();
+        flake
+            .snapshot
+            .check_cached_declarations(&session.cache)
+            .expect("cached declaration check should accept overridden inputs");
     }
 }
