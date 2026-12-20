@@ -18,6 +18,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const AUTO_GC_STAMP: &str = "gc.last";
+const DETACHED_PREFIX: &str = ".gc-removing-";
 
 /// Default minimum seconds between routine automatic GC checks (24 hours).
 pub const DEFAULT_AUTO_GC_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -417,16 +418,66 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
     Ok(garbage)
 }
 
+/// Invalidate `dir` by removing its marker and detaching it to a hidden sibling
+/// name under `root`. Must be called while holding the exclusive store lock and
+/// an exclusive lock on `dir`. Once detached, no concurrent reader or `link_root`
+/// can observe or reuse the prefix, so recursive deletion can proceed after
+/// releasing the store lock.
+fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::remove_file(dir.join(MARKER)) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "prefix".to_owned());
+    let detached = root.join(format!("{DETACHED_PREFIX}{name}-{}", std::process::id()));
+    match fs::rename(dir, &detached) {
+        Ok(()) => Ok(Some(detached)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Remove any detached `.gc-removing-*` directories left behind by a previously
+/// interrupted deletion, skipping any that another process currently locks.
+fn sweep_detached(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(DETACHED_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(lock) = File::open(&path) else {
+            continue;
+        };
+        if rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok() {
+            let _ = realise::remove_tree(&path);
+        }
+    }
+}
+
 /// Delete one prefix and return the bytes it held, or `None` if a root
 /// registered since [garbage] now points into it. Already gone is 0.
 pub fn delete(garbage: &Garbage) -> Result<Option<u64>> {
-    // No root is registered while this one looks again and deletes.
-    let _store = store_lock(&garbage.root, FlockOperation::LockExclusive)?;
-    if roots(&garbage.root)?.live.contains(&garbage.dir) {
-        return Ok(None);
-    }
-    let size = tree_size(&garbage.dir);
-    match realise::remove_tree(&garbage.dir) {
+    // No root is registered while this one looks again and detaches.
+    let detached = {
+        let _store = store_lock(&garbage.root, FlockOperation::LockExclusive)?;
+        if roots(&garbage.root)?.live.contains(&garbage.dir) {
+            return Ok(None);
+        }
+        detach_prefix(&garbage.root, &garbage.dir)?
+    };
+    let Some(detached) = detached else {
+        return Ok(Some(0));
+    };
+    let size = tree_size(&detached);
+    match realise::remove_tree(&detached) {
         Ok(()) => Ok(Some(size)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Some(0)),
         Err(err) => Err(err.into()),
@@ -483,7 +534,7 @@ fn available_bytes(root: &Path) -> Option<u64> {
     Some(stat.f_bavail.saturating_mul(block))
 }
 
-fn low_space_bytes_needed(
+fn low_space_goal(
     root: &Path,
     policy: &AutoGcPolicy,
     available_override: Option<u64>,
@@ -494,7 +545,7 @@ fn low_space_bytes_needed(
     available_override
         .or_else(|| available_bytes(root))
         .filter(|&avail| avail < policy.min_free)
-        .map(|avail| policy.max_free.max(policy.min_free).saturating_sub(avail))
+        .map(|_| policy.max_free.max(policy.min_free))
 }
 
 /// Opportunistically reclaim unrooted, unlocked prefixes according to `policy`.
@@ -525,7 +576,7 @@ fn auto_gc_with(
     if !policy.enabled {
         return Ok(AutoGcReport::default());
     }
-    let initial_low_space = low_space_bytes_needed(root, policy, available_override());
+    let initial_low_space = low_space_goal(root, policy, available_override());
     if initial_low_space.is_none()
         && let Some(last) = last_gc(root)
         && now.saturating_sub(last) < policy.interval_secs
@@ -533,49 +584,48 @@ fn auto_gc_with(
         return Ok(AutoGcReport::default());
     }
 
-    // Never block a user command waiting for another store writer or collector.
-    let _store = match store_lock(root, FlockOperation::NonBlockingLockExclusive) {
-        Ok(lock) => lock,
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-            return Ok(AutoGcReport::default());
-        }
-        Err(err) => return Err(err.into()),
-    };
-
-    // Re-measure free space and re-check the throttle timestamp under the
-    // exclusive lock in case a concurrent process just freed space or ran GC.
-    let low_space_target = low_space_bytes_needed(root, policy, available_override());
-    if low_space_target.is_none()
-        && let Some(last) = last_gc(root)
-        && now.saturating_sub(last) < policy.interval_secs
-    {
-        return Ok(AutoGcReport::default());
-    }
-
-    let roots = roots(root)?;
-    let mut candidates: Vec<(u64, PathBuf, File)> = Vec::new();
-    for (dir, _marker) in prefixes(root)? {
-        if roots.live.contains(&dir) {
-            continue;
-        }
-        let lock = match File::open(&dir) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+    // Snapshot candidate paths under a brief non-blocking exclusive store lock
+    // without retaining per-prefix file descriptors, then release the store
+    // lock before recursive removal.
+    let (low_space_target, mut candidates) = {
+        let _store = match store_lock(root, FlockOperation::NonBlockingLockExclusive) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(AutoGcReport::default());
+            }
             Err(err) => return Err(err.into()),
         };
-        match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::WOULDBLOCK) => {
-                // Refresh last-used time while actively held so a long-running
-                // shell or command still gets a full grace window after exit.
-                touch_prefix_at(&dir, now);
+
+        // Re-measure free space and re-check the throttle timestamp under the
+        // exclusive lock in case a concurrent process just freed space or ran GC.
+        let low_space_target = low_space_goal(root, policy, available_override());
+        if low_space_target.is_none()
+            && let Some(last) = last_gc(root)
+            && now.saturating_sub(last) < policy.interval_secs
+        {
+            return Ok(AutoGcReport::default());
+        }
+
+        let roots = roots(root)?;
+        let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
+        for (dir, _marker) in prefixes(root)? {
+            if roots.live.contains(&dir) {
                 continue;
             }
-            Err(err) => return Err(io::Error::from(err).into()),
+            candidates.push((prefix_last_used(&dir), dir));
         }
-        let last_used = prefix_last_used(&dir);
-        candidates.push((last_used, dir, lock));
-    }
+        for record in roots.stale {
+            match fs::remove_file(&record) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            }
+        }
+        record_last_gc(root, now);
+        (low_space_target, candidates)
+    };
+
+    sweep_detached(root);
+
     // Evict oldest-used prefixes first (LRU).
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -584,9 +634,13 @@ fn auto_gc_with(
         freed_bytes: 0,
         triggered_by_low_space: low_space_target.is_some(),
     };
-    for (last_used, dir, _lock) in candidates {
-        if let Some(bytes_needed) = low_space_target {
-            if report.freed_bytes >= bytes_needed {
+    for (last_used, dir) in candidates {
+        if let Some(target_free) = low_space_target {
+            if report.deleted > 0
+                && available_override()
+                    .or_else(|| available_bytes(root))
+                    .is_some_and(|avail| avail >= target_free)
+            {
                 break;
             }
         } else {
@@ -597,8 +651,48 @@ fn auto_gc_with(
                 break;
             }
         }
-        let size = tree_size(&dir);
-        match realise::remove_tree(&dir) {
+
+        // Reacquire the store lock briefly only to recheck roots, lock this
+        // single prefix, invalidate its marker, and detach it. Recursive sizing
+        // and removal run outside the store lock.
+        let detached = {
+            let _store = match store_lock(root, FlockOperation::NonBlockingLockExclusive) {
+                Ok(lock) => lock,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err.into()),
+            };
+            if roots(root)?.live.contains(&dir) {
+                continue;
+            }
+            let lock = match File::open(&dir) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    // Refresh last-used time while actively held so a long-running
+                    // shell or command still gets a full grace window after exit.
+                    touch_prefix_at(&dir, now);
+                    continue;
+                }
+                Err(err) => return Err(io::Error::from(err).into()),
+            }
+            if low_space_target.is_none()
+                && now.saturating_sub(prefix_last_used(&dir)) < policy.grace_secs
+            {
+                continue;
+            }
+            match detach_prefix(root, &dir)? {
+                Some(path) => (path, lock),
+                None => continue,
+            }
+        };
+
+        let (detached_path, _lock) = detached;
+        let size = tree_size(&detached_path);
+        match realise::remove_tree(&detached_path) {
             Ok(()) => {
                 report.deleted += 1;
                 report.freed_bytes = report.freed_bytes.saturating_add(size);
@@ -608,13 +702,6 @@ fn auto_gc_with(
         }
     }
 
-    for record in roots.stale {
-        match fs::remove_file(&record) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
-            _ => {}
-        }
-    }
-    record_last_gc(root, now);
     Ok(report)
 }
 
@@ -839,13 +926,14 @@ mod tests {
             max_free: 13_000,
             max_deletions: 1, // ignored under low-space pressure
         };
-        // Available is 9_500 (< 10_000), so bytes_needed = 13_000 - 9_500 = 3_500.
-        // Deleting `oldest` (~2 KiB + marker) is < 3_500, so `middle` is also
-        // deleted, leaving `newest` intact.
-        let report = auto_gc_at(&root, &policy, now, Some(9_500)).unwrap();
+        // Simulate filesystem free space progressing as prefixes are deleted:
+        // initial check (9_500) -> under-lock check (9_500) -> after deleting
+        // `oldest` (11_500, still < 13_000) -> after deleting `middle` (13_500,
+        // >= 13_000 -> stop before touching `newest`).
+        let mut samples = [Some(9_500), Some(9_500), Some(11_500), Some(13_500)].into_iter();
+        let report = auto_gc_with(&root, &policy, now, || samples.next().flatten()).unwrap();
         assert!(report.triggered_by_low_space);
         assert_eq!(report.deleted, 2);
-        assert!(report.freed_bytes >= 3_500);
         assert!(!oldest.exists());
         assert!(!middle.exists());
         assert!(newest.exists());

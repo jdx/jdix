@@ -23,7 +23,7 @@ pub fn before_exec() {
     }
     if start(&held).is_err() {
         super::warn(
-            "could not keep the prefixes this program uses locked; `store gc` may remove them while it runs",
+            "could not keep the prefixes this program uses locked; garbage collection may remove them while it runs",
         );
     }
 }
