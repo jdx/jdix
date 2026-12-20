@@ -12,9 +12,26 @@ fn component_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-._".contains(&b)
 }
 
+fn uri_body_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!$%&'*+,-./:=?@_~".contains(&b)
+}
+
+pub(super) fn uri_token(text: &str) -> bool {
+    let Some((scheme, rest)) = text.split_once(':') else {
+        return false;
+    };
+    let mut scheme_bytes = scheme.bytes();
+    scheme_bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && scheme_bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !rest.is_empty()
+        && rest.bytes().all(uri_body_byte)
+}
+
 // Only called on whole tokens. Quoted text and // also can contain slashes.
 pub(super) fn relative_path(text: &str) -> bool {
-    text.as_bytes().first().copied().is_some_and(component_byte) && text.contains('/')
+    text.as_bytes().first().copied().is_some_and(component_byte)
+        && text.contains('/')
+        && !uri_token(text)
 }
 
 pub(super) fn absolute_path(text: &str) -> bool {
@@ -139,13 +156,16 @@ pub(super) fn tokenize<'a>(
                 // An unquoted URI such as x:x takes precedence over a lambda.
                 if bytes.get(len) == Some(&b':')
                     && !rest[..len].contains(['_', '\''])
-                    && bytes.get(len + 1).is_some_and(|b| {
-                        b.is_ascii_alphanumeric() || b"!$%&'*+,-./:=?@_~".contains(b)
-                    })
+                    && bytes.get(len + 1).is_some_and(|&b| uri_body_byte(b))
                 {
-                    return Err(Error::Unsupported("unquoted URI"));
+                    len + 1
+                        + bytes[len + 1..]
+                            .iter()
+                            .take_while(|&&b| uri_body_byte(b))
+                            .count()
+                } else {
+                    len
                 }
-                len
             }
             _ if super::number::starts(bytes) => super::number::token_len(bytes),
             b'$' if !rest.starts_with("${") => return Err(Error::Unsupported("bare dollar")),
@@ -225,6 +245,7 @@ pub(super) fn identifier(text: &str) -> bool {
         text.as_bytes().first(),
         Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
     ) && !relative_path(text)
+        && !uri_token(text)
         && !matches!(
             text,
             "let" | "in" | "rec" | "if" | "then" | "else" | "with" | "assert" | "inherit" | "or"
