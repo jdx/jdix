@@ -113,12 +113,18 @@ def read_selections(path):
 
 
 def quote_attr(name):
-    """Quote a single attribute name as Nix and jdix-nix-eval selectors expect."""
+    """Quote a single attribute name as Nix selectors expect."""
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_'-]*", name):
         return name
-    if '"' in name:
-        raise ValueError(f"cannot quote attribute name containing '\"': {name!r}")
-    return f'"{name}"'
+    escaped = (
+        name.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+        .replace("${", "\\${")
+    )
+    return f'"{escaped}"'
 
 
 def native_fragment(fragment):
@@ -841,7 +847,8 @@ def compare_project(ctx, pid, recorded=None):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return setup_error(f"another comparison is holding ifd-state/{pid}.lock")
+            return {k: dict(v, lock_busy=True) for k, v in
+                    setup_error(f"another comparison is holding ifd-state/{pid}.lock").items()}
         try:
             if ifd:
                 dirs.reset()
@@ -958,12 +965,15 @@ def stage_compare(ctx, ids, recorded_only):
     if not recorded_only and ctx.system == "x86_64-linux":
         h.ifd_cache(ctx.data)
     for pid, rows in pool_map(ctx.jobs, lambda p: compare_project(ctx, p, recorded), ids):
+        skip_publish = any(row.get("lock_busy") for row in rows.values())
         for key, row in rows.items():
             n, x = row["native"], row["nix"]
             print(f"{key:40} {row['verdict']:13} native={n.get('seconds')}s/{n.get('rss_mib')}MiB "
                   f"nix={x.get('seconds')}s/{x.get('rss_mib')}MiB", file=sys.stderr, flush=True)
-        if rows:
+        if rows and not skip_publish:
             publish(path, rows)
+        elif skip_publish:
+            print(f"{pid:40} skipped publish (ifd-state/{pid}.lock busy)", file=sys.stderr, flush=True)
 
 
 # --- native ------------------------------------------------------------------

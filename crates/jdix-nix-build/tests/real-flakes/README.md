@@ -293,8 +293,9 @@ bin=$(bash $tool/prepare.sh "$data")
 python3 -I $tool/scoreboard.py "$data" "$bin" enumerate --jobs 8
 python3 -I $tool/scoreboard.py "$data" "$bin" compare --jobs 8
 python3 -I $tool/scoreboard.py "$data" "$bin" native --redo --jobs 8 &
+native_pid=$!
 python3 -I $tool/scoreboard.py "$data" "$bin" nix --jobs 8
-wait
+wait "$native_pid"
 python3 -I $tool/scoreboard.py "$data" "$bin" check
 python3 -I $tool/scoreboard.py "$data" "$bin" report --record \
   --revision $(git rev-parse --short HEAD) --output $tool/SCOREBOARD.md

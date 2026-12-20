@@ -24,10 +24,12 @@ class FragmentQuotingTest(unittest.TestCase):
         )
         self.assertEqual(scoreboard.quote_attr("0_10_0"), '"0_10_0"')
         self.assertEqual(scoreboard.quote_attr("café"), '"café"')
-        self.assertEqual(scoreboard.quote_attr(r"foo\bar"), '"' + r"foo\bar" + '"')
-        self.assertEqual(scoreboard.quote_attr("foo\tbar"), '"foo\tbar"')
-        with self.assertRaises(ValueError):
-            scoreboard.quote_attr('a"b')
+        self.assertEqual(scoreboard.quote_attr(r"foo\bar"), r'"foo\\bar"')
+        self.assertEqual(scoreboard.quote_attr("foo\tbar"), r'"foo\tbar"')
+        self.assertEqual(scoreboard.quote_attr("foo\nbar"), r'"foo\nbar"')
+        self.assertEqual(scoreboard.quote_attr("foo\rbar"), r'"foo\rbar"')
+        self.assertEqual(scoreboard.quote_attr('a"b'), r'"a\"b"')
+        self.assertEqual(scoreboard.quote_attr("${foo}"), r'"\${foo}"')
 
     def test_native_fragment(self):
         self.assertEqual(scoreboard.native_fragment(""), "")
@@ -261,7 +263,32 @@ class ScoreboardFixesTest(unittest.TestCase):
 
             self.assertIn(sel.key, rows)
             self.assertEqual(rows[sel.key]["verdict"], "setup-error")
+            self.assertTrue(rows[sel.key]["lock_busy"])
             self.assertIn("01.lock", rows[sel.key]["native"]["error"])
+
+    def test_stage_compare_skips_publish_for_busy_lock_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ctx = types.SimpleNamespace(
+                data=tmp_path,
+                results=tmp_path / "results",
+                system="aarch64-darwin",
+                jobs=1,
+            )
+            busy_rows = {
+                "01:package:default": {
+                    "verdict": "setup-error",
+                    "lock_busy": True,
+                    "native": {"status": "error", "error": "setup: busy"},
+                    "nix": {"status": "skipped"},
+                }
+            }
+            with (
+                mock.patch.object(scoreboard, "compare_project", return_value=busy_rows),
+                mock.patch.object(scoreboard, "publish") as mock_publish,
+            ):
+                scoreboard.stage_compare(ctx, ["01"], recorded_only=False)
+            mock_publish.assert_not_called()
 
     def test_update_regressions_locks_and_writes_atomically(self):
         with tempfile.TemporaryDirectory() as tmp:
