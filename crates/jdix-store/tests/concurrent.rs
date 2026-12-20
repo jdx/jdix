@@ -405,6 +405,109 @@ fn concurrent_resolve_rejects_invalid_narinfo_crossing_metadata_budget_with_limi
 }
 
 #[test]
+fn concurrent_resolve_reports_earlier_metadata_error_before_later_budget_exhaustion() {
+    const MAX_INFO: usize = 64 * 1024;
+    const MAX_METADATA_SIZE: usize = 16 << 20;
+    let key_name = "budget-order-1";
+    let key = SigningKey::from_bytes(&[66; 32]);
+    let pub_b64 = encode_base64(key.verifying_key().as_bytes());
+    let client = Client::new(&format!("{key_name}:{pub_b64}")).expect("valid client key");
+
+    let count = 256usize;
+    let level1_paths: Vec<String> = (1..=count)
+        .map(|i| format!("/nix/store/{}-pad-{i}", synthetic_hash(i + 1)))
+        .collect();
+    let root = format!("/nix/store/{}-root", synthetic_hash(1));
+    let bad_leaf = format!("/nix/store/{}-bad", synthetic_hash(count + 2));
+    let huge_leaf = format!("/nix/store/{}-huge", synthetic_hash(count + 3));
+
+    let pad_to_len = |mut text: String, target: usize| {
+        let prefix = "X-Pad: ";
+        assert!(text.len() + prefix.len() < target);
+        text.push_str(prefix);
+        text.extend(std::iter::repeat_n('a', target - text.len() - 1));
+        text.push('\n');
+        assert_eq!(text.len(), target);
+        text
+    };
+
+    let mut narinfos = HashMap::new();
+    let root_text = make_signed_narinfo(&key, key_name, &root, &level1_paths, 1024);
+    let root_len = root_text.len();
+    narinfos.insert(
+        format!(
+            "{}.narinfo",
+            &root["/nix/store/".len().."/nix/store/".len() + 32]
+        ),
+        root_text,
+    );
+
+    // Leave enough room for the small malformed leaf, but not for the later MAX_INFO leaf.
+    let target_per_entry = MAX_INFO - 100;
+    let mut total_before_level2 = root_len;
+    for (i, path) in level1_paths.iter().enumerate() {
+        let refs: &[String] = match i {
+            0 => std::slice::from_ref(&bad_leaf),
+            1 => std::slice::from_ref(&huge_leaf),
+            _ => &[],
+        };
+        let text = pad_to_len(
+            make_signed_narinfo(&key, key_name, path, refs, 1024),
+            target_per_entry,
+        );
+        total_before_level2 += text.len();
+        narinfos.insert(
+            format!(
+                "{}.narinfo",
+                &path["/nix/store/".len().."/nix/store/".len() + 32]
+            ),
+            text,
+        );
+    }
+
+    let bad_key = format!(
+        "{}.narinfo",
+        &bad_leaf["/nix/store/".len().."/nix/store/".len() + 32]
+    );
+    let bad_text = "not a valid narinfo\n".to_owned();
+    assert!(total_before_level2 + bad_text.len() <= MAX_METADATA_SIZE);
+    assert!(total_before_level2 + MAX_INFO > MAX_METADATA_SIZE);
+    narinfos.insert(bad_key.clone(), bad_text);
+
+    let huge_key = format!(
+        "{}.narinfo",
+        &huge_leaf["/nix/store/".len().."/nix/store/".len() + 32]
+    );
+    let huge_text = pad_to_len(
+        make_signed_narinfo(&key, key_name, &huge_leaf, &[], 1024),
+        MAX_INFO,
+    );
+    narinfos.insert(huge_key, huge_text);
+
+    let fetch = |key: &str| {
+        // Delay the earlier malformed entry so the later budget-exhausting entry finishes first.
+        if key == bad_key {
+            thread::sleep(Duration::from_millis(20));
+        }
+        narinfos
+            .get(key)
+            .map(|t| io::Cursor::new(t.clone()))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    };
+
+    let seq_err = client.resolve(&root, fetch).unwrap_err();
+    assert!(
+        matches!(&seq_err, Error::Metadata { path, .. } if path == &bad_leaf),
+        "expected sequential Metadata error for {bad_leaf}, got {seq_err:?}"
+    );
+    let con_err = client.resolve_concurrent(&root, 8, fetch).unwrap_err();
+    assert!(
+        matches!(&con_err, Error::Metadata { path, .. } if path == &bad_leaf),
+        "expected concurrent Metadata error for {bad_leaf}, got {con_err:?}"
+    );
+}
+
+#[test]
 #[ignore = "synthetic RTT benchmark"]
 fn bench_concurrent_resolve_rtt() {
     let fixture = build_synthetic_fixture(40, 42, "bench-cache-1");
