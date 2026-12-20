@@ -674,15 +674,19 @@ impl Session {
             hex::decode_to_slice(&saved.pin, &mut pin)
                 .map_err(|_| Error::msg("invalid jdix receipt"))?;
             let receipt = LocalBuildReceipt::open(&receipt_path, pin)?;
+            let mut options = jdix_nix_build::PlanOptions::new()
+                .with_inputs(inputs)
+                .with_fetches(fetches);
+            if let Some(cores) = self.settings.cores {
+                options = options.with_cores(cores);
+            }
             let package = receipt.restore_package(
                 &flake.snapshot,
                 closure,
                 name,
                 &self.client.borrow(),
                 jdix_nix_build::BuildDirs::new(&store, &builds),
-                jdix_nix_build::PlanOptions::new()
-                    .with_inputs(inputs)
-                    .with_fetches(fetches),
+                options,
             )?;
             Ok(Some(package))
         });
@@ -713,14 +717,18 @@ impl Session {
         crate::fs::private_dir(&builds)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
+        let mut options = jdix_nix_build::PlanOptions::new()
+            .with_inputs(inputs)
+            .with_fetches(fetches);
+        if let Some(cores) = self.settings.cores {
+            options = options.with_cores(cores);
+        }
         let recorded = flake.snapshot.plan_recorded(
             closure,
             name,
             &self.client.borrow(),
             jdix_nix_build::BuildDirs::new(&store, &builds),
-            jdix_nix_build::PlanOptions::new()
-                .with_inputs(inputs)
-                .with_fetches(fetches),
+            options,
             |key: &str| {
                 if key == missing {
                     return Err(io::ErrorKind::NotFound.into());
@@ -847,6 +855,7 @@ mod tests {
                 warn_dirty: false,
                 proxy: None,
                 home: None,
+                cores: None,
             },
             Box::new(crate::Quiet),
             Box::new(crate::TrustNothing),

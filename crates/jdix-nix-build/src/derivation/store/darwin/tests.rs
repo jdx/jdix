@@ -119,6 +119,7 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
             (edge(PROBE_DRV), PROBE.into()),
         ]),
         sandbox_paths: BTreeMap::from([("/bin/sh".into(), format!("{TOOL}/bin/sh"))]),
+        cores: None,
     };
     (builds, inputs)
 }

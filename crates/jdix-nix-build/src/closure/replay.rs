@@ -379,6 +379,7 @@ impl RecordedPlan {
                     git: options.shallow_git,
                     fixed_nars: &FixedOutputNars::default(),
                     public_go_proxy: options.public_go_proxy,
+                    cores: options.cores,
                 },
                 fetch,
             )?
@@ -860,6 +861,7 @@ impl LocalBuildReceipt {
             fetches: None,
             public_go_proxy: restricted.as_ref(),
             shallow_git: options.shallow_git,
+            cores: options.cores,
         };
         let recorded = RecordedPlan::prepare_with(
             root,

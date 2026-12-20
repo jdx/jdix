@@ -175,6 +175,7 @@ impl Context {
             warn_dirty: self.config.warn_dirty,
             proxy: proxy(|name| std::env::var(name).ok()),
             home: flake::home(),
+            cores: self.config.cores,
         };
         let report = self.report();
         let trust = nix_config::Trust {

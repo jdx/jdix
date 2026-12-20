@@ -99,6 +99,9 @@ pub struct Settings {
     pub proxy: Option<http::Proxy>,
     /// The directory `~/` in a flake reference names. `None` refuses `~/`.
     pub home: Option<PathBuf>,
+    /// Parallelism exposed as `NIX_BUILD_CORES` (`0` = every CPU, as in Nix).
+    /// `None` leaves builders at `1` and development shells at every CPU.
+    pub cores: Option<u32>,
 }
 
 /// Where warnings and progress go. The default discards everything.

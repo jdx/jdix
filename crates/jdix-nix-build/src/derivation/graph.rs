@@ -83,6 +83,7 @@ pub struct BuildGraph {
     pool: Pool,
     leaves: BTreeMap<Input, String>,
     sandbox_paths: BTreeMap<String, String>,
+    cores: Option<u32>,
     pinned_outputs: BTreeMap<String, String>,
     nodes: Vec<Node>,
 }
@@ -518,6 +519,7 @@ impl BuildGraph {
             pool,
             leaves: leaves.clone(),
             sandbox_paths: inputs.sandbox_paths.clone(),
+            cores: inputs.cores,
             pinned_outputs: BTreeMap::new(),
             nodes,
         })
@@ -747,6 +749,7 @@ impl BuildGraph {
                         pool: &pool,
                         sandbox_paths: &self.sandbox_paths,
                         sandboxed,
+                        cores: self.cores,
                     };
                     // Only this recipe and its own closure affect its key, never
                     // unrelated siblings or the input document's map ordering.
