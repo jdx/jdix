@@ -24,9 +24,10 @@ impl<'a> Eval<'a> {
     ) -> Result<Value> {
         let mut buffer = StringBuffer::default();
         self.stringify(value, &mut buffer, &mut Vec::new(), depth + 1, mode)?;
-        self.charge(buffer.text.len().saturating_mul(8))?;
-        self.merge_context(context, &buffer.context)?;
-        Ok(Value::String(buffer.text))
+        let (text, buf_context) = buffer.into_text()?;
+        self.charge(text.len().saturating_mul(8))?;
+        self.merge_context(context, &buf_context)?;
+        Ok(Value::String(text))
     }
 
     pub(in crate::eval) fn structured_value(
@@ -52,6 +53,7 @@ impl<'a> Eval<'a> {
                 }
                 Ok(Value::String(s.to_string()))
             }
+            Head::ByteString(..) => Err(Error::Unsupported("non-UTF-8 string")),
             Head::Path(_) => self.json_string(value, context, depth, Coercion::StringOnly),
             Head::List(items) => {
                 let mut array = Vec::new();
@@ -75,9 +77,10 @@ impl<'a> Eval<'a> {
                 let mut map = serde_json::Map::new();
                 for (key, id) in fields.iter() {
                     self.charge(key.len().saturating_mul(16))?;
+                    let key = key.try_str()?;
                     let item = self.force(*id, depth)?;
                     map.insert(
-                        key.to_string(),
+                        key.to_owned(),
                         self.structured_value(item, context, depth + 1, level + 1)?,
                     );
                 }

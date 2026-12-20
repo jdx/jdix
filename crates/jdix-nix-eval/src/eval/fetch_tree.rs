@@ -123,7 +123,7 @@ impl<'a> Eval<'a> {
             Head::Set(args) => {
                 for (key, _) in args.iter() {
                     self.charge(64 + key.len())?;
-                    if !matches!(key.as_ref(), "url" | "sha256" | "name") {
+                    if !matches!(key.as_str(), Some("url" | "sha256" | "name")) {
                         return Err(Error::Unexpected(key.to_string()));
                     }
                 }
@@ -163,8 +163,8 @@ impl<'a> Eval<'a> {
     fn fetch_github(&mut self, args: &Rc<Fields<'a>>, depth: usize) -> Result<Head<'a>> {
         for (key, _) in args.iter() {
             if !matches!(
-                key.as_ref(),
-                "type" | "owner" | "repo" | "rev" | "ref" | "narHash" | "lastModified"
+                key.as_str(),
+                Some("type" | "owner" | "repo" | "rev" | "ref" | "narHash" | "lastModified")
             ) {
                 return Err(REQUEST);
             }
@@ -242,8 +242,8 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         for (key, _) in args.iter() {
             if !matches!(
-                key.as_ref(),
-                "type" | "url" | "narHash" | "lastModified" | "rev" | "revCount" | "unpack"
+                key.as_str(),
+                Some("type" | "url" | "narHash" | "lastModified" | "rev" | "revCount" | "unpack")
             ) {
                 return Err(REQUEST);
             }
@@ -315,7 +315,7 @@ impl<'a> Eval<'a> {
         const FORGE: Error =
             Error::Unsupported("builtins.fetchTree of a GitLab or SourceHut input");
         for (key, _) in args.iter() {
-            if !matches!(key.as_ref(), "type" | "owner" | "repo" | "ref") {
+            if !matches!(key.as_str(), Some("type" | "owner" | "repo" | "ref")) {
                 return Err(FORGE);
             }
         }
@@ -398,20 +398,20 @@ impl<'a> Eval<'a> {
         let mut query = Vec::new();
         let mut shallow = true;
         for (key, _) in args.iter() {
-            match key.as_ref() {
-                "type" | "url" => {}
-                "narHash" => {
+            match key.as_str() {
+                Some("type" | "url") => {}
+                Some("narHash") => {
                     return Err(Error::Unsupported(
                         "builtins.fetchTree of a Git reference pinned only by narHash",
                     ));
                 }
-                "ref" => {
+                Some("ref") => {
                     let value = self
                         .text_field(args, "ref", depth, REQUEST)?
                         .ok_or(REQUEST)?;
                     query.push(("ref".to_owned(), value));
                 }
-                flag @ ("shallow" | "submodules" | "lfs") => {
+                Some(flag @ ("shallow" | "submodules" | "lfs")) => {
                     let id = self.lookup(args, flag)?.ok_or(REQUEST)?;
                     let Head::Bool(set) = self.force(id, depth)? else {
                         return Err(REQUEST);

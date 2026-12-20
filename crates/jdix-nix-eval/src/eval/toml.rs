@@ -15,9 +15,9 @@ const INVALID: Error = Error::Type("valid TOML document");
 
 impl<'a> Eval<'a> {
     pub(super) fn decode_toml(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let Head::String(text) = self.force(arg, depth)? else {
-            return Err(Error::Type("string argument to fromTOML"));
-        };
+        let text = self
+            .force(arg, depth)?
+            .plain_string("string argument to fromTOML")?;
         self.check_toml(&text)?;
         let table = DeTable::parse(&text).map_err(|_| INVALID)?;
         self.toml_value(DeValue::Table(table.into_inner()), 0)
@@ -125,7 +125,7 @@ impl<'a> Eval<'a> {
                 let mut fields = BTreeMap::new();
                 for (name, value) in table {
                     let key = name.into_inner();
-                    self.charge_insert(&key, fields.len())?;
+                    self.charge_insert(key.as_bytes(), fields.len())?;
                     if key.contains('\0') {
                         return Err(Error::Unsupported("NUL in TOML key"));
                     }

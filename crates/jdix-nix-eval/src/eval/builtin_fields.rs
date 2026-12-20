@@ -155,7 +155,7 @@ impl<'a> Eval<'a> {
             self.charge(192 + name.len())?;
             let id = if let Some(id) = self.lookup(&globals, name)? {
                 id
-            } else if let Some(id) = self.lookup(&globals, &format!("__{name}"))? {
+            } else if let Some(id) = self.lookup(&globals, format!("__{name}"))? {
                 id
             } else {
                 self.push(Thunk::Inherited(source, name))

@@ -202,9 +202,9 @@ impl<'a> Eval<'a> {
         };
         let mut deps = Dependencies::default();
         let text = if let Some(id) = output {
-            let Head::String(name) = self.force(id, depth)? else {
-                return Err(Error::Type("derivation output name"));
-            };
+            let name = self
+                .force(id, depth)?
+                .plain_string("derivation output name")?;
             let path = computed
                 .outputs
                 .get(name.as_ref())
@@ -244,7 +244,7 @@ impl<'a> Eval<'a> {
         let mut outputs = BTreeSet::new();
         for (key, id) in fields.iter() {
             self.charge(256 + key.len().saturating_mul(8))?;
-            let key = key.as_ref();
+            let key = key.try_str()?;
             // Nix 2.36 consumes the enabled flag and stores builder args
             // separately. Neither appears in the structured JSON.
             if key == "__ignoreNulls" || (structured && key == "__structuredAttrs") {
@@ -285,9 +285,7 @@ impl<'a> Eval<'a> {
                 ("outputs", Head::List(items)) => {
                     for &id in items.iter() {
                         self.charge(1024)?;
-                        let Head::String(name) = self.force(id, depth)? else {
-                            return Err(Error::Type("output name"));
-                        };
+                        let name = self.force(id, depth)?.plain_string("output name")?;
                         if name.as_ref() == "drvPath" || !outputs.insert(name.text) {
                             return Err(Error::Type("invalid derivation outputs"));
                         }
@@ -297,6 +295,12 @@ impl<'a> Eval<'a> {
                     "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
                     Head::String(_),
                 ) => {}
+                (
+                    "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
+                    Head::ByteString(_, None),
+                ) => {
+                    return Err(Error::Unsupported("non-UTF-8 string"));
+                }
                 ("name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo", _) => {
                     return Err(Error::Type("plain name, system and hash fields"));
                 }
@@ -457,8 +461,9 @@ impl<'a> Eval<'a> {
             Coercion::Derivation,
         )?;
         // Bound the extra serialization copies, including escaped ATerm data.
-        self.charge(buffer.text.len().saturating_mul(8))?;
-        self.merge_context(context, &buffer.context)?;
-        Ok(buffer.text)
+        let (text, buf_context) = buffer.into_text()?;
+        self.charge(text.len().saturating_mul(8))?;
+        self.merge_context(context, &buf_context)?;
+        Ok(text)
     }
 }

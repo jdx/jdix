@@ -272,6 +272,10 @@ fn references_need_context_and_never_grant_path_access() {
         "(mk { arg = d.drvPath; }).outPath",
         "(mk { src = ./absent; }).outPath",
         "(mk { __structuredAttrs = true; key = _: 1; }).drvPath",
+        "(mk { __structuredAttrs = true; key = builtins.substring 0 1 \"é\"; }).drvPath",
+        "(mk { key = builtins.substring 0 1 \"é\"; }).drvPath",
+        "(mk { args = [ (builtins.substring 0 1 \"é\") ]; }).drvPath",
+        "(mk { name = builtins.substring 0 1 \"é\"; }).drvPath",
         "(mk { outputHash = \"bad\"; }).outPath",
         "(mk { outputs = [ \"out\" \"out\" ]; }).outPath",
         "let loop = mk { x = loop; }; in loop.outPath",
@@ -569,4 +573,11 @@ fn disabled_no_chroot_is_ordinary_data_as_in_nix_2_36() {
             "{value}"
         );
     }
+    assert_eq!(
+        Nix2_36.evaluate_archive(
+            r#"builtins.warn (builtins.substring 0 1 "é") (builtins.warn (builtins.substring 0 1 "é${./lib}") 42)"#,
+            &source
+        ),
+        Ok(Value::Int(42))
+    );
 }

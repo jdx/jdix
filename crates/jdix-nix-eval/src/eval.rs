@@ -165,6 +165,9 @@ enum Head<'a> {
     Float(f64),
     String(Plain),
     ContextString(Rc<str>, Rc<Context>),
+    // Bytes produced when substring cuts inside a multibyte character.
+    // Rejoining valid UTF-8 normalizes back to String or ContextString.
+    ByteString(Rc<[u8]>, Option<Rc<Context>>),
     Path(Rc<SourcePath>),
     // Lexical paths are inert. A verified closure may remember which typed
     // archive root we ascended from, solely to return to that same root.
@@ -554,7 +557,8 @@ impl<'a> Eval<'a> {
     }
 
     // Account for copying a field and comparing keys along the insertion path.
-    fn charge_insert(&mut self, name: &str, count: usize) -> Result<()> {
+    fn charge_insert(&mut self, name: impl AsRef<[u8]>, count: usize) -> Result<()> {
+        let name = name.as_ref();
         self.charge(128 + name.len() * (2 + (count + 1).ilog2() as usize))
     }
 
@@ -740,7 +744,7 @@ impl<'a> Eval<'a> {
                 // A failed callback may be retried. Charge each conversion
                 // from the shared field name to a Nix string.
                 self.charge(128 + key.len())?;
-                let key = self.push(Thunk::Done(Head::String(key.as_ref().into())));
+                let key = self.push(Thunk::Done(key.to_head()));
                 let func = self.force(function as usize, depth + 2)?;
                 let partial = self.apply(func, key, depth + 2)?;
                 self.apply(partial, argument as usize, depth + 1)?

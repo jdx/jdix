@@ -71,6 +71,7 @@ impl<'a> Eval<'a> {
                 self.charge(text.len())?;
                 Printed::String(text.to_string())
             }
+            Head::ByteString(..) => return Err(Error::Unsupported("non-UTF-8 string")),
             path @ (Head::Path(_) | Head::LexicalPath(..)) => {
                 // Display the original path, as XML does, without a copy.
                 let mut text = super::StringBuffer::default();
@@ -121,9 +122,10 @@ impl<'a> Eval<'a> {
                 let mut attrs = BTreeMap::new();
                 for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
+                    let name = name.try_str()?;
                     let item = self.force(*id, depth)?;
                     attrs.insert(
-                        name.to_string(),
+                        name.to_owned(),
                         self.printed(item, seen, depth + 1, output)?,
                     );
                 }
@@ -205,8 +207,9 @@ impl<'a> Eval<'a> {
                 let mut attrs = BTreeMap::new();
                 for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
+                    let name = name.try_str()?;
                     let item = self.unforced_item(*id, seen, depth + 1)?;
-                    attrs.insert(name.to_string(), item);
+                    attrs.insert(name.to_owned(), item);
                 }
                 Printed::Attrs(attrs)
             }
@@ -255,6 +258,7 @@ impl<'a> Eval<'a> {
                     eval.charge(text.len())?;
                     Ok(Some(text.to_string()))
                 }
+                Head::ByteString(..) => Err(Error::Unsupported("non-UTF-8 string")),
                 _ => Err(Error::Type("derivation path string")),
             }
         };

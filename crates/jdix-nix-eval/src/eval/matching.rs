@@ -422,14 +422,15 @@ impl Pattern {
 
 impl<'a> Eval<'a> {
     pub(super) fn match_string(&mut self, pattern: Id, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let Head::String(pattern) = self.force(pattern, depth)? else {
-            return Err(Error::Type("string pattern for match"));
-        };
+        let pattern = self
+            .force(pattern, depth)?
+            .plain_string("string pattern for match")?;
         let pattern = self.regex(&pattern, false)?;
         // Nix allows context on the subject only. Captures are plain strings.
-        let Head::String(text) = self.force(arg, depth)?.without_context() else {
-            return Err(Error::Type("string argument to match"));
-        };
+        let text = self
+            .force(arg, depth)?
+            .without_context()
+            .plain_string("string argument to match")?;
         let cells = self.regex_cells(&pattern, text.len())?;
         let Some(captures) = pattern.boundaries(text.as_bytes(), cells) else {
             return Ok(Head::Null);

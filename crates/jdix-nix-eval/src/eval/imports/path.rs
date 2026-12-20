@@ -18,8 +18,8 @@ impl<'a> Eval<'a> {
         let mut filter = None;
         for (key, id) in args.iter() {
             self.charge(64 + key.len())?;
-            match key.as_ref() {
-                "name" => {
+            match key.as_str() {
+                Some("name") => {
                     let Head::String(text) = self.force(*id, depth)? else {
                         return Err(Error::Type("plain name for builtins.path"));
                     };
@@ -27,17 +27,17 @@ impl<'a> Eval<'a> {
                         name = Some(text);
                     }
                 }
-                "path" => {
+                Some("path") => {
                     let filtered = self.lookup(&args, "filter")?.is_some();
                     literal = Some(self.source_argument(*id, depth, filtered)?);
                 }
-                "filter" => filter = Some(self.source_filter(*id, depth)?),
-                "recursive" => match self.force(*id, depth)? {
+                Some("filter") => filter = Some(self.source_filter(*id, depth)?),
+                Some("recursive") => match self.force(*id, depth)? {
                     Head::Bool(true) => {}
                     Head::Bool(false) => return Err(Error::Unsupported("flat path copy")),
                     _ => return Err(Error::Type("boolean recursive flag")),
                 },
-                "sha256" => return Err(Error::Unsupported("hashed path")),
+                Some("sha256") => return Err(Error::Unsupported("hashed path")),
                 _ => return Err(Error::Unexpected(key.to_string())),
             }
         }
