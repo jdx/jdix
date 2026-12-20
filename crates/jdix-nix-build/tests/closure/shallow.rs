@@ -144,8 +144,10 @@ fn refuse_wrong_archives_conflicting_metadata_and_oversized_grants() {
         ));
     };
     oversized(512, &nar);
-    let over_nar = jdix_store::source::LargeSource::MAX_NAR / (1 << 20) + 1;
-    oversized(over_nar, &vec![0; 1 << 20]);
+    let chunk = 2 << 20;
+    let over_nar = jdix_store::source::LargeSource::MAX_NAR / chunk + 1;
+    assert!(over_nar <= 511);
+    oversized(over_nar, &vec![0; chunk]);
 }
 
 #[test]
