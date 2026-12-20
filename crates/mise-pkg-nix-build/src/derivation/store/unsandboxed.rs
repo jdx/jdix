@@ -119,7 +119,7 @@ impl StorePlan {
                     return Err(error);
                 }
             };
-            let objects = match local_inputs(registry.as_ref(), &store, &in_place) {
+            let objects = match kept_inputs(registry.as_ref(), &store, &in_place) {
                 Ok(objects) => objects,
                 Err(error) => {
                     release_inputs(inputs)?;
@@ -397,11 +397,10 @@ fn registry(system: &SystemStore) -> Result<Option<Registry>, BuildError> {
     }
 }
 
-/// The recorded local outputs among the inputs used in place, to lease.
-/// GC keeps an entry with no record anyway. A signed one, such as a cached
-/// output, is not leased here: like any signed object, it stays only while
-/// something roots it or its grace period lasts.
-fn local_inputs(
+/// The recorded objects among the inputs used in place, to lease: local
+/// outputs and signed ones, such as cached outputs. GC keeps an entry with
+/// neither a record nor a proof anyway.
+fn kept_inputs(
     registry: Option<&Registry>,
     store: &HeldStore,
     in_place: &[String],
@@ -411,7 +410,7 @@ fn local_inputs(
     };
     let mut objects = Vec::new();
     for path in in_place {
-        if let Some(object) = registry.local(path)? {
+        if let Some(object) = recorded(registry, path)? {
             objects.push(object);
         } else if store.entry(&path[STORE.len()..]).is_none() {
             return Err(gone(path));
@@ -420,8 +419,17 @@ fn local_inputs(
     Ok(objects)
 }
 
+/// The object recorded at `path`, a local output's or a signed one's.
+fn recorded(registry: &Registry, path: &str) -> io::Result<Option<Object>> {
+    match registry.local(path)? {
+        Some(object) => Ok(Some(object)),
+        None => registry.signed(path),
+    }
+}
+
 /// Lease each object, then check it is still the one at its path, as
-/// [Registry::local] asks: GC may have removed it before the lease.
+/// [Registry::local] and [Registry::signed] ask: GC may have removed it
+/// before the lease.
 fn lease_inputs<'a>(
     registry: Option<&'a Registry>,
     objects: &'a [Object],
@@ -432,7 +440,7 @@ fn lease_inputs<'a>(
     let mut leases = Vec::new();
     for object in objects {
         leases.push(registry.lease(object)?);
-        if registry.local(&object.store_path)?.as_ref() != Some(object) {
+        if recorded(registry, &object.store_path)?.as_ref() != Some(object) {
             return Err(gone(&object.store_path));
         }
     }

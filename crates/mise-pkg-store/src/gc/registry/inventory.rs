@@ -88,11 +88,52 @@ pub(super) fn has_record(registry: &Path, path: &str) -> io::Result<bool> {
     }
 }
 
+/// The signed object whose proof is recorded for `path`, as the proof
+/// records it, its signature unchecked, or None without one.
+fn recorded(directory: &Path, path: &str) -> io::Result<Option<Object>> {
+    let record = match read_record(&directory.join(key(path)?)) {
+        Ok(record) => record,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let text = record
+        .get(HEADER as usize..)
+        .ok_or_else(|| invalid("truncated inventory metadata"))?;
+    let object = Client::parse_recorded(path, text).map_err(invalid)?;
+    check_header(&record, &object)?;
+    Ok(Some(object))
+}
+
 pub(super) fn authenticated(directory: &Path, client: &Client, path: &str) -> io::Result<Object> {
     parse(&read_record(&directory.join(key(path)?))?, client, path)
 }
 
 impl Registry {
+    /// The signed object installed at `store_path`, as its retained proof
+    /// records it, to lease or pin while it is in use, like
+    /// [Self::local] for a local output. None if nothing is there or it has
+    /// no proof. The proof's signature is not checked: the object is fit
+    /// only to register a root against, which retains it and authorizes
+    /// nothing, and a root must match the identity recorded with the proof.
+    /// Use [Self::objects] with the trusted key to authenticate it.
+    ///
+    /// This takes no lock, so GC may remove the object once it returns.
+    /// Register the lease or pin on the object it returns, then call this
+    /// again and use the object only if it returns the same one, and hold
+    /// the lease through the last use.
+    pub fn signed(&self, store_path: &str) -> io::Result<Option<Object>> {
+        key(store_path)?;
+        let name = &store_path[metadata::PREFIX.len()..];
+        match self.store.join(name).symlink_metadata() {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let registry = self.store.join(super::DIRECTORY);
+        store::open_private(&registry)?;
+        recorded(&registry.join(DIRECTORY), store_path)
+    }
+
     /// Read signed metadata for every installed object, including unowned
     /// dependencies. Uses no network, prefix metadata or live-root assumptions.
     /// Requires the same trusted signing key used by [Self::install].

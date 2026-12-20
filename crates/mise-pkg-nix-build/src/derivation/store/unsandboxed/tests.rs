@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 const OUT: &str = "cccccccccccccccccccccccccccccccc-out";
 const OTHER: &str = "dddddddddddddddddddddddddddddddd-other";
+const SIGNED: &str = "ffffffffffffffffffffffffffffffff-signed";
 
 /// A system store set up for this user under a temporary root, as
 /// `mise-pkg store system setup` lays it out, and a builds directory.
@@ -624,6 +625,111 @@ fn an_input_used_in_place_survives_reclaim_while_the_build_runs() {
     assert!(fixture.store.join(INPUT).exists());
     assert_eq!(reclaim(211).unwrap().objects, 1);
     assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
+}
+
+/// A signed input installed through the registry, as a cached output is,
+/// with the client that trusts its key.
+fn signed_input(
+    fixture: &Fixture,
+    registry: &mise_pkg_store::gc::Registry,
+) -> (LocalObject, mise_pkg_store::Client) {
+    use base64::prelude::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::Digest;
+    let path = format!("{STORE}{SIGNED}");
+    // A NAR of one regular file.
+    let mut nar = Vec::new();
+    for token in [
+        "nix-archive-1",
+        "(",
+        "type",
+        "regular",
+        "contents",
+        "signed-data\n",
+        ")",
+    ] {
+        nar.extend((token.len() as u64).to_le_bytes());
+        nar.extend(token.as_bytes());
+        nar.resize(nar.len().next_multiple_of(8), 0);
+    }
+    let nix32 = |bytes: &[u8]| crate::derivation::store::nix32(&sha2::Sha256::digest(bytes).into());
+    // With its `sha256:` prefix.
+    let hash = nix32(&nar);
+    let signer = SigningKey::from_bytes(&[9; 32]);
+    let public = BASE64_STANDARD.encode(signer.verifying_key().as_bytes());
+    let client = mise_pkg_store::Client::new(&format!("test:{public}")).unwrap();
+    let signature = signer.sign(format!("1;{path};{hash};{};", nar.len()).as_bytes());
+    let info = format!(
+        "StorePath: {path}\nReferences: \nNarHash: {hash}\nNarSize: {size}\n\
+         FileSize: {size}\nFileHash: {hash}\nCompression: none\n\
+         URL: nar/{}.nar\nSig: test:{}\n",
+        &hash[7..],
+        BASE64_STANDARD.encode(signature.to_bytes()),
+        size = nar.len(),
+    );
+    let fetch = |key: &str| -> io::Result<&[u8]> {
+        Ok(if key.starts_with("nar/") {
+            &nar
+        } else {
+            info.as_bytes()
+        })
+    };
+    drop(registry.install(&client, &path, fetch).unwrap());
+    let object = LocalObject {
+        store_path: path,
+        nar_hash: hash,
+        path: fixture.root.join("unused"),
+        references: BTreeSet::new(),
+    };
+    (object, client)
+}
+
+#[test]
+fn a_signed_input_used_in_place_survives_reclaim_while_the_build_runs() {
+    let fixture = Fixture::new();
+    let registry = mise_pkg_store::gc::Registry::initialize(&fixture.store).unwrap();
+    let (input, client) = signed_input(&fixture, &registry);
+    let reclaim = |now| registry.reclaim(&client, now, 10, 10, || Ok(vec![]));
+    // Unrooted, its grace period starts.
+    assert_eq!(reclaim(1).unwrap().objects, 0);
+    // The builder waits, before it writes anything, while GC runs long
+    // past the grace period.
+    let signals = tempfile::tempdir().unwrap();
+    let mut plan = fixture.plan(
+        r#"touch "$signals/started"; while [ ! -e "$signals/go" ]; do sleep 0.05; done
+           mkdir -p "$out" && cat "$input" > "$out/ran""#,
+    );
+    plan.env.insert(
+        "input".into(),
+        fixture.store.join(SIGNED).display().to_string(),
+    );
+    plan.env
+        .insert("signals".into(), signals.path().display().to_string());
+    plan.closure.insert(input.store_path.clone(), input.clone());
+    let (built, reclaimed) = std::thread::scope(|scope| {
+        let gc = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !signals.path().join("started").exists() {
+                assert!(Instant::now() < deadline, "the builder never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let reclaimed = reclaim(100).map(|reclaimed| reclaimed.objects);
+            fs::write(signals.path().join("go"), "").unwrap();
+            reclaimed
+        });
+        let built = plan.execute_unsandboxed_in(&|| fixture.open());
+        (built, gc.join().unwrap())
+    });
+    assert_eq!(reclaimed.unwrap(), 0);
+    let built = built.unwrap();
+    assert_eq!(
+        fs::read_to_string(built.outputs["out"].object.path.join("ran")).unwrap(),
+        "signed-data\n"
+    );
+    // Once the build is done, nothing keeps it.
+    assert_eq!(reclaim(200).unwrap().objects, 0);
+    assert_eq!(reclaim(211).unwrap().objects, 1);
+    assert!(fixture.store.join(SIGNED).symlink_metadata().is_err());
 }
 
 #[test]
