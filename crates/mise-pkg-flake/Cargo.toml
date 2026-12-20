@@ -10,6 +10,7 @@ description = "Flake orchestration for mise-pkg: open, fetch, resolve, realise a
 base64 = "0.23"
 gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision"] }
 hex = "0.4"
+mise-pkg-core.workspace = true
 mise-pkg-http = { version = "=0.0.3", path = "../mise-pkg-http" }
 mise-pkg-nix-build = { version = "=0.0.3", path = "../mise-pkg-nix-build" }
 mise-pkg-nix-eval = { version = "=0.0.3", path = "../mise-pkg-nix-eval", features = ["verified-sources"] }

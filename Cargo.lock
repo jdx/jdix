@@ -2348,6 +2348,7 @@ dependencies = [
  "base64",
  "gix",
  "hex",
+ "mise-pkg-core",
  "mise-pkg-http",
  "mise-pkg-nix-build",
  "mise-pkg-nix-eval",

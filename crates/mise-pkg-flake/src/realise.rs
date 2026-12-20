@@ -8,6 +8,7 @@ use crate::http::{self, Http};
 use crate::nix_config;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
+use mise_pkg_core::progress::Task;
 use mise_pkg_nix_build::{
     AppProgram, ClosurePlan, FetchedSources, Installable, LocalBuildReceipt, LockedFetchPolicy,
     LockedFetches, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
@@ -232,6 +233,16 @@ pub fn host_system() -> String {
         other => other,
     };
     format!("{arch}-{os}")
+}
+
+/// A store path's name without its directory and hash, as in `hello-2.12`,
+/// for progress labels.
+pub fn short_name(store_path: &str) -> &str {
+    let base = store_path.rsplit('/').next().unwrap_or(store_path);
+    match base.split_once('-') {
+        Some((hash, name)) if hash.len() == 32 && !name.is_empty() => name,
+        _ => base,
+    }
 }
 
 /// The narinfo key of a store path.
@@ -508,6 +519,7 @@ impl Session {
         ) = (purpose, &saved)
             && let Some(dir) = Prefix::existing(&self.root, id)
         {
+            let task = Task::start(format!("verifying {}", short_name(&logical)));
             match receipt.verify_relocated(
                 closure,
                 name,
@@ -516,10 +528,14 @@ impl Session {
                 &dir.path(),
             ) {
                 Ok(report) => {
+                    task.finish();
                     let path = selected(&report, &logical)?;
                     return Ok(Realised { path });
                 }
-                Err(err) => self.report.debug(&format!("replaying {logical}: {err}")),
+                Err(err) => {
+                    task.fail();
+                    self.report.debug(&format!("replaying {logical}: {err}"));
+                }
             }
         }
 
@@ -529,6 +545,7 @@ impl Session {
         // A replay records this version's relocation in the receipt, which
         // the publish below keeps for a build.
         if let Some(mut saved) = saved {
+            let task = Task::start(format!("restoring {}", short_name(&logical)));
             match saved.receipt.replay(
                 closure,
                 name,
@@ -537,10 +554,14 @@ impl Session {
                 &prefix,
                 &prefix,
             ) {
-                Ok(report) => substituted = Some((report, saved.receipt, false)),
+                Ok(report) => {
+                    task.finish();
+                    substituted = Some((report, saved.receipt, false));
+                }
                 // A stale or unverifiable receipt vouches for nothing.
                 // Substitute afresh, or build, in a new prefix.
                 Err(err) => {
+                    task.fail();
                     self.report.debug(&format!("replaying {logical}: {err}"));
                     dir = Prefix::new(&self.root)?;
                     prefix = dir.path();
@@ -554,6 +575,7 @@ impl Session {
             .get(&closure.drv_path)
             .is_some_and(|drv| drv.json["outputs"][name].get("hash").is_some());
         if substituted.is_none() && !fixed {
+            let task = Task::start(format!("substituting {}", short_name(&logical)));
             substituted = ClosurePlan::substitute_recorded(
                 closure,
                 name,
@@ -564,6 +586,8 @@ impl Session {
                 |key| self.substitute(key),
             )?
             .map(|(report, receipt)| (report, receipt, true));
+            // A miss is not a failure: the build below takes over.
+            task.finish();
         }
         if let Some((report, receipt, fresh)) = substituted {
             let path = match purpose {
@@ -626,7 +650,9 @@ impl Session {
         let (store, builds) = (work.join("store"), work.join("builds"));
         let receipt_path = work.join("receipt.json");
         let relocate = |package: mise_pkg_nix_build::LocalPackage| -> Result<Report> {
+            let task = Task::start(format!("relocating {}", short_name(logical)));
             let report = package.relocate(prefix, prefix)?;
+            task.finish();
             if report
                 .relocation
                 .objects
@@ -682,6 +708,7 @@ impl Session {
         crate::fs::private_dir(&store)?;
         crate::fs::private_dir(&builds)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
+        let task = Task::start(format!("planning the build of {}", short_name(logical)));
         let recorded = flake.snapshot.plan_recorded(
             closure,
             name,
@@ -695,6 +722,7 @@ impl Session {
                 self.substitute(key)
             },
         )?;
+        task.finish();
         announce(&*self.report, recorded.plan());
         let http = self.http.clone();
         let (package, receipt) =
@@ -771,6 +799,69 @@ pub fn select_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_names_drop_the_store_and_hash() {
+        assert_eq!(
+            short_name("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello-2.12"),
+            "hello-2.12"
+        );
+        assert_eq!(short_name("plain"), "plain");
+    }
+
+    #[test]
+    fn opening_and_resolving_a_flake_is_reported() {
+        use mise_pkg_core::progress::{Outcome, Recorder, outcomes};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let flake = base.join("flake");
+        fs::create_dir(&flake).unwrap();
+        fs::write(
+            flake.join("flake.nix"),
+            format!(
+                r#"{{ outputs = {{ self }}: {{ packages.{} = {{ hello = derivation {{
+                    name = "hello"; system = "{}"; builder = "/bin/sh";
+                }}; }}; }}; }}"#,
+                host_system(),
+                host_system()
+            ),
+        )
+        .unwrap();
+        let root = base.join("root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let session = Session::new(
+            Settings {
+                root,
+                cache_dir: base.join("cache"),
+                substituters: Vec::new(),
+                trusted_public_keys: Vec::new(),
+                offline: true,
+                connect_timeout: 0,
+                system: None,
+                warn_dirty: false,
+                proxy: None,
+                home: None,
+            },
+            Box::new(crate::Quiet),
+            Box::new(crate::TrustNothing),
+        )
+        .unwrap();
+        let (resolved, events) = Recorder::record(|| {
+            let reference = crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap();
+            let (flake, inputs) = session.open(&reference).unwrap();
+            let fetches = session.fetches();
+            session.resolve(&flake, &inputs, Installable::Package("hello"), &fetches)
+        });
+        resolved.unwrap();
+        assert_eq!(
+            outcomes(&events),
+            [
+                ("fetching flake inputs".to_owned(), Outcome::Done),
+                ("evaluating hello".to_owned(), Outcome::Done),
+            ]
+        );
+    }
 
     #[test]
     fn an_oversized_receipt_is_never_published() {
