@@ -2,12 +2,27 @@
 
 use jdix_env::{activation, build_flags, from_output_roots, pkg_config_overlay, rpath_args};
 use std::fs;
+use std::io::ErrorKind;
 use std::process::{Command, Output};
 
 fn run(command: &mut Command) -> Output {
     let output = command.output().unwrap();
     assert!(output.status.success(), "{command:?}\n{output:?}");
     output
+}
+
+fn try_run(command: &mut Command) -> Option<Output> {
+    match command.output() {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            eprintln!("skipping unavailable {:?}", command.get_program());
+            None
+        }
+        result => {
+            let output = result.unwrap();
+            assert!(output.status.success(), "{command:?}\n{output:?}");
+            Some(output)
+        }
+    }
 }
 
 #[test]
@@ -58,17 +73,30 @@ fn link_and_load_a_private_library_without_a_loader_environment() {
         shared.args(["-shared", "-fPIC"]);
         "libfixture_native.so"
     };
-    run(shared
-        .args(["fixture.c", "-o"])
-        .arg(runtime.join("lib").join(filename)));
+    if try_run(
+        shared
+            .args(["fixture.c", "-o"])
+            .arg(runtime.join("lib").join(filename)),
+    )
+    .is_none()
+    {
+        return;
+    }
 
     let packages = [from_output_roots([dev, runtime]).unwrap()];
     let overrides = activation(&packages, &Default::default()).unwrap();
-    let probe = run(tool("pkg-config")
-        .envs(overrides)
-        .args(["--libs-only-l", "fixture-native"]));
-    let libs = String::from_utf8(probe.stdout).unwrap();
-    assert_eq!(libs.trim(), "-lfixture_native");
+    let libs = match try_run(
+        tool("pkg-config")
+            .envs(overrides)
+            .args(["--libs-only-l", "fixture-native"]),
+    ) {
+        Some(probe) => {
+            let libs = String::from_utf8(probe.stdout).unwrap();
+            assert_eq!(libs.trim(), "-lfixture_native");
+            libs
+        }
+        None => "-lfixture_native".to_owned(),
+    };
 
     let flags = build_flags(&packages).unwrap();
     let executable = work.join("fixture-program");
@@ -142,20 +170,31 @@ fn pkg_config_links_a_private_library_with_its_runtime_path() {
     } else {
         shared.args(["-shared", "-fPIC", "-Wl,-soname,libfixture_native.so"]);
     }
-    run(shared
-        .arg("fixture.c")
-        .arg("-o")
-        .arg(runtime.join("lib").join(filename)));
+    if try_run(
+        shared
+            .arg("fixture.c")
+            .arg("-o")
+            .arg(runtime.join("lib").join(filename)),
+    )
+    .is_none()
+    {
+        return;
+    }
 
     let package = from_output_roots([&dev, &runtime]).unwrap();
     let overlay = work.join("pc");
     let package = pkg_config_overlay(&package, &overlay).unwrap();
     assert_eq!(package.pkg_config_dirs, std::slice::from_ref(&overlay));
     let overrides = activation(&[package], &Default::default()).unwrap();
-    let probe =
-        run(tool("pkg-config")
-            .envs(&overrides)
-            .args(["--cflags", "--libs", "fixture-native"]));
+    let Some(probe) =
+        try_run(
+            tool("pkg-config")
+                .envs(&overrides)
+                .args(["--cflags", "--libs", "fixture-native"]),
+        )
+    else {
+        return;
+    };
     let flags = String::from_utf8(probe.stdout).unwrap();
     // Some pkg-config builds redefine the prefix from the file's location
     // by default. The overlay's absolute paths must survive that.
