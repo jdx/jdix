@@ -63,6 +63,9 @@ pub enum Printed {
     Repeated(usize),
     /// A value [Output::Raw] did not force, printed as `«thunk»`.
     Thunk,
+    /// A value inside a set or list that failed to evaluate in
+    /// [Output::Display] mode, printed as `«error: <message>»`.
+    Error(String),
 }
 
 /// A value that `nix eval --json` or `--raw` cannot output. The message is
@@ -122,6 +125,7 @@ impl fmt::Display for Printed {
             Self::PrimOp => f.write_str("«primop»"),
             Self::Repeated(_) => f.write_str("«repeated»"),
             Self::Thunk => f.write_str("«thunk»"),
+            Self::Error(message) => write!(f, "«error: {message}»"),
         }
     }
 }
@@ -171,6 +175,7 @@ impl Printed {
                 "printing a path as raw output would copy it to the store, which is unsupported"
                     .into(),
             )),
+            Self::Error(message) => Err(RenderError(message.clone())),
             other => Err(RenderError(format!(
                 "cannot coerce {} to a string: {other}",
                 other.type_name()
@@ -192,6 +197,7 @@ impl Printed {
             Self::Lambda { .. } => "a function",
             Self::PrimOp => "a built-in function",
             Self::Thunk => "a thunk",
+            Self::Error(_) => "an error",
         }
     }
 
@@ -260,6 +266,7 @@ impl Printed {
                 return Err(RenderError("cannot convert a function to JSON".into()));
             }
             Self::Thunk => return Err(RenderError("cannot convert a thunk to JSON".into())),
+            Self::Error(message) => return Err(RenderError(message.clone())),
             Self::Repeated(index) => {
                 return Self::target(*index, containers, open)?.json(containers, open, out);
             }
