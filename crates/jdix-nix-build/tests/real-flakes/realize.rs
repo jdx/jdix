@@ -505,7 +505,7 @@ pub fn realize(args: &[String]) -> Value {
         return value;
     };
     let package = (&closure, output.as_str());
-    let mut options = PlanOptions::new().with_fetches(&fetches);
+    let mut options = PlanOptions::new().with_inputs(&inputs).with_fetches(&fetches);
     if let Some(proxy) = &go_proxy {
         options = options.with_public_go_proxy(proxy);
     }

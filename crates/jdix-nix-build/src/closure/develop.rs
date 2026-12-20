@@ -140,9 +140,10 @@ impl LocalFlake {
         if let Some(trees) = options.shallow_git {
             trees.verify_selection(self, closure, false)?;
         }
+        let fetched = options.plan_sources(self, closure)?;
         let mut sources = self.plan_sources(closure)?;
-        for (path, nar) in options.plan_sources(closure)? {
-            sources.entry(path).or_insert(nar);
+        for (path, nar) in &fetched {
+            sources.entry(path.clone()).or_insert(nar.as_ref());
         }
         ClosurePlan::for_goal(
             closure,

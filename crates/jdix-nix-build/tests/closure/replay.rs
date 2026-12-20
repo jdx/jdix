@@ -530,6 +530,155 @@ fn mixed_downloads_replay() {
     assert!(replay().is_err());
 }
 
+#[test]
+fn recorded_dev_shell_with_whole_flake_input_tree_restores_offline() {
+    use sha2::{Digest, Sha256};
+
+    let f = super::flake_with_data_input(b"not executed");
+    let client = f.cache.client();
+    let dirs = Dirs::new();
+    let recorded = f
+        .root
+        .plan_dev_shell_recorded(
+            &f.dev_shell,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new().with_inputs(&f.inputs),
+            |key| f.cache.fetch(key),
+        )
+        .unwrap();
+    assert!(!f.cache.requested(&f.data_path));
+    assert!(recorded.plan().builds().is_empty());
+    let (shell, receipt) = recorded
+        .realize_dev_shell_trusted_with_downloads(&f.dev_shell, |_| -> io::Result<io::Empty> {
+            panic!("unexpected download")
+        })
+        .unwrap();
+    assert!(shell.inputs().any(|o| o.store_path == f.data_path));
+
+    let receipt_path = dirs.store.parent().unwrap().join("input-shell-receipt");
+    let pin = receipt.publish(&receipt_path).unwrap();
+    let receipt = LocalBuildReceipt::open(&receipt_path, pin).unwrap();
+
+    // Restore fails closed if with_inputs is omitted or comes from another lock.
+    assert!(
+        receipt
+            .restore_dev_shell(
+                &f.root,
+                &f.dev_shell,
+                &client,
+                dirs.build_dirs(),
+                PlanOptions::new(),
+            )
+            .is_err()
+    );
+    let other_lock = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}"#;
+    let wrong_inputs = jdix_nix_build::FetchedSources::fetch(
+        other_lock,
+        Sha256::digest(other_lock).into(),
+        |_| -> io::Result<io::Empty> { panic!() },
+    )
+    .unwrap();
+    assert!(matches!(
+        receipt.restore_dev_shell(
+            &f.root,
+            &f.dev_shell,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new().with_inputs(&wrong_inputs),
+        ),
+        Err(BuildError::Invalid(_))
+    ));
+
+    let restored = receipt
+        .restore_dev_shell(
+            &f.root,
+            &f.dev_shell,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new().with_inputs(&f.inputs),
+        )
+        .unwrap();
+    assert!(restored.inputs().any(|o| o.store_path == f.data_path));
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"
+)]
+fn recorded_package_with_whole_flake_input_tree_builds_and_restores_offline() {
+    let shell = super::build_shell();
+    let f = super::flake_with_data_input(&shell);
+    let client = f.cache.client();
+    let dirs = Dirs::new();
+    let recorded = f
+        .root
+        .plan_recorded(
+            &f.package,
+            "out",
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new().with_inputs(&f.inputs),
+            |key| f.cache.fetch(key),
+        )
+        .unwrap();
+    assert!(!f.cache.requested(&f.data_path));
+    let (report, receipt) = recorded
+        .execute_trusted(&dirs.prefix, &dirs.prefix)
+        .unwrap();
+    assert_eq!(report.origins[&f.data_path], Origin::LocalSource);
+    let relocated_data = report
+        .relocation
+        .objects
+        .iter()
+        .find(|o| o.source.store_path == f.data_path)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&report.relocation.objects[0].path).unwrap(),
+        format!("from-flake-input {}\n", relocated_data.path.display())
+    );
+
+    let receipt_path = dirs.store.parent().unwrap().join("input-pkg-receipt");
+    let pin = receipt.publish(&receipt_path).unwrap();
+    let receipt = LocalBuildReceipt::open(&receipt_path, pin).unwrap();
+    assert!(
+        receipt
+            .restore_package(
+                &f.root,
+                &f.package,
+                "out",
+                &client,
+                dirs.build_dirs(),
+                PlanOptions::new(),
+            )
+            .is_err()
+    );
+
+    let replay_dirs = Dirs::new();
+    let replayed = receipt
+        .replay(
+            &f.root,
+            (&f.package, "out"),
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new().with_inputs(&f.inputs),
+            (&replay_dirs.prefix, &replay_dirs.prefix),
+        )
+        .unwrap();
+    assert_eq!(replayed.origins[&f.data_path], Origin::LocalSource);
+    let replayed_data = replayed
+        .relocation
+        .objects
+        .iter()
+        .find(|o| o.source.store_path == f.data_path)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&replayed.relocation.objects[0].path).unwrap(),
+        format!("from-flake-input {}\n", replayed_data.path.display())
+    );
+}
+
 #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 #[path = "replay/app.rs"]
 mod app;

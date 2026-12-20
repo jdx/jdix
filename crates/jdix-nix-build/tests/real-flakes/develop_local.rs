@@ -149,7 +149,7 @@ pub fn develop(args: &[String]) -> Value {
         (Err(err), _) | (_, Err(err)) => return super::error_json("directories", &err),
     };
     let dirs = BuildDirs::new(&store, &builds);
-    let mut options = PlanOptions::new().with_fetches(&fetches);
+    let mut options = PlanOptions::new().with_inputs(&inputs).with_fetches(&fetches);
     if let Some(proxy) = &go_proxy {
         options = options.with_public_go_proxy(proxy);
     }
