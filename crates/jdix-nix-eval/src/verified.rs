@@ -658,6 +658,8 @@ fn run_locked(
                     let mut info = vec![("narHash", Meta::Text(root.nar_hash().to_owned()))];
                     if let Some(git) = options.git {
                         info.extend(git.source_fields());
+                    } else if let Some(time) = options.last_modified {
+                        info.extend(modified_fields(time));
                     }
                     (if label == &graph.root { root_dir } else { "" }, info)
                 }

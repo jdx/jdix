@@ -626,6 +626,118 @@ fn prefetches_a_github_revision() {
 }
 
 #[test]
+fn fetches_a_github_flake_with_self_metadata() {
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+
+    let flake_nix: &[u8] = br#"{
+        outputs = { self }: {
+            info = {
+                inherit (self) rev shortRev lastModified lastModifiedDate narHash;
+                path = self.outPath;
+            };
+        };
+    }"#;
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_A, &[("flake.nix", flake_nix)]);
+    let fetched = fetch_flake(&format!("github:o/x/{REV_A}"), |req| fake.send(req)).unwrap();
+    let hash = sri(&flat_nar(&[("flake.nix", flake_nix)]));
+    assert_eq!(fetched.nar_hash, hash);
+    assert_eq!(fetched.flake.nar_hash(), hash);
+    assert_eq!(fetched.locked["narHash"], hash);
+    assert_eq!(fetched.locked["rev"], REV_A);
+
+    let inputs = fetched
+        .flake
+        .fetch::<io::Empty>(|_| unreachable!())
+        .unwrap();
+    let mut req = AttributeRequest::new(Attribute::Fragment("info"));
+    req.output = jdix_nix_eval::Output::Json;
+    let evaluated = fetched
+        .flake
+        .evaluate_attribute(&inputs, "x86_64-linux", req, None)
+        .unwrap();
+    let info: serde_json::Value =
+        serde_json::from_str(&evaluated.value.to_json().unwrap()).unwrap();
+    assert_eq!(
+        info,
+        serde_json::json!({
+            "rev": REV_A,
+            "shortRev": &REV_A[..7],
+            "lastModified": TIME,
+            "lastModifiedDate": "20261203090535",
+            "narHash": hash,
+            "path": fetched.store_path,
+        })
+    );
+}
+
+#[test]
+fn fetches_a_tarball_flake_with_last_modified() {
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+
+    let flake_nix: &[u8] = br#"{
+        outputs = { self }: {
+            info = {
+                inherit (self) lastModified lastModifiedDate narHash;
+                path = self.outPath;
+            };
+        };
+    }"#;
+    let url = "https://example.com/pkg-1.0.tar.gz";
+    let mut fake = Fake::default();
+    fake.bodies.insert(
+        url.into(),
+        github_tarball(REV_A, &[("flake.nix", flake_nix)], TIME),
+    );
+    let fetched = fetch_flake(url, |req| fake.send(req)).unwrap();
+    let hash = sri(&flat_nar(&[("flake.nix", flake_nix)]));
+    let inputs = fetched
+        .flake
+        .fetch::<io::Empty>(|_| unreachable!())
+        .unwrap();
+    let mut req = AttributeRequest::new(Attribute::Fragment("info"));
+    req.output = jdix_nix_eval::Output::Json;
+    let evaluated = fetched
+        .flake
+        .evaluate_attribute(&inputs, "x86_64-linux", req, None)
+        .unwrap();
+    let info: serde_json::Value =
+        serde_json::from_str(&evaluated.value.to_json().unwrap()).unwrap();
+    assert_eq!(info["lastModified"], TIME);
+    assert_eq!(info["lastModifiedDate"], "20261203090535");
+    assert_eq!(info["narHash"], hash);
+    assert_eq!(info["path"], fetched.store_path);
+}
+
+#[test]
+fn fetches_a_github_flake_in_a_subdirectory() {
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+
+    let flake_nix: &[u8] = br#"{ outputs = { self }: { rev = self.shortRev; }; }"#;
+    let mut fake = Fake::default();
+    fake.github("o", "x", REV_A, &[("sub/flake.nix", flake_nix)]);
+    let fetched =
+        fetch_flake(&format!("github:o/x/{REV_A}?dir=sub"), |req| fake.send(req)).unwrap();
+    let inputs = fetched
+        .flake
+        .fetch::<io::Empty>(|_| unreachable!())
+        .unwrap();
+    let evaluated = fetched
+        .flake
+        .evaluate_attribute(
+            &inputs,
+            "x86_64-linux",
+            AttributeRequest::new(Attribute::Fragment("rev")),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        evaluated.value.to_json().unwrap(),
+        format!("\"{}\"", &REV_A[..7])
+    );
+}
+
+#[test]
 fn locks_a_git_https_input() {
     use super::super::git::tests::{Server, expected_nar, fixture};
     let fixture = fixture();

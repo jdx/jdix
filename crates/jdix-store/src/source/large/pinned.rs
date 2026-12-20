@@ -132,6 +132,27 @@ impl PinnedArchive {
         }
     }
 
+    /// Consume the archive into its verified canonical NAR bytes, without
+    /// copying when held in memory.
+    pub fn into_nar(self) -> io::Result<Vec<u8>> {
+        match self.data {
+            Data::Memory(nar) => Ok(nar),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Data::File(file) => {
+                let mut nar = Vec::with_capacity(self.nar_size);
+                file.each(0, file.size(), |bytes| {
+                    nar.extend_from_slice(bytes);
+                    Ok(())
+                })?;
+                Ok(nar)
+            }
+        }
+    }
+
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
     /// Whether the whole archive is held in memory.
     pub fn is_resident(&self) -> bool {
         matches!(self.data, Data::Memory(_))

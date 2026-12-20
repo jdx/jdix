@@ -1,7 +1,7 @@
 //! Bind the local root and its lock to one immutable, in-memory snapshot.
 use crate::{BuildError, ClosureProfile, FetchedSources, Installable, ResolvedInstallable};
 use jdix_nix_eval::verified::{FlakeClosure, LocalGitRevision, SourceOptions};
-use jdix_store::source::{LargeSource, SourceReads, SourceSnapshot, SourceTrace};
+use jdix_store::source::{LargeSource, PinnedArchive, SourceReads, SourceSnapshot, SourceTrace};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
@@ -19,6 +19,7 @@ pub struct LocalFlake {
     lock: String,
     flake_dir: String,
     git: Option<LocalGitRevision>,
+    last_modified: Option<u64>,
     profile: ClosureProfile,
     omitted_gitlinks: bool,
 }
@@ -58,6 +59,22 @@ impl LocalFlake {
         gitlinks: &BTreeSet<PathBuf>,
     ) -> Result<Self, BuildError> {
         let snapshot = SourceSnapshot::capture(root, include, gitlinks)?;
+        Self::from_snapshot(snapshot, flake_dir, !gitlinks.is_empty())
+    }
+
+    /// Build a flake snapshot from a verified [PinnedArchive], such as one
+    /// fetched from a remote repository or tarball. `flake_dir` is a canonical
+    /// slash-separated directory path within the archive, or empty.
+    pub fn from_archive(archive: PinnedArchive, flake_dir: &str) -> Result<Self, BuildError> {
+        let snapshot = SourceSnapshot::from_pinned(archive)?;
+        Self::from_snapshot(snapshot, flake_dir, false)
+    }
+
+    fn from_snapshot(
+        snapshot: SourceSnapshot,
+        flake_dir: &str,
+        omitted_gitlinks: bool,
+    ) -> Result<Self, BuildError> {
         let source = snapshot.index()?;
         let (resolved, _) = source.resolve(flake_dir)?;
         if resolved != flake_dir {
@@ -94,7 +111,8 @@ impl LocalFlake {
             lock,
             flake_dir: flake_dir.to_owned(),
             git: None,
-            omitted_gitlinks: !gitlinks.is_empty(),
+            last_modified: None,
+            omitted_gitlinks,
             profile: ClosureProfile::default(),
         })
     }
@@ -140,9 +158,18 @@ impl LocalFlake {
     fn source_options(&self) -> SourceOptions<'_> {
         SourceOptions {
             git: self.git.as_ref(),
+            last_modified: self.last_modified,
             profile: self.profile,
             ..Default::default()
         }
+    }
+
+    /// Attach a modification timestamp for a non-Git snapshot (such as a
+    /// fetched tarball). Ignored when Git metadata is also attached.
+    #[must_use]
+    pub fn with_last_modified(mut self, last_modified: u64) -> Self {
+        self.last_modified = Some(last_modified);
+        self
     }
 
     /// Attach metadata for a clean Git snapshot without submodules. Supply

@@ -19,9 +19,20 @@ pub(super) fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn open_local(ctx: &Context, text: Option<&str>) -> Result<Flake> {
+fn open_flake(ctx: &Context, text: Option<&str>) -> Result<Flake> {
     let flake = flakeref::parse_flake(text.unwrap_or("."), home().as_deref())?;
-    Ok(source::open(&ctx.report(), ctx.config.warn_dirty, &flake)?)
+    if flake.remote_url()?.is_some() {
+        let session = ctx.session_for_lock()?;
+        let mut send = session.sender();
+        Ok(source::open_with(
+            &ctx.report(),
+            ctx.config.warn_dirty,
+            &flake,
+            |request| send(request),
+        )?)
+    } else {
+        Ok(source::open(&ctx.report(), ctx.config.warn_dirty, &flake)?)
+    }
 }
 
 /// The flake's top-level `description`, if it is a string.
@@ -177,7 +188,7 @@ fn input_tree(
 }
 
 pub fn metadata(ctx: &Context, cmd: FlakeMetadata) -> Result<()> {
-    let flake = open_local(ctx, cmd.flake.as_deref())?;
+    let flake = open_flake(ctx, cmd.flake.as_deref())?;
     let description = description(&flake);
     let path = flake.snapshot.source()?.source_path()?;
     let lock = lock_file(&flake);
@@ -191,9 +202,9 @@ pub fn metadata(ctx: &Context, cmd: FlakeMetadata) -> Result<()> {
         m.insert("locked".into(), flake.locked_json());
         m.insert("locks".into(), lock);
         m.insert("original".into(), flake.original_json());
-        m.insert("originalUrl".into(), flake.url().into());
+        m.insert("originalUrl".into(), flake.original_url().into());
         m.insert("path".into(), path.into());
-        m.insert("resolved".into(), flake.original_json());
+        m.insert("resolved".into(), flake.resolved_json());
         m.insert("resolvedUrl".into(), flake.url().into());
         match &flake.git {
             Some(git) if !git.dirty => {
@@ -573,7 +584,9 @@ pub fn update(ctx: &Context, cmd: FlakeUpdate) -> Result<()> {
 pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
     let session = ctx.session_for_lock()?;
     // A local directory is a Git checkout or a plain path, as upstream reads it.
-    let reference = match flakeref::parse_flake(&cmd.flake, home().as_deref())? {
+    let parsed = flakeref::parse_flake(&cmd.flake, home().as_deref())?;
+    let indirect_original = parsed.indirect_original_json();
+    let reference = match &parsed {
         flakeref::FlakeRef::Local { path, git, params } => {
             let path = path.canonicalize().map_err(|err| {
                 Error::msg(format!("cannot open flake '{}': {err}", path.display()))
@@ -592,10 +605,16 @@ pub fn prefetch(ctx: &Context, cmd: FlakePrefetch) -> Result<()> {
                 format!("path:{}{query}", path.display())
             }
         }
+        flakeref::FlakeRef::Indirect { .. } => {
+            parsed.remote_url()?.unwrap_or_else(|| cmd.flake.clone())
+        }
         _ => cmd.flake.clone(),
     };
     let mut send = session.sender();
-    let prefetched = jdix_nix_build::prefetch_flake(&reference, |request| send(request))?;
+    let mut prefetched = jdix_nix_build::prefetch_flake(&reference, |request| send(request))?;
+    if let Some(original) = indirect_original {
+        prefetched.original = original;
+    }
     if cmd.json {
         println!("{}", prefetched.json());
     } else {
