@@ -167,6 +167,8 @@ pub(crate) struct Paths {
     /// The directory of [Self::store], which renames the store directory
     /// only, so it maps every store path, not just the closure's.
     store: Option<PathBuf>,
+    /// Normal components in the canonical directory of `store`, when known.
+    physical_store_depth: Option<usize>,
     /// The prefix and the hash parts of the closure's objects when dangling
     /// references may be rewritten, and the ones rewritten so far.
     dangling: Option<Dangling>,
@@ -216,6 +218,7 @@ impl Paths {
         Ok(Self {
             by_source: paths,
             store: None,
+            physical_store_depth: None,
             dangling: Some(Dangling {
                 prefix: root.to_vec(),
                 hashes,
@@ -284,6 +287,18 @@ impl Paths {
     /// too. Like a path absent from Nix's sandbox, it does not resolve, and
     /// restoring an output maps it back.
     pub fn store(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
+        Self::store_with_physical(prefix, None, closure)
+    }
+
+    pub fn store_at(prefix: &Path, physical: &Path, closure: &[StoreObject]) -> io::Result<Self> {
+        Self::store_with_physical(prefix, Some(physical), closure)
+    }
+
+    fn store_with_physical(
+        prefix: &Path,
+        physical: Option<&Path>,
+        closure: &[StoreObject],
+    ) -> io::Result<Self> {
         if prefix.as_os_str().len() != STORE.len() - 1 {
             return Err(invalid("expected a store directory as long as /nix/store"));
         }
@@ -300,6 +315,17 @@ impl Paths {
         if !prefix.as_os_str().is_ascii() {
             return Err(invalid("expected an ASCII store directory"));
         }
+        let physical_store_depth = physical
+            .filter(|p| {
+                p.is_absolute()
+                    && p.components()
+                        .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+            })
+            .map(|p| {
+                p.components()
+                    .filter(|c| matches!(c, Component::Normal(_)))
+                    .count()
+            });
         let by_source = sources(prefix, closure)?
             .into_keys()
             .map(|path| (path.clone(), prefix.join(&path[STORE.len()..])))
@@ -307,6 +333,7 @@ impl Paths {
         Ok(Self {
             by_source,
             store: Some(prefix.to_owned()),
+            physical_store_depth,
             dangling: None,
         })
     }
@@ -440,6 +467,24 @@ impl Paths {
     }
 
     pub fn link(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
+        // A relative link that climbs past `/nix/store` (such as systemd's
+        // `lib/environment.d/99-environment.conf -> ../../../../../etc/environment`
+        // at depth 3) would resolve inside the user's own directories under a
+        // deeper private prefix if copied verbatim. Resolve it against
+        // `/nix/store/<object>/...` and check the resulting absolute target
+        // against the external allowlist; keep the relative spelling only in
+        // store-rename mode when `extra` physical `..` traverses reach `/` from
+        // the canonical store directory too (not e.g. `/private` on macOS).
+        if let Some(resolved) = resolve_climbing(target, depth) {
+            let (external, extra) = resolved?;
+            if self
+                .physical_store_depth
+                .is_some_and(|store_depth| extra >= store_depth)
+            {
+                return Ok(target.to_path_buf());
+            }
+            return Ok(external);
+        }
         // The private cache encodes absolute dependency links with exactly
         // enough parents to reach the store. Map the original object name
         // through this closure just like an absolute Nix link.
@@ -448,17 +493,6 @@ impl Paths {
                 .to_str()
                 .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
         {
-            // More parents than reach the store: an upstream relative link
-            // that climbs out of it, such as systemd's
-            // lib/environment.d/99-environment.conf -> ../../../../../etc/environment.
-            // Under a deeper private prefix it would resolve inside the
-            // user's own directories, so it is refused, by name.
-            if path == ".." || path.starts_with("../") {
-                return Err(unsupported(format!(
-                    "symlink to {} leaves the Nix store",
-                    target.display()
-                )));
-            }
             if !path.contains('/')
                 || path.ends_with("/.")
                 || path.split('/').any(|c| matches!(c, "" | ".."))
@@ -493,6 +527,9 @@ impl Paths {
             // such as /nix//store/./<object>. Keep the suffix byte-for-byte:
             // trailing slashes and /. require a directory.
             let Ok(relative) = target.strip_prefix(STORE) else {
+                if depth > 0 && allowed_external(target) {
+                    return Ok(target.to_path_buf());
+                }
                 return Err(unsupported(format!(
                     "external symlink to {}",
                     target.display()
@@ -559,6 +596,88 @@ impl Paths {
         relocated.extend_from_slice(local.file_name().unwrap().as_bytes());
         relocated.extend_from_slice(suffix.as_bytes());
         Ok(PathBuf::from(OsStr::from_bytes(&relocated)))
+    }
+}
+
+/// Host locations outside `/nix/store` that a private object's non-root
+/// symlink may point to, always written as an absolute link without `..`.
+fn allowed_external(target: &Path) -> bool {
+    let raw = target.as_os_str().as_bytes();
+    if !target.is_absolute()
+        || target.components().any(|c| {
+            !matches!(
+                c,
+                Component::RootDir | Component::CurDir | Component::Normal(_)
+            )
+        })
+    {
+        return false;
+    }
+    if target == Path::new("/dev/null") {
+        return !raw.ends_with(b"/") && !raw.ends_with(b"/.");
+    }
+    target.starts_with("/etc") || target.starts_with("/run")
+}
+
+/// Resolve a relative symlink at `depth` (> 0) that climbs past `/nix/store`
+/// (`parents > depth`) against `/nix/store/<object>/...`, returning the
+/// allowlisted absolute target and `parents - depth`, or refusing it by name.
+fn resolve_climbing(target: &Path, depth: usize) -> Option<io::Result<(PathBuf, usize)>> {
+    let raw = target.as_os_str().as_bytes();
+    if depth == 0 || raw.starts_with(b"/") {
+        return None;
+    }
+    let mut parents = 0;
+    let mut offset = 0;
+    let mut has_tail = false;
+    for component in raw.split(|&b| b == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => parents += 1,
+            _ => {
+                has_tail = true;
+                break;
+            }
+        }
+        offset += component.len() + 1;
+    }
+    if parents <= depth {
+        return None;
+    }
+    let leave = || {
+        unsupported(format!(
+            "symlink to {} leaves the Nix store",
+            target.display()
+        ))
+    };
+    let tail = if has_tail { &raw[offset..] } else { &[][..] };
+    if tail.split(|&b| b == b'/').any(|c| c == b"..") {
+        return Some(Err(leave()));
+    }
+    let extra = parents - depth;
+    let mut resolved = if extra == 1 {
+        b"/nix".to_vec()
+    } else {
+        b"/".to_vec()
+    };
+    for part in tail.split(|&b| b == b'/') {
+        if matches!(part, b"" | b".") {
+            continue;
+        }
+        if !resolved.ends_with(b"/") {
+            resolved.push(b'/');
+        }
+        resolved.extend_from_slice(part);
+    }
+    if (tail.ends_with(b"/") || tail.ends_with(b"/.") || tail == b".") && !resolved.ends_with(b"/")
+    {
+        resolved.push(b'/');
+    }
+    let external = PathBuf::from(OsStr::from_bytes(&resolved));
+    if allowed_external(&external) {
+        Some(Ok((external, extra)))
+    } else {
+        Some(Err(leave()))
     }
 }
 

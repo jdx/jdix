@@ -108,7 +108,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 16;
+pub const TRANSFORM_VERSION: u32 = 17;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -264,6 +264,10 @@ impl Report {
 /// Inputs are limited to 256 MiB per file. Signed Mach-O images may grow
 /// to 272 MiB. Verification streams the final bytes with the same upper bound.
 /// Unrecognized binaries without store references are copied unchanged.
+/// Symlinks inside an object that target `/etc`, `/run` or `/dev/null`
+/// (either directly or by climbing out of `/nix/store/<object>/…` with
+/// leading `..` components, as systemd's `lib/environment.d/99-environment.conf`
+/// does) are kept as absolute links; other external targets are refused.
 ///
 /// [ErrorKind::Unsupported] indicates a relocation limitation. Invalid inputs,
 /// signing failures and I/O errors must stop the install.
@@ -529,7 +533,7 @@ pub fn relocate_scratch(
 pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::Result<Report> {
     let physical = store_directory(store)?;
     let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
-    let paths = paths::Paths::store(store, &closure)?;
+    let paths = paths::Paths::store_at(store, &physical, &closure)?;
     tree::check_private(&physical)?;
     let mut sources = Vec::with_capacity(objects.len());
     for (source, tree) in objects {
