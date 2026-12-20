@@ -1808,6 +1808,17 @@ fn parse_inline_shell_file(script: &str) -> Option<Vec<u8>> {
     if right.contains('>') || !is_out_var(right.trim()) {
         return None;
     }
+    // In POSIX sh, a digit-only token immediately before `>` with no
+    // intervening whitespace is an IO_NUMBER file-descriptor redirection
+    // (e.g. `1>$out` or `2>$out`), not an operand.
+    if !left.is_empty() && !left.ends_with(|c: char| c.is_ascii_whitespace()) {
+        let trailing = left
+            .rsplit_once(|c: char| c.is_ascii_whitespace())
+            .map_or(left, |(_, w)| w);
+        if trailing.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
     let left = left.trim();
     if left.is_empty() || matches!(left, ":" | "true") {
         return Some(Vec::new());
@@ -1853,6 +1864,14 @@ mod tests {
             Some(b"cli128\n".to_vec())
         );
         assert_eq!(
+            parse_inline_shell_file("echo cli128>$out"),
+            Some(b"cli128\n".to_vec())
+        );
+        assert_eq!(
+            parse_inline_shell_file("echo 1 > $out"),
+            Some(b"1\n".to_vec())
+        );
+        assert_eq!(
             parse_inline_shell_file("echo hello world > \"${out}\"\n"),
             Some(b"hello world\n".to_vec())
         );
@@ -1862,12 +1881,16 @@ mod tests {
         assert_eq!(parse_inline_shell_file("true > ${out}"), Some(Vec::new()));
         assert_eq!(parse_inline_shell_file("touch $out"), Some(Vec::new()));
 
-        // Reject shell flags, escapes, expansions, pipelines and other targets.
+        // Reject shell flags, escapes, expansions, descriptor redirections,
+        // pipelines and other targets.
         for rejected in [
             "",
             "echo -n cli128 > $out",
             "echo 'a\\nb' > $out",
             "echo $HOME > $out",
+            "echo 1>$out",
+            "echo foo 2>$out",
+            "echo foo 2> $out",
             "echo cli128 >> $out",
             "echo cli128 > $out; touch /tmp/pwn",
             "echo cli128 > $out\necho extra > $out",
