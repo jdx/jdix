@@ -4,7 +4,7 @@ use crate::{BuildError, ClosurePlan};
 use BuildError::{Invalid, Unsupported};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_relocate::{Report, StoreObject, relocate};
-use jdix_store::{CacheSource, Client};
+use jdix_store::{CacheSource, Client, DEFAULT_CONCURRENCY, SharedCacheSource};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -67,6 +67,52 @@ impl ClosurePlan {
         Ok(Some(relocate(store, destination, prefix, &objects)?))
     }
 
+    /// Like [Self::substitute], but fetches and verifies reachable narinfos
+    /// concurrently level by level with up to [DEFAULT_CONCURRENCY] in-flight
+    /// requests.
+    pub fn substitute_concurrent<R: Read>(
+        closure: &FlakeClosure,
+        name: &str,
+        client: &Client,
+        store: &Path,
+        destination: &Path,
+        prefix: &Path,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+    ) -> Result<Option<Report>, BuildError> {
+        Self::substitute_from_caches_concurrent(
+            closure,
+            name,
+            store,
+            destination,
+            prefix,
+            &[SharedCacheSource::new(client, &fetch)],
+        )
+    }
+
+    /// Like [Self::substitute_from_caches], but fetches and verifies reachable
+    /// narinfos concurrently level by level with up to [DEFAULT_CONCURRENCY]
+    /// in-flight requests.
+    pub fn substitute_from_caches_concurrent<R: Read>(
+        closure: &FlakeClosure,
+        name: &str,
+        store: &Path,
+        destination: &Path,
+        prefix: &Path,
+        caches: &[SharedCacheSource<'_, R>],
+    ) -> Result<Option<Report>, BuildError> {
+        let Some(objects) = Self::substitution_objects_concurrent(
+            closure,
+            name,
+            store,
+            &[destination, prefix],
+            caches,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(relocate(store, destination, prefix, &objects)?))
+    }
+
     pub(crate) fn substitution_objects<R: Read>(
         closure: &FlakeClosure,
         name: &str,
@@ -74,6 +120,44 @@ impl ClosurePlan {
         targets: &[&Path],
         caches: &mut [CacheSource<'_, R>],
     ) -> Result<Option<Vec<StoreObject>>, BuildError> {
+        let path = Self::prepare_substitution(closure, name, store, targets)?;
+        let Some(installed) =
+            Client::install_verbatim_from_caches_checked(&path, store, caches, |objects| {
+                crate::closure::check_imports(&closure.imported_outputs, objects)
+            })?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(into_store_objects(installed)))
+    }
+
+    pub(crate) fn substitution_objects_concurrent<R: Read>(
+        closure: &FlakeClosure,
+        name: &str,
+        store: &Path,
+        targets: &[&Path],
+        caches: &[SharedCacheSource<'_, R>],
+    ) -> Result<Option<Vec<StoreObject>>, BuildError> {
+        let path = Self::prepare_substitution(closure, name, store, targets)?;
+        let Some(installed) = Client::install_verbatim_from_caches_checked_concurrent(
+            &path,
+            store,
+            caches,
+            DEFAULT_CONCURRENCY,
+            |objects| crate::closure::check_imports(&closure.imported_outputs, objects),
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(into_store_objects(installed)))
+    }
+
+    fn prepare_substitution(
+        closure: &FlakeClosure,
+        name: &str,
+        store: &Path,
+        targets: &[&Path],
+    ) -> Result<String, BuildError> {
         let drv = closure
             .drv_path
             .strip_prefix(STORE)
@@ -96,23 +180,18 @@ impl ClosurePlan {
                 return Err(Invalid("relocation overlaps the private store".into()));
             }
         }
-
-        let Some(installed) =
-            Client::install_verbatim_from_caches_checked(&path, store, caches, |objects| {
-                crate::closure::check_imports(&closure.imported_outputs, objects)
-            })?
-        else {
-            return Ok(None);
-        };
-        let objects = installed
-            .into_iter()
-            .map(|entry| StoreObject {
-                store_path: entry.object.store_path,
-                nar_hash: entry.object.nar_hash,
-            })
-            .collect();
-        Ok(Some(objects))
+        Ok(path)
     }
+}
+
+fn into_store_objects(installed: Vec<jdix_store::Installed>) -> Vec<StoreObject> {
+    installed
+        .into_iter()
+        .map(|entry| StoreObject {
+            store_path: entry.object.store_path,
+            nar_hash: entry.object.nar_hash,
+        })
+        .collect()
 }
 
 #[cfg(test)]

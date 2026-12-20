@@ -1,5 +1,6 @@
 use crate::{
-    CacheSource, CachedObject, Client, Compression, Error, Object, require_root, resolve_caches,
+    CacheSource, CachedObject, Client, Compression, Error, Object, SharedCacheSource, require_root,
+    resolve_caches, resolve_caches_concurrent,
 };
 use crate::{
     derivation::FixedHash,
@@ -440,7 +441,35 @@ impl Client {
         let result = Self::install_with(
             roots,
             store,
-            &mut caches,
+            InstallCaches::Sequential(&mut caches),
+            (true, verified),
+            validate,
+            |_| Ok(()),
+        )?;
+        require_root(roots.first().copied().unwrap_or_default(), result).map_err(E::from)
+    }
+
+    /// Like [Self::install_verbatim_many_checked_after], but resolves and
+    /// verifies reachable narinfos concurrently level by level with up to
+    /// `max_in_flight` in-flight requests (clamped to `1..=64`).
+    ///
+    /// Output order, signature verification, closure limits, fail-closed error
+    /// handling, and deterministic postorder installation match
+    /// [Self::install_verbatim_many_checked_after].
+    pub fn install_verbatim_many_checked_after_concurrent<R: Read, E: From<Error>>(
+        &self,
+        roots: &[&str],
+        store: &Path,
+        verified: &mut VerifiedObjects,
+        max_in_flight: usize,
+        fetch: impl Fn(&str) -> io::Result<R> + Sync,
+        validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
+    ) -> Result<Vec<Installed>, E> {
+        let caches = [SharedCacheSource::new(self, &fetch)];
+        let result = Self::install_with(
+            roots,
+            store,
+            InstallCaches::Concurrent(&caches, max_in_flight),
             (true, verified),
             validate,
             |_| Ok(()),
@@ -462,7 +491,7 @@ impl Client {
             Self::install_with::<_, Error>(
                 roots,
                 store,
-                &mut caches,
+                InstallCaches::Sequential(&mut caches),
                 (verbatim, &mut VerifiedObjects::default()),
                 |_| Ok(()),
                 check,
@@ -498,7 +527,31 @@ impl Client {
         Self::install_with(
             &[root],
             store,
-            caches,
+            InstallCaches::Sequential(caches),
+            (true, &mut VerifiedObjects::default()),
+            validate,
+            |_| Ok(()),
+        )
+    }
+
+    /// Like [Self::install_verbatim_from_caches_checked], but resolves and
+    /// verifies reachable narinfos concurrently level by level with up to
+    /// `max_in_flight` in-flight requests (clamped to `1..=64`).
+    ///
+    /// Per-path cache precedence, output order, signature verification,
+    /// closure limits, fail-closed error handling, and deterministic postorder
+    /// installation match [Self::install_verbatim_from_caches_checked].
+    pub fn install_verbatim_from_caches_checked_concurrent<R: Read, E: From<Error>>(
+        root: &str,
+        store: &Path,
+        caches: &[SharedCacheSource<'_, R>],
+        max_in_flight: usize,
+        validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
+    ) -> Result<Option<Vec<Installed>>, E> {
+        Self::install_with(
+            &[root],
+            store,
+            InstallCaches::Concurrent(caches, max_in_flight),
             (true, &mut VerifiedObjects::default()),
             validate,
             |_| Ok(()),
@@ -511,7 +564,7 @@ impl Client {
     fn install_with<R: Read, E: From<Error>>(
         roots: &[&str],
         store: &Path,
-        caches: &mut [CacheSource<'_, R>],
+        mut caches: InstallCaches<'_, '_, R>,
         (verbatim, trusted): (bool, &mut VerifiedObjects),
         validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
         mut check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
@@ -539,7 +592,7 @@ impl Client {
             .into());
         }
         let task = Task::start("looking up store paths");
-        let Some(objects) = resolve_caches(roots, caches)? else {
+        let Some(objects) = caches.resolve(roots)? else {
             task.finish();
             return Ok(None);
         };
@@ -721,7 +774,7 @@ impl Client {
                             object,
                             name,
                             &links,
-                            &mut caches[record.cache_index].fetch,
+                            &mut |key| caches.fetch(record.cache_index, key),
                             &mut transfer_budget,
                             true,
                         )
@@ -749,7 +802,7 @@ impl Client {
                 object,
                 &path,
                 &links,
-                &mut caches[record.cache_index].fetch,
+                &mut |key| caches.fetch(record.cache_index, key),
                 &mut transfer_budget,
                 Some(&store_dir),
                 || check(InstallEvent::Publishing(object)),
@@ -794,6 +847,29 @@ impl Client {
             })
             .collect();
         Ok(Some(installed))
+    }
+}
+
+enum InstallCaches<'s, 'c, R> {
+    Sequential(&'s mut [CacheSource<'c, R>]),
+    Concurrent(&'s [SharedCacheSource<'c, R>], usize),
+}
+
+impl<R: Read> InstallCaches<'_, '_, R> {
+    fn resolve(&mut self, roots: &[&str]) -> Result<Option<Vec<CachedObject>>, Error> {
+        match self {
+            Self::Sequential(caches) => resolve_caches(roots, caches),
+            Self::Concurrent(caches, max_in_flight) => {
+                resolve_caches_concurrent(roots, caches, *max_in_flight)
+            }
+        }
+    }
+
+    fn fetch(&mut self, cache_index: usize, key: &str) -> io::Result<R> {
+        match self {
+            Self::Sequential(caches) => (caches[cache_index].fetch)(key),
+            Self::Concurrent(caches, _) => (caches[cache_index].fetch)(key),
+        }
     }
 }
 

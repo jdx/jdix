@@ -10,6 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 
 mod app;
+mod concurrent;
 #[cfg(target_os = "macos")]
 mod develop;
 #[cfg(target_os = "linux")]

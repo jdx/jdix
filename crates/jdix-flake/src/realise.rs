@@ -22,6 +22,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 /// The transport for locked inputs: HTTPS responses streamed as they arrive.
 pub type Send = Box<dyn FnMut(&Request<'_>) -> io::Result<http::Body> + std::marker::Send>;
@@ -154,33 +155,22 @@ impl Session {
     /// error. Offline, a network substituter has nothing, so only local
     /// caches can hit. Callers verify what comes back.
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
-        let mut last = None;
-        let mut failed = None;
-        for base in self.substituters.borrow().iter() {
-            let base = base.trim_end_matches('/');
-            let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://")
-            {
-                local_cache_file(Path::new(dir), key).map(|f| Box::new(f) as Box<dyn Read>)
-            } else if self.http.offline {
-                Err(io::ErrorKind::NotFound.into())
-            } else {
-                self.http
-                    .get(&format!("{base}/{key}"))
-                    .map(|f| Box::new(f) as Box<dyn Read>)
-            };
-            match result {
-                Ok(body) => return Ok(body),
-                Err(err) if is_missing(&err) => last = Some(err),
-                Err(err) => {
-                    self.report.debug(&format!("{base}/{key}: {err}"));
-                    failed.get_or_insert(err);
-                }
-            }
+        let mut debug = Vec::new();
+        let result = substitute_from(&self.substituters.borrow(), &self.http, key, |msg| {
+            debug.push(msg)
+        });
+        for msg in debug {
+            self.report.debug(&msg);
         }
-        let err = failed
-            .or(last)
-            .unwrap_or_else(|| io::ErrorKind::NotFound.into());
-        Err(cache_error(key, err))
+        result
+    }
+
+    fn substituter(&self) -> Substituter {
+        Substituter {
+            substituters: self.substituters.borrow().clone(),
+            http: self.http.clone(),
+            debug: Mutex::new(Vec::new()),
+        }
     }
 
     /// Say a missing attribute as upstream does, naming the flake.
@@ -589,16 +579,18 @@ impl Session {
             .is_some_and(|drv| drv.json["outputs"][name].get("hash").is_some());
         if substituted.is_none() && !fixed {
             let task = Task::start(format!("substituting {}", short_name(&logical)));
-            substituted = ClosurePlan::substitute_recorded(
+            let substituter = self.substituter();
+            let result = ClosurePlan::substitute_recorded_concurrent(
                 closure,
                 name,
                 &self.client.borrow(),
                 &runtime.store,
                 &prefix,
                 &prefix,
-                |key| self.substitute(key),
-            )?
-            .map(|(report, receipt)| (report, receipt, true));
+                |key| substituter.get(key),
+            );
+            substituter.flush_debug(&*self.report);
+            substituted = result?.map(|(report, receipt)| (report, receipt, true));
             // A miss is not a failure: the build below takes over.
             task.finish();
         }
@@ -760,6 +752,66 @@ impl Session {
         })?;
         Ok(report)
     }
+}
+
+struct Substituter {
+    substituters: Vec<String>,
+    http: Http,
+    debug: Mutex<Vec<String>>,
+}
+
+impl Substituter {
+    fn get(&self, key: &str) -> io::Result<Box<dyn Read>> {
+        substitute_from(&self.substituters, &self.http, key, |msg| {
+            self.debug
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(msg);
+        })
+    }
+
+    fn flush_debug(self, report: &dyn Reporter) {
+        for msg in self
+            .debug
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            report.debug(&msg);
+        }
+    }
+}
+
+fn substitute_from(
+    substituters: &[String],
+    http: &Http,
+    key: &str,
+    mut on_debug: impl FnMut(String),
+) -> io::Result<Box<dyn Read>> {
+    let mut last = None;
+    let mut failed = None;
+    for base in substituters {
+        let base = base.trim_end_matches('/');
+        let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://") {
+            local_cache_file(Path::new(dir), key).map(|f| Box::new(f) as Box<dyn Read>)
+        } else if http.offline {
+            Err(io::ErrorKind::NotFound.into())
+        } else {
+            http.get(&format!("{base}/{key}"))
+                .map(|f| Box::new(f) as Box<dyn Read>)
+        };
+        match result {
+            Ok(body) => return Ok(body),
+            Err(err) if is_missing(&err) => last = Some(err),
+            Err(err) => {
+                on_debug(format!("{base}/{key}: {err}"));
+                failed.get_or_insert(err);
+            }
+        }
+    }
+    let err = failed
+        .or(last)
+        .unwrap_or_else(|| io::ErrorKind::NotFound.into());
+    Err(cache_error(key, err))
 }
 
 /// Say what will be downloaded and built, as upstream does before building.
