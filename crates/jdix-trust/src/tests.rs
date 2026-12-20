@@ -854,6 +854,25 @@ fn windows_root_normalization() {
     );
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn equivalent_windows_roots_share_grants() {
+    let f = fixture();
+    assert!(f.allow(Grant::Project));
+    for spelling in [
+        r"\\?\c:\Users\u\src\app",
+        r"\\?\C:\Users\u\src\app",
+        r"c:\Users\u\src\app",
+        r"C:\Users\u\src\app",
+    ] {
+        let p = Path::new(spelling);
+        assert_eq!(project_id(p).unwrap(), project_id(&f.root).unwrap());
+        let loaded = f.store.load(p).unwrap();
+        assert!(loaded.project().is_some(), "{spelling}");
+        assert_eq!(loaded.root(), Path::new(ROOT), "{spelling}");
+    }
+}
+
 #[test]
 fn a_file_too_large_to_read_is_never_written() {
     let f = fixture();

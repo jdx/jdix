@@ -34,7 +34,7 @@ const MAX_FILE: u64 = 4 << 20;
 /// drive letter is uppercased before hashing UTF-8 bytes so `\\?\c:\app`,
 /// `\\?\C:\app`, `c:\app`, and `C:\app` map to the same id.
 pub fn project_id(root: &Path) -> Result<String> {
-    check_root(root)?;
+    let root = canonical_root(root)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -45,8 +45,25 @@ pub fn project_id(root: &Path) -> Result<String> {
         let text = root.to_str().ok_or_else(|| {
             Error::invalid(format!("project root {} is not UTF-8", root.display()))
         })?;
-        let normalized = normalize_windows_root(text);
-        Ok(sha256_hex(normalized.as_bytes()))
+        Ok(sha256_hex(text.as_bytes()))
+    }
+}
+
+fn canonical_root(root: &Path) -> Result<std::borrow::Cow<'_, Path>> {
+    check_root(root)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        Ok(std::borrow::Cow::Borrowed(root))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let text = root.to_str().ok_or_else(|| {
+            Error::invalid(format!("project root {} is not UTF-8", root.display()))
+        })?;
+        match normalize_windows_root(text) {
+            std::borrow::Cow::Borrowed(s) => Ok(std::borrow::Cow::Borrowed(Path::new(s))),
+            std::borrow::Cow::Owned(s) => Ok(std::borrow::Cow::Owned(PathBuf::from(s))),
+        }
     }
 }
 
@@ -167,8 +184,9 @@ impl TrustStore {
     /// A project's file for `trust --show`: every entry with its `granted`
     /// and `via`, unknown kinds included. `None` when there is no file.
     pub fn show(&self, root: &Path) -> Result<Option<ProjectGrants>> {
-        let name = file_name(&project_id(root)?);
-        sys::show(self, &name, root)
+        let root = canonical_root(root)?;
+        let name = file_name(&project_id(&root)?);
+        sys::show(self, &name, &root)
     }
 
     /// Validate `grant` and record it, with the current time as `granted`
@@ -179,14 +197,15 @@ impl TrustStore {
     /// attribute, and a `nix-config` grant replaces the old set. Checking a
     /// pin against the current artifact, and asking, are the caller's job.
     pub fn allow(&self, root: &Path, grant: Grant, via: &str) -> Result<bool> {
-        let name = file_name(&project_id(root)?);
+        let root = canonical_root(root)?;
+        let name = file_name(&project_id(&root)?);
         let grant = grant.validate()?;
         let Some(locked) = sys::lock(self, true)? else {
             return Err(Error::invalid("trust store could not be created"));
         };
         let path = self.projects_path().join(&name);
-        let mut project = sys::read_project(&locked, &path, &name, root)?
-            .unwrap_or_else(|| ProjectGrants::empty(root));
+        let mut project = sys::read_project(&locked, &path, &name, &root)?
+            .unwrap_or_else(|| ProjectGrants::empty(&root));
         if !project.add(grant, rfc3339_utc(SystemTime::now()), via) {
             return Ok(false);
         }
@@ -197,12 +216,13 @@ impl TrustStore {
     /// Remove the grants `revoke` matches. Returns how many were removed;
     /// the file is rewritten only when that is not zero.
     pub fn revoke(&self, root: &Path, revoke: &Revoke) -> Result<usize> {
-        let name = file_name(&project_id(root)?);
+        let root = canonical_root(root)?;
+        let name = file_name(&project_id(&root)?);
         let Some(locked) = sys::lock(self, false)? else {
             return Ok(0);
         };
         let path = self.projects_path().join(&name);
-        let Some(mut project) = sys::read_project(&locked, &path, &name, root)? else {
+        let Some(mut project) = sys::read_project(&locked, &path, &name, &root)? else {
             return Ok(0);
         };
         let removed = project.remove(revoke);
@@ -623,10 +643,17 @@ mod sys {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const BUILTIN_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 
-    /// An open, checked `v1/projects` handle while `v1/lock` is held. Dropping
-    /// it releases the lock.
+    /// Open, checked store directory handles while `v1/lock` is held.
+    /// Keeping `_top`, `_v1`, and `_projects` open without `FILE_SHARE_DELETE`
+    /// prevents them from being renamed or replaced with a junction while
+    /// operations run underneath them. Dropping releases the handles and lock.
     pub(super) struct Locked {
+        _top: File,
+        _v1: File,
         _projects: File,
         _lock: File,
     }
@@ -654,13 +681,13 @@ mod sys {
     /// With `create`, missing directories are created; without it, a missing
     /// directory is `None`.
     pub(super) fn lock(store: &TrustStore, create: bool) -> Result<Option<Locked>> {
-        let _top = match open_dir(&store.dir)? {
+        let top = match open_dir(&store.dir)? {
             Some(top) => top,
             None if create => create_top(&store.dir)?,
             None => return Ok(None),
         };
         let v1_path = store.v1_path();
-        let Some(_v1) = subdir(&v1_path, create)? else {
+        let Some(v1) = subdir(&v1_path, create)? else {
             return Ok(None);
         };
         let lock_path = v1_path.join("lock");
@@ -671,6 +698,8 @@ mod sys {
             return Ok(None);
         };
         Ok(Some(Locked {
+            _top: top,
+            _v1: v1,
             _projects: projects,
             _lock: lock,
         }))
@@ -766,13 +795,22 @@ mod sys {
             .map_err(|e| Error::io(path, e))?
             .ok_or_else(|| Error::insecure(path, "has no owner SID"))?;
         let current = current_process_sid().map_err(|e| Error::io(path, e))?;
-        if owner != &*current {
-            return Err(Error::insecure(
-                path,
-                format!("owned by {owner}, not the current user ({current})"),
-            ));
+        if owner == &*current {
+            return Ok(());
         }
-        Ok(())
+        // Elevated administrator processes on Windows create files owned by
+        // BUILTIN\Administrators (S-1-5-32-544) by default.
+        let admins: windows_permissions::LocalBox<windows_permissions::Sid> =
+            BUILTIN_ADMINISTRATORS_SID
+                .parse()
+                .map_err(|e| Error::io(path, e))?;
+        if owner == &*admins {
+            return Ok(());
+        }
+        Err(Error::insecure(
+            path,
+            format!("owned by {owner}, not the current user ({current})"),
+        ))
     }
 
     fn open_lock(path: &Path) -> Result<File> {
@@ -804,6 +842,7 @@ mod sys {
     fn open_dir(path: &Path) -> Result<Option<File>> {
         match OpenOptions::new()
             .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
         {

@@ -1118,7 +1118,8 @@ on top of the `project` grant.
   applies. Anyone who can write a grant can run code as the user, so a store
   that might have been written by another user fails closed. Windows checks
   only ownership (security descriptor owner SID matching the current user's
-  token SID) and refuses reparse points where Unix refuses symlinks.
+  token SID, or `BUILTIN\Administrators` for elevated writes) and refuses
+  reparse points where Unix refuses symlinks.
 
 ### File format
 
