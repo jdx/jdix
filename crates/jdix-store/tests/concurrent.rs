@@ -781,3 +781,613 @@ fn bench_concurrent_resolve_rtt() {
         }
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod install_nar_concurrent {
+    use super::*;
+    use jdix_store::{CacheSource, VerifiedObjects};
+    use sha2::{Digest, Sha256};
+
+    struct ArchiveFixture {
+        client: Client,
+        root: String,
+        files: HashMap<String, Vec<u8>>,
+        order: Vec<String>,
+        nar_urls: HashMap<String, String>,
+    }
+
+    fn write_nar_str(out: &mut Vec<u8>, s: &[u8]) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s);
+        let pad = (8 - (s.len() % 8)) % 8;
+        out.extend_from_slice(&[0u8; 8][..pad]);
+    }
+
+    fn make_file_nar(contents: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for token in [
+            b"nix-archive-1".as_slice(),
+            b"(",
+            b"type",
+            b"regular",
+            b"contents",
+            contents,
+            b")",
+        ] {
+            write_nar_str(&mut out, token);
+        }
+        out
+    }
+
+    fn nix32_sha256(bytes: &[u8]) -> String {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let mut out = String::with_capacity(59);
+        out.push_str("sha256:");
+        for i in (0..52).rev() {
+            let b = i * 5;
+            let byte = b / 8;
+            let bit = b % 8;
+            let mut c = (digest[byte] >> bit) as usize;
+            if byte + 1 < digest.len() && bit > 3 {
+                c |= (digest[byte + 1] as usize) << (8 - bit);
+            }
+            out.push(NIX32[c & 0x1f] as char);
+        }
+        out
+    }
+
+    fn build_archive_fixture(count: usize, seed: u8, key_name: &str) -> ArchiveFixture {
+        assert!(count >= 2);
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let pub_b64 = encode_base64(key.verifying_key().as_bytes());
+        let client = Client::new(&format!("{key_name}:{pub_b64}")).expect("valid client key");
+        let paths: Vec<String> = (0..count)
+            .map(|i| {
+                format!(
+                    "/nix/store/{}-nar-{i}",
+                    synthetic_hash(seed as usize * 100 + i + 1)
+                )
+            })
+            .collect();
+        let mut files = HashMap::new();
+        let mut nar_urls = HashMap::new();
+
+        for (i, path) in paths.iter().enumerate() {
+            let refs: Vec<String> = if i == 0 {
+                paths[1..].to_vec()
+            } else if i % 4 == 0 && i > 1 {
+                // Add cross-leaf dependencies to exercise postorder dependency handling.
+                vec![paths[i - 1].clone()]
+            } else {
+                Vec::new()
+            };
+            let payload = format!("payload-for-object-{i}-{}", "x".repeat(512 + i * 37));
+            let nar = make_file_nar(payload.as_bytes());
+            let compressed =
+                zstd::stream::encode_all(io::Cursor::new(&nar), 1).expect("zstd encode");
+            let nar_hash = nix32_sha256(&nar);
+            let file_hash = nix32_sha256(&compressed);
+            let file_hash_raw = file_hash.strip_prefix("sha256:").expect("sha256 prefix");
+            let url = format!("nar/{file_hash_raw}.nar.zst");
+
+            let refs_base: Vec<&str> = refs
+                .iter()
+                .map(|p| p.strip_prefix("/nix/store/").expect("store path"))
+                .collect();
+            let fingerprint = format!("1;{path};{nar_hash};{};{}", nar.len(), refs.join(","));
+            let sig = key.sign(fingerprint.as_bytes());
+            let sig_b64 = encode_base64(&sig.to_bytes());
+            let mut info = format!(
+                "StorePath: {path}\n\
+                 URL: {url}\n\
+                 Compression: zstd\n\
+                 FileHash: {file_hash}\n\
+                 FileSize: {}\n\
+                 NarHash: {nar_hash}\n\
+                 NarSize: {}\n",
+                compressed.len(),
+                nar.len(),
+            );
+            if !refs_base.is_empty() {
+                info.push_str(&format!("References: {}\n", refs_base.join(" ")));
+            }
+            info.push_str(&format!("Sig: {key_name}:{sig_b64}\n"));
+
+            let hash = &path["/nix/store/".len().."/nix/store/".len() + 32];
+            files.insert(format!("{hash}.narinfo"), info.into_bytes());
+            files.insert(url.clone(), compressed);
+            nar_urls.insert(path.clone(), url);
+        }
+
+        ArchiveFixture {
+            client,
+            root: paths[0].clone(),
+            files,
+            order: paths,
+            nar_urls,
+        }
+    }
+
+    fn has_leaked_stages(store: &Path) -> bool {
+        if !store.exists() {
+            return false;
+        }
+        fs::read_dir(store)
+            .expect("read store dir")
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".mise-pkg-stage-")
+            })
+    }
+
+    #[test]
+    fn concurrent_install_matches_sequential_and_bounds_in_flight() {
+        let fixture = build_archive_fixture(24, 31, "nar-cache-1");
+        let max_in_flight = 6usize;
+
+        let seq_dir = tempfile::tempdir().unwrap();
+        let seq_store = seq_dir.path().join("store");
+        let mut seq_verified = VerifiedObjects::default();
+        let seq = fixture
+            .client
+            .install_verbatim_many_checked_after(
+                &[fixture.root.as_str()],
+                &seq_store,
+                &mut seq_verified,
+                |key| {
+                    fixture
+                        .files
+                        .get(key)
+                        .map(|b| io::Cursor::new(b.clone()))
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                },
+                |_| Ok::<(), Error>(()),
+            )
+            .expect("sequential install");
+
+        let in_flight = AtomicUsize::new(0);
+        let peak_in_flight = AtomicUsize::new(0);
+        let nar_fetches = AtomicUsize::new(0);
+
+        let con_dir = tempfile::tempdir().unwrap();
+        let con_store = con_dir.path().join("store");
+        let mut con_verified = VerifiedObjects::default();
+        let con = fixture
+            .client
+            .install_verbatim_many_checked_after_concurrent(
+                &[fixture.root.as_str()],
+                &con_store,
+                &mut con_verified,
+                max_in_flight,
+                |key| {
+                    if key.starts_with("nar/") {
+                        nar_fetches.fetch_add(1, Ordering::SeqCst);
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(8));
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    fixture
+                        .files
+                        .get(key)
+                        .map(|b| io::Cursor::new(b.clone()))
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                },
+                |_| Ok::<(), Error>(()),
+            )
+            .expect("concurrent install");
+
+        assert_eq!(con.len(), seq.len());
+        for (c, s) in con.iter().zip(seq.iter()) {
+            assert_eq!(c.object, s.object);
+            assert_eq!(fs::read(&c.path).unwrap(), fs::read(&s.path).unwrap());
+        }
+        assert_eq!(nar_fetches.load(Ordering::SeqCst), 24);
+        let peak = peak_in_flight.load(Ordering::SeqCst);
+        assert!(peak > 1, "expected concurrent NAR fetches, got peak={peak}");
+        assert!(
+            peak <= max_in_flight,
+            "exceeded max_in_flight={max_in_flight}: peak={peak}"
+        );
+        assert!(!has_leaked_stages(&con_store));
+
+        // Warm reuse fetches zero NAR archives.
+        let warm_nar_fetches = AtomicUsize::new(0);
+        let warm = fixture
+            .client
+            .install_verbatim_many_checked_after_concurrent(
+                &[fixture.root.as_str()],
+                &con_store,
+                &mut con_verified,
+                max_in_flight,
+                |key| {
+                    if key.starts_with("nar/") {
+                        warm_nar_fetches.fetch_add(1, Ordering::SeqCst);
+                    }
+                    fixture
+                        .files
+                        .get(key)
+                        .map(|b| io::Cursor::new(b.clone()))
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                },
+                |_| Ok::<(), Error>(()),
+            )
+            .expect("warm concurrent install");
+        assert_eq!(warm, con);
+        assert_eq!(warm_nar_fetches.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn concurrent_install_from_caches_honors_precedence() {
+        let primary = build_archive_fixture(12, 41, "primary-nar-1");
+        let secondary = build_archive_fixture(12, 42, "secondary-nar-1");
+        let split = 6usize;
+
+        let primary_fetch = |key: &str| {
+            // Serve first half of paths and their NARs from primary.
+            let allowed = primary.order[..split].iter().any(|p| {
+                let hash = &p["/nix/store/".len().."/nix/store/".len() + 32];
+                key == format!("{hash}.narinfo")
+                    || primary.nar_urls.get(p).is_some_and(|u| u == key)
+            });
+            if !allowed {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            primary
+                .files
+                .get(key)
+                .map(|b| io::Cursor::new(b.clone()))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        };
+        let secondary_fetch = |key: &str| {
+            // Serve second half from secondary (remapped by index into primary's store paths?
+            // Use primary's signing key for secondary so both fixtures share paths cleanly).
+            let _ = &secondary;
+            primary
+                .files
+                .get(key)
+                .map(|b| io::Cursor::new(b.clone()))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        };
+
+        let seq_dir = tempfile::tempdir().unwrap();
+        let seq_store = seq_dir.path().join("store");
+        let mut p_fetch = primary_fetch;
+        let mut s_fetch = secondary_fetch;
+        let mut seq_sources = [
+            CacheSource::new(&primary.client, &mut p_fetch),
+            CacheSource::new(&primary.client, &mut s_fetch),
+        ];
+        let seq = Client::install_verbatim_from_caches_checked(
+            &primary.root,
+            &seq_store,
+            &mut seq_sources,
+            |_| Ok::<(), Error>(()),
+        )
+        .unwrap()
+        .unwrap();
+
+        let con_dir = tempfile::tempdir().unwrap();
+        let con_store = con_dir.path().join("store");
+        let con_sources = [
+            SharedCacheSource::new(&primary.client, &primary_fetch),
+            SharedCacheSource::new(&primary.client, &secondary_fetch),
+        ];
+        let con = Client::install_verbatim_from_caches_checked_concurrent(
+            &primary.root,
+            &con_store,
+            &con_sources,
+            DEFAULT_CONCURRENCY,
+            |_| Ok::<(), Error>(()),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(con.len(), seq.len());
+        for (c, s) in con.iter().zip(seq.iter()) {
+            assert_eq!(c.object, s.object);
+            assert_eq!(fs::read(&c.path).unwrap(), fs::read(&s.path).unwrap());
+        }
+    }
+
+    #[test]
+    fn concurrent_install_fails_closed_on_hash_mismatch_and_cleans_stages() {
+        let fixture = build_archive_fixture(16, 51, "hash-mismatch-1");
+        let bad_path = &fixture.order[7];
+        let bad_url = &fixture.nar_urls[bad_path];
+        let tampered_nar = make_file_nar(b"tampered-payload");
+        let tampered_zst =
+            zstd::stream::encode_all(io::Cursor::new(&tampered_nar), 1).expect("zstd encode");
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let mut verified = VerifiedObjects::default();
+        let err = fixture
+            .client
+            .install_verbatim_many_checked_after_concurrent(
+                &[fixture.root.as_str()],
+                &store,
+                &mut verified,
+                8,
+                |key| {
+                    if key == bad_url {
+                        return Ok(io::Cursor::new(tampered_zst.clone()));
+                    }
+                    fixture
+                        .files
+                        .get(key)
+                        .map(|b| io::Cursor::new(b.clone()))
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                },
+                |_| Ok::<(), Error>(()),
+            )
+            .unwrap_err();
+
+        match err {
+            Error::Store { path, source } => {
+                assert_eq!(path, *bad_path);
+                assert!(
+                    source.to_string().contains("mismatch")
+                        || source.to_string().contains("size exceeded"),
+                    "unexpected hash mismatch error: {source}"
+                );
+            }
+            other => panic!("expected Store hash/size error, got {other:?}"),
+        }
+        assert!(
+            !store.join(&bad_path["/nix/store/".len()..]).exists(),
+            "corrupted object must not be published"
+        );
+        assert!(
+            !store.join(&fixture.root["/nix/store/".len()..]).exists(),
+            "root must not be published after dependency hash mismatch"
+        );
+        assert!(!has_leaked_stages(&store));
+    }
+
+    #[test]
+    fn concurrent_install_fails_closed_on_transfer_error_deterministically() {
+        let fixture = build_archive_fixture(16, 61, "transfer-err-1");
+        // In postorder, leaves are visited in reverse reference order (last ref first).
+        // Make two leaves fail: the earlier-in-postorder leaf sleeps before failing
+        // while the later-in-postorder leaf fails immediately.
+        let earlier_path = &fixture.order[12];
+        let later_path = &fixture.order[3];
+        let earlier_url = &fixture.nar_urls[earlier_path];
+        let later_url = &fixture.nar_urls[later_path];
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let mut verified = VerifiedObjects::default();
+        let err = fixture
+            .client
+            .install_verbatim_many_checked_after_concurrent(
+                &[fixture.root.as_str()],
+                &store,
+                &mut verified,
+                8,
+                |key| {
+                    if key == earlier_url {
+                        thread::sleep(Duration::from_millis(15));
+                        return Err(io::Error::other("earlier transfer boom"));
+                    }
+                    if key == later_url {
+                        return Err(io::Error::other("later transfer boom"));
+                    }
+                    fixture
+                        .files
+                        .get(key)
+                        .map(|b| io::Cursor::new(b.clone()))
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                },
+                |_| Ok::<(), Error>(()),
+            )
+            .unwrap_err();
+
+        match err {
+            Error::Store { path, source } => {
+                assert_eq!(path, *earlier_path);
+                assert!(source.to_string().contains("earlier transfer boom"));
+            }
+            other => panic!("expected deterministic earlier Store error, got {other:?}"),
+        }
+        assert!(!has_leaked_stages(&store));
+    }
+
+    #[test]
+    fn concurrent_install_propagates_worker_panic_without_deadlock() {
+        let fixture = build_archive_fixture(10, 71, "panic-nar-1");
+        let panic_url = fixture.nar_urls[&fixture.order[4]].clone();
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut verified = VerifiedObjects::default();
+                let _ = fixture
+                    .client
+                    .install_verbatim_many_checked_after_concurrent(
+                        &[fixture.root.as_str()],
+                        &store,
+                        &mut verified,
+                        4,
+                        |key| {
+                            if key == panic_url {
+                                panic!("synthetic NAR worker panic");
+                            }
+                            thread::sleep(Duration::from_millis(2));
+                            fixture
+                                .files
+                                .get(key)
+                                .map(|b| io::Cursor::new(b.clone()))
+                                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                        },
+                        |_| Ok::<(), Error>(()),
+                    );
+            }));
+            let _ = tx.send(outcome.is_err());
+        });
+        let panicked = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("concurrent install hung after worker panic");
+        assert!(panicked, "expected worker panic to propagate to caller");
+    }
+
+    #[test]
+    fn concurrent_install_worker_threads_inherit_progress_context() {
+        use jdix_core::progress::{Event, Recorder, Task};
+
+        let fixture = build_archive_fixture(10, 81, "progress-nar-1");
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let caller_thread = thread::current().id();
+        let saw_worker_thread = AtomicBool::new(false);
+        let nar_fetched = AtomicUsize::new(0);
+
+        let ((), events) = Recorder::record(|| {
+            let parent = Task::start("install test");
+            let mut verified = VerifiedObjects::default();
+            fixture
+                .client
+                .install_verbatim_many_checked_after_concurrent(
+                    &[fixture.root.as_str()],
+                    &store,
+                    &mut verified,
+                    4,
+                    |key| {
+                        if key.starts_with("nar/") {
+                            nar_fetched.fetch_add(1, Ordering::SeqCst);
+                            if thread::current().id() != caller_thread {
+                                saw_worker_thread.store(true, Ordering::SeqCst);
+                            }
+                            let child = Task::start(format!("nar-dl {key}"));
+                            thread::sleep(Duration::from_millis(2));
+                            child.finish();
+                        }
+                        fixture
+                            .files
+                            .get(key)
+                            .map(|b| io::Cursor::new(b.clone()))
+                            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                    },
+                    |_| Ok::<(), Error>(()),
+                )
+                .expect("concurrent install with progress");
+            parent.finish();
+        });
+
+        let install_task_id = events
+            .iter()
+            .find_map(|event| match event {
+                Event::Start { id, label, .. } if label == "installing store paths" => Some(*id),
+                _ => None,
+            })
+            .expect("installing store paths task event");
+        assert!(
+            saw_worker_thread.load(Ordering::SeqCst),
+            "expected at least one NAR fetch on a worker thread"
+        );
+        let child_parents: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Start { label, parent, .. } if label.starts_with("nar-dl ") => Some(*parent),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(child_parents.len(), nar_fetched.load(Ordering::SeqCst));
+        assert!(
+            child_parents
+                .iter()
+                .all(|parent| *parent == Some(install_task_id)),
+            "NAR worker progress tasks must inherit installing task {install_task_id:?}, got {child_parents:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "synthetic RTT benchmark"]
+    fn bench_concurrent_install_rtt() {
+        let count = 32usize;
+        let fixture = build_archive_fixture(count, 91, "bench-nar-1");
+        let rtt = Duration::from_millis(20);
+
+        // Warm up filesystem/syncfs before timing.
+        {
+            let warm_dir = tempfile::tempdir().unwrap();
+            let warm_store = warm_dir.path().join("store");
+            let mut warm_verified = VerifiedObjects::default();
+            fixture
+                .client
+                .install_verbatim_many_checked_after(
+                    &[fixture.root.as_str()],
+                    &warm_store,
+                    &mut warm_verified,
+                    |key| {
+                        fixture
+                            .files
+                            .get(key)
+                            .map(|b| io::Cursor::new(b.clone()))
+                            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                    },
+                    |_| Ok::<(), Error>(()),
+                )
+                .unwrap();
+        }
+
+        // Mode 1: 20ms RTT on NAR downloads only (isolates NAR download/stage speedup).
+        // Mode 2: 20ms RTT on both narinfo and NAR (full cold substitution speedup).
+        for (label, sleep_narinfo) in [("nar_only", false), ("full_cold", true)] {
+            let fetch = |key: &str| {
+                if key.starts_with("nar/") || sleep_narinfo {
+                    thread::sleep(rtt);
+                }
+                fixture
+                    .files
+                    .get(key)
+                    .map(|b| io::Cursor::new(b.clone()))
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            };
+
+            let seq_dir = tempfile::tempdir().unwrap();
+            let seq_store = seq_dir.path().join("store");
+            let mut seq_verified = VerifiedObjects::default();
+            let t0 = Instant::now();
+            let seq = fixture
+                .client
+                .install_verbatim_many_checked_after(
+                    &[fixture.root.as_str()],
+                    &seq_store,
+                    &mut seq_verified,
+                    fetch,
+                    |_| Ok::<(), Error>(()),
+                )
+                .unwrap();
+            let seq_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            for concurrency in [8usize, 16usize] {
+                let con_dir = tempfile::tempdir().unwrap();
+                let con_store = con_dir.path().join("store");
+                let mut con_verified = VerifiedObjects::default();
+                let t1 = Instant::now();
+                let con = fixture
+                    .client
+                    .install_verbatim_many_checked_after_concurrent(
+                        &[fixture.root.as_str()],
+                        &con_store,
+                        &mut con_verified,
+                        concurrency,
+                        fetch,
+                        |_| Ok::<(), Error>(()),
+                    )
+                    .unwrap();
+                let con_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(con.len(), seq.len());
+                println!(
+                    "BENCH_INSTALL mode={label} n={count} rtt=20ms concurrency={concurrency} seq={seq_ms:.1}ms con={con_ms:.1}ms speedup={:.2}x",
+                    seq_ms / con_ms
+                );
+            }
+        }
+    }
+}

@@ -114,9 +114,10 @@ impl<'a, R> CacheSource<'a, R> {
     }
 }
 
-/// Default upper bound on in-flight cache requests for concurrent resolution.
+/// Default upper bound on in-flight cache requests for concurrent resolution
+/// and archive downloads.
 pub const DEFAULT_CONCURRENCY: usize = 16;
-const MAX_CONCURRENCY: usize = 64;
+pub(crate) const MAX_CONCURRENCY: usize = 64;
 
 /// One thread-safe binary cache transport paired with its independently trusted
 /// signing key. The transport receives relative keys for this cache's origin
