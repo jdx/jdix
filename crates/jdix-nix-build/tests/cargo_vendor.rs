@@ -161,9 +161,23 @@ fn stage_dir_object(root: &Path, store_name: &str, files: &[(&str, &[u8])]) -> L
     }
 }
 
+fn temp_dir() -> TempDir {
+    // macOS's per-user temporary directory is longer than the store paths
+    // here, which the relocation prefix must not be.
+    let parent = match cfg!(target_os = "macos") {
+        true => std::path::PathBuf::from("/tmp"),
+        false => std::env::temp_dir(),
+    };
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .unwrap()
+}
+
 fn private_dir(tmp: &TempDir, name: &str) -> std::path::PathBuf {
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let dir = tmp.path().join(name);
+    let root = tmp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join(name);
     fs::create_dir(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     dir
@@ -171,7 +185,7 @@ fn private_dir(tmp: &TempDir, name: &str) -> std::path::PathBuf {
 
 #[test]
 fn realizes_cargo_vendor_staging_from_source_dir() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = temp_dir();
     let builds = private_dir(&tmp, "builds");
     let store = private_dir(&tmp, "store");
 
@@ -283,7 +297,7 @@ checksum = "{itoa_sum}"
 
 #[test]
 fn realizes_cargo_vendor_staging_with_cargo_root_and_empty_crates() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = temp_dir();
     let builds = private_dir(&tmp, "builds");
     let store = private_dir(&tmp, "store");
 
@@ -334,10 +348,10 @@ fn realizes_cargo_vendor_staging_with_cargo_root_and_empty_crates() {
 
 #[test]
 fn realizes_cargo_vendor_staging_from_uncached_fetchcrate_through_closure_plan() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = temp_dir();
     let builds = private_dir(&tmp, "builds");
     let store = private_dir(&tmp, "store");
-    let prefix = private_dir(&tmp, "prefix");
+    let prefix = private_dir(&tmp, "p");
 
     let dep_tarball = make_tar_gz(&[("dep-1.2.3/Cargo.toml", b"[package]\nname = \"dep\"\n")]);
     let dep_sum = hex::encode(sha256_bytes(&dep_tarball));
@@ -470,7 +484,7 @@ checksum = "{dep_sum}"
 
 #[test]
 fn rejects_tampered_crate_and_wrong_output_hash() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = temp_dir();
     let builds = private_dir(&tmp, "builds");
     let store = private_dir(&tmp, "store");
 
@@ -547,7 +561,7 @@ fn rejects_tampered_crate_and_wrong_output_hash() {
 
 #[test]
 fn fails_closed_on_unsupported_attributes() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = temp_dir();
     let builds = private_dir(&tmp, "builds");
     let store = private_dir(&tmp, "store");
 
