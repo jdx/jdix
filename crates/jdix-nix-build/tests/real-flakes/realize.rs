@@ -516,7 +516,9 @@ pub fn realize(args: &[String]) -> Value {
     #[cfg(target_os = "linux")]
     let go_vendor = match (&go_proxy, &candidate) {
         (Some(proxy), Some(cand)) => {
-            GoVendorPackage::new(&root, package, &cand.drv, &cand.toolchain, proxy).ok()
+            GoVendorPackage::new(&root, package, &cand.drv, &cand.toolchain, proxy)
+                .ok()
+                .map(|vendor| vendor.with_inputs(&inputs))
         }
         _ => None,
     };

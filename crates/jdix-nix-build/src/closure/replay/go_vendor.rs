@@ -3,8 +3,9 @@ use super::{LocalBuildReceipt, LocalPackage, RecordedPlan, Target};
 use crate::closure::Transport;
 use crate::derivation::store::{private_dir, store_name};
 use crate::{
-    BuildDirs, BuildError, CachedProgram, ClosurePlan, ClosureReport, FixedOutputNars,
-    GoProxyLimits, GoVendorLimits, LocalFlake, PlanOptions, PublicGoProxy,
+    BuildDirs, BuildError, CachedProgram, ClosureOptions, ClosurePlan, ClosureReport,
+    FetchedSources, FixedOutputNars, GoProxyLimits, GoVendorLimits, LocalFlake, PlanOptions,
+    PublicGoProxy,
 };
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{
@@ -28,6 +29,7 @@ pub struct GoVendorPackage<'a> {
     toolchain: &'a str,
     proxy: &'a PublicGoProxy,
     sums: &'a str,
+    inputs: Option<&'a FetchedSources>,
 }
 
 impl<'a> GoVendorPackage<'a> {
@@ -78,7 +80,25 @@ impl<'a> GoVendorPackage<'a> {
             toolchain,
             proxy,
             sums,
+            inputs: None,
         })
+    }
+
+    /// Supply the verified locked flake inputs evaluated for the closure.
+    ///
+    /// Supply the same inputs when planning, restoring, or replaying a
+    /// recorded receipt.
+    #[must_use]
+    pub const fn with_inputs(mut self, inputs: &'a FetchedSources) -> Self {
+        self.inputs = Some(inputs);
+        self
+    }
+
+    fn options(&self) -> PlanOptions<'a> {
+        match self.inputs {
+            Some(inputs) => PlanOptions::new().with_inputs(inputs),
+            None => PlanOptions::new(),
+        }
     }
 
     fn target(&self) -> Target {
@@ -145,7 +165,7 @@ impl<'a> GoVendorPackage<'a> {
             target,
             client,
             BuildDirs::new(store, builds),
-            PlanOptions::new(),
+            self.options(),
             |key| cache.get(key),
         )
     }
@@ -172,6 +192,7 @@ impl<'a> GoVendorPackage<'a> {
         directories: (&Path, &Path),
     ) -> Result<LocalPackage, BuildError> {
         let dirs = BuildDirs::new(directories.0, directories.1);
+        let options = self.options();
         if matches!(receipt.0.inputs.target, Target::Package(_)) {
             return receipt.restore_package(
                 self.root,
@@ -179,7 +200,7 @@ impl<'a> GoVendorPackage<'a> {
                 self.name,
                 client,
                 dirs,
-                PlanOptions::new(),
+                options,
             );
         }
         let (plan, result) = receipt.restore(
@@ -188,7 +209,7 @@ impl<'a> GoVendorPackage<'a> {
             self.target(),
             client,
             dirs,
-            PlanOptions::new(),
+            options,
         )?;
         Ok(LocalPackage::new(plan, result, &receipt.0.inputs))
     }
@@ -201,6 +222,7 @@ impl Target {
         closure: &FlakeClosure,
         client: &Client,
         dirs: BuildDirs<'_>,
+        fetched: &super::Fetched<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<ClosurePlan, BuildError> {
         let Self::GoVendor { drv, package, .. } = self else {
@@ -215,7 +237,17 @@ impl Target {
             BTreeMap::from([(path.clone(), nar.as_slice())]),
             LargeSource::MAX_NAR,
         )?;
-        root.plan_with_fixed_nars(closure, Some(package), client, dirs, &fixed, fetch)
+        let sources = super::with_fetched(root.plan_sources(closure)?, fetched);
+        ClosurePlan::new(
+            closure,
+            Some(package),
+            client,
+            dirs,
+            ClosureOptions::new()
+                .with_sources(&sources)
+                .with_fixed_nars(&fixed),
+            fetch,
+        )
     }
 }
 
