@@ -2,7 +2,8 @@
 
 use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
 use crate::derivation::{
-    Download, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash, validate_store_build_json,
+    Download, InlineMirrors, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash,
+    validate_store_build_json, write_text_mirrors,
 };
 use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
@@ -415,6 +416,12 @@ impl ClosurePlan {
         // never force their cargo-vendor src derivations to be planned.
         let mut preferred = BTreeSet::new();
         let mut chosen_outs: BTreeSet<&str> = BTreeSet::new();
+        let mut inline_mirrors = InlineMirrors::new();
+        enum MirrorOrigin {
+            LocalSource,
+            Cached,
+            Inline,
+        }
         loop {
             let mut found_paths: Vec<&str> = Vec::new();
             for &drv in derivations.order.iter().rev() {
@@ -548,8 +555,9 @@ impl ClosurePlan {
                     };
                     // A source list among the local sources is read from its NAR here
                     // and installed with them, after its store identity is checked.
-                    // An input-derivation output list must come from the signed
-                    // binary cache before the fetch runs.
+                    // An input-derivation output list comes from the signed binary
+                    // cache, or is extracted statically when it is a pure nixpkgs
+                    // `writeText` derivation.
                     let list = match download.mirrors() {
                         None => None,
                         Some((mirror_input, name)) => {
@@ -557,11 +565,11 @@ impl ClosurePlan {
                             let local_nar = matches!(mirror_input, Input::Source(_))
                                 .then(|| sources.get(&path))
                                 .flatten();
-                            let (text, from_local_sources) = if let Some(nar) = local_nar {
+                            let (text, origin) = if let Some(nar) = local_nar {
                                 // Bound it as a cached list's read is, before copying.
                                 match local_file(nar) {
                                     Some(text) if text.len() as u64 <= MAX_MIRRORS => {
-                                        (text.to_vec(), true)
+                                        (text.to_vec(), MirrorOrigin::LocalSource)
                                     }
                                     _ => {
                                         reason.get_or_insert_with(|| {
@@ -573,7 +581,7 @@ impl ClosurePlan {
                             } else if cache.probe(&path)? {
                                 cache.install(&path)?;
                                 match read_list(&cache.objects[&path].path) {
-                                    Ok(text) => (text, false),
+                                    Ok(text) => (text, MirrorOrigin::Cached),
                                     Err(_) => {
                                         reason.get_or_insert_with(|| {
                                             format!("{drv}: unsupported mirrors list {path}")
@@ -581,6 +589,16 @@ impl ClosurePlan {
                                         continue;
                                     }
                                 }
+                            } else if let Input::Output {
+                                drv: mirror_drv,
+                                output: mirror_out,
+                            } = mirror_input
+                                && let Some(text) = closure
+                                    .derivations
+                                    .get(&format!("{STORE}{mirror_drv}"))
+                                    .and_then(|d| write_text_mirrors(&d.json, mirror_out))
+                            {
+                                (text, MirrorOrigin::Inline)
                             } else {
                                 reason.get_or_insert_with(|| {
                                     format!(
@@ -589,12 +607,13 @@ impl ClosurePlan {
                                 });
                                 continue;
                             };
-                            Some((mirror_input, path, text, from_local_sources))
+                            Some((mirror_input, name, path, text, origin))
                         }
                     };
                     // An unusable mirrors list leaves the choice to a sibling, as
                     // the download is hash-checked whichever one is used.
-                    match download.has_url(list.as_ref().map(|(_, _, text, _)| text.as_slice())) {
+                    match download.has_url(list.as_ref().map(|(_, _, _, text, _)| text.as_slice()))
+                    {
                         Ok(true) => {}
                         Ok(false) => {
                             reason.get_or_insert_with(|| {
@@ -658,26 +677,38 @@ impl ClosurePlan {
                     } else {
                         None
                     };
-                    if let Some((mirror_input, path, _, from_local_sources)) = list {
-                        if from_local_sources {
-                            required_sources.insert(path.clone());
-                        } else if let Input::Output {
-                            drv: mirror_drv,
-                            output: mirror_out,
-                        } = mirror_input
-                        {
-                            let full_drv = format!("{STORE}{mirror_drv}");
-                            if !cached.iter().any(|c| {
-                                c.drv == full_drv && c.output == *mirror_out && c.store_path == path
-                            }) {
-                                cached.push(CachedOutput {
-                                    drv: full_drv,
-                                    output: mirror_out.clone(),
-                                    store_path: path.clone(),
-                                });
+                    if let Some((mirror_input, name, path, text, origin)) = list {
+                        match origin {
+                            MirrorOrigin::LocalSource => {
+                                required_sources.insert(path.clone());
+                                bindings.insert(mirror_input.clone(), path);
+                            }
+                            MirrorOrigin::Cached => {
+                                if let Input::Output {
+                                    drv: mirror_drv,
+                                    output: mirror_out,
+                                } = mirror_input
+                                {
+                                    let full_drv = format!("{STORE}{mirror_drv}");
+                                    if !cached.iter().any(|c| {
+                                        c.drv == full_drv
+                                            && c.output == *mirror_out
+                                            && c.store_path == path
+                                    }) {
+                                        cached.push(CachedOutput {
+                                            drv: full_drv,
+                                            output: mirror_out.clone(),
+                                            store_path: path.clone(),
+                                        });
+                                    }
+                                }
+                                bindings.insert(mirror_input.clone(), path);
+                            }
+                            MirrorOrigin::Inline => {
+                                inline_mirrors
+                                    .insert(mirror_input.clone(), (name.to_owned(), text));
                             }
                         }
-                        bindings.insert(mirror_input.clone(), path);
                     }
                     if let Some((full_src_drv, out_name)) = cargo_src_edge {
                         wanted.entry(full_src_drv).or_default().insert(out_name);
@@ -980,8 +1011,15 @@ impl ClosurePlan {
                 .map(|drv| base(drv))
                 .collect(),
         };
-        let graph = BuildGraph::from_json_roots(&json, &roots, builds, &inputs, &preferred)?
-            .with_pinned_outputs(closure.imported_outputs.clone())?;
+        let graph = BuildGraph::from_json_roots(
+            &json,
+            &roots,
+            builds,
+            &inputs,
+            &preferred,
+            &inline_mirrors,
+        )?
+        .with_pinned_outputs(closure.imported_outputs.clone())?;
         let (fetches, builds) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))

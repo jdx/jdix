@@ -1,4 +1,4 @@
-use super::fixed::{Fetcher, Fixed, FixedSource, declared_out, is_fixed};
+use super::fixed::{Fetcher, Fixed, FixedSource, InlineMirrors, declared_out, is_fixed};
 use super::store::nix32;
 use super::store::{Built, Context, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
@@ -140,7 +140,14 @@ impl BuildGraph {
         inputs: &StoreInputs,
         preferred: &BTreeSet<String>,
     ) -> Result<Self, BuildError> {
-        Self::from_json_roots(json, &[root], builds, inputs, preferred)
+        Self::from_json_roots(
+            json,
+            &[root],
+            builds,
+            inputs,
+            preferred,
+            &InlineMirrors::new(),
+        )
     }
 
     /// Like [Self::from_json_preferring] with several roots, as a
@@ -153,6 +160,7 @@ impl BuildGraph {
         builds: &Path,
         inputs: &StoreInputs,
         preferred: &BTreeSet<String>,
+        inline_mirrors: &InlineMirrors,
     ) -> Result<Self, BuildError> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Unsupported(
@@ -169,6 +177,13 @@ impl BuildGraph {
                 && let Some(name) = path.strip_prefix(STORE)
             {
                 input_outputs.insert(input.clone(), name.to_owned());
+            }
+        }
+        for (input, (name, _)) in inline_mirrors {
+            if matches!(input, Input::Output { .. }) {
+                input_outputs
+                    .entry(input.clone())
+                    .or_insert_with(|| name.clone());
             }
         }
         let mut drvs = BTreeMap::new();
@@ -193,7 +208,7 @@ impl BuildGraph {
             }
         }
         for (name, value) in raw_fixed {
-            let fixed = Fixed::parse(&name, value.get(), &input_outputs)?;
+            let fixed = Fixed::parse(&name, value.get(), &input_outputs, inline_mirrors)?;
             drvs.insert(name, Recipe::Fixed(fixed));
         }
         if roots.is_empty() {

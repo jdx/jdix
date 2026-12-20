@@ -1046,3 +1046,171 @@ fn mirror_urls_accept_legacy_mirrors_file_from_an_input_derivation() {
         "{error}"
     );
 }
+
+#[test]
+fn zig2nix_write_text_mirrors_and_zls_plan_and_fetch_without_building_mirrors() {
+    const WRAPPER: &str = "/nix/store/66666666666666666666666666666666-source-stdenv.sh";
+    const DEFAULT_BUILDER: &str = "/nix/store/77777777777777777777777777777777-default-builder.sh";
+    const BASH: &str = "/nix/store/88888888888888888888888888888888-bash-5.2/bin/bash";
+    const ZIG_SCRIPT: &str = "/nix/store/09pncg31a52zh34vb6kl13yjpbf5n1f9-fetch_builder.sh";
+    const ZLS_SCRIPT: &str = "/nix/store/0x5m23rzagc9px28ks917lyzpxilam4y-fetch_builder.sh";
+    const WRITE_TEXT_CMD: &str = "target=$out$destination\nmkdir -p \"$(dirname \"$target\")\"\n\nif [ -e \"$textPath\" ]; then\n  mv \"$textPath\" \"$target\"\nelse\n  printf \"%s\" \"$text\" > \"$target\"\nfi\n\nif [ -n \"$executable\" ]; then\n  chmod +x \"$target\"\nfi\n\neval \"$checkPhase\"\n";
+
+    let zig_file = "src.txt";
+    let mirrors_text = "https://mirror1.invalid/zig\nhttps://mirror2.invalid\n";
+    let make_zig_closure = |structured: bool| {
+        let mut closure = with_source(|drv| {
+            drv.as_object_mut().unwrap().remove("structuredAttrs");
+            drv["builder"] = json!(BASH);
+            drv["args"] = json!(["-e", WRAPPER, ZIG_SCRIPT]);
+            drv["inputs"]["srcs"] = json!([base(WRAPPER), base(ZIG_SCRIPT)]);
+            drv["inputs"]["drvs"][base(MIRRORS_DRV)] =
+                json!({ "outputs": ["out"], "dynamicOutputs": {} });
+            let out = drv["env"]["out"].clone();
+            drv["env"] = json!({
+                "builder": BASH,
+                "filename": zig_file,
+                "mirrorFile": MIRRORS,
+                "name": zig_file,
+                "out": out,
+                "outputHashMode": "flat",
+                "urlQuery": "?source=zig2nix",
+            });
+        });
+        let mirror_json = if structured {
+            json!({
+                "version": 4,
+                "name": "community-mirrors.txt",
+                "system": "x86_64-linux",
+                "builder": BASH,
+                "args": ["-e", DEFAULT_BUILDER],
+                "env": { "out": MIRRORS },
+                "inputs": { "drvs": {}, "srcs": [base(DEFAULT_BUILDER)] },
+                "outputs": { "out": { "path": MIRRORS } },
+                "structuredAttrs": {
+                    "buildCommand": WRITE_TEXT_CMD,
+                    "checkPhase": "",
+                    "destination": "",
+                    "executable": false,
+                    "text": mirrors_text,
+                }
+            })
+        } else {
+            json!({
+                "version": 4,
+                "name": "community-mirrors.txt",
+                "system": "x86_64-linux",
+                "builder": BASH,
+                "args": ["-e", DEFAULT_BUILDER],
+                "env": {
+                    "buildCommand": WRITE_TEXT_CMD,
+                    "checkPhase": "",
+                    "destination": "",
+                    "executable": "",
+                    "out": MIRRORS,
+                    "passAsFile": "buildCommand text",
+                    "text": mirrors_text,
+                },
+                "inputs": { "drvs": {}, "srcs": [base(DEFAULT_BUILDER)] },
+                "outputs": { "out": { "path": MIRRORS } },
+            })
+        };
+        closure.derivations.insert(
+            MIRRORS_DRV.to_owned(),
+            ClosureDerivation {
+                outputs: BTreeMap::from([("out".to_owned(), MIRRORS.to_owned())]),
+                json: mirror_json,
+            },
+        );
+        closure.drv_path = SRC_DRV.to_owned();
+        closure
+    };
+
+    // Both structuredAttrs and unstructured writeText mirrors lists work without
+    // being in the binary cache and without scheduling a local build for MIRRORS_DRV.
+    for structured in [true, false] {
+        let closure = make_zig_closure(structured);
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&closure, &FakeCache::new()).unwrap();
+        assert_eq!(plan.fetches(), [SRC_DRV]);
+        assert!(plan.builds().is_empty());
+        assert!(!plan.objects().any(|o| o.store_path == MIRRORS));
+        assert!(!plan.cached().iter().any(|c| c.store_path == MIRRORS));
+
+        let url2 = "https://mirror2.invalid/src.txt?source=zig2nix";
+        let upstream = Upstream::new(url2, SRC_TEXT);
+        let report = plan
+            .execute_trusted(
+                &mut BuildCache::default(),
+                |url| upstream.get(url),
+                &dirs.prefix,
+                &dirs.prefix,
+            )
+            .unwrap();
+        assert_eq!(
+            upstream.requested(),
+            ["https://mirror1.invalid/zig/src.txt?source=zig2nix", url2]
+        );
+        assert_eq!(
+            fs::read(&report.relocation.objects[0].path).unwrap(),
+            SRC_TEXT
+        );
+    }
+
+    // Non-pure writeText derivations (custom checkPhase, destination, or buildCommand)
+    // still fail closed when missing from the binary cache.
+    for edit in [
+        (|drv: &mut Value| drv["structuredAttrs"]["checkPhase"] = json!("echo check"))
+            as fn(&mut Value),
+        |drv| drv["structuredAttrs"]["destination"] = json!("/share/mirrors.txt"),
+        |drv| drv["structuredAttrs"]["buildCommand"] = json!("echo hi > $out"),
+    ] {
+        let mut closure = make_zig_closure(true);
+        edit(&mut closure.derivations.get_mut(MIRRORS_DRV).unwrap().json);
+        let error = Dirs::new()
+            .plan_closure(&closure, &FakeCache::new())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+            "{error}"
+        );
+    }
+
+    // Cloudef/zig2nix src/zls/fetch_builder.sh needs no mirrorFile at all.
+    let mut zls_closure = with_source(|drv| {
+        drv.as_object_mut().unwrap().remove("structuredAttrs");
+        drv["builder"] = json!(BASH);
+        drv["args"] = json!(["-e", WRAPPER, ZLS_SCRIPT]);
+        drv["inputs"]["srcs"] = json!([base(WRAPPER), base(ZLS_SCRIPT)]);
+        let out = drv["env"]["out"].clone();
+        drv["env"] = json!({
+            "builder": BASH,
+            "filename": zig_file,
+            "name": zig_file,
+            "out": out,
+            "outputHashMode": "flat",
+            "urlQuery": "?source=zig2nix",
+        });
+    });
+    zls_closure.drv_path = SRC_DRV.to_owned();
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&zls_closure, &FakeCache::new()).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert!(plan.builds().is_empty());
+    let zls_url = "https://builds.zigtools.org/src.txt?source=zig2nix";
+    let upstream = Upstream::new(zls_url, SRC_TEXT);
+    let report = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    assert_eq!(upstream.requested(), [zls_url]);
+    assert_eq!(
+        fs::read(&report.relocation.objects[0].path).unwrap(),
+        SRC_TEXT
+    );
+}

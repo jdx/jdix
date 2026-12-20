@@ -1087,6 +1087,130 @@ fn zig_flake_downloads_try_each_bound_mirror() {
     }
 }
 
+const ZIG2NIX_ZIG_SCRIPT: &str = "/nix/store/09pncg31a52zh34vb6kl13yjpbf5n1f9-fetch_builder.sh";
+const ZIG2NIX_ZLS_SCRIPT: &str = "/nix/store/0x5m23rzagc9px28ks917lyzpxilam4y-fetch_builder.sh";
+const ZIG2NIX_MIRRORS_DRV: &str = "gggggggggggggggggggggggggggggggg-community-mirrors.txt.drv";
+const ZLS_FILE: &str = "zls-x86_64-linux-0.15.0.tar.xz";
+
+#[test]
+fn zig2nix_zig_and_zls_downloads_verify_hashes() {
+    // Cloudef/zig2nix src/zig/fetch_builder.sh with mirrorFile from an Input::Output.
+    let data = b"synthetic zig2nix tarball";
+    let hash = FixedHash::Flat(sha256(data));
+    let (mut doc, _) = zig(hash);
+    let node = doc["derivations"][HELLO_DRV].as_object_mut().unwrap();
+    node["args"][2] = json!(ZIG2NIX_ZIG_SCRIPT);
+    node["inputs"]["srcs"] = json!([&ZIG2NIX_ZIG_SCRIPT[11..], &STDENV_WRAPPER[11..]]);
+    node["inputs"]["drvs"] = json!({
+        ZIG2NIX_MIRRORS_DRV: { "outputs": ["out"], "dynamicOutputs": {} }
+    });
+    node["env"]["urlQuery"] = json!("?source=zig2nix");
+    let path = pin(&mut doc, HELLO_DRV, hash);
+    doc["derivations"][HELLO_DRV]
+        .as_object_mut()
+        .unwrap()
+        .remove("structuredAttrs");
+
+    let s = scratch();
+    let dir = s.root.join("objects").join(&ZIG_MIRRORS[11..]);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("file"),
+        "https://a.invalid/zig\nhttps://b.invalid\n",
+    )
+    .unwrap();
+    let inputs = StoreInputs {
+        objects: vec![LocalObject {
+            store_path: ZIG_MIRRORS.into(),
+            nar_hash: HASH.into(),
+            path: dir.join("file"),
+            references: Default::default(),
+        }],
+        bindings: BTreeMap::from([(
+            Input::Output {
+                drv: ZIG2NIX_MIRRORS_DRV.into(),
+                output: "out".into(),
+            },
+            ZIG_MIRRORS.into(),
+        )]),
+        sandbox_paths: Default::default(),
+        cores: None,
+    };
+    let good = format!("https://b.invalid/{ZIG_FILE}?source=zig2nix");
+    let server = Server::new(&[(&good, data)]);
+    let output = plan(&doc, HELLO_DRV, &s, &inputs)
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(
+        server.requests(),
+        [
+            format!("https://a.invalid/zig/{ZIG_FILE}?source=zig2nix"),
+            good
+        ]
+    );
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
+    // Cloudef/zig2nix src/zls/fetch_builder.sh downloads directly from builds.zigtools.org.
+    let zls_data = b"synthetic zls tarball";
+    let zls_hash = FixedHash::Flat(sha256(zls_data));
+    let (mut zls_doc, _) = unstructured(&[], zls_hash);
+    let node = zls_doc["derivations"][HELLO_DRV].as_object_mut().unwrap();
+    node["name"] = json!(ZLS_FILE);
+    node["args"] = json!(["-e", STDENV_WRAPPER, ZIG2NIX_ZLS_SCRIPT]);
+    node["inputs"]["srcs"] = json!([&ZIG2NIX_ZLS_SCRIPT[11..], &STDENV_WRAPPER[11..]]);
+    node["env"] = json!({
+        "builder": node["builder"].clone(),
+        "filename": ZLS_FILE,
+        "minisignPublicKey": "RWR+9B91GBZ0zOjh6Lr17+zKf5BoSuFvrx2xSeDE57uIYvnKBGmMjOex",
+        "name": ZLS_FILE,
+        "outputHashMode": "flat",
+        "urlQuery": "?source=zig2nix",
+    });
+    let zls_path = pin(&mut zls_doc, HELLO_DRV, zls_hash);
+    zls_doc["derivations"][HELLO_DRV]
+        .as_object_mut()
+        .unwrap()
+        .remove("structuredAttrs");
+
+    let zls_url = format!("https://builds.zigtools.org/{ZLS_FILE}?source=zig2nix");
+    let s = scratch();
+    let server = Server::new(&[(&zls_url, zls_data)]);
+    let output = plan(&zls_doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(server.requests(), [zls_url.as_str()]);
+    assert_eq!(output.object.store_path, zls_path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), zls_data);
+
+    // Tampered ZLS bytes fail closed on hash mismatch.
+    let s = scratch();
+    let server = Server::new(&[(&zls_url, b"tampered")]);
+    let error = plan(&zls_doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("mismatch")),
+        "{error}"
+    );
+}
+
 const PYPI_SCRIPTS: &[&str] = &[
     "/nix/store/6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh",
     "/nix/store/cpvmgsf60c4x7wy7zqyh590pihg47ndd-fetch-from-pypi.sh",
