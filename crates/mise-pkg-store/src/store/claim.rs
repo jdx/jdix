@@ -651,6 +651,9 @@ thread_local! {
     pub(crate) static BEFORE_COPY: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
     /// Run between making a copy's top directory and opening it, likewise.
     pub(crate) static AFTER_MKDIR: std::cell::Cell<fn(&File, &CStr)> = const { std::cell::Cell::new(|_, _| {}) };
+    /// Fail opening a copy's new top directory as a umask clearing owner
+    /// read would, even for root, likewise.
+    pub(crate) static FAIL_TOP_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Fail a copy right after it is published, likewise.
     pub(crate) static FAIL_AFTER_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Run between a copy and its rename into place, likewise.
@@ -726,13 +729,21 @@ fn copy_tree_at(
     // No call makes a directory and opens it at once, so what is opened
     // must be one only this user could have made: this user's, closed to
     // everyone else, and empty.
-    let opened = open_at(
-        to,
-        to_name,
-        OFlags::RDONLY | OFlags::DIRECTORY,
-        Mode::empty(),
-    )
-    .and_then(|target| {
+    #[cfg(test)]
+    let fail_open = FAIL_TOP_OPEN.get();
+    #[cfg(not(test))]
+    let fail_open = false;
+    let opened = if fail_open {
+        Err(io::ErrorKind::PermissionDenied.into())
+    } else {
+        open_at(
+            to,
+            to_name,
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+    };
+    let opened = opened.and_then(|target| {
         let top = rustix::fs::fstat(&target).map_err(errno)?;
         if top.st_uid != rustix::process::geteuid().as_raw()
             || mode_of(&top).intersects(Mode::RWXG | Mode::RWXO)

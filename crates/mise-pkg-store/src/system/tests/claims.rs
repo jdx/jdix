@@ -801,38 +801,50 @@ thread_local! {
 
 #[test]
 fn a_copy_out_that_cannot_open_its_own_directory_leaves_nothing() {
-    let root = store_root();
-    let store = SystemStore::open_in(root.path()).unwrap();
-    let mut claim = store.claim(BUILT).unwrap();
-    let path = claim.path();
-    sealed_output(&path);
-    crate::store::FORCE_COPY.set(true);
-    // As a umask clearing owner read would leave it.
-    crate::store::AFTER_MKDIR.set(|parent, name| {
-        rustix::fs::chmodat(
-            parent,
-            name,
-            rustix::fs::Mode::from_raw_mode(0o300),
-            rustix::fs::AtFlags::empty(),
-        )
-        .unwrap();
-    });
-    let out = root.path().join("out");
-    let error = claim.move_out(&out).unwrap_err();
-    crate::store::AFTER_MKDIR.set(|_, _| {});
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
-    let left: Vec<_> = fs::read_dir(root.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .filter(|name| name.to_string_lossy().starts_with(".mise-pkg-copy-"))
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
-    // The output stays as the build left it, and moves once the umask is
-    // fixed.
-    assert_eq!(mode(&path), 0o555);
-    claim.move_out(&out).unwrap();
-    crate::store::FORCE_COPY.set(false);
-    check_sealed_output(&out);
+    // Root opens any directory, so as root only the injected failure runs.
+    let real = !rustix::process::geteuid().is_root();
+    for injected in [false, true] {
+        if !injected && !real {
+            eprintln!("as root a 0300 directory opens anyway: checking the injected failure only");
+            continue;
+        }
+        let root = store_root();
+        let store = SystemStore::open_in(root.path()).unwrap();
+        let mut claim = store.claim(BUILT).unwrap();
+        let path = claim.path();
+        sealed_output(&path);
+        crate::store::FORCE_COPY.set(true);
+        if injected {
+            crate::store::FAIL_TOP_OPEN.set(true);
+        } else {
+            // As a umask clearing owner read would leave it.
+            crate::store::AFTER_MKDIR.set(|parent, name| {
+                rustix::fs::chmodat(
+                    parent,
+                    name,
+                    rustix::fs::Mode::from_raw_mode(0o300),
+                    rustix::fs::AtFlags::empty(),
+                )
+                .unwrap();
+            });
+        }
+        let out = root.path().join("out");
+        let error = claim.move_out(&out).unwrap_err();
+        crate::store::AFTER_MKDIR.set(|_, _| {});
+        crate::store::FAIL_TOP_OPEN.set(false);
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        let left: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".mise-pkg-copy-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        // The output stays as the build left it, and moves once it can.
+        assert_eq!(mode(&path), 0o555);
+        claim.move_out(&out).unwrap();
+        crate::store::FORCE_COPY.set(false);
+        check_sealed_output(&out);
+    }
 }
 
 #[cfg(target_os = "macos")]
