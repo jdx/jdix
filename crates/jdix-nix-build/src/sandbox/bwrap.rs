@@ -761,6 +761,7 @@ impl StorePlan {
                 if let Err(source) = lower.close() {
                     return Err(crate::SnapshotCleanup {
                         directory,
+                        started: false,
                         outcome: Err(io::Error::other(refusal.to_string())),
                         source,
                     }

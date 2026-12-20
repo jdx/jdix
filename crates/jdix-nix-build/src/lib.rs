@@ -168,6 +168,9 @@ impl std::fmt::Debug for DevShellCleanup {
 #[error("development command outcome {outcome:?}, could not remove snapshot {directory}: {source}")]
 pub struct SnapshotCleanup {
     pub directory: PathBuf,
+    /// Whether the command was started. When it was not, `outcome` is the
+    /// error that kept it from starting.
+    pub started: bool,
     pub outcome: std::io::Result<ExitStatus>,
     #[source]
     pub source: std::io::Error,
@@ -187,6 +190,26 @@ impl BuildError {
     pub fn snapshot_cleanup(&self) -> Option<&SnapshotCleanup> {
         let Self::Io(error) = self else { return None };
         error.get_ref()?.downcast_ref()
+    }
+}
+
+impl BuildError {
+    /// Whether a development command may have started before this error:
+    /// starting it or waiting for it failed ([SandboxError::Command]), or
+    /// removing its scratch or snapshot failed after it was started. Any other error
+    /// from running a development shell's command was raised before the
+    /// command started, so a caller can undo what it prepared for it, such
+    /// as a marker that the command is running.
+    pub fn may_have_launched(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if matches!(self, Self::DevShellCleanup(_)) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(cleanup) = self.snapshot_cleanup() {
+            return cleanup.started;
+        }
+        matches!(self, Self::Sandbox(SandboxError::Command(_)))
     }
 }
 
@@ -370,5 +393,37 @@ impl BuildPlan {
             recipe_id: self.id.clone(),
             tree_sha256,
         })
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::{BuildError, SandboxError};
+    use std::io::ErrorKind;
+
+    #[test]
+    fn only_errors_once_a_command_runs_may_have_launched() {
+        let started = BuildError::from(SandboxError::Command(ErrorKind::Other.into()));
+        assert!(started.may_have_launched());
+        // A sandbox tool that fails its probe, or any check before the
+        // command, never started it.
+        let probe = BuildError::from(SandboxError::Launch(ErrorKind::NotFound.into()));
+        assert!(!probe.may_have_launched());
+        assert!(!BuildError::Invalid("expected a development command".into()).may_have_launched());
+        #[cfg(target_os = "linux")]
+        {
+            let cleanup = |started| {
+                BuildError::from(super::SnapshotCleanup {
+                    directory: "/snapshot".into(),
+                    started,
+                    outcome: Err(ErrorKind::Other.into()),
+                    source: ErrorKind::Other.into(),
+                })
+            };
+            assert!(cleanup(true).may_have_launched());
+            // Bubblewrap's recheck refused the command, and the staged
+            // snapshot could not be removed: nothing started.
+            assert!(!cleanup(false).may_have_launched());
+        }
     }
 }

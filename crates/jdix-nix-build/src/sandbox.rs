@@ -30,6 +30,11 @@ pub(crate) enum Workspace<'a> {
 pub enum SandboxError {
     #[error("could not launch {LAUNCHER} for isolated build{LAUNCH_ADVICE}: {0}")]
     Launch(#[source] io::Error),
+    /// A development command was started, or may have been: its sandbox
+    /// and arguments were ready, and then starting it or waiting for it
+    /// failed. Unlike [Self::Launch], it may still be running.
+    #[error("could not run or wait for the development command in {LAUNCHER}: {0}")]
+    Command(#[source] io::Error),
     /// The host's sandbox tool is too old for an option this sandbox needs.
     /// Only Linux reports it.
     #[error(

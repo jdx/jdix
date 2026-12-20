@@ -444,7 +444,7 @@ fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output
             },
         )));
     }
-    Ok(outcome.map_err(SandboxError::Launch)?)
+    Ok(outcome.map_err(SandboxError::Command)?)
 }
 
 #[test]

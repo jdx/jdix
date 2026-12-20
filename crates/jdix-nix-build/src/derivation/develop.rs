@@ -646,7 +646,9 @@ impl DevShellPlan {
 
     /// Run the fixed `head` fragment, setup and then the fixed `tail`
     /// fragment, which receives `argv`: [EXEC] for a command, or a capture
-    /// script for the environment.
+    /// script for the environment. Every error raised once `run` is called
+    /// is one [BuildError::may_have_launched] reports; every earlier one is
+    /// raised before anything starts.
     fn launch<T: CommandOutcome>(
         &self,
         checkout: Option<Checkout<'_>>,
@@ -695,13 +697,14 @@ impl DevShellPlan {
             if let Err(source) = lower.close() {
                 return Err(crate::SnapshotCleanup {
                     directory: path,
+                    started: true,
                     outcome: outcome.map(CommandOutcome::status),
                     source,
                 }
                 .into());
             }
         }
-        outcome.map_err(|err| SandboxError::Launch(err).into())
+        outcome.map_err(|err| SandboxError::Command(err).into())
     }
 }
 
