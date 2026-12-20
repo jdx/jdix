@@ -349,13 +349,12 @@ def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):
             data = fh.read()
     except OSError:
         return ""
-    if read_from > 0 and prev_byte != b"\n":
-        newline = data.find(b"\n")
-        if newline != -1 and data[newline + 1:].strip():
-            data = data[newline + 1:]
+    drop_first = read_from > 0 and prev_byte != b"\n" and b"\n" in data
     lines = sanitize_log_text(data.decode("utf-8", errors="replace"))
     while lines and not lines[-1].strip():
         lines.pop()
+    if drop_first and len(lines) > 1:
+        lines.pop(0)
     if not lines:
         return ""
     text = "\n".join(lines[-max_lines:])
