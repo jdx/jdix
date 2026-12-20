@@ -8,7 +8,7 @@ use flate2::read::MultiGzDecoder;
 use lzma_rust2::XzReader;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as Slot;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::ops::Range;
 
 /// Per-archive budgets. Both are capped at the store's own limits: 512 MiB
@@ -114,7 +114,7 @@ fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, 
         root: BTreeMap::new(),
         entries: 0,
         content: 0,
-        data: Vec::new(),
+        data: FileData::new(),
         top: None,
         limits,
         last_modified: 0,
@@ -217,6 +217,7 @@ pub fn nar_from_files<'a>(
             return Err(invalid("duplicate or conflicting source file path"));
         }
     }
+    let data = FileData::Memory(data);
     let mut out = Limited {
         bytes: Vec::new(),
         max: super::LargeSource::MAX_NAR,
@@ -417,13 +418,124 @@ enum Node {
     Symlink(Vec<u8>),
 }
 
+// Spill regular-file staging bytes to an unlinked temp file once they exceed
+// this threshold, so large tarballs do not hold both extracted file data and
+// the serialized NAR in memory at the same time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SPOOL_THRESHOLD: usize = 8 << 20;
+
+enum FileData {
+    Memory(Vec<u8>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    File {
+        file: std::fs::File,
+        len: usize,
+    },
+}
+
+impl FileData {
+    fn new() -> Self {
+        Self::Memory(Vec::new())
+    }
+
+    fn read_entry(
+        &mut self,
+        entry: &mut impl Read,
+        size: usize,
+        limit: usize,
+    ) -> io::Result<Range<usize>> {
+        self.read_entry_with_threshold(
+            entry,
+            size,
+            limit,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            SPOOL_THRESHOLD,
+        )
+    }
+
+    fn read_entry_with_threshold(
+        &mut self,
+        entry: &mut impl Read,
+        size: usize,
+        limit: usize,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] threshold: usize,
+    ) -> io::Result<Range<usize>> {
+        let start = match self {
+            Self::Memory(data) => data.len(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::File { len, .. } => *len,
+        };
+        let end = start
+            .checked_add(size)
+            .filter(|&n| n <= limit)
+            .ok_or_else(content_limit)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if end > threshold
+            && let Self::Memory(data) = self
+        {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(data)?;
+            *self = Self::File {
+                file,
+                len: data.len(),
+            };
+        }
+        match self {
+            Self::Memory(data) => {
+                let range = reserve_file(data, size, limit)?;
+                if entry.read_to_end(data)? != size {
+                    return Err(invalid("truncated source archive file"));
+                }
+                Ok(range)
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::File { file, len } => {
+                let copied = io::copy(&mut entry.take(size as u64), file)?;
+                if copied != size as u64 {
+                    return Err(invalid("truncated source archive file"));
+                }
+                *len = end;
+                Ok(start..end)
+            }
+        }
+    }
+
+    fn write_nar_string(&self, out: &mut Limited, range: Range<usize>) -> io::Result<()> {
+        match self {
+            Self::Memory(data) => write_string(out, &data[range]),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::File { file, .. } => {
+                use std::os::unix::fs::FileExt;
+                let len = range.len() as u64;
+                out.write_all(&len.to_le_bytes())?;
+                let mut buf = [0u8; 64 << 10];
+                let mut offset = range.start as u64;
+                let mut remaining = range.len();
+                while remaining > 0 {
+                    let want = remaining.min(buf.len());
+                    let n = match file.read_at(&mut buf[..want], offset) {
+                        Ok(0) => return Err(invalid("truncated source archive file")),
+                        Ok(n) => n,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err),
+                    };
+                    out.write_all(&buf[..n])?;
+                    offset += n as u64;
+                    remaining -= n;
+                }
+                out.write_all(nar::padding(len))
+            }
+        }
+    }
+}
+
 struct Tree {
     root: BTreeMap<Vec<u8>, Node>,
     entries: usize,
     content: usize,
-    // Keep regular-file bytes in one buffer so dropping a large tree
-    // releases its contents without leaving thousands of small allocations.
-    data: Vec<u8>,
+    // Keep regular-file bytes in one buffer (spilling to a temp file when
+    // large) so dropping a tree releases its contents cleanly.
+    data: FileData,
     // The first top-level name's length until a second one charges it.
     top: Option<usize>,
     limits: TarballLimits,
@@ -473,10 +585,9 @@ impl Tree {
                 let executable = entry.header().mode()? & 0o100 != 0;
                 let size = usize::try_from(entry.size()).map_err(|_| content_limit())?;
                 self.charge(size)?;
-                let contents = reserve_file(&mut self.data, size, self.limits.nar_bytes)?;
-                if entry.read_to_end(&mut self.data)? != size {
-                    return Err(invalid("truncated source archive file"));
-                }
+                let contents = self
+                    .data
+                    .read_entry(&mut entry, size, self.limits.nar_bytes)?;
                 Node::Regular {
                     executable,
                     contents,
@@ -623,7 +734,7 @@ fn components(path: &[u8]) -> io::Result<Vec<&[u8]>> {
     Ok(parts)
 }
 
-fn encode(out: &mut Limited, node: &Node, data: &[u8]) -> io::Result<()> {
+fn encode(out: &mut Limited, node: &Node, data: &FileData) -> io::Result<()> {
     write_string(out, b"(")?;
     write_string(out, b"type")?;
     match node {
@@ -649,7 +760,7 @@ fn encode(out: &mut Limited, node: &Node, data: &[u8]) -> io::Result<()> {
                 write_string(out, b"")?;
             }
             write_string(out, b"contents")?;
-            write_string(out, &data[contents.clone()])?;
+            data.write_nar_string(out, contents.clone())?;
         }
         Node::Symlink(target) => {
             write_string(out, b"symlink")?;
