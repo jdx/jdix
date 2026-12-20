@@ -135,22 +135,21 @@ impl Config {
         if let Some(text) = std::env::var_os("NIX_CONFIG") {
             config.read_text(&text.to_string_lossy(), Path::new("."), 0)?;
         }
-        if let Ok(gc) = super::settings::load_global_gc_overrides() {
-            if let Some(v) = gc.auto_gc {
-                config.auto_gc = v;
-            }
-            if let Some(v) = gc.gc_grace_days {
-                config.gc_grace_days = v;
-            }
-            if let Some(v) = gc.gc_interval_hours {
-                config.gc_interval_hours = v;
-            }
-            if let Some(v) = gc.min_free {
-                config.min_free = v;
-            }
-            if let Some(v) = gc.max_free {
-                config.max_free = v;
-            }
+        let gc = super::settings::load_global_gc_overrides();
+        if let Some(v) = gc.auto_gc {
+            config.auto_gc = v;
+        }
+        if let Some(v) = gc.gc_grace_days {
+            config.gc_grace_days = v;
+        }
+        if let Some(v) = gc.gc_interval_hours {
+            config.gc_interval_hours = v;
+        }
+        if let Some(v) = gc.min_free {
+            config.min_free = v;
+        }
+        if let Some(v) = gc.max_free {
+            config.max_free = v;
         }
         for (name, value) in &globals.options {
             config.set(name, value)?;

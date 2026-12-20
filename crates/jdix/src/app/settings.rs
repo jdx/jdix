@@ -657,40 +657,78 @@ pub struct GlobalGcOverrides {
     pub max_free: Option<u64>,
 }
 
-pub fn load_global_gc_overrides() -> Result<GlobalGcOverrides> {
+pub fn load_global_gc_overrides() -> GlobalGcOverrides {
     let env_layer = process_env_layer();
     let xdg_files = xdg_config_files(|name| std::env::var(name).ok());
     load_global_gc_overrides_with(&env_layer, &xdg_files)
 }
 
-pub(crate) fn load_global_gc_overrides_with(
-    env_layer: &EnvLayer,
-    xdg_files: &[(PathBuf, FileScope)],
-) -> Result<GlobalGcOverrides> {
-    let xdg_layers: Vec<FileLayer> = xdg_files
-        .iter()
-        .rev()
-        .map(|(path, scope)| FileLayer::at(path.clone(), *scope))
-        .collect();
-    let mut layers = Layers::new().then(env_layer);
-    for layer in &xdg_layers {
-        layers = layers.then(layer);
-    }
-    let resolved =
-        resolve(Settings::SETTINGS_REGISTRY, layers).map_err(|err| Error::msg(err.to_string()))?;
-    let settings = Settings::read(&resolved).map_err(|err| Error::msg(err.to_string()))?;
+fn extract_explicit_gc(resolved: &Resolved) -> Option<GlobalGcOverrides> {
+    let settings = Settings::read(resolved).ok()?;
     let is_explicit = |key: &str| {
         resolved
             .origin_key(key)
             .is_some_and(|origin| origin.kind != SourceKind::DEFAULTS)
     };
-    Ok(GlobalGcOverrides {
+    Some(GlobalGcOverrides {
         auto_gc: is_explicit("auto-gc").then_some(settings.auto_gc),
         gc_grace_days: is_explicit("gc-grace-days").then_some(settings.gc_grace_days),
         gc_interval_hours: is_explicit("gc-interval-hours").then_some(settings.gc_interval_hours),
         min_free: is_explicit("min-free").then_some(settings.min_free),
         max_free: is_explicit("max-free").then_some(settings.max_free),
     })
+}
+
+pub(crate) fn load_global_gc_overrides_with(
+    env_layer: &EnvLayer,
+    xdg_files: &[(PathBuf, FileScope)],
+) -> GlobalGcOverrides {
+    // Resolve XDG config files and JDIX_* env vars independently so a
+    // malformed or unreadable config.toml never discards an explicit env
+    // override such as `JDIX_AUTO_GC=false`.
+    let mut out = GlobalGcOverrides::default();
+    for (path, scope) in xdg_files {
+        let layer = FileLayer::at(path.clone(), *scope);
+        if let Ok(resolved) = resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(&layer))
+            && let Some(file_gc) = extract_explicit_gc(&resolved)
+        {
+            if file_gc.auto_gc.is_some() {
+                out.auto_gc = file_gc.auto_gc;
+            }
+            if file_gc.gc_grace_days.is_some() {
+                out.gc_grace_days = file_gc.gc_grace_days;
+            }
+            if file_gc.gc_interval_hours.is_some() {
+                out.gc_interval_hours = file_gc.gc_interval_hours;
+            }
+            if file_gc.min_free.is_some() {
+                out.min_free = file_gc.min_free;
+            }
+            if file_gc.max_free.is_some() {
+                out.max_free = file_gc.max_free;
+            }
+        }
+    }
+    if let Ok(resolved) = resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(env_layer))
+        && let Some(env_gc) = extract_explicit_gc(&resolved)
+    {
+        if env_gc.auto_gc.is_some() {
+            out.auto_gc = env_gc.auto_gc;
+        }
+        if env_gc.gc_grace_days.is_some() {
+            out.gc_grace_days = env_gc.gc_grace_days;
+        }
+        if env_gc.gc_interval_hours.is_some() {
+            out.gc_interval_hours = env_gc.gc_interval_hours;
+        }
+        if env_gc.min_free.is_some() {
+            out.min_free = env_gc.min_free;
+        }
+        if env_gc.max_free.is_some() {
+            out.max_free = env_gc.max_free;
+        }
+    }
+    out
 }
 
 /// Record granted project caches onto `resolved` so `jdix config` / `explain`
@@ -1161,5 +1199,20 @@ mod tests {
 
         let from_dotconfig = discover_project_files(&dotconfig, Some(&home), &[], Some(&home));
         assert_eq!(from_dotconfig, vec![(dotconfig, home_dotconfig_file)]);
+    }
+
+    #[test]
+    fn global_gc_env_overrides_survive_malformed_config_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("config.toml");
+        std::fs::write(&broken, "this is not = [valid toml\n").unwrap();
+        let env = EnvLayer::new([
+            ("JDIX_AUTO_GC".to_owned(), "false".to_owned()),
+            ("JDIX_GC_GRACE_DAYS".to_owned(), "3".to_owned()),
+        ]);
+        let overrides = load_global_gc_overrides_with(&env, &[(broken, FileScope::Global)]);
+        assert_eq!(overrides.auto_gc, Some(false));
+        assert_eq!(overrides.gc_grace_days, Some(3));
+        assert_eq!(overrides.min_free, None);
     }
 }
