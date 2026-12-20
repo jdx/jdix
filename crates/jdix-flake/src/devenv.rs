@@ -645,9 +645,9 @@ fn local_plan(
         |key: &str| session.substitute(key),
     )?;
     crate::realise::announce(&*session.report, recorded.plan());
-    let http = session.http.clone();
+    let mut send = session.sender();
     let (plan, _receipt) =
-        recorded.realize_dev_shell_trusted_with_downloads(closure, |url: &str| http.get(url))?;
+        recorded.realize_dev_shell_trusted_with_requests(closure, |request| send(request))?;
     Ok(plan)
 }
 
