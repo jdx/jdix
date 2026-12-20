@@ -1582,10 +1582,29 @@ impl<R: Read> Read for Metered<'_, R> {
     }
 }
 
+const COPY_BUF_LEN: usize = 64 * 1024;
+
+// Copy with a larger fixed buffer than `io::copy`'s 8 KiB default to cut
+// syscall and hashing overhead when spooling multi-MiB archives.
+fn copy_buffered(mut reader: impl Read, mut writer: impl Write) -> io::Result<u64> {
+    let mut buf = [0u8; COPY_BUF_LEN];
+    let mut total = 0u64;
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        writer.write_all(&buf[..read])?;
+        total += read as u64;
+    }
+}
+
 // Spool a compressed transfer of at most `limit` bytes to an anonymous file.
 fn spooled_file(store: &Path, reader: impl Read, limit: u64) -> io::Result<File> {
     let mut file = tempfile::tempfile_in(store)?;
-    if io::copy(&mut reader.take(limit + 1), &mut file)? > limit {
+    if copy_buffered(reader.take(limit + 1), &mut file)? > limit {
         return Err(invalid("size exceeded"));
     }
     file.rewind()?;
@@ -1597,7 +1616,7 @@ fn spooled_file(store: &Path, reader: impl Read, limit: u64) -> io::Result<File>
 fn verified_file(store: &Path, reader: impl Read, size: u64, expected: &str) -> io::Result<File> {
     let mut file = tempfile::tempfile_in(store)?;
     let mut writer = CheckedWriter::new(&mut file, size);
-    io::copy(&mut reader.take(size + 1), &mut writer)?;
+    copy_buffered(reader.take(size + 1), &mut writer)?;
     writer.finish(expected)?;
     file.rewind()?;
     Ok(file)
