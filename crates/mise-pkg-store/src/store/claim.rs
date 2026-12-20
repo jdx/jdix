@@ -740,6 +740,7 @@ fn copy_tree_at(
         {
             return Err(invalid("something replaced the copy's new directory"));
         }
+        private(&target, &top)?;
         Ok((target, top))
     });
     let (target, top) = match opened {
@@ -817,6 +818,49 @@ fn aliases(tmp: &str, name: &OsStr) -> bool {
         c => c.to_ascii_lowercase(),
     });
     tmp.chars().all(|c| folded.next() == Some(c)) && folded.next().is_none()
+}
+
+/// Refuse the top of a copy, `made` and open as `file`, if it has an access
+/// control list. On macOS a new entry inherits one from the destination's
+/// directory, and an entry in it can let another user change the copy
+/// before it is published, whatever its mode. Everything below a top with
+/// no list inherits none. On Linux a default ACL's mask follows the mode
+/// a new entry is made with, so it grants no one else anything here.
+fn private(file: &File, made: &rustix::fs::Stat) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // ACLs are read by path, so the path must still name this entry
+        // once read.
+        let path = rustix::fs::getpath(file).map_err(errno)?;
+        let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+        let acl = exacl::getfacl(path, exacl::AclOption::SYMLINK_ACL);
+        let now = rustix::fs::lstat(path).map_err(errno)?;
+        if (now.st_dev, now.st_ino) != (made.st_dev, made.st_ino) {
+            return Err(invalid(
+                "something replaced the copy while its ACL was read",
+            ));
+        }
+        let unsupported = |error: &io::Error| {
+            error.kind() == io::ErrorKind::Unsupported
+                || error.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error())
+        };
+        match acl {
+            Ok(acl) if acl.is_empty() => Ok(()),
+            Ok(_) => Err(invalid(
+                "the destination's directory gives new entries an access control list, \
+                 which could let others change the copy before it is moved into place: \
+                 move the output to a directory without an inheritable ACL",
+            )),
+            Err(error) if unsupported(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (file, made);
+        Ok(())
+    }
 }
 
 /// Whether `name` in `dir` is the entry whose stat was `made`.
@@ -912,7 +956,13 @@ fn copy_entry(
         FileType::RegularFile => {
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
             let mut target = open_at(to, to_name, flags, Mode::RUSR | Mode::WUSR)?;
-            *made = Some(rustix::fs::fstat(&target).map_err(errno)?);
+            let new = rustix::fs::fstat(&target).map_err(errno)?;
+            *made = Some(new);
+            // Only the top of a copy can inherit from a directory not made
+            // here.
+            if below.is_none() {
+                private(&target, &new)?;
+            }
             let flags = OFlags::RDONLY | OFlags::NONBLOCK;
             let mut source = match open_at(from, name, flags, Mode::empty()) {
                 Ok(file) => file,

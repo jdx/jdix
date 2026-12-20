@@ -835,6 +835,41 @@ fn a_copy_out_that_cannot_open_its_own_directory_leaves_nothing() {
     check_sealed_output(&out);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_copy_out_never_fills_a_directory_others_can_change() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    let path = claim.path();
+    sealed_output(&path);
+    // Every new entry in the destination's directory would let another
+    // user add to it, whatever its mode.
+    let parent = root.path().join("shared");
+    fs::create_dir(&parent).unwrap();
+    let flags = exacl::Flag::FILE_INHERIT | exacl::Flag::DIRECTORY_INHERIT;
+    let entry = exacl::AclEntry::allow_user("nobody", exacl::Perm::WRITE, flags);
+    exacl::setfacl(&[&parent], std::slice::from_ref(&entry), None).unwrap();
+    crate::store::FORCE_COPY.set(true);
+    let out = parent.join("out");
+    let error = claim.move_out(&out).unwrap_err();
+    crate::store::FORCE_COPY.set(false);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(error.to_string().contains("access control list"), "{error}");
+    // Nothing is left in the destination's directory, and the output stays
+    // as the build left it.
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    assert_eq!(mode(&path), 0o555);
+    assert_eq!(mode(&path.join("unreadable")), 0o000);
+    // Without the list, it moves.
+    exacl::setfacl(&[&parent], &[], None).unwrap();
+    crate::store::FORCE_COPY.set(true);
+    let moved = claim.move_out(&out);
+    crate::store::FORCE_COPY.set(false);
+    moved.unwrap();
+    check_sealed_output(&out);
+}
+
 #[test]
 fn a_published_copy_is_never_moved_again() {
     let root = store_root();
@@ -939,7 +974,11 @@ fn a_copy_out_never_publishes_a_substitute_for_its_copy() {
             check_sealed_output(&root.path().join("again"));
         }
         let moved_away = root.path().join("moved-away");
-        for dir in [moved_away.join("lib/sealed"), moved_away.clone()] {
+        for dir in [
+            moved_away.join("lib/sealed"),
+            moved_away.join("closed"),
+            moved_away.clone(),
+        ] {
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
         }
     }
