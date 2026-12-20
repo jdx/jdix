@@ -16,9 +16,14 @@
 //! references is itself kept that way. Such an entry is scanned for what
 //! it names on every pass. A scan can only keep more objects, never make
 //! removing another one unsafe.
-use super::{identity, invalid, inventory, metadata, pending_record, read_private_record, store};
+use super::{
+    RootKind, StoreLock, identity, invalid, inventory, is_pending, metadata, pending_record,
+    read_private_record, store,
+};
 use crate::{Compression, Object};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::io::Errno;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -27,8 +32,100 @@ use std::path::{Path, PathBuf};
 
 pub(super) const DIRECTORY: &str = "local-v1";
 const HEADER: &str = "mise-pkg local v1\n";
+const LEASE_HEADER: &str = "mise-pkg unrecorded lease v1\n";
 /// A record names at most one reference per store entry.
 const MAX_RECORD: u64 = 16 << 20;
+
+/// Live lease on a store entry that currently has neither a signed proof nor
+/// a current local record, protecting it if a concurrent warm import or signed
+/// install records the entry while a consumer is still reading it.
+#[must_use]
+pub struct UnrecordedLease {
+    _guard: StoreLock,
+}
+
+fn encode_unrecorded_lease(store_path: &str, nar_hash: &str) -> io::Result<(String, String)> {
+    if metadata::path_hash(store_path).is_none() {
+        return Err(invalid("invalid root path"));
+    }
+    if !nar_hash
+        .strip_prefix("sha256:")
+        .is_some_and(metadata::digest)
+    {
+        return Err(invalid("invalid root metadata"));
+    }
+    let record = format!("{LEASE_HEADER}{store_path}\n{nar_hash}\n");
+    let name = unrecorded_lease_name(&record);
+    Ok((name, record))
+}
+
+fn unrecorded_lease_name(record: &str) -> String {
+    format!(
+        "lease-{}",
+        crate::identity::hex(&Sha256::digest(record.as_bytes()))
+    )
+}
+
+pub(super) fn check_leases<'a>(
+    registry: &Path,
+    lookup: &mut impl FnMut(&str, RootKind) -> io::Result<Option<&'a Object>>,
+) -> io::Result<()> {
+    let directory = registry.join(DIRECTORY);
+    match store::open_private(&directory) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !entry.file_type()?.is_file() {
+            return Err(invalid("unexpected local registry entry"));
+        }
+        if is_pending(&name) {
+            read_private_record(&entry.path(), MAX_RECORD)?;
+            continue;
+        }
+        let Some(name_str) = name.to_str() else {
+            return Err(invalid("unexpected local registry entry"));
+        };
+        if let Some(stem) = name_str.strip_suffix(".local")
+            && stem.len() == HASH
+            && stem.bytes().all(is_hash_byte)
+        {
+            continue;
+        }
+        let (file, record) = read_private_record(&entry.path(), super::MAX_RECORD)?;
+        if name_str != unrecorded_lease_name(&record) {
+            return Err(invalid("invalid unrecorded lease record"));
+        }
+        let bad = || invalid("invalid unrecorded lease record");
+        let mut lines = record
+            .strip_prefix(LEASE_HEADER)
+            .ok_or_else(bad)?
+            .split('\n');
+        let path = lines.next().ok_or_else(bad)?;
+        let hash = lines.next().ok_or_else(bad)?;
+        if !lines.next().is_some_and(str::is_empty)
+            || lines.next().is_some()
+            || metadata::path_hash(path).is_none()
+            || !hash.strip_prefix("sha256:").is_some_and(metadata::digest)
+        {
+            return Err(bad());
+        }
+        match StoreLock::try_exclusive(file) {
+            Ok(_idle) => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(object) = lookup(path, RootKind::Lease)?
+            && object.nar_hash != hash
+        {
+            return Err(invalid("registered root disagrees with signed metadata"));
+        }
+    }
+    Ok(())
+}
 
 /// The length of a store path's hash part.
 const HASH: usize = 32;
@@ -413,7 +510,74 @@ impl super::Registry {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        current(&self.store.join(super::DIRECTORY), store_path, &entry)
+        let registry = self.store.join(super::DIRECTORY);
+        if inventory::has_record(&registry, store_path)? {
+            return Ok(None);
+        }
+        current(&registry, store_path, &entry)
+    }
+
+    /// Lease a verified store entry at `store_path` with `nar_hash` when it
+    /// currently has neither a signed proof nor a current local record.
+    ///
+    /// Returns `Ok(None)` if the entry already has a signed proof or a local
+    /// record for its current inode — lease that recorded [Object] with
+    /// [Self::lease] instead. A stale local record for an earlier inode at the
+    /// same path is ignored. If a concurrent warm import or signed install
+    /// later records the entry while this guard is held, GC treats the live
+    /// guard as a lease on the recorded object regardless of its declared
+    /// references or NAR size, provided `nar_hash` matches.
+    pub fn lease_unrecorded(
+        &self,
+        store_path: &str,
+        nar_hash: &str,
+    ) -> io::Result<Option<UnrecordedLease>> {
+        let (name, record) = encode_unrecorded_lease(store_path, nar_hash)?;
+        let _activity = StoreLock::shared(store::open_private(&self.store)?)?;
+        crate::system::guard(&self.store)?;
+        let registry = self.store.join(super::DIRECTORY);
+        let registry_guard = StoreLock::shared(store::open_private(&registry)?)?;
+        let entry = self
+            .store
+            .join(&store_path[metadata::PREFIX.len()..])
+            .symlink_metadata()?;
+        if !entry.is_file() && !entry.is_dir() {
+            return Err(invalid("unexpected store object type"));
+        }
+        if current(&registry, store_path, &entry)?.is_some()
+            || inventory::has_record(&registry, store_path)?
+        {
+            return Ok(None);
+        }
+        let directory = registry.join(DIRECTORY);
+        match fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        super::sync_directory(registry_guard.file())?;
+        let dir = store::open_private(&directory)?;
+        let path = directory.join(name);
+        let mut pending = pending_record(&directory)?;
+        pending.write_all(record.as_bytes())?;
+        pending.as_file().sync_all()?;
+        let file = match renameat_with(CWD, pending.path(), CWD, &path, RenameFlags::NOREPLACE) {
+            Ok(()) => {
+                pending.disable_cleanup(true);
+                pending.into_file()
+            }
+            Err(Errno::EXIST) => {
+                let (file, existing) = read_private_record(&path, super::MAX_RECORD)?;
+                if existing != record {
+                    return Err(invalid("conflicting unrecorded lease record"));
+                }
+                file
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let guard = StoreLock::shared(file)?;
+        super::sync_directory(&dir)?;
+        Ok(Some(UnrecordedLease { _guard: guard }))
     }
 }
 

@@ -111,6 +111,55 @@ fn overlapping_leases_hand_off_to_durable_roots() {
     assert_eq!(retained.candidate_nar_bytes, 0);
 }
 
+#[test]
+fn a_signed_object_is_found_by_its_path_to_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let cache = fixture();
+    assert_eq!(registry.signed(ROOT).unwrap(), None);
+    drop(
+        registry
+            .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+            .unwrap(),
+    );
+    // The object as authenticated, though read without the key.
+    let object = identity(&cache);
+    let found = registry.signed(ROOT).unwrap().unwrap();
+    assert_eq!(found, object);
+    // It leases, and the lease keeps it through reclaim long past grace.
+    let lease = registry.lease(&found).unwrap();
+    for now in [1, 100] {
+        let reclaimed = registry
+            .reclaim(&cache.client, now, 10, 10, || Ok(vec![]))
+            .unwrap();
+        assert_eq!(reclaimed.objects, 0);
+    }
+    drop(lease);
+    // A proof that no longer matches the identity recorded with it is
+    // refused, never taken for another object.
+    let proof = store
+        .join(".mise-pkg-roots-v1/narinfo-v1")
+        .join(format!("{}.narinfo", &NAME[..32]));
+    let text = fs::read_to_string(&proof).unwrap();
+    let size = format!("NarSize: {}", object.nar_size);
+    fs::write(&proof, text.replace(&size, "NarSize: 1")).unwrap();
+    let error = registry.signed(ROOT).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    fs::write(&proof, text).unwrap();
+    // Unrooted, it goes once grace has passed again, and with nothing at
+    // the path, there is nothing to lease.
+    let reclaim = |now| {
+        registry
+            .reclaim(&cache.client, now, 10, 10, || Ok(vec![]))
+            .unwrap()
+            .objects
+    };
+    assert_eq!(reclaim(200), 0);
+    assert_eq!(reclaim(211), 1);
+    assert_eq!(registry.signed(ROOT).unwrap(), None);
+}
+
 // This is the same synthetic test executable running without inherited
 // environment or credentials. Exit directly to skip every Rust destructor.
 #[test]

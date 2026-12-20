@@ -20,6 +20,7 @@ mod inventory;
 mod links;
 mod local;
 
+pub use local::UnrecordedLease;
 pub(crate) use local::{clear as clear_local, record as record_local};
 mod reclaim;
 pub use install::LeasedInstall;
@@ -664,6 +665,7 @@ impl Registry {
                 return Err(invalid("registered root disagrees with signed metadata"));
             }
         }
+        local::check_leases(&self.store.join(DIRECTORY), &mut lookup)?;
         Ok(())
     }
 }
