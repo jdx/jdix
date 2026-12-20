@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- *(nix-build)* avoid read_dir order assumption in go_proxy receipt replay test ([#703](https://github.com/jdx/jdix/pull/703))
 - *(deps)* update base64, sha1, and sha2 ([#678](https://github.com/jdx/jdix/pull/678))
 
 ### Other
