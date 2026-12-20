@@ -1,4 +1,3 @@
-use crate::prompt;
 use mise_pkg_store::system::{self, Action, Plan, Status, Sudo};
 use std::error::Error;
 use usage_rs::{Args, Run, Subcommands};
@@ -119,24 +118,25 @@ fn apply(action: Action, dry_run: bool, yes: bool) -> Result<()> {
         println!("Dry run: nothing was changed.");
         return Ok(());
     }
-    if !yes {
-        if !prompt::interactive() {
-            let verb = match action {
-                Action::Setup => "setup",
-                Action::Teardown => "teardown",
-            };
-            return Err(format!(
-                "nothing was changed: confirming needs a terminal on stdin and stderr, outside CI. To run the plan, run: mise-pkg store system {verb} --yes"
-            )
-            .into());
-        }
-        if !prompt::ask("Run the remaining steps as root?")? {
-            return Err("cancelled. Nothing was changed".into());
-        }
+    let command = match action {
+        Action::Setup => "mise-pkg store system setup",
+        Action::Teardown => "mise-pkg store system teardown",
+    };
+    if !prompter().confirm_destructive("Run the remaining steps as root?", yes, command)? {
+        return Err("cancelled. Nothing was changed".into());
     }
     plan.run(&mut Sudo)
         .map_err(|e| format!("{e}. Steps before it are done. Run the command again to continue"))?;
     finish(action)
+}
+
+/// Who answers questions. A unit test never asks the terminal it runs in.
+fn prompter() -> jdix_ui::prompt::Prompter {
+    if cfg!(test) {
+        jdix_ui::prompt::Prompter::unattended()
+    } else {
+        jdix_ui::prompt::Prompter::from_env()
+    }
 }
 
 fn print_plan(plan: &Plan, what: &str) {
