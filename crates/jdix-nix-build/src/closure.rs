@@ -363,6 +363,7 @@ impl ClosurePlan {
             }
         };
         let mut cached = Vec::new();
+        let mut found_paths: Vec<&str> = Vec::new();
         let mut local: Vec<&str> = Vec::new();
         // Uncached fixed outputs, with the mirrors list each one reads, or
         // why its fetcher is unsupported. A sibling with the same output may
@@ -389,7 +390,7 @@ impl ClosurePlan {
                 derivations.check_buildable(drv)?;
             }
             for (name, path) in found {
-                cache.install(path)?;
+                found_paths.push(path);
                 cached.push(CachedOutput {
                     drv: drv.to_owned(),
                     output: name.to_owned(),
@@ -458,6 +459,7 @@ impl ClosurePlan {
             }
             local.push(drv);
         }
+        cache.install_many(&found_paths)?;
 
         let store_path = match output {
             Some(output) => derivations.output(root, output)?.to_owned(),
@@ -493,6 +495,7 @@ impl ClosurePlan {
             }
         }
         let mut required_sources = BTreeSet::new();
+        let mut cached_sources = Vec::new();
         // A development shell also mounts its own sources and runs stdenv's
         // shell, even when nothing is built.
         let shell_inputs = match output {
@@ -507,7 +510,13 @@ impl ClosurePlan {
                 }
                 for src in &edges.srcs {
                     let path = format!("{STORE}{src}");
-                    cache.source(&path, root, &sources, &mut required_sources)?;
+                    cache.source(
+                        &path,
+                        root,
+                        &sources,
+                        &mut required_sources,
+                        &mut cached_sources,
+                    )?;
                     paths.insert(path);
                 }
                 let shell = derivations.shell(root)?;
@@ -520,8 +529,12 @@ impl ClosurePlan {
                 Some(_) => None,
                 None => Some(derivations.shell(root)?),
             };
-            let mut local_sources =
-                cache.finish_inputs(shell.as_deref(), required_sources, &sources)?;
+            let mut local_sources = cache.finish_inputs(
+                shell.as_deref(),
+                cached_sources,
+                required_sources,
+                &sources,
+            )?;
             cache.install_fixed_nars(supplied, &mut local_sources)?;
             return Ok(Self {
                 output: output.unwrap_or_default().to_owned(),
@@ -670,7 +683,13 @@ impl ClosurePlan {
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
                 if !supplied.contains_key(path.as_str()) {
-                    cache.source(&path, drv, sources, &mut required_sources)?;
+                    cache.source(
+                        &path,
+                        drv,
+                        sources,
+                        &mut required_sources,
+                        &mut cached_sources,
+                    )?;
                 }
                 bindings.insert(Input::Source(src.clone()), path);
             }
@@ -692,7 +711,8 @@ impl ClosurePlan {
             true => Some(derivations.shell(root)?),
             false => None,
         };
-        let mut local_sources = cache.finish_inputs(shell.as_deref(), required_sources, sources)?;
+        let mut local_sources =
+            cache.finish_inputs(shell.as_deref(), cached_sources, required_sources, sources)?;
         cache.install_fixed_nars(supplied, &mut local_sources)?;
         let sandbox_paths = shell
             .into_iter()
@@ -1219,6 +1239,7 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         drv: &str,
         sources: &BTreeMap<String, &[u8]>,
         local: &mut BTreeSet<String>,
+        cached: &mut Vec<String>,
     ) -> Result<(), BuildError> {
         if sources.contains_key(path) {
             local.insert(path.to_owned());
@@ -1229,12 +1250,16 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
                 "source {path} of {drv} is not in the binary cache"
             )));
         }
-        self.install(path)
+        if !self.objects.contains_key(path) {
+            cached.push(path.to_owned());
+        }
+        Ok(())
     }
 
     fn finish_inputs(
         &mut self,
         shell: Option<&str>,
+        mut cached_sources: Vec<String>,
         required_sources: BTreeSet<String>,
         sources: &BTreeMap<String, &[u8]>,
     ) -> Result<BTreeSet<String>, BuildError> {
@@ -1245,8 +1270,10 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
                     "sandbox /bin/sh: {shell} is not in the binary cache"
                 )));
             }
-            self.install(&shell_object)?;
+            cached_sources.push(shell_object);
         }
+        let paths: Vec<&str> = cached_sources.iter().map(String::as_str).collect();
+        self.install_many(&paths)?;
         self.install_sources(required_sources, sources)
     }
 
@@ -1320,8 +1347,17 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
     }
 
     fn install_many(&mut self, paths: &[&str]) -> Result<(), BuildError> {
+        let mut seen = BTreeSet::new();
+        let pending: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|path| !self.objects.contains_key(*path) && seen.insert(*path))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
         let installed = self.client.install_verbatim_many_checked_after(
-            paths,
+            &pending,
             self.store,
             &mut self.verified,
             |key| self.transport.get(key),
