@@ -32,9 +32,9 @@ impl<'a> Eval<'a> {
         // of attributes. Only a demanded output needs its own field copy.
         let mut outputs = Vec::new();
         for &id in names.iter() {
-            let Head::String(name) = self.force(id, depth)? else {
-                return Err(Error::Type("string derivation output name"));
-            };
+            let name = self
+                .force(id, depth)?
+                .plain_string("string derivation output name")?;
             self.charge_insert(&name, fields.len())?;
             let output = self.internal_field(Thunk::Busy)?;
             fields.insert(FieldName::from(name.to_string()), output);

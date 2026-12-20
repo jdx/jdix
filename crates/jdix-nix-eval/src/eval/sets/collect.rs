@@ -18,9 +18,9 @@ impl<'a> Eval<'a> {
         list: Id,
         depth: usize,
     ) -> Result<Head<'a>> {
-        let Head::String(name) = self.force(name, depth)? else {
-            return Err(Error::Type("string name in catAttrs"));
-        };
+        let name = self
+            .force(name, depth)?
+            .plain_string("string name in catAttrs")?;
         let Head::List(items) = self.force(list, depth)? else {
             return Err(Error::Type("list argument to catAttrs"));
         };

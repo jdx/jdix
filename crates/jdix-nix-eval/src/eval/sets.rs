@@ -55,9 +55,9 @@ impl<'a> Eval<'a> {
         // lookup, including names already seen, before comparing strings.
         let mut removed = BTreeSet::new();
         for &id in items.iter() {
-            let Head::String(name) = self.force(id, depth)? else {
-                return Err(Error::Type("string name in removeAttrs"));
-            };
+            let name = self
+                .force(id, depth)?
+                .plain_string("string name in removeAttrs")?;
             self.charge_insert(&name, removed.len())?;
             removed.insert(name.text);
         }
@@ -121,9 +121,9 @@ impl<'a> Eval<'a> {
             let name_id = self
                 .lookup(&fields, "name")?
                 .ok_or_else(|| Error::Missing("name".into()))?;
-            let Head::String(name) = self.force(name_id, depth)? else {
-                return Err(Error::Type("string name in listToAttrs"));
-            };
+            let name = self
+                .force(name_id, depth)?
+                .plain_string("string name in listToAttrs")?;
             self.charge_insert(&name, result.len())?;
             result
                 .entry(FieldName::from(name.to_string()))

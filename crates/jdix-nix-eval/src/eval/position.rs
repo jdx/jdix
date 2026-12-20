@@ -67,9 +67,9 @@ impl<'a> Eval<'a> {
     ) -> Result<super::Head<'a>> {
         use crate::Error;
 
-        let Head::String(name) = self.force(name, depth)? else {
-            return Err(Error::Type("string attribute name"));
-        };
+        let name = self
+            .force(name, depth)?
+            .plain_string("string attribute name")?;
         let fields = match self.force(set, depth)? {
             Head::Set(fields) => fields,
             Head::Builtins => return Ok(Head::Null),

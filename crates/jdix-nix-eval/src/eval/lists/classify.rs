@@ -75,9 +75,9 @@ impl<'a> Eval<'a> {
         let mut groups = BTreeMap::new();
         for &item in items.iter() {
             self.charge(128)?;
-            let Head::String(name) = self.apply(func.clone(), item, depth + 1)? else {
-                return Err(Error::Type("string key from groupBy"));
-            };
+            let name = self
+                .apply(func.clone(), item, depth + 1)?
+                .plain_string("string key from groupBy")?;
             self.charge_insert(&name, groups.len())?;
             groups.entry(name.text).or_insert_with(Vec::new).push(item);
         }

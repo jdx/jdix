@@ -23,10 +23,9 @@ impl<'a> Eval<'a> {
             let key = match name {
                 Name::Static(key) => key.as_str(),
                 Name::Dynamic(expr) => {
-                    let Head::String(key) = self.evaluate(expr, env, depth + 1)? else {
-                        return Err(Error::Type("string attribute name"));
-                    };
-                    computed = key;
+                    computed = self
+                        .evaluate(expr, env, depth + 1)?
+                        .plain_string("string attribute name")?;
                     &computed
                 }
             };

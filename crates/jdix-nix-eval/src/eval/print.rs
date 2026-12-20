@@ -71,6 +71,7 @@ impl<'a> Eval<'a> {
                 self.charge(text.len())?;
                 Printed::String(text.to_string())
             }
+            Head::ByteString(..) => return Err(Error::Unsupported("non-UTF-8 string")),
             path @ (Head::Path(_) | Head::LexicalPath(..)) => {
                 // Display the original path, as XML does, without a copy.
                 let mut text = super::StringBuffer::default();
@@ -255,6 +256,7 @@ impl<'a> Eval<'a> {
                     eval.charge(text.len())?;
                     Ok(Some(text.to_string()))
                 }
+                Head::ByteString(..) => Err(Error::Unsupported("non-UTF-8 string")),
                 _ => Err(Error::Type("derivation path string")),
             }
         };

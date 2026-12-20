@@ -61,8 +61,8 @@ impl<'a> Eval<'a> {
             (Arithmetic::Add, Head::Float(x), Head::Float(y)) => return float_sum(0.0 + x, y),
             (
                 Arithmetic::Add,
-                x @ (Head::String(_) | Head::ContextString(..)),
-                y @ (Head::String(_) | Head::ContextString(..)),
+                x @ (Head::String(_) | Head::ContextString(..) | Head::ByteString(..)),
+                y @ (Head::String(_) | Head::ContextString(..) | Head::ByteString(..)),
             ) => {
                 let mut output = StringBuffer::default();
                 self.append_string(&mut output, x)?;
@@ -72,9 +72,13 @@ impl<'a> Eval<'a> {
             #[cfg(feature = "verified-sources")]
             (
                 Arithmetic::Add,
-                x @ (Head::String(_) | Head::ContextString(..) | Head::Set(_)),
+                x @ (Head::String(_)
+                | Head::ContextString(..)
+                | Head::ByteString(..)
+                | Head::Set(_)),
                 y @ (Head::String(_)
                 | Head::ContextString(..)
+                | Head::ByteString(..)
                 | Head::Set(_)
                 | Head::Path(_)
                 | Head::LexicalPath(..)),
@@ -100,6 +104,17 @@ impl<'a> Eval<'a> {
                 if path.is_empty() =>
             {
                 self.raw_path(tree, &suffix)?
+            }
+            (
+                Arithmetic::Add,
+                Head::Raw(..) | Head::RawPath(..) | Head::Path(_),
+                Head::ByteString(_, None),
+            ) => return Err(crate::Error::Unsupported("non-UTF-8 string")),
+            #[cfg(feature = "verified-sources")]
+            (Arithmetic::Add, Head::LexicalPath(..), Head::ByteString(_, None))
+                if self.archive_mode() =>
+            {
+                return Err(crate::Error::Unsupported("non-UTF-8 string"));
             }
             #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::Path(base), Head::String(suffix)) if self.archive_mode() => {

@@ -98,6 +98,7 @@ impl<'a> Eval<'a> {
                 self.merge_context(&mut xml.buffer.context, &context)?;
                 xml.scalar("string", &text)
             }
+            Head::ByteString(..) => Err(Error::Unsupported("non-UTF-8 string")),
             #[cfg(feature = "verified-sources")]
             value @ (Head::Path(_) | Head::LexicalPath(..)) => {
                 // XML displays the original path without copying it to the store.

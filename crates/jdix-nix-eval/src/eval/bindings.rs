@@ -70,6 +70,7 @@ impl<'a> Eval<'a> {
             let name = match self.evaluate(key, &scope, depth + 1)? {
                 Head::Null => continue,
                 Head::String(name) => name,
+                Head::ByteString(_, None) => return Err(Error::Unsupported("non-UTF-8 string")),
                 _ => return Err(Error::Type("string or null attribute name")),
             };
             self.charge_insert(&name, all.len())?;

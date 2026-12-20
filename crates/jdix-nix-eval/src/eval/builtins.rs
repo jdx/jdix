@@ -189,9 +189,9 @@ impl<'a> Eval<'a> {
             Primitive::GetEnv => {
                 // Pure Nix still forces and type-checks the name. Never
                 // consult the process environment, even for an empty name.
-                let Head::String(name) = self.force(arg, depth)? else {
-                    return Err(Error::Type("string argument to getEnv"));
-                };
+                let name = self
+                    .force(arg, depth)?
+                    .plain_string("string argument to getEnv")?;
                 // Only an explicitly impure caller supplies variables.
                 let value = self
                     .environment
@@ -260,7 +260,8 @@ impl<'a> Eval<'a> {
                     depth + 1,
                     Coercion::StringOnly,
                 )?;
-                Err(Error::Abort(message.text))
+                let (message, _) = message.into_text()?;
+                Err(Error::Abort(message))
             }
             Primitive::Floor | Primitive::Ceil => {
                 let rounded = match self.force(arg, depth)? {
@@ -287,9 +288,9 @@ impl<'a> Eval<'a> {
             Primitive::Is(expected) => Ok(Head::Bool(self.kind(arg, depth)? == expected)),
             #[cfg(feature = "verified-sources")]
             Primitive::Placeholder => {
-                let Head::String(name) = self.force(arg, depth)? else {
-                    return Err(Error::Type("string argument to placeholder"));
-                };
+                let name = self
+                    .force(arg, depth)?
+                    .plain_string("string argument to placeholder")?;
                 self.charge(128 + name.len())?;
                 Ok(Head::String(
                     jdix_store::identity::placeholder(&name).into(),
@@ -301,12 +302,9 @@ impl<'a> Eval<'a> {
             Primitive::Warn(Some(message)) => {
                 // Evaluate the message first, without writing untrusted archive
                 // text to the embedding application's stderr.
-                if !matches!(
-                    self.force(message, depth)?.without_context(),
-                    Head::String(_)
-                ) {
-                    return Err(Error::Type("string warning message"));
-                }
+                self.force(message, depth)?
+                    .without_context()
+                    .plain_string("string warning message")?;
                 self.force(arg, depth)
             }
             #[cfg(feature = "verified-sources")]
@@ -382,10 +380,14 @@ impl<'a> Eval<'a> {
                     // its verified tree are unchanged, as crane's
                     // `findCargoFiles` relies on for `readDir`.
                     _ => {
-                        return Ok(Head::String(super::Plain {
-                            text: text.text.into(),
-                            origin: text.origin,
-                        }));
+                        let origin = text.origin.clone();
+                        text.context = super::context::Context::new();
+                        let head = text.finish();
+                        if let Head::String(mut plain) = head {
+                            plain.origin = origin;
+                            return Ok(Head::String(plain));
+                        }
+                        return Ok(head);
                     }
                 }
                 Ok(text.finish())
@@ -456,9 +458,9 @@ impl<'a> Eval<'a> {
             Primitive::HasAttr(None) => Ok(Head::Primitive(Primitive::HasAttr(Some(arg)))),
             Primitive::GetAttr(None) => Ok(Head::Primitive(Primitive::GetAttr(Some(arg)))),
             Primitive::HasAttr(Some(key)) | Primitive::GetAttr(Some(key)) => {
-                let Head::String(key) = self.force(key, depth)? else {
-                    return Err(Error::Type("string attribute name"));
-                };
+                let key = self
+                    .force(key, depth)?
+                    .plain_string("string attribute name")?;
                 let set = self.force(arg, depth)?;
                 if matches!(op, Primitive::GetAttr(_)) {
                     return self.select(set, &key, depth);
@@ -551,10 +553,10 @@ impl<'a> Eval<'a> {
                         Coercion::PathName
                     },
                 )?;
-                let StringBuffer { text, context, .. } = text;
                 if matches!(op, Primitive::StringLength) {
                     return Ok(Head::Int(text.len() as i64));
                 }
+                let (text, context) = text.into_text()?;
                 // Nix splits on literal slashes on every host. Only baseNameOf
                 // drops one trailing slash. Neither operation normalizes paths.
                 self.charge(text.len() + 1)?;
@@ -627,10 +629,13 @@ impl<'a> Eval<'a> {
                     vec![("success".into(), success), ("value".into(), value)].into(),
                 )))
             }
-            Primitive::Throw => match self.force(arg, depth)?.without_context() {
-                Head::String(message) => Err(Error::Throw(message.to_string())),
-                _ => Err(Error::Type("string argument to throw")),
-            },
+            Primitive::Throw => {
+                let message = self
+                    .force(arg, depth)?
+                    .without_context()
+                    .plain_string("string argument to throw")?;
+                Err(Error::Throw(message.to_string()))
+            }
         }
     }
 

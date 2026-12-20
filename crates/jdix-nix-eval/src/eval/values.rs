@@ -81,6 +81,7 @@ impl<'a> Eval<'a> {
                 self.charge(s.len())?;
                 Ok(Value::String(s.to_string()))
             }
+            Head::ByteString(..) => Err(Error::Unsupported("non-UTF-8 string")),
             Head::List(items) => {
                 if ancestors
                     .iter()

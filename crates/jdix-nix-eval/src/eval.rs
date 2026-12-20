@@ -165,6 +165,9 @@ enum Head<'a> {
     Float(f64),
     String(Plain),
     ContextString(Rc<str>, Rc<Context>),
+    // Bytes produced when substring cuts inside a multibyte character.
+    // Rejoining valid UTF-8 normalizes back to String or ContextString.
+    ByteString(Rc<[u8]>, Option<Rc<Context>>),
     Path(Rc<SourcePath>),
     // Lexical paths are inert. A verified closure may remember which typed
     // archive root we ascended from, solely to return to that same root.
