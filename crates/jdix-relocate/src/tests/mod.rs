@@ -8,6 +8,7 @@ mod existing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fingerprint;
 mod fuzz;
+mod ghc_iface;
 mod gnu_archive;
 #[cfg(target_os = "linux")]
 mod link;
