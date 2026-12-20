@@ -223,23 +223,32 @@ impl<'a> Eval<'a> {
             Err(error) => return Err(error),
         };
         let (tree, relative) = base.target();
-        let joined = match suffix.strip_prefix('/') {
-            Some(rest) => crate::bundle::lexical_join(relative, rest).ok_or(error.clone())?,
+        let raw = match suffix.strip_prefix('/') {
+            Some(rest) => format!("{relative}/{rest}"),
             None if relative.is_empty() => return Err(error),
             None => format!("{relative}{suffix}"),
         };
-        let ordinary = !joined.contains(['\0', '\\', ':'])
-            && joined
-                .split('/')
-                .all(|part| !matches!(part, "" | "." | ".."));
-        if !ordinary || !joined.split('/').any(|part| part.len() > 255) {
+        if !raw.split('/').any(|part| part.len() > 255) {
+            return Err(error);
+        }
+        let joined = match suffix.strip_prefix('/') {
+            Some(rest) => crate::bundle::lexical_join(relative, rest).ok_or(error.clone())?,
+            None => crate::bundle::lexical_join(String::new(), &raw).ok_or(error.clone())?,
+        };
+        if joined.contains(['\0', '\\', ':']) {
+            return Err(error);
+        }
+        // A long component cancelled by `..` leaves a valid archive path.
+        if joined.is_empty() || !joined.split('/').any(|part| part.len() > 255) {
+            return Ok(Head::Path(Rc::new(
+                crate::bundle::SourcePath::archive_entry(tree, &joined)?,
+            )));
+        }
+        if joined.len() > crate::bundle::MAX_PATH {
             return Err(error);
         }
         let (_, root) = self.archive(tree)?;
         let text = format!("{root}/{joined}");
-        if text.len() > crate::bundle::MAX_PATH {
-            return Err(error);
-        }
         Ok(Head::LexicalPath(text.into(), None))
     }
 }
@@ -248,7 +257,7 @@ impl<'a> Eval<'a> {
 /// already charged, and its result by the longest path an archive allows.
 #[cfg(feature = "verified-sources")]
 fn lexical_join(text: &str) -> Result<String> {
-    if text.contains('\0') || text.len() > 2 * crate::bundle::MAX_PATH {
+    if text.contains('\0') {
         return Err(Error::InvalidSourcePath);
     }
     let joined = crate::parse::canonical_absolute(text);
