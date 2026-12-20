@@ -54,23 +54,23 @@ pub struct Installed {
 
 /// Objects that verbatim installs into one store verified, each with the
 /// signed NAR size and hash it matched, and the identity of its root and
-/// fingerprint manifest just after. See
-/// [Client::install_verbatim_many_checked_after].
+/// fingerprint manifest read right after, while that install still held the
+/// store. See [Client::install_verbatim_many_checked_after].
 #[derive(Debug, Default, Clone)]
 pub struct VerifiedObjects(HashMap<String, (u64, String, fingerprint::Evidence)>);
 
 impl VerifiedObjects {
-    /// Add what a verbatim install into the store returned. An object
-    /// without a fingerprint manifest is left out, and checked each time.
-    pub fn extend(&mut self, installed: &[Installed]) {
-        for entry in installed {
-            let (Some(store), Some(name)) = (entry.path.parent(), entry.path.file_name()) else {
-                continue;
-            };
-            if let Some(evidence) = fingerprint::evidence(store, name) {
-                let object = &entry.object;
+    /// Record `object`, just verified in `store`. One without a fingerprint
+    /// manifest is not kept, and is checked each time.
+    fn record(&mut self, object: &Object, store: &Path) {
+        let name = OsStr::new(&object.store_path[PREFIX.len()..]);
+        match fingerprint::evidence(store, name) {
+            Some(evidence) => {
                 let verified = (object.nar_size, object.nar_hash.clone(), evidence);
                 self.0.insert(object.store_path.clone(), verified);
+            }
+            None => {
+                self.0.remove(&object.store_path);
             }
         }
     }
@@ -333,22 +333,23 @@ impl Client {
         fetch: impl FnMut(&str) -> io::Result<R>,
         validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
     ) -> Result<Vec<Installed>, E> {
-        let verified = VerifiedObjects::default();
-        self.install_verbatim_many_checked_after(roots, store, &verified, fetch, validate)
+        let mut verified = VerifiedObjects::default();
+        self.install_verbatim_many_checked_after(roots, store, &mut verified, fetch, validate)
     }
 
     /// Like [Self::install_verbatim_many_checked], reusing each object in
     /// `verified` without checking it again if it was verified against the
     /// NAR this selection signs and its root and fingerprint manifest are
-    /// unchanged since. Fill `verified` only from installs into the same
-    /// `store` moments before, as the installs of one plan do root by root,
-    /// so that the objects their closures share are checked once. Removing
-    /// the object or [forget_verbatim_fingerprints] voids its entry.
+    /// unchanged since, and adding each object this install verifies. Pass
+    /// the same `verified` to the installs into one `store` that run moments
+    /// apart, as one plan's do root by root, so that the objects their
+    /// closures share are checked once. Removing the object or
+    /// [forget_verbatim_fingerprints] voids its entry.
     pub fn install_verbatim_many_checked_after<R: Read, E: From<Error>>(
         &self,
         roots: &[&str],
         store: &Path,
-        verified: &VerifiedObjects,
+        verified: &mut VerifiedObjects,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
         validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
     ) -> Result<Vec<Installed>, E> {
@@ -379,7 +380,7 @@ impl Client {
                 roots,
                 store,
                 &mut caches,
-                (verbatim, &VerifiedObjects::default()),
+                (verbatim, &mut VerifiedObjects::default()),
                 |_| Ok(()),
                 check,
             )?,
@@ -415,20 +416,20 @@ impl Client {
             &[root],
             store,
             caches,
-            (true, &VerifiedObjects::default()),
+            (true, &mut VerifiedObjects::default()),
             validate,
             |_| Ok(()),
         )
     }
 
     /// Install `roots` as their own closures, with the verbatim layout or not.
-    /// A verbatim install reuses the objects in `trusted` that were present
-    /// before it started without checking them.
+    /// A verbatim install reuses the objects `trusted` vouches for without
+    /// checking them, and records in it each object it verifies.
     fn install_with<R: Read, E: From<Error>>(
         roots: &[&str],
         store: &Path,
         caches: &mut [CacheSource<'_, R>],
-        (verbatim, trusted): (bool, &VerifiedObjects),
+        (verbatim, trusted): (bool, &mut VerifiedObjects),
         validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
         mut check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
     ) -> Result<Option<Vec<Installed>>, E> {
@@ -597,6 +598,12 @@ impl Client {
                 || check(InstallEvent::Publishing(object)),
             )
             .map_err(local)?;
+            // Read while this install holds the store, which removing an
+            // object or resetting fingerprints must hold alone, so the
+            // identity is that of the object just verified.
+            if verbatim {
+                trusted.record(object, &store);
+            }
             let mut report = |object: &Object, lock: Option<&StoreLock>| {
                 check(InstallEvent::Verified(object, lock)).map_err(|source| Error::Store {
                     path: object.store_path.clone(),

@@ -841,17 +841,26 @@ fn objects_the_caller_verified_are_not_checked_again() {
         make_writable(&object, 0).unwrap();
         fs::remove_dir_all(&object).unwrap();
     };
+    // The install records what it verifies, while it holds the store.
     let verify = || {
-        let installed = dep.client.install_verbatim(DEP, &store, &fetch).unwrap();
         let mut verified = VerifiedObjects::default();
-        verified.extend(&installed);
-        (installed, verified)
-    };
-    let install = |verified: &VerifiedObjects| {
-        root.client
-            .install_verbatim_many_checked_after(&[ROOT], &store, verified, &fetch, |_| {
+        let installed = dep
+            .client
+            .install_verbatim_many_checked_after(&[DEP], &store, &mut verified, &fetch, |_| {
                 Ok::<_, Error>(())
             })
+            .unwrap();
+        (installed, verified)
+    };
+    // Each attempt starts from the same record.
+    let install = |verified: &VerifiedObjects| {
+        root.client.install_verbatim_many_checked_after(
+            &[ROOT],
+            &store,
+            &mut verified.clone(),
+            &fetch,
+            |_| Ok::<_, Error>(()),
+        )
     };
     let refused = |verified: &VerifiedObjects| {
         let error = install(verified).unwrap_err();
@@ -859,10 +868,10 @@ fn objects_the_caller_verified_are_not_checked_again() {
     };
     let (installed, verified) = verify();
     // The same path verified against another signed NAR vouches for nothing.
-    let mut other = installed.clone();
-    other[0].object.nar_hash = nix_hash(&[0; 32]);
+    let mut other = installed[0].object.clone();
+    other.nar_hash = nix_hash(&[0; 32]);
     let mut elsewhere = VerifiedObjects::default();
-    elsewhere.extend(&other);
+    elsewhere.record(&other, &store);
     edit();
     install(&verified).unwrap();
     refused(&VerifiedObjects::default());

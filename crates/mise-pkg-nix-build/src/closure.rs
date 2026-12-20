@@ -1089,7 +1089,7 @@ struct Cache<'a, F> {
     store: &'a Path,
     transport: Transport<F>,
     objects: BTreeMap<String, LocalObject>,
-    /// What this plan's installs returned. A later root reuses these
+    /// What this plan's installs verified. A later root reuses these
     /// without checking them again, so shared objects are checked once.
     verified: VerifiedObjects,
 }
@@ -1205,11 +1205,10 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         let installed = self.client.install_verbatim_many_checked_after(
             paths,
             self.store,
-            &self.verified,
+            &mut self.verified,
             |key| self.transport.get(key),
             |objects| check_imports(&self.imported_outputs, objects),
         )?;
-        self.verified.extend(&installed);
         for entry in installed {
             let object = local_object(entry);
             self.objects.insert(object.store_path.clone(), object);
