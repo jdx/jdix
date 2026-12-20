@@ -420,6 +420,7 @@ fn closure() -> FlakeClosure {
         derivations,
         sources: [BUILDER, BOOT].map(String::from).into(),
         generated_sources: BTreeMap::new(),
+        generated_text_references: BTreeMap::new(),
         source_derivations: BTreeMap::new(),
         imported_outputs: BTreeMap::new(),
     }
@@ -1803,6 +1804,12 @@ fn to_file_referencing_discarded_drv_stages_drv_closure() {
         .map(|k| format!("/nix/store/{k}"))
         .unwrap();
     assert!(pkg.source_derivations.contains_key(&dep_drv));
+    assert!(
+        pkg.generated_text_references
+            .get(&ref_file)
+            .is_some_and(|refs| refs.contains(&fixture_drv)),
+        "expected generated_text_references for {ref_file} to contain {fixture_drv}"
+    );
 
     // Also verify `collect_source_derivations` follows `.drv` paths inside a
     // generated source NAR even when the `.drv` is not a direct `inputSrcs` edge.
@@ -1819,10 +1826,12 @@ fn to_file_referencing_discarded_drv_stages_drv_closure() {
         .unwrap()
         .to_owned();
     let old_name = ref_file.strip_prefix("/nix/store/").unwrap().to_owned();
-    pkg.sources.remove(&ref_file);
-    pkg.sources.insert(generated_path.clone());
-    let root_drv = pkg.drv_path.clone();
-    let srcs = pkg.derivations.get_mut(&root_drv).unwrap().json["inputs"]["srcs"]
+    let mut copied_pkg = pkg.clone();
+    copied_pkg.sources.remove(&ref_file);
+    copied_pkg.sources.insert(generated_path.clone());
+    copied_pkg.generated_text_references.remove(&ref_file);
+    let root_drv = copied_pkg.drv_path.clone();
+    let srcs = copied_pkg.derivations.get_mut(&root_drv).unwrap().json["inputs"]["srcs"]
         .as_array_mut()
         .unwrap();
     for src in srcs.iter_mut() {
@@ -1830,7 +1839,53 @@ fn to_file_referencing_discarded_drv_stages_drv_closure() {
             *src = serde_json::json!(generated_name);
         }
     }
-    pkg.generated_sources.insert(generated_path, ref_nar);
+    copied_pkg
+        .generated_sources
+        .insert(generated_path.clone(), ref_nar);
+
+    // A copied/filtered NAR in `generated_sources` (NOT in
+    // `generated_text_references`) that merely contains a retained `.drv`
+    // path string must NOT stage that recipe or its dependencies.
+    let mut copied_cache = FakeCache::new();
+    copied_cache.add(
+        &boot_out,
+        Node::Dir(vec![(
+            "bin",
+            Node::Dir(vec![("sh", Node::File(b"sh".to_vec(), true))]),
+        )]),
+        &[],
+    );
+    copied_cache.add(
+        &stdenv_out,
+        Node::Dir(vec![("setup", Node::File(b"".to_vec(), false))]),
+        &[&boot_out],
+    );
+    let copied_client = copied_cache.client();
+    let copied_dirs = Dirs::new();
+    let copied_plan = root
+        .plan(
+            &copied_pkg,
+            None,
+            &copied_client,
+            copied_dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| copied_cache.fetch(key),
+        )
+        .unwrap();
+    assert!(!copied_cache.requested(&fixture_drv));
+    assert!(!copied_cache.requested(&dep_drv));
+    assert!(
+        copied_plan
+            .objects()
+            .all(|o| o.store_path != fixture_drv && o.store_path != dep_drv),
+        "reference-free copied file must not stage retained .drv recipes"
+    );
+
+    // When `generated_text_references` records the real `.drv` reference,
+    // `collect_source_derivations` stages both `fixture.drv` and `dep.drv`.
+    pkg = copied_pkg;
+    pkg.generated_text_references
+        .insert(generated_path, [fixture_drv.clone()].into_iter().collect());
 
     let mut cache = FakeCache::new();
     cache.add(

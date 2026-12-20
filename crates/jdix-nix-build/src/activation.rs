@@ -1207,6 +1207,8 @@ struct StoredResult {
     // Bodies follow the JSON document in this order.
     generated_sources: Vec<String>,
     #[serde(default)]
+    generated_text_references: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
     source_derivations: BTreeMap<String, String>,
     program: Option<String>,
     ignored_nix_config: Vec<String>,
@@ -1226,6 +1228,7 @@ impl From<&ResolvedInstallable> for StoredResult {
                 .collect(),
             sources: closure.sources.clone(),
             generated_sources: closure.generated_sources.keys().cloned().collect(),
+            generated_text_references: closure.generated_text_references.clone(),
             source_derivations: closure.source_derivations.clone(),
             program: resolved.program.clone(),
             ignored_nix_config: resolved
@@ -1318,6 +1321,7 @@ impl StoredResult {
                 derivations,
                 sources: self.sources.clone(),
                 generated_sources: generated,
+                generated_text_references: self.generated_text_references.clone(),
                 source_derivations: self.source_derivations.clone(),
                 imported_outputs: BTreeMap::new(),
             },

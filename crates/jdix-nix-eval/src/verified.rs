@@ -263,6 +263,11 @@ pub struct FlakeClosure {
     /// symlink cannot be used as a standalone source. Use `builtins.path`
     /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
+    /// Real `.drv` recipe references carried by generated text sources
+    /// (such as `builtins.toFile`), keyed by the generated source's full
+    /// store path. Filtered copies and input copies are absent because they
+    /// are reference-free even if their file contents mention a `.drv` path.
+    pub generated_text_references: BTreeMap<String, BTreeSet<String>>,
     /// Evaluated ATerm text for `.drv` recipes referenced as plain sources
     /// (such as via `builtins.unsafeDiscardOutputDependency x.drvPath`), plus
     /// their recursive input `.drv` files, keyed by full `.drv` store path.

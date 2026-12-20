@@ -53,6 +53,7 @@ pub(crate) struct Evaluated {
     pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
     pub sources: BTreeSet<String>,
     pub generated_sources: BTreeMap<String, Vec<u8>>,
+    pub generated_text_references: BTreeMap<String, BTreeSet<String>>,
     pub source_derivations: BTreeMap<String, String>,
 }
 
@@ -421,6 +422,7 @@ impl<'a> Eval<'a> {
         let mut aterms = BTreeMap::new();
         let mut sources = BTreeSet::new();
         let mut indirect_drvs = Vec::new();
+        let mut visited_text: BTreeMap<Rc<str>, Vec<Rc<str>>> = BTreeMap::new();
         let mut pending = vec![drv_path.clone()];
         while let Some(path) = pending.pop() {
             if derivations.contains_key(&path) {
@@ -438,7 +440,8 @@ impl<'a> Eval<'a> {
                 if source.ends_with(".drv") && records.contains_key(source) {
                     pending.push(source.clone());
                 } else if let Some(refs) = text.remove(source.as_str()) {
-                    indirect.extend(refs);
+                    indirect.extend(refs.iter().cloned());
+                    visited_text.insert(Rc::from(source.as_str()), refs);
                 }
             }
             while let Some(source) = indirect.pop() {
@@ -450,7 +453,8 @@ impl<'a> Eval<'a> {
                 } else if source.ends_with(".drv") && derivations.contains_key(source.as_ref()) {
                     indirect_drvs.push(source.to_string());
                 } else if let Some(refs) = text.remove(&source) {
-                    indirect.extend(refs);
+                    indirect.extend(refs.iter().cloned());
+                    visited_text.insert(source, refs);
                 }
             }
             let (entry, aterm) = record.finish(&mut pending, &mut sources);
@@ -497,6 +501,32 @@ impl<'a> Eval<'a> {
             source_derivations.insert(drv, aterm);
         }
         drop(aterms);
+        let mut generated_text_references = BTreeMap::new();
+        for source in &sources {
+            if !visited_text.contains_key(source.as_str()) {
+                continue;
+            }
+            let mut drvs = BTreeSet::new();
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![source.as_str()];
+            while let Some(node) = stack.pop() {
+                if !seen.insert(node) {
+                    continue;
+                }
+                if let Some(refs) = visited_text.get(node) {
+                    for next in refs {
+                        if source_derivations.contains_key(next.as_ref()) {
+                            drvs.insert(next.to_string());
+                        } else if visited_text.contains_key(next.as_ref()) {
+                            stack.push(next.as_ref());
+                        }
+                    }
+                }
+            }
+            if !drvs.is_empty() {
+                generated_text_references.insert(source.clone(), drvs);
+            }
+        }
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
         generated_sources.retain(|path, _| sources.contains(path));
         // Names of one filtered copy share its archive bytes. Rebuild it
@@ -585,6 +615,7 @@ impl<'a> Eval<'a> {
             derivations,
             sources,
             generated_sources,
+            generated_text_references,
             source_derivations,
         })
     }

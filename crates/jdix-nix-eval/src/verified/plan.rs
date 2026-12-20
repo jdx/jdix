@@ -85,6 +85,7 @@ fn unpack(
             .collect(),
         sources: found.sources,
         generated_sources: found.generated_sources,
+        generated_text_references: found.generated_text_references,
         source_derivations: found.source_derivations,
     };
     (closure, found.program)
