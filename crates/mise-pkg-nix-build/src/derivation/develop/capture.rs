@@ -90,7 +90,7 @@ for mise_dev_name in \
     # `${!name@a}` reports the attributes of the variable it names. `test`,
     # not `[[`, because Bash 3.2 rejects `-R` while parsing.
     if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then
-        ! builtin test -R "$mise_dev_name" || continue
+        ! builtin test -R "$mise_dev_name" || builtin continue
         mise_dev_attrs=${!mise_dev_name@a}
     else
         mise_dev_attrs=$(builtin declare -p "$mise_dev_name" 2>/dev/null)
@@ -100,7 +100,7 @@ for mise_dev_name in \
         mise_dev_attrs=${mise_dev_attrs#declare -}
         mise_dev_attrs=${mise_dev_attrs%% *}
     fi
-    [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aAn]* ]] || continue
+    [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aAn]* ]] || builtin continue
     builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || builtin exit 125
 "#
     };
@@ -126,7 +126,7 @@ for mise_dev_name in \
             mise_dev_attrs=${mise_dev_attrs#declare -}
             mise_dev_attrs=${mise_dev_attrs%% *}
         fi
-        [[ $mise_dev_attrs != *x* || $mise_dev_attrs == *[aAn]* ]] || continue
+        [[ $mise_dev_attrs != *x* || $mise_dev_attrs == *[aAn]* ]] || builtin continue
         # A file that cannot be opened or read fails the capture. `read`
         # returns 1 both at the end of a file without a NUL and on a read
         # error, which it reports only on stderr: anything written there
