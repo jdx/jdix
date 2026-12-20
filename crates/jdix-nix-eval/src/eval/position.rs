@@ -51,7 +51,7 @@ impl<'a> Eval<'a> {
     // verified position for its synthetic fields, including functionArgs.
     pub(super) fn internal_field(&mut self, value: Thunk<'a>) -> Result<Id> {
         #[cfg(feature = "verified-sources")]
-        if self.archive_mode() {
+        if self.path_mode() {
             self.charge(32)?;
             self.positions.push(self.heap.len(), None);
         }

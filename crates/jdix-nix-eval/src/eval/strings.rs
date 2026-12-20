@@ -308,6 +308,26 @@ impl<'a> Eval<'a> {
                 }
             }
             #[cfg(feature = "verified-sources")]
+            Head::Path(literal)
+                if self
+                    .imports
+                    .as_ref()
+                    .is_some_and(|i| i.bundle.local_root(literal.target().0).is_some()) =>
+            {
+                self.charge(literal.target_len() + 128)?;
+                let (tree, path) = literal.target();
+                let root = self
+                    .imports
+                    .as_ref()
+                    .and_then(|i| i.bundle.local_root(tree))
+                    .ok_or(Error::Unsupported("path string coercion"))?;
+                output.push_str(root);
+                if !path.is_empty() {
+                    output.push('/');
+                    output.push_str(&path);
+                }
+            }
+            #[cfg(feature = "verified-sources")]
             Head::Path(literal) if self.archive_mode() => {
                 use std::io::ErrorKind;
                 self.charge(512 + literal.target_len())?;

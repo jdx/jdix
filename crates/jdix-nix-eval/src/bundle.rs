@@ -128,6 +128,11 @@ impl<'a> Bundle<'a> {
     }
 
     #[cfg(feature = "verified-sources")]
+    pub(crate) fn has_source_paths(&self) -> bool {
+        self.archive.is_some() || self.local.is_some()
+    }
+
+    #[cfg(feature = "verified-sources")]
     pub(crate) fn local_root(&self, tree: TreeId) -> Option<&str> {
         if tree == ROOT_TREE {
             self.local.as_ref().map(local::LocalDir::display_root)

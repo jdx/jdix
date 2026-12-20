@@ -57,6 +57,16 @@ impl LocalDir {
         &self.display_root
     }
 
+    pub(super) fn charge_bytes(&self, len: usize) -> Result<()> {
+        let remaining = self
+            .remaining_bytes
+            .get()
+            .checked_sub(len)
+            .ok_or(Error::Limit)?;
+        self.remaining_bytes.set(remaining);
+        Ok(())
+    }
+
     /// Exact file read without directory-to-`default.nix` fallback.
     pub(super) fn read(&self, relative: &str) -> Result<&[u8]> {
         if relative.is_empty() || !store_name(relative) {
@@ -201,5 +211,37 @@ impl LocalDir {
         self.remaining_bytes.set(remaining - len);
         self.paths.borrow_mut().insert(relative.to_owned(), slot);
         Ok(slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bundle::{Bundle, ROOT_TREE};
+    use crate::{ArchiveProfile, Error};
+    use std::fs;
+
+    #[test]
+    fn parse_expression_shares_byte_budget_with_local_reads() {
+        let dir = std::env::temp_dir().join(format!(
+            "jdix-local-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.nix"), "123456").unwrap();
+        let mut limits = ArchiveProfile::Standard.limits();
+        limits.bytes = 10;
+        let (bundle, _) = Bundle::from_local_dir(&dir, &limits).unwrap();
+        bundle.parse_expression("12345", "main.nix").unwrap();
+        // 5 bytes remain: another 6-byte expression or 6-byte file exceeds budget.
+        assert!(matches!(
+            bundle.parse_expression("123456", "apply.nix"),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(bundle.load(ROOT_TREE, "a.nix"), Err(Error::Limit)));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -131,6 +131,56 @@ fn eval_values() {
         eval(&["-f", &file("path.nix")]),
         format!("{}\n", real_plain.display())
     );
+    let real_dir = fs::canonicalize(dir.path()).unwrap();
+
+    // Interpolated relative import, dirOf returning a path, and path concatenation.
+    fs::write(
+        dir.path().join("interp.nix"),
+        "let name = \"val\"; in import ./sub/${name}.nix",
+    )
+    .unwrap();
+    assert_eq!(eval(&["-f", &file("interp.nix")]), "7\n");
+    fs::write(
+        dir.path().join("dirof.nix"),
+        "{ isPath = builtins.isPath (builtins.dirOf ./sub/val.nix); imported = (import (builtins.dirOf ./sub/val.nix)).v; }",
+    )
+    .unwrap();
+    assert_eq!(
+        eval(&["-f", &file("dirof.nix")]),
+        "{ imported = 7; isPath = true; }\n"
+    );
+    fs::write(
+        dir.path().join("concat.nix"),
+        "import (./sub + \"/val.nix\")",
+    )
+    .unwrap();
+    assert_eq!(eval(&["-f", &file("concat.nix")]), "7\n");
+
+    // Archive-independent builtins remain available in local mode.
+    fs::write(
+        dir.path().join("builtins.nix"),
+        "{ ctx = builtins.getContext \"x\"; has = builtins.hasContext \"x\"; ph = builtins.isString (builtins.placeholder \"out\"); pos = (builtins.unsafeGetAttrPos \"a\" { a = 1; }).line; tf = builtins.isFunction builtins.toFile; w = builtins.warn \"msg\" 42; }",
+    )
+    .unwrap();
+    assert_eq!(
+        eval(&["-f", &file("builtins.nix")]),
+        "{ ctx = { }; has = false; ph = true; pos = 1; tf = true; w = 42; }\n"
+    );
+
+    // Ordinary string coercion / interpolation of local paths.
+    fs::write(
+        dir.path().join("coerce.nix"),
+        "{ interp = \"${./plain.nix}\"; root = \"${./.}\"; }",
+    )
+    .unwrap();
+    assert_eq!(
+        eval(&["-f", &file("coerce.nix")]),
+        format!(
+            "{{ interp = \"{}\"; root = \"{}\"; }}\n",
+            real_plain.display(),
+            real_dir.display()
+        )
+    );
 
     // Relative paths cannot escape the file's directory via `..` or symlinks.
     let outside = tempfile::tempdir().unwrap();

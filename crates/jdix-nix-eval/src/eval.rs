@@ -493,23 +493,16 @@ impl<'a> Eval<'a> {
             );
         }
         #[cfg(feature = "verified-sources")]
-        if bundle.is_some_and(Bundle::is_archive) {
+        if bundle.is_some_and(Bundle::has_source_paths) {
             globals.insert(
                 "placeholder",
                 Thunk::Done(Head::Primitive(Primitive::Placeholder)),
-            );
-            globals.insert(
-                "__pathExists",
-                Thunk::Done(Head::Primitive(Primitive::PathExists)),
             );
             globals.insert(
                 "__warn",
                 Thunk::Done(Head::Primitive(Primitive::Warn(None))),
             );
             for (name, op) in [
-                ("__path", Primitive::Path),
-                ("__readFileType", Primitive::ReadFileType),
-                ("__filterSource", Primitive::FilterSource(None)),
                 ("__getContext", Primitive::GetContext),
                 ("__hasContext", Primitive::HasContext),
                 ("__appendContext", Primitive::AppendContext(None)),
@@ -521,21 +514,26 @@ impl<'a> Eval<'a> {
                     "__unsafeDiscardOutputDependency",
                     Primitive::DiscardOutputDependency,
                 ),
+                (
+                    "__unsafeDiscardStringContext",
+                    Primitive::DiscardStringContext,
+                ),
+                ("__unsafeGetAttrPos", Primitive::UnsafeGetAttrPos(None)),
             ] {
                 globals.insert(name, Thunk::Done(Head::Primitive(op)));
             }
-            globals.insert(
-                "__unsafeDiscardStringContext",
-                Thunk::Done(Head::Primitive(Primitive::DiscardStringContext)),
-            );
-            globals.insert(
-                "__unsafeGetAttrPos",
-                Thunk::Done(Head::Primitive(Primitive::UnsafeGetAttrPos(None))),
-            );
-            globals.insert(
-                "__readDir",
-                Thunk::Done(Head::Primitive(Primitive::ReadDir)),
-            );
+        }
+        #[cfg(feature = "verified-sources")]
+        if bundle.is_some_and(Bundle::is_archive) {
+            for (name, op) in [
+                ("__pathExists", Primitive::PathExists),
+                ("__path", Primitive::Path),
+                ("__readFileType", Primitive::ReadFileType),
+                ("__filterSource", Primitive::FilterSource(None)),
+                ("__readDir", Primitive::ReadDir),
+            ] {
+                globals.insert(name, Thunk::Done(Head::Primitive(op)));
+            }
         }
         validate(expr, &mut vec![globals.keys().copied().collect()])?;
         let fields = globals
