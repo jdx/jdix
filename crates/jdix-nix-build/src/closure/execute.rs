@@ -1,11 +1,62 @@
 //! Realize a plan once, then either relocate or capture a generated source.
 use super::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, STORE};
 use crate::derivation::{FixedSource, store::nix32};
-use crate::{BuildCache, BuildError, Fetcher, LocalObject, StoreOutput};
+use crate::{BuildCache, BuildError, Fetcher, LocalObject, Request, StoreOutput};
 use jdix_store::source::SourceSnapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
+
+pub(super) trait IntoFetcher {
+    fn into_fetcher<'a>(self) -> Fetcher<'a>
+    where
+        Self: 'a;
+}
+
+pub(super) struct GetUpstream<F, R>(F, std::marker::PhantomData<fn() -> R>);
+pub(super) struct SendUpstream<F, R>(F, std::marker::PhantomData<fn() -> R>);
+
+pub(super) fn get_upstream<F, R>(fetch: F) -> GetUpstream<F, R>
+where
+    F: FnMut(&str) -> io::Result<R>,
+    R: Read,
+{
+    GetUpstream(fetch, std::marker::PhantomData)
+}
+
+pub(super) fn send_upstream<F, R>(send: F) -> SendUpstream<F, R>
+where
+    F: FnMut(&Request<'_>) -> io::Result<R>,
+    R: Read,
+{
+    SendUpstream(send, std::marker::PhantomData)
+}
+
+impl<F, R> IntoFetcher for GetUpstream<F, R>
+where
+    F: FnMut(&str) -> io::Result<R>,
+    R: Read,
+{
+    fn into_fetcher<'a>(self) -> Fetcher<'a>
+    where
+        Self: 'a,
+    {
+        Fetcher::new(self.0)
+    }
+}
+
+impl<F, R> IntoFetcher for SendUpstream<F, R>
+where
+    F: FnMut(&Request<'_>) -> io::Result<R>,
+    R: Read,
+{
+    fn into_fetcher<'a>(self) -> Fetcher<'a>
+    where
+        Self: 'a,
+    {
+        Fetcher::with_requests(self.0)
+    }
+}
 
 pub(crate) struct Realization {
     pub(super) closure: Vec<LocalObject>,
@@ -45,6 +96,28 @@ impl ClosurePlan {
         )
     }
 
+    /// Like [Self::execute_trusted] with a transport that can also send the
+    /// headers and POST bodies of [Request], as [Fetcher::with_requests]
+    /// requires for `fetchgit` fixed-output derivations.
+    pub fn execute_trusted_with_requests<R: Read>(
+        &self,
+        cache: &mut BuildCache,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+        output: &Path,
+        prefix: &Path,
+    ) -> Result<ClosureReport, BuildError> {
+        self.require_package()?;
+        let result = self.realize_with_requests(cache, send)?;
+        self.relocate(
+            &result.closure,
+            result.cached,
+            result.fetched,
+            result.built,
+            output,
+            prefix,
+        )
+    }
+
     /// Realize a trusted file or directory output for evaluation, with the same
     /// trust and network requirements as [Self::execute_trusted]. Any
     /// planned local builders run here. Review [Self::builds] and
@@ -67,6 +140,18 @@ impl ClosurePlan {
     ) -> Result<SourceSnapshot, BuildError> {
         self.require_package()?;
         let result = self.realize(cache, upstream)?;
+        self.capture_source(&result.closure)
+    }
+
+    /// Like [Self::execute_source_trusted] with a [Request] transport as for
+    /// [Fetcher::with_requests].
+    pub fn execute_source_trusted_with_requests<R: Read>(
+        &self,
+        cache: &mut BuildCache,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> Result<SourceSnapshot, BuildError> {
+        self.require_package()?;
+        let result = self.realize_with_requests(cache, send)?;
         self.capture_source(&result.closure)
     }
 
@@ -141,12 +226,28 @@ impl ClosurePlan {
         cache: &mut BuildCache,
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Realization, BuildError> {
+        self.realize_with_fetcher(cache, get_upstream(upstream))
+    }
+
+    pub(super) fn realize_with_requests<R: Read>(
+        &self,
+        cache: &mut BuildCache,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> Result<Realization, BuildError> {
+        self.realize_with_fetcher(cache, send_upstream(send))
+    }
+
+    pub(super) fn realize_with_fetcher(
+        &self,
+        cache: &mut BuildCache,
+        upstream: impl IntoFetcher,
+    ) -> Result<Realization, BuildError> {
         let mut cached = self.cached.clone();
         let mut fetched = Vec::new();
         let mut built = Vec::new();
         let closure = match &self.graph {
             Some(graph) => {
-                let mut fetcher = Fetcher::new(upstream);
+                let mut fetcher = upstream.into_fetcher();
                 if let Some(proxy) = &self.public_go_proxy {
                     fetcher = fetcher.with_public_go_proxy(proxy);
                 }

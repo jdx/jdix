@@ -235,12 +235,39 @@ fn first_set_definition_determines_recursive_scope() {
 
 #[test]
 fn distinguish_strings_from_functions_and_interpolation() {
-    assert!(matches!(
-        evaluate("(x:x) 0"),
-        Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
-    ));
+    assert_eq!(evaluate("x:x"), Ok(Value::String("x:x".into())));
+    assert_eq!(
+        evaluate("github:owner/repo"),
+        Ok(Value::String("github:owner/repo".into()))
+    );
+    assert_eq!(
+        evaluate("https://example.invalid/a?b=c&d=e"),
+        Ok(Value::String("https://example.invalid/a?b=c&d=e".into()))
+    );
+    assert_eq!(
+        evaluate("git+https://example.invalid/repo"),
+        Ok(Value::String("git+https://example.invalid/repo".into()))
+    );
+    assert_eq!(evaluate("a.b:c"), Ok(Value::String("a.b:c".into())));
+    assert_eq!(
+        evaluate("git+ssh://example.invalid/repo.git"),
+        Ok(Value::String("git+ssh://example.invalid/repo.git".into()))
+    );
+    assert_eq!(evaluate("let a = 1; b = 2; in a + b"), Ok(Value::Int(3)));
+    assert_eq!(evaluate("let a = 1; b = 2; in a+b"), Ok(Value::Int(3)));
+    assert_eq!(evaluate("let a = { b = 4; }; in a.b"), Ok(Value::Int(4)));
+    assert_eq!(
+        evaluate("let f = s: s; in f github:owner/repo"),
+        Ok(Value::String("github:owner/repo".into()))
+    );
+    assert_eq!(
+        evaluate("{ url = github:owner/repo; flake = false; }.url"),
+        Ok(Value::String("github:owner/repo".into()))
+    );
+    assert!(matches!(evaluate("(x:x) 0"), Err(Error::Type(_))));
     assert_eq!(evaluate("(x: x) 0"), Ok(Value::Int(0)));
     assert_eq!(evaluate("(_x:_x) 0"), Ok(Value::Int(0)));
+    assert_eq!(evaluate("(x'y:x'y) 0"), Ok(Value::Int(0)));
     assert_eq!(
         evaluate("\"a\r\nb\rc\""),
         Ok(Value::String("a\nb\nc".into()))

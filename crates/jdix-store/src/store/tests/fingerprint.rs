@@ -1130,4 +1130,45 @@ fn only_a_directory_root_may_change_its_change_time() {
     let mut after = Vec::new();
     manifests::snapshot(&root, &mut after).unwrap();
     assert!(!manifests::renamed_only(&before, &after));
+
+    // A symlink root records its target in the snapshot, so a rename that
+    // changes only its ctime is recorded on publish, while a changed target
+    // is refused.
+    let link = temp.path().join("link");
+    symlink(DEP, &link).unwrap();
+    let mut link_before = Vec::new();
+    manifests::snapshot(&link, &mut link_before).unwrap();
+    assert!(manifests::renamed_only(&link_before, &link_before));
+    let other_link = temp.path().join("other-link");
+    symlink(format!("{DEP}/file"), &other_link).unwrap();
+    let mut link_other = Vec::new();
+    manifests::snapshot(&other_link, &mut link_other).unwrap();
+    assert!(!manifests::renamed_only(&link_before, &link_other));
+}
+
+#[test]
+fn a_symlink_root_is_recorded_on_publish_and_reused_without_hashing() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let dep_bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &dep_bytes, &dep_bytes);
+    let root_bytes = nar(&[
+        "(",
+        "type",
+        "symlink",
+        "target",
+        &format!("{DEP}/file"),
+        ")",
+    ]);
+    let root = Cache::signed(ROOT, DEP, &root_bytes, &root_bytes);
+    let fetch = fetch_closure(&dep, &root);
+    let reuse = || {
+        let before = manifests::FULL.get();
+        root.client.install_verbatim(ROOT, &store, &fetch).unwrap();
+        manifests::FULL.get() - before
+    };
+    assert_eq!(reuse(), 0);
+    assert!(manifests::directory(&store).unwrap().join(NAME).exists());
+    assert_eq!(reuse(), 0);
+    make_writable(&store.join(&DEP[PREFIX.len()..]), 0).unwrap();
 }

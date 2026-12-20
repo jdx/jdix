@@ -724,9 +724,8 @@ impl Session {
         )?;
         task.finish();
         announce(&*self.report, recorded.plan());
-        let http = self.http.clone();
-        let (package, receipt) =
-            recorded.realize_trusted_with_downloads(|url: &str| http.get(url))?;
+        let mut send = self.sender();
+        let (package, receipt) = recorded.realize_trusted_with_requests(|request| send(request))?;
         let report = relocate(package)?;
         let pin = receipt.publish(&receipt_path)?;
         runtime.publish(&Local {

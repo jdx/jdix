@@ -111,11 +111,29 @@ def read_selections(path):
     return selections
 
 
+def quote_attr(name):
+    """Quote a single attribute name as Nix and jdix-nix-eval selectors expect."""
+    return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_'-]*", name) else json.dumps(name)
+
+
+def native_fragment(fragment):
+    """Format a selection's attribute fragment for real-flakes, keeping empty
+    (default) fragments empty and wrapping dotted names in literal quotes."""
+    if not fragment:
+        return fragment
+    if "." in fragment:
+        if '"' in fragment:
+            raise ValueError(
+                f"native selector cannot quote attribute name containing both '.' and '\"': {fragment!r}"
+            )
+        return f'"{fragment}"'
+    return fragment
+
+
 def attr_path(category, name, system):
     if name is None:
         return f"{category}.{system}"
-    quoted = name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_'-]*", name) else json.dumps(name)
-    return f"{category}.{system}.{quoted}"
+    return f"{category}.{system}.{quote_attr(name)}"
 
 
 def resolve(names, selection, system):
@@ -669,7 +687,8 @@ def compare_project(ctx, pid, recorded=None):
             out = base / selection.tag
             # Fetching what evaluation locks itself, as official Nix did;
             # on Linux also importing from derivations, as compare does.
-            row["native"] = h.native_eval(ctx.data, ctx.binary, pid, selection.kind, selection.fragment, out,
+            row["native"] = h.native_eval(ctx.data, ctx.binary, pid, selection.kind,
+                                          native_fragment(selection.fragment), out,
                                           ctx.system, nix_root_hash, not ifd,
                                           scratch / selection.tag if ifd else None)
             if prepared.get("status") == "error":
@@ -758,8 +777,8 @@ def compare_selection(ctx, nix, online, dirs, pid, out, selection, attribute, ni
     evaluate again offline, building in the outer sandbox (run.py --ifd)."""
     project = ctx.data / "git" / pid
     row["nix_attribute"] = "unknown" if attribute and attribute.startswith("unknown") else attribute
-    native = h.native_eval(ctx.data, ctx.binary, pid, selection.kind, selection.fragment, out, ctx.system,
-                           nix_root_hash, not ifd, dirs.own / f"native-{selection.tag}" if ifd else None)
+    native = h.native_eval(ctx.data, ctx.binary, pid, selection.kind, native_fragment(selection.fragment), out,
+                           ctx.system, nix_root_hash, not ifd, dirs.own / f"native-{selection.tag}" if ifd else None)
     if (prepared or {}).get("status") == "error":
         # The locked inputs never reached the verified cache: the native
         # side's own fetch failed, and that is its first error.
@@ -914,7 +933,7 @@ def native_selection(ctx, selection, row, work_root):
         work = work_root / f"{mode[:2]}"
         h.clear(work)
         work.mkdir(parents=True, mode=0o700)
-        selection_args = [selection.kind, selection.fragment]
+        selection_args = [selection.kind, native_fragment(selection.fragment)]
         cmd = [str(ctx.binary), command, str(ctx.data / "nars"), str(ctx.data / "mirror"), mode, str(work),
                ctx.system, *selection_args, str(project), str(ctx.data / "git" / f"{pid}.tracked"), rev,
                last_modified]

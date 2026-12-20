@@ -86,6 +86,174 @@ fn mirror_urls_need_the_mirrors_list_from_the_cache() {
     assert_eq!(upstream.requested(), ["https://mirror.invalid/pub/src.txt"]);
 }
 
+const MIRRORS_DRV: &str = "/nix/store/gggggggggggggggggggggggggggggggg-mirrors-list.drv";
+
+#[test]
+fn mirror_urls_accept_a_mirrors_list_from_an_input_derivation() {
+    let make_closure = || {
+        let mut closure = with_source(|drv| {
+            drv["inputs"]["srcs"] = json!([]);
+            drv["inputs"]["drvs"][base(MIRRORS_DRV)] =
+                json!({ "outputs": ["out"], "dynamicOutputs": {} });
+            drv["structuredAttrs"]["urls"] = json!(["mirror://demo/src.txt"]);
+            drv["structuredAttrs"]["mirrorsListFile"] = json!(MIRRORS);
+        });
+        closure.derivations.insert(
+            MIRRORS_DRV.to_owned(),
+            ClosureDerivation {
+                outputs: BTreeMap::from([("out".to_owned(), MIRRORS.to_owned())]),
+                json: derivation(
+                    "mirrors-list",
+                    Some(MIRRORS),
+                    json!({}),
+                    &[BUSYBOX_DRV],
+                    &[BUILDER],
+                ),
+            },
+        );
+        closure
+    };
+    let closure = make_closure();
+
+    // Missing from the signed binary cache: fails closed instead of building locally.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+        "{error}"
+    );
+
+    // Corrupt / non-UTF-8 cached list: fails closed through read_list/parse_mirrors.
+    let mut bad = FakeCache::new();
+    populate(&mut bad, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    bad.add(MIRRORS, Node::File(b"\xff\n".to_vec(), false), &[]);
+    let error = Dirs::new().plan_closure(&closure, &bad).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+        "{error}"
+    );
+
+    // Undeclared mirrorsListFile (not in inputs.srcs or inputs.drvs): fails closed.
+    let mut undeclared = closure.clone();
+    undeclared.derivations.get_mut(SRC_DRV).unwrap().json["inputs"]["drvs"]
+        .as_object_mut()
+        .unwrap()
+        .remove(base(MIRRORS_DRV));
+    let list = b"declare -a _mirror_demo=(https://mirror.invalid/pub/)\n";
+    cache.add(MIRRORS, Node::File(list.to_vec(), false), &[]);
+    let error = Dirs::new().plan_closure(&undeclared, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(SRC_DRV) && m.contains("mirrorsListFile")),
+        "{error}"
+    );
+
+    // Signed binary cache substitutes the derivation output before the fetch.
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert_eq!(plan.builds(), [ROOT_DRV]);
+    assert!(plan.objects().any(|o| o.store_path == MIRRORS));
+    assert!(
+        plan.cached()
+            .iter()
+            .any(|c| c.drv == MIRRORS_DRV && c.output == "out" && c.store_path == MIRRORS)
+    );
+    let upstream = Upstream::new("https://mirror.invalid/pub/src.txt", b"tampered\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(upstream.requested(), ["https://mirror.invalid/pub/src.txt"]);
+
+    // Malformed output paths on a fixed derivation's input derivations return Invalid rather than panicking.
+    for bad_path in ["x", "/nix/store—bad"] {
+        let mut malformed = make_closure();
+        malformed
+            .derivations
+            .get_mut(MIRRORS_DRV)
+            .unwrap()
+            .outputs
+            .insert("out".into(), bad_path.into());
+        let error = Dirs::new().plan_closure(&malformed, &cache).err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Invalid(m) if m.contains(bad_path)),
+            "{bad_path}: {error}"
+        );
+    }
+
+    // With the fixed output itself as the root, the substituted list downloads and verifies SRC_TEXT.
+    let mut root_fetch = closure;
+    root_fetch.drv_path = SRC_DRV.into();
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&root_fetch, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert!(plan.builds().is_empty());
+    let upstream = Upstream::new("https://mirror.invalid/pub/src.txt", SRC_TEXT);
+    let report = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    assert_eq!(upstream.requested(), ["https://mirror.invalid/pub/src.txt"]);
+    assert_eq!(
+        fs::read(&report.relocation.objects[0].path).unwrap(),
+        SRC_TEXT
+    );
+}
+
+#[test]
+fn absent_mirrors_list_skips_mirror_urls_and_falls_back_to_https() {
+    let mut closure = with_source(|drv| {
+        drv["inputs"]["srcs"] = json!([]);
+        drv["structuredAttrs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mirrorsListFile");
+        drv["structuredAttrs"]["urls"] = json!(["mirror://demo/src.txt", SRC_URL]);
+    });
+    closure.drv_path = SRC_DRV.into();
+
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &FakeCache::new()).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    let upstream = Upstream::new(SRC_URL, SRC_TEXT);
+    let report = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    assert_eq!(upstream.requested(), [SRC_URL]);
+    assert_eq!(
+        fs::read(&report.relocation.objects[0].path).unwrap(),
+        SRC_TEXT
+    );
+
+    // With only mirror:// URLs and no mirrorsListFile, planning fails closed.
+    closure.derivations.get_mut(SRC_DRV).unwrap().json["structuredAttrs"]["urls"] =
+        json!(["mirror://demo/src.txt"]);
+    let error = Dirs::new()
+        .plan_closure(&closure, &FakeCache::new())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(SRC_DRV) && m.contains("mirrorsListFile")),
+        "{error}"
+    );
+}
+
 #[test]
 fn malformed_fixed_output_inputs_name_the_derivation() {
     let closure = with_source(|drv| drv["inputs"]["srcs"] = json!(["bad"]));
