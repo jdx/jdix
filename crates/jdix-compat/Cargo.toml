@@ -2,6 +2,7 @@
 name = "jdix-compat"
 version.workspace = true
 edition.workspace = true
+description = "Local compatibility probes for staged package trees"
 license.workspace = true
 repository.workspace = true
 publish = false

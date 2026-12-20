@@ -2,6 +2,7 @@
 name = "mise-pkg-cli"
 version.workspace = true
 edition.workspace = true
+description = "Internal maintainer CLI for mise-pkg catalog and system-store management"
 license.workspace = true
 repository.workspace = true
 publish = false
