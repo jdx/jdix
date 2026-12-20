@@ -693,6 +693,10 @@ impl StorePlan {
         sandbox.arg("--bind").arg(store).arg("/nix/store");
         self.mount_inputs(&mut sandbox)?;
         sandbox.arg("--bind").arg(build).arg("/build");
+        // Provide a private writable /tmp, matching Nix's Linux sandbox.
+        // Builders and test suites that hardcode /tmp instead of $TMPDIR
+        // fail with ENOENT otherwise.
+        sandbox.args(["--tmpfs", "/tmp"]);
         let command = self.command(sandbox, etc);
         require_options(&command, &[])?;
         Ok(command)
@@ -991,6 +995,7 @@ mod tests {
             &["--ro-bind", "/private/objects/tool", &tool],
             &["--ro-bind", "/private/objects/tool/bin/sh", "/bin/sh"],
             &["--bind", "/private/builds/fixture/build", "/build"],
+            &["--tmpfs", "/tmp"],
             &[
                 "--ro-bind",
                 "/private/builds/fixture/etc/passwd",
