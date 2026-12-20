@@ -71,7 +71,7 @@ impl ClosurePlan {
                 git: None,
                 fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
                 public_go_proxy: options.public_go_proxy,
-                sandboxed: true,
+                sandboxed: !options.without_sandbox,
             },
             fetch,
         )
