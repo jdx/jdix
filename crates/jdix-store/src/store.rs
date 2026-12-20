@@ -649,6 +649,10 @@ impl Client {
         let mut pending: Vec<_> = objects.iter().rev().map(|record| (record, false)).collect();
         let batch_stage = verbatim && batched;
         let mut staged_batch: Vec<(&Object, PathBuf, nar::Links<'_>, Staged)> = Vec::new();
+        // Dependencies staged earlier in the current verbatim batch have already
+        // been fetched and verified against their signed NAR, and will be
+        // published in postorder before any dependent in the batch.
+        let mut staged_paths: HashSet<&str> = HashSet::new();
         let install_ctx = InstallContext {
             store: &store,
             verbatim,
@@ -675,7 +679,7 @@ impl Client {
                 dependencies: object
                     .references
                     .iter()
-                    .filter(|r| verified.contains(r.as_str()))
+                    .filter(|r| verified.contains(r.as_str()) || staged_paths.contains(r.as_str()))
                     .map(|r| &r[PREFIX.len()..])
                     .collect(),
                 verbatim,
@@ -700,6 +704,7 @@ impl Client {
                             &mut verified,
                             &mut check,
                         )?;
+                        staged_paths.clear();
                         finish_one(
                             object,
                             &install_ctx,
@@ -722,6 +727,7 @@ impl Client {
                         )
                         .map_err(local)?;
                         task.advance(1);
+                        staged_paths.insert(object.store_path.as_str());
                         staged_batch.push((object, path, links, staged));
                         if staged_batch.len() >= STAGE_BATCH {
                             flush_staged_batch(
@@ -733,6 +739,7 @@ impl Client {
                                 &mut verified,
                                 &mut check,
                             )?;
+                            staged_paths.clear();
                         }
                     }
                 }
@@ -768,6 +775,7 @@ impl Client {
             &mut verified,
             &mut check,
         )?;
+        staged_paths.clear();
         // Each object's contents were synced before its rename, so syncing
         // the store directory, which holds every rename, covers them all.
         // With nothing left to write back it costs next to nothing.
