@@ -38,6 +38,10 @@ fn channel_declarations_match_only_the_corresponding_release() {
             "https://releases.nixos.org/nixos/26.11/nixos-26.11.1234.0123456789ab/nixexprs.tar.zst",
         ),
         (
+            "https://channels.nixos.org/nixos-26.11/nixexprs.tar.zst",
+            "https://releases.nixos.org/nixos/26.11/nixos-26.11beta285.0123456789ab/nixexprs.tar.zst",
+        ),
+        (
             "https://channels.nixos.org/nixos-unstable-small/nixexprs.tar.xz",
             "https://releases.nixos.org/nixos/unstable-small/nixos-26.05pre982961.0123456789ab/nixexprs.tar.xz",
         ),
@@ -134,12 +138,17 @@ fn transport_and_lock_reject_malformed_release_keys() {
         ARCHIVE.replace("25.05", "25.06"),
         ARCHIVE.replace("25.05", "5.05"),
         ARCHIVE.replace(".813814", "pre813814"),
+        ARCHIVE.replace(".813814", "beta"),
+        ARCHIVE.replace(".813814", ".beta813814"),
+        "https://releases.nixos.org/nixos/26.11/nixos-26.05beta285.0123456789ab/nixexprs.tar.zst"
+            .to_string(),
         ARCHIVE.replace("813814", ""),
         ARCHIVE.replace("813814", "8%2f14"),
         ARCHIVE.replace("813814", &"1".repeat(4096)),
         ARCHIVE.replace("89ab", "89AB"),
         ARCHIVE.replace("89ab", "89ag"),
-        ARCHIVE.replace("89ab", "89a"),
+        ARCHIVE.replace("89ab", "89"),
+        ARCHIVE.replace("89ab", "89abc"),
         ARCHIVE.replace("nixexprs", "other"),
         ARCHIVE.replace(".xz", ".gz"),
         format!("{ARCHIVE}?q"),
@@ -172,6 +181,7 @@ fn reject_ambiguous_locations_or_weakened_pins() {
         );
     }
     for (section, key, value) in [
+        ("locked", "rev", json!(null)),
         ("locked", "rev", json!("0123456789ab")),
         ("locked", "narHash", json!("sha256-bad")),
         ("locked", "lastModified", json!(-1)),
@@ -186,6 +196,181 @@ fn reject_ambiguous_locations_or_weakened_pins() {
         assert!(
             reconcile(&flake(CHANNEL), &data.to_string()).is_err(),
             "{key}"
+        );
+    }
+}
+
+#[test]
+fn historical_series_with_short_rev_and_omitted_locked_rev() {
+    for (channel, release) in [
+        (
+            "https://channels.nixos.org/nixos-20.03/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixos/20.03/nixos-20.03.3324.0123456789a/nixexprs.tar.xz",
+        ),
+        (
+            "https://channels.nixos.org/nixos-20.09/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixos/20.09/nixos-20.09.4501.0123456789a/nixexprs.tar.xz",
+        ),
+        (
+            "https://nixos.org/channels/nixos-19.09/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixos/19.09/nixos-19.09.2522.0123456789a/nixexprs.tar.xz",
+        ),
+    ] {
+        for is_flake in [true, false] {
+            let mut data = lock(channel, release);
+            data["nodes"]["source"]["locked"]
+                .as_object_mut()
+                .unwrap()
+                .remove("rev");
+            if !is_flake {
+                data["nodes"]["source"]["flake"] = json!(false);
+            }
+            let manifest = if is_flake {
+                flake(channel)
+            } else {
+                format!(
+                    r#"{{ inputs.pkgs = {{ url = "{channel}"; flake = false; }}; outputs = {{ self, pkgs }}: {{}}; }}"#
+                )
+            };
+            let text = data.to_string();
+            let graph = reconcile(&manifest, &text).unwrap();
+            let node = &graph.nodes["source"];
+            assert_eq!(node.flake, is_flake);
+            let pin = node.source.as_ref().unwrap();
+            assert_eq!(pin.forge, Forge::NixosReleases);
+            assert_eq!(pin.rev, "");
+            assert_eq!(pin.last_modified, Some(123));
+            assert_eq!(nixos_release_path(release), Some(pin.repo.as_str()));
+            assert_eq!(
+                fetch_pins(&text).unwrap()["source"].location,
+                Location::Tarball {
+                    url: release.into()
+                }
+            );
+        }
+    }
+    // Missing narHash or lastModified must still fail when rev is omitted.
+    let mut no_hash = lock(STABLE, ARCHIVE);
+    no_hash["nodes"]["source"]["locked"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rev");
+    no_hash["nodes"]["source"]["locked"]
+        .as_object_mut()
+        .unwrap()
+        .remove("narHash");
+    assert!(reconcile(&flake(STABLE), &no_hash.to_string()).is_err());
+
+    let mut no_modified = lock(STABLE, ARCHIVE);
+    no_modified["nodes"]["source"]["locked"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rev");
+    no_modified["nodes"]["source"]["locked"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lastModified");
+    assert!(reconcile(&flake(STABLE), &no_modified.to_string()).is_err());
+}
+
+#[cfg(feature = "verified-sources")]
+#[test]
+fn omitted_locked_rev_omits_rev_and_short_rev_from_source_info() {
+    use jdix_nix_eval::Output;
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest, SourceOptions, evaluate_attribute};
+    use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+    use std::collections::BTreeMap;
+
+    let channel = "https://channels.nixos.org/nixos-20.03/nixexprs.tar.xz";
+    let release =
+        "https://releases.nixos.org/nixos/20.03/nixos-20.03.3324.0123456789a/nixexprs.tar.xz";
+
+    for is_flake in [false, true] {
+        let input_files: &[(&str, &str)] = if is_flake {
+            &[("flake.nix", "{ outputs = { self }: {}; }\n")]
+        } else {
+            &[("default.nix", "{}\n")]
+        };
+        let input_nar =
+            nar_from_files(input_files.iter().map(|(p, t)| (*p, t.as_bytes(), false))).unwrap();
+        let input_hash = nar_hash(&input_nar);
+        let input_source = LargeSource::verify(&input_nar, &input_hash).unwrap();
+
+        let locked = json!({
+            "type": "tarball",
+            "url": release,
+            "lastModified": 1_700_000_000u64,
+            "narHash": input_hash,
+        });
+        let mut source_node = json!({
+            "original": { "type": "tarball", "url": channel },
+            "locked": locked,
+        });
+        if !is_flake {
+            source_node["flake"] = json!(false);
+        }
+        let lock_text = json!({
+            "version": 7,
+            "root": "root",
+            "nodes": {
+                "root": { "inputs": { "pkgs": "source" } },
+                "source": source_node,
+            },
+        })
+        .to_string();
+
+        let input_decl = if is_flake {
+            format!(r#"inputs.pkgs.url = "{channel}";"#)
+        } else {
+            format!(r#"inputs.pkgs = {{ url = "{channel}"; flake = false; }};"#)
+        };
+        let info_expr = if is_flake { "pkgs.sourceInfo" } else { "pkgs" };
+        let root_flake = format!(
+            r#"{{
+              {input_decl}
+              outputs = {{ self, pkgs }}: {{
+                info = {{
+                  hasRev = {info_expr} ? rev;
+                  hasShortRev = {info_expr} ? shortRev;
+                  narHash = {info_expr}.narHash;
+                  lastModified = {info_expr}.lastModified;
+                  lastModifiedDate = {info_expr}.lastModifiedDate;
+                }};
+              }};
+            }}"#
+        );
+        let root_nar = nar_from_files([
+            ("flake.nix", root_flake.as_bytes(), false),
+            ("flake.lock", lock_text.as_bytes(), false),
+        ])
+        .unwrap();
+        let root_hash = nar_hash(&root_nar);
+        let root_source = LargeSource::verify(&root_nar, &root_hash).unwrap();
+
+        let inputs = BTreeMap::from([("source".to_owned(), &input_source)]);
+        let mut request = AttributeRequest::new(Attribute::Fragment(".info"));
+        request.output = Output::Json;
+        let evaluated = evaluate_attribute(
+            &lock_text,
+            &root_source,
+            "",
+            &inputs,
+            "x86_64-linux",
+            request,
+            SourceOptions::default(),
+        )
+        .unwrap();
+        let rendered: Value = serde_json::from_str(&evaluated.value.to_json().unwrap()).unwrap();
+        assert_eq!(
+            rendered,
+            json!({
+                "hasRev": false,
+                "hasShortRev": false,
+                "narHash": input_hash,
+                "lastModified": 1_700_000_000u64,
+                "lastModifiedDate": "20231114221320",
+            }),
+            "flake={is_flake}"
         );
     }
 }
