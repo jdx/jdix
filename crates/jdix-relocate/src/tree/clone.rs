@@ -20,8 +20,8 @@
 //!
 //! Deciding "unchanged" runs the same rewrite the per-file copy runs, on
 //! a copy of each file's bytes. Anything else, such as a terminfo record, a
-//! file over the input limit or a rewrite error, counts as changed and goes
-//! through the per-file copy, which reports any error itself.
+//! file over the clone scan limit or a rewrite error, counts as changed and
+//! goes through the per-file copy, which reports any error itself.
 
 use super::{
     DirectoryDigest, Identity, Paths, cache_source, check_linked_python_cache, directory_names,
@@ -38,6 +38,10 @@ use std::path::{Path, PathBuf};
 
 /// The store's modification time for every entry, in seconds.
 const STORE_MTIME: i64 = 1;
+
+/// Pre-scanning holds both the original bytes and a rewrite copy in memory,
+/// so cap it at 256 MiB and let larger files fall back to the per-file copy.
+const CLONE_SCAN_LIMIT: u64 = 256 << 20;
 
 /// The outermost unchanged directories of one object, and the unchanged
 /// files in its other directories, by input path, with the digest the
@@ -138,7 +142,7 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
         });
     }
     let executable = meta.mode() & 0o111 != 0;
-    let limit = input_limit();
+    let limit = input_limit().min(CLONE_SCAN_LIMIT);
     if !meta.is_file()
         || !stored
         || meta.mode() & 0o7777 != sealed_mode(executable)

@@ -590,7 +590,7 @@ fn store_renaming_streams_utf8_split_by_a_chunk() {
 #[test]
 fn store_relocation_streams_files_above_the_input_limit() {
     // Larger than the 1 MiB streaming chunk so the real multi-chunk path runs
-    // without copying 256 MiB per case. The 256 MiB bound itself is checked
+    // without copying 512 MiB per case. The 512 MiB bound itself is checked
     // with sparse files in tree::signature_growth_is_bounded_separately_from_input_size.
     const LIMIT: u64 = 2 << 20;
     crate::tree::with_input_limit(LIMIT, || {

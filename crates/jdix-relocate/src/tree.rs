@@ -1330,7 +1330,7 @@ fn unlinked_metadata(root: &Path, path: &Path) -> io::Result<Option<fs::Metadata
     Ok(None)
 }
 
-pub(super) const INPUT_LIMIT: u64 = 256 << 20;
+pub(super) const INPUT_LIMIT: u64 = 512 << 20;
 // Allow headroom for per-page hashes, alignment and signature metadata.
 // The verifier has no pre-signing size, so use the same absolute bound
 // here and when reading the signed image for entitlement checks.
@@ -1762,7 +1762,7 @@ fn signature_growth_is_bounded_separately_from_input_size() -> io::Result<()> {
     // Sparse lengths exercise the real open checks without a large read.
     let file = tempfile::NamedTempFile::new()?;
     let path = file.path();
-    let input = 256 << 20;
+    let input = INPUT_LIMIT;
     file.as_file().set_len(input)?;
     assert_eq!(open_file(path, INPUT_LIMIT)?.1, input);
     file.as_file().set_len(input + 1)?;
