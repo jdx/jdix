@@ -224,19 +224,20 @@ impl DevShellPlan {
                     }
                     text
                 };
-                let has_env_hook = attrs
+                let has_stripped_env = attrs
                     .get("env")
                     .and_then(|v| v.as_object())
-                    .is_some_and(|m| m.contains_key("shellHook"));
-                if attrs.contains_key("shellHook") || has_env_hook {
-                    let mut without_hook = attrs.clone();
-                    without_hook.remove("shellHook");
-                    if let Some(env_map) =
-                        without_hook.get_mut("env").and_then(|v| v.as_object_mut())
-                    {
+                    .is_some_and(|m| m.contains_key("shellHook") || m.contains_key("HOME"));
+                if attrs.contains_key("shellHook") || attrs.contains_key("HOME") || has_stripped_env
+                {
+                    let mut filtered = attrs.clone();
+                    filtered.remove("shellHook");
+                    filtered.remove("HOME");
+                    if let Some(env_map) = filtered.get_mut("env").and_then(|v| v.as_object_mut()) {
                         env_map.remove("shellHook");
+                        env_map.remove("HOME");
                     }
-                    let (json, sh) = super::structured::files(&without_hook, &plan.outputs);
+                    let (json, sh) = super::structured::files(&filtered, &plan.outputs);
                     plan.build_files = vec![
                         (
                             super::structured::JSON_FILE.into(),
@@ -251,7 +252,7 @@ impl DevShellPlan {
             None => {
                 // Never let passAsFile turn the withheld hook into a readable
                 // shellHookPath, or replace a required setup binding by a file.
-                for key in ["shellHook", "stdenv", "IN_NIX_SHELL"]
+                for key in ["shellHook", "stdenv", "IN_NIX_SHELL", "HOME"]
                     .into_iter()
                     .chain(drv.outputs.keys().map(String::as_str))
                 {
@@ -296,6 +297,7 @@ impl DevShellPlan {
                 }
             }
         }
+        plan.env.insert("HOME".into(), "/homeless-shelter".into());
         plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
         Ok(Self {
             command_hook,
@@ -419,7 +421,7 @@ impl DevShellPlan {
                     .into_iter()
                     .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
                     .collect();
-                for key in ["shellHook", "stdenv", "IN_NIX_SHELL"]
+                for key in ["shellHook", "stdenv", "IN_NIX_SHELL", "HOME"]
                     .into_iter()
                     .chain(outputs.keys().map(String::as_str))
                 {
@@ -905,7 +907,6 @@ fn check_structured_shell_key(key: &str) -> Result<(), BuildError> {
     if matches!(
         key,
         "PATH"
-            | "HOME"
             | "IN_NIX_SHELL"
             | "NIX_STORE"
             | "NIX_BUILD_TOP"
