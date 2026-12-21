@@ -169,7 +169,9 @@ impl FetchedSources {
     /// `rev` and, when the server supports it, only that commit
     /// (`deepen 1`). The tree is serialized as Nix 2.36's git fetcher does: no
     /// `.git` directory, executable bits and symlinks kept, submodules as
-    /// empty directories. The result must match `narHash`. A `dir` selects
+    /// empty directories unless `submodules = true` in the lock (in which case
+    /// gitlinks are resolved recursively through `.gitmodules` over HTTPS).
+    /// The result must match `narHash`. A `dir` selects
     /// only an entrypoint and does not change the archive. A locked
     /// `lastModified` must equal the commit's committer time. A locked
     /// `revCount` is checked against the commit history, fetched with

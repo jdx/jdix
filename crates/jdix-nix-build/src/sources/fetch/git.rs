@@ -100,17 +100,20 @@ pub(super) fn download<R: Read>(
 
     // A compressed pack can exceed the NAR through headers and
     // incompressible content, as for tarballs.
-    let mut remaining_transfer = limits
-        .nar_bytes
-        .saturating_add(limits.nar_bytes / 4)
-        .saturating_add(1 << 20);
-    let tree_fetch = Fetch::snapshot(remote.caps.shallow, limits, remaining_transfer);
+    let mut budget = FetchBudget::new(limits);
+    let tree_fetch = Fetch {
+        deepen: remote.caps.shallow,
+        filter_trees: false,
+        max_transfer: budget.transfer,
+        limits: budget.pack,
+    };
     let response = remote.upload(send, rev, tree_fetch)?;
-    remaining_transfer = remaining_transfer.saturating_sub(response.len());
+    let response_len = response.len();
     let objects = packfile(&response)
         .and_then(|pack| pack::parse(&pack, tree_fetch.limits))
         .map_err(fail)?;
     drop(response);
+    budget.charge(response_len, &objects);
     let (archive, entries, _) = if pin.submodules {
         let commit = match objects.get(&rev) {
             Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
@@ -127,7 +130,7 @@ pub(super) fn download<R: Read>(
         let mut ctx = SubmoduleContext {
             url: pin.url,
             limits,
-            remaining_transfer: &mut remaining_transfer,
+            budget: &mut budget,
             apply_gitattributes: false,
             honor_update_none: false,
         };
@@ -426,10 +429,32 @@ const MAX_SUBMODULE_DEPTH: usize = 16;
 /// Maximum total submodule checkouts for one git checkout.
 const MAX_SUBMODULES: usize = 256;
 
+struct FetchBudget {
+    transfer: usize,
+    pack: pack::Limits,
+}
+
+impl FetchBudget {
+    fn new(limits: TarballLimits) -> Self {
+        let transfer = limits
+            .nar_bytes
+            .saturating_add(limits.nar_bytes / 4)
+            .saturating_add(1 << 20);
+        let pack = Fetch::snapshot(false, limits, transfer).limits;
+        Self { transfer, pack }
+    }
+
+    fn charge(&mut self, transfer_bytes: usize, objects: &Objects) {
+        self.transfer = self.transfer.saturating_sub(transfer_bytes);
+        self.pack.objects = self.pack.objects.saturating_sub(objects.len());
+        self.pack.inflated = self.pack.inflated.saturating_sub(objects.inflated_bytes());
+    }
+}
+
 struct SubmoduleContext<'a> {
     url: &'a str,
     limits: TarballLimits,
-    remaining_transfer: &'a mut usize,
+    budget: &'a mut FetchBudget,
     apply_gitattributes: bool,
     honor_update_none: bool,
 }
@@ -499,14 +524,8 @@ fn serialize_tree_with_submodules<R: Read>(
             let sub_url = submodules::resolve_url(req.repo_url, &entry.url).map_err(fail)?;
             fetched_submodules += 1;
             let sub_rev = hex::encode(req.oid);
-            let (sub_objects, sub_tree) = fetch_commit_tree(
-                send,
-                &sub_url,
-                &sub_rev,
-                ctx.limits,
-                ctx.remaining_transfer,
-                fail,
-            )?;
+            let (sub_objects, sub_tree) =
+                fetch_commit_tree(send, &sub_url, &sub_rev, ctx.budget, fail)?;
             Ok(tree::SubmoduleCheckout::Tree {
                 objects: sub_objects,
                 tree: sub_tree,
@@ -533,12 +552,9 @@ pub(crate) fn fetch_fixed<R: Read>(
 ) -> Result<PinnedArchive, BuildError> {
     let fail = |err| fixed_failure(drv, err);
     check_fetchgit_rev(rev).map_err(|reason| fail(invalid(reason)))?;
-    let mut remaining_transfer = limits
-        .nar_bytes
-        .saturating_add(limits.nar_bytes / 4)
-        .saturating_add(1 << 20);
-    let (objects, root_tree) =
-        fetch_commit_tree(send, url, rev, limits, &mut remaining_transfer, &fail)?;
+    let mut budget = FetchBudget::new(limits);
+    budget.pack.objects = budget.pack.objects.saturating_add(8);
+    let (objects, root_tree) = fetch_commit_tree(send, url, rev, &mut budget, &fail)?;
 
     let (nar, _) = if !fetch_submodules {
         let tree_limits = tree::Limits {
@@ -552,7 +568,7 @@ pub(crate) fn fetch_fixed<R: Read>(
         let mut ctx = SubmoduleContext {
             url,
             limits,
-            remaining_transfer: &mut remaining_transfer,
+            budget: &mut budget,
             apply_gitattributes: true,
             honor_update_none: true,
         };
@@ -566,8 +582,7 @@ fn fetch_commit_tree<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
-    limits: TarballLimits,
-    remaining_transfer: &mut usize,
+    budget: &mut FetchBudget,
     fail: &impl Fn(io::Error) -> BuildError,
 ) -> Result<(Objects, Oid), BuildError> {
     let base = url.trim_end_matches('/');
@@ -626,8 +641,12 @@ fn fetch_commit_tree<R: Read>(
         tree::hex_id(hex.as_bytes()).ok_or_else(|| fail(invalid("invalid git ref listing")))?
     };
 
-    let mut tree_fetch = Fetch::snapshot(caps.shallow, limits, *remaining_transfer);
-    tree_fetch.limits.objects = tree_fetch.limits.objects.saturating_add(8);
+    let tree_fetch = Fetch {
+        deepen: caps.shallow,
+        filter_trees: false,
+        max_transfer: budget.transfer,
+        limits: budget.pack,
+    };
     let body = request(&caps, &want, tree_fetch);
     let response = transfer_raw(
         send,
@@ -639,11 +658,12 @@ fn fetch_commit_tree<R: Read>(
         tree_fetch.max_transfer,
     )?
     .map_err(fail)?;
-    *remaining_transfer = remaining_transfer.saturating_sub(response.len());
+    let response_len = response.len();
     let objects = packfile(&response)
         .and_then(|pack| pack::parse(&pack, tree_fetch.limits))
         .map_err(fail)?;
     drop(response);
+    budget.charge(response_len, &objects);
 
     let mut current = want;
     let mut commit = None;

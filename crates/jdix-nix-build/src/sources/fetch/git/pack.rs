@@ -51,6 +51,14 @@ impl Objects {
         })
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.objects.len()
+    }
+
+    pub(super) fn inflated_bytes(&self) -> usize {
+        self.objects.iter().map(|(_, data)| data.len()).sum()
+    }
+
     /// Add an object read from a trusted local object database, keyed by
     /// the ID computed from its contents.
     pub(super) fn insert(&mut self, kind: Kind, data: Vec<u8>) -> Oid {
