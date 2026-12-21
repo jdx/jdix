@@ -1277,6 +1277,7 @@ fn pypi(script: &str, hash: FixedHash) -> (Value, String) {
 fn poetry2nix_pypi_downloads_use_only_the_predicted_url() {
     let data = b"synthetic sdist";
     let hash = FixedHash::Flat(sha256(data));
+    let expected_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
     for &script in PYPI_SCRIPTS {
         let (doc, path) = pypi(script, hash);
         let s = scratch();
@@ -1293,6 +1294,13 @@ fn poetry2nix_pypi_downloads_use_only_the_predicted_url() {
         assert_eq!(server.requests(), [PYPI_URL], "{script}");
         assert_eq!(output.object.store_path, path, "{script}");
         assert_eq!(fs::read(&output.object.path).unwrap(), data, "{script}");
+        let meta = fs::symlink_metadata(&output.object.path).unwrap();
+        assert_eq!(meta.modified().unwrap(), expected_mtime, "{script}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o444, "{script}");
+        }
 
         // Other bytes fail closed. PyPI's JSON API is never asked instead.
         let s = scratch();
@@ -1312,22 +1320,36 @@ fn poetry2nix_pypi_downloads_use_only_the_predicted_url() {
         assert_eq!(s.builds.read_dir().unwrap().count(), 0, "{script}");
     }
 
-    // Only the reviewed scripts, run directly, and only a plain flat
-    // download without curl options.
+    // Reject unbound scripts/wrappers, curl options, hooks, patches, non-HTTPS
+    // predictedURL, path-traversal metadata, and non-flat outputs before any
+    // network request.
     let never = |_: &str| -> io::Result<&'static [u8]> { panic!("no request expected") };
-    let edits: [fn(&mut Value); 7] = [
+    let edits: [fn(&mut Value); 14] = [
+        // Script not bound in inputs.srcs
         |node| {
             node["args"][1] =
                 json!("/nix/store/00000000000000000000000000000000-fetch-from-pypi.sh");
-            node["inputs"]["srcs"][0] =
-                json!("00000000000000000000000000000000-fetch-from-pypi.sh");
         },
+        // Non-fetch-from-pypi script
+        |node| {
+            node["args"][1] = json!("/nix/store/00000000000000000000000000000000-other.sh");
+            node["inputs"]["srcs"][0] = json!("00000000000000000000000000000000-other.sh");
+        },
+        // source-stdenv.sh wrapper not bound in inputs.srcs
         |node| node["args"] = json!(["-e", STDENV_WRAPPER, PYPI_SCRIPTS[0]]),
         |node| node["env"]["curlOpts"] = json!("--insecure"),
+        |node| node["env"]["curlOptsList"] = json!("--insecure"),
+        |node| {
+            node["env"]["patches"] = json!("/nix/store/00000000000000000000000000000000-a.patch")
+        },
+        |node| node["env"]["postFetch"] = json!("echo tampered >> $out"),
+        |node| node["env"]["doCheck"] = json!("1"),
         |node| node["env"]["predictedURL"] = json!(PYPI_URL.replace("https", "http")),
         |node| node["env"]["predictedURL"] = json!(format!("{PYPI_URL} https://a.invalid/x")),
         |node| node["env"]["passAsFile"] = json!("predictedURL"),
         |node| node["env"]["outputHashMode"] = json!("recursive"),
+        |node| node["env"]["pname"] = json!("../evil"),
+        |node| node["env"]["file"] = json!("dir/evil.whl"),
     ];
     let mut cases: Vec<Value> = edits
         .iter()
@@ -1353,6 +1375,184 @@ fn poetry2nix_pypi_downloads_use_only_the_predicted_url() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn fetch_from_pypi_stdenv_wrapper_and_json_api_fallback() {
+    let data = b"synthetic wheel bytes";
+    let hash = FixedHash::Flat(sha256(data));
+    let expected_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+
+    let wheel_file =
+        "levenshtein-0.27.3-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl";
+    let predicted =
+        format!("https://files.pythonhosted.org/packages/wheel/l/levenshtein/{wheel_file}");
+    let api_url = "https://pypi.org/pypi/levenshtein/0.27.3/json";
+    let actual_url =
+        format!("https://files.pythonhosted.org/packages/ab/cd/ef0123456789/{wheel_file}");
+    let api_json = serde_json::to_vec(&json!({
+        "urls": [
+            {
+                "filename": "levenshtein-0.27.3.tar.gz",
+                "url": "https://files.pythonhosted.org/packages/source/l/levenshtein/levenshtein-0.27.3.tar.gz"
+            },
+            {
+                "filename": wheel_file,
+                "url": actual_url
+            }
+        ]
+    }))
+    .unwrap();
+
+    let script = "/nix/store/11111111111111111111111111111111-fetch-from-pypi.sh";
+    let make_wheel_doc = |predicted_url: &str| {
+        let (mut doc, _) = unstructured(&[], hash);
+        let node = doc["derivations"][HELLO_DRV].as_object_mut().unwrap();
+        node["name"] = json!(wheel_file);
+        node["args"] = json!(["-e", STDENV_WRAPPER, script]);
+        node["inputs"]["srcs"] = json!([&STDENV_WRAPPER[11..], &script[11..]]);
+        node["env"] = json!({
+            "builder": node["builder"].clone(),
+            "buildInputs": "",
+            "cmakeFlags": "",
+            "configureFlags": "",
+            "curlOpts": "",
+            "doCheck": "",
+            "doInstallCheck": "",
+            "file": wheel_file,
+            "impureEnvVars": "http_proxy https_proxy NIX_SSL_CERT_FILE NIX_CURL_FLAGS",
+            "isWheel": "1",
+            "mesonFlags": "",
+            "name": wheel_file,
+            "outputHashMode": "flat",
+            "patches": "",
+            "pname": "levenshtein",
+            "predictedURL": predicted_url,
+            "preferLocalBuild": "1",
+            "strictDeps": "1",
+            "version": "0.27.3",
+        });
+        let path = pin(&mut doc, HELLO_DRV, hash);
+        doc["derivations"][HELLO_DRV]
+            .as_object_mut()
+            .unwrap()
+            .remove("structuredAttrs");
+        (doc, path)
+    };
+
+    // 1. predictedURL misses (404 / NotFound) -> falls back to PyPI JSON API -> fetches wheel.
+    let (doc, path) = make_wheel_doc(&predicted);
+    let s = scratch();
+    let server = Server::new(&[(api_url, api_json.as_slice()), (&actual_url, data)]);
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(
+        server.requests(),
+        [predicted.as_str(), api_url, actual_url.as_str()]
+    );
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+    let meta = fs::symlink_metadata(&output.object.path).unwrap();
+    assert_eq!(meta.modified().unwrap(), expected_mtime);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+    }
+
+    // 2. Empty predictedURL goes directly to PyPI JSON API.
+    let (doc_empty, path_empty) = make_wheel_doc("");
+    let s = scratch();
+    let server = Server::new(&[(api_url, api_json.as_slice()), (&actual_url, data)]);
+    let output = plan(&doc_empty, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(server.requests(), [api_url, actual_url.as_str()]);
+    assert_eq!(output.object.store_path, path_empty);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
+    // 3. Missing file in PyPI JSON fails closed.
+    let missing_json = serde_json::to_vec(&json!({
+        "urls": [
+            {
+                "filename": "other-0.27.3.whl",
+                "url": actual_url
+            }
+        ]
+    }))
+    .unwrap();
+    let s = scratch();
+    let server = Server::new(&[(api_url, missing_json.as_slice())]);
+    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("not found")),
+        "{error}"
+    );
+    assert_eq!(server.requests(), [predicted.as_str(), api_url]);
+
+    // 4. Non-HTTPS URL in PyPI JSON fails closed without requesting it.
+    let http_json = serde_json::to_vec(&json!({
+        "urls": [
+            {
+                "filename": wheel_file,
+                "url": actual_url.replace("https://", "http://")
+            }
+        ]
+    }))
+    .unwrap();
+    let s = scratch();
+    let server = Server::new(&[(api_url, http_json.as_slice())]);
+    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("non-HTTPS")),
+        "{error}"
+    );
+    assert_eq!(server.requests(), [predicted.as_str(), api_url]);
+
+    // 5. Hash mismatch on fallback wheel fails closed and leaves no build directory.
+    let s = scratch();
+    let server = Server::new(&[(api_url, api_json.as_slice()), (&actual_url, b"tampered")]);
+    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("mismatch")),
+        "{error}"
+    );
+    assert_eq!(
+        server.requests(),
+        [predicted.as_str(), api_url, actual_url.as_str()]
+    );
+    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
 }
 
 /// A binary cache signed with a test key, serving uncompressed NARs.
