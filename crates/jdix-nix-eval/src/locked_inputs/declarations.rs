@@ -737,12 +737,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::Gitlab => "gitlab",
         Forge::GithubGit | Forge::Git => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
-        Forge::GithubFile => {
-            return Ok(format!(
-                "https://github.com/{}/{}",
-                source.owner, source.repo
-            ));
-        }
+        Forge::GithubFile => return super::file::declaration(id, source, original),
         Forge::CachedPath => return Ok("nixpkgs".into()),
         Forge::GithubTarball | Forge::FlakeHub => {
             return super::archives::declaration(id, source, original);

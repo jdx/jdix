@@ -61,6 +61,44 @@ fn reads_a_pinned_file_without_turning_it_into_a_directory() {
 }
 
 #[test]
+fn reads_a_pinned_raw_githubusercontent_file() {
+    let raw_url =
+        format!("https://raw.githubusercontent.com/demo/repo/{REV}/macosx-amd64/list.json");
+    let lock = json!({
+        "version": 7,
+        "root": "root",
+        "nodes": {
+            "root": { "inputs": { "file": "child" } },
+            "child": {
+                "flake": false,
+                "original": { "type": "file", "url": raw_url },
+                "locked": { "type": "file", "url": raw_url, "narHash": HASH }
+            }
+        }
+    })
+    .to_string();
+    let cache = MemoryCache::default();
+    let inputs = FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |url| {
+        assert_eq!(url, raw_url);
+        Ok(DATA)
+    })
+    .unwrap();
+    let archives = inputs.archives().unwrap();
+    let bound = FlakeSources::verify(&lock, digest(&lock), &super::borrowed(&archives)).unwrap();
+    assert_eq!(bound.source("child").unwrap().file("").unwrap(), DATA);
+    let flake = r#"{ inputs.file = { url = "URL"; flake = false; }; outputs = {self,file}: { packages.x86_64-linux.default = derivation { name="probe"; system="x86_64-linux"; builder="/bin/sh"; data=builtins.readFile file; src=file; metadata=builtins.toJSON (builtins.removeAttrs file.sourceInfo ["outPath"]); }; }; }"#.replace("URL", &raw_url);
+    let root = std::collections::BTreeMap::from([("flake.nix".to_owned(), flake.clone())]);
+    bound
+        .check_declarations(&root, crate::LockedFlakeBundle::digest(&root).unwrap())
+        .unwrap();
+    check(
+        &inputs,
+        &flake,
+        "/nix/store/xpfz4fmndvafwbnjbkvaswz3kpg48viy-probe.drv",
+    );
+}
+
+#[test]
 fn legacy_indirect_revisions_and_quoted_names() {
     let bytes = flake_tarball(br#"{ outputs = {self}: { name = self.rev or "no-rev"; }; }"#);
     let pin = |owner: &str, repo: &str, original: Value| json!({"locked":{"type":"github","owner":owner,"repo":repo,"rev":REV,"lastModified":1727825735,"narHash":"sha256-NB5oMeGIWt0KOJHHbV/SfRqHjI6D/OQWHUj80Iz8glA="},"original":original});

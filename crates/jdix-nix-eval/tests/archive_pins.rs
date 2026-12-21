@@ -1,4 +1,4 @@
-use jdix_nix_eval::locked_inputs::reconcile;
+use jdix_nix_eval::locked_inputs::{Forge, Location, fetch_pins, reconcile};
 use serde_json::{Value, json};
 
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -164,4 +164,191 @@ fn flakehub_releases_match_their_declared_version_range() {
         json!({"type":"indirect","id":"nixpkgs"}),
         locked(&weekly)
     ));
+}
+
+#[test]
+fn github_archives_allow_omitted_last_modified() {
+    let original = json!({"type":"tarball","url":URL});
+    let locked = json!({"type":"tarball","url":URL,"narHash":HASH});
+    let lock = json!({"version":7,"root":"root","nodes":{"root":{"inputs":{"nixpkgs":"src"}},"src":{"original":original,"locked":locked}}});
+    let flake =
+        format!(r#"{{ inputs.nixpkgs.url = "{URL}"; outputs = {{ self, nixpkgs }}: {{}}; }}"#);
+    let text = lock.to_string();
+    let graph = reconcile(&flake, &text).unwrap();
+    let pin = graph.nodes["src"].source.as_ref().unwrap();
+    assert_eq!(pin.forge, Forge::GithubTarball);
+    assert_eq!(pin.last_modified, None);
+    assert_eq!(
+        fetch_pins(&text).unwrap()["src"].location,
+        Location::Tarball { url: URL.into() }
+    );
+
+    // Extra fields, missing narHash, or invalid lastModified must still be rejected.
+    for bad_locked in [
+        json!({"type":"tarball","url":URL}),
+        json!({"type":"tarball","url":URL,"narHash":HASH,"dir":"sub"}),
+        json!({"type":"tarball","url":URL,"narHash":HASH,"rev":REV}),
+        json!({"type":"tarball","url":URL,"narHash":HASH,"lastModified":-1}),
+        json!({"type":"tarball","url":URL,"narHash":HASH,"lastModified":null}),
+        json!({"type":"tarball","url":URL,"narHash":HASH,"lastModified":u64::MAX}),
+        json!({"type":"tarball","url":URL,"narHash":HASH,"lastModified":0,"dir":"sub"}),
+    ] {
+        assert!(!accepts(json!({"type":"tarball","url":URL}), bad_locked));
+    }
+}
+
+#[cfg(feature = "verified-sources")]
+#[test]
+fn github_archive_without_last_modified_omits_modified_fields_from_source_info() {
+    use jdix_nix_eval::Output;
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest, SourceOptions, evaluate_attribute};
+    use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+    use std::collections::BTreeMap;
+
+    let input_nar = nar_from_files([(
+        "flake.nix",
+        b"{ outputs = { self }: {}; }\n".as_slice(),
+        false,
+    )])
+    .unwrap();
+    let input_hash = nar_hash(&input_nar);
+    let input_source = LargeSource::verify(&input_nar, &input_hash).unwrap();
+
+    let lock_text = json!({
+        "version": 7,
+        "root": "root",
+        "nodes": {
+            "root": { "inputs": { "lib": "src" } },
+            "src": {
+                "original": { "type": "tarball", "url": URL },
+                "locked": { "type": "tarball", "url": URL, "narHash": input_hash }
+            }
+        }
+    })
+    .to_string();
+    let root_flake = format!(
+        r#"{{
+          inputs.lib.url = "{URL}";
+          outputs = {{ self, lib }}: {{
+            info = {{
+              hasRev = lib.sourceInfo ? rev;
+              hasShortRev = lib.sourceInfo ? shortRev;
+              hasLastModified = lib.sourceInfo ? lastModified;
+              hasLastModifiedDate = lib.sourceInfo ? lastModifiedDate;
+              narHash = lib.sourceInfo.narHash;
+            }};
+          }};
+        }}"#
+    );
+    let root_nar = nar_from_files([
+        ("flake.nix", root_flake.as_bytes(), false),
+        ("flake.lock", lock_text.as_bytes(), false),
+    ])
+    .unwrap();
+    let root_hash = nar_hash(&root_nar);
+    let root_source = LargeSource::verify(&root_nar, &root_hash).unwrap();
+
+    let inputs = BTreeMap::from([("src".to_owned(), &input_source)]);
+    let mut request = AttributeRequest::new(Attribute::Fragment(".info"));
+    request.output = Output::Json;
+    let evaluated = evaluate_attribute(
+        &lock_text,
+        &root_source,
+        "",
+        &inputs,
+        "x86_64-linux",
+        request,
+        SourceOptions::default(),
+    )
+    .unwrap();
+    let rendered: Value = serde_json::from_str(&evaluated.value.to_json().unwrap()).unwrap();
+    assert_eq!(
+        rendered,
+        json!({
+            "hasRev": false,
+            "hasShortRev": false,
+            "hasLastModified": false,
+            "hasLastModifiedDate": false,
+            "narHash": input_hash,
+        })
+    );
+}
+
+#[test]
+fn raw_githubusercontent_json_files_require_strict_pins() {
+    let raw_url = format!("https://raw.githubusercontent.com/demo/repo/{REV}/nested/data.json");
+    let file_lock = |url: &str| {
+        json!({
+            "version": 7,
+            "root": "root",
+            "nodes": {
+                "root": { "inputs": { "data": "src" } },
+                "src": {
+                    "flake": false,
+                    "original": { "type": "file", "url": url },
+                    "locked": { "type": "file", "url": url, "narHash": HASH }
+                }
+            }
+        })
+    };
+    let text = file_lock(&raw_url).to_string();
+    for prefix in ["", "file+"] {
+        let flake = format!(
+            r#"{{ inputs.data = {{ url = "{prefix}{raw_url}"; flake = false; }}; outputs = {{ self, data }}: {{}}; }}"#
+        );
+        let graph = reconcile(&flake, &text).unwrap();
+        let pin = graph.nodes["src"].source.as_ref().unwrap();
+        assert_eq!(pin.forge, Forge::GithubFile);
+        assert_eq!(pin.owner, "demo");
+        assert_eq!(pin.repo, format!("repo/{REV}/nested/data.json"));
+        assert_eq!(pin.rev, "");
+        assert_eq!(pin.last_modified, None);
+    }
+    assert_eq!(
+        fetch_pins(&text).unwrap()["src"].location,
+        Location::File {
+            url: raw_url.clone()
+        }
+    );
+
+    for bad_url in [
+        raw_url.replace(REV, "abcdef1"),
+        raw_url.replace(REV, &REV.to_uppercase()),
+        raw_url.replace(REV, &"0".repeat(40)),
+        raw_url.replace(REV, "main"),
+        raw_url.replace("demo", "../demo"),
+        raw_url.replace(
+            "raw.githubusercontent.com",
+            "raw.githubusercontent.com@other.org",
+        ),
+        raw_url.replace("nested", ".."),
+        raw_url.replace("nested", "."),
+        raw_url.replace("nested", "%2e%2e"),
+        raw_url.replace("data.json", "data.txt"),
+        format!("{raw_url}?token=1.json"),
+        format!("{raw_url}#frag.json"),
+    ] {
+        let flake = format!(
+            r#"{{ inputs.data = {{ url = "{bad_url}"; flake = false; }}; outputs = {{ self, data }}: {{}}; }}"#
+        );
+        let bad_text = file_lock(&bad_url).to_string();
+        assert!(reconcile(&flake, &bad_text).is_err(), "{bad_url}");
+        assert!(fetch_pins(&bad_text).is_err(), "{bad_url}");
+    }
+
+    // Mismatched original vs locked URL or flake = true must fail.
+    let mut mismatch = file_lock(&raw_url);
+    mismatch["nodes"]["src"]["original"]["url"] = json!(format!(
+        "https://github.com/demo/repo/raw/{REV}/nested/data.json"
+    ));
+    let flake = format!(
+        r#"{{ inputs.data = {{ url = "{raw_url}"; flake = false; }}; outputs = {{ self, data }}: {{}}; }}"#
+    );
+    assert!(reconcile(&flake, &mismatch.to_string()).is_err());
+
+    let mut as_flake = file_lock(&raw_url);
+    as_flake["nodes"]["src"]["flake"] = json!(true);
+    let flake_true =
+        format!(r#"{{ inputs.data.url = "{raw_url}"; outputs = {{ self, data }}: {{}}; }}"#);
+    assert!(reconcile(&flake_true, &as_flake.to_string()).is_err());
 }
