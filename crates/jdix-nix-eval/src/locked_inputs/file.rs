@@ -1,7 +1,10 @@
 //! A non-flake GitHub raw JSON input. A short object name in the URL
 //! is only a locator. The full SHA-256 pin authenticates the file NAR.
-use super::source::{component, github_owner, sha256_sri};
+use super::source::{component, github_owner, revision, sha256_sri};
 use super::{Error, Forge, Source, wire};
+
+const GITHUB_PREFIX: &str = "https://github.com/";
+const RAW_GITHUB_PREFIX: &str = "https://raw.githubusercontent.com/";
 
 pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     let unsupported = || Error::UnsupportedSource(id.into());
@@ -22,32 +25,46 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
             .ok_or_else(unsupported)
     };
     let url = text("url")?;
-    let mut parts = url
-        .strip_prefix("https://github.com/")
-        .ok_or_else(unsupported)?
-        .splitn(5, '/');
-    let owner = parts.next().ok_or_else(unsupported)?;
-    let repo = parts.next().ok_or_else(unsupported)?;
-    let raw = parts.next().ok_or_else(unsupported)?;
-    let rev = parts.next().ok_or_else(unsupported)?;
-    let path = parts.next().ok_or_else(unsupported)?;
-    if !github_owner(owner)
-        || repo.len() > 100
-        || !component(repo)
-        || raw != "raw"
-        || !(7..=40).contains(&rev.len())
-        || !rev
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        || rev.bytes().all(|b| b == b'0')
-        || path.len() > 4096
-        || !path.ends_with(".json")
-        || !path
-            .split('/')
-            .all(|part| part.len() <= 255 && component(part))
-    {
+    let (owner, repo_path) = if let Some(rest) = url.strip_prefix(GITHUB_PREFIX) {
+        let mut parts = rest.splitn(5, '/');
+        let owner = parts.next().ok_or_else(unsupported)?;
+        let repo = parts.next().ok_or_else(unsupported)?;
+        let raw = parts.next().ok_or_else(unsupported)?;
+        let rev = parts.next().ok_or_else(unsupported)?;
+        let path = parts.next().ok_or_else(unsupported)?;
+        if !github_owner(owner)
+            || repo.len() > 100
+            || !component(repo)
+            || raw != "raw"
+            || !(7..=40).contains(&rev.len())
+            || !rev
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || rev.bytes().all(|b| b == b'0')
+            || !valid_json_path(path)
+        {
+            return Err(unsupported());
+        }
+        (owner, format!("{repo}/raw/{rev}/{path}"))
+    } else if let Some(rest) = url.strip_prefix(RAW_GITHUB_PREFIX) {
+        let mut parts = rest.splitn(4, '/');
+        let owner = parts.next().ok_or_else(unsupported)?;
+        let repo = parts.next().ok_or_else(unsupported)?;
+        let rev = parts.next().ok_or_else(unsupported)?;
+        let path = parts.next().ok_or_else(unsupported)?;
+        if !github_owner(owner)
+            || repo.len() > 100
+            || !component(repo)
+            || !revision(rev)
+            || rev.bytes().all(|b| b == b'0')
+            || !valid_json_path(path)
+        {
+            return Err(unsupported());
+        }
+        (owner, format!("{repo}/{rev}/{path}"))
+    } else {
         return Err(unsupported());
-    }
+    };
     let hash = text("narHash")?;
     if !sha256_sri(hash) {
         return Err(Error::InvalidSource(id.into()));
@@ -55,11 +72,40 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     Ok(Source {
         forge: Forge::GithubFile,
         owner: owner.into(),
-        repo: format!("{repo}/raw/{rev}/{path}"),
+        repo: repo_path,
         rev: String::new(),
         nar_hash: hash.into(),
         last_modified: None,
         rev_count: None,
         dir: None,
     })
+}
+
+pub(super) fn declaration(
+    id: &str,
+    source: &Source,
+    original: &wire::Attrs,
+) -> Result<String, Error> {
+    let url = original
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Error::InvalidSource(id.into()))?;
+    let prefix = if url.starts_with(RAW_GITHUB_PREFIX) {
+        RAW_GITHUB_PREFIX
+    } else {
+        GITHUB_PREFIX
+    };
+    let expected = format!("{prefix}{}/{}", source.owner, source.repo);
+    if url != expected {
+        return Err(Error::InvalidSource(id.into()));
+    }
+    Ok(expected)
+}
+
+fn valid_json_path(path: &str) -> bool {
+    path.len() <= 4096
+        && path.ends_with(".json")
+        && path
+            .split('/')
+            .all(|part| part.len() <= 255 && component(part))
 }

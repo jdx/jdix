@@ -80,31 +80,43 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
             .ok_or_else(unsupported)
     };
     let url = text("url")?;
-    let (forge, owner, repo, rev, rev_count) = if let Some(path) = url.strip_prefix(GH) {
-        let (owner, repo, rev) = github(path).ok_or_else(unsupported)?;
-        if attrs.len() != 4 {
-            return Err(unsupported());
-        }
-        (Forge::GithubTarball, owner, repo, rev, None)
-    } else if let Some(path) = url.strip_prefix(HUB) {
-        let count = number("revCount")?;
-        let rev = text("rev")?;
-        if attrs.len() != 6 || count == 0 || !revision(rev) {
-            return Err(unsupported());
-        }
-        let (org, project) = hub(path, count, rev).ok_or_else(unsupported)?;
-        // The key omits Nix's query. rev and rev_count record it.
-        let release = &path[org.len() + 1..path.find('?').unwrap_or(path.len())];
-        // The weekly nixpkgs builds name their revision and count.
-        if (org, project) == WEEKLY
-            && !release.starts_with(&format!("{project}/0.1.{count}%2Brev-{rev}/"))
-        {
-            return Err(unsupported());
-        }
-        (Forge::FlakeHub, org, release, rev, Some(count))
-    } else {
-        return super::release::source(id, attrs);
-    };
+    let (forge, owner, repo, rev, last_modified, rev_count) =
+        if let Some(path) = url.strip_prefix(GH) {
+            let (owner, repo, rev) = github(path).ok_or_else(unsupported)?;
+            let last_modified = match attrs.get("lastModified") {
+                Some(_) => Some(number("lastModified")?),
+                None => None,
+            };
+            if attrs.len() != 3 + usize::from(last_modified.is_some()) {
+                return Err(unsupported());
+            }
+            (Forge::GithubTarball, owner, repo, rev, last_modified, None)
+        } else if let Some(path) = url.strip_prefix(HUB) {
+            let count = number("revCount")?;
+            let rev = text("rev")?;
+            if attrs.len() != 6 || count == 0 || !revision(rev) {
+                return Err(unsupported());
+            }
+            let (org, project) = hub(path, count, rev).ok_or_else(unsupported)?;
+            // The key omits Nix's query. rev and rev_count record it.
+            let release = &path[org.len() + 1..path.find('?').unwrap_or(path.len())];
+            // The weekly nixpkgs builds name their revision and count.
+            if (org, project) == WEEKLY
+                && !release.starts_with(&format!("{project}/0.1.{count}%2Brev-{rev}/"))
+            {
+                return Err(unsupported());
+            }
+            (
+                Forge::FlakeHub,
+                org,
+                release,
+                rev,
+                Some(number("lastModified")?),
+                Some(count),
+            )
+        } else {
+            return super::release::source(id, attrs);
+        };
     let hash = text("narHash")?;
     if !sha256_sri(hash) || rev.bytes().all(|b| b == b'0') {
         return Err(invalid());
@@ -115,7 +127,7 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         repo: repo.into(),
         rev: rev.into(),
         nar_hash: hash.into(),
-        last_modified: Some(number("lastModified")?),
+        last_modified,
         rev_count,
         dir: None,
     })

@@ -92,6 +92,87 @@ fn an_indirect_nixpkgs_channel_must_match_the_lock() {
 }
 
 #[test]
+fn bare_indirect_nixpkgs_accepts_only_nixpkgs_unstable_releases() {
+    let nixpkgs_release =
+        "https://releases.nixos.org/nixpkgs/nixpkgs-26.11pre1234.0123456789ab/nixexprs.tar.xz";
+    let mut data = lock(CHANNEL, nixpkgs_release);
+    data["nodes"]["root"]["inputs"] = json!({"nixpkgs": "source"});
+    data["nodes"]["source"]["original"] = json!({"type": "indirect", "id": "nixpkgs"});
+
+    let explicit = r#"{ inputs.nixpkgs.url = "nixpkgs"; outputs = { self, nixpkgs }: {}; }"#;
+    let implicit = r#"{ outputs = { self, nixpkgs }: {}; }"#;
+    for manifest in [explicit, implicit] {
+        let graph = reconcile(manifest, &data.to_string()).unwrap();
+        let pin = graph.nodes["source"].source.as_ref().unwrap();
+        assert_eq!(pin.forge, Forge::NixosReleases);
+        assert_eq!(pin.owner, "nixpkgs-unstable");
+        assert_eq!(
+            format!("https://releases.nixos.org/{}", pin.repo),
+            nixpkgs_release
+        );
+    }
+
+    // Non-nixpkgs-unstable release channels cannot answer a bare `nixpkgs`.
+    for other_release in [RELEASE, ARCHIVE] {
+        let mut bad = lock(CHANNEL, other_release);
+        bad["nodes"]["root"]["inputs"] = json!({"nixpkgs": "source"});
+        bad["nodes"]["source"]["original"] = json!({"type": "indirect", "id": "nixpkgs"});
+        assert!(
+            reconcile(explicit, &bad.to_string()).is_err(),
+            "{other_release}"
+        );
+    }
+
+    // Wrong indirect ID or extra fields must still fail.
+    for original in [
+        json!({"type": "indirect", "id": "other"}),
+        json!({"type": "indirect", "id": "nixpkgs", "dir": "lib"}),
+    ] {
+        let mut bad = data.clone();
+        bad["nodes"]["source"]["original"] = original;
+        assert!(reconcile(explicit, &bad.to_string()).is_err());
+    }
+}
+
+#[test]
+fn direct_release_tarball_original_must_match_locked_url_exactly() {
+    let nixpkgs_release =
+        "https://releases.nixos.org/nixpkgs/nixpkgs-26.11pre1234.0123456789ab/nixexprs.tar.zst";
+    for url in [RELEASE, ARCHIVE, nixpkgs_release] {
+        let text = lock(url, url).to_string();
+        let graph = reconcile(&flake(url), &text).unwrap();
+        let pin = graph.nodes["source"].source.as_ref().unwrap();
+        assert_eq!(pin.forge, Forge::NixosReleases);
+        assert_eq!(format!("https://releases.nixos.org/{}", pin.repo), url);
+        assert_eq!(
+            fetch_pins(&text).unwrap()["source"].location,
+            Location::Tarball { url: url.into() }
+        );
+    }
+
+    // Mismatched original release URL, compression, rev, query, or extra fields must fail.
+    for wrong in [
+        ARCHIVE.to_string(),
+        RELEASE.replace(".xz", ".zst"),
+        RELEASE.replace("pre1234", "pre1235"),
+        format!("{RELEASE}?foo=bar"),
+        format!("{RELEASE}#frag"),
+    ] {
+        assert!(
+            reconcile(&flake(&wrong), &lock(&wrong, RELEASE).to_string()).is_err(),
+            "{wrong}"
+        );
+        assert!(
+            reconcile(&flake(RELEASE), &lock(&wrong, RELEASE).to_string()).is_err(),
+            "{wrong}"
+        );
+    }
+    let mut extra = lock(RELEASE, RELEASE);
+    extra["nodes"]["source"]["original"]["dir"] = json!("lib");
+    assert!(reconcile(&flake(RELEASE), &extra.to_string()).is_err());
+}
+
+#[test]
 fn stable_series_must_match_the_original_and_the_flake() {
     let mut data = lock(STABLE, ARCHIVE);
     for wrong in [
