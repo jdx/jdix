@@ -226,6 +226,9 @@ impl Derivation {
                 "disallowedReferences" | "disallowedRequisites" if purpose != Purpose::Build => {}
                 // These only constrain outputs, which a shell never builds.
                 "allowedReferences" | "allowedRequisites" if purpose == Purpose::DevRoot => {}
+                // Development shells ignore a derivation's HOME and always run
+                // stdenv/setup with HOME=/homeless-shelter.
+                "HOME" if purpose == Purpose::DevRoot => {}
                 // Ordinary Darwin stdenv declares these system files even for
                 // a pure build. No additional host paths or profiles.
                 "__impureHostDeps"
