@@ -952,6 +952,228 @@ fn unstructured_fetchurl_downloads_its_https_urls() {
     );
 }
 
+#[test]
+fn unstructured_fetchurl_2arg_supports_https_mirrors_and_strip_root() {
+    let data = b"legacy 2-arg fetchurl\n";
+    let hash = FixedHash::Flat(sha256(data));
+
+    // Helper: convert an unstructured hello-src derivation to legacy 2-arg
+    // `["-e", "...-builder.sh"]` without `source-stdenv.sh`.
+    let make_2arg = |env: &[(&str, &str)], hash: FixedHash, sh: bool| {
+        let (mut doc, path) = unstructured(env, hash);
+        let node = doc["derivations"][HELLO_DRV].as_object_mut().unwrap();
+        let builder_script = node["args"][2].as_str().unwrap().to_owned();
+        let builder_src = builder_script
+            .strip_prefix("/nix/store/")
+            .unwrap()
+            .to_owned();
+        if sh {
+            let bash = node["builder"].as_str().unwrap().to_owned();
+            let sh_path = bash.replace("/bin/bash", "/bin/sh");
+            node["builder"] = json!(sh_path);
+            node["env"]["builder"] = json!(sh_path);
+        }
+        node["args"] = json!(["-e", builder_script]);
+        node["inputs"]["srcs"] = json!([builder_src, &MIRRORS[11..]]);
+        (doc, path)
+    };
+
+    // 1. Plain HTTPS download with 2-arg /bin/bash and /bin/sh.
+    for sh in [false, true] {
+        let (doc, path) = make_2arg(&[("urls", "https://up.invalid/a")], hash, sh);
+        let s = scratch();
+        let server = Server::new(&[("https://up.invalid/a", data)]);
+        let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+            .unwrap()
+            .remove("out")
+            .unwrap();
+        assert_eq!(server.requests(), ["https://up.invalid/a"]);
+        assert_eq!(output.object.store_path, path);
+        assert_eq!(fs::read(&output.object.path).unwrap(), data);
+    }
+
+    // 2. mirror:// expansion via forwarded mirrorsListFile.
+    let (doc, path) = make_2arg(
+        &[("urls", "mirror://demo/a"), ("mirrorsListFile", MIRRORS)],
+        hash,
+        false,
+    );
+    let s = scratch();
+    let inputs = mirrors(
+        &s,
+        "declare -a _mirror_demo=(https://down.invalid/ https://up.invalid/pub/)\n",
+    );
+    let server = Server::new(&[("https://up.invalid/pub/a", data)]);
+    let output = plan(&doc, HELLO_DRV, &s, &inputs)
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(
+        server.requests(),
+        ["https://down.invalid/a", "https://up.invalid/pub/a"]
+    );
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
+    // 3. mirror:// expansion via forwarded legacy mirrorsFile.
+    let (doc, path) = make_2arg(
+        &[("urls", "mirror://demo/a"), ("mirrorsFile", MIRRORS)],
+        hash,
+        false,
+    );
+    let s = scratch();
+    let inputs = mirrors(&s, "demo='https://down.invalid/ https://up.invalid/pub/'\n");
+    let server = Server::new(&[("https://up.invalid/pub/a", data)]);
+    let output = plan(&doc, HELLO_DRV, &s, &inputs)
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(
+        server.requests(),
+        ["https://down.invalid/a", "https://up.invalid/pub/a"]
+    );
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
+    // 4. stripRoot forwarding: "1" unpacks fetchzip, "" rejects fetchzip,
+    //    anything else is rejected as non-boolean.
+    let mut tar_builder = tar::Builder::new(Vec::new());
+    for (entry_path, kind, body) in [
+        ("top/", tar::EntryType::Directory, &b""[..]),
+        ("top/file", tar::EntryType::Regular, b"hello\n"),
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(body.len() as u64);
+        tar_builder
+            .append_data(&mut header, entry_path, body)
+            .unwrap();
+    }
+    let archive = tar_builder.into_inner().unwrap();
+    let tree = nar(&[
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"file",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"hello\n",
+        b")",
+        b")",
+        b")",
+    ]);
+    let tree_hash = FixedHash::Nar(sha256(&tree));
+    let github: Value = serde_json::from_str(GITHUB).unwrap();
+    let fetchzip_post_fetch = github["derivations"][GITHUB_DRV]["structuredAttrs"]["postFetch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (doc, path) = make_2arg(
+        &[
+            ("urls", "https://up.invalid/src.tar"),
+            ("downloadToTemp", "1"),
+            ("outputHashMode", "recursive"),
+            ("postFetch", &fetchzip_post_fetch),
+            ("stripRoot", "1"),
+        ],
+        tree_hash,
+        false,
+    );
+    let s = scratch();
+    let server = Server::new(&[("https://up.invalid/src.tar", &archive)]);
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(
+        fs::read(output.object.path.join("file")).unwrap(),
+        b"hello\n"
+    );
+
+    let never = |_: &str| -> io::Result<&'static [u8]> { panic!("no request expected") };
+    for (strip_root, expected_msg) in [
+        ("", "postFetch is unsupported"),
+        ("false", "stripRoot is not a boolean"),
+    ] {
+        let (doc, _) = make_2arg(
+            &[
+                ("urls", "https://up.invalid/src.tar"),
+                ("downloadToTemp", "1"),
+                ("outputHashMode", "recursive"),
+                ("postFetch", &fetchzip_post_fetch),
+                ("stripRoot", strip_root),
+            ],
+            tree_hash,
+            false,
+        );
+        let s = scratch();
+        let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut Fetcher::new(never))
+            .unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains(expected_msg)),
+            "stripRoot={strip_root:?}: {error}"
+        );
+    }
+
+    // 5. Negative cases: unbacked script, invalid flag, non-shell builder.
+    let (mut unbacked, _) = make_2arg(&[("urls", "https://up.invalid/a")], hash, false);
+    unbacked["derivations"][HELLO_DRV]["inputs"]["srcs"] = json!([]);
+
+    let (mut bad_flag, _) = make_2arg(&[("urls", "https://up.invalid/a")], hash, false);
+    bad_flag["derivations"][HELLO_DRV]["args"][0] = json!("-x");
+
+    let (mut bad_builder, _) = make_2arg(&[("urls", "https://up.invalid/a")], hash, false);
+    bad_builder["derivations"][HELLO_DRV]["builder"] =
+        json!("/nix/store/00000000000000000000000000000000-python/bin/python");
+
+    for (label, doc) in [
+        ("unbacked script", unbacked),
+        ("bad flag", bad_flag),
+        ("non-shell builder", bad_builder),
+    ] {
+        let s = scratch();
+        let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut Fetcher::new(never))
+            .unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("without structured fetchurl")),
+            "{label}: {error}"
+        );
+    }
+}
+
 const STDENV_WRAPPER: &str = "/nix/store/l622p70vy8k5sh7y5wizi5f2mic6ynpg-source-stdenv.sh";
 const STDENV_SETUP: &str = "/nix/store/00000000000000000000000000000000-setup.sh";
 const ZIG_SCRIPT: &str = "/nix/store/b1j0yslwwprn0lcgln9ccf4xmbw97g4g-fetch_builder.sh";
@@ -1105,6 +1327,40 @@ fn zig_flake_downloads_try_each_bound_mirror() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn zig_mirrors_supports_2arg_builder() {
+    let data = b"synthetic 2-arg zig tarball";
+    let hash = FixedHash::Flat(sha256(data));
+    let (mut doc, path) = zig(hash);
+    let node = doc["derivations"][HELLO_DRV].as_object_mut().unwrap();
+    let sh = node["builder"]
+        .as_str()
+        .unwrap()
+        .replace("/bin/bash", "/bin/sh");
+    node["builder"] = json!(sh);
+    node["env"]["builder"] = json!(sh);
+    node["args"] = json!(["-e", ZIG_SCRIPT]);
+    node["inputs"]["srcs"] = json!([&ZIG_SCRIPT[11..], &ZIG_MIRRORS[11..]]);
+
+    let query = "?source=https://github.com/silversquirl/zig-flake";
+    let good = format!("https://b.invalid/{ZIG_FILE}{query}");
+    let s = scratch();
+    let inputs = zig_mirrors(&s, "https://b.invalid\n");
+    let server = Server::new(&[(&good, data)]);
+    let output = plan(&doc, HELLO_DRV, &s, &inputs)
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(server.requests(), [good]);
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
 }
 
 const ZIG2NIX_ZIG_SCRIPT: &str = "/nix/store/09pncg31a52zh34vb6kl13yjpbf5n1f9-fetch_builder.sh";
