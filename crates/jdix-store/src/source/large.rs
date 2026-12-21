@@ -494,11 +494,21 @@ fn resolve_path<'a>(
                     + usize::from(parent != 0)
                     + target.len()
                     + pending.iter().map(|s| s.len() + 1).sum::<usize>();
-                if expanded > MAX_PATH || target.contains(['\\', ':']) {
+                if target.is_empty()
+                    || target.starts_with('/')
+                    || expanded > MAX_PATH
+                    || target.contains(['\0', '\\', ':'])
+                {
                     return Err(invalid("invalid source link"));
                 }
+                if target.ends_with('/') && pending.is_empty() {
+                    pending.push_front(".");
+                }
                 for component in target.rsplit('/') {
-                    if component.is_empty() || component.len() > 255 {
+                    if component.is_empty() {
+                        continue;
+                    }
+                    if component.len() > 255 {
                         return Err(invalid("invalid source link component"));
                     }
                     pending.push_front(component);

@@ -351,7 +351,6 @@ fn links_resolve_component_by_component_inside_the_archive() {
         b"/run".as_slice(),
         b"../run",
         b"lib/../../run",
-        b"lib//flake.nix",
         b"missing/../run",
         b"run/../run",
         b"C:/run",
@@ -617,5 +616,101 @@ fn named_copy_of_a_link_to_the_root_uses_the_complete_archive_digest() {
         };
         assert_eq!(named("alias"), named(""));
         assert_ne!(named("alias"), source.copied_path("alias").unwrap());
+    }
+}
+
+#[test]
+fn relative_symlinks_allow_trailing_and_repeated_slashes() {
+    let mut nar = pack(&[b"nix-archive-1", b"(", b"type", b"directory"]);
+    nar.extend(entry(b"doc", b"directory"));
+    nar.extend(entry(b"manual", b"directory"));
+    nar.extend(entry(b"index.md", b"regular"));
+    nar.extend(pack(&[
+        b"contents",
+        b"manual",
+        b")",
+        b")",
+        b")",
+        b")",
+        b")",
+        b")",
+    ]));
+    nar.extend(entry(b"file", b"regular"));
+    nar.extend(pack(&[b"contents", b"leaf", b")", b")"]));
+    nar.extend(entry(b"link-dir", b"symlink"));
+    nar.extend(pack(&[b"target", b"doc/", b")", b")"]));
+    nar.extend(entry(b"link-dir-chain", b"symlink"));
+    nar.extend(pack(&[b"target", b"to-dir/", b")", b")"]));
+    nar.extend(entry(b"link-file-chain-first", b"symlink"));
+    nar.extend(pack(&[b"target", b"to-file/", b")", b")"]));
+    nar.extend(entry(b"link-file-chain-second", b"symlink"));
+    nar.extend(pack(&[b"target", b"to-file-slash", b")", b")"]));
+    nar.extend(entry(b"link-file-slash", b"symlink"));
+    nar.extend(pack(&[b"target", b"file/", b")", b")"]));
+    nar.extend(entry(b"link-nested-double", b"symlink"));
+    nar.extend(pack(&[b"target", b"doc//manual/", b")", b")"]));
+    nar.extend(entry(b"link-nested-file", b"symlink"));
+    nar.extend(pack(&[b"target", b"doc//manual//index.md", b")", b")"]));
+    nar.extend(entry(b"src", b"directory"));
+    nar.extend(entry(b"nix-manual", b"symlink"));
+    nar.extend(pack(&[
+        b"target",
+        b"../doc/manual/",
+        b")",
+        b")",
+        b")",
+        b")",
+    ]));
+    nar.extend(entry(b"to-dir", b"symlink"));
+    nar.extend(pack(&[b"target", b"doc/manual", b")", b")"]));
+    nar.extend(entry(b"to-file", b"symlink"));
+    nar.extend(pack(&[b"target", b"file", b")", b")"]));
+    nar.extend(entry(b"to-file-slash", b"symlink"));
+    nar.extend(pack(&[b"target", b"file/", b")", b")", b")"]));
+
+    let source = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+    assert_eq!(source.resolve("link-dir").unwrap().0, "doc");
+    assert_eq!(source.file("link-dir/manual/index.md").unwrap(), b"manual");
+    assert_eq!(source.resolve("src/nix-manual").unwrap().0, "doc/manual");
+    assert_eq!(source.file("src/nix-manual/index.md").unwrap(), b"manual");
+    assert_eq!(
+        source.resolve("link-nested-double").unwrap().0,
+        "doc/manual"
+    );
+    assert_eq!(
+        source.file("link-nested-double/index.md").unwrap(),
+        b"manual"
+    );
+    assert_eq!(
+        source.resolve("link-nested-file").unwrap().0,
+        "doc/manual/index.md"
+    );
+    assert_eq!(source.file("link-nested-file").unwrap(), b"manual");
+    assert_eq!(source.resolve("link-dir-chain").unwrap().0, "doc/manual");
+    assert_eq!(source.file("link-dir-chain/index.md").unwrap(), b"manual");
+
+    for path in [
+        "link-file-slash",
+        "link-file-chain-first",
+        "link-file-chain-second",
+    ] {
+        assert_eq!(
+            source.resolve(path).unwrap_err().kind(),
+            ErrorKind::NotADirectory,
+            "{path}"
+        );
+    }
+
+    let empty_target = tree(true, b"payload", b"");
+    assert!(LargeSource::verify(&empty_target, &pin(&empty_target)).is_err());
+
+    for target in [b"/".as_slice(), b"///", b"/host", b"../host", &[b'x'; 256]] {
+        let nar = tree(true, b"payload", target);
+        let source = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+        assert_eq!(
+            source.resolve("alias").unwrap_err().kind(),
+            ErrorKind::InvalidData,
+            "{target:?}"
+        );
     }
 }
