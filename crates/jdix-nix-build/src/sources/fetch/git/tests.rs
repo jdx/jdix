@@ -1292,3 +1292,222 @@ fn fetch_fixed_checks_out_recursive_and_relative_submodules() {
         "{err}"
     );
 }
+
+#[test]
+fn fetch_fixed_applies_gitattributes_eol_crlf_and_isolates_submodules() {
+    let drv = "00000000000000000000000000000000-ocaml-source.drv";
+    let limits = jdix_store::source::TarballLimits::default();
+
+    // Submodule 1: no `.gitattributes` of its own. Must NOT inherit the
+    // parent repository's `*.cmd eol=crlf` rule.
+    let mut plain_sub_repo = Repo::default();
+    let plain_sub_cmd = plain_sub_repo.blob(b"@echo off\necho plain\n");
+    let plain_sub_root = plain_sub_repo.tree(&[("100644", "run.cmd", plain_sub_cmd)]);
+    let plain_sub_commit = plain_sub_repo.commit(plain_sub_root, &[], 1_700_000_000);
+
+    // Submodule 2: defines its own `.gitattributes` converting `*.bat`.
+    let mut own_sub_repo = Repo::default();
+    let own_sub_attrs = own_sub_repo.blob(b"*.bat eol=crlf\n");
+    let own_sub_bat = own_sub_repo.blob(b"set X=1\nexit /b 0\n");
+    let own_sub_cmd = own_sub_repo.blob(b"echo stay-lf\n");
+    let own_sub_root = own_sub_repo.tree(&[
+        ("100644", ".gitattributes", own_sub_attrs),
+        ("100644", "build.bat", own_sub_bat),
+        ("100644", "stay.cmd", own_sub_cmd),
+    ]);
+    let own_sub_commit = own_sub_repo.commit(own_sub_root, &[], 1_700_000_050);
+
+    // Root repository with anchored rule (matching ocaml/ocaml), glob rule,
+    // `-text`/`binary`/`eol=lf` overrides, and nested `.gitattributes`.
+    let plain_sub_url = "https://git.example.com/team/plain-sub.git";
+    let own_sub_url = "https://git.example.com/team/own-sub.git";
+    let root_gitmodules = format!(
+        "[submodule \"plain\"]\n\
+         \tpath = sub/plain\n\
+         \turl = {plain_sub_url}\n\
+         [submodule \"own\"]\n\
+         \tpath = sub/own\n\
+         \turl = {own_sub_url}\n"
+    );
+    let root_gitattributes = b"\
+# OCaml-style anchored rule
+/tools/ci/appveyor/appveyor_build.cmd text eol=crlf
+*.cmd eol=crlf
+/overrides/notext.cmd -text
+/overrides/bin.cmd binary
+/overrides/lf.cmd eol=lf
+";
+    let nested_gitattributes = b"\
+/keep_lf.cmd -text
+";
+
+    let mut root_repo = Repo::default();
+    let gm_blob = root_repo.blob(root_gitmodules.as_bytes());
+    let attrs_blob = root_repo.blob(root_gitattributes);
+    // Mix of LF and existing CRLF: lone LF converts to CRLF, existing CRLF stays CRLF.
+    let appveyor_blob = root_repo.blob(b"@echo off\nset A=1\r\necho done\n");
+    let appveyor_dir = root_repo.tree(&[("100644", "appveyor_build.cmd", appveyor_blob)]);
+    let ci_dir = root_repo.tree(&[("40000", "appveyor", appveyor_dir)]);
+    let tools_dir = root_repo.tree(&[("40000", "ci", ci_dir)]);
+
+    let glob_cmd = root_repo.blob(b"line1\nline2\n");
+    let notext_cmd = root_repo.blob(b"stay1\nstay2\n");
+    let bin_cmd = root_repo.blob(b"bin1\nbin2\n");
+    let lf_cmd = root_repo.blob(b"lf1\nlf2\n");
+    let overrides_dir = root_repo.tree(&[
+        ("100644", "bin.cmd", bin_cmd),
+        ("100644", "lf.cmd", lf_cmd),
+        ("100644", "notext.cmd", notext_cmd),
+    ]);
+
+    let nested_attrs_blob = root_repo.blob(nested_gitattributes);
+    let nested_keep = root_repo.blob(b"nested-lf\n");
+    let nested_conv = root_repo.blob(b"nested-crlf\n");
+    let nested_dir = root_repo.tree(&[
+        ("100644", ".gitattributes", nested_attrs_blob),
+        ("100644", "convert.cmd", nested_conv),
+        ("100644", "keep_lf.cmd", nested_keep),
+    ]);
+
+    let sub_dir = root_repo.tree(&[
+        ("160000", "own", own_sub_commit),
+        ("160000", "plain", plain_sub_commit),
+    ]);
+
+    let root_tree = root_repo.tree(&[
+        ("100644", ".gitattributes", attrs_blob),
+        ("100644", ".gitmodules", gm_blob),
+        ("100644", "glob.cmd", glob_cmd),
+        ("40000", "nested", nested_dir),
+        ("40000", "overrides", overrides_dir),
+        ("40000", "sub", sub_dir),
+        ("40000", "tools", tools_dir),
+    ]);
+    let root_commit = root_repo.commit(root_tree, &[], 1_700_000_100);
+
+    // Build expected NAR directly from a raw tree whose blobs already have
+    // the exact post-checkout bytes (matching `git checkout` + `nix-hash`).
+    let expected_nar = {
+        let mut expected = Repo::default();
+        let e_gm = expected.blob(root_gitmodules.as_bytes());
+        let e_attrs = expected.blob(root_gitattributes);
+        let e_appveyor = expected.blob(b"@echo off\r\nset A=1\r\necho done\r\n");
+        let e_appveyor_dir = expected.tree(&[("100644", "appveyor_build.cmd", e_appveyor)]);
+        let e_ci_dir = expected.tree(&[("40000", "appveyor", e_appveyor_dir)]);
+        let e_tools_dir = expected.tree(&[("40000", "ci", e_ci_dir)]);
+
+        let e_glob = expected.blob(b"line1\r\nline2\r\n");
+        let e_notext = expected.blob(b"stay1\nstay2\n");
+        let e_bin = expected.blob(b"bin1\nbin2\n");
+        let e_lf = expected.blob(b"lf1\nlf2\n");
+        let e_overrides = expected.tree(&[
+            ("100644", "bin.cmd", e_bin),
+            ("100644", "lf.cmd", e_lf),
+            ("100644", "notext.cmd", e_notext),
+        ]);
+
+        let e_nested_attrs = expected.blob(nested_gitattributes);
+        let e_nested_keep = expected.blob(b"nested-lf\n");
+        let e_nested_conv = expected.blob(b"nested-crlf\r\n");
+        let e_nested = expected.tree(&[
+            ("100644", ".gitattributes", e_nested_attrs),
+            ("100644", "convert.cmd", e_nested_conv),
+            ("100644", "keep_lf.cmd", e_nested_keep),
+        ]);
+
+        let e_plain_cmd = expected.blob(b"@echo off\necho plain\n");
+        let e_plain_tree = expected.tree(&[("100644", "run.cmd", e_plain_cmd)]);
+        let e_own_attrs = expected.blob(b"*.bat eol=crlf\n");
+        let e_own_bat = expected.blob(b"set X=1\r\nexit /b 0\r\n");
+        let e_own_cmd = expected.blob(b"echo stay-lf\n");
+        let e_own_tree = expected.tree(&[
+            ("100644", ".gitattributes", e_own_attrs),
+            ("100644", "build.bat", e_own_bat),
+            ("100644", "stay.cmd", e_own_cmd),
+        ]);
+        let e_sub = expected.tree(&[
+            ("40000", "own", e_own_tree),
+            ("40000", "plain", e_plain_tree),
+        ]);
+
+        let e_root = expected.tree(&[
+            ("100644", ".gitattributes", e_attrs),
+            ("100644", ".gitmodules", e_gm),
+            ("100644", "glob.cmd", e_glob),
+            ("40000", "nested", e_nested),
+            ("40000", "overrides", e_overrides),
+            ("40000", "sub", e_sub),
+            ("40000", "tools", e_tools_dir),
+        ]);
+        let e_commit = expected.commit(e_root, &[], 0);
+        let objects = super::pack::parse(
+            &pack(&expected, &expected.snapshot(e_commit), false),
+            super::pack::Limits {
+                objects: 100,
+                inflated: 1 << 20,
+            },
+        )
+        .unwrap();
+        super::tree::nar(
+            &objects,
+            &e_root,
+            super::tree::Limits {
+                bytes: limits.nar_bytes,
+                entries: limits.entries,
+            },
+        )
+        .unwrap()
+        .0
+    };
+
+    let root_server = Server::new(root_repo);
+    let plain_server = Server::new(plain_sub_repo);
+    let own_server = Server::new(own_sub_repo);
+    let mut send = |request: &Request<'_>| {
+        if request.url.starts_with(URL) {
+            root_server.respond_at(URL, request)
+        } else if request.url.starts_with(plain_sub_url) {
+            plain_server.respond_at(plain_sub_url, request)
+        } else if request.url.starts_with(own_sub_url) {
+            own_server.respond_at(own_sub_url, request)
+        } else {
+            panic!("unexpected request URL: {}", request.url);
+        }
+    };
+
+    let rev_hex = hex::encode(root_commit);
+    let pin = sri(&expected_nar);
+    let archive = super::fetch_fixed(&mut send, URL, &rev_hex, true, &pin, limits, drv).unwrap();
+    assert_eq!(archive.nar().unwrap(), expected_nar);
+
+    // Non-fetchgit `tree::nar` (flake `fetchTree { type = "git"; }`) leaves raw
+    // blob bytes untouched even when `.gitattributes` has `eol=crlf`.
+    let raw_objects = super::pack::parse(
+        &pack(
+            &root_server.repo,
+            &root_server.repo.snapshot(root_commit),
+            false,
+        ),
+        super::pack::Limits {
+            objects: 100,
+            inflated: 1 << 20,
+        },
+    )
+    .unwrap();
+    let raw_nar = super::tree::nar(
+        &raw_objects,
+        &root_tree,
+        super::tree::Limits {
+            bytes: limits.nar_bytes,
+            entries: limits.entries,
+        },
+    )
+    .unwrap()
+    .0;
+    assert_ne!(raw_nar, expected_nar);
+    assert!(
+        raw_nar
+            .windows(b"line1\nline2\n".len())
+            .any(|w| w == b"line1\nline2\n")
+    );
+}
