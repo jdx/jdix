@@ -1324,7 +1324,7 @@ fn poetry2nix_pypi_downloads_use_only_the_predicted_url() {
     // predictedURL, path-traversal metadata, and non-flat outputs before any
     // network request.
     let never = |_: &str| -> io::Result<&'static [u8]> { panic!("no request expected") };
-    let edits: [fn(&mut Value); 14] = [
+    let edits: [fn(&mut Value); 15] = [
         // Script not bound in inputs.srcs
         |node| {
             node["args"][1] =
@@ -1337,6 +1337,9 @@ fn poetry2nix_pypi_downloads_use_only_the_predicted_url() {
         },
         // source-stdenv.sh wrapper not bound in inputs.srcs
         |node| node["args"] = json!(["-e", STDENV_WRAPPER, PYPI_SCRIPTS[0]]),
+        |node| {
+            node["env"]["BASH_ENV"] = json!("/nix/store/00000000000000000000000000000000-hook.sh")
+        },
         |node| node["env"]["curlOpts"] = json!("--insecure"),
         |node| node["env"]["curlOptsList"] = json!("--insecure"),
         |node| {

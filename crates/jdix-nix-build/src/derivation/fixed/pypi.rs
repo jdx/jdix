@@ -20,6 +20,7 @@ const MAX_PYPI_JSON: u64 = 16 << 20;
 /// Unset or empty stdenv / fetch hooks and flags that could alter a PyPI
 /// download if populated.
 const UNSUPPORTED_NONEMPTY_ENV: &[&str] = &[
+    "BASH_ENV",
     "patches",
     "preFetch",
     "postFetch",
