@@ -25,9 +25,13 @@ trap 'rm -rf -- "$home"' EXIT
 git=(env -i "PATH=$PATH" "HOME=$home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
      GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c protocol.version=2
      -c advice.detachedHead=false -c credential.helper= -c init.defaultBranch=main)
-while IFS=$'\t' read -r id slug commit _; do
+while IFS=$'\t' read -r id slug commit _ || [[ -n ${id:-} ]]; do
     if (($#)) && [[ " $* " != *" $id "* ]]; then
         continue
+    fi
+    if [[ ! $id =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        echo "invalid cohort id: $id" >&2
+        exit 1
     fi
     dir="$data/git/$id"
     if [[ ! -f $dir.meta ]]; then
