@@ -56,6 +56,14 @@ pub enum FixedHash {
     FlatSha512([u8; 64]),
     /// SHA-512 of the uncompressed NAR.
     NarSha512([u8; 64]),
+    /// SHA-1 of the file bytes.
+    FlatSha1([u8; 20]),
+    /// SHA-1 of the uncompressed NAR.
+    NarSha1([u8; 20]),
+    /// MD5 of the file bytes.
+    FlatMd5([u8; 16]),
+    /// MD5 of the uncompressed NAR.
+    NarMd5([u8; 16]),
 }
 
 #[derive(Debug)]
@@ -299,6 +307,10 @@ impl Derivation<'_> {
             FixedHash::Nar(h) => ("r:sha256", h),
             FixedHash::FlatSha512(h) => ("sha512", h),
             FixedHash::NarSha512(h) => ("r:sha512", h),
+            FixedHash::FlatSha1(h) => ("sha1", h),
+            FixedHash::NarSha1(h) => ("r:sha1", h),
+            FixedHash::FlatMd5(h) => ("md5", h),
+            FixedHash::NarMd5(h) => ("r:md5", h),
         };
         let digest = identity::hex(bytes);
         let output = identity::FixedOutput::from_hash(self.name, hash)

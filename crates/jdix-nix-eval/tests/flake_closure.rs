@@ -1507,7 +1507,7 @@ fn trailing_whitespace_on_sri_output_hash_is_preserved_in_the_recipe_only() {
             "unpadded SRI should reject {suffix_expr}"
         );
     }
-    // Leading whitespace, non-SRI trailing whitespace, and sha1 stay rejected.
+    // Leading whitespace and non-SRI trailing whitespace stay rejected.
     assert!(plan(&format!("\\n{canonical}"), "").is_err());
     assert!(
         plan(
@@ -1523,8 +1523,61 @@ fn trailing_whitespace_on_sri_output_hash_is_preserved_in_the_recipe_only() {
         )
         .is_err()
     );
-    assert!(plan("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=", "").is_err());
-    assert!(plan("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=\\n", "").is_err());
+    // SHA-1 and MD5 SRI hashes (with and without trailing newline) match Nix 2.36.1.
+    for (hash_expr, canonical_sri, expected_drv, expected_out) in [
+        (
+            "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=",
+            "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=",
+            "/nix/store/0ic2p3qr23wwhrcb3i808swj2aqisr25-t.drv",
+            "/nix/store/mfnf4nq24ssir2a7r1gjdf8lm9wa6vks-t",
+        ),
+        (
+            "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=\\n",
+            "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=",
+            "/nix/store/36lwhn2x5igdh3h67zy64whb3axzpwb3-t.drv",
+            "/nix/store/mfnf4nq24ssir2a7r1gjdf8lm9wa6vks-t",
+        ),
+        (
+            "md5-1B2M2Y8AsgTpgAmY7PhCfg==",
+            "md5-1B2M2Y8AsgTpgAmY7PhCfg==",
+            "/nix/store/5n9dczwdxwp0xzj73qrxrrmh40jrb2wx-t.drv",
+            "/nix/store/603f0gj91v6h17fi9z4chvh5vmdpfvaj-t",
+        ),
+        (
+            "md5-1B2M2Y8AsgTpgAmY7PhCfg==\\n",
+            "md5-1B2M2Y8AsgTpgAmY7PhCfg==",
+            "/nix/store/8xwmbk4gyxr7pw6npi5bvwgm131pprrz-t.drv",
+            "/nix/store/603f0gj91v6h17fi9z4chvh5vmdpfvaj-t",
+        ),
+    ] {
+        let res = plan(hash_expr, "").unwrap();
+        assert_eq!(res.drv_path, expected_drv);
+        let drv = &res.derivations[&res.drv_path];
+        assert_eq!(drv.json["outputs"]["out"]["hash"], canonical_sri);
+        assert_eq!(drv.outputs["out"], expected_out);
+    }
+    // Single '=' padding on 2-pad SHA-512/MD5 SRI (e.g. nixpkgs ghostscript-10.02.1)
+    // is accepted by Nix and normalized in the output digest while preserved in env.
+    for (single_pad, canonical_sri) in [
+        (
+            "sha512-7g91TBvYoYQorRTqo+rYD/i5YnWvUBLnqDhPHxBJDaBW7smuPMeRp6E6JOFuVN9bzN0QnH1ToUU0u9c2CjALEQ=",
+            "sha512-7g91TBvYoYQorRTqo+rYD/i5YnWvUBLnqDhPHxBJDaBW7smuPMeRp6E6JOFuVN9bzN0QnH1ToUU0u9c2CjALEQ==",
+        ),
+        (
+            "md5-1B2M2Y8AsgTpgAmY7PhCfg=",
+            "md5-1B2M2Y8AsgTpgAmY7PhCfg==",
+        ),
+    ] {
+        let single = plan(single_pad, "").unwrap();
+        let full = plan(canonical_sri, "").unwrap();
+        let drv = &single.derivations[&single.drv_path];
+        assert_eq!(drv.json["env"]["outputHash"], single_pad);
+        assert_eq!(drv.json["outputs"]["out"]["hash"], canonical_sri);
+        assert_eq!(
+            drv.outputs["out"],
+            full.derivations[&full.drv_path].outputs["out"]
+        );
+    }
 }
 
 #[test]

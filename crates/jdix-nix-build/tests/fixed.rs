@@ -108,12 +108,7 @@ fn pin(doc: &mut Value, drv: &str, hash: FixedHash) -> String {
     let node = &mut doc["derivations"][drv];
     let name = node["name"].as_str().unwrap().to_owned();
     let path = FixedOutput::from_hash(&name, hash).unwrap().path;
-    let (sri, method) = match hash {
-        FixedHash::Flat(h) => (format!("sha256-{}", BASE64_STANDARD.encode(h)), "flat"),
-        FixedHash::Nar(h) => (format!("sha256-{}", BASE64_STANDARD.encode(h)), "nar"),
-        FixedHash::FlatSha512(h) => (format!("sha512-{}", BASE64_STANDARD.encode(h)), "flat"),
-        FixedHash::NarSha512(h) => (format!("sha512-{}", BASE64_STANDARD.encode(h)), "nar"),
-    };
+    let (sri, method) = (hash.sri(), hash.method());
     node["outputs"]["out"] = json!({ "hash": sri, "method": method });
     node["env"]["out"] = json!(path);
     node["structuredAttrs"]["outputHash"] = json!(sri);
@@ -2159,4 +2154,58 @@ fi
         matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
         "{error}"
     );
+}
+
+#[test]
+fn legacy_sha1_and_md5_substitute_from_cache_but_refuse_local_download() {
+    let data = b"payload";
+    let sha1 = [
+        0x46, 0x20, 0x0b, 0x71, 0x52, 0xb9, 0x7e, 0x2f, 0x4b, 0x50, 0xf1, 0x61, 0x37, 0xb1, 0x79,
+        0x31, 0x12, 0x64, 0x01, 0x5a,
+    ];
+    let md5 = [
+        0x32, 0x1c, 0x3c, 0xf4, 0x86, 0xed, 0x50, 0x91, 0x64, 0xed, 0xec, 0x1e, 0x19, 0x81, 0xfe,
+        0xc8,
+    ];
+    for hash in [
+        FixedHash::FlatSha1(sha1),
+        FixedHash::NarSha1(sha1),
+        FixedHash::FlatMd5(md5),
+        FixedHash::NarMd5(md5),
+    ] {
+        let (doc, path) = hello(&["https://example.invalid/payload"], hash);
+        let upstream = Server::new(&[("https://example.invalid/payload", data)]);
+        let cache = Cache::new(&path, file_nar(data, false));
+
+        // Signed binary cache hit succeeds via signed SHA-256 narinfo.
+        let s = scratch();
+        let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| upstream.get(url))
+                    .with_binary_cache(&cache.client, |key: &str| cache.get(key)),
+            )
+            .unwrap()
+            .remove("out")
+            .unwrap();
+        assert!(upstream.requests().is_empty());
+        assert_eq!(output.object.store_path, path);
+        assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
+        // Cache miss refuses uncached local download (fail-closed Unsupported).
+        let s = scratch();
+        let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| upstream.get(url))
+                    .with_binary_cache(&cache.client, |_: &str| -> io::Result<&'static [u8]> {
+                        Err(io::ErrorKind::NotFound.into())
+                    }),
+            )
+            .unwrap_err();
+        assert!(matches!(error, BuildError::Unsupported(_)), "{error}");
+        assert!(upstream.requests().is_empty());
+    }
 }

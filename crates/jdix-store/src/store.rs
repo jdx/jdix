@@ -235,6 +235,12 @@ fn install_recursive_nar(
         Some(FixedHash::Nar(_) | FixedHash::NarSha512(_)) => {
             return Err(invalid("fixed output NAR digest mismatch"));
         }
+        Some(FixedHash::NarSha1(_) | FixedHash::NarMd5(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported fixed output NAR hash algorithm",
+            ));
+        }
         Some(_) => return Err(invalid("expected a recursive fixed output hash")),
         None => FixedHash::Nar(digest),
     };

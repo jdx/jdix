@@ -10,6 +10,8 @@ impl FixedHash {
             Self::FlatSha512(h) | Self::NarSha512(h) => {
                 format!("sha512-{}", BASE64_STANDARD.encode(h))
             }
+            Self::FlatSha1(h) | Self::NarSha1(h) => format!("sha1-{}", BASE64_STANDARD.encode(h)),
+            Self::FlatMd5(h) | Self::NarMd5(h) => format!("md5-{}", BASE64_STANDARD.encode(h)),
         }
     }
 
@@ -18,6 +20,8 @@ impl FixedHash {
         let bytes: &[u8] = match self {
             Self::Flat(h) | Self::Nar(h) => h,
             Self::FlatSha512(h) | Self::NarSha512(h) => h,
+            Self::FlatSha1(h) | Self::NarSha1(h) => h,
+            Self::FlatMd5(h) | Self::NarMd5(h) => h,
         };
         match format {
             "sri" => Ok(self.sri()),
@@ -35,15 +39,15 @@ impl FixedHash {
     /// The content-addressing method name in Nix's derivation JSON.
     pub fn method(&self) -> &'static str {
         match self {
-            Self::Flat(_) | Self::FlatSha512(_) => "flat",
-            Self::Nar(_) | Self::NarSha512(_) => "nar",
+            Self::Flat(_) | Self::FlatSha512(_) | Self::FlatSha1(_) | Self::FlatMd5(_) => "flat",
+            Self::Nar(_) | Self::NarSha512(_) | Self::NarSha1(_) | Self::NarMd5(_) => "nar",
         }
     }
 
-    /// Parse canonical SHA-256 and SHA-512 hashes for a fixed `out`.
+    /// Parse SHA-256, SHA-512, SHA-1, and MD5 hashes for a fixed `out`.
     /// SRI supports padded and unpadded Base64. Bare Base64, Nix base32 and
-    /// lowercase hex require an explicit algorithm, either in outputHashAlgo
-    /// or as a matching `sha256:` or `sha512:` prefix.
+    /// ASCII hex require an explicit algorithm, either in outputHashAlgo
+    /// or as a matching `<algo>:` prefix.
     pub fn parse(hash: &str, algo: Option<&str>, mode: Option<&str>) -> Result<Self> {
         let algorithm = match algo {
             None | Some("") => hash.split_once(['-', ':']).map(|(prefix, _)| prefix),
@@ -57,6 +61,24 @@ impl FixedHash {
                 match mode {
                     None | Some("flat") => Ok(Self::FlatSha512(digest)),
                     Some("recursive") => Ok(Self::NarSha512(digest)),
+                    _ => Err(invalid("unsupported output hash mode")),
+                }
+            }
+            Some("sha1") => {
+                let digest =
+                    decode(hash, "sha1").ok_or_else(|| invalid("invalid SHA-1 output hash"))?;
+                match mode {
+                    None | Some("flat") => Ok(Self::FlatSha1(digest)),
+                    Some("recursive") => Ok(Self::NarSha1(digest)),
+                    _ => Err(invalid("unsupported output hash mode")),
+                }
+            }
+            Some("md5") => {
+                let digest =
+                    decode(hash, "md5").ok_or_else(|| invalid("invalid MD5 output hash"))?;
+                match mode {
+                    None | Some("flat") => Ok(Self::FlatMd5(digest)),
+                    Some("recursive") => Ok(Self::NarMd5(digest)),
                     _ => Err(invalid("unsupported output hash mode")),
                 }
             }
@@ -123,7 +145,18 @@ fn decode<const N: usize>(hash: &str, prefix: &str) -> Option<[u8; N]> {
             }
         }
     } else {
-        return crate::identity::decode_hex(hash);
+        return decode_hex_case_insensitive(hash);
+    }
+    Some(digest)
+}
+
+fn decode_hex_case_insensitive<const N: usize>(hash: &str) -> Option<[u8; N]> {
+    if hash.len() != N * 2 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0; N];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(digest)
 }
@@ -141,7 +174,14 @@ mod tests {
     #[test]
     fn canonical_fixed_hashes() {
         let bytes: [u8; 32] = std::array::from_fn(|i| i as u8);
-        for hash in [SRI, SRI.trim_end_matches('='), BASE64, NIX, HEX] {
+        for hash in [
+            SRI,
+            SRI.trim_end_matches('='),
+            BASE64,
+            NIX,
+            HEX,
+            &HEX.to_uppercase(),
+        ] {
             assert!(
                 matches!(FixedHash::parse_sha256(hash, ALGO, None), Ok(FixedHash::Flat(h)) if h == bytes)
             );
@@ -169,7 +209,7 @@ mod tests {
     fn typed_digests_preserve_the_bare_encoding_rules() {
         let bytes = std::array::from_fn(|i| i as u8);
         for algo in [None, Some(""), ALGO] {
-            for encoding in [HEX, NIX, BASE64] {
+            for encoding in [HEX, &HEX.to_uppercase(), NIX, BASE64] {
                 let hash = format!("sha256:{encoding}");
                 assert!(
                     matches!(FixedHash::parse(&hash, algo, None), Ok(FixedHash::Flat(h)) if h == bytes)
@@ -183,7 +223,6 @@ mod tests {
                 format!("sha256:sha256:{HEX}"),
                 format!("sha256:{SRI}"),
                 format!("sha256:{}", BASE64.trim_end_matches('=')),
-                format!("sha256:{}", HEX.to_uppercase()),
                 format!("sha256:{}", BASE64.replace("8=", "9=")),
                 format!("sha256:2{}", &NIX[1..]),
             ] {
@@ -210,7 +249,6 @@ mod tests {
             format!("2{}", &NIX[1..]),
             NIX.replace('0', "e"),
             NIX[1..].to_owned(),
-            HEX.to_uppercase(),
             format!("+{}", &HEX[1..]),
             format!("é{}", &HEX[2..]),
             String::new(),
@@ -275,5 +313,156 @@ mod tests {
         }
         assert!(FixedHash::parse(&sri, ALGO, None).is_err());
         assert!(FixedHash::parse(&sri, algo, Some("text")).is_err());
+    }
+
+    #[test]
+    fn canonical_sha1_hashes() {
+        let algo = Some("sha1");
+        // SHA-1 of "payload" checked with Nix 2.36.1.
+        let bytes: [u8; 20] = [
+            0x46, 0x20, 0x0b, 0x71, 0x52, 0xb9, 0x7e, 0x2f, 0x4b, 0x50, 0xf1, 0x61, 0x37, 0xb1,
+            0x79, 0x31, 0x12, 0x64, 0x01, 0x5a,
+        ];
+        let hex = "46200b7152b97e2f4b50f16137b179311264015a";
+        let hex_upper = hex.to_uppercase();
+        let nix = "b80n84iig6qkfqgia15jyzmra9qhn826";
+        let base64 = "RiALcVK5fi9LUPFhN7F5MRJkAVo=";
+        let sri = "sha1-RiALcVK5fi9LUPFhN7F5MRJkAVo=";
+        let sri_unpadded = sri.trim_end_matches('=');
+
+        let flat = FixedHash::FlatSha1(bytes);
+        let nar = FixedHash::NarSha1(bytes);
+        assert_eq!(flat.sri(), sri);
+        assert_eq!(nar.sri(), sri);
+        assert_eq!(flat.method(), "flat");
+        assert_eq!(nar.method(), "nar");
+        assert_eq!(flat.encode("sri").unwrap(), sri);
+        assert_eq!(flat.encode("base16").unwrap(), hex);
+        assert_eq!(flat.encode("base64").unwrap(), base64);
+        assert_eq!(flat.encode("nix32").unwrap(), nix);
+        assert_eq!(flat.encode("base32").unwrap(), nix);
+
+        for encoding in [hex, hex_upper.as_str(), nix, base64] {
+            let typed = format!("sha1:{encoding}");
+            for supplied in [None, Some(""), algo] {
+                assert_eq!(FixedHash::parse(&typed, supplied, None).unwrap(), flat);
+                assert_eq!(
+                    FixedHash::parse(&typed, supplied, Some("recursive")).unwrap(),
+                    nar
+                );
+            }
+            assert!(FixedHash::parse(&typed, ALGO, None).is_err());
+            assert!(FixedHash::parse_sha256(&typed, None, None).is_err());
+        }
+        for hash in [sri, sri_unpadded, base64, nix, hex, hex_upper.as_str()] {
+            assert_eq!(FixedHash::parse(hash, algo, None).unwrap(), flat);
+            assert_eq!(
+                FixedHash::parse(hash, algo, Some("recursive")).unwrap(),
+                nar
+            );
+        }
+        for supplied in [None, Some("")] {
+            for hash in [sri, sri_unpadded] {
+                assert_eq!(
+                    FixedHash::parse(hash, supplied, Some("flat")).unwrap(),
+                    flat
+                );
+            }
+            for bare in [base64, nix, hex] {
+                assert!(FixedHash::parse(bare, supplied, None).is_err());
+            }
+        }
+        for bad in [
+            sri.replace("o=", "p="), // nonzero padding bits
+            sri.replace("o=", "p"),
+            format!("{sri}="),
+            base64.trim_end_matches('=').to_owned(),
+            nix.replace('0', "e"),
+            nix[1..].to_owned(),
+            format!("+{}", &hex[1..]),
+            SRI.to_owned(),
+            HEX.to_owned(),
+        ] {
+            assert!(FixedHash::parse(&bad, algo, None).is_err(), "{bad}");
+        }
+        assert!(FixedHash::parse(sri, ALGO, None).is_err());
+        assert!(FixedHash::parse_sha256(sri, None, None).is_err());
+        assert!(FixedHash::parse(sri, algo, Some("text")).is_err());
+    }
+
+    #[test]
+    fn canonical_md5_hashes() {
+        let algo = Some("md5");
+        // MD5 of "payload" checked with Nix 2.36.1.
+        let bytes: [u8; 16] = [
+            0x32, 0x1c, 0x3c, 0xf4, 0x86, 0xed, 0x50, 0x91, 0x64, 0xed, 0xec, 0x1e, 0x19, 0x81,
+            0xfe, 0xc8,
+        ];
+        let hex = "321c3cf486ed509164edec1e1981fec8";
+        let hex_upper = hex.to_uppercase();
+        let nix = "68zs0ij7pcxmj92l7dhvs3q71j";
+        let base64 = "Mhw89IbtUJFk7eweGYH+yA==";
+        let sri = "md5-Mhw89IbtUJFk7eweGYH+yA==";
+        let sri_unpadded = sri.trim_end_matches('=');
+
+        let flat = FixedHash::FlatMd5(bytes);
+        let nar = FixedHash::NarMd5(bytes);
+        assert_eq!(flat.sri(), sri);
+        assert_eq!(nar.sri(), sri);
+        assert_eq!(flat.method(), "flat");
+        assert_eq!(nar.method(), "nar");
+        assert_eq!(flat.encode("sri").unwrap(), sri);
+        assert_eq!(flat.encode("base16").unwrap(), hex);
+        assert_eq!(flat.encode("base64").unwrap(), base64);
+        assert_eq!(flat.encode("nix32").unwrap(), nix);
+        assert_eq!(flat.encode("base32").unwrap(), nix);
+
+        for encoding in [hex, hex_upper.as_str(), nix, base64] {
+            let typed = format!("md5:{encoding}");
+            for supplied in [None, Some(""), algo] {
+                assert_eq!(FixedHash::parse(&typed, supplied, None).unwrap(), flat);
+                assert_eq!(
+                    FixedHash::parse(&typed, supplied, Some("recursive")).unwrap(),
+                    nar
+                );
+            }
+            assert!(FixedHash::parse(&typed, ALGO, None).is_err());
+            assert!(FixedHash::parse_sha256(&typed, None, None).is_err());
+        }
+        for hash in [sri, sri_unpadded, base64, nix, hex, hex_upper.as_str()] {
+            assert_eq!(FixedHash::parse(hash, algo, None).unwrap(), flat);
+            assert_eq!(
+                FixedHash::parse(hash, algo, Some("recursive")).unwrap(),
+                nar
+            );
+        }
+        for supplied in [None, Some("")] {
+            for hash in [sri, sri_unpadded] {
+                assert_eq!(
+                    FixedHash::parse(hash, supplied, Some("flat")).unwrap(),
+                    flat
+                );
+            }
+            for bare in [base64, nix, hex] {
+                assert!(FixedHash::parse(bare, supplied, None).is_err());
+            }
+        }
+        for bad in [
+            format!("8{}", &nix[1..]), // overflow above 128 bits
+            sri.replace("A==", "B=="), // nonzero padding bits
+            sri.replace("A==", "B"),
+            sri.strip_suffix('=').unwrap().to_owned(),
+            base64.trim_end_matches('=').to_owned(),
+            nix.replace('0', "e"),
+            nix[1..].to_owned(),
+            format!("+{}", &hex[1..]),
+            SRI.to_owned(),
+            HEX.to_owned(),
+        ] {
+            assert!(FixedHash::parse(&bad, algo, None).is_err(), "{bad}");
+        }
+        assert!(FixedHash::parse(sri, ALGO, None).is_err());
+        assert!(FixedHash::parse_sha256(sri, None, None).is_err());
+        assert!(FixedHash::parse(sri, algo, Some("text")).is_err());
     }
 }
