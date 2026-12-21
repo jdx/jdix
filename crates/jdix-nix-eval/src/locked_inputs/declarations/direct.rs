@@ -1,4 +1,7 @@
-use super::{Error, Expr, Fields, github_archive_ref, literal, revision, unsupported, value, wire};
+use super::{
+    Error, Expr, Fields, Forge, github_archive_ref, github_ref, literal, revision, unsupported,
+    value, wire,
+};
 
 pub(super) fn direct_matches(
     declaration: &Fields,
@@ -35,7 +38,9 @@ pub(super) fn direct_matches(
         if original.get("type").and_then(|v| v.as_str()) == Some("file") {
             return Ok(declared == url || declared.strip_prefix("file+") == Some(url));
         }
-        return Ok(declared == url || github_pin_query(declared, url));
+        return Ok(declared == url
+            || github_pin_query(declared, url)
+            || sourcehut_pin_query(declared, url));
     }
     forge_fields_match(declaration, original)
 }
@@ -46,7 +51,7 @@ pub(super) fn direct_matches(
 fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
     if !matches!(
         original.get("type").and_then(|v| v.as_str()),
-        Some("github" | "gitlab")
+        Some("github" | "gitlab" | "sourcehut")
     ) {
         return Ok(false);
     }
@@ -88,6 +93,30 @@ fn github_pin_query(declared: &str, canonical: &str) -> bool {
         return false;
     };
     !owner.is_empty()
+        && !repo.is_empty()
+        && !repo.contains('/')
+        && canonical
+            .strip_prefix(base)
+            .and_then(|tail| tail.strip_prefix('/'))
+            == Some(pin)
+}
+
+fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
+    let Some((base, query)) = declared.split_once('?') else {
+        return false;
+    };
+    let pin = match query.split_once('=') {
+        Some(("rev", rev)) if revision(rev) => rev,
+        Some(("ref", name)) if github_ref(name) => name,
+        _ => return false,
+    };
+    let Some((owner, repo)) = base
+        .strip_prefix("sourcehut:")
+        .and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    Forge::Sourcehut.valid_owner(owner)
         && !repo.is_empty()
         && !repo.contains('/')
         && canonical

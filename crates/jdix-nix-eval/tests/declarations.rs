@@ -838,3 +838,78 @@ fn dotted_input_names_and_release_branches_are_literal() {
         assert!(reconcile(&source(name), &graph.to_string()).is_err());
     }
 }
+
+#[test]
+fn matches_sourcehut_url_ref_rev_and_dir_declarations() {
+    let mut graph = lock();
+    let node = &mut graph["nodes"]["helpers_2"];
+    for key in ["original", "locked"] {
+        node[key]["type"] = json!("sourcehut");
+        node[key]["owner"] = json!("~tools");
+    }
+    assert!(
+        reconcile(
+            &flake(r#"lib.url = "sourcehut:~tools/helpers";"#),
+            &graph.to_string()
+        )
+        .is_ok()
+    );
+    assert!(
+        reconcile(
+            &flake(r#"lib.url = "sourcehut:tools/helpers";"#),
+            &graph.to_string()
+        )
+        .is_err()
+    );
+
+    let mut with_ref = graph.clone();
+    with_ref["nodes"]["helpers_2"]["original"]["ref"] = json!("main");
+    for url in [
+        "sourcehut:~tools/helpers/main",
+        "sourcehut:~tools/helpers?ref=main",
+    ] {
+        assert!(
+            reconcile(
+                &flake(&format!(r#"lib.url = "{url}";"#)),
+                &with_ref.to_string()
+            )
+            .is_ok(),
+            "{url}"
+        );
+    }
+    assert!(
+        reconcile(
+            &flake(r#"lib.url = "sourcehut:~tools/helpers/other";"#),
+            &with_ref.to_string()
+        )
+        .is_err()
+    );
+
+    let mut with_rev = graph.clone();
+    with_rev["nodes"]["helpers_2"]["original"]["rev"] = json!(REV);
+    for url in [
+        format!("sourcehut:~tools/helpers/{REV}"),
+        format!("sourcehut:~tools/helpers?rev={REV}"),
+    ] {
+        assert!(
+            reconcile(
+                &flake(&format!(r#"lib.url = "{url}";"#)),
+                &with_rev.to_string()
+            )
+            .is_ok(),
+            "{url}"
+        );
+    }
+
+    let mut with_dir = graph.clone();
+    for key in ["original", "locked"] {
+        with_dir["nodes"]["helpers_2"][key]["dir"] = json!("pkgs/tools");
+    }
+    assert!(
+        reconcile(
+            &flake(r#"lib.url = "sourcehut:~tools/helpers?dir=pkgs/tools";"#),
+            &with_dir.to_string()
+        )
+        .is_ok()
+    );
+}

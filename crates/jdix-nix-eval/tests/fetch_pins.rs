@@ -73,7 +73,7 @@ fn normalizes_default_hosts() {
 
 #[test]
 fn rejects_other_input_types() {
-    for kind in ["path", "indirect", "mercurial", "file", "sourcehut"] {
+    for kind in ["path", "indirect", "mercurial", "file"] {
         let err = pin(json!({"type": kind, "url": "https://example.com", "narHash": NAR_HASH}))
             .unwrap_err();
         assert!(
@@ -211,6 +211,86 @@ fn lists_git_pins() {
             ..
         } if url == "file:///srv/r.git"
     ));
+}
+
+#[test]
+fn lists_and_validates_sourcehut_pins() {
+    let base = json!({
+        "type": "sourcehut", "owner": "~alice", "repo": "tool", "rev": REV, "narHash": NAR_HASH,
+    });
+    assert_eq!(
+        pin(base.clone()).unwrap(),
+        FetchPin {
+            location: Location::Forge {
+                forge: Forge::Sourcehut,
+                host: None,
+                owner: "~alice".into(),
+                repo: "tool".into(),
+                rev: REV.into(),
+            },
+            nar_hash: NAR_HASH.into(),
+        }
+    );
+    // Default host git.sr.ht normalizes to None; custom host is preserved.
+    let default_host = edit(base.clone(), "host", json!("git.sr.ht")).unwrap();
+    assert!(matches!(
+        default_host.location,
+        Location::Forge {
+            forge: Forge::Sourcehut,
+            host: None,
+            ..
+        }
+    ));
+    let custom_host = edit(base.clone(), "host", json!("git.example.org")).unwrap();
+    assert!(matches!(
+        custom_host.location,
+        Location::Forge {
+            forge: Forge::Sourcehut,
+            host: Some(ref host),
+            ..
+        } if host == "git.example.org"
+    ));
+
+    for key in ["rev", "narHash"] {
+        assert!(matches!(
+            edit(base.clone(), key, Value::Null),
+            Err(Error::Unlocked(_))
+        ));
+    }
+    for (key, value) in [
+        ("owner", json!("alice")),
+        ("owner", json!("~")),
+        ("owner", json!("~..")),
+        ("owner", json!("~a/b")),
+        ("owner", json!("~a%2Fb")),
+        ("repo", json!("a/b")),
+        ("rev", json!("HEAD")),
+        ("rev", json!(REV.to_uppercase())),
+        ("host", json!("evil.com/x")),
+        ("host", json!("user@evil.com")),
+        ("dir", json!("../x")),
+    ] {
+        assert!(
+            matches!(
+                edit(base.clone(), key, value.clone()),
+                Err(Error::InvalidSource(_))
+            ),
+            "{key} = {value}"
+        );
+    }
+    for (key, value) in [
+        ("submodules", json!(true)),
+        ("ref", json!("main")),
+        ("extra", json!(1)),
+    ] {
+        assert!(
+            matches!(
+                edit(base.clone(), key, value.clone()),
+                Err(Error::UnsupportedSource(_))
+            ),
+            "{key} = {value}"
+        );
+    }
 }
 
 #[test]

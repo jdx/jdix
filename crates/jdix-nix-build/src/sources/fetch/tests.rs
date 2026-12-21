@@ -224,13 +224,19 @@ fn tampered_archive_fails_on_nar_hash() {
 fn fetches_tarball_and_forge_urls() {
     let nar_hash = sri(&expected_nar());
     let lock = json!({"version": 7, "root": "root", "nodes": {
-        "root": {"inputs": {"a": "a", "b": "b", "c": "c"}},
+        "root": {"inputs": {"a": "a", "b": "b", "c": "c", "d": "d", "e": "e"}},
         "a": {"flake": false, "locked": {"type": "tarball", "url": "https://example.com/a.tar.gz", "narHash": nar_hash}},
         "b": {"flake": false, "locked": {
             "type": "github", "host": "git.example.com", "owner": "o", "repo": "r", "rev": REV, "narHash": nar_hash,
         }},
         "c": {"flake": false, "locked": {
             "type": "gitlab", "owner": "g%2Fs", "repo": "r", "rev": REV, "narHash": nar_hash,
+        }},
+        "d": {"flake": false, "locked": {
+            "type": "sourcehut", "owner": "~alice", "repo": "r", "rev": REV, "narHash": nar_hash,
+        }},
+        "e": {"flake": false, "locked": {
+            "type": "sourcehut", "host": "git.example.org", "owner": "~bob", "repo": "r", "rev": REV, "narHash": nar_hash,
         }},
     }})
     .to_string();
@@ -248,12 +254,14 @@ fn fetches_tarball_and_forge_urls() {
         [
             "https://example.com/a.tar.gz".to_string(),
             format!("https://git.example.com/api/v3/repos/o/r/tarball/{REV}"),
+            format!("https://git.example.org/~bob/r/archive/{REV}.tar.gz"),
+            format!("https://git.sr.ht/~alice/r/archive/{REV}.tar.gz"),
             format!(
                 "https://gitlab.com/api/v4/projects/g%2Fs%2Fr/repository/archive.tar.gz?sha={REV}"
             ),
         ]
     );
-    assert_eq!(fetched.archives().unwrap().len(), 3);
+    assert_eq!(fetched.archives().unwrap().len(), 5);
 }
 
 #[test]
