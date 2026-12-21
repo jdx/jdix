@@ -64,27 +64,25 @@ pub(super) fn is_cargo_vendor_staging(
     attrs: &Map<String, Value>,
     inputs: &BTreeSet<Input>,
 ) -> bool {
-    let Some(shell) = json
-        .builder
-        .strip_prefix(STORE)
-        .and_then(|rest| rest.strip_suffix("/bin/bash"))
-    else {
-        return false;
-    };
-    if check_name(shell).is_err() {
-        return false;
-    }
-    let [flag, script] = json.args.as_slice() else {
-        return false;
-    };
-    let Some(script) = script.strip_prefix(STORE) else {
-        return false;
-    };
-    if flag != "-e"
-        || !script.ends_with("-default-builder.sh")
-        || check_name(script).is_err()
-        || !inputs.contains(&Input::Source(script.to_owned()))
-    {
+    let is_default_builder = super::stdenv_script(json, "-default-builder.sh", inputs).is_some()
+        || matches!(
+            json.args.as_slice(),
+            [flag, script]
+                if flag == "-e"
+                    && json
+                        .builder
+                        .strip_prefix(STORE)
+                        .and_then(|rest| rest.strip_suffix("/bin/bash"))
+                        .is_some_and(|shell| check_name(shell).is_ok())
+                    && script
+                        .strip_prefix(STORE)
+                        .is_some_and(|name| {
+                            name.ends_with("-default-builder.sh")
+                                && check_name(name).is_ok()
+                                && inputs.contains(&Input::Source(name.to_owned()))
+                        })
+        );
+    if !is_default_builder {
         return false;
     }
     let has_util = attrs
@@ -157,6 +155,9 @@ pub(super) fn recipe(
     }
     if flag("dontUnpack")? {
         return Err("cargo-vendor-staging dontUnpack is unsupported".into());
+    }
+    if flag("doCheck")? || flag("doInstallCheck")? {
+        return Err("cargo-vendor-staging doCheck/doInstallCheck is unsupported".into());
     }
     for key in [
         "srcs",
