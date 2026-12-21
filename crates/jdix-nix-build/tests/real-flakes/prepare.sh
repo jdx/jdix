@@ -9,7 +9,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 data=$(mkdir -p "$1" && cd "$1" && pwd)
 shift
-cp -- "$here/cohort.tsv" "$data/cohort.tsv"
+cp -- "${COHORT:-$here/cohort.tsv}" "$data/cohort.tsv"
 archive="$data/nix-2.36.0-x86_64-linux.tar.xz"
 if [[ ! -f $archive ]]; then
     cp -- "${MISE_PKG_TEST_NIX_ARCHIVE:?expected the Linux x86-64 Nix 2.36.0 archive}" "$archive"
