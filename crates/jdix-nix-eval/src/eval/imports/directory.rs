@@ -59,6 +59,16 @@ impl<'a> Eval<'a> {
         value: Head<'a>,
         depth: usize,
     ) -> Result<Option<Rc<SourcePath>>> {
+        Ok(self
+            .archive_string_path_inner(value, depth)?
+            .map(|(literal, _)| literal))
+    }
+
+    fn archive_string_path_inner(
+        &mut self,
+        value: Head<'a>,
+        depth: usize,
+    ) -> Result<Option<(Rc<SourcePath>, bool)>> {
         if !self.archive_mode() {
             return Ok(None);
         }
@@ -74,7 +84,7 @@ impl<'a> Eval<'a> {
                 };
                 match self.force(id, depth + 1)? {
                     // A typed path keeps the authority it already has.
-                    Head::Path(literal) => return Ok(Some(literal)),
+                    Head::Path(literal) => return Ok(Some((literal, false))),
                     other => other,
                 }
             }
@@ -83,6 +93,7 @@ impl<'a> Eval<'a> {
         let Head::ContextString(text, context) = value else {
             return Ok(None);
         };
+        let require_dir = requires_directory(&text);
         if let Some(reference) = self.known_output(&text, &context)? {
             let bundle = self
                 .imports
@@ -93,7 +104,10 @@ impl<'a> Eval<'a> {
                 bundle.imported_output(reference.drv, reference.output, &text)?
             {
                 self.charge(512 + rest.len())?;
-                return Ok(Some(Rc::new(SourcePath::archive_entry(tree, rest)?)));
+                return Ok(Some((
+                    Rc::new(SourcePath::archive_entry(tree, rest)?),
+                    require_dir,
+                )));
             }
             return Err(Error::UnrealizedOutput {
                 drv_path: reference.drv.into(),
@@ -206,9 +220,13 @@ impl<'a> Eval<'a> {
             let Some(kept) = crate::bundle::lexical_join(String::new(), rest) else {
                 return Ok(None);
             };
-            return Ok(SourcePath::archive_entry(tree, &kept).ok().map(Rc::new));
+            return Ok(SourcePath::archive_entry(tree, &kept)
+                .ok()
+                .map(|entry| (Rc::new(entry), require_dir)));
         }
-        Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
+        Ok(SourcePath::archive_entry(tree, rest)
+            .ok()
+            .map(|entry| (Rc::new(entry), require_dir)))
     }
 
     /// The verified source and logical store path of an archive tree.
@@ -261,13 +279,9 @@ impl<'a> Eval<'a> {
                 require_dir = matches!(op, Primitive::PathExists) && requires_directory(&text);
                 self.lexical_source_path(&text)?
             }
-            value => match self.archive_string_path(value.clone(), depth)? {
-                Some(literal) => {
-                    if matches!(op, Primitive::PathExists)
-                        && let Head::ContextString(text, _) = &value
-                    {
-                        require_dir = requires_directory(text);
-                    }
+            value => match self.archive_string_path_inner(value.clone(), depth)? {
+                Some((literal, needs_dir)) => {
+                    require_dir = matches!(op, Primitive::PathExists) && needs_dir;
                     literal
                 }
                 None => match value {

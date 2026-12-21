@@ -162,6 +162,9 @@ fn path_exists_with_trailing_dot_or_slash_requires_a_directory() {
         (builtins.pathExists "${root}/dangling/.")
         (builtins.pathExists "${root}/dangling/")
         (builtins.pathExists "${root}/missing/.")
+        (builtins.pathExists { outPath = "${root}/modules/."; })
+        (builtins.pathExists { outPath = "${root}/bad/."; })
+        (builtins.pathExists { outPath = "${root}/alias/."; })
       ]
     "#;
     assert_eq!(
@@ -178,6 +181,9 @@ fn path_exists_with_trailing_dot_or_slash_requires_a_directory() {
             Value::Bool(false),
             Value::Bool(false),
             Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true),
             Value::Bool(false),
             Value::Bool(false),
         ])),
