@@ -14,6 +14,7 @@ pub enum ArchiveProfile {
 }
 
 pub(crate) const MAX_MANIFEST: usize = 8 << 20;
+pub(crate) const STANDARD_JSON_BYTES: usize = 3 << 20;
 
 pub(crate) struct Limits {
     pub(crate) large_set: bool,
@@ -62,7 +63,7 @@ impl Limits {
             paths: 3072,
             bytes: 12 << 20,
             tokens: 1 << 20,
-            json_bytes: 3 << 20,
+            json_bytes: STANDARD_JSON_BYTES,
             stack_bytes: 64 << 20,
             depth: 512,
             ..ArchiveProfile::Nixpkgs.limits()

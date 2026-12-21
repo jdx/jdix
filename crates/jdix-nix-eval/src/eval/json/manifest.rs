@@ -38,7 +38,9 @@ impl<'a> Eval<'a> {
     // tables, all sharing the same source, record and forcing budgets.
     pub(in crate::eval) fn index_manifest(&mut self, source: &'a str) -> bool {
         let size = source.len();
-        if size < MIN_COMPANION || (self.manifest.documents.is_empty() && size <= self.json_bytes) {
+        if size < MIN_COMPANION
+            || (self.manifest.documents.is_empty() && size <= crate::archive::STANDARD_JSON_BYTES)
+        {
             return false;
         }
         // Distinct paths and trees can contain identical data. Charge the
@@ -50,7 +52,7 @@ impl<'a> Eval<'a> {
             return true;
         }
         let docs = &self.manifest.documents;
-        if (!docs.is_empty() && size > self.json_bytes)
+        if (!docs.is_empty() && size > crate::archive::STANDARD_JSON_BYTES)
             || docs.len() >= MAX_DOCUMENTS
             || docs.iter().map(|(s, _)| s.len()).sum::<usize>() + size
                 > crate::archive::MAX_MANIFEST
