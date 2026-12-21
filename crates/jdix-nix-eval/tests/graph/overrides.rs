@@ -303,3 +303,204 @@ fn follows_to_a_source_only_target_never_evaluates_its_flake() {
         assert_eq!(result.args, ["source"]);
     }
 }
+
+#[test]
+fn direct_url_override_of_child_input_checks_parent_url_and_marks_child_overridden() {
+    let mut child = node("child");
+    child["inputs"] = json!({"dep": "replacement"});
+    let replacement = node("replacement");
+    let lock = json!({
+        "version": 7,
+        "root": "app",
+        "nodes": {
+            "app": {"inputs": {"child": "child"}},
+            "child": child,
+            "replacement": replacement,
+        }
+    })
+    .to_string();
+    let graph = resolve(&lock).unwrap();
+    let app = format!(
+        r#"{{
+          inputs.child.url = "github:sample/child";
+          inputs.child.inputs.dep.url = "github:sample/replacement";
+          outputs = inputs: {{ {} }};
+        }}"#,
+        recipe("inputs.child.value")
+    );
+    let child_flake = r#"{
+        inputs.dep.url = "https://github.com/sample/original/archive/0123456789abcdef0123456789abcdef01234567.tar.gz";
+        outputs = { self, dep }: { inherit (dep) value; };
+    }"#;
+    let replacement_flake = r#"{ outputs = { self }: { value = "replaced"; }; }"#;
+    let run = |parent: &str, child_src: &str| {
+        let inputs = [
+            (
+                "child".into(),
+                FlakeInput {
+                    source: graph.nodes["child"].source.as_ref().unwrap(),
+                    files: root(child_src),
+                },
+            ),
+            (
+                "replacement".into(),
+                FlakeInput {
+                    source: graph.nodes["replacement"].source.as_ref().unwrap(),
+                    files: root(replacement_flake),
+                },
+            ),
+        ]
+        .into();
+        plan_locked_package_graph(&root(parent), &lock, &inputs, SYSTEM, "default")
+    };
+
+    assert_eq!(run(&app, child_flake).unwrap().args, ["replaced"]);
+
+    for bad_parent in [
+        app.replace("github:sample/replacement", "github:sample/other"),
+        app.replace(
+            r#"inputs.child.inputs.dep.url = "github:sample/replacement";"#,
+            "",
+        ),
+        app.replace(r#""github:sample/replacement""#, r#"(throw "computed")"#),
+    ] {
+        assert!(
+            matches!(run(&bad_parent, child_flake), Err(Error::Inputs(_))),
+            "{bad_parent}"
+        );
+    }
+
+    let bad_child = child_flake.replace(
+        r#""https://github.com/sample/original/archive/0123456789abcdef0123456789abcdef01234567.tar.gz""#,
+        r#"(throw "computed")"#,
+    );
+    assert!(matches!(run(&app, &bad_child), Err(Error::Inputs(_))));
+}
+
+#[test]
+fn live_nested_follows_override_marks_grandchild_input_overridden() {
+    let mut a = node("a");
+    a["inputs"] = json!({"b": "b"});
+    let mut b = node("b");
+    b["inputs"] = json!({"c": ["x"]});
+    let x = node("x");
+    let lock = json!({
+        "version": 7,
+        "root": "app",
+        "nodes": {
+            "app": {"inputs": {"a": "a", "x": "x"}},
+            "a": a,
+            "b": b,
+            "x": x,
+        }
+    })
+    .to_string();
+    let graph = resolve(&lock).unwrap();
+    let app = format!(
+        r#"{{
+          inputs.x.url = "github:sample/x";
+          inputs.a.url = "github:sample/a";
+          inputs.a.inputs.b.inputs.c.follows = "x";
+          outputs = inputs: {{ {} }};
+        }}"#,
+        recipe("inputs.a.value")
+    );
+    let a_flake = r#"{
+        inputs.b.url = "github:sample/b";
+        outputs = { self, b }: { inherit (b) value; };
+    }"#;
+    let b_flake = r#"{
+        inputs.c.url = "github:sample/original";
+        outputs = { self, c }: { inherit (c) value; };
+    }"#;
+    let x_flake = r#"{ outputs = { self }: { value = "from-x"; }; }"#;
+    let run = |parent: &str| {
+        let inputs = [
+            (
+                "a".into(),
+                FlakeInput {
+                    source: graph.nodes["a"].source.as_ref().unwrap(),
+                    files: root(a_flake),
+                },
+            ),
+            (
+                "b".into(),
+                FlakeInput {
+                    source: graph.nodes["b"].source.as_ref().unwrap(),
+                    files: root(b_flake),
+                },
+            ),
+            (
+                "x".into(),
+                FlakeInput {
+                    source: graph.nodes["x"].source.as_ref().unwrap(),
+                    files: root(x_flake),
+                },
+            ),
+        ]
+        .into();
+        plan_locked_package_graph(&root(parent), &lock, &inputs, SYSTEM, "default")
+    };
+
+    assert_eq!(run(&app).unwrap().args, ["from-x"]);
+
+    for bad_parent in [
+        app.replace(r#"follows = "x""#, r#"follows = "a""#),
+        app.replace(r#"inputs.a.inputs.b.inputs.c.follows = "x";"#, ""),
+        app.replace(r#"follows = "x""#, r#"follows = (throw "computed")"#),
+    ] {
+        assert!(
+            matches!(run(&bad_parent), Err(Error::Inputs(_))),
+            "{bad_parent}"
+        );
+    }
+
+    // An intermediate flake's own override of `b.inputs.c` is superseded by
+    // the root's override, so it must still be accepted when literal and
+    // rejected when non-literal.
+    let run_with_mid = |mid_flake: &str| {
+        let inputs = [
+            (
+                "a".into(),
+                FlakeInput {
+                    source: graph.nodes["a"].source.as_ref().unwrap(),
+                    files: root(mid_flake),
+                },
+            ),
+            (
+                "b".into(),
+                FlakeInput {
+                    source: graph.nodes["b"].source.as_ref().unwrap(),
+                    files: root(b_flake),
+                },
+            ),
+            (
+                "x".into(),
+                FlakeInput {
+                    source: graph.nodes["x"].source.as_ref().unwrap(),
+                    files: root(x_flake),
+                },
+            ),
+        ]
+        .into();
+        plan_locked_package_graph(&root(&app), &lock, &inputs, SYSTEM, "default")
+    };
+    let superseded_follows = r#"{
+        inputs.b.url = "github:sample/b";
+        inputs.b.inputs.c.follows = "other";
+        outputs = { self, b }: { inherit (b) value; };
+    }"#;
+    let superseded_url = r#"{
+        inputs.b.url = "github:sample/b";
+        inputs.b.inputs.c.url = "github:sample/other";
+        outputs = { self, b }: { inherit (b) value; };
+    }"#;
+    assert_eq!(run_with_mid(superseded_follows).unwrap().args, ["from-x"]);
+    assert_eq!(run_with_mid(superseded_url).unwrap().args, ["from-x"]);
+
+    let bad_superseded = superseded_follows.replace(r#""other""#, r#"(throw "computed")"#);
+    assert!(matches!(
+        run_with_mid(&bad_superseded),
+        Err(Error::Inputs(_))
+    ));
+}

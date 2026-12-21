@@ -102,9 +102,9 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         &expr,
         &raw,
         &urls,
-        &raw.nodes[&raw.root],
+        &raw.root,
         &[],
-        &BTreeSet::new(),
+        &BTreeMap::new(),
         &mut BTreeSet::new(),
     )?;
     Ok(graph)
@@ -141,11 +141,14 @@ pub(super) fn check_inputs(
     expr: &Expr,
     raw: &Lock,
     urls: &BTreeMap<&str, String>,
-    node: &wire::Node,
+    id: &str,
     prefix: &[&str],
-    overridden: &BTreeSet<String>,
+    overridden_by_node: &BTreeMap<String, BTreeSet<String>>,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<CheckedInputs, Error> {
+    let node = &raw.nodes[id];
+    let empty_overridden = BTreeSet::new();
+    let overridden = overridden_by_node.get(id).unwrap_or(&empty_overridden);
     let edges = &node.inputs;
     let mut children = BTreeMap::new();
     let empty = Fields::default();
@@ -190,26 +193,18 @@ pub(super) fn check_inputs(
                 let flake = raw.nodes[id].flake;
                 if let Some(binding) = declaration.get("inputs") {
                     let overrides = nested_fields(value(binding)?)?;
-                    if !flake || overrides.is_empty() {
+                    if !flake {
                         return Err(mismatch());
                     }
-                    let mut replaced = BTreeSet::new();
-                    for (dep, binding) in overrides {
-                        let fields = nested_fields(value(binding)?)?;
-                        match raw.nodes[id].inputs.get(dep) {
-                            Some(Input::Follows(path)) if follows(fields, prefix, path)? => {
-                                replaced.insert(dep.clone());
-                            }
-                            // Nix warns about stale overrides. Ignore only a
-                            // same-name sibling pin, never invent an edge or
-                            // grant an override when checking the child.
-                            None if dep != name
-                                && matches!(edges.get(dep), Some(Input::Direct(_)))
-                                && follows(fields, &[], std::slice::from_ref(dep))? => {}
-                            _ => return Err(mismatch()),
-                        }
-                    }
-                    children.insert(id.clone(), replaced);
+                    let ctx = OverrideContext {
+                        raw,
+                        urls,
+                        edges,
+                        prefix,
+                        root_input: name,
+                        ancestor_overrides: overridden_by_node,
+                    };
+                    check_input_overrides(&ctx, id, overrides, &mut children, 0, &mismatch)?;
                 }
                 if overridden.contains(name) {
                     overridden_declaration_valid(declaration)?
@@ -230,6 +225,125 @@ pub(super) fn check_inputs(
         overrides: children,
         submodules,
     })
+}
+
+const MAX_OVERRIDE_DEPTH: usize = 16;
+
+struct OverrideContext<'a> {
+    raw: &'a Lock,
+    urls: &'a BTreeMap<&'a str, String>,
+    edges: &'a BTreeMap<String, Input>,
+    prefix: &'a [&'a str],
+    root_input: &'a str,
+    ancestor_overrides: &'a BTreeMap<String, BTreeSet<String>>,
+}
+
+fn check_input_overrides(
+    ctx: &OverrideContext<'_>,
+    target_id: &str,
+    overrides: &Fields,
+    children: &mut BTreeMap<String, BTreeSet<String>>,
+    depth: usize,
+    mismatch: &impl Fn() -> Error,
+) -> Result<(), Error> {
+    if depth >= MAX_OVERRIDE_DEPTH || overrides.is_empty() {
+        return Err(mismatch());
+    }
+    for (dep, binding) in overrides {
+        let fields = nested_fields(value(binding)?)?;
+        if ctx
+            .ancestor_overrides
+            .get(target_id)
+            .is_some_and(|set| set.contains(dep))
+        {
+            if !overridden_declaration_valid(fields)? {
+                return Err(mismatch());
+            }
+            continue;
+        }
+        match ctx.raw.nodes[target_id].inputs.get(dep) {
+            Some(Input::Follows(path)) if follows(fields, ctx.prefix, path)? => {
+                children
+                    .entry(target_id.to_owned())
+                    .or_default()
+                    .insert(dep.clone());
+            }
+            Some(Input::Direct(dep_id)) => {
+                if fields.len() == 1
+                    && let Some(nested_binding) = fields.get("inputs")
+                {
+                    if !ctx.raw.nodes[dep_id].flake {
+                        return Err(mismatch());
+                    }
+                    let nested = nested_fields(value(nested_binding)?)?;
+                    check_input_overrides(ctx, dep_id, nested, children, depth + 1, mismatch)?;
+                } else {
+                    if !direct::direct_matches(
+                        fields,
+                        &ctx.urls[dep_id.as_str()],
+                        &ctx.raw.nodes[dep_id],
+                    )? {
+                        return Err(mismatch());
+                    }
+                    if let Some(nested_binding) = fields.get("inputs") {
+                        if !ctx.raw.nodes[dep_id].flake {
+                            return Err(mismatch());
+                        }
+                        let nested = nested_fields(value(nested_binding)?)?;
+                        check_input_overrides(ctx, dep_id, nested, children, depth + 1, mismatch)?;
+                    }
+                    children
+                        .entry(target_id.to_owned())
+                        .or_default()
+                        .insert(dep.clone());
+                }
+            }
+            // Nix warns about stale overrides. Ignore only a same-name sibling
+            // pin (directly or nested under `inputs`), never invent an edge or
+            // grant an override when checking the child.
+            None if dep != ctx.root_input
+                && matches!(ctx.edges.get(dep), Some(Input::Direct(_)))
+                && follows(fields, &[], std::slice::from_ref(dep))? => {}
+            None if fields.len() == 1
+                && input_name(dep)
+                && let Some(nested_binding) = fields.get("inputs")
+                && stale_nested_overrides(
+                    ctx,
+                    nested_fields(value(nested_binding)?)?,
+                    depth + 1,
+                )? => {}
+            _ => return Err(mismatch()),
+        }
+    }
+    Ok(())
+}
+
+fn stale_nested_overrides(
+    ctx: &OverrideContext<'_>,
+    overrides: &Fields,
+    depth: usize,
+) -> Result<bool, Error> {
+    if depth >= MAX_OVERRIDE_DEPTH || overrides.is_empty() {
+        return Ok(false);
+    }
+    for (dep, binding) in overrides {
+        let fields = nested_fields(value(binding)?)?;
+        if fields.len() == 1
+            && let Some(nested_binding) = fields.get("inputs")
+        {
+            if !input_name(dep)
+                || !stale_nested_overrides(ctx, nested_fields(value(nested_binding)?)?, depth + 1)?
+            {
+                return Ok(false);
+            }
+        } else if dep == ctx.root_input
+            || !matches!(ctx.edges.get(dep), Some(Input::Direct(_)))
+            || !follows(fields, &[], std::slice::from_ref(dep))?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
