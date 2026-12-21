@@ -408,3 +408,42 @@ fn a_set_with_a_path_outpath_keeps_its_origin_when_concatenated() {
         assert!(evaluate(&broken).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn lexical_path_exists_with_trailing_dot_requires_a_directory() {
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    link(&mut nar, "dangling", b"absent");
+    link(&mut nar, "dirlink", b"sub");
+    link(&mut nar, "filelink", b"sub/n");
+    file(&mut nar, "flake.lock", LOCK.as_bytes());
+    let flake = r#"{
+  outputs = { self }:
+    let root = toString ./.;
+    in {
+      packages.x86_64-linux.default = derivation {
+        name = "trailing-dot";
+        system = "x86_64-linux";
+        builder = "/nonexistent";
+        value = builtins.toJSON [
+          (builtins.pathExists "${root}/.")
+          (builtins.pathExists "${root}/sub/.")
+          (builtins.pathExists "${root}/dirlink/.")
+          (builtins.pathExists "${root}/sub/n/.")
+          (builtins.pathExists "${root}/filelink/.")
+          (builtins.pathExists "${root}/dangling/.")
+          (builtins.pathExists "${root}/dangling")
+        ];
+      };
+    };
+}
+"#;
+    file(&mut nar, "flake.nix", flake.as_bytes());
+    entry(&mut nar, "sub", b"directory");
+    file(&mut nar, "n", b"proof\n");
+    tokens(&mut nar, &[b")", b")", b")"]);
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let result = flake_closure(LOCK, &source, &BTreeMap::new(), "x86_64-linux", "default").unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(env["value"], "[true,true,true,false,false,false,true]");
+}

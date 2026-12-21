@@ -145,8 +145,10 @@ impl<'a> Eval<'a> {
             // uncopied. The result stays inert, without a source tree or
             // the authority to read or copy files. The one exception is
             // lib.fileset, which ascends from an archive root with dirOf
-            // and rebuilds its common base: exactly that typed root comes
-            // back. The suffix cannot select another input or a descendant.
+            // and rebuilds its common base (or a confined descendant under
+            // that same typed root): only validated paths within that
+            // origin tree come back; prefix collisions, other inputs,
+            // literal `/.`, escapes, and invalid components remain inert.
             #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::LexicalPath(base, origin), right)
                 if self.path_mode()
@@ -176,8 +178,17 @@ impl<'a> Eval<'a> {
                 // dirOf ./. + "/" + baseNameOf ./., which pass through /nix/store.
                 if let Some(path) = &origin {
                     let (tree, relative) = path.target();
-                    if relative.is_empty() && self.source_root(tree)? == joined {
-                        return Ok(Head::Path(path.clone()));
+                    if relative.is_empty() {
+                        let root = self.source_root(tree)?;
+                        if joined == root {
+                            return Ok(Head::Path(path.clone()));
+                        }
+                        if let Some(sub) =
+                            joined.strip_prefix(root).and_then(|s| s.strip_prefix('/'))
+                            && let Ok(entry) = crate::bundle::SourcePath::archive_entry(tree, sub)
+                        {
+                            return Ok(Head::Path(Rc::new(entry)));
+                        }
                     }
                 }
                 Head::LexicalPath(joined.into(), origin)

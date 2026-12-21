@@ -1,7 +1,7 @@
 use super::{Eval, Head, Id, Thunk};
 use crate::bundle::SourcePath;
-use crate::eval::StringBuffer;
 use crate::eval::context::{ArchiveCopy, FilteredCopy};
+use crate::eval::{Plain, StringBuffer};
 use crate::{Error, Result};
 use jdix_store::source::Entry;
 use std::collections::BTreeSet;
@@ -282,7 +282,9 @@ impl<'a> Eval<'a> {
         let child = std::str::from_utf8(child)
             .map_err(|_| Error::Unsupported("non-UTF-8 path filter entry"))?;
         let kind = super::directory::entry_kind(entry);
-        let path = self.push(Thunk::Done(Head::String(format!("{root}/{child}").into())));
+        let mut plain: Plain = format!("{root}/{child}").into();
+        plain.origin = SourcePath::archive_entry(tree, child).ok().map(Rc::new);
+        let path = self.push(Thunk::Done(Head::String(plain)));
         // The filter sees the tree's store path, hash included, even when
         // the copy itself is named or below the root. Record that only if
         // the filter forces the path; baseNameOf of a child does not.

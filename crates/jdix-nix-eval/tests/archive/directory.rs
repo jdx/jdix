@@ -143,6 +143,48 @@ fn existence_checks_only_follow_confined_intermediate_links() {
 }
 
 #[test]
+fn path_exists_with_trailing_dot_or_slash_requires_a_directory() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+      let root = "${./.}";
+      in [
+        (builtins.pathExists "${root}/.")
+        (builtins.pathExists "${root}/")
+        (builtins.pathExists "${root}/lib/.")
+        (builtins.pathExists "${root}/lib/")
+        (builtins.pathExists "${root}/modules/.")
+        (builtins.pathExists "${root}/modules/")
+        (builtins.pathExists "${root}/bad/.")
+        (builtins.pathExists "${root}/bad/")
+        (builtins.pathExists "${root}/alias/.")
+        (builtins.pathExists "${root}/alias/")
+        (builtins.pathExists "${root}/dangling/.")
+        (builtins.pathExists "${root}/dangling/")
+        (builtins.pathExists "${root}/missing/.")
+      ]
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::List(vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+        ])),
+    );
+}
+
+#[test]
 fn queries_do_not_upgrade_strings_or_absolute_paths_to_file_authority() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
