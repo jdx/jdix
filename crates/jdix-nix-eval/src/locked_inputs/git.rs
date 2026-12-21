@@ -2,6 +2,7 @@
 //! Preserve the fetcher and compare literal URLs, including any .git suffix.
 use super::source::component;
 use super::{Error, Forge, Location, Source, fetch, wire};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
     let unsupported = || Error::UnsupportedSource(id.into());
@@ -9,6 +10,7 @@ pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
     let Location::Git {
         url,
         rev,
+        submodules,
         last_modified,
         rev_count,
         ..
@@ -36,6 +38,7 @@ pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
         dir: None,
         last_modified,
         rev_count,
+        submodules,
     })
 }
 
@@ -54,30 +57,64 @@ pub(super) fn declaration(
     // Explicit options must agree with the lock. No ref is resolved here.
     if original.iter().any(|(k, v)| locked.get(k) != Some(v))
         || original.get("shallow") != locked.get("shallow")
+        || original.get("submodules") != locked.get("submodules")
     {
         return Err(invalid());
     }
     let mut result = format!("git+{url}");
-    let mut options = original
-        .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "type" | "url"));
+    let mut first = true;
     let unsupported = || Error::UnsupportedSource(id.into());
-    if let Some((key, value)) = options.next() {
-        if options.next().is_some() {
-            return Err(unsupported());
-        }
+    for (key, value) in original
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "type" | "url"))
+    {
         let text = match key.as_str() {
             "rev" => value.as_str().ok_or_else(invalid)?,
             "ref" => value
                 .as_str()
                 .filter(|s| valid_ref(s))
                 .ok_or_else(unsupported)?,
-            "shallow" if value.as_bool() == Some(true) => "1",
+            "shallow" | "submodules" if value.as_bool() == Some(true) => "1",
             _ => return Err(unsupported()),
         };
-        result.push_str(&format!("?{key}={text}"));
+        result.push(if first { '?' } else { '&' });
+        first = false;
+        result.push_str(key);
+        result.push('=');
+        result.push_str(text);
     }
     Ok(result)
+}
+
+// Compare a declared git URL against the canonical declaration URL, allowing
+// query options in any order while requiring exact option names and values
+// without duplicates.
+pub(super) fn url_matches(declared: &str, canonical: &str) -> bool {
+    if declared == canonical {
+        return true;
+    }
+    let (Some((d_base, d_query)), Some((c_base, c_query))) =
+        (declared.split_once('?'), canonical.split_once('?'))
+    else {
+        return false;
+    };
+    if d_base != c_base {
+        return false;
+    }
+    fn parse_query(query: &str) -> Option<BTreeMap<&str, &str>> {
+        let mut params = BTreeMap::new();
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=')?;
+            if params.insert(key, value).is_some() {
+                return None;
+            }
+        }
+        Some(params)
+    }
+    let (Some(d_params), Some(c_params)) = (parse_query(d_query), parse_query(c_query)) else {
+        return false;
+    };
+    d_params == c_params
 }
 
 fn repository(url: &str) -> Option<(&str, &str)> {
@@ -97,13 +134,33 @@ pub(super) fn replaced_url(url: &str) -> bool {
     let Some((url, query)) = url.split_once('?') else {
         return supported_url(url);
     };
-    supported_url(url)
-        && match query.split_once('=') {
-            Some(("shallow", "1")) => true,
-            Some(("ref", name)) => valid_ref(name),
-            Some(("rev", rev)) => super::source::revision(rev) && !rev.bytes().all(|b| b == b'0'),
-            _ => false,
+    if !supported_url(url) || query.is_empty() {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    let mut has_submodules = false;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return false;
+        };
+        if !seen.insert(key) {
+            return false;
         }
+        let ok = match key {
+            "shallow" => value == "1",
+            "submodules" => {
+                has_submodules = true;
+                value == "1"
+            }
+            "ref" => valid_ref(value),
+            "rev" => super::source::revision(value) && !value.bytes().all(|b| b == b'0'),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    !(has_submodules && fetch::file_url(url))
 }
 
 // Accept ordinary Git ref names including slashes, while rejecting malformed

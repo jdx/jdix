@@ -118,6 +118,7 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         last_modified: Some(number("lastModified")?),
         rev_count,
         dir: None,
+        submodules: false,
     })
 }
 

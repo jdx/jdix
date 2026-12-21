@@ -15,6 +15,7 @@ fn pin() -> Source {
         last_modified: Some(1_700_000_000),
         rev_count: None,
         dir: None,
+        submodules: false,
     }
 }
 

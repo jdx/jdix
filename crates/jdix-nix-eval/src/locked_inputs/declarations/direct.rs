@@ -35,6 +35,9 @@ pub(super) fn direct_matches(
         if original.get("type").and_then(|v| v.as_str()) == Some("file") {
             return Ok(declared == url || declared.strip_prefix("file+") == Some(url));
         }
+        if original.get("type").and_then(|v| v.as_str()) == Some("git") {
+            return Ok(super::super::git::url_matches(declared, url));
+        }
         return Ok(declared == url || github_pin_query(declared, url));
     }
     forge_fields_match(declaration, original)

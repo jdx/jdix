@@ -75,6 +75,7 @@ pub struct Source {
     pub dir: Option<String>,
     pub last_modified: Option<u64>,
     pub rev_count: Option<u64>,
+    pub submodules: bool,
 }
 
 impl Source {
@@ -157,6 +158,7 @@ impl Source {
             dir: dir.map(String::from),
             last_modified: number("lastModified")?,
             rev_count: number("revCount")?,
+            submodules: false,
         })
     }
 }

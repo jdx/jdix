@@ -612,6 +612,7 @@ fn synthetic_git_pack() -> (FetchPin, Vec<u8>) {
             url: "https://codeberg.org/example/grammar".into(),
             rev: hex::encode(id),
             shallow: true,
+            submodules: false,
             last_modified: Some(1700000000),
             rev_count: None,
         },

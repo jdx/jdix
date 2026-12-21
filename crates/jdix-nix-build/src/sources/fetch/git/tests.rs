@@ -685,7 +685,7 @@ fn rejects_unusable_pins_before_any_request() {
             json!("https://user:token@git.example.com/lib.git"),
             true,
         ),
-        ("submodules", json!(true), true),
+        ("lfs", json!(true), true),
     ];
     for (key, value, unsupported) in cases {
         let mut locked = shallow(&fixture);
@@ -702,6 +702,24 @@ fn rejects_unusable_pins_before_any_request() {
         );
         assert!(!err.to_string().contains("token"), "{err}");
     }
+
+    // git+file:// with submodules = true is rejected before any request.
+    let mut file_sub = shallow(&fixture);
+    file_sub["url"] = json!("file:///srv/lib.git");
+    file_sub["submodules"] = json!(true);
+    let file_sub_lock = lock(file_sub);
+    let err = FetchedSources::fetch_with(
+        &file_sub_lock,
+        digest(&file_sub_lock),
+        &super::super::cache::Disabled,
+        never,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&err, BuildError::Unsupported(message) if message.contains("git+file submodules")),
+        "{err}"
+    );
 
     // A transport that cannot POST cannot fetch git inputs.
     let lock = lock(shallow(&fixture));
@@ -1510,4 +1528,341 @@ fn fetch_fixed_applies_gitattributes_eol_crlf_and_isolates_submodules() {
             .windows(b"line1\nline2\n".len())
             .any(|w| w == b"line1\nline2\n")
     );
+}
+
+#[test]
+fn fetches_locked_git_input_with_recursive_and_relative_submodules() {
+    let limits = jdix_store::source::TarballLimits::default();
+
+    // Inner nested submodule at https://git.example.com/team/inner.git.
+    let mut inner_repo = Repo::default();
+    let inner_file = inner_repo.blob(b"inner-payload\n");
+    let inner_tree = inner_repo.tree(&[("100644", "inner.txt", inner_file)]);
+    let inner_commit = inner_repo.commit(inner_tree, &[], 1_700_000_010);
+
+    // Mid-level relative submodule at https://git.example.com/team/dep.git
+    // (referenced as `../dep.git` from root) with its own nested submodule.
+    let mut dep_repo = Repo::default();
+    let dep_gm =
+        dep_repo.blob(b"[submodule \"inner\"]\n\tpath = nested/inner\n\turl = ../inner.git\n");
+    let dep_readme = dep_repo.blob(b"dep-readme\n");
+    let dep_nested = dep_repo.tree(&[("160000", "inner", inner_commit)]);
+    let dep_tree = dep_repo.tree(&[
+        ("100644", ".gitmodules", dep_gm),
+        ("100644", "README", dep_readme),
+        ("40000", "nested", dep_nested),
+    ]);
+    let dep_commit = dep_repo.commit(dep_tree, &[], 1_700_000_020);
+
+    // Direct HTTPS submodule at https://sub.example.com/org/direct.git.
+    let mut direct_repo = Repo::default();
+    let direct_bin = direct_repo.blob(b"#!/bin/sh\necho ok\n");
+    let direct_tree = direct_repo.tree(&[("100755", "run.sh", direct_bin)]);
+    let direct_commit = direct_repo.commit(direct_tree, &[], 1_700_000_030);
+
+    // Submodule marked `update = none` in `.gitmodules`: Nix's libgit2 flake
+    // git fetcher still checks it out (unlike `fetchgit`'s `git submodule update`).
+    let mut opt_repo = Repo::default();
+    let opt_file = opt_repo.blob(b"optional-submodule\n");
+    let opt_tree = opt_repo.tree(&[("100644", "opt.txt", opt_file)]);
+    let opt_commit = opt_repo.commit(opt_tree, &[], 1_700_000_035);
+
+    // Root repo at URL (https://git.example.com/team/lib.git) with 2 commits for revCount = 2.
+    let mut root_repo = Repo::default();
+    let root_gm = root_repo.blob(
+        b"[submodule \"direct\"]\n\
+          \tpath = ext/direct\n\
+          \turl = https://sub.example.com/org/direct.git\n\
+          [submodule \"dep\"]\n\
+          \tpath = ext/dep\n\
+          \turl = ../dep.git\n\
+          [submodule \"opt\"]\n\
+          \tpath = ext/opt\n\
+          \turl = https://sub.example.com/org/opt.git\n\
+          \tupdate = none\n",
+    );
+    let root_main = root_repo.blob(b"root-content\n");
+    let base_tree = root_repo.tree(&[("100644", "main.txt", root_main)]);
+    let base_commit = root_repo.commit(base_tree, &[], 1_700_000_040);
+
+    let ext_tree = root_repo.tree(&[
+        ("160000", "dep", dep_commit),
+        ("160000", "direct", direct_commit),
+        ("160000", "opt", opt_commit),
+    ]);
+    let root_tree = root_repo.tree(&[
+        ("100644", ".gitmodules", root_gm),
+        ("40000", "ext", ext_tree),
+        ("100644", "main.txt", root_main),
+    ]);
+    let root_time = 1_700_000_050;
+    let root_commit = root_repo.commit(root_tree, &[base_commit], root_time);
+
+    // Build expected NAR with submodules expanded.
+    let expected_with_submodules = {
+        let mut expected = Repo::default();
+        let e_inner_file = expected.blob(b"inner-payload\n");
+        let e_inner_tree = expected.tree(&[("100644", "inner.txt", e_inner_file)]);
+        let e_dep_gm =
+            expected.blob(b"[submodule \"inner\"]\n\tpath = nested/inner\n\turl = ../inner.git\n");
+        let e_dep_readme = expected.blob(b"dep-readme\n");
+        let e_dep_nested = expected.tree(&[("40000", "inner", e_inner_tree)]);
+        let e_dep_tree = expected.tree(&[
+            ("100644", ".gitmodules", e_dep_gm),
+            ("100644", "README", e_dep_readme),
+            ("40000", "nested", e_dep_nested),
+        ]);
+        let e_direct_bin = expected.blob(b"#!/bin/sh\necho ok\n");
+        let e_direct_tree = expected.tree(&[("100755", "run.sh", e_direct_bin)]);
+        let e_opt_file = expected.blob(b"optional-submodule\n");
+        let e_opt_tree = expected.tree(&[("100644", "opt.txt", e_opt_file)]);
+        let e_ext = expected.tree(&[
+            ("40000", "dep", e_dep_tree),
+            ("40000", "direct", e_direct_tree),
+            ("40000", "opt", e_opt_tree),
+        ]);
+        let e_gm = expected.blob(
+            b"[submodule \"direct\"]\n\
+              \tpath = ext/direct\n\
+              \turl = https://sub.example.com/org/direct.git\n\
+              [submodule \"dep\"]\n\
+              \tpath = ext/dep\n\
+              \turl = ../dep.git\n\
+              [submodule \"opt\"]\n\
+              \tpath = ext/opt\n\
+              \turl = https://sub.example.com/org/opt.git\n\
+              \tupdate = none\n",
+        );
+        let e_main = expected.blob(b"root-content\n");
+        let e_root = expected.tree(&[
+            ("100644", ".gitmodules", e_gm),
+            ("40000", "ext", e_ext),
+            ("100644", "main.txt", e_main),
+        ]);
+        let e_commit = expected.commit(e_root, &[], 0);
+        let objects = super::pack::parse(
+            &pack(&expected, &expected.snapshot(e_commit), false),
+            super::pack::Limits {
+                objects: 100,
+                inflated: 1 << 20,
+            },
+        )
+        .unwrap();
+        super::tree::nar(
+            &objects,
+            &e_root,
+            super::tree::Limits {
+                bytes: limits.nar_bytes,
+                entries: limits.entries,
+            },
+        )
+        .unwrap()
+        .0
+    };
+
+    // Expected NAR without submodules (gitlinks as empty dirs).
+    let expected_without_submodules = {
+        let objects = super::pack::parse(
+            &pack(&root_repo, &root_repo.snapshot(root_commit), false),
+            super::pack::Limits {
+                objects: 100,
+                inflated: 1 << 20,
+            },
+        )
+        .unwrap();
+        super::tree::nar(
+            &objects,
+            &root_tree,
+            super::tree::Limits {
+                bytes: limits.nar_bytes,
+                entries: limits.entries,
+            },
+        )
+        .unwrap()
+        .0
+    };
+    assert_ne!(expected_with_submodules, expected_without_submodules);
+
+    let root_server = Server::new(root_repo);
+    let direct_server = Server::new(direct_repo);
+    let opt_server = Server::new(opt_repo);
+    let dep_server = Server::new(dep_repo);
+    let inner_server = Server::new(inner_repo);
+    let direct_url = "https://sub.example.com/org/direct.git";
+    let opt_url = "https://sub.example.com/org/opt.git";
+    let dep_url = "https://git.example.com/team/dep.git";
+    let inner_url = "https://git.example.com/team/inner.git";
+    let route = |request: &Request<'_>| {
+        if request.url.starts_with(URL) {
+            root_server.respond_at(URL, request)
+        } else if request.url.starts_with(direct_url) {
+            direct_server.respond_at(direct_url, request)
+        } else if request.url.starts_with(opt_url) {
+            opt_server.respond_at(opt_url, request)
+        } else if request.url.starts_with(dep_url) {
+            dep_server.respond_at(dep_url, request)
+        } else if request.url.starts_with(inner_url) {
+            inner_server.respond_at(inner_url, request)
+        } else {
+            panic!("unexpected request URL: {}", request.url);
+        }
+    };
+
+    let rev_hex = hex::encode(root_commit);
+    let sub_locked = json!({
+        "type": "git",
+        "url": URL,
+        "rev": rev_hex,
+        "narHash": sri(&expected_with_submodules),
+        "lastModified": root_time,
+        "revCount": 2,
+        "submodules": true,
+    });
+    let sub_lock = lock(sub_locked.clone());
+    let fetched = FetchedSources::fetch_with(
+        &sub_lock,
+        digest(&sub_lock),
+        &super::super::cache::Disabled,
+        route,
+    )
+    .unwrap();
+    assert_eq!(
+        fetched.nar("src").unwrap().unwrap(),
+        expected_with_submodules
+    );
+    let info = fetched.git_source_info("src").unwrap();
+    assert!(info.submodules);
+    assert_eq!(info.last_modified, Some(root_time));
+    assert_eq!(info.rev_count, Some(2));
+    assert!(!direct_server.log.borrow().is_empty());
+    assert!(!opt_server.log.borrow().is_empty());
+    assert!(!dep_server.log.borrow().is_empty());
+    assert!(!inner_server.log.borrow().is_empty());
+
+    // A lock containing both submodules=true and submodules=false for the same repo/rev
+    // must keep their download keys distinct and return each label's exact NAR.
+    let no_sub_locked = json!({
+        "type": "git",
+        "url": URL,
+        "rev": rev_hex,
+        "narHash": sri(&expected_without_submodules),
+        "lastModified": root_time,
+        "revCount": 2,
+    });
+    let both_lock = json!({
+        "version": 7,
+        "root": "root",
+        "nodes": {
+            "root": {"inputs": {"with_sub": "with_sub", "without_sub": "without_sub"}},
+            "with_sub": {"locked": sub_locked, "original": {"type": "git", "url": URL, "submodules": true}},
+            "without_sub": {"locked": no_sub_locked, "original": {"type": "git", "url": URL}},
+        }
+    })
+    .to_string();
+    let both = FetchedSources::fetch_with(
+        &both_lock,
+        digest(&both_lock),
+        &super::super::cache::Disabled,
+        route,
+    )
+    .unwrap();
+    assert_eq!(both.downloads(), 2);
+    assert_eq!(
+        both.nar("with_sub").unwrap().unwrap(),
+        expected_with_submodules
+    );
+    assert_eq!(
+        both.nar("without_sub").unwrap().unwrap(),
+        expected_without_submodules
+    );
+    assert!(both.git_source_info("with_sub").unwrap().submodules);
+    assert!(!both.git_source_info("without_sub").unwrap().submodules);
+
+    // Mismatched narHash, lastModified, and revCount fail closed.
+    let mut bad_hash = sub_locked.clone();
+    bad_hash["narHash"] = json!(sri(b"wrong"));
+    let bad_hash_lock = lock(bad_hash);
+    let err = FetchedSources::fetch_with(
+        &bad_hash_lock,
+        digest(&bad_hash_lock),
+        &super::super::cache::Disabled,
+        route,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.to_string().contains("source NAR SHA-256 mismatch"),
+        "{err}"
+    );
+
+    let mut bad_time = sub_locked.clone();
+    bad_time["lastModified"] = json!(1);
+    let bad_time_lock = lock(bad_time);
+    let err = FetchedSources::fetch_with(
+        &bad_time_lock,
+        digest(&bad_time_lock),
+        &super::super::cache::Disabled,
+        route,
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("lastModified mismatch"), "{err}");
+
+    let mut bad_count = sub_locked.clone();
+    bad_count["revCount"] = json!(99);
+    let bad_count_lock = lock(bad_count);
+    let err = FetchedSources::fetch_with(
+        &bad_count_lock,
+        digest(&bad_count_lock),
+        &super::super::cache::Disabled,
+        route,
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("revCount mismatch"), "{err}");
+
+    // Non-HTTPS and credentialed .gitmodules URLs fail closed before contacting submodule transport.
+    for bad_url in [
+        "ext::sh -c evil",
+        "https://user:secret-token@git.example.com/sub.git",
+    ] {
+        let mut bad_repo = Repo::default();
+        let bad_gm =
+            bad_repo.blob(format!("[submodule \"s\"]\n\tpath = s\n\turl = {bad_url}\n").as_bytes());
+        let bad_tree = bad_repo.tree(&[
+            ("100644", ".gitmodules", bad_gm),
+            ("160000", "s", direct_commit),
+        ]);
+        let bad_commit = bad_repo.commit(bad_tree, &[], root_time);
+        let bad_server = Server::new(bad_repo);
+        let bad_lock = lock(json!({
+            "type": "git",
+            "url": URL,
+            "rev": hex::encode(bad_commit),
+            "narHash": sri(&expected_with_submodules),
+            "lastModified": root_time,
+            "shallow": true,
+            "submodules": true,
+        }));
+        let err = FetchedSources::fetch_with(
+            &bad_lock,
+            digest(&bad_lock),
+            &super::super::cache::Disabled,
+            |request: &Request<'_>| {
+                assert!(
+                    request.url.starts_with(URL),
+                    "unexpected submodule request: {}",
+                    request.url
+                );
+                bad_server.respond_at(URL, request)
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(&err, BuildError::Unsupported(m) if m.contains("HTTPS")),
+            "{bad_url}: {err}"
+        );
+        assert!(!err.to_string().contains("secret-token"), "{err}");
+    }
 }

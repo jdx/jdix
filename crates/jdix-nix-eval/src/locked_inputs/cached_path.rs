@@ -59,5 +59,6 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
         dir: None,
         last_modified: Some(time),
         rev_count: None,
+        submodules: false,
     })
 }

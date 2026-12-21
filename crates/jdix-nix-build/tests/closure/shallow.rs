@@ -12,6 +12,7 @@ fn grammar(name: &str) -> (FetchPin, Vec<u8>) {
             url: format!("https://codeberg.org/example/{name}"),
             rev: "1".repeat(40),
             shallow: true,
+            submodules: false,
             last_modified: Some(1700000000),
             rev_count: None,
         },
