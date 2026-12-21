@@ -3,7 +3,7 @@
 
 use super::invalid;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 /// Maximum size of a single `.gitattributes` blob.
@@ -119,53 +119,24 @@ fn join_path(parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct AttrDelta {
-    text: Option<TextAttr>,
-    eol: Option<Option<EolAttr>>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacroState {
+    Set,
+    Unset,
+    Unspecified,
 }
 
-impl AttrDelta {
-    fn is_empty(self) -> bool {
-        self.text.is_none() && self.eol.is_none()
-    }
-
-    fn apply(&mut self, other: Self) {
-        if let Some(t) = other.text {
-            self.text = Some(t);
-        }
-        if let Some(e) = other.eol {
-            self.eol = Some(e);
-        }
-    }
-
-    fn apply_unset(&mut self, other: Self) {
-        if let Some(t) = other.text {
-            self.text = Some(match t {
-                TextAttr::Set | TextAttr::Auto => TextAttr::Unset,
-                TextAttr::Unset => TextAttr::Set,
-                TextAttr::Unspecified => TextAttr::Unspecified,
-            });
-        }
-        if other.eol.is_some() {
-            self.eol = Some(None);
-        }
-    }
-
-    fn apply_unspecified(&mut self, other: Self) {
-        if other.text.is_some() {
-            self.text = Some(TextAttr::Unspecified);
-        }
-        if other.eol.is_some() {
-            self.eol = Some(None);
-        }
-    }
+#[derive(Debug, Clone)]
+enum AttrToken {
+    Text(TextAttr),
+    Eol(Option<EolAttr>),
+    Macro(Vec<u8>, MacroState),
 }
 
 #[derive(Debug, Clone)]
 struct Rule {
     pattern: Pattern,
-    delta: AttrDelta,
+    tokens: Vec<AttrToken>,
 }
 
 struct Frame {
@@ -175,11 +146,23 @@ struct Frame {
 
 /// Scoped stack of `.gitattributes` files along the current directory path
 /// within a single Git repository.
-#[derive(Default)]
 pub(super) struct AttributeStack {
     frames: Vec<Frame>,
-    macros: BTreeMap<Vec<u8>, AttrDelta>,
+    macros: BTreeMap<Vec<u8>, Vec<AttrToken>>,
     total_rules: usize,
+}
+
+impl Default for AttributeStack {
+    fn default() -> Self {
+        let mut macros = BTreeMap::new();
+        // Built-in `binary` macro (`-diff -merge -text`).
+        macros.insert(b"binary".to_vec(), vec![AttrToken::Text(TextAttr::Unset)]);
+        Self {
+            frames: Vec::new(),
+            macros,
+            total_rules: 0,
+        }
+    }
 }
 
 impl AttributeStack {
@@ -205,33 +188,86 @@ impl AttributeStack {
 
     /// Resolve the effective checkout EOL conversion for a regular file at
     /// `path` (repository-relative path components).
+    ///
+    /// Evaluates matching rules from highest to lowest precedence (deepest
+    /// `.gitattributes` to root, bottom to top, right to left), matching Git's
+    /// `attr.c` semantics so macros only expand when set and `-macro`/`!macro`
+    /// block lower-precedence macro uses without clearing independently set
+    /// `text` or `eol` attributes.
     pub(super) fn checkout_eol(&self, path: &[&[u8]]) -> CheckoutEol {
         if self.frames.is_empty() || path.is_empty() {
             return CheckoutEol::Raw;
         }
-        let mut text = TextAttr::Unspecified;
-        let mut eol: Option<EolAttr> = None;
-        for frame in &self.frames {
+        let mut text: Option<TextAttr> = None;
+        let mut eol: Option<Option<EolAttr>> = None;
+        let mut decided_macros: BTreeSet<&[u8]> = BTreeSet::new();
+
+        'outer: for frame in self.frames.iter().rev() {
             if frame.dir_depth >= path.len() {
                 continue;
             }
             let rel_path = &path[frame.dir_depth..];
-            for rule in &frame.rules {
+            for rule in frame.rules.iter().rev() {
                 if rule.pattern.matches(rel_path) {
-                    if let Some(t) = rule.delta.text {
-                        text = t;
-                    }
-                    if let Some(e) = rule.delta.eol {
-                        eol = e;
+                    for token in rule.tokens.iter().rev() {
+                        apply_token(
+                            token,
+                            &self.macros,
+                            &mut text,
+                            &mut eol,
+                            &mut decided_macros,
+                        );
+                        if text.is_some() && eol.is_some() {
+                            break 'outer;
+                        }
                     }
                 }
             }
         }
+
+        let text = text.unwrap_or(TextAttr::Unspecified);
+        let eol = eol.flatten();
         match (text, eol) {
             (TextAttr::Unset, _) => CheckoutEol::Raw,
             (TextAttr::Auto, Some(EolAttr::Crlf)) => CheckoutEol::AutoCrlf,
             (TextAttr::Set | TextAttr::Unspecified, Some(EolAttr::Crlf)) => CheckoutEol::Crlf,
             _ => CheckoutEol::Raw,
+        }
+    }
+}
+
+fn apply_token<'a>(
+    token: &'a AttrToken,
+    macros: &'a BTreeMap<Vec<u8>, Vec<AttrToken>>,
+    text: &mut Option<TextAttr>,
+    eol: &mut Option<Option<EolAttr>>,
+    decided_macros: &mut BTreeSet<&'a [u8]>,
+) {
+    match token {
+        AttrToken::Text(t) => {
+            if text.is_none() {
+                *text = Some(*t);
+            }
+        }
+        AttrToken::Eol(e) => {
+            if eol.is_none() {
+                *eol = Some(*e);
+            }
+        }
+        AttrToken::Macro(name, state) => {
+            if !decided_macros.insert(name.as_slice()) {
+                return;
+            }
+            if *state == MacroState::Set
+                && let Some(body) = macros.get(name.as_slice())
+            {
+                for sub in body.iter().rev() {
+                    apply_token(sub, macros, text, eol, decided_macros);
+                    if text.is_some() && eol.is_some() {
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -292,31 +328,61 @@ fn parse_gitattributes(
     data: &[u8],
     max_rules: usize,
     allow_macros: bool,
-    macros: &mut BTreeMap<Vec<u8>, AttrDelta>,
+    macros: &mut BTreeMap<Vec<u8>, Vec<AttrToken>>,
 ) -> io::Result<Vec<Rule>> {
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+
+    // Pass 1 (top-level `.gitattributes` only): collect all `[attr]` macro
+    // definitions first so rules and macros can reference macros defined later
+    // in the file, and later redefinitions win.
+    if allow_macros {
+        let mut raw_macros: BTreeMap<Vec<u8>, &[u8]> = BTreeMap::new();
+        for raw_line in data.split(|&b| b == b'\n') {
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let line = trim_leading_ws(line);
+            let Some(after_prefix) = line.strip_prefix(b"[attr]") else {
+                continue;
+            };
+            let name_end = after_prefix
+                .iter()
+                .position(|&b| matches!(b, b' ' | b'\t'))
+                .unwrap_or(after_prefix.len());
+            let name = &after_prefix[..name_end];
+            if name.is_empty() {
+                continue;
+            }
+            if !macros.contains_key(name)
+                && !raw_macros.contains_key(name)
+                && macros.len() + raw_macros.len() >= MAX_GITATTRIBUTES_MACROS
+            {
+                return Err(invalid(".gitattributes exceeds macro limit"));
+            }
+            raw_macros.insert(name.to_vec(), &after_prefix[name_end..]);
+        }
+        if !raw_macros.is_empty() {
+            let known_names: BTreeSet<&[u8]> = macros
+                .keys()
+                .chain(raw_macros.keys())
+                .map(Vec::as_slice)
+                .collect();
+            let parsed_macros: Vec<(Vec<u8>, Vec<AttrToken>)> = raw_macros
+                .iter()
+                .map(|(name, rest)| (name.clone(), parse_attr_tokens(rest, &known_names)))
+                .collect();
+            for (name, tokens) in parsed_macros {
+                macros.insert(name, tokens);
+            }
+        }
+    }
+
+    let known_names: BTreeSet<&[u8]> = macros.keys().map(Vec::as_slice).collect();
+
+    // Pass 2: parse pattern rules against the complete macro table.
     let mut rules = Vec::new();
     for raw_line in data.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         let line = trim_leading_ws(line);
-        if line.is_empty() || line[0] == b'#' {
-            continue;
-        }
-        if let Some(after_prefix) = line.strip_prefix(b"[attr]") {
-            if allow_macros {
-                let name_end = after_prefix
-                    .iter()
-                    .position(|&b| matches!(b, b' ' | b'\t'))
-                    .unwrap_or(after_prefix.len());
-                let name = &after_prefix[..name_end];
-                if !name.is_empty() {
-                    let delta = parse_attr_tokens(&after_prefix[name_end..], macros);
-                    if !macros.contains_key(name) && macros.len() >= MAX_GITATTRIBUTES_MACROS {
-                        return Err(invalid(".gitattributes exceeds macro limit"));
-                    }
-                    macros.insert(name.to_vec(), delta);
-                }
-            }
+        if line.is_empty() || line[0] == b'#' || line.starts_with(b"[attr]") {
             continue;
         }
         let Some((pattern_bytes, quoted, rest)) = split_pattern(line) else {
@@ -330,48 +396,47 @@ fn parse_gitattributes(
         if (!quoted && pattern_bytes[0] == b'!') || pattern_bytes.ends_with(b"/") {
             continue;
         }
-        let delta = parse_attr_tokens(rest, macros);
-        if delta.is_empty() {
+        let tokens = parse_attr_tokens(rest, &known_names);
+        if tokens.is_empty() {
             continue;
         }
         if rules.len() >= max_rules {
             return Err(invalid(".gitattributes exceeds rule limit"));
         }
         let pattern = compile_pattern(&pattern_bytes);
-        rules.push(Rule { pattern, delta });
+        rules.push(Rule { pattern, tokens });
     }
     Ok(rules)
 }
 
-fn parse_attr_tokens(rest: &[u8], macros: &BTreeMap<Vec<u8>, AttrDelta>) -> AttrDelta {
-    let mut delta = AttrDelta::default();
+fn parse_attr_tokens(rest: &[u8], known_macros: &BTreeSet<&[u8]>) -> Vec<AttrToken> {
+    let mut out = Vec::new();
     for token in rest.split(|&b| matches!(b, b' ' | b'\t')) {
         match token {
             b"" => {}
-            b"text" => delta.text = Some(TextAttr::Set),
-            b"-text" => delta.text = Some(TextAttr::Unset),
-            b"!text" => delta.text = Some(TextAttr::Unspecified),
-            b"text=auto" => delta.text = Some(TextAttr::Auto),
-            b"binary" => delta.text = Some(TextAttr::Unset),
-            b"eol=crlf" => delta.eol = Some(Some(EolAttr::Crlf)),
-            b"eol=lf" => delta.eol = Some(Some(EolAttr::Lf)),
-            b"-eol" | b"!eol" => delta.eol = Some(None),
+            b"text" => out.push(AttrToken::Text(TextAttr::Set)),
+            b"-text" => out.push(AttrToken::Text(TextAttr::Unset)),
+            b"!text" => out.push(AttrToken::Text(TextAttr::Unspecified)),
+            b"text=auto" => out.push(AttrToken::Text(TextAttr::Auto)),
+            b"eol=crlf" => out.push(AttrToken::Eol(Some(EolAttr::Crlf))),
+            b"eol=lf" => out.push(AttrToken::Eol(Some(EolAttr::Lf))),
+            b"-eol" | b"!eol" => out.push(AttrToken::Eol(None)),
             _ => {
                 if let Some(name) = token.strip_prefix(b"-") {
-                    if let Some(&macro_delta) = macros.get(name) {
-                        delta.apply_unset(macro_delta);
+                    if known_macros.contains(name) {
+                        out.push(AttrToken::Macro(name.to_vec(), MacroState::Unset));
                     }
                 } else if let Some(name) = token.strip_prefix(b"!") {
-                    if let Some(&macro_delta) = macros.get(name) {
-                        delta.apply_unspecified(macro_delta);
+                    if known_macros.contains(name) {
+                        out.push(AttrToken::Macro(name.to_vec(), MacroState::Unspecified));
                     }
-                } else if let Some(&macro_delta) = macros.get(token) {
-                    delta.apply(macro_delta);
+                } else if known_macros.contains(token) {
+                    out.push(AttrToken::Macro(token.to_vec(), MacroState::Set));
                 }
             }
         }
     }
-    delta
+    out
 }
 
 fn trim_leading_ws(mut line: &[u8]) -> &[u8] {
@@ -807,9 +872,22 @@ a/**/z.txt eol=crlf
             .push(
                 0,
                 b"\
+*.fwd forward_macro
+*.redef redef_macro
+[attr]redef_macro eol=lf
+[attr]chain_a chain_b
+[attr]chain_b text eol=crlf
+[attr]cycle_a cycle_b
+[attr]cycle_b cycle_a
+*.chain chain_a
+*.cyc cycle_a
+*.bat text eol=crlf
+/keep_independent.bat -winscript
+*.cmd winscript
+/blocked.cmd -winscript
 [attr]winscript text eol=crlf
-*.bat winscript
-/unix.bat -winscript
+[attr]forward_macro text eol=crlf
+[attr]redef_macro text eol=crlf
 ",
             )
             .unwrap();
@@ -819,16 +897,28 @@ a/**/z.txt eol=crlf
                 b"\
 [attr]submacro text eol=crlf
 *.ps1 submacro
-*.cmd winscript
+*.subcmd winscript
 ",
             )
             .unwrap();
 
-        assert_eq!(stack.checkout_eol(&[b"run.bat"]), CheckoutEol::Crlf);
-        assert_eq!(stack.checkout_eol(&[b"unix.bat"]), CheckoutEol::Raw);
+        // Forward-defined, redefined, and chained macros expand.
+        assert_eq!(stack.checkout_eol(&[b"a.fwd"]), CheckoutEol::Crlf);
+        assert_eq!(stack.checkout_eol(&[b"a.redef"]), CheckoutEol::Crlf);
+        assert_eq!(stack.checkout_eol(&[b"a.chain"]), CheckoutEol::Crlf);
+        // Cyclic macros terminate cleanly without converting.
+        assert_eq!(stack.checkout_eol(&[b"a.cyc"]), CheckoutEol::Raw);
+        // `-winscript` blocks earlier `winscript`, but does NOT clear
+        // independently assigned `text eol=crlf`.
+        assert_eq!(stack.checkout_eol(&[b"run.cmd"]), CheckoutEol::Crlf);
+        assert_eq!(stack.checkout_eol(&[b"blocked.cmd"]), CheckoutEol::Raw);
+        assert_eq!(
+            stack.checkout_eol(&[b"keep_independent.bat"]),
+            CheckoutEol::Crlf
+        );
         // Top-level macro is visible inside subdirectories.
         assert_eq!(
-            stack.checkout_eol(&[b"sub", b"build.cmd"]),
+            stack.checkout_eol(&[b"sub", b"build.subcmd"]),
             CheckoutEol::Crlf
         );
         // Subdirectory `[attr]` definitions are ignored per gitattributes(5).
