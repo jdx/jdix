@@ -100,7 +100,7 @@ pub(super) fn download<R: Read>(
 
     // A compressed pack can exceed the NAR through headers and
     // incompressible content, as for tarballs.
-    let mut budget = FetchBudget::new(limits);
+    let mut budget = FetchBudget::new(limits, pin.submodules);
     let tree_fetch = Fetch {
         deepen: remote.caps.shallow,
         filter_trees: false,
@@ -435,12 +435,17 @@ struct FetchBudget {
 }
 
 impl FetchBudget {
-    fn new(limits: TarballLimits) -> Self {
+    fn new(limits: TarballLimits, submodules: bool) -> Self {
         let transfer = limits
             .nar_bytes
             .saturating_add(limits.nar_bytes / 4)
             .saturating_add(1 << 20);
-        let pack = Fetch::snapshot(false, limits, transfer).limits;
+        let mut pack = Fetch::snapshot(false, limits, transfer).limits;
+        if submodules {
+            // Each submodule adds its own commit, root tree, and optional
+            // annotated tag chain (up to 8 tags) on top of the NAR entries.
+            pack.objects = pack.objects.saturating_add(MAX_SUBMODULES * 10);
+        }
         Self { transfer, pack }
     }
 
@@ -552,7 +557,7 @@ pub(crate) fn fetch_fixed<R: Read>(
 ) -> Result<PinnedArchive, BuildError> {
     let fail = |err| fixed_failure(drv, err);
     check_fetchgit_rev(rev).map_err(|reason| fail(invalid(reason)))?;
-    let mut budget = FetchBudget::new(limits);
+    let mut budget = FetchBudget::new(limits, fetch_submodules);
     budget.pack.objects = budget.pack.objects.saturating_add(8);
     let (objects, root_tree) = fetch_commit_tree(send, url, rev, &mut budget, &fail)?;
 
