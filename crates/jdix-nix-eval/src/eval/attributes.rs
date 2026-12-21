@@ -202,6 +202,7 @@ impl<'a> Eval<'a> {
                 "dirOf" => Primitive::DirOf,
                 "replaceStrings" => Primitive::ReplaceStrings(None),
                 "stringLength" => Primitive::StringLength,
+                "toPath" => Primitive::ToPath,
                 "toString" => Primitive::ToString,
                 "foldl'" => Primitive::Fold,
                 "any" => Primitive::Any(None),

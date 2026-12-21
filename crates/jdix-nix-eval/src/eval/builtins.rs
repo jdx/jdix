@@ -65,6 +65,7 @@ pub(super) enum Primitive {
         to: Id,
     },
     StringLength,
+    ToPath,
     ToString,
     Derivation,
     Import,
@@ -581,6 +582,24 @@ impl<'a> Eval<'a> {
                     dir_of(&text)
                 };
                 Ok(contextual(part.into(), context))
+            }
+            Primitive::ToPath => {
+                let value = self.force(arg, depth)?;
+                let mut text = StringBuffer::default();
+                self.stringify(
+                    value,
+                    &mut text,
+                    &mut Vec::new(),
+                    depth + 1,
+                    Coercion::PathName,
+                )?;
+                let (text, context) = text.into_text()?;
+                if !text.starts_with('/') {
+                    return Err(Error::Type("absolute path"));
+                }
+                self.charge(text.len() + 1)?;
+                let canonical = crate::parse::canonical_absolute(&text);
+                Ok(contextual(canonical.into(), context))
             }
             Primitive::ToString => {
                 let value = self.force(arg, depth)?;

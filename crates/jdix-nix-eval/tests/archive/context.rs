@@ -50,6 +50,7 @@ fn contexts_survive_coercion_and_follow_used_strings() {
         "builtins.substring 100 0 c",
         "baseNameOf c",
         "dirOf c",
+        r#"builtins.toPath ("/" + c + "//./sub/..")"#,
         "builtins.concatStringsSep c []",
         r#"builtins.concatStringsSep "" [c]"#,
         r#"builtins.replaceStrings ["x"] [""] c"#,
@@ -245,4 +246,36 @@ fn xml_retains_nested_string_dependencies_and_displays_paths_without_copying() {
         Nix2_36.evaluate_archive(&expr, &source),
         Ok(Value::Bool(true))
     );
+}
+
+#[test]
+fn to_path_preserves_derivation_context_and_drops_archive_origin() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let run = |expr| Nix2_36.evaluate_archive(expr, &source);
+    assert_eq!(
+        run(r#"
+            let d = derivation {
+                  name = "to-path-ctx";
+                  system = "x86_64-linux";
+                  builder = "/no-builder";
+                };
+                p1 = builtins.toPath d.outPath;
+                p2 = builtins.toPath (d.outPath + "/./sub/..");
+                p3 = __toPath d;
+            in p1 == d.outPath
+               && p2 == d.outPath
+               && p3 == d.outPath
+               && builtins.typeOf p1 == "string"
+               && builtins.getContext p1 == builtins.getContext d.outPath
+               && builtins.getContext p2 == builtins.getContext d.outPath
+               && builtins.getContext p3 == builtins.getContext d.outPath
+               && builtins.toPath ./. == toString ./.
+               && !(builtins.hasContext (builtins.toPath ./.))
+        "#),
+        Ok(Value::Bool(true))
+    );
+    // Dropping origin ensures toPath never grants archive read authority.
+    assert!(run("builtins.readFile (builtins.toPath ./lib)").is_err());
+    assert!(run("import (builtins.toPath ./lib)").is_err());
 }
