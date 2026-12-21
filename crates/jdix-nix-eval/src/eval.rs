@@ -418,6 +418,7 @@ impl<'a> Eval<'a> {
                 Thunk::Done(Head::Primitive(Primitive::AddErrorContext)),
             ),
             ("__toJSON", Thunk::Done(Head::Primitive(Primitive::ToJson))),
+            ("__toPath", Thunk::Done(Head::Primitive(Primitive::ToPath))),
             ("__toXML", Thunk::Done(Head::Primitive(Primitive::ToXml))),
             ("__add", numeric(Arithmetic::Add)),
             ("__sub", numeric(Arithmetic::Subtract)),
