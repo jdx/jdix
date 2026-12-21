@@ -5,6 +5,7 @@ use super::{Error, wire};
 pub enum Forge {
     Github,
     Gitlab,
+    Sourcehut,
     /// A Git tree fetched over HTTPS from GitHub, not a forge archive.
     GithubGit,
     /// A Git tree from another HTTPS host or a local `file://` repository.
@@ -30,6 +31,7 @@ impl Forge {
                 .split("%2F")
                 .flat_map(|s| s.split("%2f"))
                 .all(component),
+            Self::Sourcehut => owner.strip_prefix('~').is_some_and(component),
             Self::GithubGit => github_owner(owner),
             Self::Git
             | Self::NixosReleases
@@ -120,6 +122,7 @@ impl Source {
             "tarball" => return super::archives::source(id, attrs),
             "github" => Forge::Github,
             "gitlab" => Forge::Gitlab,
+            "sourcehut" => Forge::Sourcehut,
             "git" => return super::git::source(id, attrs),
             _ => return Err(unsupported()),
         };

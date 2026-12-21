@@ -116,8 +116,8 @@ impl FetchedSources {
     /// SHA-256 of the exact lock text.
     ///
     /// `fetch` receives an HTTPS URL. Set timeouts, send no credentials and
-    /// restrict redirects to trusted origins. Supports `github` and `gitlab`
-    /// nodes (on any host), `tarball` nodes and pinned GitHub raw JSON files.
+    /// restrict redirects to trusted origins. Supports `github`, `gitlab` and
+    /// `sourcehut` nodes (on any host), `tarball` nodes and pinned GitHub raw JSON files.
     /// Files have a 64 MiB NAR limit and are never unpacked. Use
     /// [Self::fetch_with] for Git or [Self::fetch_cached] for cache-only
     /// nixpkgs store paths. Unsupported input types fail before transfer. The first
@@ -657,6 +657,16 @@ fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildErro
         } => format!(
             "https://{}/api/v4/projects/{owner}%2F{repo}/repository/archive.tar.gz?sha={rev}",
             host.as_deref().unwrap_or("gitlab.com")
+        ),
+        Location::Forge {
+            forge: Forge::Sourcehut,
+            host,
+            owner,
+            repo,
+            rev,
+        } => format!(
+            "https://{}/{owner}/{repo}/archive/{rev}.tar.gz",
+            host.as_deref().unwrap_or("git.sr.ht")
         ),
         Location::Tarball { url } | Location::File { url } => url.clone(),
         // A grouping key only. Requests go to the repository URL. Labels
