@@ -9,6 +9,7 @@ mod existing;
 mod fingerprint;
 mod fuzz;
 mod ghc_iface;
+mod ghc_pkg_db;
 mod gnu_archive;
 mod jimage;
 #[cfg(target_os = "linux")]
