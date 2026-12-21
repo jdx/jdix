@@ -23,12 +23,14 @@ use std::path::{Path, PathBuf};
 mod cargo_vendor;
 mod fetchpatch;
 mod go_proxy;
+mod pypi;
 use cargo_vendor::CargoVendorStaging;
 use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use go_proxy::{GoProxyInput, GoProxyLimits};
+use pypi::PypiFetch;
 
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
 /// Largest flat or single-file download.
@@ -187,6 +189,8 @@ enum Kind {
     Inline(Vec<u8>),
     /// nixpkgs `rustPlatform.fetchCargoVendor` staging directory.
     CargoVendorStaging(CargoVendorStaging),
+    /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
+    Pypi(PypiFetch),
 }
 
 struct Recipe {
@@ -437,7 +441,10 @@ impl Recipe {
     /// Whether [Self::urls] is nonempty with the mirrors list's contents `list`,
     /// or the recipe produces its output locally without downloading.
     fn has_url(&self, drv: &str, list: Option<&[u8]>) -> Result<bool, BuildError> {
-        if matches!(self.kind, Kind::Inline(_) | Kind::CargoVendorStaging(_)) {
+        if matches!(
+            self.kind,
+            Kind::Inline(_) | Kind::CargoVendorStaging(_) | Kind::Pypi(_)
+        ) {
             return Ok(true);
         }
         let mirrors = match (&self.mirrors, list) {
@@ -564,7 +571,7 @@ impl Fixed {
                     .or_else(|| {
                         zig_mirrors(&json, method, hash, &inputs, input_outputs, inline_mirrors)
                     })
-                    .or_else(|| pypi_download(&json, method, &inputs))
+                    .or_else(|| pypi::recipe(&json, method, &inputs))
                     .or_else(|| {
                         unstructured_fetchurl(
                             &json,
@@ -799,6 +806,10 @@ impl Fixed {
                 FixedSource::Download,
             ));
         }
+        if let Kind::Pypi(pypi) = &recipe.kind {
+            let object = self.download_pypi(pypi, directory, &mut fetcher.upstream)?;
+            return Ok((object, FixedSource::Download));
+        }
         let mirrors = match &recipe.mirrors {
             Some(list) => match &list.source {
                 MirrorSource::Inline(text) => parse_mirrors(text, list)?,
@@ -1032,6 +1043,7 @@ impl Fixed {
             Kind::CargoVendorStaging(_) => {
                 unreachable!("cargo-vendor-staging outputs are handled in fill")
             }
+            Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
             Kind::GoModule(module) => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
@@ -1129,6 +1141,37 @@ impl Fixed {
             path,
             references: BTreeSet::new(),
         })
+    }
+
+    fn download_pypi(
+        &self,
+        pypi: &PypiFetch,
+        directory: &Path,
+        upstream: &mut Upstream<'_>,
+    ) -> Result<LocalObject, BuildError> {
+        let mut predicted_err = None;
+        if let Some(url) = &pypi.predicted_url {
+            match upstream.get(url) {
+                Ok(body) => {
+                    return self.download(body, &Kind::File { executable: false }, directory);
+                }
+                Err(source) => {
+                    predicted_err = Some(BuildError::Fetch {
+                        url: url.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+        let Some(lookup) = &pypi.lookup else {
+            return Err(predicted_err.unwrap_or_else(|| self.failed("no HTTPS URL to download")));
+        };
+        let url = pypi::resolve_url(&self.drv, lookup, upstream)?;
+        let body = upstream.get(&url).map_err(|source| BuildError::Fetch {
+            url: url.clone(),
+            source,
+        })?;
+        self.download(body, &Kind::File { executable: false }, directory)
     }
 }
 
@@ -1970,70 +2013,6 @@ fn zig_mirrors(
             mirrors: Some(mirrors),
             kind: Kind::File { executable: false },
             fallback: false,
-        })
-    })())
-}
-
-/// Reviewed `fetchers/fetch-from-pypi.sh` revisions of poetry2nix,
-/// by their store base names, which fix their contents:
-/// - `6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh`: nix-community/poetry2nix (`7f304a86`)
-/// - `cpvmgsf60c4x7wy7zqyh590pihg47ndd-fetch-from-pypi.sh`: sdaqo/poetry2nix (`b5f2cc99`, `${NIX_CURL_FLAGS:-}`)
-const PYPI_FETCH_SCRIPTS: &[&str] = &[
-    "6m7bwwm1djc1358ca0s049jcw4ak9g1r-fetch-from-pypi.sh",
-    "cpvmgsf60c4x7wy7zqyh590pihg47ndd-fetch-from-pypi.sh",
-];
-
-/// Recognize poetry2nix's PyPI download, which runs its script directly
-/// through bash. The script downloads `predictedURL` with `curlOpts`, and
-/// only if that fails asks PyPI's JSON API for the URL of `file`. Natively
-/// only `predictedURL` is tried, with certificates checked, which the
-/// script skips: the pinned hash makes the lookup redundant, and no request
-/// depends on a live index.
-fn pypi_download(
-    json: &Json,
-    method: Method,
-    inputs: &BTreeSet<Input>,
-) -> Option<Result<Recipe, String>> {
-    let [flag, script] = json.args.as_slice() else {
-        return None;
-    };
-    let script = script.strip_prefix(STORE)?;
-    let shell = json
-        .builder
-        .strip_prefix(STORE)?
-        .strip_suffix("/bin/bash")?;
-    if flag != "-e"
-        || !PYPI_FETCH_SCRIPTS.contains(&script)
-        || check_name(shell).is_err()
-        || !inputs.contains(&Input::Source(script.to_owned()))
-    {
-        return None;
-    }
-    let env = &json.env;
-    Some((|| {
-        if method != Method::Flat {
-            return Err("poetry2nix PyPI download without a flat hash".to_owned());
-        }
-        if env.get("outputHashMode").map(String::as_str) != Some("flat") {
-            return Err("outputHashMode disagrees with the output".into());
-        }
-        if env.get("passAsFile").is_some_and(|names| !names.is_empty()) {
-            return Err("passAsFile is unsupported".into());
-        }
-        if env.get("curlOpts").is_some_and(|opts| !opts.is_empty()) {
-            return Err("curl options are unsupported".into());
-        }
-        let url = env.get("predictedURL").map_or("", String::as_str);
-        if !downloadable(url) {
-            return Err("poetry2nix predictedURL must be a plain HTTPS URL".into());
-        }
-        // A sibling such as nixpkgs' fetchPypi for the same file can list
-        // more URLs, so prefer it.
-        Ok(Recipe {
-            urls: vec![url.to_owned()],
-            mirrors: None,
-            kind: Kind::File { executable: false },
-            fallback: true,
         })
     })())
 }
