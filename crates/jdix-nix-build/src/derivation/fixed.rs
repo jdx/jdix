@@ -1732,22 +1732,7 @@ const FETCHGIT_BUILDERS: &[&str] = &[
 ];
 
 fn is_fetchgit_builder(json: &Json, attrs: &Map<String, Value>, inputs: &BTreeSet<Input>) -> bool {
-    let script = stdenv_script(json, "-builder.sh", inputs).or_else(|| {
-        let [flag, script] = json.args.as_slice() else {
-            return None;
-        };
-        let script = script.strip_prefix(STORE)?;
-        let shell = json
-            .builder
-            .strip_prefix(STORE)?
-            .strip_suffix("/bin/bash")?;
-        (flag == "-e"
-            && script.ends_with("-builder.sh")
-            && [script, shell].into_iter().all(|n| check_name(n).is_ok())
-            && inputs.contains(&Input::Source(script.to_owned())))
-        .then_some(script)
-    });
-    let Some(script) = script else {
+    let Some(script) = stdenv_script(json, "-builder.sh", inputs) else {
         return false;
     };
     if !FETCHGIT_BUILDERS.contains(&script) {
@@ -1890,35 +1875,41 @@ fn fetchgit_recipe(
 }
 
 /// Whether `json` runs `script`, a bound source whose base name ends with
-/// `suffix`, through bash and stdenv's `source-stdenv.sh`, as
-/// `mkDerivation` does for a `builder` file. Returns the script's base name.
+/// `suffix`, through bash or sh—either via stdenv's 3-argument
+/// `source-stdenv.sh` wrapper or the legacy 2-argument `["-e", script]` form.
+/// Returns the script's base name.
 fn stdenv_script<'j>(json: &'j Json, suffix: &str, inputs: &BTreeSet<Input>) -> Option<&'j str> {
-    let [flag, wrapper, script] = json.args.as_slice() else {
+    let shell = json.builder.strip_prefix(STORE).and_then(|rest| {
+        rest.strip_suffix("/bin/bash")
+            .or_else(|| rest.strip_suffix("/bin/sh"))
+    })?;
+    if check_name(shell).is_err() {
         return None;
+    }
+    let (wrapper, script) = match json.args.as_slice() {
+        [flag, script] if flag == "-e" => (None, script.strip_prefix(STORE)?),
+        [flag, wrapper, script] if flag == "-e" => {
+            let wrapper = wrapper.strip_prefix(STORE)?;
+            if !wrapper.ends_with("-source-stdenv.sh") || check_name(wrapper).is_err() {
+                return None;
+            }
+            (Some(wrapper), script.strip_prefix(STORE)?)
+        }
+        _ => return None,
     };
-    let wrapper = wrapper.strip_prefix(STORE)?;
-    let script = script.strip_prefix(STORE)?;
-    let shell = json
-        .builder
-        .strip_prefix(STORE)?
-        .strip_suffix("/bin/bash")?;
-    (flag == "-e"
-        && wrapper.ends_with("-source-stdenv.sh")
-        && script.ends_with(suffix)
-        && [wrapper, script, shell]
-            .into_iter()
-            .all(|name| check_name(name).is_ok())
-        && [wrapper, script]
-            .into_iter()
-            .all(|name| inputs.contains(&Input::Source(name.to_owned()))))
+    (script.ends_with(suffix)
+        && check_name(script).is_ok()
+        && inputs.contains(&Input::Source(script.to_owned()))
+        && wrapper.is_none_or(|name| inputs.contains(&Input::Source(name.to_owned()))))
     .then_some(script)
 }
 
 /// Recognize nixpkgs' `fetchurl` before it used structured attributes, from
 /// its environment. Its `builder.sh` reads the same settings as the
 /// structured one, as strings: `urls` is split on blanks and a flag is `1`
-/// or empty. Its mirrors list is a derivation output this fetcher does not
-/// read, so `mirror://` URLs are skipped, as fetchurl skips an unknown site.
+/// or empty. `mirrorsListFile` and `mirrorsFile` are forwarded for `recipe()`
+/// to resolve when present, while non-mirror HTTPS URLs remain usable when
+/// neither mirrors attribute is set.
 fn unstructured_fetchurl(
     json: &Json,
     method: Method,
@@ -1936,16 +1927,7 @@ fn unstructured_fetchurl(
             return Err("passAsFile is unsupported".into());
         }
         let mut attrs = Map::new();
-        let urls: Vec<&str> = urls.split_ascii_whitespace().collect();
-        let mirrored = urls.iter().any(|url| url.starts_with("mirror://"));
-        let urls: Vec<Value> = urls
-            .into_iter()
-            .filter(|url| !url.starts_with("mirror://"))
-            .map(Value::from)
-            .collect();
-        if urls.is_empty() && mirrored {
-            return Err("mirror:// URLs need a structured mirrors list".to_owned());
-        }
+        let urls: Vec<Value> = urls.split_ascii_whitespace().map(Value::from).collect();
         attrs.insert("urls".into(), Value::Array(urls));
         for key in ["executable", "downloadToTemp", "showURLs"] {
             let value = match env.get(key).map(String::as_str) {
@@ -1955,12 +1937,27 @@ fn unstructured_fetchurl(
             };
             attrs.insert(key.into(), Value::Bool(value));
         }
+        if let Some(raw) = env.get("stripRoot") {
+            let value = match raw.as_str() {
+                "" => false,
+                "1" => true,
+                _ => return Err("stripRoot is not a boolean".into()),
+            };
+            attrs.insert("stripRoot".into(), Value::Bool(value));
+        }
         // An empty list is an empty string. Any other value has options.
         let list = env.get("curlOptsList").map_or("", String::as_str);
         if !list.is_empty() {
             return Err("curl options are unsupported".into());
         }
-        for key in ["curlOpts", "netrcPhase", "postFetch", "outputHashMode"] {
+        for key in [
+            "curlOpts",
+            "netrcPhase",
+            "postFetch",
+            "outputHashMode",
+            "mirrorsListFile",
+            "mirrorsFile",
+        ] {
             if let Some(value) = env.get(key) {
                 attrs.insert(key.into(), Value::from(value.as_str()));
             }
