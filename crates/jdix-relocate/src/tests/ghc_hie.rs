@@ -127,8 +127,8 @@ fn rejects_malformed_or_truncated_ghc_hie_headers_with_store_reference() {
         );
     }
 
-    // Missing first newline.
-    let mut no_nl1 = format!("HIE9084{}/share", object.store_path).into_bytes();
+    // Missing first newline (binary payload).
+    let mut no_nl1 = format!("HIE9084\0{}/share\0", object.store_path).into_bytes();
     assert_eq!(
         binary::rewrite(&mut no_nl1, &paths, &mut Report::default())
             .unwrap_err()
@@ -136,8 +136,8 @@ fn rejects_malformed_or_truncated_ghc_hie_headers_with_store_reference() {
         ErrorKind::InvalidData
     );
 
-    // Missing second newline.
-    let mut no_nl2 = format!("HIE9084\n9.8.4{}/share", object.store_path).into_bytes();
+    // Missing second newline (binary payload).
+    let mut no_nl2 = format!("HIE9084\n9.8.4\0{}/share\0", object.store_path).into_bytes();
     assert_eq!(
         binary::rewrite(&mut no_nl2, &paths, &mut Report::default())
             .unwrap_err()
@@ -147,19 +147,27 @@ fn rejects_malformed_or_truncated_ghc_hie_headers_with_store_reference() {
 }
 
 #[test]
-fn relocates_plain_text_starting_with_hierarchy_as_text() {
+fn relocates_plain_text_starting_with_hie_prefix_as_text() {
     let (object, paths) = fixture_paths();
     let relocated = paths.by_source[&object.store_path].to_str().unwrap();
-    let mut bytes = format!("HIERARCHY={}/share/niv\n", object.store_path).into_bytes();
-    let mut report = Report::default();
 
-    assert!(!binary::rewrite(&mut bytes, &paths, &mut report).unwrap());
+    for prefix in ["HIERARCHY=", "HIE1=", "HIE9084 "] {
+        let mut bytes = format!("{prefix}{}/share/niv\n", object.store_path).into_bytes();
+        let mut report = Report::default();
+
+        assert!(!binary::rewrite(&mut bytes, &paths, &mut report).unwrap());
+        assert_eq!(report.text_files_changed, 1);
+        assert_eq!(report.ghc_iface_files_changed, 0);
+        assert_eq!(bytes, format!("{prefix}{relocated}/share/niv\n").as_bytes());
+    }
+
+    // Store-rename mode also counts NUL-free UTF-8 text starting with HIE<digit> as text.
+    let store_paths = Paths::store(Path::new("/tmp/store"), std::slice::from_ref(&object)).unwrap();
+    let mut bytes = format!("HIE1={}/share/niv\n", object.store_path).into_bytes();
+    let mut report = Report::default();
+    assert!(!binary::rewrite(&mut bytes, &store_paths, &mut report).unwrap());
     assert_eq!(report.text_files_changed, 1);
     assert_eq!(report.ghc_iface_files_changed, 0);
-    assert_eq!(
-        bytes,
-        format!("HIERARCHY={relocated}/share/niv\n").as_bytes()
-    );
 }
 
 #[test]

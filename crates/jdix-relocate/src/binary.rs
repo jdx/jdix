@@ -131,7 +131,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         report.ghc_iface_files_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }
-    if is_ghc_hie(bytes) {
+    if is_ghc_hie(bytes) && !is_relocatable_text(bytes) {
         let Some(first) = paths::next_reference(bytes, 0) else {
             return Ok(Rewritten::UNCHANGED);
         };
@@ -411,8 +411,14 @@ pub(crate) fn count_renamed(
         report.elf_files_changed += 1;
     } else if head.starts_with(TYPELIB_MAGIC) {
         report.typelib_files_changed += 1;
-    } else if is_ghc_iface(head) || is_ghc_hie(head) {
+    } else if is_ghc_iface(head) {
         report.ghc_iface_files_changed += 1;
+    } else if is_ghc_hie(head) {
+        if text() {
+            report.text_files_changed += 1;
+        } else {
+            report.ghc_iface_files_changed += 1;
+        }
     } else if head.starts_with(GHC_PKG_DB_MAGIC) {
         report.ghc_pkg_db_files_changed += 1;
     } else if jimage::is_jimage(head) {
