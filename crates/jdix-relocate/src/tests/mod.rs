@@ -8,6 +8,7 @@ mod existing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fingerprint;
 mod fuzz;
+mod ghc_hie;
 mod ghc_iface;
 mod ghc_pkg_db;
 mod gnu_archive;
