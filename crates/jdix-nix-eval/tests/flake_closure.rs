@@ -1705,6 +1705,69 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
 }
 
 #[test]
+fn stale_nested_sibling_follows_adds_no_child_input() {
+    let root = r#"{
+      inputs.systems.url = "github:example/systems";
+      inputs.devshell.url = "github:example/devshell";
+      inputs.devshell.inputs.flake-utils.inputs.systems.follows = "systems";
+      outputs = { self, systems, devshell }: {
+        packages.x86_64-linux.default = derivation {
+          name = devshell.label + systems.label;
+          builder = "/never";
+          system = "x86_64-linux";
+        };
+      };
+    }"#;
+    let child = r#"{ outputs = { self, ... }@inputs: {
+        label = if inputs ? flake-utils || inputs ? systems then "injected-" else "plain-";
+    }; }"#;
+    let run = |source: &str| {
+        let systems = archive(&[(
+            "flake.nix",
+            r#"{ outputs = { self }: { label = "systems"; }; }"#,
+        )]);
+        let devshell = archive(&[("flake.nix", child)]);
+        let lock = lock(
+            json!({
+                "systems": github("systems", &systems.hash),
+                "devshell": github("devshell", &devshell.hash),
+            }),
+            json!({"systems": "systems", "devshell": "devshell"}),
+        );
+        closure(
+            source,
+            &lock,
+            &[("systems", &systems), ("devshell", &devshell)],
+            "default",
+        )
+    };
+    let result = run(root).unwrap();
+    assert!(
+        result.drv_path.ends_with("-plain-systems.drv"),
+        "{}",
+        result.drv_path
+    );
+
+    for bad in [
+        root.replace(r#"follows = "systems""#, r#"follows = throw "ignored""#),
+        root.replace("systems.follows", "unknown.follows"),
+        root.replace(r#"follows = "systems""#, r#"follows = "devshell""#),
+        root.replace(
+            r#"systems.follows = "systems""#,
+            r#"devshell.follows = "devshell""#,
+        ),
+        root.replace("flake-utils", r#""1bad""#),
+        root.replace(r#"inputs.systems.follows = "systems";"#, "inputs = { };"),
+        root.replace(
+            r#"systems.follows = "systems""#,
+            r#"systems.url = "github:example/systems""#,
+        ),
+    ] {
+        assert!(run(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn identical_catalogs_in_different_trees_share_the_verified_allowance() {
     let catalog = format!(
         r#"{{"entries":{{"x":{{"name":"ok"}}}}}}{}"#,

@@ -160,10 +160,14 @@ fn check_declarations<'e>(
         .filter(|path| !path.contains('/'))
         .cloned()
         .collect();
-    let mut pending = vec![(&raw.root, Vec::new(), root_overridden)];
+    let mut overridden_by_node: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if !root_overridden.is_empty() {
+        overridden_by_node.insert(raw.root.clone(), root_overridden);
+    }
+    let mut pending = vec![(&raw.root, Vec::new())];
     let mut visited = 0;
     let mut ignored = BTreeSet::new();
-    while let Some((id, prefix, overridden)) = pending.pop() {
+    while let Some((id, prefix)) = pending.pop() {
         visited += 1;
         // The wire parser requires source-only nodes to be leaves.
         if !raw.nodes[id].flake {
@@ -171,7 +175,8 @@ fn check_declarations<'e>(
         }
         let expr = load(id).map_err(|e| at_node(id, Error::Flake(e)))?;
         let edges = &raw.nodes[id].inputs;
-        let mut checked = check_inputs(
+        let overridden = overridden_by_node.remove(id).unwrap_or_default();
+        let checked = check_inputs(
             expr,
             raw,
             urls,
@@ -187,20 +192,28 @@ fn check_declarations<'e>(
         {
             return Err(Error::DeclarationMismatch("self.submodules".into()));
         }
+        for (target_id, deps) in checked.overrides {
+            overridden_by_node
+                .entry(target_id)
+                .or_default()
+                .extend(deps);
+        }
         for (name, edge) in edges {
             if let wire::Input::Direct(child) = edge {
                 let mut path = prefix.clone();
                 path.push(name.as_str());
-                let mut child_overridden = checked.overrides.remove(child).unwrap_or_default();
                 let child_prefix = format!("{}/", path.join("/"));
                 for spec in overridden_inputs {
                     if let Some(rest) = spec.strip_prefix(&child_prefix)
                         && !rest.contains('/')
                     {
-                        child_overridden.insert(rest.to_owned());
+                        overridden_by_node
+                            .entry(child.clone())
+                            .or_default()
+                            .insert(rest.to_owned());
                     }
                 }
-                pending.push((child, path, child_overridden));
+                pending.push((child, path));
             }
         }
     }
