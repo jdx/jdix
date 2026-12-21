@@ -2154,6 +2154,61 @@ fi
         matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
         "{error}"
     );
+
+    // 5. Nixpkgs template variant with single-quoted `'cat'` in the decode
+    // error message and unquoted plain `-i` include paths.
+    let nixpkgs_post_fetch = |includes: &str, suffix: &str| {
+        post_fetch(includes, suffix).replace(
+            "echo 'Failed to decode patch with command \"''cat''\"' >&2",
+            "echo 'Failed to decode patch with command \"'cat'\"' >&2",
+        )
+    };
+    for (includes, expected) in [
+        ("", normalized_all.as_slice()),
+        ("-i src/z.txt", normalized_only_z.as_slice()),
+        ("-i 'src/z.txt'", normalized_only_z.as_slice()),
+    ] {
+        let (mut doc, path) = hello(
+            &["https://example.invalid/fix.patch"],
+            FixedHash::Flat(sha256(expected)),
+        );
+        doc["derivations"][HELLO_DRV]["structuredAttrs"]["postFetch"] =
+            json!(nixpkgs_post_fetch(includes, ""));
+        let s = scratch();
+        let server = Server::new(&[("https://example.invalid/fix.patch", raw_patch)]);
+        let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+            .unwrap()
+            .remove("out")
+            .unwrap();
+        assert_eq!(output.object.store_path, path);
+        assert_eq!(fs::read(&output.object.path).unwrap(), expected);
+    }
+
+    // Trailing commands on the nixpkgs variant remain rejected.
+    let (mut doc, _) = hello(
+        &["https://example.invalid/fix.patch"],
+        FixedHash::Flat(sha256(normalized_all)),
+    );
+    doc["derivations"][HELLO_DRV]["structuredAttrs"]["postFetch"] =
+        json!(nixpkgs_post_fetch("", "echo pwn >> \"$out\"\n"));
+    let s = scratch();
+    let server = Server::new(&[("https://example.invalid/fix.patch", raw_patch)]);
+    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
+        "{error}"
+    );
 }
 
 #[test]
