@@ -59,6 +59,16 @@ impl<'a> Eval<'a> {
         value: Head<'a>,
         depth: usize,
     ) -> Result<Option<Rc<SourcePath>>> {
+        Ok(self
+            .archive_string_path_inner(value, depth)?
+            .map(|(literal, _)| literal))
+    }
+
+    fn archive_string_path_inner(
+        &mut self,
+        value: Head<'a>,
+        depth: usize,
+    ) -> Result<Option<(Rc<SourcePath>, bool)>> {
         if !self.archive_mode() {
             return Ok(None);
         }
@@ -74,7 +84,7 @@ impl<'a> Eval<'a> {
                 };
                 match self.force(id, depth + 1)? {
                     // A typed path keeps the authority it already has.
-                    Head::Path(literal) => return Ok(Some(literal)),
+                    Head::Path(literal) => return Ok(Some((literal, false))),
                     other => other,
                 }
             }
@@ -83,6 +93,7 @@ impl<'a> Eval<'a> {
         let Head::ContextString(text, context) = value else {
             return Ok(None);
         };
+        let require_dir = requires_directory(&text);
         if let Some(reference) = self.known_output(&text, &context)? {
             let bundle = self
                 .imports
@@ -93,7 +104,10 @@ impl<'a> Eval<'a> {
                 bundle.imported_output(reference.drv, reference.output, &text)?
             {
                 self.charge(512 + rest.len())?;
-                return Ok(Some(Rc::new(SourcePath::archive_entry(tree, rest)?)));
+                return Ok(Some((
+                    Rc::new(SourcePath::archive_entry(tree, rest)?),
+                    require_dir,
+                )));
             }
             return Err(Error::UnrealizedOutput {
                 drv_path: reference.drv.into(),
@@ -206,9 +220,13 @@ impl<'a> Eval<'a> {
             let Some(kept) = crate::bundle::lexical_join(String::new(), rest) else {
                 return Ok(None);
             };
-            return Ok(SourcePath::archive_entry(tree, &kept).ok().map(Rc::new));
+            return Ok(SourcePath::archive_entry(tree, &kept)
+                .ok()
+                .map(|entry| (Rc::new(entry), require_dir)));
         }
-        Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
+        Ok(SourcePath::archive_entry(tree, rest)
+            .ok()
+            .map(|entry| (Rc::new(entry), require_dir)))
     }
 
     /// The verified source and logical store path of an archive tree.
@@ -246,6 +264,7 @@ impl<'a> Eval<'a> {
         arg: Id,
         depth: usize,
     ) -> Result<Head<'a>> {
+        let mut require_dir = false;
         let literal = match self.force(arg, depth)? {
             Head::Path(literal) => literal,
             // An inert path, such as repeated dirOf above a source tree.
@@ -256,9 +275,15 @@ impl<'a> Eval<'a> {
             // Nix 2.36 reads directories and file types through the same
             // lexical `toString ./path` strings, as numtide/devshell's
             // `importTree` does.
-            Head::String(text) if text.origin.is_some() => self.lexical_source_path(&text)?,
-            value => match self.archive_string_path(value.clone(), depth)? {
-                Some(literal) => literal,
+            Head::String(text) if text.origin.is_some() => {
+                require_dir = matches!(op, Primitive::PathExists) && requires_directory(&text);
+                self.lexical_source_path(&text)?
+            }
+            value => match self.archive_string_path_inner(value.clone(), depth)? {
+                Some((literal, needs_dir)) => {
+                    require_dir = matches!(op, Primitive::PathExists) && needs_dir;
+                    literal
+                }
                 None => match value {
                     Head::String(text)
                         if matches!(op, Primitive::PathExists) && text.starts_with('/') =>
@@ -272,15 +297,22 @@ impl<'a> Eval<'a> {
         self.charge(128 + literal.target_len())?;
         let (tree, path) = literal.target();
         let source = self.archive_source(tree)?;
-        // Only readDir follows the final link. pathExists and readFileType
-        // inspect the entry itself, including a dangling symlink.
+        // Only readDir follows the final link, unless pathExists checks a
+        // trailing `/` or `/.` (which requires the resolved target to be a
+        // directory). Otherwise pathExists and readFileType inspect the entry
+        // itself, including a dangling symlink.
         let exists = matches!(op, Primitive::PathExists);
-        let resolved = source.resolve_metered(&path, matches!(op, Primitive::ReadDir), |bytes| {
+        let follow_final = matches!(op, Primitive::ReadDir) || require_dir;
+        let resolved = source.resolve_metered(&path, follow_final, |bytes| {
             self.charge(32 + bytes)
                 .map_err(|_| ErrorKind::QuotaExceeded.into())
         });
         let dir = match resolved {
-            Ok(_) if exists => return Ok(Head::Bool(true)),
+            Ok((_, entry)) if exists => {
+                return Ok(Head::Bool(
+                    !require_dir || matches!(entry, Entry::Directory),
+                ));
+            }
             Ok((name, entry)) if matches!(op, Primitive::ReadFileType) => {
                 // Nix 2.36 rejects symlink ancestors in this query.
                 if name != path {
@@ -349,6 +381,12 @@ impl<'a> Eval<'a> {
             _ => false,
         }))
     }
+}
+
+// Trailing `/` or `/.` on a path string requires the resolved entry to be a
+// directory, following a final symlink just as POSIX stat does.
+fn requires_directory(text: &str) -> bool {
+    text.ends_with('/') || text.ends_with("/.")
 }
 
 // The 32 nix-base32 characters and dash that begin a store path name.

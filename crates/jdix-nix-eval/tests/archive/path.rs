@@ -448,3 +448,88 @@ fn closure_hashes_lexical_patch_names_without_authorizing_new_reads() {
         }
     }
 }
+
+#[test]
+fn filter_callbacks_can_query_archive_paths_and_keep_confinement() {
+    use jdix_store::source::{SourceTrace, nar_hash};
+
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    entry(&mut nar, "child", b"directory");
+    file(&mut nar, "keep", b"ok");
+    tokens(&mut nar, &[b")", b")"]);
+    link(&mut nar, "dangling", b"absent");
+    link(&mut nar, "dirlink", b"child");
+    entry(&mut nar, "empty", b"directory");
+    tokens(&mut nar, &[b")", b")"]);
+    link(&mut nar, "filelink", b"regular");
+    file(&mut nar, "regular", b"data");
+    tokens(&mut nar, &[b")"]);
+    let hash = nar_hash(&nar);
+    let source = LargeSource::verify(&nar, &hash).unwrap();
+
+    // PostgREST / gitignore.nix pattern: filterSource calls readDir on directories.
+    let read_dir_filter = r#"
+      let
+        filtered = builtins.filterSource (path: type:
+          type != "directory" || (builtins.readDir path) ? keep
+        ) ./.;
+      in builtins.attrNames (builtins.readDir filtered)
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(read_dir_filter, &source),
+        Ok(Value::List(vec![
+            Value::String("child".into()),
+            Value::String("dangling".into()),
+            Value::String("dirlink".into()),
+            Value::String("filelink".into()),
+            Value::String("regular".into()),
+        ])),
+    );
+
+    // NixOS/nix pattern: exclude directory symlinks via pathExists "${path}/."
+    // while keeping regular files, directories, file symlinks, and dangling symlinks.
+    let dir_symlink_filter = r#"
+      let
+        filtered = builtins.path {
+          name = "filtered";
+          path = ./.;
+          filter = path: type:
+            type != "symlink" || !builtins.pathExists "${path}/.";
+        };
+      in builtins.attrNames (builtins.readDir filtered)
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(dir_symlink_filter, &source),
+        Ok(Value::List(vec![
+            Value::String("child".into()),
+            Value::String("dangling".into()),
+            Value::String("empty".into()),
+            Value::String("filelink".into()),
+            Value::String("regular".into()),
+        ])),
+    );
+
+    // Confinement inside filter callbacks: escapes and host/unissued store paths fail closed.
+    for expr in [
+        r#"builtins.filterSource (path: _: builtins.seq (builtins.readDir (path + "/../../outside")) true) ./."#,
+        r#"builtins.filterSource (path: _: builtins.seq (builtins.pathExists (path + "/../../outside")) true) ./."#,
+        r#"builtins.filterSource (_: _: builtins.seq (builtins.readDir "/etc") true) ./."#,
+        r#"builtins.filterSource (_: _: builtins.seq (builtins.pathExists "/nix/store/00000000000000000000000000000000-x") true) ./."#,
+    ] {
+        assert!(Nix2_36.evaluate_archive(expr, &source).is_err(), "{expr}");
+    }
+
+    // baseNameOf path inside a filter still avoids recording traced tree identity.
+    let trace = SourceTrace::new();
+    let traced = LargeSource::verify(&nar, &hash).unwrap().traced(&trace);
+    assert!(
+        Nix2_36
+            .evaluate_archive(
+                r#"builtins.path { name = "filtered"; path = ./.; filter = p: _: builtins.baseNameOf p != "empty"; }"#,
+                &traced,
+            )
+            .is_ok()
+    );
+    assert!(!trace.reads().identity);
+}

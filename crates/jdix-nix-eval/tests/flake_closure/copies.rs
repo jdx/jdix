@@ -147,11 +147,15 @@ fn typed_ancestors_join_lexically_as_in_nix_2_36() {
 #[test]
 fn fileset_can_reconstruct_its_own_archive_from_typed_ancestors() {
     // lib.path.splitRoot walks to /, then lib.path.append reconstructs
-    // the common base before lib.fileset enumerates its files.
+    // the common base (or a confined descendant under that same root)
+    // before lib.fileset enumerates its files.
     let rebuilt = r#"let
         root = dirOf (dirOf (dirOf (dirOf ./dev)));
         base = root + ("/." + toString ./.);
+        dev = dirOf (dirOf (dirOf ./.)) + (toString ./. + "/dev");
     in if (builtins.readDir base).dev == "directory"
+          && (builtins.readDir dev)."name.nix" == "regular"
+          && import (dev + "/name.nix") == import (base + "/dev/name.nix")
        then import (base + "/dev/name.nix")
        else throw "missing directory""#;
     let flake = FLAKE.replace("nested.name", &format!("({rebuilt})"));
@@ -164,7 +168,9 @@ fn ancestor_reconstruction_cannot_switch_archives_or_read_from_literal_root() {
     for invalid in [
         r#"(/. + ("/." + toString ./.))"#,
         r#"(dirOf (dirOf (dirOf ./.)) + ("/." + nested.lexical))"#,
-        r#"(dirOf (dirOf (dirOf ./.)) + (toString ./. + "/dev"))"#,
+        r#"(dirOf (dirOf (dirOf ./.)) + (toString ./. + "-other/dev"))"#,
+        r#"(dirOf (dirOf (dirOf ./.)) + (toString ./. + "/dev/../../etc"))"#,
+        r#"(dirOf (dirOf (dirOf ./.)) + (nested.lexical + "/dev"))"#,
     ] {
         let flake = FLAKE.replace(
             "nested.name",
