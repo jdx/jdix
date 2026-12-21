@@ -131,6 +131,18 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         report.ghc_iface_files_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }
+    if is_ghc_hie(bytes) && !is_relocatable_text(bytes) {
+        let Some(first) = paths::next_reference(bytes, 0) else {
+            return Ok(Rewritten::UNCHANGED);
+        };
+        let header_len = check_ghc_hie(bytes)?;
+        if first.start < header_len {
+            return Err(invalid("store reference in GHC HIE header"));
+        }
+        let changed = paths.rewrite(&mut bytes[header_len..])?;
+        report.ghc_iface_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
     if bytes.starts_with(GHC_PKG_DB_MAGIC) {
         let Some(first) = paths::next_reference(bytes, 0) else {
             return Ok(Rewritten::UNCHANGED);
@@ -401,6 +413,12 @@ pub(crate) fn count_renamed(
         report.typelib_files_changed += 1;
     } else if is_ghc_iface(head) {
         report.ghc_iface_files_changed += 1;
+    } else if is_ghc_hie(head) {
+        if text() {
+            report.text_files_changed += 1;
+        } else {
+            report.ghc_iface_files_changed += 1;
+        }
     } else if head.starts_with(GHC_PKG_DB_MAGIC) {
         report.ghc_pkg_db_files_changed += 1;
     } else if jimage::is_jimage(head) {
@@ -576,6 +594,58 @@ fn check_ghc_iface(bytes: &[u8]) -> io::Result<usize> {
         return Err(invalid("invalid GHC interface way descriptor"));
     }
     Ok(way_end)
+}
+
+// GHC extended interface files (`.hie`, written by `GHC.Iface.Ext.Binary`)
+// start with the 3-byte ASCII magic `HIE`, an ASCII decimal `hieVersion` line
+// ending in `\n`, an ASCII `ghcVersion` line ending in `\n`, and an
+// uncompressed `BinMem` payload (starting with table pointers) with no
+// whole-file checksum. Equal-width in-place store-path rewriting after the
+// header keeps every offset and length prefix valid.
+const GHC_HIE_MAGIC: &[u8] = b"HIE";
+
+fn is_ghc_hie(bytes: &[u8]) -> bool {
+    bytes.starts_with(GHC_HIE_MAGIC) && bytes.get(3).is_some_and(u8::is_ascii_digit)
+}
+
+/// Validate a GHC `.hie` header and return the byte offset where the binary
+/// payload begins (immediately after `<ghcVersion>\n`).
+fn check_ghc_hie(bytes: &[u8]) -> io::Result<usize> {
+    if !bytes.starts_with(GHC_HIE_MAGIC) {
+        return Err(invalid("invalid GHC HIE magic"));
+    }
+    let rel_nl1 = memchr::memchr(b'\n', &bytes[3..])
+        .ok_or_else(|| invalid("truncated GHC HIE version header"))?;
+    let nl1 = 3 + rel_nl1;
+    let hie_version = &bytes[3..nl1];
+    if hie_version.is_empty()
+        || hie_version.len() > 16
+        || !hie_version.iter().all(u8::is_ascii_digit)
+    {
+        return Err(invalid("invalid GHC HIE version"));
+    }
+
+    let line2_start = nl1 + 1;
+    let rel_nl2 = memchr::memchr(b'\n', &bytes[line2_start..])
+        .ok_or_else(|| invalid("truncated GHC HIE compiler version header"))?;
+    let nl2 = line2_start + rel_nl2;
+    let ghc_version = &bytes[line2_start..nl2];
+    if ghc_version.is_empty()
+        || ghc_version.len() > 64
+        || !ghc_version[0].is_ascii_digit()
+        || !ghc_version.contains(&b'.')
+        || !ghc_version
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(invalid("invalid GHC HIE compiler version"));
+    }
+
+    let header_len = nl2 + 1;
+    if bytes.len() - header_len < 8 {
+        return Err(invalid("truncated GHC HIE payload"));
+    }
+    Ok(header_len)
 }
 
 // GHC binary package databases (`package.conf.d/package.cache`, produced by
