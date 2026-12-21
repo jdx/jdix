@@ -1014,3 +1014,33 @@ fn opening_the_cache_reclaims_what_interrupted_writers_left() {
     // A writer may still be working on a recent one.
     assert!(fresh.exists());
 }
+
+#[test]
+fn round_trips_and_verifies_builtins_to_file_generated_texts() {
+    let project = Project::new();
+    project.write(
+        "flake.nix",
+        r##"{
+  outputs = { self }: let
+    inner = builtins.toFile "inner.tsv" "ref=${./data.txt}\n";
+    outer = builtins.toFile "builder.sh" "#!/bin/sh\ncat ${inner} > $out\n";
+  in {
+    packages.x86_64-linux.default = builtins.derivation {
+      name = "tofile-probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ outer ];
+    };
+  };
+}
+"##,
+    );
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    assert_eq!(resolved.closure.generated_texts.len(), 2);
+    let hit = project.hit(DEFAULT);
+    assert_eq!(hit, resolved);
+    assert_eq!(
+        hit.closure.generated_texts,
+        resolved.closure.generated_texts
+    );
+}

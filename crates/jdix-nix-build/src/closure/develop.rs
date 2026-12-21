@@ -217,6 +217,7 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
     let root = closure.drv_path.as_str();
     let graph = Derivations::new(closure)?;
     super::validate_source_derivations(closure, &graph.edges)?;
+    super::validate_generated_texts(closure)?;
     let edges = &graph.edges[root];
     if let Some(input) = &edges.dynamic {
         return Err(Unsupported(format!(
@@ -228,18 +229,15 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
         if !closure.sources.contains(path)
             || closure.derivations.contains_key(path)
             || closure.source_derivations.contains_key(path)
+            || closure.generated_texts.contains_key(path)
         {
             return Err(Invalid(format!("undeclared local source {path}")));
         }
     }
-    let super::SourceDerivations {
-        drvs: needed_drvs,
+    let super::SourceTexts {
+        items: needed_texts,
         extra_sources,
-    } = super::collect_source_derivations(
-        closure,
-        &graph.edges,
-        edges.srcs.iter().map(String::as_str),
-    )?;
+    } = super::collect_source_texts(closure, &graph.edges, edges.srcs.iter().map(String::as_str))?;
     super::validate_imported_outputs(&closure.imported_outputs)?;
 
     let mut cache = Cache {
@@ -268,7 +266,7 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
         if !closure.sources.contains(&path) {
             return Err(Invalid(format!("undeclared shell source {path}")));
         }
-        if closure.derivations.contains_key(&path) {
+        if closure.derivations.contains_key(&path) || closure.generated_texts.contains_key(&path) {
             continue;
         }
         if sources.contains_key(&path) {
@@ -304,6 +302,6 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
         error
     })?;
     let mut local_sources = cache.install_sources(local, sources)?;
-    cache.install_source_derivations(&needed_drvs, closure, &graph.edges, &mut local_sources)?;
+    cache.install_source_texts(&needed_texts, closure, &graph.edges, &mut local_sources)?;
     Ok(cache)
 }

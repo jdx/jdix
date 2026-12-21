@@ -94,6 +94,7 @@ impl LocalFlake {
                 !sources.contains_key(*path)
                     && !closure.derivations.contains_key(*path)
                     && !closure.source_derivations.contains_key(*path)
+                    && !closure.generated_texts.contains_key(*path)
             })
             .collect();
         if missing.is_empty() {

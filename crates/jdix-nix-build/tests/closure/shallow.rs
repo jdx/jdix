@@ -177,6 +177,7 @@ fn renamed_whole_trees_share_a_staging_budget() {
         derivations: BTreeMap::new(),
         sources: (0..limit_mib - 1).map(path).collect(),
         generated_sources: BTreeMap::new(),
+        generated_texts: BTreeMap::new(),
         generated_text_references: BTreeMap::new(),
         source_derivations: BTreeMap::new(),
         imported_outputs: Default::default(),

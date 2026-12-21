@@ -322,10 +322,27 @@ mod operations {
             let path: Rc<str> = jdix_store::identity::text(&name, text.as_bytes(), &references)
                 .map_err(|_| Error::Type("text object name or reference"))?
                 .into();
-            if !references.is_empty() && self.identities.records.is_some() {
-                self.identities
-                    .text_references
-                    .insert(path.clone(), references.into_iter().map(Rc::from).collect());
+            if self.identities.records.is_some() {
+                if !references.is_empty() {
+                    self.identities.text_references.insert(
+                        path.clone(),
+                        references.iter().map(|&r| Rc::from(r)).collect(),
+                    );
+                }
+                if !path.ends_with(".drv")
+                    && text.len() <= jdix_store::MAX_TEXT
+                    && !self.identities.generated_texts.contains_key(path.as_ref())
+                {
+                    let refs_bytes: usize = references.iter().map(|r| r.len() + 32).sum();
+                    self.charge(text.len().saturating_add(refs_bytes))?;
+                    self.identities.generated_texts.insert(
+                        path.to_string(),
+                        crate::verified::GeneratedText {
+                            contents: text.as_bytes().to_vec(),
+                            references: references.into_iter().map(str::to_owned).collect(),
+                        },
+                    );
+                }
             }
             let mut context = Context::new();
             context.dependencies(path.clone()).path = true;

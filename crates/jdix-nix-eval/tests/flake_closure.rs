@@ -12,7 +12,7 @@ use jdix_nix_eval::verified::{
 use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "flake_closure/copies.rs"]
 mod copies;
@@ -1961,4 +1961,111 @@ fn discarded_output_dependency_keeps_verified_aterms_for_the_recipe_closure_only
             *drv_path
         );
     }
+}
+
+#[test]
+fn retains_only_reachable_builtins_to_file_generated_texts_and_transitive_references() {
+    let flake = r##"{
+      outputs = { self }: let
+        unused = builtins.toFile "unused.txt" "never referenced\n";
+        plain = builtins.toFile "builder.sh" "#!/bin/sh\necho ok > $out\n";
+        inner = builtins.toFile "inner.tsv" "data=${./extra.txt}\n";
+        fixture = derivation {
+          name = "fixture";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+        };
+        outer = builtins.toFile "outer.txt" "inner=${inner}\nfixture=${builtins.unsafeDiscardOutputDependency fixture.drvPath}\n";
+      in {
+        packages.x86_64-linux.plain = derivation {
+          name = "plain-consumer";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          args = [ plain ];
+        };
+        packages.x86_64-linux.chained = derivation {
+          name = "chained-consumer";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          args = [ outer ];
+        };
+        packages.x86_64-linux.unused_holder = derivation {
+          name = "unused-holder";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          args = [ unused ];
+        };
+      };
+    }"##;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("flake.lock", &lock),
+        ("extra.txt", "extra-bytes\n"),
+    ]);
+    let root_source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+
+    // Plain builtins.toFile (builder.sh / .tsv pattern)
+    let plain = flake_closure(&lock, &root_source, &BTreeMap::new(), SYSTEM, "plain").unwrap();
+    let plain_path = plain.derivations[&plain.drv_path].json["args"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(plain.generated_texts.len(), 1);
+    assert!(!plain.generated_sources.contains_key(&plain_path));
+    assert_eq!(
+        plain.generated_texts[&plain_path],
+        jdix_nix_eval::verified::GeneratedText {
+            contents: b"#!/bin/sh\necho ok > $out\n".to_vec(),
+            references: BTreeSet::new(),
+        }
+    );
+
+    // Chained builtins.toFile -> builtins.toFile -> copied source + .drv
+    let chained = flake_closure(&lock, &root_source, &BTreeMap::new(), SYSTEM, "chained").unwrap();
+    let outer_path = chained.derivations[&chained.drv_path].json["args"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let extra_path = chained
+        .generated_sources
+        .keys()
+        .find(|p| p.ends_with("-extra.txt"))
+        .expect("transitive copied source referenced by inner toFile must be exported")
+        .clone();
+    let inner_path = chained
+        .generated_texts
+        .keys()
+        .find(|p| p.ends_with("-inner.tsv"))
+        .expect("chained inner toFile must be retained")
+        .clone();
+    let fixture_drv = chained
+        .source_derivations
+        .keys()
+        .find(|p| p.ends_with("-fixture.drv"))
+        .expect("referenced .drv must be retained in source_derivations")
+        .clone();
+
+    assert_eq!(chained.generated_texts.len(), 2);
+    assert!(chained.sources.contains(&outer_path));
+    assert!(chained.sources.contains(&inner_path));
+    assert!(chained.sources.contains(&extra_path));
+    assert!(!chained.generated_sources.contains_key(&outer_path));
+    assert!(!chained.generated_sources.contains_key(&inner_path));
+    assert_eq!(
+        chained.generated_texts[&inner_path].references,
+        BTreeSet::from([extra_path.clone()])
+    );
+    assert_eq!(
+        chained.generated_texts[&outer_path].references,
+        BTreeSet::from([inner_path.clone(), fixture_drv.clone()])
+    );
+    assert_eq!(
+        chained.generated_texts[&inner_path].contents,
+        format!("data={extra_path}\n").into_bytes()
+    );
+    assert_eq!(
+        chained.generated_texts[&outer_path].contents,
+        format!("inner={inner_path}\nfixture={fixture_drv}\n").into_bytes()
+    );
 }

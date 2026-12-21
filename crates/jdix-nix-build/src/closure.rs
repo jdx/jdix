@@ -58,6 +58,8 @@ const STORE: &str = "/nix/store/";
 const MAX_NARINFO: u64 = 64 * 1024 + 1;
 const MAX_SOURCE_DRVS: usize = 4096;
 const MAX_SOURCE_DRV_BYTES: usize = 64 << 20;
+const MAX_GENERATED_TEXTS: usize = MAX_SOURCE_DRVS;
+const MAX_GENERATED_TEXT_BYTES: usize = MAX_SOURCE_DRV_BYTES;
 
 /// Decides, for every derivation output a flake package needs, whether to
 /// install it from a binary cache, fetch it or build it locally, as Nix's
@@ -333,6 +335,7 @@ impl ClosurePlan {
             if !closure.sources.contains(path)
                 || closure.derivations.contains_key(path)
                 || closure.source_derivations.contains_key(path)
+                || closure.generated_texts.contains_key(path)
             {
                 return Err(Invalid(format!("undeclared local source {path}")));
             }
@@ -364,6 +367,7 @@ impl ClosurePlan {
         let root = closure.drv_path.as_str();
         let derivations = Derivations::new(closure)?;
         validate_source_derivations(closure, &derivations.edges)?;
+        validate_generated_texts(closure)?;
         for path in fixed_nars.0.keys() {
             if !derivations.order.iter().any(|drv| {
                 derivations.is_fixed(drv)
@@ -755,10 +759,10 @@ impl ClosurePlan {
                 _ => None,
             })
             .collect();
-        let SourceDerivations {
-            drvs: needed_drvs,
+        let SourceTexts {
+            items: needed_texts,
             extra_sources,
-        } = collect_source_derivations(
+        } = collect_source_texts(
             closure,
             &derivations.edges,
             local
@@ -782,7 +786,9 @@ impl ClosurePlan {
                 .chain(fixed_cargo_srcs.iter().map(|src| format!("{STORE}{src}")))
                 .chain(extra_sources.iter().map(|(_, path)| path.clone()))
                 .filter(|path| {
-                    !supplied.contains_key(path.as_str()) && !closure.derivations.contains_key(path)
+                    !supplied.contains_key(path.as_str())
+                        && !closure.derivations.contains_key(path)
+                        && !closure.generated_texts.contains_key(path)
                 })
                 .collect();
             if !paths.is_empty() {
@@ -804,7 +810,9 @@ impl ClosurePlan {
                 }
                 for src in &edges.srcs {
                     let path = format!("{STORE}{src}");
-                    if !closure.derivations.contains_key(&path) {
+                    if !closure.derivations.contains_key(&path)
+                        && !closure.generated_texts.contains_key(&path)
+                    {
                         cache.source(
                             &path,
                             root,
@@ -843,8 +851,8 @@ impl ClosurePlan {
                 &sources,
             )?;
             cache.install_fixed_nars(supplied, &mut local_sources)?;
-            cache.install_source_derivations(
-                &needed_drvs,
+            cache.install_source_texts(
+                &needed_texts,
                 closure,
                 &derivations.edges,
                 &mut local_sources,
@@ -879,6 +887,7 @@ impl ClosurePlan {
                         Input::Source(src) => {
                             let path = format!("{STORE}{src}");
                             if !closure.derivations.contains_key(&path)
+                                && !closure.generated_texts.contains_key(&path)
                                 && !supplied.contains_key(path.as_str())
                             {
                                 cache.source(
@@ -910,7 +919,9 @@ impl ClosurePlan {
             let edges = &derivations.edges[drv];
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
-                if !closure.derivations.contains_key(&path) && !supplied.contains_key(path.as_str())
+                if !closure.derivations.contains_key(&path)
+                    && !closure.generated_texts.contains_key(&path)
+                    && !supplied.contains_key(path.as_str())
                 {
                     cache.source(
                         &path,
@@ -958,8 +969,8 @@ impl ClosurePlan {
         let mut local_sources =
             cache.finish_inputs(shell.as_deref(), cached_sources, required_sources, sources)?;
         cache.install_fixed_nars(supplied, &mut local_sources)?;
-        cache.install_source_derivations(
-            &needed_drvs,
+        cache.install_source_texts(
+            &needed_texts,
             closure,
             &derivations.edges,
             &mut local_sources,
@@ -1450,8 +1461,14 @@ fn parse_edges(path: &str, json: &Value) -> Result<Edges, BuildError> {
     Ok(edges)
 }
 
-struct SourceDerivations<'a> {
-    drvs: Vec<&'a str>,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceText<'a> {
+    Drv(&'a str),
+    Generated(&'a str),
+}
+
+struct SourceTexts<'a> {
+    items: Vec<SourceText<'a>>,
     extra_sources: Vec<(&'a str, String)>,
 }
 
@@ -1499,6 +1516,82 @@ fn validate_source_derivations(
     Ok(())
 }
 
+fn validate_generated_texts(closure: &FlakeClosure) -> Result<(), BuildError> {
+    if closure.generated_texts.len() > MAX_GENERATED_TEXTS {
+        return Err(Unsupported("generated text closure exceeds limit".into()));
+    }
+    let mut total = 0usize;
+    for (path, text) in &closure.generated_texts {
+        let name = store_name(path)?;
+        if name.ends_with(".drv")
+            || !closure.sources.contains(path)
+            || closure.derivations.contains_key(path)
+            || closure.source_derivations.contains_key(path)
+            || closure.generated_sources.contains_key(path)
+        {
+            return Err(Invalid(format!(
+                "undeclared or conflicting generated text {path}"
+            )));
+        }
+        if text.contents.len() > jdix_store::MAX_TEXT {
+            return Err(Invalid(format!("generated text is too large: {path}")));
+        }
+        total = total
+            .checked_add(text.contents.len())
+            .filter(|&sum| sum <= MAX_GENERATED_TEXT_BYTES)
+            .ok_or_else(|| Unsupported("generated texts exceed byte limit".into()))?;
+        for reference in &text.references {
+            let ref_name = store_name(reference)?;
+            if reference == path {
+                return Err(Invalid(format!(
+                    "generated text {path} cannot reference itself"
+                )));
+            }
+            if ref_name.ends_with(".drv") {
+                if !closure.source_derivations.contains_key(reference) {
+                    return Err(Invalid(format!(
+                        "closure lacks ATerm for {reference}, referenced by generated text {path}"
+                    )));
+                }
+            } else if !closure.sources.contains(reference) {
+                return Err(Invalid(format!(
+                    "undeclared reference {reference} of generated text {path}"
+                )));
+            }
+        }
+    }
+    let mut state: BTreeMap<&str, bool> = BTreeMap::new();
+    for path in closure.generated_texts.keys() {
+        if state.contains_key(path.as_str()) {
+            continue;
+        }
+        let mut pending = vec![(path.as_str(), false)];
+        while let Some((node, finished)) = pending.pop() {
+            if finished {
+                state.insert(node, true);
+                continue;
+            }
+            match state.get(node) {
+                Some(true) => continue,
+                Some(false) => {
+                    return Err(Invalid(format!("cycle in generated texts at {node}")));
+                }
+                None => {}
+            }
+            state.insert(node, false);
+            pending.push((node, true));
+            for reference in &closure.generated_texts[node].references {
+                if let Some((next, _)) = closure.generated_texts.get_key_value(reference)
+                    && state.get(next.as_str()) != Some(&true)
+                {
+                    pending.push((next.as_str(), false));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_imported_outputs(used: &BTreeMap<String, String>) -> Result<(), BuildError> {
     for (path, nar_hash) in used {
         store_name(path)?;
@@ -1511,16 +1604,16 @@ pub(crate) fn validate_imported_outputs(used: &BTreeMap<String, String>) -> Resu
     Ok(())
 }
 
-/// Collect the transitive `.drv` text-object closure and non-derivation source
-/// edges reachable from `roots` (bare source names in `/nix/store`).
-/// Returns `.drv` paths in postorder (dependencies first) and `(owner_drv, source_path)`
-/// pairs for every non-`.drv` source referenced along the way.
-fn collect_source_derivations<'a>(
+/// Collect the transitive `.drv` and `builtins.toFile` text-object closure and
+/// non-text source edges reachable from `roots` (bare source names in `/nix/store`).
+/// Returns text objects in postorder (dependencies first) and `(owner, source_path)`
+/// pairs for every non-text, non-`.drv` source referenced along the way.
+fn collect_source_texts<'a>(
     closure: &'a FlakeClosure,
     edges: &'a BTreeMap<&'a str, Edges>,
     roots: impl IntoIterator<Item = &'a str>,
-) -> Result<SourceDerivations<'a>, BuildError> {
-    let mut pending: Vec<(&'a str, bool)> = Vec::new();
+) -> Result<SourceTexts<'a>, BuildError> {
+    let mut pending: Vec<(SourceText<'a>, bool)> = Vec::new();
     for src in roots {
         let full = format!("{STORE}{src}");
         if let Some((drv, _)) = closure.derivations.get_key_value(&full) {
@@ -1529,7 +1622,9 @@ fn collect_source_derivations<'a>(
                     "closure lacks ATerm for source derivation {drv}"
                 )));
             }
-            pending.push((drv.as_str(), false));
+            pending.push((SourceText::Drv(drv.as_str()), false));
+        } else if let Some((text_path, _)) = closure.generated_texts.get_key_value(&full) {
+            pending.push((SourceText::Generated(text_path.as_str()), false));
         } else if let Some(drvs) = closure.generated_text_references.get(&full) {
             for drv in drvs {
                 let Some((key, _)) = closure.source_derivations.get_key_value(drv) else {
@@ -1537,86 +1632,159 @@ fn collect_source_derivations<'a>(
                         "closure lacks ATerm for {drv}, referenced by {full}"
                     )));
                 };
-                pending.push((key.as_str(), false));
+                pending.push((SourceText::Drv(key.as_str()), false));
             }
         }
     }
-    let mut state: BTreeMap<&'a str, bool> = BTreeMap::new();
-    let mut drvs = Vec::new();
+    let mut state: BTreeMap<SourceText<'a>, bool> = BTreeMap::new();
+    let mut items = Vec::new();
     let mut extra_sources = Vec::new();
     let mut seen_sources = BTreeSet::new();
-    while let Some((drv, finished)) = pending.pop() {
+    while let Some((item, finished)) = pending.pop() {
         if finished {
-            state.insert(drv, true);
-            drvs.push(drv);
+            state.insert(item, true);
+            items.push(item);
             continue;
         }
-        match state.get(drv) {
+        match state.get(&item) {
             Some(true) => continue,
-            Some(false) => return Err(Invalid(format!("cycle in source derivations at {drv}"))),
+            Some(false) => {
+                let path = match item {
+                    SourceText::Drv(drv) => drv,
+                    SourceText::Generated(path) => path,
+                };
+                return Err(Invalid(format!("cycle in source text objects at {path}")));
+            }
             None => {}
         }
-        let node = edges
-            .get(drv)
-            .ok_or_else(|| Invalid(format!("closure lacks source derivation {drv}")))?;
-        if !closure.source_derivations.contains_key(drv) {
-            return Err(Invalid(format!(
-                "closure lacks ATerm for source derivation {drv}"
-            )));
-        }
-        state.insert(drv, false);
-        pending.push((drv, true));
-        for input in node.drvs.keys() {
-            let (key, _) = edges
-                .get_key_value(input.as_str())
-                .ok_or_else(|| Invalid(format!("closure lacks {input}, an input of {drv}")))?;
-            if !closure.source_derivations.contains_key(*key) {
-                return Err(Invalid(format!(
-                    "closure lacks ATerm for {key}, referenced by {drv}"
-                )));
-            }
-            if state.get(key) != Some(&true) {
-                pending.push((*key, false));
-            }
-        }
-        for src in &node.srcs {
-            let full = format!("{STORE}{src}");
-            if let Some((src_drv, _)) = closure.derivations.get_key_value(&full) {
-                if !closure.source_derivations.contains_key(src_drv) {
+        match item {
+            SourceText::Drv(drv) => {
+                let node = edges
+                    .get(drv)
+                    .ok_or_else(|| Invalid(format!("closure lacks source derivation {drv}")))?;
+                if !closure.source_derivations.contains_key(drv) {
                     return Err(Invalid(format!(
-                        "closure lacks ATerm for {src_drv}, referenced by {drv}"
+                        "closure lacks ATerm for source derivation {drv}"
                     )));
                 }
-                if state.get(src_drv.as_str()) != Some(&true) {
-                    pending.push((src_drv.as_str(), false));
+                state.insert(item, false);
+                pending.push((item, true));
+                for input in node.drvs.keys() {
+                    let (key, _) = edges.get_key_value(input.as_str()).ok_or_else(|| {
+                        Invalid(format!("closure lacks {input}, an input of {drv}"))
+                    })?;
+                    if !closure.source_derivations.contains_key(*key) {
+                        return Err(Invalid(format!(
+                            "closure lacks ATerm for {key}, referenced by {drv}"
+                        )));
+                    }
+                    let next = SourceText::Drv(key);
+                    if state.get(&next) != Some(&true) {
+                        pending.push((next, false));
+                    }
                 }
-            } else {
-                if !closure.sources.contains(&full) {
-                    return Err(Invalid(format!(
-                        "undeclared source {full} referenced by {drv}"
-                    )));
-                }
-                if let Some(drvs) = closure.generated_text_references.get(&full) {
-                    for drv in drvs {
-                        let Some((src_drv, _)) = closure.source_derivations.get_key_value(drv)
-                        else {
+                for src in &node.srcs {
+                    let full = format!("{STORE}{src}");
+                    if let Some((src_drv, _)) = closure.derivations.get_key_value(&full) {
+                        if !closure.source_derivations.contains_key(src_drv) {
                             return Err(Invalid(format!(
-                                "closure lacks ATerm for {drv}, referenced by {full}"
+                                "closure lacks ATerm for {src_drv}, referenced by {drv}"
                             )));
-                        };
-                        if state.get(src_drv.as_str()) != Some(&true) {
-                            pending.push((src_drv.as_str(), false));
+                        }
+                        let next = SourceText::Drv(src_drv.as_str());
+                        if state.get(&next) != Some(&true) {
+                            pending.push((next, false));
+                        }
+                    } else if let Some((text_path, _)) =
+                        closure.generated_texts.get_key_value(&full)
+                    {
+                        let next = SourceText::Generated(text_path.as_str());
+                        if state.get(&next) != Some(&true) {
+                            pending.push((next, false));
+                        }
+                    } else {
+                        if !closure.sources.contains(&full) {
+                            return Err(Invalid(format!(
+                                "undeclared source {full} referenced by {drv}"
+                            )));
+                        }
+                        if let Some(drvs) = closure.generated_text_references.get(&full) {
+                            for src_drv in drvs {
+                                let Some((key, _)) =
+                                    closure.source_derivations.get_key_value(src_drv)
+                                else {
+                                    return Err(Invalid(format!(
+                                        "closure lacks ATerm for {src_drv}, referenced by {full}"
+                                    )));
+                                };
+                                let next = SourceText::Drv(key.as_str());
+                                if state.get(&next) != Some(&true) {
+                                    pending.push((next, false));
+                                }
+                            }
+                        }
+                        if seen_sources.insert(full.clone()) {
+                            extra_sources.push((drv, full));
                         }
                     }
                 }
-                if seen_sources.insert(full.clone()) {
-                    extra_sources.push((drv, full));
+            }
+            SourceText::Generated(path) => {
+                let text = closure
+                    .generated_texts
+                    .get(path)
+                    .ok_or_else(|| Invalid(format!("closure lacks generated text {path}")))?;
+                state.insert(item, false);
+                pending.push((item, true));
+                for reference in &text.references {
+                    if let Some((src_drv, _)) = closure.derivations.get_key_value(reference) {
+                        if !closure.source_derivations.contains_key(src_drv) {
+                            return Err(Invalid(format!(
+                                "closure lacks ATerm for {src_drv}, referenced by {path}"
+                            )));
+                        }
+                        let next = SourceText::Drv(src_drv.as_str());
+                        if state.get(&next) != Some(&true) {
+                            pending.push((next, false));
+                        }
+                    } else if let Some((next_text, _)) =
+                        closure.generated_texts.get_key_value(reference)
+                    {
+                        let next = SourceText::Generated(next_text.as_str());
+                        if state.get(&next) != Some(&true) {
+                            pending.push((next, false));
+                        }
+                    } else {
+                        if !closure.sources.contains(reference) {
+                            return Err(Invalid(format!(
+                                "undeclared source {reference} referenced by {path}"
+                            )));
+                        }
+                        if let Some(drvs) = closure.generated_text_references.get(reference) {
+                            for src_drv in drvs {
+                                let Some((key, _)) =
+                                    closure.source_derivations.get_key_value(src_drv)
+                                else {
+                                    return Err(Invalid(format!(
+                                        "closure lacks ATerm for {src_drv}, referenced by {reference}"
+                                    )));
+                                };
+                                let next = SourceText::Drv(key.as_str());
+                                if state.get(&next) != Some(&true) {
+                                    pending.push((next, false));
+                                }
+                            }
+                        }
+                        if seen_sources.insert(reference.clone()) {
+                            extra_sources.push((path, reference.clone()));
+                        }
+                    }
                 }
             }
         }
     }
-    Ok(SourceDerivations {
-        drvs,
+    Ok(SourceTexts {
+        items,
         extra_sources,
     })
 }
@@ -1726,48 +1894,92 @@ impl<T: CacheTransport> Cache<'_, T> {
         Ok(())
     }
 
-    fn install_source_derivations(
+    fn install_source_texts(
         &mut self,
-        drvs: &[&str],
+        items: &[SourceText<'_>],
         closure: &FlakeClosure,
         edges: &BTreeMap<&str, Edges>,
         local_sources: &mut BTreeSet<String>,
     ) -> Result<(), BuildError> {
-        for &drv in drvs {
-            let aterm = closure
-                .source_derivations
-                .get(drv)
-                .ok_or_else(|| Invalid(format!("closure lacks ATerm for {drv}")))?;
-            let node = &edges[drv];
-            let references: BTreeSet<String> = node
-                .drvs
-                .keys()
-                .cloned()
-                .chain(node.srcs.iter().map(|src| format!("{STORE}{src}")))
-                .collect();
-            for reference in &references {
-                if !self.objects.contains_key(reference) {
-                    return Err(Invalid(format!(
-                        "missing store reference {reference} of source derivation {drv}"
-                    )));
+        for &item in items {
+            match item {
+                SourceText::Drv(drv) => {
+                    let aterm = closure
+                        .source_derivations
+                        .get(drv)
+                        .ok_or_else(|| Invalid(format!("closure lacks ATerm for {drv}")))?;
+                    let node = &edges[drv];
+                    let references: BTreeSet<String> = node
+                        .drvs
+                        .keys()
+                        .cloned()
+                        .chain(node.srcs.iter().map(|src| format!("{STORE}{src}")))
+                        .collect();
+                    for reference in &references {
+                        if !self.objects.contains_key(reference) {
+                            return Err(Invalid(format!(
+                                "missing store reference {reference} of source derivation {drv}"
+                            )));
+                        }
+                    }
+                    let refs: Vec<&str> = references.iter().map(String::as_str).collect();
+                    let installed =
+                        jdix_store::install_text(self.store, drv, aterm.as_bytes(), &refs)
+                            .map_err(|e| Invalid(format!("source derivation {drv}: {e}")))?;
+                    let object = LocalObject {
+                        store_path: drv.to_owned(),
+                        nar_hash: installed.nar_hash,
+                        path: installed.path,
+                        references,
+                    };
+                    if let Some(existing) = self.objects.get(drv) {
+                        if existing != &object {
+                            return Err(Invalid(format!("conflicting source derivation {drv}")));
+                        }
+                    } else {
+                        local_sources.insert(drv.to_owned());
+                        self.objects.insert(drv.to_owned(), object);
+                    }
                 }
-            }
-            let refs: Vec<&str> = references.iter().map(String::as_str).collect();
-            let installed = jdix_store::install_text(self.store, drv, aterm.as_bytes(), &refs)
-                .map_err(|e| Invalid(format!("source derivation {drv}: {e}")))?;
-            let object = LocalObject {
-                store_path: drv.to_owned(),
-                nar_hash: installed.nar_hash,
-                path: installed.path,
-                references,
-            };
-            if let Some(existing) = self.objects.get(drv) {
-                if existing != &object {
-                    return Err(Invalid(format!("conflicting source derivation {drv}")));
+                SourceText::Generated(path) => {
+                    let text = closure
+                        .generated_texts
+                        .get(path)
+                        .ok_or_else(|| Invalid(format!("closure lacks generated text {path}")))?;
+                    for reference in &text.references {
+                        if !self.objects.contains_key(reference) {
+                            return Err(Invalid(format!(
+                                "missing store reference {reference} of generated text {path}"
+                            )));
+                        }
+                    }
+                    let refs: Vec<&str> = text.references.iter().map(String::as_str).collect();
+                    let installed =
+                        jdix_store::install_text(self.store, path, &text.contents, &refs)
+                            .map_err(|e| Invalid(format!("generated text {path}: {e}")))?;
+                    if let Some(expected) = self.imported_outputs.get(path)
+                        && &installed.nar_hash != expected
+                    {
+                        return Err(Invalid(format!(
+                            "generated text {path} has NAR hash {}, expected {expected} from evaluation",
+                            installed.nar_hash
+                        )));
+                    }
+                    let object = LocalObject {
+                        store_path: path.to_owned(),
+                        nar_hash: installed.nar_hash,
+                        path: installed.path,
+                        references: text.references.clone(),
+                    };
+                    if let Some(existing) = self.objects.get(path) {
+                        if existing != &object {
+                            return Err(Invalid(format!("conflicting generated text {path}")));
+                        }
+                    } else {
+                        local_sources.insert(path.to_owned());
+                        self.objects.insert(path.to_owned(), object);
+                    }
                 }
-            } else {
-                local_sources.insert(drv.to_owned());
-                self.objects.insert(drv.to_owned(), object);
             }
         }
         Ok(())
