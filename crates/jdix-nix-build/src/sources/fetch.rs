@@ -439,7 +439,11 @@ impl FetchedSources {
         let mut loaded: Vec<Option<Cow<'_, [u8]>>> = (0..self.nars.len()).map(|_| None).collect();
         let mut sources = BTreeMap::new();
         for path in &closure.sources {
-            if closure.generated_sources.contains_key(path) {
+            if closure.generated_sources.contains_key(path)
+                || closure.derivations.contains_key(path)
+                || closure.source_derivations.contains_key(path)
+                || closure.generated_texts.contains_key(path)
+            {
                 continue;
             }
             let name = &crate::derivation::store::store_name(path)?[33..];

@@ -420,6 +420,7 @@ fn closure() -> FlakeClosure {
         derivations,
         sources: [BUILDER, BOOT].map(String::from).into(),
         generated_sources: BTreeMap::new(),
+        generated_texts: BTreeMap::new(),
         generated_text_references: BTreeMap::new(),
         source_derivations: BTreeMap::new(),
         imported_outputs: BTreeMap::new(),
@@ -1829,6 +1830,7 @@ fn to_file_referencing_discarded_drv_stages_drv_closure() {
     let mut copied_pkg = pkg.clone();
     copied_pkg.sources.remove(&ref_file);
     copied_pkg.sources.insert(generated_path.clone());
+    copied_pkg.generated_texts.remove(&ref_file);
     copied_pkg.generated_text_references.remove(&ref_file);
     let root_drv = copied_pkg.drv_path.clone();
     let srcs = copied_pkg.derivations.get_mut(&root_drv).unwrap().json["inputs"]["srcs"]
@@ -1932,6 +1934,263 @@ fn to_file_referencing_discarded_drv_stages_drv_closure() {
         fs::read_to_string(&dep_obj.path).unwrap(),
         pkg.source_derivations[&dep_drv]
     );
+}
+
+#[test]
+fn stages_builtins_to_file_plain_and_chained_with_copied_source_and_drv() {
+    use jdix_nix_build::LocalFlake;
+
+    let flake = r##"{
+      outputs = { self }: let
+        system = "x86_64-linux";
+        boot = derivation { name = "boot"; inherit system; builder = "/never-run"; };
+        sh = "${boot}/bin/sh";
+        stdenv = derivation { name = "stdenv"; inherit system; shell = sh; builder = sh; };
+        dep = derivation { name = "dep"; inherit system; builder = "/never-run"; };
+        plain = builtins.toFile "builder.sh" "#!/bin/sh\necho hi > $out\n";
+        inner = builtins.toFile "packages.tsv" "src=${./data.txt}\n";
+        outer = builtins.toFile "manifest.txt" "tsv=${inner}\ndrv=${builtins.unsafeDiscardOutputDependency dep.drvPath}\n";
+      in {
+        packages.x86_64-linux.plain = derivation {
+          name = "plain-pkg";
+          inherit system stdenv;
+          builder = sh;
+          args = [ plain ];
+        };
+        packages.x86_64-linux.chained = derivation {
+          name = "chained-pkg";
+          inherit system stdenv;
+          builder = sh;
+          args = [ outer ];
+        };
+        devShells.x86_64-linux.default = derivation {
+          name = "shell-with-tofile";
+          inherit system stdenv;
+          builder = sh;
+          args = [ outer ];
+        };
+      };
+    }"##;
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("flake.nix"), flake).unwrap();
+    fs::write(tmp.path().join("data.txt"), "payload\n").unwrap();
+    let root = LocalFlake::snapshot(tmp.path(), |_| true).unwrap();
+    let fetched = root
+        .fetch::<io::Empty>(|_| panic!("no flake inputs"))
+        .unwrap();
+
+    // 1. Plain builtins.toFile (builder.sh pattern)
+    let plain_pkg = root.closure(&fetched, "x86_64-linux", "plain").unwrap();
+    let plain_text_path = plain_pkg.derivations[&plain_pkg.drv_path].json["args"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let boot_out = plain_pkg.derivations[&plain_pkg.drv_path].json["builder"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("/bin/sh")
+        .unwrap()
+        .to_owned();
+    let stdenv_out = plain_pkg.derivations[&plain_pkg.drv_path].json["env"]["stdenv"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let make_cache = || {
+        let mut cache = FakeCache::new();
+        cache.add(
+            &boot_out,
+            Node::Dir(vec![(
+                "bin",
+                Node::Dir(vec![("sh", Node::File(b"sh".to_vec(), true))]),
+            )]),
+            &[],
+        );
+        cache.add(
+            &stdenv_out,
+            Node::Dir(vec![("setup", Node::File(b"".to_vec(), false))]),
+            &[&boot_out],
+        );
+        cache
+    };
+
+    let cache = make_cache();
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let plan = root
+        .plan(
+            &plain_pkg,
+            None,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    assert!(!cache.requested(&plain_text_path));
+    let staged = plan
+        .objects()
+        .find(|o| o.store_path == plain_text_path)
+        .expect("plain builtins.toFile must be staged");
+    assert_eq!(
+        fs::read(&staged.path).unwrap(),
+        b"#!/bin/sh\necho hi > $out\n"
+    );
+    assert!(staged.references.is_empty());
+
+    // 2. Chained builtins.toFile -> builtins.toFile -> copied source + .drv
+    let chained_pkg = root.closure(&fetched, "x86_64-linux", "chained").unwrap();
+    let outer_path = chained_pkg.derivations[&chained_pkg.drv_path].json["args"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inner_path = chained_pkg
+        .generated_texts
+        .keys()
+        .find(|p| p.ends_with("-packages.tsv"))
+        .unwrap()
+        .clone();
+    let data_path = chained_pkg
+        .generated_sources
+        .keys()
+        .find(|p| p.ends_with("-data.txt"))
+        .unwrap()
+        .clone();
+    let dep_drv = chained_pkg
+        .source_derivations
+        .keys()
+        .find(|p| p.ends_with("-dep.drv"))
+        .unwrap()
+        .clone();
+
+    let cache = make_cache();
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let plan = root
+        .plan(
+            &chained_pkg,
+            None,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    assert!(!cache.requested(&outer_path));
+    assert!(!cache.requested(&inner_path));
+    assert!(!cache.requested(&data_path));
+    assert!(!cache.requested(&dep_drv));
+
+    let outer_obj = plan
+        .objects()
+        .find(|o| o.store_path == outer_path)
+        .expect("outer toFile must be staged");
+    let inner_obj = plan
+        .objects()
+        .find(|o| o.store_path == inner_path)
+        .expect("inner toFile must be staged");
+    let data_obj = plan
+        .objects()
+        .find(|o| o.store_path == data_path)
+        .expect("copied source referenced by inner toFile must be staged");
+    let dep_obj = plan
+        .objects()
+        .find(|o| o.store_path == dep_drv)
+        .expect("drv referenced by outer toFile must be staged");
+    assert_eq!(fs::read(&data_obj.path).unwrap(), b"payload\n");
+    assert_eq!(
+        fs::read(&inner_obj.path).unwrap(),
+        chained_pkg.generated_texts[&inner_path].contents
+    );
+    assert_eq!(
+        fs::read(&outer_obj.path).unwrap(),
+        chained_pkg.generated_texts[&outer_path].contents
+    );
+    assert_eq!(
+        fs::read_to_string(&dep_obj.path).unwrap(),
+        chained_pkg.source_derivations[&dep_drv]
+    );
+    assert_eq!(inner_obj.references, BTreeSet::from([data_path.clone()]));
+    assert_eq!(
+        outer_obj.references,
+        BTreeSet::from([inner_path.clone(), dep_drv.clone()])
+    );
+
+    // 3. dev_shell_inputs also stages generated_texts and their transitive refs
+    let shell_closure = root
+        .installable_closure(
+            &fetched,
+            "x86_64-linux",
+            jdix_nix_build::Installable::DevShell(None),
+        )
+        .unwrap();
+    let cache = make_cache();
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let shell_sources = BTreeMap::from([(
+        data_path.clone(),
+        shell_closure.generated_sources[&data_path].as_slice(),
+    )]);
+    let shell_objs = jdix_nix_build::dev_shell_inputs(
+        &shell_closure,
+        &client,
+        &dirs.store,
+        &shell_sources,
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert!(shell_objs.iter().any(|o| o.store_path == outer_path));
+    assert!(shell_objs.iter().any(|o| o.store_path == inner_path));
+    assert!(shell_objs.iter().any(|o| o.store_path == dep_drv));
+    assert!(!cache.requested(&outer_path));
+    assert!(!cache.requested(&inner_path));
+
+    // 4. Tampered contents fail closed
+    let mut tampered = plain_pkg.clone();
+    tampered
+        .generated_texts
+        .get_mut(&plain_text_path)
+        .unwrap()
+        .contents = b"tampered\n".to_vec();
+    let cache = make_cache();
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let err = root
+        .plan(
+            &tampered,
+            None,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .err()
+        .expect("tampered generated_texts contents must fail");
+    assert!(matches!(err, BuildError::Invalid(_)), "unexpected: {err}");
+
+    // 5. Cycle among generated_texts fails closed
+    let mut cyclic = chained_pkg.clone();
+    cyclic
+        .generated_texts
+        .get_mut(&inner_path)
+        .unwrap()
+        .references
+        .insert(outer_path.clone());
+    let cache = make_cache();
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let err = root
+        .plan(
+            &cyclic,
+            None,
+            &client,
+            dirs.build_dirs(),
+            PlanOptions::new(),
+            |key| cache.fetch(key),
+        )
+        .err()
+        .expect("cycle in generated_texts must fail");
+    assert!(matches!(err, BuildError::Invalid(_)), "unexpected: {err}");
 }
 
 #[cfg(target_os = "linux")]

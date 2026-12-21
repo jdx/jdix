@@ -22,7 +22,7 @@ use crate::{
     BuildError, ClosureProfile, Installable, LocalFlake, ResolvedInstallable, TracedResolution,
 };
 use jdix_core::FileLock;
-use jdix_nix_eval::verified::{ClosureDerivation, FlakeClosure, LocalGitRevision};
+use jdix_nix_eval::verified::{ClosureDerivation, FlakeClosure, GeneratedText, LocalGitRevision};
 use jdix_store::source::{Entry, LargeSource, SourceReads};
 use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAGIC: &[u8; 16] = b"mise-pkg-activ\x00\x01";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 // A file changed less than this long before it was fingerprinted could
 // change again without a visible stat change, so it is always rehashed.
 const RACY: Duration = Duration::from_secs(2);
@@ -150,10 +150,17 @@ impl Activation {
             blobs.push(blob.to_vec());
             rest = next;
         }
+        let mut text_blobs = Vec::new();
+        for _ in &stored.generated_texts {
+            let (len, next) = take_len(rest).ok_or_else(damaged)?;
+            let (blob, next) = next.split_at_checked(len).ok_or_else(damaged)?;
+            text_blobs.push(blob.to_vec());
+            rest = next;
+        }
         if !rest.is_empty() || stored.drv_path != self.drv_path {
             return Err(damaged());
         }
-        stored.restore(blobs).ok_or_else(damaged)
+        stored.restore(blobs, text_blobs).ok_or_else(damaged)
     }
 }
 
@@ -1206,6 +1213,9 @@ struct StoredResult {
     sources: BTreeSet<String>,
     // Bodies follow the JSON document in this order.
     generated_sources: Vec<String>,
+    // Text bodies follow the generated_sources blobs in this order.
+    #[serde(default)]
+    generated_texts: Vec<(String, BTreeSet<String>)>,
     #[serde(default)]
     generated_text_references: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
@@ -1228,6 +1238,11 @@ impl From<&ResolvedInstallable> for StoredResult {
                 .collect(),
             sources: closure.sources.clone(),
             generated_sources: closure.generated_sources.keys().cloned().collect(),
+            generated_texts: closure
+                .generated_texts
+                .iter()
+                .map(|(path, text)| (path.clone(), text.references.clone()))
+                .collect(),
             generated_text_references: closure.generated_text_references.clone(),
             source_derivations: closure.source_derivations.clone(),
             program: resolved.program.clone(),
@@ -1249,8 +1264,14 @@ const NIX_CONFIG: [&str; 4] = [
 ];
 
 impl StoredResult {
-    fn restore(&self, blobs: Vec<Vec<u8>>) -> Option<ResolvedInstallable> {
-        if blobs.len() != self.generated_sources.len() {
+    fn restore(
+        &self,
+        blobs: Vec<Vec<u8>>,
+        text_blobs: Vec<Vec<u8>>,
+    ) -> Option<ResolvedInstallable> {
+        if blobs.len() != self.generated_sources.len()
+            || text_blobs.len() != self.generated_texts.len()
+        {
             return None;
         }
         let mut generated = BTreeMap::new();
@@ -1266,6 +1287,31 @@ impl StoredResult {
                 return None;
             }
             generated.insert(path.clone(), nar);
+        }
+        let mut generated_texts = BTreeMap::new();
+        for ((path, references), contents) in self.generated_texts.iter().zip(text_blobs) {
+            if contents.len() > jdix_store::MAX_TEXT {
+                return None;
+            }
+            let name = path
+                .strip_prefix("/nix/store/")?
+                .split_once('-')
+                .map(|(_, name)| name)?;
+            if name.ends_with(".drv") || references.contains(path) {
+                return None;
+            }
+            let ref_slices: Vec<&str> = references.iter().map(String::as_str).collect();
+            let expected = jdix_store::identity::text(name, &contents, &ref_slices).ok()?;
+            if expected != *path {
+                return None;
+            }
+            generated_texts.insert(
+                path.clone(),
+                GeneratedText {
+                    contents,
+                    references: references.clone(),
+                },
+            );
         }
         let ignored_nix_config = self
             .ignored_nix_config
@@ -1321,6 +1367,7 @@ impl StoredResult {
                 derivations,
                 sources: self.sources.clone(),
                 generated_sources: generated,
+                generated_texts,
                 generated_text_references: self.generated_text_references.clone(),
                 source_derivations: self.source_derivations.clone(),
                 imported_outputs: BTreeMap::new(),
@@ -1365,8 +1412,15 @@ fn encode_header(stored: &Header) -> Option<Vec<u8>> {
 fn encode_result(resolved: &ResolvedInstallable) -> Option<Vec<u8>> {
     let stored = StoredResult::from(resolved);
     let blobs = &resolved.closure.generated_sources;
+    let text_blobs = &resolved.closure.generated_texts;
     let json = serde_json::to_vec(&stored).ok()?;
-    let total = json.len() as u64 + blobs.values().map(|b| b.len() as u64 + 8).sum::<u64>() + 40;
+    let total = json.len() as u64
+        + blobs.values().map(|b| b.len() as u64 + 8).sum::<u64>()
+        + text_blobs
+            .values()
+            .map(|t| t.contents.len() as u64 + 8)
+            .sum::<u64>()
+        + 40;
     if total > MAX_ENTRY {
         return None;
     }
@@ -1376,6 +1430,10 @@ fn encode_result(resolved: &ResolvedInstallable) -> Option<Vec<u8>> {
     for body in blobs.values() {
         out.extend_from_slice(&(body.len() as u64).to_le_bytes());
         out.extend_from_slice(body);
+    }
+    for text in text_blobs.values() {
+        out.extend_from_slice(&(text.contents.len() as u64).to_le_bytes());
+        out.extend_from_slice(&text.contents);
     }
     let digest = Sha256::digest(&out);
     out.extend_from_slice(&digest);

@@ -53,6 +53,7 @@ pub(crate) struct Evaluated {
     pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
     pub sources: BTreeSet<String>,
     pub generated_sources: BTreeMap<String, Vec<u8>>,
+    pub generated_texts: BTreeMap<String, crate::verified::GeneratedText>,
     pub generated_text_references: BTreeMap<String, BTreeSet<String>>,
     pub source_derivations: BTreeMap<String, String>,
 }
@@ -529,6 +530,27 @@ impl<'a> Eval<'a> {
                 generated_text_references.insert(source.clone(), drvs);
             }
         }
+        let mut all_texts = std::mem::take(&mut self.identities.generated_texts);
+        let mut generated_texts = BTreeMap::new();
+        let mut pending_texts: Vec<String> = sources
+            .iter()
+            .filter(|path| all_texts.contains_key(*path))
+            .cloned()
+            .collect();
+        while let Some(path) = pending_texts.pop() {
+            let Some(text) = all_texts.remove(&path) else {
+                continue;
+            };
+            for reference in &text.references {
+                if !reference.ends_with(".drv") {
+                    sources.insert(reference.clone());
+                    if all_texts.contains_key(reference) {
+                        pending_texts.push(reference.clone());
+                    }
+                }
+            }
+            generated_texts.insert(path, text);
+        }
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
         generated_sources.retain(|path, _| sources.contains(path));
         // Names of one filtered copy share its archive bytes. Rebuild it
@@ -617,6 +639,7 @@ impl<'a> Eval<'a> {
             derivations,
             sources,
             generated_sources,
+            generated_texts,
             generated_text_references,
             source_derivations,
         })
