@@ -1,8 +1,10 @@
 //! Parse commits and serialize a Git tree as the NAR Nix's git fetcher
 //! hashes for it.
 
+use super::attributes::{self, AttributeStack};
 use super::invalid;
 use super::pack::{Kind, Objects, Oid};
+use std::borrow::Cow;
 use std::io;
 
 pub(super) struct Commit {
@@ -172,17 +174,22 @@ pub(super) fn nar(objects: &Objects, tree: &Oid, limits: Limits) -> io::Result<(
         tree,
         "",
         limits,
+        false,
         |err| err,
         |_| Ok(SubmoduleCheckout::Empty),
     )
 }
 
-/// Like [nar], resolving each `160000` gitlink via `resolve`.
+/// Like [nar], resolving each `160000` gitlink via `resolve`. When
+/// `apply_gitattributes` is true (as in `fetchgit`'s `git checkout`),
+/// `.gitattributes` `eol=crlf` line-ending conversion is applied to regular
+/// files, scoped independently per repository/submodule.
 pub(super) fn nar_with_submodules<E>(
     objects: &Objects,
     tree: &Oid,
     url: &str,
     limits: Limits,
+    apply_gitattributes: bool,
     map_io: impl FnMut(io::Error) -> E,
     resolve: impl FnMut(SubmoduleRequest<'_>) -> Result<SubmoduleCheckout, E>,
 ) -> Result<(Vec<u8>, usize), E> {
@@ -190,6 +197,7 @@ pub(super) fn nar_with_submodules<E>(
         out: Vec::new(),
         entries: 0,
         limits,
+        apply_gitattributes,
         map_io,
         resolve,
     };
@@ -202,7 +210,8 @@ pub(super) fn nar_with_submodules<E>(
         sub_depth: 0,
     };
     let mut path = Vec::new();
-    writer.node(&repo, &Node::Directory(*tree), 0, &mut path)?;
+    let mut attrs = AttributeStack::default();
+    writer.node(&repo, &Node::Directory(*tree), 0, &mut path, &mut attrs)?;
     Ok((writer.out, writer.entries))
 }
 
@@ -217,6 +226,7 @@ struct Writer<M, R> {
     out: Vec<u8>,
     entries: usize,
     limits: Limits,
+    apply_gitattributes: bool,
     map_io: M,
     resolve: R,
 }
@@ -267,15 +277,23 @@ where
         node: &Node,
         depth: usize,
         path: &mut Vec<&'a [u8]>,
+        attrs: &mut AttributeStack,
     ) -> Result<(), E> {
         match node {
             Node::Regular(id, executable) => {
                 let contents = self.object(repo.objects, id, Kind::Blob)?;
+                let converted = if self.apply_gitattributes {
+                    let mode = attrs.checkout_eol(path);
+                    let remaining = self.limits.bytes.saturating_sub(self.out.len());
+                    attributes::apply_eol(contents, mode, remaining).map_err(&mut self.map_io)?
+                } else {
+                    Cow::Borrowed(contents)
+                };
                 self.strings(&[b"(", b"type", b"regular"])?;
                 if *executable {
                     self.strings(&[b"executable", b""])?;
                 }
-                self.strings(&[b"contents", contents, b")"])
+                self.strings(&[b"contents", &converted, b")"])
             }
             Node::Symlink(id) => {
                 let target = self.object(repo.objects, id, Kind::Blob)?;
@@ -304,7 +322,14 @@ where
                             sub_depth: repo.sub_depth + 1,
                         };
                         let mut sub_path = Vec::new();
-                        self.node(&sub_repo, &Node::Directory(sub_tree), depth, &mut sub_path)
+                        let mut sub_attrs = AttributeStack::default();
+                        self.node(
+                            &sub_repo,
+                            &Node::Directory(sub_tree),
+                            depth,
+                            &mut sub_path,
+                            &mut sub_attrs,
+                        )
                     }
                 }
             }
@@ -323,16 +348,35 @@ where
                 if children.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                     return Err((self.map_io)(invalid("duplicate git tree entry")));
                 }
-                self.strings(&[b"(", b"type", b"directory"])?;
-                for (name, child) in children {
-                    self.strings(&[b"entry", b"(", b"name", name, b"node"])?;
-                    path.push(name);
-                    let res = self.node(repo, &child, depth + 1, path);
-                    path.pop();
-                    res?;
-                    self.string(b")")?;
+                let pushed_attrs = if self.apply_gitattributes {
+                    if let Some((_, Node::Regular(attr_id, _))) =
+                        children.iter().find(|(name, _)| *name == b".gitattributes")
+                    {
+                        let blob = self.object(repo.objects, attr_id, Kind::Blob)?;
+                        attrs.push(path.len(), blob).map_err(&mut self.map_io)?;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let result = (|| {
+                    self.strings(&[b"(", b"type", b"directory"])?;
+                    for (name, child) in children {
+                        self.strings(&[b"entry", b"(", b"name", name, b"node"])?;
+                        path.push(name);
+                        let res = self.node(repo, &child, depth + 1, path, attrs);
+                        path.pop();
+                        res?;
+                        self.string(b")")?;
+                    }
+                    self.string(b")")
+                })();
+                if pushed_attrs {
+                    attrs.pop();
                 }
-                self.string(b")")
+                result
             }
         }
     }

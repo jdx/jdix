@@ -8,6 +8,7 @@ use jdix_store::source::{PinnedArchive, TarballLimits};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 
+mod attributes;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) mod demand;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -423,12 +424,14 @@ pub(crate) fn fetch_fixed<R: Read>(
         entries: limits.entries,
     };
     let (nar, _) = if !fetch_submodules {
-        tree::nar(&objects, &root_tree, tree_limits).map_err(fail)?
+        tree::nar_with_submodules(&objects, &root_tree, url, tree_limits, true, fail, |_| {
+            Ok(tree::SubmoduleCheckout::Empty)
+        })?
     } else {
         let mut gitmodules_cache: BTreeMap<Oid, BTreeMap<String, submodules::Submodule>> =
             BTreeMap::new();
         let mut fetched_submodules = 0usize;
-        tree::nar_with_submodules(&objects, &root_tree, url, tree_limits, fail, |req| {
+        tree::nar_with_submodules(&objects, &root_tree, url, tree_limits, true, fail, |req| {
             let mut rel_path = String::new();
             for (index, part) in req.path.iter().enumerate() {
                 if index > 0 {

@@ -1,0 +1,717 @@
+//! Parse `.gitattributes` files and apply `eol=crlf` checkout line-ending
+//! conversion for native `fetchgit` checkouts.
+
+use super::invalid;
+use std::borrow::Cow;
+use std::io;
+
+/// Maximum size of a single `.gitattributes` blob.
+const MAX_GITATTRIBUTES_BYTES: usize = 1 << 20;
+/// Maximum number of active `.gitattributes` rules across ancestor directories.
+const MAX_GITATTRIBUTES_RULES: usize = 16_384;
+/// Number of leading bytes inspected for NUL when `text=auto` is in effect.
+const BINARY_SNIFF_BYTES: usize = 8000;
+
+/// Effective checkout line-ending conversion for a regular file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckoutEol {
+    /// Leave blob bytes unchanged.
+    Raw,
+    /// Convert standalone LF (`\n`) to CRLF (`\r\n`) unconditionally.
+    Crlf,
+    /// Convert standalone LF (`\n`) to CRLF (`\r\n`) unless the blob looks
+    /// binary or already contains CRLF.
+    AutoCrlf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextAttr {
+    Unspecified,
+    Set,
+    Unset,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EolAttr {
+    Crlf,
+    Lf,
+}
+
+#[derive(Debug, Clone)]
+enum Token {
+    Literal(u8),
+    AnyNonSlash,
+    StarNonSlash,
+    AnyPath,
+    LeadingDoubleStarSlash,
+    SlashDoubleStarSlash,
+    Class {
+        negated: bool,
+        ranges: Vec<(u8, u8)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum Pattern {
+    ExactBasename(Vec<u8>),
+    ExactPath(Vec<u8>),
+    GlobBasename(Vec<Token>),
+    GlobPath(Vec<Token>),
+}
+
+impl Pattern {
+    fn matches(&self, rel_path: &[&[u8]]) -> bool {
+        let Some(&basename) = rel_path.last() else {
+            return false;
+        };
+        match self {
+            Self::ExactBasename(expected) => basename == expected.as_slice(),
+            Self::GlobBasename(tokens) => match_tokens(tokens, basename),
+            Self::ExactPath(expected) => path_eq(rel_path, expected),
+            Self::GlobPath(tokens) => {
+                if rel_path.len() == 1 {
+                    match_tokens(tokens, basename)
+                } else {
+                    let joined = join_path(rel_path);
+                    match_tokens(tokens, &joined)
+                }
+            }
+        }
+    }
+}
+
+fn path_eq(parts: &[&[u8]], expected: &[u8]) -> bool {
+    let total_len: usize =
+        parts.iter().map(|p| p.len()).sum::<usize>() + parts.len().saturating_sub(1);
+    if total_len != expected.len() {
+        return false;
+    }
+    let mut offset = 0;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            if expected[offset] != b'/' {
+                return false;
+            }
+            offset += 1;
+        }
+        if &expected[offset..offset + part.len()] != *part {
+            return false;
+        }
+        offset += part.len();
+    }
+    true
+}
+
+fn join_path(parts: &[&[u8]]) -> Vec<u8> {
+    let total_len: usize =
+        parts.iter().map(|p| p.len()).sum::<usize>() + parts.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(total_len);
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct Rule {
+    pattern: Pattern,
+    text: Option<TextAttr>,
+    eol: Option<Option<EolAttr>>,
+}
+
+struct Frame {
+    dir_depth: usize,
+    rules: Vec<Rule>,
+}
+
+/// Scoped stack of `.gitattributes` files along the current directory path
+/// within a single Git repository.
+#[derive(Default)]
+pub(super) struct AttributeStack {
+    frames: Vec<Frame>,
+    total_rules: usize,
+}
+
+impl AttributeStack {
+    /// Parse a `.gitattributes` blob at `dir_depth` and push its rules.
+    pub(super) fn push(&mut self, dir_depth: usize, data: &[u8]) -> io::Result<()> {
+        if data.len() > MAX_GITATTRIBUTES_BYTES {
+            return Err(invalid(".gitattributes exceeds size limit"));
+        }
+        let remaining = MAX_GITATTRIBUTES_RULES.saturating_sub(self.total_rules);
+        let rules = parse_gitattributes(data, remaining)?;
+        self.total_rules += rules.len();
+        self.frames.push(Frame { dir_depth, rules });
+        Ok(())
+    }
+
+    /// Pop the most recently pushed `.gitattributes` frame.
+    pub(super) fn pop(&mut self) {
+        if let Some(frame) = self.frames.pop() {
+            self.total_rules -= frame.rules.len();
+        }
+    }
+
+    /// Resolve the effective checkout EOL conversion for a regular file at
+    /// `path` (repository-relative path components).
+    pub(super) fn checkout_eol(&self, path: &[&[u8]]) -> CheckoutEol {
+        if self.frames.is_empty() || path.is_empty() {
+            return CheckoutEol::Raw;
+        }
+        let mut text = TextAttr::Unspecified;
+        let mut eol: Option<EolAttr> = None;
+        for frame in &self.frames {
+            if frame.dir_depth >= path.len() {
+                continue;
+            }
+            let rel_path = &path[frame.dir_depth..];
+            for rule in &frame.rules {
+                if rule.pattern.matches(rel_path) {
+                    if let Some(t) = rule.text {
+                        text = t;
+                    }
+                    if let Some(e) = rule.eol {
+                        eol = e;
+                    }
+                }
+            }
+        }
+        match (text, eol) {
+            (TextAttr::Unset, _) => CheckoutEol::Raw,
+            (TextAttr::Auto, Some(EolAttr::Crlf)) => CheckoutEol::AutoCrlf,
+            (TextAttr::Set | TextAttr::Unspecified, Some(EolAttr::Crlf)) => CheckoutEol::Crlf,
+            _ => CheckoutEol::Raw,
+        }
+    }
+}
+
+/// Apply `mode` to a regular file's blob contents, failing closed if the
+/// converted output would exceed `max_bytes`.
+pub(super) fn apply_eol<'a>(
+    contents: &'a [u8],
+    mode: CheckoutEol,
+    max_bytes: usize,
+) -> io::Result<Cow<'a, [u8]>> {
+    match mode {
+        CheckoutEol::Raw => Ok(Cow::Borrowed(contents)),
+        CheckoutEol::AutoCrlf => {
+            let sniff = &contents[..contents.len().min(BINARY_SNIFF_BYTES)];
+            if sniff.contains(&0) {
+                return Ok(Cow::Borrowed(contents));
+            }
+            if contents.windows(2).any(|w| w == b"\r\n") {
+                return Ok(Cow::Borrowed(contents));
+            }
+            lf_to_crlf(contents, max_bytes)
+        }
+        CheckoutEol::Crlf => lf_to_crlf(contents, max_bytes),
+    }
+}
+
+fn lf_to_crlf<'a>(contents: &'a [u8], max_bytes: usize) -> io::Result<Cow<'a, [u8]>> {
+    let mut lone_lf = 0usize;
+    let mut prev = 0u8;
+    for &b in contents {
+        if b == b'\n' && prev != b'\r' {
+            lone_lf += 1;
+        }
+        prev = b;
+    }
+    if lone_lf == 0 {
+        return Ok(Cow::Borrowed(contents));
+    }
+    let out_len = contents
+        .len()
+        .checked_add(lone_lf)
+        .filter(|&len| len <= max_bytes)
+        .ok_or_else(|| invalid("source archive exceeds size limit"))?;
+    let mut out = Vec::with_capacity(out_len);
+    prev = 0;
+    for &b in contents {
+        if b == b'\n' && prev != b'\r' {
+            out.push(b'\r');
+        }
+        out.push(b);
+        prev = b;
+    }
+    Ok(Cow::Owned(out))
+}
+
+fn parse_gitattributes(data: &[u8], max_rules: usize) -> io::Result<Vec<Rule>> {
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    let mut rules = Vec::new();
+    for raw_line in data.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let line = trim_leading_ws(line);
+        if line.is_empty() || line[0] == b'#' || line.starts_with(b"[attr]") {
+            continue;
+        }
+        let Some((pattern_bytes, quoted, rest)) = split_pattern(line) else {
+            continue;
+        };
+        if pattern_bytes.is_empty() {
+            continue;
+        }
+        // Negative patterns are disallowed in `.gitattributes`, and trailing
+        // slashes match directories only (attributes apply to files).
+        if (!quoted && pattern_bytes[0] == b'!') || pattern_bytes.ends_with(b"/") {
+            continue;
+        }
+        let mut text = None;
+        let mut eol = None;
+        for token in rest.split(|&b| matches!(b, b' ' | b'\t')) {
+            match token {
+                b"" => {}
+                b"text" => text = Some(TextAttr::Set),
+                b"-text" => text = Some(TextAttr::Unset),
+                b"!text" => text = Some(TextAttr::Unspecified),
+                b"text=auto" => text = Some(TextAttr::Auto),
+                b"binary" => text = Some(TextAttr::Unset),
+                b"eol=crlf" => eol = Some(Some(EolAttr::Crlf)),
+                b"eol=lf" => eol = Some(Some(EolAttr::Lf)),
+                b"-eol" | b"!eol" => eol = Some(None),
+                _ => {}
+            }
+        }
+        if text.is_none() && eol.is_none() {
+            continue;
+        }
+        if rules.len() >= max_rules {
+            return Err(invalid(".gitattributes exceeds rule limit"));
+        }
+        let pattern = compile_pattern(&pattern_bytes);
+        rules.push(Rule { pattern, text, eol });
+    }
+    Ok(rules)
+}
+
+fn trim_leading_ws(mut line: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = line.split_first() {
+        if matches!(first, b' ' | b'\t') {
+            line = rest;
+        } else {
+            break;
+        }
+    }
+    line
+}
+
+fn split_pattern(line: &[u8]) -> Option<(Vec<u8>, bool, &[u8])> {
+    if line[0] == b'"' {
+        let mut out = Vec::new();
+        let mut i = 1;
+        while i < line.len() {
+            match line[i] {
+                b'"' => {
+                    let rest = &line[i + 1..];
+                    if !rest.is_empty() && !matches!(rest[0], b' ' | b'\t') {
+                        return None;
+                    }
+                    return Some((out, true, rest));
+                }
+                b'\\' => {
+                    i += 1;
+                    if i >= line.len() {
+                        return None;
+                    }
+                    match line[i] {
+                        b'"' => {
+                            out.push(b'"');
+                            i += 1;
+                        }
+                        b'\\' => {
+                            out.push(b'\\');
+                            i += 1;
+                        }
+                        b't' => {
+                            out.push(b'\t');
+                            i += 1;
+                        }
+                        b'n' => {
+                            out.push(b'\n');
+                            i += 1;
+                        }
+                        b'r' => {
+                            out.push(b'\r');
+                            i += 1;
+                        }
+                        b'a' => {
+                            out.push(0x07);
+                            i += 1;
+                        }
+                        b'b' => {
+                            out.push(0x08);
+                            i += 1;
+                        }
+                        b'f' => {
+                            out.push(0x0c);
+                            i += 1;
+                        }
+                        b'v' => {
+                            out.push(0x0b);
+                            i += 1;
+                        }
+                        d @ b'0'..=b'3'
+                            if i + 2 < line.len()
+                                && (b'0'..=b'7').contains(&line[i + 1])
+                                && (b'0'..=b'7').contains(&line[i + 2]) =>
+                        {
+                            let val =
+                                (d - b'0') * 64 + (line[i + 1] - b'0') * 8 + (line[i + 2] - b'0');
+                            out.push(val);
+                            i += 3;
+                        }
+                        other => {
+                            out.push(other);
+                            i += 1;
+                        }
+                    }
+                }
+                b => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        None
+    } else {
+        let end = line
+            .iter()
+            .position(|&b| matches!(b, b' ' | b'\t'))
+            .unwrap_or(line.len());
+        Some((line[..end].to_vec(), false, &line[end..]))
+    }
+}
+
+fn compile_pattern(raw: &[u8]) -> Pattern {
+    let (anchored, pat) = match raw.strip_prefix(b"/") {
+        Some(rest) => (true, rest),
+        None => (raw.contains(&b'/'), raw),
+    };
+    let has_glob = pat.iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\'));
+    if !has_glob {
+        return if anchored {
+            Pattern::ExactPath(pat.to_vec())
+        } else {
+            Pattern::ExactBasename(pat.to_vec())
+        };
+    }
+    let tokens = tokenize_glob(pat);
+    if anchored {
+        Pattern::GlobPath(tokens)
+    } else {
+        Pattern::GlobBasename(tokens)
+    }
+}
+
+fn tokenize_glob(pat: &[u8]) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    let mut at_segment_start = true;
+    while i < pat.len() {
+        if at_segment_start && pat[i..].starts_with(b"**/") {
+            if !matches!(
+                tokens.last(),
+                Some(Token::LeadingDoubleStarSlash | Token::SlashDoubleStarSlash)
+            ) {
+                tokens.push(Token::LeadingDoubleStarSlash);
+            }
+            i += 3;
+            at_segment_start = true;
+            continue;
+        }
+        if pat[i..].starts_with(b"/**/") {
+            tokens.push(Token::SlashDoubleStarSlash);
+            i += 4;
+            at_segment_start = true;
+            continue;
+        }
+        if &pat[i..] == b"/**" {
+            tokens.push(Token::Literal(b'/'));
+            tokens.push(Token::AnyPath);
+            break;
+        }
+        if at_segment_start && &pat[i..] == b"**" {
+            tokens.push(Token::AnyPath);
+            break;
+        }
+        at_segment_start = false;
+        match pat[i] {
+            b'*' => {
+                if !matches!(tokens.last(), Some(Token::StarNonSlash)) {
+                    tokens.push(Token::StarNonSlash);
+                }
+                i += 1;
+            }
+            b'?' => {
+                tokens.push(Token::AnyNonSlash);
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 < pat.len() {
+                    tokens.push(Token::Literal(pat[i + 1]));
+                    i += 2;
+                } else {
+                    tokens.push(Token::Literal(b'\\'));
+                    i += 1;
+                }
+            }
+            b'[' => {
+                if let Some((class, next_i)) = parse_char_class(pat, i) {
+                    tokens.push(class);
+                    i = next_i;
+                } else {
+                    tokens.push(Token::Literal(b'['));
+                    i += 1;
+                }
+            }
+            b => {
+                tokens.push(Token::Literal(b));
+                i += 1;
+            }
+        }
+    }
+    tokens
+}
+
+fn parse_char_class(pat: &[u8], start: usize) -> Option<(Token, usize)> {
+    debug_assert_eq!(pat[start], b'[');
+    let mut i = start + 1;
+    if i >= pat.len() {
+        return None;
+    }
+    let negated = if matches!(pat[i], b'!' | b'^') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut ranges = Vec::new();
+    let first_idx = i;
+    while i < pat.len() {
+        if pat[i] == b']' && i > first_idx {
+            return Some((Token::Class { negated, ranges }, i + 1));
+        }
+        let lo = if pat[i] == b'\\' && i + 1 < pat.len() {
+            i += 1;
+            let b = pat[i];
+            i += 1;
+            b
+        } else {
+            let b = pat[i];
+            i += 1;
+            b
+        };
+        if i + 1 < pat.len() && pat[i] == b'-' && pat[i + 1] != b']' {
+            i += 1;
+            let hi = if pat[i] == b'\\' && i + 1 < pat.len() {
+                i += 1;
+                let b = pat[i];
+                i += 1;
+                b
+            } else {
+                let b = pat[i];
+                i += 1;
+                b
+            };
+            if lo <= hi {
+                ranges.push((lo, hi));
+            }
+        } else {
+            ranges.push((lo, lo));
+        }
+    }
+    None
+}
+
+fn match_tokens(tokens: &[Token], text: &[u8]) -> bool {
+    let n = text.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+    for token in tokens {
+        next.fill(false);
+        match token {
+            Token::Literal(expected) => {
+                for j in 0..n {
+                    if dp[j] && text[j] == *expected {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            Token::AnyNonSlash => {
+                for j in 0..n {
+                    if dp[j] && text[j] != b'/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            Token::Class { negated, ranges } => {
+                for j in 0..n {
+                    if dp[j] && text[j] != b'/' {
+                        let b = text[j];
+                        let in_set = ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&b));
+                        if in_set != *negated {
+                            next[j + 1] = true;
+                        }
+                    }
+                }
+            }
+            Token::StarNonSlash => {
+                next[0] = dp[0];
+                for j in 0..n {
+                    next[j + 1] = dp[j + 1] || (next[j] && text[j] != b'/');
+                }
+            }
+            Token::AnyPath => {
+                next[0] = dp[0];
+                for j in 0..n {
+                    next[j + 1] = dp[j + 1] || next[j];
+                }
+            }
+            Token::LeadingDoubleStarSlash => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        next[j] = true;
+                        seen = true;
+                    } else if seen && j > 0 && text[j - 1] == b'/' {
+                        next[j] = true;
+                    }
+                }
+            }
+            Token::SlashDoubleStarSlash => {
+                let mut seen_slash = false;
+                for j in 0..=n {
+                    if seen_slash && j > 0 && text[j - 1] == b'/' {
+                        next[j] = true;
+                    }
+                    if dp[j] && j < n && text[j] == b'/' {
+                        seen_slash = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+    dp[n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchored_and_glob_patterns_resolve_with_overrides() {
+        let mut stack = AttributeStack::default();
+        stack
+            .push(
+                0,
+                b"\
+# comment
+/tools/ci/appveyor/appveyor_build.cmd text eol=crlf
+*.cmd eol=crlf
+/scripts/unix.cmd -text
+/scripts/bin.cmd binary
+/scripts/lf.cmd eol=lf
+/scripts/auto.cmd text=auto eol=crlf
+\"quoted dir/file.txt\" eol=crlf
+a/**/z.txt eol=crlf
+",
+            )
+            .unwrap();
+
+        assert_eq!(
+            stack.checkout_eol(&[b"tools", b"ci", b"appveyor", b"appveyor_build.cmd"]),
+            CheckoutEol::Crlf
+        );
+        assert_eq!(
+            stack.checkout_eol(&[b"other", b"run.cmd"]),
+            CheckoutEol::Crlf
+        );
+        assert_eq!(
+            stack.checkout_eol(&[b"scripts", b"unix.cmd"]),
+            CheckoutEol::Raw
+        );
+        assert_eq!(
+            stack.checkout_eol(&[b"scripts", b"bin.cmd"]),
+            CheckoutEol::Raw
+        );
+        assert_eq!(
+            stack.checkout_eol(&[b"scripts", b"lf.cmd"]),
+            CheckoutEol::Raw
+        );
+        assert_eq!(
+            stack.checkout_eol(&[b"scripts", b"auto.cmd"]),
+            CheckoutEol::AutoCrlf
+        );
+        assert_eq!(
+            stack.checkout_eol(&[b"quoted dir", b"file.txt"]),
+            CheckoutEol::Crlf
+        );
+        assert_eq!(stack.checkout_eol(&[b"a", b"z.txt"]), CheckoutEol::Crlf);
+        assert_eq!(
+            stack.checkout_eol(&[b"a", b"b", b"c", b"z.txt"]),
+            CheckoutEol::Crlf
+        );
+        assert_eq!(stack.checkout_eol(&[b"a", b"other.txt"]), CheckoutEol::Raw);
+    }
+
+    #[test]
+    fn nested_gitattributes_scope_and_pop() {
+        let mut stack = AttributeStack::default();
+        stack.push(0, b"*.cmd eol=crlf\n").unwrap();
+        stack
+            .push(1, b"/local.cmd -text\n*.txt eol=crlf\n")
+            .unwrap();
+
+        assert_eq!(
+            stack.checkout_eol(&[b"sub", b"local.cmd"]),
+            CheckoutEol::Raw
+        );
+        assert_eq!(
+            stack.checkout_eol(&[b"sub", b"deep", b"local.cmd"]),
+            CheckoutEol::Crlf
+        );
+        assert_eq!(
+            stack.checkout_eol(&[b"sub", b"deep", b"note.txt"]),
+            CheckoutEol::Crlf
+        );
+
+        stack.pop();
+        assert_eq!(
+            stack.checkout_eol(&[b"other", b"note.txt"]),
+            CheckoutEol::Raw
+        );
+        assert_eq!(
+            stack.checkout_eol(&[b"other", b"local.cmd"]),
+            CheckoutEol::Crlf
+        );
+    }
+
+    #[test]
+    fn apply_eol_converts_lone_lf_and_respects_binary_and_budget() {
+        let converted = apply_eol(b"a\nb\r\nc\n", CheckoutEol::Crlf, 1024).unwrap();
+        assert_eq!(converted.as_ref(), b"a\r\nb\r\nc\r\n");
+
+        // Existing CRLF is borrowed without reallocation.
+        let untouched = apply_eol(b"a\r\nb\r\n", CheckoutEol::Crlf, 1024).unwrap();
+        assert!(matches!(untouched, Cow::Borrowed(_)));
+
+        // AutoCrlf skips blobs containing NUL bytes or existing CRLF.
+        let bin = apply_eol(b"a\0b\n", CheckoutEol::AutoCrlf, 1024).unwrap();
+        assert_eq!(bin.as_ref(), b"a\0b\n");
+        let mixed = apply_eol(b"a\r\nb\n", CheckoutEol::AutoCrlf, 1024).unwrap();
+        assert_eq!(mixed.as_ref(), b"a\r\nb\n");
+        let plain = apply_eol(b"a\nb\n", CheckoutEol::AutoCrlf, 1024).unwrap();
+        assert_eq!(plain.as_ref(), b"a\r\nb\r\n");
+
+        // Enforces byte budget.
+        let err = apply_eol(b"a\nb\n", CheckoutEol::Crlf, 5).unwrap_err();
+        assert_eq!(err.to_string(), "source archive exceeds size limit");
+    }
+}
