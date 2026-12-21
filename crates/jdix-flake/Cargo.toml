@@ -8,7 +8,7 @@ description = "Flake orchestration for jdix: open, fetch, resolve, realise and d
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 base64 = "0.23"
-gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision"] }
+gix = { version = "0.91", default-features = false, features = ["sha1", "index", "revision"] }
 hex = "0.4"
 jdix-core.workspace = true
 jdix-http = { version = "=1.1.0", path = "../jdix-http" }

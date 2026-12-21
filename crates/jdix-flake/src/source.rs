@@ -700,7 +700,7 @@ mod tests {
         let stage = |tree: &gix::ObjectId| {
             repo.index_from_tree(tree)
                 .unwrap()
-                .write(Default::default())
+                .write(Default::default(), Default::default())
                 .unwrap();
         };
         let tree = tree_with("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");

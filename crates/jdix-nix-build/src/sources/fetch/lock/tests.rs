@@ -837,7 +837,7 @@ impl GitRepo {
             .unwrap();
         repo.index_from_tree(&tree)
             .unwrap()
-            .write(Default::default())
+            .write(Default::default(), Default::default())
             .unwrap();
         id.to_string()
     }
@@ -1172,7 +1172,7 @@ fn a_local_git_input_compares_staged_gitlinks_and_counts_history_only_when_neede
     let stage = |tree: &gix::ObjectId| {
         git.index_from_tree(tree)
             .unwrap()
-            .write(Default::default())
+            .write(Default::default(), Default::default())
             .unwrap();
     };
     let tree = tree_with(REV_A);
