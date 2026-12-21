@@ -131,6 +131,18 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         report.ghc_iface_files_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }
+    if bytes.starts_with(GHC_PKG_DB_MAGIC) {
+        let Some(first) = paths::next_reference(bytes, 0) else {
+            return Ok(Rewritten::UNCHANGED);
+        };
+        let payload_start = check_ghc_pkg_db(bytes)?;
+        if first.start < payload_start {
+            return Err(invalid("store reference in GHC package database header"));
+        }
+        let changed = paths.rewrite(&mut bytes[payload_start..])?;
+        report.ghc_pkg_db_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
     if jimage::is_jimage(bytes) {
         let changed = jimage::rewrite(bytes, paths)?;
         report.jimage_files_changed += usize::from(changed);
@@ -389,6 +401,8 @@ pub(crate) fn count_renamed(
         report.typelib_files_changed += 1;
     } else if is_ghc_iface(head) {
         report.ghc_iface_files_changed += 1;
+    } else if head.starts_with(GHC_PKG_DB_MAGIC) {
+        report.ghc_pkg_db_files_changed += 1;
     } else if jimage::is_jimage(head) {
         report.jimage_files_changed += 1;
     } else if text() {
@@ -562,6 +576,53 @@ fn check_ghc_iface(bytes: &[u8]) -> io::Result<usize> {
         return Err(invalid("invalid GHC interface way descriptor"));
     }
     Ok(way_end)
+}
+
+// GHC binary package databases (`package.conf.d/package.cache`, produced by
+// `ghc-pkg` via `Data.Binary`) start with an 8-byte magic (`\0ghcpkg\0`),
+// big-endian 32-bit `major` (1 or 2), `minor`, and `header_extra_len`,
+// followed by `header_extra_len` extra header bytes, a big-endian 32-bit
+// `ghc_part_len`, the GHC part (`ghc_part_len` bytes), and the `ghc-pkg`
+// part to EOF. Neither part carries a whole-file checksum or compression, so
+// equal-width in-place store-path rewriting after the header keeps every
+// offset and length prefix valid.
+const GHC_PKG_DB_MAGIC: &[u8; 8] = b"\0ghcpkg\0";
+
+fn be_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+/// Validate a GHC binary package database header and return the byte offset
+/// where the payload begins (immediately after `ghc_part_len`).
+fn check_ghc_pkg_db(bytes: &[u8]) -> io::Result<usize> {
+    if bytes.len() < 24 || !bytes.starts_with(GHC_PKG_DB_MAGIC) {
+        return Err(invalid("truncated GHC package database header"));
+    }
+    let major = be_u32(bytes, 8);
+    if !(1..=2).contains(&major) {
+        return Err(unsupported(format!(
+            "GHC package database major version {major}"
+        )));
+    }
+    let _minor = be_u32(bytes, 12);
+    let header_extra_len = be_u32(bytes, 16) as usize;
+    let header_end = 20usize
+        .checked_add(header_extra_len)
+        .ok_or_else(|| invalid("GHC package database header length overflow"))?;
+    let payload_start = header_end
+        .checked_add(4)
+        .ok_or_else(|| invalid("GHC package database header length overflow"))?;
+    if payload_start > bytes.len() {
+        return Err(invalid("truncated GHC package database header"));
+    }
+    let ghc_part_len = be_u32(bytes, header_end) as usize;
+    let ghc_part_end = payload_start
+        .checked_add(ghc_part_len)
+        .ok_or_else(|| invalid("GHC package database ghc part length overflow"))?;
+    if ghc_part_end > bytes.len() {
+        return Err(invalid("truncated GHC package database ghc part"));
+    }
+    Ok(payload_start)
 }
 
 // Validate the program headers used by the loader even in stripped ELFs
