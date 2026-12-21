@@ -1940,9 +1940,10 @@ fn to_file_referencing_discarded_drv_stages_drv_closure() {
 fn stages_builtins_to_file_plain_and_chained_with_copied_source_and_drv() {
     use jdix_nix_build::LocalFlake;
 
+    let system = format!("{}-{OS}", std::env::consts::ARCH);
     let flake = r##"{
       outputs = { self }: let
-        system = "x86_64-linux";
+        system = "SYSTEM";
         boot = derivation { name = "boot"; inherit system; builder = "/never-run"; };
         sh = "${boot}/bin/sh";
         stdenv = derivation { name = "stdenv"; inherit system; shell = sh; builder = sh; };
@@ -1951,26 +1952,27 @@ fn stages_builtins_to_file_plain_and_chained_with_copied_source_and_drv() {
         inner = builtins.toFile "packages.tsv" "src=${./data.txt}\n";
         outer = builtins.toFile "manifest.txt" "tsv=${inner}\ndrv=${builtins.unsafeDiscardOutputDependency dep.drvPath}\n";
       in {
-        packages.x86_64-linux.plain = derivation {
+        packages.SYSTEM.plain = derivation {
           name = "plain-pkg";
           inherit system stdenv;
           builder = sh;
           args = [ plain ];
         };
-        packages.x86_64-linux.chained = derivation {
+        packages.SYSTEM.chained = derivation {
           name = "chained-pkg";
           inherit system stdenv;
           builder = sh;
           args = [ outer ];
         };
-        devShells.x86_64-linux.default = derivation {
+        devShells.SYSTEM.default = derivation {
           name = "shell-with-tofile";
           inherit system stdenv;
           builder = sh;
           args = [ outer ];
         };
       };
-    }"##;
+    }"##
+    .replace("SYSTEM", &system);
     let tmp = tempfile::tempdir().unwrap();
     fs::write(tmp.path().join("flake.nix"), flake).unwrap();
     fs::write(tmp.path().join("data.txt"), "payload\n").unwrap();
@@ -1980,7 +1982,7 @@ fn stages_builtins_to_file_plain_and_chained_with_copied_source_and_drv() {
         .unwrap();
 
     // 1. Plain builtins.toFile (builder.sh pattern)
-    let plain_pkg = root.closure(&fetched, "x86_64-linux", "plain").unwrap();
+    let plain_pkg = root.closure(&fetched, &system, "plain").unwrap();
     let plain_text_path = plain_pkg.derivations[&plain_pkg.drv_path].json["args"][0]
         .as_str()
         .unwrap()
@@ -2039,7 +2041,7 @@ fn stages_builtins_to_file_plain_and_chained_with_copied_source_and_drv() {
     assert!(staged.references.is_empty());
 
     // 2. Chained builtins.toFile -> builtins.toFile -> copied source + .drv
-    let chained_pkg = root.closure(&fetched, "x86_64-linux", "chained").unwrap();
+    let chained_pkg = root.closure(&fetched, &system, "chained").unwrap();
     let outer_path = chained_pkg.derivations[&chained_pkg.drv_path].json["args"][0]
         .as_str()
         .unwrap()
@@ -2120,7 +2122,7 @@ fn stages_builtins_to_file_plain_and_chained_with_copied_source_and_drv() {
     let shell_closure = root
         .installable_closure(
             &fetched,
-            "x86_64-linux",
+            &system,
             jdix_nix_build::Installable::DevShell(None),
         )
         .unwrap();
