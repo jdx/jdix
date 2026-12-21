@@ -9,7 +9,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 data=$(mkdir -p "$1" && cd "$1" && pwd)
 shift
-cp -- "${COHORT:-$here/cohort.tsv}" "$data/cohort.tsv"
+cohort=${COHORT:-$here/cohort.tsv}
+if [[ ! $cohort -ef $data/cohort.tsv ]]; then
+    cp -- "$cohort" "$data/cohort.tsv"
+fi
 archive="$data/nix-2.36.0-x86_64-linux.tar.xz"
 if [[ ! -f $archive ]]; then
     cp -- "${MISE_PKG_TEST_NIX_ARCHIVE:?expected the Linux x86-64 Nix 2.36.0 archive}" "$archive"
@@ -29,7 +32,7 @@ while IFS=$'\t' read -r id slug commit _ || [[ -n ${id:-} ]]; do
     if (($#)) && [[ " $* " != *" $id "* ]]; then
         continue
     fi
-    if [[ ! $id =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    if [[ ! $id =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || $id == *.meta || $id == *.tracked ]]; then
         echo "invalid cohort id: $id" >&2
         exit 1
     fi
