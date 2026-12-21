@@ -11,7 +11,7 @@
 /// Largest patch buffered in memory for normalization.
 pub(super) const MAX_PATCH: u64 = 64 << 20;
 
-const HEAD: &str = "\
+const HEAD_BEFORE_DECODE_MSG: &str = "\
 tmpfile=\"$TMPDIR/patch\"
 
 if [ ! -s \"$out\" ]; then
@@ -22,16 +22,24 @@ fi
 set +e
 cat < \"$out\" > \"$tmpfile\"
 if [ $? -ne 0 ] || [ ! -s \"$tmpfile\" ]; then
-    echo 'Failed to decode patch with command \"''cat''\"' >&2
-    echo 'Fetched file was (limited to 128 bytes):' >&2
-    od -A x -t x1z -v -N 128 \"$out\" >&2
-    exit 1
-fi
-set -e
-mv \"$tmpfile\" \"$out\"
-
-lsdiff \\
 ";
+
+const DECODE_CAT_MSGS: &[&str] = &[
+    "    echo 'Failed to decode patch with command \"'cat'\"' >&2\n",
+    "    echo 'Failed to decode patch with command \"''cat''\"' >&2\n",
+    "    echo 'Failed to decode patch with command \"cat\"' >&2\n",
+];
+
+const HEAD_AFTER_DECODE_MSG: &str = concat!(
+    "    echo 'Fetched file was (limited to 128 bytes):' >&2\n",
+    "    od -A x -t x1z -v -N 128 \"$out\" >&2\n",
+    "    exit 1\n",
+    "fi\n",
+    "set -e\n",
+    "mv \"$tmpfile\" \"$out\"\n",
+    "\n",
+    "lsdiff \\\n",
+);
 
 const AFTER_LSDIFF: &str = concat!(
     "  \"$out\" \\\n",
@@ -87,15 +95,28 @@ impl FetchPatch {
     /// any unrecognized script, custom `decode`, `hunks`, `revert = true`, or
     /// trailing user `postFetch` commands.
     pub(super) fn parse(script: &str) -> Option<Self> {
-        let rest = script.strip_prefix(HEAD)?;
+        let rest = script.strip_prefix(HEAD_BEFORE_DECODE_MSG)?;
+        let rest = DECODE_CAT_MSGS
+            .iter()
+            .find_map(|msg| rest.strip_prefix(msg))?;
+        let rest = rest.strip_prefix(HEAD_AFTER_DECODE_MSG)?;
 
-        // Optional `-p1 -i '<relative>'/'*'` passed to `lsdiff`.
+        // Optional `-p1 -i '<relative>'/'*'` (or unquoted `<relative>/'*'`) passed to `lsdiff`.
         let (relative, rest) = if let Some(rest) = rest.strip_prefix(EMPTY_CONT) {
             (None, rest)
         } else {
             let rest = rest.strip_prefix("  -p1 -i ")?;
-            let (rel, rest) = parse_nix_shell_arg(rest)?;
-            let rest = rest.strip_prefix("/'*' \\\n")?;
+            let (rel, rest) = if rest.starts_with('\'') {
+                let (rel, rest) = parse_nix_shell_arg(rest)?;
+                let rest = rest.strip_prefix("/'*' \\\n")?;
+                (rel, rest)
+            } else {
+                let (rel, rest) = rest.split_once("/'*' \\\n")?;
+                if rel.is_empty() || !rel.bytes().all(is_plain_shell_word_byte) {
+                    return None;
+                }
+                (rel.to_owned(), rest)
+            };
             (Some(rel), rest)
         };
 
@@ -245,22 +266,38 @@ impl FetchPatch {
     }
 }
 
-/// Parse one Nix `lib.escapeShellArg` single-quoted argument (`'...'`, where
-/// embedded single quotes are encoded as `'\''`).
+/// Bytes that `lib.escapeShellArg` may leave unquoted without any POSIX shell
+/// interpretation (no whitespace, globs, expansions, quotes, or metacharacters).
+fn is_plain_shell_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b",._+:@%/=-".contains(&b)
+}
+
+/// Parse one Nix `lib.escapeShellArg` argument: either single-quoted (`'...'`,
+/// where embedded single quotes are encoded as `'\''`) or an unquoted plain
+/// shell word.
 fn parse_nix_shell_arg(input: &str) -> Option<(String, &str)> {
-    let mut rest = input.strip_prefix('\'')?;
-    let mut out = String::new();
-    loop {
-        let idx = rest.find('\'')?;
-        out.push_str(&rest[..idx]);
-        rest = &rest[idx + 1..];
-        if let Some(after) = rest.strip_prefix("\\''") {
-            out.push('\'');
-            rest = after;
-        } else {
-            return Some((out, rest));
+    if let Some(mut rest) = input.strip_prefix('\'') {
+        let mut out = String::new();
+        loop {
+            let idx = rest.find('\'')?;
+            out.push_str(&rest[..idx]);
+            rest = &rest[idx + 1..];
+            if let Some(after) = rest.strip_prefix("\\''") {
+                out.push('\'');
+                rest = after;
+            } else {
+                return Some((out, rest));
+            }
         }
     }
+    let end = input
+        .bytes()
+        .position(|b| !is_plain_shell_word_byte(b))
+        .unwrap_or(input.len());
+    if end == 0 {
+        return None;
+    }
+    Some((input[..end].to_owned(), &input[end..]))
 }
 
 /// Parse one continuation line of `-x '<arg>' ...` or `-i '<arg>' ...` flags,
@@ -770,37 +807,50 @@ fn match_bracket(pattern: &[u8], start: usize, ch: u8) -> BracketMatch {
 mod tests {
     use super::*;
 
+    fn head(decode_msg: &str) -> String {
+        format!("{HEAD_BEFORE_DECODE_MSG}{decode_msg}{HEAD_AFTER_DECODE_MSG}")
+    }
+
     fn default_post_fetch(with_hunks_line: bool, with_delim: bool) -> String {
+        let head = head(DECODE_CAT_MSGS[0]);
         let xargs = if with_delim { XARGS_DELIM } else { XARGS_PLAIN };
         let hunks = if with_hunks_line { EMPTY_CONT } else { "" };
         format!(
-            "{HEAD}{EMPTY_CONT}{AFTER_LSDIFF}{xargs}{FILTERDIFF_HEAD}0 \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}{EMPTY_CONT}{hunks}{TAIL}"
+            "{head}{EMPTY_CONT}{AFTER_LSDIFF}{xargs}{FILTERDIFF_HEAD}0 \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}{EMPTY_CONT}{hunks}{TAIL}"
         )
     }
 
     #[test]
     fn parses_default_fetchpatch_variants() {
-        for with_hunks in [false, true] {
-            for with_delim in [false, true] {
-                let script = default_post_fetch(with_hunks, with_delim);
-                assert_eq!(
-                    FetchPatch::parse(&script),
-                    Some(FetchPatch {
-                        relative: None,
-                        strip_len: 0,
-                        extra_prefix: None,
-                        excludes: Vec::new(),
-                        includes: Vec::new(),
-                    })
-                );
+        for decode_msg in DECODE_CAT_MSGS {
+            let head = head(decode_msg);
+            for with_hunks in [false, true] {
+                for with_delim in [false, true] {
+                    let xargs = if with_delim { XARGS_DELIM } else { XARGS_PLAIN };
+                    let hunks = if with_hunks { EMPTY_CONT } else { "" };
+                    let script = format!(
+                        "{head}{EMPTY_CONT}{AFTER_LSDIFF}{xargs}{FILTERDIFF_HEAD}0 \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}{EMPTY_CONT}{hunks}{TAIL}"
+                    );
+                    assert_eq!(
+                        FetchPatch::parse(&script),
+                        Some(FetchPatch {
+                            relative: None,
+                            strip_len: 0,
+                            extra_prefix: None,
+                            excludes: Vec::new(),
+                            includes: Vec::new(),
+                        })
+                    );
+                }
             }
         }
     }
 
     #[test]
     fn parses_includes_excludes_strip_prefix_and_relative() {
+        let head = head(DECODE_CAT_MSGS[0]);
         let script = format!(
-            "{HEAD}  -p1 -i 'sub/dir'/'*' \\\n{AFTER_LSDIFF}{XARGS_DELIM}{FILTERDIFF_HEAD}3 \\\n  --addoldprefix=a/'pkg/' \\\n  --addnewprefix=b/'pkg/' \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}  -i 'pkg/foo.rs' -i 'pkg/bar/*.rs' \\\n{EMPTY_CONT}{TAIL}"
+            "{head}  -p1 -i 'sub/dir'/'*' \\\n{AFTER_LSDIFF}{XARGS_DELIM}{FILTERDIFF_HEAD}3 \\\n  --addoldprefix=a/'pkg/' \\\n  --addnewprefix=b/'pkg/' \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}  -i 'pkg/foo.rs' -i 'pkg/bar/*.rs' \\\n{EMPTY_CONT}{TAIL}"
         );
         assert_eq!(
             FetchPatch::parse(&script),
@@ -812,18 +862,52 @@ mod tests {
                 includes: vec!["pkg/foo.rs".into(), "pkg/bar/*.rs".into()],
             })
         );
+
+        // Unquoted plain shell words emitted by newer nixpkgs `lib.escapeShellArg`.
+        let unquoted = format!(
+            "{head}  -p1 -i sub/dir/'*' \\\n{AFTER_LSDIFF}{XARGS_DELIM}{FILTERDIFF_HEAD}1 \\\n  --addoldprefix=a/pkg/ \\\n  --addnewprefix=b/pkg/ \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}  -i src/libfetchers/github.cc -i 'pkg/bar/*.rs' \\\n{EMPTY_CONT}{TAIL}"
+        );
+        assert_eq!(
+            FetchPatch::parse(&unquoted),
+            Some(FetchPatch {
+                relative: Some("sub/dir".into()),
+                strip_len: 1,
+                extra_prefix: Some("pkg/".into()),
+                excludes: Vec::new(),
+                includes: vec!["src/libfetchers/github.cc".into(), "pkg/bar/*.rs".into()],
+            })
+        );
     }
 
     #[test]
     fn rejects_custom_decode_revert_hunks_and_trailing_commands() {
+        let head = head(DECODE_CAT_MSGS[0]);
         let base = default_post_fetch(true, true);
         assert!(FetchPatch::parse(&base.replace("cat <", "base64 -d <")).is_none());
         assert!(FetchPatch::parse(&format!("{base}interdiff \"$out\" /dev/null\n")).is_none());
         assert!(FetchPatch::parse(&format!("{base}echo evil >> \"$out\"\n")).is_none());
         let with_hunks = format!(
-            "{HEAD}{EMPTY_CONT}{AFTER_LSDIFF}{XARGS_DELIM}{FILTERDIFF_HEAD}0 \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}{EMPTY_CONT}  -# '1' \\\n{TAIL}"
+            "{head}{EMPTY_CONT}{AFTER_LSDIFF}{XARGS_DELIM}{FILTERDIFF_HEAD}0 \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}{EMPTY_CONT}  -# '1' \\\n{TAIL}"
         );
         assert!(FetchPatch::parse(&with_hunks).is_none());
+
+        // Reject shell metacharacters or globs in unquoted arguments.
+        for bad_arg in [
+            "src/a;evil",
+            "src/$(id)",
+            "src/*.rs",
+            "src/a|b",
+            "src/a&b",
+            "~root/a",
+        ] {
+            let bad_include = format!(
+                "{head}{EMPTY_CONT}{AFTER_LSDIFF}{XARGS_DELIM}{FILTERDIFF_HEAD}0 \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}  -i {bad_arg} \\\n{EMPTY_CONT}{TAIL}"
+            );
+            assert!(
+                FetchPatch::parse(&bad_include).is_none(),
+                "unexpectedly accepted unquoted include {bad_arg:?}"
+            );
+        }
     }
 
     #[test]
@@ -1066,9 +1150,10 @@ index 3333333..4444444 100644
 
     #[test]
     fn parse_accepts_posix_classes_and_rejects_collating_and_equivalence() {
+        let head = head(DECODE_CAT_MSGS[0]);
         let with_include = |pat: &str| {
             format!(
-                "{HEAD}{EMPTY_CONT}{AFTER_LSDIFF}{XARGS_DELIM}{FILTERDIFF_HEAD}0 \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}  -i '{pat}' \\\n{EMPTY_CONT}{TAIL}"
+                "{head}{EMPTY_CONT}{AFTER_LSDIFF}{XARGS_DELIM}{FILTERDIFF_HEAD}0 \\\n{EMPTY_CONT}{BETWEEN_FILTERDIFF}{EMPTY_CONT}  -i '{pat}' \\\n{EMPTY_CONT}{TAIL}"
             )
         };
         assert!(FetchPatch::parse(&with_include("[[:digit:]].txt")).is_some());
