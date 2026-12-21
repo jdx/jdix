@@ -29,7 +29,7 @@ command-fds = "0.3"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 agent-bridle-fdguard = "=0.8.0-rc.8"
-gix = { version = "0.89", default-features = false, features = ["sha1", "index", "revision"] }
+gix = { version = "0.91", default-features = false, features = ["sha1", "index", "revision"] }
 rustix = { version = "1", features = ["event", "fs", "param", "process"] }
 tempfile = "3"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
