@@ -12,7 +12,7 @@
 mod attribute;
 mod fetch_tree;
 mod fetcher;
-mod import;
+pub(crate) mod import;
 mod plan;
 pub use attribute::{Attribute, AttributeRequest, EvaluatedAttribute, evaluate_attribute};
 pub(crate) use fetch_tree::TreePin;
