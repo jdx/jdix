@@ -229,7 +229,7 @@ fn large_recipe_arrays_are_bounded_and_require_the_nixpkgs_profile() {
         )
     };
     let mut recipes = String::from(r#"[{"name":"example"}]"#);
-    recipes.extend(std::iter::repeat_n(' ', (7 << 19) - recipes.len()));
+    recipes.extend(std::iter::repeat_n(' ', (8 << 20) - recipes.len()));
     assert_eq!(
         evaluate(&recipes, ClosureProfile::Standard)
             .unwrap_err()
@@ -245,6 +245,31 @@ fn large_recipe_arrays_are_bounded_and_require_the_nixpkgs_profile() {
             .root(),
         &Error::Limit
     );
+}
+
+#[test]
+fn nixpkgs_profile_still_indexes_large_catalogs_outside_the_ordinary_byte_budget() {
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = builtins.seq (builtins.readFile ./pad)
+                (builtins.fromJSON (builtins.readFile ./catalog.json)).entries.x.name;
+            system = "x86_64-linux";
+            builder = "/never";
+        };
+    }; }"#;
+    let mut catalog = String::from(r#"{"entries":{"x":{"name":"indexed"}}}"#);
+    catalog.extend(std::iter::repeat_n(' ', (4 << 20) - catalog.len()));
+    let pad = " ".repeat(37 << 20);
+    let plan = profiled(
+        &archive(&[
+            ("flake.nix", flake),
+            ("catalog.json", &catalog),
+            ("pad", &pad),
+        ]),
+        ClosureProfile::Nixpkgs,
+    )
+    .unwrap();
+    assert_eq!(names(&plan), ["indexed"]);
 }
 
 #[test]
@@ -265,9 +290,9 @@ fn deeper_closure_calls_still_have_a_hard_limit() {
         &Error::Limit
     );
     count(560, ClosureProfile::Nixpkgs).unwrap();
-    count(2000, ClosureProfile::Nixpkgs).unwrap();
+    count(8000, ClosureProfile::Nixpkgs).unwrap();
     assert_eq!(
-        count(2100, ClosureProfile::Nixpkgs).unwrap_err().root(),
+        count(8250, ClosureProfile::Nixpkgs).unwrap_err().root(),
         &Error::Limit
     );
 }
