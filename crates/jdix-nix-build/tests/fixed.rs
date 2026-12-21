@@ -308,6 +308,12 @@ fn recursive_hashes_cover_single_files_and_unpacked_archives() {
         .unwrap();
     assert_eq!(output.object.store_path, path);
     assert_eq!(mode(&output.object.path), 0o555);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&output.object.path).unwrap();
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (1, 0));
+    }
     assert_eq!(output.object.nar_hash, nix32(&file_hash));
 
     // fetchFromGitHub: a tarball whose lone top-level directory is stripped.
@@ -395,6 +401,25 @@ fn recursive_hashes_cover_single_files_and_unpacked_archives() {
         fs::read_link(root.join("link")).unwrap(),
         Path::new("README")
     );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for entry in [
+            root.to_path_buf(),
+            root.join("README"),
+            root.join("bin"),
+            root.join("bin/run"),
+            root.join("link"),
+        ] {
+            let meta = fs::symlink_metadata(&entry).unwrap();
+            assert_eq!(
+                (meta.mtime(), meta.mtime_nsec()),
+                (1, 0),
+                "expected store epoch mtime for {}",
+                entry.display()
+            );
+        }
+    }
 }
 
 #[test]

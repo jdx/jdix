@@ -787,6 +787,7 @@ impl Fixed {
         if let Kind::CargoVendorStaging(staging) = &recipe.kind {
             let path = directory.join(&self.out);
             cargo_vendor::realize(&self.drv, staging, pool, &path, &mut fetcher.upstream)?;
+            crate::output::canonicalize(&path, 0)?;
             self.verify(&path)?;
             return Ok((
                 LocalObject {
@@ -964,6 +965,7 @@ impl Fixed {
                     return Err(self.failed("download exceeds 1 GiB"));
                 }
                 set_mode(&path, if *executable { 0o555 } else { 0o444 })?;
+                crate::output::canonicalize(&path, 0)?;
                 self.verify(&path)?;
             }
             Kind::Unpack => {
@@ -1022,6 +1024,7 @@ impl Fixed {
                 file.sync_all()?;
                 drop(file);
                 set_mode(&path, 0o444)?;
+                crate::output::canonicalize(&path, 0)?;
                 self.verify(&path)?;
             }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
@@ -1118,6 +1121,7 @@ impl Fixed {
         file.sync_all()?;
         drop(file);
         set_mode(&path, 0o444)?;
+        crate::output::canonicalize(&path, 0)?;
         self.verify(&path)?;
         Ok(LocalObject {
             store_path: self.store_path(),
@@ -1259,6 +1263,7 @@ fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), BuildError> {
             }
         }
     }
+    crate::output::canonicalize(root, 0)?;
     Ok(())
 }
 
