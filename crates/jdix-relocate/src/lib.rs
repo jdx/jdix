@@ -300,8 +300,8 @@ impl Report {
 /// never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
 /// bytecode compiles them in.
-/// Inputs are limited to 256 MiB per file. Signed Mach-O images may grow
-/// to 272 MiB. Verification streams the final bytes with the same upper bound.
+/// Inputs are limited to 512 MiB per file. Signed Mach-O images may grow
+/// to 528 MiB. Verification streams the final bytes with the same upper bound.
 /// Unrecognized binaries without store references are copied unchanged.
 /// Symlinks inside an object that target `/etc`, `/run` or `/dev/null`
 /// (either directly or by climbing out of `/nix/store/<object>/…` with
