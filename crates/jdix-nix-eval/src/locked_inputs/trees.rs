@@ -175,14 +175,13 @@ fn check_declarations<'e>(
         }
         let expr = load(id).map_err(|e| at_node(id, Error::Flake(e)))?;
         let edges = &raw.nodes[id].inputs;
-        let overridden = overridden_by_node.remove(id).unwrap_or_default();
         let checked = check_inputs(
             expr,
             raw,
             urls,
-            &raw.nodes[id],
+            id,
             &prefix,
-            &overridden,
+            &overridden_by_node,
             &mut ignored,
         )
         .map_err(|e| at_node(id, e))?;

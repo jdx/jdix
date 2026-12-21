@@ -102,9 +102,9 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         &expr,
         &raw,
         &urls,
-        &raw.nodes[&raw.root],
+        &raw.root,
         &[],
-        &BTreeSet::new(),
+        &BTreeMap::new(),
         &mut BTreeSet::new(),
     )?;
     Ok(graph)
@@ -141,11 +141,14 @@ pub(super) fn check_inputs(
     expr: &Expr,
     raw: &Lock,
     urls: &BTreeMap<&str, String>,
-    node: &wire::Node,
+    id: &str,
     prefix: &[&str],
-    overridden: &BTreeSet<String>,
+    overridden_by_node: &BTreeMap<String, BTreeSet<String>>,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<CheckedInputs, Error> {
+    let node = &raw.nodes[id];
+    let empty_overridden = BTreeSet::new();
+    let overridden = overridden_by_node.get(id).unwrap_or(&empty_overridden);
     let edges = &node.inputs;
     let mut children = BTreeMap::new();
     let empty = Fields::default();
@@ -199,6 +202,7 @@ pub(super) fn check_inputs(
                         edges,
                         prefix,
                         root_input: name,
+                        ancestor_overrides: overridden_by_node,
                     };
                     check_input_overrides(&ctx, id, overrides, &mut children, 0, &mismatch)?;
                 }
@@ -231,6 +235,7 @@ struct OverrideContext<'a> {
     edges: &'a BTreeMap<String, Input>,
     prefix: &'a [&'a str],
     root_input: &'a str,
+    ancestor_overrides: &'a BTreeMap<String, BTreeSet<String>>,
 }
 
 fn check_input_overrides(
@@ -246,6 +251,16 @@ fn check_input_overrides(
     }
     for (dep, binding) in overrides {
         let fields = nested_fields(value(binding)?)?;
+        if ctx
+            .ancestor_overrides
+            .get(target_id)
+            .is_some_and(|set| set.contains(dep))
+        {
+            if !overridden_declaration_valid(fields)? {
+                return Err(mismatch());
+            }
+            continue;
+        }
         match ctx.raw.nodes[target_id].inputs.get(dep) {
             Some(Input::Follows(path)) if follows(fields, ctx.prefix, path)? => {
                 children

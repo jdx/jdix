@@ -454,4 +454,53 @@ fn live_nested_follows_override_marks_grandchild_input_overridden() {
             "{bad_parent}"
         );
     }
+
+    // An intermediate flake's own override of `b.inputs.c` is superseded by
+    // the root's override, so it must still be accepted when literal and
+    // rejected when non-literal.
+    let run_with_mid = |mid_flake: &str| {
+        let inputs = [
+            (
+                "a".into(),
+                FlakeInput {
+                    source: graph.nodes["a"].source.as_ref().unwrap(),
+                    files: root(mid_flake),
+                },
+            ),
+            (
+                "b".into(),
+                FlakeInput {
+                    source: graph.nodes["b"].source.as_ref().unwrap(),
+                    files: root(b_flake),
+                },
+            ),
+            (
+                "x".into(),
+                FlakeInput {
+                    source: graph.nodes["x"].source.as_ref().unwrap(),
+                    files: root(x_flake),
+                },
+            ),
+        ]
+        .into();
+        plan_locked_package_graph(&root(&app), &lock, &inputs, SYSTEM, "default")
+    };
+    let superseded_follows = r#"{
+        inputs.b.url = "github:sample/b";
+        inputs.b.inputs.c.follows = "other";
+        outputs = { self, b }: { inherit (b) value; };
+    }"#;
+    let superseded_url = r#"{
+        inputs.b.url = "github:sample/b";
+        inputs.b.inputs.c.url = "github:sample/other";
+        outputs = { self, b }: { inherit (b) value; };
+    }"#;
+    assert_eq!(run_with_mid(superseded_follows).unwrap().args, ["from-x"]);
+    assert_eq!(run_with_mid(superseded_url).unwrap().args, ["from-x"]);
+
+    let bad_superseded = superseded_follows.replace(r#""other""#, r#"(throw "computed")"#);
+    assert!(matches!(
+        run_with_mid(&bad_superseded),
+        Err(Error::Inputs(_))
+    ));
 }
