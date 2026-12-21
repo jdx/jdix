@@ -23,7 +23,9 @@ use tempfile::TempDir;
 const STORE: &str = "/nix/store/";
 const BASH: &str = "/nix/store/11111111111111111111111111111111-bash-5.2/bin/bash";
 const DEFAULT_BUILDER: &str = "22222222222222222222222222222222-default-builder.sh";
+const SOURCE_STDENV: &str = "77777777777777777777777777777777-source-stdenv.sh";
 const VENDOR_UTIL: &str = "33333333333333333333333333333333-fetch-cargo-vendor-util";
+const CACERT: &str = "88888888888888888888888888888888-nss-cacert-3.104";
 const SRC_NAME: &str = "44444444444444444444444444444444-my-crate-src";
 const STAGING_DRV: &str = "55555555555555555555555555555555-cargo-deps-vendor-staging.drv";
 const CRATE_DRV: &str = "66666666666666666666666666666666-wasm-bindgen-cli-0.2.100.tar.gz.drv";
@@ -592,6 +594,17 @@ fn fails_closed_on_unsupported_attributes() {
         ("sourceRoot", json!("subdir"), "sourceRoot is unsupported"),
         ("dontUnpack", json!(true), "dontUnpack is unsupported"),
         (
+            "doCheck",
+            json!(true),
+            "doCheck/doInstallCheck is unsupported",
+        ),
+        (
+            "doInstallCheck",
+            json!(true),
+            "doCheck/doInstallCheck is unsupported",
+        ),
+        ("doCheck", json!("1"), "doCheck is not a boolean"),
+        (
             "env",
             json!({ "CARGO_HOME": "/tmp" }),
             "custom cargo-vendor-staging env is unsupported",
@@ -1018,4 +1031,172 @@ fn closure_plan_skips_unused_cargo_vendor_sibling_src() {
             && !err.to_string().contains("requiredSystemFeatures"),
         "cargo-vendor sibling with invalid build src was chosen over valid sibling: {err}"
     );
+}
+
+#[test]
+fn realizes_cargo_vendor_staging_with_source_stdenv_wrapper() {
+    let tmp = temp_dir();
+    let builds = private_dir(&tmp, "builds");
+    let store = private_dir(&tmp, "store");
+
+    let serde_tarball =
+        make_tar_gz(&[("serde-1.0.210/Cargo.toml", b"[package]\nname = \"serde\"\n")]);
+    let serde_sum = hex::encode(sha256_bytes(&serde_tarball));
+    let cargo_lock = format!(
+        r#"version = 4
+
+[[package]]
+name = "serde"
+version = "1.0.210"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{serde_sum}"
+"#
+    );
+
+    let (out_path, sri, _) = fixed_nar_out(
+        "cargo-deps-vendor-staging",
+        &[
+            ("Cargo.lock", cargo_lock.as_bytes()),
+            ("tarballs/serde-1.0.210.tar.gz", &serde_tarball),
+        ],
+    );
+    let src_obj = stage_dir_object(
+        &store,
+        SRC_NAME,
+        &[("rust/Cargo.lock", cargo_lock.as_bytes())],
+    );
+
+    let mut drv = staging_drv_json(
+        &out_path,
+        &sri,
+        &src_obj.store_path,
+        vec![SOURCE_STDENV, DEFAULT_BUILDER, SRC_NAME],
+        json!({}),
+        &[
+            ("cargoRoot", json!("rust")),
+            ("doCheck", json!(false)),
+            ("doInstallCheck", json!(false)),
+            ("buildInputs", json!([])),
+            ("patches", json!([])),
+            ("env", json!({})),
+            (
+                "nativeBuildInputs",
+                json!([format!("{STORE}{VENDOR_UTIL}"), format!("{STORE}{CACERT}")]),
+            ),
+        ],
+    );
+    drv["args"] = json!([
+        "-e",
+        format!("{STORE}{SOURCE_STDENV}"),
+        format!("{STORE}{DEFAULT_BUILDER}"),
+    ]);
+
+    let doc = serde_json::to_vec(&json!({
+        "version": 4,
+        "derivations": { STAGING_DRV: drv },
+    }))
+    .unwrap();
+    let inputs = StoreInputs {
+        objects: vec![src_obj],
+        bindings: BTreeMap::from([(Input::Source(SRC_NAME.into()), format!("{STORE}{SRC_NAME}"))]),
+        sandbox_paths: BTreeMap::new(),
+        cores: Some(1),
+    };
+
+    let graph = BuildGraph::from_json(&doc, STAGING_DRV, &builds, &inputs).unwrap();
+    let mut fetcher = Fetcher::new(|url| {
+        assert_eq!(
+            url,
+            "https://static.crates.io/crates/serde/1.0.210/download"
+        );
+        Ok(Cursor::new(serde_tarball.clone()))
+    });
+    let outputs = graph
+        .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut fetcher)
+        .unwrap();
+    let output = &outputs["out"];
+
+    assert_eq!(output.object.store_path, out_path);
+    assert_eq!(
+        fs::read(output.object.path.join("Cargo.lock")).unwrap(),
+        cargo_lock.as_bytes()
+    );
+    assert_eq!(
+        fs::read(output.object.path.join("tarballs/serde-1.0.210.tar.gz")).unwrap(),
+        serde_tarball
+    );
+    let expected_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    for rel in ["Cargo.lock", "tarballs/serde-1.0.210.tar.gz"] {
+        let mtime = fs::symlink_metadata(output.object.path.join(rel))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(mtime, expected_mtime, "{rel} mtime should be store epoch 1");
+    }
+}
+
+#[test]
+fn rejects_cargo_vendor_staging_with_unlisted_or_non_stdenv_wrapper() {
+    let tmp = temp_dir();
+    let builds = private_dir(&tmp, "builds");
+    let store = private_dir(&tmp, "store");
+
+    let cargo_lock = "version = 4\n";
+    let (out_path, sri, _) = fixed_nar_out(
+        "cargo-deps-vendor-staging",
+        &[("Cargo.lock", cargo_lock.as_bytes())],
+    );
+    let src_obj = stage_dir_object(&store, SRC_NAME, &[("Cargo.lock", cargo_lock.as_bytes())]);
+
+    let custom_wrapper = "99999999999999999999999999999999-custom-wrapper.sh";
+    let cases = [
+        // source-stdenv.sh in args but missing from inputs.srcs
+        (SOURCE_STDENV, vec![DEFAULT_BUILDER, SRC_NAME]),
+        // wrapper in inputs.srcs but not *-source-stdenv.sh
+        (
+            custom_wrapper,
+            vec![custom_wrapper, DEFAULT_BUILDER, SRC_NAME],
+        ),
+    ];
+
+    for (wrapper, input_srcs) in cases {
+        let mut drv = staging_drv_json(
+            &out_path,
+            &sri,
+            &src_obj.store_path,
+            input_srcs,
+            json!({}),
+            &[],
+        );
+        drv["args"] = json!([
+            "-e",
+            format!("{STORE}{wrapper}"),
+            format!("{STORE}{DEFAULT_BUILDER}"),
+        ]);
+        let doc = serde_json::to_vec(&json!({
+            "version": 4,
+            "derivations": { STAGING_DRV: drv },
+        }))
+        .unwrap();
+        let inputs = StoreInputs {
+            objects: vec![src_obj.clone()],
+            bindings: BTreeMap::from([(
+                Input::Source(SRC_NAME.into()),
+                format!("{STORE}{SRC_NAME}"),
+            )]),
+            sandbox_paths: BTreeMap::new(),
+            cores: Some(1),
+        };
+        let graph = BuildGraph::from_json(&doc, STAGING_DRV, &builds, &inputs).unwrap();
+        let mut fetcher = Fetcher::new(|_| -> io::Result<Cursor<Vec<u8>>> {
+            panic!("should not download for invalid wrapper {wrapper}");
+        });
+        let err = graph
+            .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut fetcher)
+            .unwrap_err();
+        assert!(
+            matches!(err, BuildError::Unsupported(_)),
+            "wrapper={wrapper}: expected Unsupported, got {err:?}"
+        );
+    }
 }
