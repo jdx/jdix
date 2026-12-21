@@ -594,7 +594,7 @@ impl<'a> Eval<'a> {
                     Coercion::PathName,
                 )?;
                 let (text, context) = text.into_text()?;
-                if !text.starts_with('/') {
+                if !text.starts_with('/') || text.contains('\0') {
                     return Err(Error::Type("absolute path"));
                 }
                 self.charge(text.len() + 1)?;

@@ -276,6 +276,10 @@ fn to_path_preserves_derivation_context_and_drops_archive_origin() {
         Ok(Value::Bool(true))
     );
     // Dropping origin ensures toPath never grants archive read authority.
-    assert!(run("builtins.readFile (builtins.toPath ./lib)").is_err());
+    assert_eq!(
+        run("builtins.readFile ./lib/version"),
+        Ok(Value::String("test".into()))
+    );
+    assert!(run("builtins.readFile (builtins.toPath ./lib/version)").is_err());
     assert!(run("import (builtins.toPath ./lib)").is_err());
 }
