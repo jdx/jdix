@@ -446,9 +446,40 @@ fn executable(meta: &fs::Metadata) -> Option<bool> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const STORE_MTIME: rustix::fs::Timespec = rustix::fs::Timespec {
+    tv_sec: 1,
+    tv_nsec: 0,
+};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn normalize_mtime(path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
+    utimensat(
+        CWD,
+        path,
+        &Timestamps {
+            last_access: Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_OMIT,
+            },
+            last_modification: STORE_MTIME,
+        },
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(std::io::Error::from)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn normalize_mtime(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Make regular files read-only, executable for everyone exactly when the
-/// owner could execute them, as Nix does after a build. Directories keep
-/// their modes, which neither the NAR nor relocation records.
+/// owner could execute them, and reset modification times of files,
+/// directories and symlinks to one second after the Unix epoch, as Nix does
+/// after a build. Directories keep their modes, which neither the NAR nor
+/// relocation records.
 pub(super) fn canonicalize(path: &Path, depth: usize) -> Result<(), BuildError> {
     if depth > 256 {
         return Err(BuildError::Output(path.to_owned()));
@@ -473,6 +504,9 @@ pub(super) fn canonicalize(path: &Path, depth: usize) -> Result<(), BuildError> 
             0o444
         };
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    if meta.is_dir() || meta.is_file() || meta.is_symlink() {
+        normalize_mtime(path)?;
     }
     Ok(())
 }
@@ -673,6 +707,49 @@ mod tests {
         canonicalize(&tmp.path().join("out"), 0).unwrap();
         let mode = fs::metadata(dir.join("tool")).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o555);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn canonicalizes_modes_and_resets_mtimes_to_store_epoch() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("out");
+        let sub = root.join("dir");
+        let bin = root.join("bin");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let data = sub.join("refdb.h");
+        let tool = bin.join("tool");
+        let link = root.join("link");
+        let dangling = root.join("dangling");
+        fs::write(&data, "header").unwrap();
+        fs::write(&tool, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("dir/refdb.h", &link).unwrap();
+        symlink("missing-target", &dangling).unwrap();
+
+        canonicalize(&root, 0).unwrap();
+
+        for path in [&root, &sub, &bin, &data, &tool, &link, &dangling] {
+            let meta = fs::symlink_metadata(path).unwrap();
+            assert_eq!(meta.mtime(), 1, "expected mtime 1 for {}", path.display());
+            assert_eq!(
+                meta.mtime_nsec(),
+                0,
+                "expected mtime_nsec 0 for {}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            fs::metadata(&data).unwrap().permissions().mode() & 0o7777,
+            0o444
+        );
+        assert_eq!(
+            fs::metadata(&tool).unwrap().permissions().mode() & 0o7777,
+            0o555
+        );
     }
 
     #[test]
