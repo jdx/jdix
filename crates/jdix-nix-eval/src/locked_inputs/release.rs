@@ -28,7 +28,8 @@ fn release(url: &str) -> Option<Release<'_>> {
     let (name, file) = path.rsplit_once('/')?;
     let (stem, short_rev) = name.rsplit_once('.')?;
     // Unstable channels use YY.MMpreBUILD. Stable NixOS releases repeat
-    // the series in the directory and in the channel name before .BUILD.
+    // the series in the directory and in the channel name before .BUILD
+    // or betaBUILD.
     let (channel, (series, build)) = if let Some(v) = stem.strip_prefix("nixos/unstable/nixos-") {
         ("nixos-unstable", v.split_once("pre")?)
     } else if let Some(v) = stem.strip_prefix("nixos/unstable-small/nixos-") {
@@ -37,7 +38,9 @@ fn release(url: &str) -> Option<Release<'_>> {
         ("nixpkgs-unstable", v.split_once("pre")?)
     } else {
         let (dir, release) = stem.strip_prefix("nixos/")?.split_once('/')?;
-        let (channel, build) = release.rsplit_once('.')?;
+        let (channel, build) = release
+            .rsplit_once("beta")
+            .or_else(|| release.rsplit_once('.'))?;
         if channel.strip_prefix("nixos-")? != dir {
             return None;
         }
@@ -47,10 +50,10 @@ fn release(url: &str) -> Option<Release<'_>> {
     (matches!(file, "nixexprs.tar.xz" | "nixexprs.tar.zst")
         && year.len() == 2
         && year.bytes().all(|b| b.is_ascii_digit())
-        && matches!(month, "05" | "11")
+        && matches!(month, "03" | "04" | "05" | "09" | "10" | "11" | "12")
         && !build.is_empty()
         && build.bytes().all(|b| b.is_ascii_digit())
-        && short_rev.len() == 12
+        && (11..=12).contains(&short_rev.len())
         && short_rev
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
@@ -78,14 +81,23 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
             .ok_or_else(unsupported)
     };
     let release = release(text("url")?).ok_or_else(unsupported)?;
-    let rev = text("rev")?;
     let nar_hash = text("narHash")?;
-    if !revision(rev) || rev.bytes().all(|b| b == b'0') || !sha256_sri(nar_hash) {
+    if !sha256_sri(nar_hash) {
         return Err(Error::InvalidSource(id.into()));
     }
-    if !rev.starts_with(release.short_rev) {
-        return Err(unsupported());
-    }
+    let rev = match attrs.get("rev") {
+        Some(value) => {
+            let rev = value.as_str().ok_or_else(unsupported)?;
+            if !revision(rev) || rev.bytes().all(|b| b == b'0') {
+                return Err(Error::InvalidSource(id.into()));
+            }
+            if !rev.starts_with(release.short_rev) {
+                return Err(unsupported());
+            }
+            rev
+        }
+        None => "",
+    };
     let modified = attrs
         .get("lastModified")
         .and_then(|v| v.as_u64())
