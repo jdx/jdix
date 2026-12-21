@@ -157,6 +157,10 @@ enum Method {
 enum Hash {
     Sha256([u8; 32]),
     Sha512([u8; 64]),
+    /// Legacy hashes: accepted only via signed binary cache substitution
+    /// (verified by signed SHA-256 narinfo), never for local downloads.
+    Sha1([u8; 20]),
+    Md5([u8; 16]),
 }
 
 impl Hash {
@@ -164,6 +168,8 @@ impl Hash {
         match self {
             Hash::Sha256(h) => format!("sha256-{}", BASE64_STANDARD.encode(h)),
             Hash::Sha512(h) => format!("sha512-{}", BASE64_STANDARD.encode(h)),
+            Hash::Sha1(h) => format!("sha1-{}", BASE64_STANDARD.encode(h)),
+            Hash::Md5(h) => format!("md5-{}", BASE64_STANDARD.encode(h)),
         }
     }
 }
@@ -537,6 +543,22 @@ impl Fixed {
                 };
                 (Hash::Sha512(h), fixed)
             }
+            "sha1" => {
+                let h = decode(digest).ok_or_else(bad)?;
+                let fixed = match method {
+                    Method::Flat => FixedHash::FlatSha1(h),
+                    Method::Nar => FixedHash::NarSha1(h),
+                };
+                (Hash::Sha1(h), fixed)
+            }
+            "md5" => {
+                let h = decode(digest).ok_or_else(bad)?;
+                let fixed = match method {
+                    Method::Flat => FixedHash::FlatMd5(h),
+                    Method::Nar => FixedHash::NarMd5(h),
+                };
+                (Hash::Md5(h), fixed)
+            }
             other => return Err(unsupported(&format!("{other} output hash"))),
         };
         let path = FixedOutput::from_hash(&json.name, fixed)
@@ -550,42 +572,46 @@ impl Fixed {
             Invalid(reason) => Invalid(format!("{drv}: {reason}")),
             e => e,
         })?;
-        let recipe = match &json.structured_attrs {
-            Some(Attrs(attrs)) => {
-                if attrs.contains_key("urls") {
-                    recipe(attrs, method, hash, &inputs, input_outputs, inline_mirrors)
-                } else if is_fetchgit_builder(&json, attrs, &inputs) {
-                    fetchgit_recipe(&json, attrs, method, hash)
-                } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
-                    cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
-                } else {
-                    Err("unsupported fetcher without fetchurl's urls".into())
+        let recipe = if matches!(hash, Hash::Sha1(_) | Hash::Md5(_)) {
+            Err(format!("unsupported local download for {algo} output hash"))
+        } else {
+            match &json.structured_attrs {
+                Some(Attrs(attrs)) => {
+                    if attrs.contains_key("urls") {
+                        recipe(attrs, method, hash, &inputs, input_outputs, inline_mirrors)
+                    } else if is_fetchgit_builder(&json, attrs, &inputs) {
+                        fetchgit_recipe(&json, attrs, method, hash)
+                    } else if cargo_vendor::is_cargo_vendor_staging(&json, attrs, &inputs) {
+                        cargo_vendor::recipe(&json, attrs, method, hash, &inputs, input_outputs)
+                    } else {
+                        Err("unsupported fetcher without fetchurl's urls".into())
+                    }
                 }
-            }
-            None => {
-                let module = (method == Method::Nar)
-                    .then(|| go_proxy::recipe(&json, &inputs))
-                    .flatten()
-                    .map(Ok);
-                module
-                    .or_else(|| {
-                        zig_mirrors(&json, method, hash, &inputs, input_outputs, inline_mirrors)
-                    })
-                    .or_else(|| pypi::recipe(&json, method, &inputs))
-                    .or_else(|| {
-                        unstructured_fetchurl(
-                            &json,
-                            method,
-                            hash,
-                            &inputs,
-                            input_outputs,
-                            inline_mirrors,
-                        )
-                    })
-                    .or_else(|| inline_shell_file(&json, method, &inputs))
-                    .unwrap_or_else(|| {
-                        Err("unsupported fetcher without structured fetchurl attributes".into())
-                    })
+                None => {
+                    let module = (method == Method::Nar)
+                        .then(|| go_proxy::recipe(&json, &inputs))
+                        .flatten()
+                        .map(Ok);
+                    module
+                        .or_else(|| {
+                            zig_mirrors(&json, method, hash, &inputs, input_outputs, inline_mirrors)
+                        })
+                        .or_else(|| pypi::recipe(&json, method, &inputs))
+                        .or_else(|| {
+                            unstructured_fetchurl(
+                                &json,
+                                method,
+                                hash,
+                                &inputs,
+                                input_outputs,
+                                inline_mirrors,
+                            )
+                        })
+                        .or_else(|| inline_shell_file(&json, method, &inputs))
+                        .unwrap_or_else(|| {
+                            Err("unsupported fetcher without structured fetchurl attributes".into())
+                        })
+                }
             }
         };
         Ok(Self {
@@ -679,6 +705,10 @@ impl Fixed {
         match (self.method, self.hash) {
             (Method::Nar, Hash::Sha256(digest)) => Ok(FixedHash::Nar(digest)),
             (Method::Nar, Hash::Sha512(digest)) => Ok(FixedHash::NarSha512(digest)),
+            (Method::Nar, Hash::Sha1(_) | Hash::Md5(_)) => Err(Unsupported(format!(
+                "{}: unsupported hash algorithm for supplied NAR",
+                self.drv
+            ))),
             (Method::Flat, _) => Err(Invalid(format!(
                 "{}: a supplied NAR requires a recursive output",
                 self.drv
@@ -919,7 +949,9 @@ impl Fixed {
                 if nix32(&nar_digest::<Sha256>(&path)?.into()) != item.object.nar_hash {
                     continue;
                 }
-                self.verify(&path)?;
+                if !matches!(self.hash, Hash::Sha1(_) | Hash::Md5(_)) {
+                    self.verify(&path)?;
+                }
                 return Ok(Some(LocalObject {
                     store_path,
                     nar_hash: item.object.nar_hash.clone(),
@@ -941,6 +973,12 @@ impl Fixed {
         let matches = match (self.method, self.hash) {
             (Method::Nar, Hash::Sha256(h)) => nar_digest::<Sha256>(path)?[..] == h,
             (Method::Nar, Hash::Sha512(h)) => nar_digest::<Sha512>(path)?[..] == h,
+            (_, Hash::Sha1(_) | Hash::Md5(_)) => {
+                return Err(Unsupported(format!(
+                    "fixed-output derivation {}: unsupported local verification for legacy output hash",
+                    self.drv
+                )));
+            }
             (Method::Flat, hash) => {
                 let meta = path.symlink_metadata()?;
                 if !meta.is_file() || executable(&meta) {
@@ -950,6 +988,7 @@ impl Fixed {
                 match hash {
                     Hash::Sha256(h) => file_digest::<Sha256>(&mut file)?[..] == h,
                     Hash::Sha512(h) => file_digest::<Sha512>(&mut file)?[..] == h,
+                    Hash::Sha1(_) | Hash::Md5(_) => unreachable!(),
                 }
             }
         };

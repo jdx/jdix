@@ -395,9 +395,15 @@ impl<'a> Eval<'a> {
             // Nix skips only '\n' on unpadded SRI hashes (for example devbox's
             // trailing '\n'), and on padded SRI hashes accepts trailing ASCII
             // whitespace as well as one extra '=' in SHA-256 SRI (for example
-            // nixpkgs' Python 3.13.16). Keep the original spelling in the
-            // recipe. Only the output digest uses the canonical form.
-            let digest = if hash.starts_with("sha256-") || hash.starts_with("sha512-") {
+            // nixpkgs' Python 3.13.16) or single '=' padding on 2-pad SHA-512/MD5
+            // SRI (for example nixpkgs' ghostscript-10.02.1). Keep the original
+            // spelling in the recipe. Only the output digest uses the canonical
+            // form.
+            let digest = if hash.starts_with("sha256-")
+                || hash.starts_with("sha512-")
+                || hash.starts_with("sha1-")
+                || hash.starts_with("md5-")
+            {
                 let trimmed = hash.trim_end_matches(|c: char| c.is_ascii_whitespace());
                 if trimmed.ends_with('=') {
                     trimmed
@@ -410,7 +416,15 @@ impl<'a> Eval<'a> {
             let digest = digest
                 .strip_suffix('=')
                 .filter(|s| {
-                    s.starts_with("sha256-") && s.len() == "sha256-".len() + 44 && s.ends_with('=')
+                    (s.starts_with("sha256-")
+                        && s.len() == "sha256-".len() + 44
+                        && s.ends_with('='))
+                        || (s.starts_with("sha512-")
+                            && s.len() == "sha512-".len() + 86
+                            && !s.ends_with('='))
+                        || (s.starts_with("md5-")
+                            && s.len() == "md5-".len() + 22
+                            && !s.ends_with('='))
                 })
                 .unwrap_or(digest);
             let hash = FixedHash::parse(digest, algo, mode)

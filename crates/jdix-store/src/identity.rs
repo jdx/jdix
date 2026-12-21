@@ -80,6 +80,10 @@ impl FixedOutput {
             FixedHash::Nar(h) => Self::nar(name, h),
             FixedHash::FlatSha512(h) => Self::from_output_fingerprint(name, "sha512", &hex(&h)),
             FixedHash::NarSha512(h) => Self::from_output_fingerprint(name, "r:sha512", &hex(&h)),
+            FixedHash::FlatSha1(h) => Self::from_output_fingerprint(name, "sha1", &hex(&h)),
+            FixedHash::NarSha1(h) => Self::from_output_fingerprint(name, "r:sha1", &hex(&h)),
+            FixedHash::FlatMd5(h) => Self::from_output_fingerprint(name, "md5", &hex(&h)),
+            FixedHash::NarMd5(h) => Self::from_output_fingerprint(name, "r:md5", &hex(&h)),
         }
     }
 
@@ -212,6 +216,107 @@ mod tests {
             FixedOutput::from_hash("demo", FixedHash::Nar(hash)).unwrap(),
             FixedOutput::nar("demo", hash).unwrap()
         );
+    }
+
+    // Synthetic SHA-1 and MD5 vectors checked with an offline Nix 2.36.1 store.
+    #[test]
+    fn flat_and_recursive_sha1_and_md5_fixed_outputs() {
+        use crate::derivation::{Derivation, FixedHash, Input};
+        use std::collections::BTreeMap;
+
+        let sha1_payload: [u8; 20] = [
+            0x46, 0x20, 0x0b, 0x71, 0x52, 0xb9, 0x7e, 0x2f, 0x4b, 0x50, 0xf1, 0x61, 0x37, 0xb1,
+            0x79, 0x31, 0x12, 0x64, 0x01, 0x5a,
+        ];
+        let md5_payload: [u8; 16] = [
+            0x32, 0x1c, 0x3c, 0xf4, 0x86, 0xed, 0x50, 0x91, 0x64, 0xed, 0xec, 0x1e, 0x19, 0x81,
+            0xfe, 0xc8,
+        ];
+        let sha1_hex = "46200b7152b97e2f4b50f16137b179311264015a";
+        let md5_hex = "321c3cf486ed509164edec1e1981fec8";
+
+        for (hash, algo, mode, expected_out, expected_drv, expected_dep_out) in [
+            (
+                FixedHash::FlatSha1(sha1_payload),
+                "sha1",
+                "flat",
+                "/nix/store/h7vlc41yl8rk9qv38wd15v5ajc7jq1as-demo",
+                "/nix/store/wp9fi9dzsgk6l517j10rjbzb9q65nmhd-demo.drv",
+                "/nix/store/r2kycicrz101f2wfs6yqhncxqs32f78p-next",
+            ),
+            (
+                FixedHash::NarSha1(sha1_payload),
+                "sha1",
+                "recursive",
+                "/nix/store/g32adn0n4hrsk1hf5bliqax50hgsr6w1-demo",
+                "/nix/store/gl3laqzzambi0502jjcl90cxccri9frh-demo.drv",
+                "/nix/store/435fh8zgii3k181j3prwg27lvfka749j-next",
+            ),
+            (
+                FixedHash::FlatMd5(md5_payload),
+                "md5",
+                "flat",
+                "/nix/store/jnl44dj45jw95j5ccdm8vwvww0fklgil-demo",
+                "/nix/store/kjbmy2h2014mpibx4flfiavp39mspvh6-demo.drv",
+                "/nix/store/83ifqh2gnygfw2ipwsnmvjr878sg697x-next",
+            ),
+            (
+                FixedHash::NarMd5(md5_payload),
+                "md5",
+                "recursive",
+                "/nix/store/fv7k8xaqnscdlrky92h9s3bn2d08ww8m-demo",
+                "/nix/store/jw80bayf4ygkhfjb8hll3c7a6s3jxvkp-demo.drv",
+                "/nix/store/2lvppdgnyw192ydcm52x1n984p51b55d-next",
+            ),
+        ] {
+            let fixed = FixedOutput::from_hash("demo", hash).unwrap();
+            assert_eq!(fixed.path, expected_out);
+
+            let hex_val = if algo == "sha1" { sha1_hex } else { md5_hex };
+            let drv = Derivation {
+                name: "demo",
+                outputs: BTreeSet::from(["out"]),
+                inputs: BTreeMap::new(),
+                sources: BTreeSet::new(),
+                system: "x86_64-linux",
+                builder: "/dummy",
+                args: vec![],
+                env: BTreeMap::from([
+                    ("builder", "/dummy"),
+                    ("name", "demo"),
+                    ("outputHash", hex_val),
+                    ("outputHashAlgo", algo),
+                    ("outputHashMode", mode),
+                    ("system", "x86_64-linux"),
+                ]),
+            };
+            let computed = drv.compute_fixed(hash).unwrap();
+            assert_eq!(computed.drv_path, expected_drv);
+            assert_eq!(computed.output, fixed);
+
+            let next = Derivation {
+                name: "next",
+                outputs: BTreeSet::from(["out"]),
+                inputs: BTreeMap::from([(
+                    computed.drv_path.as_str(),
+                    Input {
+                        input_hash: computed.output.input_hash,
+                        outputs: BTreeSet::from(["out"]),
+                    },
+                )]),
+                sources: BTreeSet::new(),
+                system: "x86_64-linux",
+                builder: "/dummy",
+                args: vec![],
+                env: BTreeMap::from([
+                    ("builder", "/dummy"),
+                    ("name", "next"),
+                    ("system", "x86_64-linux"),
+                    ("x", computed.output.path.as_str()),
+                ]),
+            };
+            assert_eq!(next.compute().unwrap().outputs["out"], expected_dep_out);
+        }
     }
 
     fn digest(hex: &str) -> [u8; 32] {
