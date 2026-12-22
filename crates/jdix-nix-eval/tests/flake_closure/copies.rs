@@ -171,6 +171,12 @@ fn a_parent_join_can_return_to_its_own_archive_only() {
     for expr in [
         format!(r#"import (./. + "/../{name}/dev/name.nix")"#),
         format!(r#"import (./dev + "/../.." + "/{name}/dev/name.nix")"#),
+        // The path limit counts only the part below the root.
+        format!(
+            r#"let own = "/../{name}"; long = "/{part}/{part}"; in
+              assert ./. + (own + long) == ./. + own + long; import ./dev/name.nix"#,
+            part = "a".repeat(240)
+        ),
     ] {
         let result = test(&expr).unwrap();
         assert!(result.drv_path.ends_with("-flattened-root.drv"), "{expr}");

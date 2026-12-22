@@ -200,7 +200,8 @@ impl<'a> Eval<'a> {
     /// above the root. No file has a component over 255 bytes, so a join
     /// whose only fault is such a component, possibly the base's own name
     /// extended by the text, is an inert lexical path with the text
-    /// `toString` shows. Other invalid names still fail, as for short names.
+    /// `toString` shows. Other invalid names inside the tree still fail, as
+    /// for short names. An inert path may contain them, as in Nix.
     fn append_to_path(
         &mut self,
         base: Rc<crate::bundle::SourcePath>,
@@ -265,7 +266,10 @@ impl<'a> Eval<'a> {
         text: &str,
         origin: Option<Rc<crate::bundle::SourcePath>>,
     ) -> Result<Head<'a>> {
-        let joined = lexical_join(text)?;
+        if text.contains('\0') {
+            return Err(Error::InvalidSourcePath);
+        }
+        let joined = crate::parse::canonical_absolute(text);
         // Keep the origin through intermediate joins, such as
         // dirOf ./. + "/" + baseNameOf ./., which pass through /nix/store.
         if let Some(path) = &origin {
@@ -282,20 +286,10 @@ impl<'a> Eval<'a> {
                 }
             }
         }
+        // A path in the source has its own limit, on the part below the root.
+        if joined.len() > crate::bundle::MAX_PATH {
+            return Err(Error::InvalidSourcePath);
+        }
         Ok(Head::LexicalPath(joined.into(), origin))
     }
-}
-
-/// The canonical text of a lexical join. Its input is bounded by the work
-/// already charged, and its result by the longest path an archive allows.
-#[cfg(feature = "verified-sources")]
-fn lexical_join(text: &str) -> Result<String> {
-    if text.contains('\0') {
-        return Err(Error::InvalidSourcePath);
-    }
-    let joined = crate::parse::canonical_absolute(text);
-    if joined.len() > crate::bundle::MAX_PATH {
-        return Err(Error::InvalidSourcePath);
-    }
-    Ok(joined)
 }
