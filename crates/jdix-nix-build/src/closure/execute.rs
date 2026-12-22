@@ -2,7 +2,7 @@
 use super::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, STORE};
 use crate::derivation::{FixedSource, store::nix32};
 use crate::{BuildCache, BuildError, Fetcher, LocalObject, Request, StoreOutput};
-use jdix_store::source::SourceSnapshot;
+use jdix_store::source::{ClosureFiles, ClosureObject, SourceSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
@@ -219,9 +219,22 @@ impl ClosurePlan {
                 self.store_path
             )));
         }
+        let files = closure
+            .iter()
+            .map(|object| {
+                let file = ClosureObject {
+                    path: object.path.clone(),
+                    nar_hash: object.nar_hash.clone(),
+                    references: object.references.clone(),
+                };
+                (object.store_path.clone(), file)
+            })
+            .collect();
         // A run and its replay both capture here, so evaluation learns the
         // same references from either.
-        Ok(snapshot.with_references(root.references.clone()))
+        Ok(snapshot
+            .with_references(root.references.clone())
+            .with_closure(ClosureFiles::new(files)))
     }
 
     pub(super) fn realize<R: Read>(

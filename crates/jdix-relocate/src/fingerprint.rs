@@ -52,7 +52,7 @@ pub enum Check<'a> {
 
 pub(crate) const MAGIC: &[u8] = b"mise-pkg relocation fingerprint\0";
 /// Change with the manifest's layout or what it records.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// Larger than the manifest of any prefix this would accept.
 const MANIFEST_LIMIT: u64 = 1 << 30;
 /// Relocation allows 256 levels below each object's root, which is one
@@ -130,6 +130,7 @@ fn binding(prefix: &Path, closure: &[StoreObject]) -> Vec<u8> {
     out.extend_from_slice(MAGIC);
     put_u32(&mut out, FORMAT);
     put_u32(&mut out, TRANSFORM_VERSION);
+    put_bytes(&mut out, COUNTED.as_bytes());
     put_bytes(&mut out, prefix.as_os_str().as_bytes());
     put_u64(&mut out, closure.len() as u64);
     for object in closure {
@@ -539,32 +540,47 @@ fn put_report(out: &mut Vec<u8>, report: &Report) {
         put_bytes(out, object.path.as_os_str().as_bytes());
         out.extend_from_slice(&object.tree_sha256);
     }
-    for count in counts(report) {
-        put_u64(out, count as u64);
-    }
+    put_counts(out, report);
     put_u64(out, report.dangling.len() as u64);
     for path in &report.dangling {
         put_bytes(out, path.as_bytes());
     }
 }
 
-fn counts(report: &Report) -> [usize; 13] {
-    [
-        report.text_files_changed,
-        report.elf_files_changed,
-        report.terminfo_files_changed,
-        report.python_bytecode_changed,
-        report.python_source_hashes_changed,
-        report.macho_files_signed,
-        report.archives_changed,
-        report.zsh_wordcode_changed,
-        report.typelib_files_changed,
-        report.ghc_iface_files_changed,
-        report.ghc_pkg_db_files_changed,
-        report.jimage_files_changed,
-        report.links_changed,
-    ]
+/// The counts of a report, in the order a manifest records them.
+macro_rules! counts {
+    ($($field:ident),* $(,)?) => {
+        /// Bound to every manifest: builds that count different kinds of
+        /// files don't read each other's reports, even when they share
+        /// [TRANSFORM_VERSION] between releases.
+        const COUNTED: &str = concat!($(stringify!($field), ","),*);
+
+        fn put_counts(out: &mut Vec<u8>, report: &Report) {
+            $(put_u64(out, report.$field as u64);)*
+        }
+
+        fn read_counts(input: &mut Input<'_>, report: &mut Report) -> Option<()> {
+            $(report.$field = input.count()?;)*
+            Some(())
+        }
+    };
 }
+counts!(
+    text_files_changed,
+    elf_files_changed,
+    terminfo_files_changed,
+    python_bytecode_changed,
+    python_source_hashes_changed,
+    macho_files_signed,
+    archives_changed,
+    zsh_wordcode_changed,
+    typelib_files_changed,
+    ghc_iface_files_changed,
+    ghc_pkg_db_files_changed,
+    jimage_files_changed,
+    ocaml_files_changed,
+    links_changed,
+);
 
 /// The rest of a manifest being read. Every read checks its bounds.
 struct Input<'a>(&'a [u8]);
@@ -620,25 +636,7 @@ fn report(input: &mut Input<'_>) -> Option<Report> {
             tree_sha256,
         });
     }
-    let mut counts = [0; 13];
-    for count in &mut counts {
-        *count = input.count()?;
-    }
-    [
-        report.text_files_changed,
-        report.elf_files_changed,
-        report.terminfo_files_changed,
-        report.python_bytecode_changed,
-        report.python_source_hashes_changed,
-        report.macho_files_signed,
-        report.archives_changed,
-        report.zsh_wordcode_changed,
-        report.typelib_files_changed,
-        report.ghc_iface_files_changed,
-        report.ghc_pkg_db_files_changed,
-        report.jimage_files_changed,
-        report.links_changed,
-    ] = counts;
+    read_counts(input, &mut report)?;
     let dangling = input.count()?;
     let mut paths = BTreeSet::new();
     for _ in 0..dangling {
