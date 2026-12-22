@@ -927,12 +927,28 @@ fn check_segments<Elf: FileHeader<Endian = LittleEndian>>(
         };
         let addr = get(elf::DT_STRTAB)?;
         let size = get(elf::DT_STRSZ)?;
+        // `patchelf` can grow the table across the end of a segment into the
+        // next one. That is still one range if the next segment goes on right
+        // there, in the file and in memory. `joined` is such a range so far:
+        // its file offset, address and length, and whether it can go on.
+        let mut joined = (0_u64, 0_u64, 0_u64, false);
         let table = segments
             .iter()
             .filter(|p| p.p_type(endian) == elf::PT_LOAD)
             .find_map(|p| {
-                let (offset, len) = p.file_range(endian);
-                let skip = addr.checked_sub(p.p_vaddr(endian).into())?;
+                let (next, file) = p.file_range(endian);
+                let next_addr: u64 = p.p_vaddr(endian).into();
+                let memory: u64 = p.p_memsz(endian).into();
+                let (mut offset, mut vaddr, mut len, whole) = joined;
+                let follows = whole
+                    && offset.checked_add(len) == Some(next)
+                    && vaddr.checked_add(len) == Some(next_addr);
+                if !follows {
+                    (offset, vaddr, len) = (next, next_addr, 0);
+                }
+                len = len.saturating_add(file.min(memory));
+                joined = (offset, vaddr, len, file == memory);
+                let skip = addr.checked_sub(vaddr)?;
                 (skip.checked_add(size)? <= len).then_some(())?;
                 Some((offset.checked_add(skip)?, size))
             })
