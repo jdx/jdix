@@ -203,6 +203,23 @@ class ErrorTailTest(unittest.TestCase):
             with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 8):
                 self.assertEqual(scoreboard.log_tail(log, max_bytes=6), "2|step")
 
+    def test_quoted_source_is_dropped_when_only_part_of_its_line_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            log.write_text("  at /nix/store/x/a.nix:1:1:\n   1| " + "secret" * 20 + "\n")
+            with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 8):
+                self.assertEqual(scoreboard.log_tail(log, max_bytes=4), "1:1:")
+                with mock.patch.object(scoreboard, "LOG_TAIL_MAX_READ_BYTES", 32):
+                    self.assertEqual(scoreboard.log_tail(log, max_bytes=4), "")
+
+    def test_numbered_lines_past_the_read_limit_are_dropped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            log.write_text("  at /nix/store/x/a.nix:1:1:\n" + "   1| secret\n" * 40 + "end\n")
+            with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 16), \
+                    mock.patch.object(scoreboard, "LOG_TAIL_MAX_READ_BYTES", 64):
+                self.assertEqual(scoreboard.log_tail(log, max_bytes=8), "end")
+
 
 class ScoreboardFixesTest(unittest.TestCase):
     def test_enumerate_project_inits_ifd_cache_and_keeps_seed_error(self):
