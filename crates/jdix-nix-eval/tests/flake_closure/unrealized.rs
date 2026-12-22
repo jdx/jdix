@@ -1068,6 +1068,20 @@ mod closure {
     }
 
     #[test]
+    fn a_closure_object_beyond_the_work_left_is_not_read() {
+        let fixture = Fixture::new();
+        // A sparse file that would take many minutes to hash.
+        let data = fs::File::options()
+            .write(true)
+            .open(fixture.dir.path().join("low/data"))
+            .unwrap();
+        data.set_len(1 << 40).unwrap();
+        let query = r#"builtins.pathExists (low + "/ld.so")"#;
+        let error = evaluate_in(&fixture, query).unwrap_err();
+        assert_eq!(error.root(), &Error::Limit);
+    }
+
+    #[test]
     fn closure_paths_stay_unreadable_before_their_output_is_read() {
         // Nothing has read `top` when the literal path is checked, so the
         // demand for it never comes.

@@ -482,6 +482,7 @@ pub fn resolve_installable_at_with_git(
 /// also use `readFile`, `readDir`, `readFileType`, `pathExists` and `hashFile`
 /// on the other objects of its runtime closure, through links or by their
 /// store path. It can't import code by such a path.
+/// An object costs work for each byte of its NAR when an evaluation first uses it.
 /// Every output and closure object actually read is recorded in [FlakeClosure::imported_outputs]
 /// with its verified NAR digest so realization can bind any reused output to
 /// the exact bytes evaluation read.

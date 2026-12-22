@@ -9,14 +9,14 @@ use std::sync::{Arc, OnceLock};
 mod verify;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod verify {
-    use super::Node;
+    use super::{ClosureSize, Node};
     use std::{fs::File, io, path::Path};
 
     pub(super) fn open_file(_: &Path) -> io::Result<File> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    pub(super) fn index(_: &Path, _: &str, _: usize) -> io::Result<(Node, usize)> {
+    pub(super) fn index(_: &Path, _: &str, _: ClosureSize) -> io::Result<(Node, ClosureSize)> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }
@@ -51,15 +51,16 @@ pub struct ClosureFiles(Arc<BTreeMap<String, Slot>>);
 #[derive(Debug)]
 struct Slot {
     object: ClosureObject,
-    index: OnceLock<(Node, usize)>,
+    index: OnceLock<(Node, ClosureSize)>,
 }
 
 impl Slot {
-    // An object with more than `max` entries is `QuotaExceeded`. Its index
-    // is dropped as soon as the walk finds one entry too many.
-    fn index(&self, max: usize) -> io::Result<&(Node, usize)> {
+    // An object over `max` is `QuotaExceeded`. The walk stops, and drops its
+    // index, at one entry too many or before it reads a byte too many.
+    fn index(&self, max: ClosureSize) -> io::Result<&(Node, ClosureSize)> {
         if let Some(index) = self.index.get() {
-            return match index.1 <= max {
+            let size = index.1;
+            return match size.entries <= max.entries && size.bytes <= max.bytes {
                 true => Ok(index),
                 false => Err(io::ErrorKind::QuotaExceeded.into()),
             };
@@ -105,15 +106,32 @@ pub enum ClosureEntry {
     Symlink,
 }
 
+/// The size of a [ClosureFiles] object, or a bound on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosureSize {
+    /// Entries, with the root. The index of the object keeps them in memory.
+    pub entries: usize,
+    /// Bytes of the object's NAR, which building the index reads and hashes.
+    pub bytes: u64,
+}
+
+impl ClosureSize {
+    /// A bound that admits every object.
+    pub const MAX: Self = Self {
+        entries: usize::MAX,
+        bytes: u64::MAX,
+    };
+}
+
 /// Work that a [ClosureFiles] lookup reports.
 pub enum ClosureVisit<'a> {
-    /// The lookup is about to consult this object, which can build an index
-    /// of its entries and keep it. Lower the number to the most entries the
-    /// index may have. The lookup of a larger object is `QuotaExceeded`.
-    Index(&'a ClosureObject, &'a mut usize),
+    /// The lookup is about to consult this object, which can read it to build
+    /// an index and keep that. Lower the size to the largest object allowed.
+    /// The lookup of a larger object is `QuotaExceeded`.
+    Index(&'a ClosureObject, &'a mut ClosureSize),
     /// The lookup consults this object, which matches its NAR hash and has
-    /// this many entries in memory.
-    Object(&'a str, &'a ClosureObject, usize),
+    /// this size, whether or not this lookup built the index.
+    Object(&'a str, &'a ClosureObject, ClosureSize),
     /// The lookup processes this many bytes of names.
     Bytes(usize),
 }
@@ -202,10 +220,10 @@ impl ClosureFiles {
                         .0
                         .get_key_value(&format!("{STORE}{name}"))
                         .ok_or_else(outside)?;
-                    let mut max = usize::MAX;
+                    let mut max = ClosureSize::MAX;
                     visit(ClosureVisit::Index(&slot.object, &mut max))?;
-                    let (root, entries) = slot.index(max)?;
-                    visit(ClosureVisit::Object(store_path, &slot.object, *entries))?;
+                    let (root, size) = slot.index(max)?;
+                    visit(ClosureVisit::Object(store_path, &slot.object, *size))?;
                     at = Some(ClosureLocation {
                         store_path,
                         object: &slot.object,
@@ -439,16 +457,16 @@ mod tests {
     }
 
     #[test]
-    fn an_object_with_too_many_entries_leaves_no_index() {
+    fn an_object_over_the_bound_leaves_no_index() {
         let dir = tempfile::tempdir().unwrap();
         let files = closure(dir.path());
-        let find = |allowed| {
+        let find = |entries, bytes| {
             let mut counted = None;
             files
                 .resolve(LOW, "data", true, |visit| {
                     match visit {
-                        ClosureVisit::Index(_, max) => *max = allowed,
-                        ClosureVisit::Object(_, _, entries) => counted = Some(entries),
+                        ClosureVisit::Index(_, max) => *max = ClosureSize { entries, bytes },
+                        ClosureVisit::Object(_, _, size) => counted = Some(size),
                         ClosureVisit::Bytes(_) => {}
                     }
                     Ok(())
@@ -457,16 +475,26 @@ mod tests {
                 .map_err(|error| error.kind())
         };
         let indexed = || files.0[LOW].index.get().is_some();
-        // The root, `data`, `lib` and its three entries.
-        for allowed in [0, 1, 5] {
-            assert_eq!(find(allowed), Err(io::ErrorKind::QuotaExceeded));
-            assert!(!indexed(), "{allowed}");
+        // The root, `data`, `lib` and its three entries, and the whole NAR.
+        let snapshot = SourceSnapshot::capture_output(&dir.path().join("b")).unwrap();
+        let size = ClosureSize {
+            entries: 6,
+            bytes: snapshot.index().unwrap().nar_size() as u64,
+        };
+        let over = [(0, u64::MAX), (1, u64::MAX), (5, u64::MAX)]
+            .into_iter()
+            .chain([0, 1, 100, size.bytes - 1].map(|bytes| (6, bytes)));
+        for (entries, bytes) in over.clone() {
+            assert_eq!(find(entries, bytes), Err(io::ErrorKind::QuotaExceeded));
+            assert!(!indexed(), "{entries} {bytes}");
         }
-        assert_eq!(find(6), Ok(6));
+        assert_eq!(find(6, size.bytes), Ok(size));
         assert!(indexed());
         // An index that another lookup built counts the same.
-        assert_eq!(find(5), Err(io::ErrorKind::QuotaExceeded));
-        assert_eq!(find(6), Ok(6));
+        for (entries, bytes) in over {
+            assert_eq!(find(entries, bytes), Err(io::ErrorKind::QuotaExceeded));
+        }
+        assert_eq!(find(6, size.bytes), Ok(size));
     }
 
     #[test]

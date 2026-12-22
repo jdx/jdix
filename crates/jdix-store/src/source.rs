@@ -19,7 +19,9 @@ pub use directory::{nar_from_directory, nar_from_directory_with_empty_dirs};
 mod closure;
 mod large;
 mod tarball;
-pub use closure::{ClosureEntry, ClosureFiles, ClosureLocation, ClosureObject, ClosureVisit};
+pub use closure::{
+    ClosureEntry, ClosureFiles, ClosureLocation, ClosureObject, ClosureSize, ClosureVisit,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use large::SourceSnapshot;
 pub use large::{LargeSource, PinnedArchive, ReadNarError, SourceIndex, SourceReads, SourceTrace};

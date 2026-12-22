@@ -4,7 +4,7 @@ use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
 use crate::archive::MAX_MANIFEST;
 use crate::verified::References;
 use crate::{Error, Result, parse};
-use jdix_store::source::{ClosureFiles, ClosureObject, Contents, Entry, LargeSource};
+use jdix_store::source::{ClosureFiles, ClosureObject, ClosureSize, Contents, Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::io::ErrorKind;
@@ -241,38 +241,39 @@ impl<'a> Bundle<'a> {
         }
     }
 
-    /// The most entries that the index of a closure object can have. An
-    /// object that the evaluation already consulted costs nothing more.
-    pub(crate) fn closure_allowance(&self, object: &ClosureObject) -> usize {
-        self.archive.as_ref().map_or(0, |archives| {
-            match archives
-                .closure_objects
-                .borrow()
-                .contains(&(object as *const _))
-            {
-                true => usize::MAX,
-                false => archives.closure_entries.get(),
+    /// The most entries that the index of a closure object can have, or
+    /// `None` for an object that this evaluation already paid for.
+    pub(crate) fn closure_allowance(&self, object: &ClosureObject) -> Option<usize> {
+        self.archive.as_ref().map_or(Some(0), |archives| {
+            let consulted = archives.closure_objects.borrow();
+            match consulted.contains(&(object as *const _)) {
+                true => None,
+                false => Some(archives.closure_entries.get()),
             }
         })
     }
 
-    /// Record a consulted object of an imported closure, whose index holds
-    /// this many entries.
+    /// Record a consulted object of an imported closure. Return the work of
+    /// reading it, which only the first lookup in an evaluation pays. The
+    /// index can be older, but that must not change what an evaluation costs.
     pub(crate) fn record_closure_object(
         &self,
         path: &str,
         object: &ClosureObject,
-        entries: usize,
-    ) -> Result<()> {
+        size: ClosureSize,
+    ) -> Result<usize> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         let mut consulted = archives.closure_objects.borrow_mut();
+        let mut work = 0;
         if !consulted.contains(&(object as *const _)) {
-            let left = archives.closure_entries.get().checked_sub(entries);
+            work = size.bytes.try_into().map_err(|_| Error::Limit)?;
+            let left = archives.closure_entries.get().checked_sub(size.entries);
             archives.closure_entries.set(left.ok_or(Error::Limit)?);
             consulted.insert(object);
         }
         drop(consulted);
-        self.record_output(path, &object.nar_hash)
+        self.record_output(path, &object.nar_hash)?;
+        Ok(work)
     }
 
     /// The closure of an imported output, with the output's store path.
@@ -830,7 +831,7 @@ fn check_path_capacity(
 }
 
 #[test]
-fn closure_objects_share_one_allowance_of_index_entries() {
+fn a_closure_object_is_paid_for_once() {
     use jdix_store::source::{nar_from_files, nar_hash};
 
     let nar = nar_from_files([("a", b"1".as_slice(), false)]).unwrap();
@@ -842,16 +843,15 @@ fn closure_objects_share_one_allowance_of_index_entries() {
         nar_hash: nar_hash(&nar),
         references: BTreeSet::new(),
     });
-    let left = bundle.closure_allowance(&second);
-    assert_eq!(left, MAX_CLOSURE_ENTRIES);
-    bundle.record_closure_object("1", &first, left - 4).unwrap();
+    let size = |entries| ClosureSize { entries, bytes: 70 };
+    let left = MAX_CLOSURE_ENTRIES - 4;
+    assert_eq!(bundle.closure_allowance(&second), Some(MAX_CLOSURE_ENTRIES));
+    let record = |path, object, entries| bundle.record_closure_object(path, object, size(entries));
+    assert_eq!(record("1", &first, left), Ok(70));
     // Only the first lookup of an object counts.
-    assert_eq!(bundle.closure_allowance(&first), usize::MAX);
-    bundle.record_closure_object("1", &first, left - 4).unwrap();
-    assert_eq!(bundle.closure_allowance(&second), 4);
-    assert_eq!(
-        bundle.record_closure_object("2", &second, 5),
-        Err(Error::Limit)
-    );
-    bundle.record_closure_object("2", &second, 4).unwrap();
+    assert_eq!(bundle.closure_allowance(&first), None);
+    assert_eq!(record("1", &first, left), Ok(0));
+    assert_eq!(bundle.closure_allowance(&second), Some(4));
+    assert_eq!(record("2", &second, 5), Err(Error::Limit));
+    assert_eq!(record("2", &second, 4), Ok(70));
 }

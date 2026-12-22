@@ -4,7 +4,7 @@ use super::{Eval, FileOrigin, Head, SourceFile, Thunk};
 use crate::bundle::TreeId;
 use crate::eval::Primitive;
 use crate::{Error, Result};
-use jdix_store::source::{ClosureEntry, ClosureFiles, ClosureLocation, ClosureVisit};
+use jdix_store::source::{ClosureEntry, ClosureFiles, ClosureLocation, ClosureSize, ClosureVisit};
 use std::io::{Error as IoError, ErrorKind};
 use std::rc::Rc;
 
@@ -77,13 +77,18 @@ impl<'a> Eval<'a> {
             .resolve(&at.store_path, &at.path, follow_final, |visit| {
                 let step = match visit {
                     ClosureVisit::Index(object, max) => {
-                        *max = bundle.closure_allowance(object);
+                        if let Some(entries) = bundle.closure_allowance(object) {
+                            *max = ClosureSize {
+                                entries,
+                                bytes: self.budget as u64,
+                            };
+                        }
                         Ok(())
                     }
                     ClosureVisit::Bytes(bytes) => self.charge(32 + bytes),
-                    ClosureVisit::Object(path, object, entries) => self
-                        .charge(512)
-                        .and_then(|()| bundle.record_closure_object(path, object, entries)),
+                    ClosureVisit::Object(path, object, size) => bundle
+                        .record_closure_object(path, object, size)
+                        .and_then(|read| self.charge(512 + read)),
                 };
                 step.map_err(|error| {
                     failed = Some(error);

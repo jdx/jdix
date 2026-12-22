@@ -1,5 +1,5 @@
 //! Check an installed object against its NAR hash while indexing its tree.
-use super::Node;
+use super::{ClosureSize, Node};
 use crate::dirs::within;
 use crate::nar::{MAGIC, MAX_DEPTH, MAX_NODES, invalid, padding, write_string};
 use crate::source::{MAX_PATH, MAX_PATH_BYTES};
@@ -28,19 +28,30 @@ pub(super) fn open_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Index the object at `root`, a directory or a regular file, and count its
-/// entries. The index describes exactly the bytes that `nar_hash` covers, so
+/// Index the object at `root`, a directory or a regular file, and measure
+/// it. The index describes exactly the bytes that `nar_hash` covers, so
 /// later changes on disk cannot alter an answer that comes from it. Stops
-/// with `QuotaExceeded` at the first entry over `max`.
-pub(super) fn index(root: &Path, nar_hash: &str, max: usize) -> io::Result<(Node, usize)> {
-    let below_root = max.checked_sub(1).ok_or(io::ErrorKind::QuotaExceeded)?;
+/// with `QuotaExceeded` at the first entry over `max`, and before it reads a
+/// file that does not fit in the bytes left.
+pub(super) fn index(
+    root: &Path,
+    nar_hash: &str,
+    max: ClosureSize,
+) -> io::Result<(Node, ClosureSize)> {
+    let below_root = max
+        .entries
+        .checked_sub(1)
+        .ok_or(io::ErrorKind::QuotaExceeded)?;
     if std::fs::symlink_metadata(root)?.is_symlink() {
         return Err(invalid("closure object is a symlink"));
     }
     let mut file = File::from(open(root, READ, Mode::empty())?);
     let entries = below_root.min(MAX_NODES);
     let mut walk = Walk {
-        out: Hasher(Sha256::new()),
+        out: Hasher {
+            hash: Sha256::new(),
+            left: max.bytes,
+        },
         entries,
         over: match below_root < MAX_NODES {
             true => || io::ErrorKind::QuotaExceeded.into(),
@@ -55,20 +66,37 @@ pub(super) fn index(root: &Path, nar_hash: &str, max: usize) -> io::Result<(Node
         walk.regular(file)?
     };
     let mut actual = String::from("sha256:");
-    crate::identity::append_nix32(&mut actual, &walk.out.0.finalize());
+    crate::identity::append_nix32(&mut actual, &walk.out.hash.finalize());
     if actual != nar_hash {
         return Err(io::Error::other(
             "the object no longer matches its NAR hash",
         ));
     }
-    Ok((node, 1 + entries - walk.entries))
+    let size = ClosureSize {
+        entries: 1 + entries - walk.entries,
+        bytes: max.bytes - walk.out.left,
+    };
+    Ok((node, size))
 }
 
-struct Hasher(Sha256);
+struct Hasher {
+    hash: Sha256,
+    // Bytes that can still follow.
+    left: u64,
+}
+
+impl Hasher {
+    fn room(&self, len: u64) -> io::Result<u64> {
+        self.left
+            .checked_sub(len)
+            .ok_or_else(|| io::ErrorKind::QuotaExceeded.into())
+    }
+}
 
 impl Write for Hasher {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
+        self.left = self.room(bytes.len() as u64)?;
+        self.hash.update(bytes);
         Ok(bytes.len())
     }
 
@@ -146,6 +174,7 @@ impl Walk {
         }
         self.tokens(&[b"contents"])?;
         let len = meta.len();
+        self.out.room(len)?;
         self.out.write_all(&len.to_le_bytes())?;
         let mut contents = Sha256::new();
         let mut left = len;
