@@ -131,11 +131,11 @@ runHook postBuild"#,
 /// Maximum lockfile size read from `src`.
 const MAX_LOCK: u64 = 16 << 20;
 /// Maximum size of one package tarball.
-const MAX_TARBALL: u64 = 256 << 20;
+pub(super) const MAX_TARBALL: u64 = 256 << 20;
 /// Maximum aggregate size of all tarballs in one output.
-const MAX_TOTAL: u64 = 1 << 30;
+pub(super) const MAX_TOTAL: u64 = 1 << 30;
 /// Maximum number of distinct tarball URLs in one lockfile.
-const MAX_PACKAGES: usize = 10_000;
+pub(super) const MAX_PACKAGES: usize = 10_000;
 
 /// A bound `src` input and how `fetchNpmDeps` reads its lockfile.
 #[derive(Clone, Debug)]
@@ -150,9 +150,9 @@ pub(super) struct NpmDeps {
 
 /// A derivation's attributes as its builder sees them: environment variables,
 /// or structured attributes with a nested `env` of exported variables.
-struct Attributes<'a> {
-    env: &'a BTreeMap<String, String>,
-    structured: Option<&'a Map<String, Value>>,
+pub(super) struct Attributes<'a> {
+    pub(super) env: &'a BTreeMap<String, String>,
+    pub(super) structured: Option<&'a Map<String, Value>>,
 }
 
 impl Attributes<'_> {
@@ -198,7 +198,7 @@ impl Attributes<'_> {
     /// A shell variable of the builder, exported or not. nixpkgs' setup script
     /// exports the nested `env` over structured attributes of the same name. For
     /// a list, which is a Bash array, that replaces only the first element.
-    fn get(&self, key: &str) -> Result<String, String> {
+    pub(super) fn get(&self, key: &str) -> Result<String, String> {
         let attribute = self.structured.and_then(|attrs| attrs.get(key));
         let Some(value) = self.nested()?.and_then(|env| env.get(key)) else {
             return match attribute {
@@ -220,7 +220,7 @@ impl Attributes<'_> {
         }
     }
 
-    fn flag(&self, key: &str) -> Result<bool, String> {
+    pub(super) fn flag(&self, key: &str) -> Result<bool, String> {
         match self.get(key)?.as_str() {
             "" => Ok(false),
             "1" => Ok(true),
@@ -322,7 +322,7 @@ fn parse(
 
 /// The hash a lockfile pins a tarball with.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Integrity {
+pub(super) enum Integrity {
     Sha1([u8; 20]),
     Sha512([u8; 64]),
 }
@@ -330,7 +330,7 @@ enum Integrity {
 impl Integrity {
     /// The strongest hash of a lockfile's `integrity`, a list separated by blank
     /// space. As in `prefetch-npm-deps`, only SHA-1 and SHA-512 are known.
-    fn parse(text: &str) -> Result<Self, String> {
+    pub(super) fn parse(text: &str) -> Result<Self, String> {
         let mut best: Option<Self> = None;
         for word in text.split_ascii_whitespace() {
             let hash = match word.split_once('-') {
@@ -363,19 +363,19 @@ impl Integrity {
 
     /// The preferred one of two hashes of the same tarball. Two different ones
     /// from the same algorithm cannot both be right.
-    fn stronger(self, other: Self) -> Result<Self, String> {
+    pub(super) fn stronger(self, other: Self) -> Result<Self, String> {
         if self.algo() == other.algo() && self != other {
             return Err(format!("conflicting {} integrity values", self.algo()));
         }
         Ok(self.max(other))
     }
 
-    fn sri(&self) -> String {
+    pub(super) fn sri(&self) -> String {
         use base64::prelude::*;
         format!("{}-{}", self.algo(), BASE64_STANDARD.encode(self.digest()))
     }
 
-    fn matches(&self, file: &mut fs::File) -> io::Result<bool> {
+    pub(super) fn matches(&self, file: &mut fs::File) -> io::Result<bool> {
         Ok(match self {
             Self::Sha1(digest) => file_digest::<Sha1>(file)?[..] == digest[..],
             Self::Sha512(digest) => file_digest::<Sha512>(file)?[..] == digest[..],
@@ -470,36 +470,45 @@ pub(super) fn realize(
     Ok(())
 }
 
-/// The first of `names` in the root of `src`, without following symlinks. Like
-/// the build phases' `-f` test, skip a directory.
+/// The first of `names` in the root of `src`, without following symlinks.
 fn read_lock(src: &Path, names: &[&str], drv: &str) -> Result<Vec<u8>, BuildError> {
+    for name in names {
+        if let Some(lock) = read_file(&src.join(name), name, drv)? {
+            return Ok(lock);
+        }
+    }
+    Err(BuildError::Fixed {
+        drv: drv.to_owned(),
+        reason: format!("src has no {}", names.join(" or ")),
+    })
+}
+
+/// The regular file at `path`, or nothing if there is none or, like for the build
+/// phases' `-f` test, a directory. Errors call it `name`.
+pub(super) fn read_file(path: &Path, name: &str, drv: &str) -> Result<Option<Vec<u8>>, BuildError> {
     let failed = |reason: String| BuildError::Fixed {
         drv: drv.to_owned(),
         reason,
     };
-    for name in names {
-        let path = src.join(name);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        };
-        if meta.is_dir() {
-            continue;
-        }
-        if !meta.is_file() {
-            return Err(failed(format!("{name} is not a regular file")));
-        }
-        let mut lock = Vec::new();
-        fs::File::open(&path)?
-            .take(MAX_LOCK + 1)
-            .read_to_end(&mut lock)?;
-        if lock.len() as u64 > MAX_LOCK {
-            return Err(failed(format!("{name} exceeds 16 MiB")));
-        }
-        return Ok(lock);
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.is_dir() {
+        return Ok(None);
     }
-    Err(failed(format!("src has no {}", names.join(" or "))))
+    if !meta.is_file() {
+        return Err(failed(format!("{name} is not a regular file")));
+    }
+    let mut text = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_LOCK + 1)
+        .read_to_end(&mut text)?;
+    if text.len() as u64 > MAX_LOCK {
+        return Err(failed(format!("{name} exceeds 16 MiB")));
+    }
+    Ok(Some(text))
 }
 
 /// Create the directories of cacache's `<2 digits>/<2 digits>/<rest>` layout.
@@ -509,7 +518,7 @@ fn shard(root: &Path, digest: &str) -> io::Result<std::path::PathBuf> {
     Ok(dir.join(&digest[4..]))
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = fs::File::create_new(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -685,7 +694,7 @@ fn scheme(text: &str) -> Option<&str> {
 
 /// Whether an HTTPS URL that may be downloaded is written exactly as a URL parser
 /// would print it. The cache is keyed by that form.
-fn normal_url(url: &str) -> bool {
+pub(super) fn normal_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
