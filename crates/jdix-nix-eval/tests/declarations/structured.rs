@@ -80,8 +80,6 @@ fn structured_gitlab_ref_requires_the_exact_original_and_a_locked_revision() {
     for invalid in [
         source.replace("main", "other"),
         source.replace("ref =", "rev ="),
-        flake(r#"lib.url = "gitlab:tools/helpers/main";"#),
-        flake(r#"lib.url = "gitlab:tools/helpers?ref=main";"#),
     ] {
         assert!(reconcile(&invalid, &raw).is_err(), "{invalid}");
     }
@@ -96,6 +94,61 @@ fn structured_gitlab_ref_requires_the_exact_original_and_a_locked_revision() {
     }
     for name in ["HEAD", "deadbeef", "a..b", "ref?dir=other"] {
         assert!(reconcile(&source.replace("main", name), &raw.replace("main", name)).is_err());
+    }
+}
+
+#[test]
+fn gitlab_url_refs_match_the_exact_original_and_never_a_revision() {
+    let mut lock = lock();
+    let node = &mut lock["nodes"]["helpers_2"];
+    for section in ["original", "locked"] {
+        node[section]["type"] = json!("gitlab");
+    }
+    let url = |suffix: &str| flake(&format!(r#"lib.url = "gitlab:tools/helpers{suffix}";"#));
+    let plain = lock.to_string();
+    for name in ["main", "v1.2.3", "24.05"] {
+        lock["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
+        let raw = lock.to_string();
+        for suffix in [format!("/{name}"), format!("?ref={name}")] {
+            let source = url(&suffix);
+            assert_eq!(reconcile(&source, &raw).unwrap(), resolve(&raw).unwrap());
+            assert!(reconcile(&source, &plain).is_err());
+            assert!(reconcile(&source.replace("gitlab", "github"), &raw).is_err());
+            assert!(reconcile(&source.replace("tools/", "other/"), &raw).is_err());
+        }
+        for suffix in [
+            "",
+            "/other",
+            "?ref=other",
+            &format!("/{REV}"),
+            &format!("?rev={name}"),
+            &format!("/{name}?ref={name}"),
+            &format!("?ref={name}&ref={name}"),
+            &format!("/{name}/extra"),
+            &format!("/{name}?dir=sub"),
+        ] {
+            assert_eq!(
+                reconcile(&url(suffix), &raw),
+                Err(Error::DeclarationMismatch("lib".into())),
+                "{suffix}"
+            );
+        }
+    }
+    // An abbreviated commit stays ambiguous, even one that matches the pin.
+    for name in ["HEAD", "deadbeef", &REV[..12], REV] {
+        lock["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
+        assert!(reconcile(&url(&format!("/{name}")), &lock.to_string()).is_err());
+    }
+    // A subdirectory stays part of the declaration.
+    let node = &mut lock["nodes"]["helpers_2"];
+    node["original"]["ref"] = json!("main");
+    for section in ["original", "locked"] {
+        node[section]["dir"] = json!("sub");
+    }
+    let raw = lock.to_string();
+    assert!(reconcile(&url("/main?dir=sub"), &raw).is_ok());
+    for suffix in ["/main", "/main?dir=other", "?ref=main"] {
+        assert!(reconcile(&url(suffix), &raw).is_err(), "{suffix}");
     }
 }
 
