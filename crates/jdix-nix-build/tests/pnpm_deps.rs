@@ -568,7 +568,11 @@ fn installs_only_the_filtered_workspaces() {
                 ("pnpm-workspace.yaml", settings[1]),
             ]);
             // The other versions have the empty directories of pnpm 10 too.
-            let (version, major) = if pnpm == PNPM_10 { (3, 10) } else { (2, 9) };
+            let (version, major) = if pnpm.contains("-pnpm-10.") {
+                (3, 10)
+            } else {
+                (2, 9)
+            };
             let drv = deps(&expected(version, major, packages), version, pnpm, filter);
             if let Err(error) = dirs.realize(&drv, &inputs, get) {
                 panic!("{pnpm} {settings:?} {filter}: {error}");
@@ -599,6 +603,8 @@ fn installs_only_the_filtered_workspaces() {
     // These install the whole workspace.
     let old = PNPM_9.replace("9.15.9", "9.4.0");
     filters(&old, ["", ""], unlinked(), &[("--filter=app", ALL)]);
+    let pnpm_10_5 = &PNPM_10.replace("10.26.1", "10.5.2");
+    let pnpm_10_6 = &PNPM_10.replace("10.26.1", "10.6.0");
     for (pnpm, settings, packages) in [
         (PNPM_9, ["node-linker = hoisted", ""], ALL),
         (PNPM_10, ["", "nodeLinker: 'hoisted'"], ALL),
@@ -611,6 +617,16 @@ fn installs_only_the_filtered_workspaces() {
         (
             PNPM_10,
             ["node-linker=isolated", "nodeLinker: hoisted"],
+            ALL,
+        ),
+        (
+            pnpm_10_6,
+            ["node-linker=hoisted", "nodeLinker: isolated"],
+            &ALL[..2],
+        ),
+        (
+            pnpm_10_5,
+            ["node-linker=hoisted", "nodeLinker: isolated"],
             ALL,
         ),
         (PNPM_9, ["node-linker=hoisted", "nodeLinker: isolated"], ALL),
@@ -629,6 +645,7 @@ fn installs_only_the_filtered_workspaces() {
         // pnpm knows no other spellings, and older ones no settings there.
         (PNPM_9, ["nodeLinker=hoisted", ""], &ALL[..2]),
         (PNPM_9, ["", "nodeLinker: hoisted"], &ALL[..2]),
+        (pnpm_10_5, ["", "nodeLinker: hoisted"], &ALL[..2]),
     ] {
         filters(pnpm, settings, unlinked(), &[("--filter=app", packages)]);
     }
