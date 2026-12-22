@@ -2108,6 +2108,7 @@ dependencies = [
  "jdix-nix-runtime",
  "jdix-relocate",
  "jdix-store",
+ "md-5",
  "memchr",
  "rustix",
  "serde",
