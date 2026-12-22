@@ -203,6 +203,7 @@ enum Head<'a> {
 
 struct Eval<'a> {
     names: field_name::Names<'a>,
+    patterns: matching::Patterns,
     empty_list: Rc<[Id]>,
     heap: Vec<Thunk<'a>>,
     positions: position::Positions<'a>,
@@ -377,6 +378,7 @@ impl<'a> Eval<'a> {
         let mut eval = Self {
             heap: Vec::new(),
             names: Default::default(),
+            patterns: Default::default(),
             empty_list: Rc::default(),
             positions: position::Positions::default(),
             order,
