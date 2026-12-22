@@ -19,6 +19,7 @@ mod fixed;
 mod graph;
 mod native;
 mod output_checks;
+mod references;
 mod relocated;
 pub(crate) mod store;
 mod structured;
@@ -277,6 +278,9 @@ impl Derivation {
                     if purpose == Purpose::StoreBuild
                         && self.system.ends_with("-darwin")
                         && configd_profile(value) => {}
+                references::ATTRIBUTE if value.is_empty() || purpose != Purpose::Build => {
+                    references::parse(value)?;
+                }
                 // Store-path builds parse these below and check the outputs.
                 // A development shell's root has no outputs to check.
                 "allowedReferences"
@@ -285,7 +289,7 @@ impl Derivation {
                 | "disallowedRequisites"
                     if purpose != Purpose::Build => {}
                 "requiredSystemFeatures"
-                | "exportReferencesGraph"
+                | references::ATTRIBUTE
                 | "allowedReferences"
                 | "allowedRequisites"
                 | "disallowedReferences"
@@ -388,6 +392,13 @@ impl Derivation {
         let out = self.single_out()?;
         if self.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
             return Err(Unsupported("passAsFile".into()));
+        }
+        if self
+            .env
+            .get(references::ATTRIBUTE)
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(Unsupported(references::ATTRIBUTE.into()));
         }
         if self.structured_attrs.is_some() {
             return Err(Unsupported(
