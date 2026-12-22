@@ -21,13 +21,6 @@ pub(super) fn direct_matches(
     }
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
     if declaration.contains_key("url") {
-        // GitLab refs are compared as separate fields only. A canonical
-        // spelling used for lock validation does not enable a new URL form.
-        if original.get("type").and_then(|v| v.as_str()) == Some("gitlab")
-            && original.contains_key("ref")
-        {
-            return Ok(false);
-        }
         if declaration
             .keys()
             .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
@@ -42,7 +35,7 @@ pub(super) fn direct_matches(
             return Ok(super::super::git::url_matches(declared, url));
         }
         return Ok(declared == url
-            || github_pin_query(declared, url)
+            || forge_pin_query(declared, url)
             || github_ref_directory(declared, url)
             || sourcehut_pin_query(declared, url));
     }
@@ -78,22 +71,23 @@ fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bo
     Ok(true)
 }
 
-// Compare the two literal spellings of a GitHub revision or named ref. The
+// Compare the two literal spellings of a GitHub or GitLab pin or ref. The
 // canonical URL is derived from matching original and locked fields.
 // No query decoding, duplicate options or directory suffixes.
-fn github_pin_query(declared: &str, canonical: &str) -> bool {
+fn forge_pin_query(declared: &str, canonical: &str) -> bool {
     let Some((base, query)) = declared.split_once('?') else {
         return false;
     };
-    let pin = match query.split_once('=') {
-        Some(("rev", rev)) if revision(rev) => rev,
-        Some(("ref", name)) if github_archive_ref(name, None) => name,
-        _ => return false,
+    let Some((forge @ ("github" | "gitlab"), path)) = base.split_once(':') else {
+        return false;
+    };
+    let Some(pin) = pin_option(forge, query) else {
+        return false;
     };
     // A canonical URL without a revision may itself end in a
     // 40-character hexadecimal repository name. Require OWNER/REPO
     // before comparing the third component.
-    let Some((owner, repo)) = base.strip_prefix("github:").and_then(|s| s.split_once('/')) else {
+    let Some((owner, repo)) = path.split_once('/') else {
         return false;
     };
     !owner.is_empty()
@@ -119,6 +113,17 @@ fn github_ref_directory(declared: &str, canonical: &str) -> bool {
         return false;
     };
     (base, name, dir) == (path, first, second)
+}
+
+// The one query option that can pin a GitHub or GitLab URL. A URL that a parent
+// replaces has no lock record to compare with, but must have the same form.
+pub(super) fn pin_option<'a>(forge: &str, query: &'a str) -> Option<&'a str> {
+    match query.split_once('=')? {
+        ("rev", rev) if revision(rev) => Some(rev),
+        ("ref", name) if forge == "github" && github_archive_ref(name, None) => Some(name),
+        ("ref", name) if forge == "gitlab" && github_ref(name) => Some(name),
+        _ => None,
+    }
 }
 
 fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {

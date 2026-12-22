@@ -2,7 +2,16 @@
 
 A ground-up, clean-room MIT reimplementation of [Nix](https://nixos.org/) in Rust — evaluator, store, binary relocator, and sandboxed builder. No daemon, no root, no `/nix`, and no Nix installation required.
 
-`jdix` is in early, pre-1.0 development. It powers [mise](https://mise.jdx.dev)'s native Nix (as well as Conda and Homebrew) package engine through the `jdix-*` workspace crates, alongside a standalone `jdix` CLI in active development.
+`jdix` is a standalone CLI and a set of Rust libraries. The `jdix-*` workspace crates also power [mise](https://mise.jdx.dev)'s native Nix (as well as Conda and Homebrew) package engine. Documentation: [jdix.jdx.dev](https://jdix.jdx.dev).
+
+## Install
+
+```sh
+mise use -g jdix     # mise 2026.12.15 or later
+cargo install jdix   # or build from crates.io
+```
+
+Prebuilt binaries for Linux (`x86_64` and `aarch64`, glibc and musl) and Apple Silicon macOS are attached to each [GitHub release](https://github.com/jdx/jdix/releases). See [Installation](https://jdix.jdx.dev/installation) for platform requirements.
 
 ## Goals & Design
 
@@ -13,14 +22,14 @@ A ground-up, clean-room MIT reimplementation of [Nix](https://nixos.org/) in Rus
 - **Fail closed:** Signature or hash verification failures, network errors, and lock mismatches stop immediately. Never modifies user profiles or project checkouts, and never executes package code or shell hooks during discovery or activation.
 - **Optional signed catalog:** A bucketed, content-addressed package index under a single Ed25519-signed snapshot with rollback floors and provable absence ([catalog/README.md](https://github.com/jdx/jdix/blob/main/catalog/README.md)). Native Nix evaluation works without it when an entry is missing or the catalog is unreachable.
 
-## Standalone `jdix` CLI (in progress)
+## The `jdix` CLI
 
-A standalone `jdix` binary is being built on top of the workspace libraries with two faces in one binary:
+The `jdix` binary is built on the workspace libraries and has two faces in one:
 
 - **Native `jdix` CLI** (aligned with `mise`, mirrored 1:1 under `mise nix <cmd>`): `jdix dev`, `x`, `run`, `env`, `build`, `eval`, `info`, `ls`, `lock`, `update`, `prefetch`, `store setup|status|teardown|gc|info`, `trust`, and `doctor`, backed by `jdix.toml` / `config.toml` + `nix.conf` and one shared persistent trust store.
 - **Strict Nix 2.36.x compatibility shim** (`argv[0] == "nix"` via an opt-in symlink, or `jdix nix <args...>`): drop-in compatibility for `direnv`, `devenv`, Makefiles, and CI scripts (`build`, `run`, `shell`, `develop`, `print-dev-env`, `flake metadata|show|lock|update|prefetch`, `eval`, `path-info`, `store gc`, `profile wipe-history`).
 
-The libraries are published on crates.io as `jdix-lib` (the root API) and `jdix-*` (one crate per subsystem). The `jdix` CLI crate is reserved there while it stabilizes.
+On crates.io, `jdix` is the CLI, `jdix-lib` is the root library API, and the other `jdix-*` crates cover one subsystem each. They all share one version, so upgrade them together.
 
 ## Compatibility & Parity
 
@@ -116,10 +125,10 @@ Rootless relocation is the default. A user who wants zero-relocation performance
 One-time setup inspects the host and builds an explicit plan of `sudo` commands (no shell) that the caller displays and confirms before running:
 
 ```sh
-mise-pkg store system setup --dry-run   # print the plan without making changes
-mise-pkg store system setup             # review, confirm, and run via sudo
-mise-pkg store system status
-mise-pkg store system teardown          # remove the store and undo setup
+jdix store setup --dry-run   # print the plan without making changes
+jdix store setup             # review, confirm, and run via sudo
+jdix store status
+jdix store teardown          # remove the store and undo setup
 ```
 
 On Linux, setup creates `/nix`, the user marker, `/nix/store`, and its state directory `/nix/.mise-pkg-state-store` (for fingerprints and claims, `0700`). On macOS, setup adds a case-sensitive APFS volume (`mise-pkg-nix`) mounted at `/nix` via `/etc/synthetic.conf` and `/etc/fstab` with Spotlight disabled (also creating `/nix/store` and `/nix/.mise-pkg-state-store`); when FileVault is enabled, setup creates the volume encrypted with a random 256-bit passphrase stored in `/Library/Keychains/System.keychain` (scoped to `diskutil` and `security`) and installs the `dev.jdx.mise-pkg.nix-volume` LaunchDaemon to unlock it at boot. Teardown reverses only what setup attributed to itself.

@@ -63,12 +63,22 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "https://flakehub.com/f/NixOS/nixpkgs/0.1",
         "https://flakehub.com/f/ipetkov/crane/*",
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
+        "gitlab:sample/original/nixos-26.05",
+        "gitlab:sample/original?ref=nixos-26.05",
+        "gitlab:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
+        "gitlab:sample/original?dir=flakes/library",
     ] {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
     }
     let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;
     assert_eq!(check(&helpers, implicit).unwrap().args, ["ok"]);
+    let flagged = helpers.replace(
+        "dep.follows",
+        "dep.flake = false; inputs.consumer.inputs.dep.follows",
+    );
+    assert_eq!(check(&flagged, consumer).unwrap().args, ["ok"]);
+    assert!(check(&flagged.replace("= false", "= 0"), consumer).is_err());
     for child in [
         implicit.replace("self, dep", "self, ..."),
         implicit.replace("self, dep", "self, dep ? null"),
@@ -140,6 +150,34 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         assert_eq!(
             check(&helpers, &child).unwrap(),
             check(&helpers, consumer).unwrap()
+        );
+    }
+    // The same query forms as for a direct input, and one pin at most.
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    for suffix in [
+        "?ref=".into(),
+        "?rev=".into(),
+        "?rev=main".into(),
+        "?ref=HEAD".into(),
+        "?ref=deadbeef".into(),
+        "?ref=a..b".into(),
+        "?ref=main/extra".into(),
+        "?tag=main".into(),
+        "?ref=main&ref=main".into(),
+        "/main?ref=main".into(),
+        "/main?ref=other".into(),
+        format!("?rev={}", &rev[..12]),
+        format!("?ref={rev}"),
+        format!("?ref=main&rev={rev}"),
+        format!("/main?rev={rev}"),
+        format!("/{rev}?rev={rev}"),
+        format!("/{rev}?ref=main"),
+    ] {
+        let url = format!("gitlab:sample/original{suffix}");
+        let child = consumer.replace("github:sample/original", &url);
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{url}"
         );
     }
     for child in [
@@ -227,7 +265,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         ),
         consumer.replace(
             "github:sample/original",
-            "gitlab:sample/original/nixos-26.05",
+            "gitlab:sample/original/nixos-26.05/extra",
         ),
         consumer.replace("dep.url", "dep.follows"),
         consumer.replace("outputs =", "inputs.dep.flake = 0; outputs ="),

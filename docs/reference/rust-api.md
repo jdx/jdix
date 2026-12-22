@@ -9,6 +9,12 @@ Every subsystem of `jdix` is published as an independent, MIT-licensed Rust crat
 
 ## Crate entry points
 
+```sh
+cargo add jdix-lib
+```
+
+All `jdix-*` crates share one version, so upgrade them together.
+
 | Crate | Purpose |
 |---|---|
 | `jdix-lib` | High-level package installation API (`nix::install`, `nix::install_in_system_store`, `group::lock`, `group::install`, `narinfo_path`) |
