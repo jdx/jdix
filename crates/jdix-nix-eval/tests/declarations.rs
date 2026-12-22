@@ -350,6 +350,67 @@ fn github_ref_query_requires_one_matching_name_and_repository() {
 }
 
 #[test]
+fn a_directory_and_a_pin_can_share_a_query_in_either_order() {
+    let other = "1123456789abcdef0123456789abcdef01234567";
+    for (forge, owner) in [("github", "tools"), ("sourcehut", "~tools")] {
+        let base = format!("{forge}:{owner}/helpers");
+        let source =
+            |suffix: &str| ROOT.replace("github:tools/helpers", &format!("{base}{suffix}"));
+        for (key, pin, wrong) in [("ref", "v0.45.2", "v0.45.3"), ("rev", REV, other)] {
+            let mut plain = lock();
+            for kind in ["original", "locked"] {
+                plain["nodes"]["helpers_2"][kind]["type"] = json!(forge);
+                plain["nodes"]["helpers_2"][kind]["owner"] = json!(owner);
+            }
+            let mut dir_only = plain.clone();
+            for kind in ["original", "locked"] {
+                dir_only["nodes"]["helpers_2"][kind]["dir"] = json!("nix/lib");
+            }
+            let mut raw = dir_only.clone();
+            raw["nodes"]["helpers_2"]["original"][key] = json!(pin);
+            let raw = raw.to_string();
+            for suffix in [
+                format!("?dir=nix/lib&{key}={pin}"),
+                format!("?{key}={pin}&dir=nix/lib"),
+                format!("/{pin}?dir=nix/lib"),
+            ] {
+                assert_eq!(
+                    reconcile(&source(&suffix), &raw).unwrap(),
+                    resolve(&raw).unwrap(),
+                    "{base}{suffix}"
+                );
+            }
+            for suffix in [
+                format!("?{key}={pin}"),
+                "?dir=nix/lib".into(),
+                format!("?dir=nix&{key}={pin}"),
+                format!("?dir=lib&{key}={pin}"),
+                format!("?dir=&{key}={pin}"),
+                format!("?dir=nix%2Flib&{key}={pin}"),
+                format!("?dir=nix/lib&{key}={wrong}"),
+                format!("?dir=nix/lib&{key}="),
+                format!("?dir=nix/lib&dir=nix/lib&{key}={pin}"),
+                format!("?dir=nix/lib&{key}={pin}&dir=nix/lib"),
+                format!("?dir=nix/lib&{key}={pin}&{key}={pin}"),
+                format!("?dir=nix/lib&{key}={pin}&shallow=1"),
+                format!("?dir=nix/lib&{key}={pin}&"),
+                format!("?dir=nix/lib?{key}={pin}"),
+                format!("/{pin}?dir=nix/lib&{key}={pin}"),
+                format!("/{pin}&dir=nix/lib"),
+            ] {
+                assert!(reconcile(&source(&suffix), &raw).is_err(), "{base}{suffix}");
+            }
+            // A pin or directory that only the declaration names never matches.
+            let suffix = format!("?dir=nix/lib&{key}={pin}");
+            plain["nodes"]["helpers_2"]["original"][key] = json!(pin);
+            for lock in [plain, dir_only] {
+                assert!(reconcile(&source(&suffix), &lock.to_string()).is_err());
+            }
+        }
+    }
+}
+
+#[test]
 fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
     for name in [
         "",

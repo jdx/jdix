@@ -409,6 +409,8 @@ For official nixexprs archives, `jdix_nix_build::nixos_release_path(url)` return
 
 Legacy Haskell flakes can use a quoted input such as `"ghc-8.6.5-iohk"` with a literal `release/8.6.5-iohk` branch. A bare indirect `hydra` must lock to `NixOS/hydra`. An indirect `nixpkgs/FULL_REV` must lock that exact revision of `NixOS/nixpkgs`. Neither operation consults a registry.
 
+A `github:` or `sourcehut:` URL can combine one `dir` option with one `ref` or `rev` option, in either order, as in `github:OWNER/REPO?dir=SUB&ref=REF`. The lock's original must have the same directory and the same ref or revision. Repeated options, and a ref or revision in both the path and the query, are refused.
+
 Other fetched tarballs, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 
 #### Git inputs

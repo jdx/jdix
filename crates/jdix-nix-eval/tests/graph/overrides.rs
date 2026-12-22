@@ -38,6 +38,10 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default")
     };
     for url in [
+        "github:sample/original?dir=lib&ref=v0.45.2",
+        "github:sample/original?ref=v0.45.2&dir=lib",
+        "github:sample/original?ref=pull/1/head&dir=sub",
+        "github:sample/original?dir=lib&rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original",
         "git+https://github.com/sample/original",
         "git+https://github.com/sample/original.git?shallow=1",
@@ -192,7 +196,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         ),
         consumer.replace(
             "github:sample/original",
-            "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567&dir=sub",
+            "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567&dir=../sub",
         ),
         consumer.replace(
             "github:sample/original",
@@ -208,7 +212,15 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         ),
         consumer.replace(
             "github:sample/original",
-            "github:sample/original?ref=pull/1/head&dir=sub",
+            "github:sample/original?ref=pull/1/head&dir=sub&dir=sub",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original?dir=sub&ref=main&rev=0123456789abcdef0123456789abcdef01234567",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original/main?dir=sub&ref=main",
         ),
         consumer.replace(
             "github:sample/original",

@@ -432,8 +432,10 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
                 return Ok(false);
             };
             // poetry2nix and nix-overlays pin nixpkgs with ?rev=FULL_REV.
+            let (query, dir) = take_dir(query);
             return Ok(component(owner)
                 && component(repo)
+                && dir.is_none_or(subdirectory)
                 && (query
                     .strip_prefix("ref=")
                     .is_some_and(|reference| github_archive_ref(reference, None))
@@ -468,6 +470,20 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
                     || (forge == "sourcehut" && github_ref(reference))
             }
         })
+}
+
+// Take the `dir` option out of a query with exactly one other option. Nix
+// accepts the two in either order. The rest stays unchecked: a second `dir` or
+// a third option is left in it, and is no valid pin.
+fn take_dir(query: &str) -> (&str, Option<&str>) {
+    match query.split_once('&') {
+        Some((first, rest)) => match (first.strip_prefix("dir="), rest.strip_prefix("dir=")) {
+            (Some(dir), None) => (rest, Some(dir)),
+            (None, Some(dir)) => (first, Some(dir)),
+            _ => (query, None),
+        },
+        None => (query, None),
+    }
 }
 
 // Validate a replaced `sourcehut:` query string. Returns `Some(true)` when it

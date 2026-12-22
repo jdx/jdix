@@ -1,6 +1,6 @@
 use super::{
-    Error, Expr, Fields, Forge, github_archive_ref, github_ref, literal, revision, unsupported,
-    value, wire,
+    Error, Expr, Fields, Forge, github_archive_ref, github_ref, literal, revision, take_dir,
+    unsupported, value, wire,
 };
 
 pub(super) fn direct_matches(
@@ -79,9 +79,9 @@ fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bo
 
 // Compare the two literal spellings of a GitHub revision or named ref. The
 // canonical URL is derived from matching original and locked fields.
-// No query decoding, duplicate options or directory suffixes.
+// No query decoding or duplicate options.
 fn github_pin_query(declared: &str, canonical: &str) -> bool {
-    let Some((base, query)) = declared.split_once('?') else {
+    let Some((base, query, canonical)) = without_dir(declared, canonical) else {
         return false;
     };
     let pin = match query.split_once('=') {
@@ -104,8 +104,22 @@ fn github_pin_query(declared: &str, canonical: &str) -> bool {
             == Some(pin)
 }
 
+// Split a declared URL into its base and pin option. A `dir` option beside the
+// pin must equal the canonical URL's, and is removed from both. Without one,
+// the caller compares the canonical URL's `?dir=` as part of the pin, so a
+// directory that only the lock names never matches.
+fn without_dir<'a>(declared: &'a str, canonical: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    let (base, query) = declared.split_once('?')?;
+    let (pin, dir) = take_dir(query);
+    let canonical = match dir {
+        None => canonical,
+        Some(dir) => canonical.strip_suffix(dir)?.strip_suffix("?dir=")?,
+    };
+    Some((base, pin, canonical))
+}
+
 fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
-    let Some((base, query)) = declared.split_once('?') else {
+    let Some((base, query, canonical)) = without_dir(declared, canonical) else {
         return false;
     };
     let pin = match query.split_once('=') {
