@@ -177,9 +177,10 @@ impl Syntax {
                     at += len;
                     continue;
                 }
+                // The start of a word first, to measure each word only once.
                 if single
-                    && self.types().contains(&&rest[..end_of(rest, 0, is_word)])
                     && !is_word(text[at - 1])
+                    && self.types().contains(&&rest[..end_of(rest, 0, is_word)])
                     && !matches!(text[at - 1], b'$' | b':' | b'>')
                     && let Some((_, end)) = declaration(text, at)
                 {
@@ -494,6 +495,13 @@ mod tests {
         let text = "<?php class A {} echo \\class B ;";
         assert_eq!(classes(PHP8, text), ["A"]);
         assert_eq!(classes(php7, text), ["A", "B"]);
+    }
+
+    /// Measuring the rest of the word at each byte would take hours.
+    #[test]
+    fn reads_long_words_once() {
+        let text = format!("<?php $a = {}; class A {{}}", "a".repeat(8 << 20));
+        assert_eq!(classes(PHP8, &text), ["A"]);
     }
 
     #[test]

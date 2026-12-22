@@ -306,6 +306,11 @@ fn matches(pattern: &str, name: &str) -> bool {
     name.ends_with(last)
 }
 
+/// How long a version may be. A lockfile can repeat the version of a package many
+/// times with a few bytes each: `self.version` in links, and `%prettyVersion%` in
+/// URLs.
+pub(super) const MAX_VERSION: usize = 255;
+
 pub(super) fn packages(
     text: &[u8],
     no_dev: bool,
@@ -328,6 +333,11 @@ pub(super) fn packages(
             };
             if name.split('/').count() != 2 || !name.split('/').all(part) {
                 return Err(BadLock(format!("package name {name:?}")));
+            }
+            if version.len() > MAX_VERSION {
+                return Err(UnsupportedLock(format!(
+                    "has a version of {name} with more than {MAX_VERSION} bytes"
+                )));
             }
             if !version.split('/').all(part) {
                 return Err(BadLock(format!("{name}: version {version:?}")));
