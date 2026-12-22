@@ -226,7 +226,6 @@ fn a_plain_https_archive_is_pinned_by_its_hash() {
         asset,
         "https://example.org/helpers.tar.zst",
         "https://git.example.org/a/b/-/archive/v1.0/b-v1.0.tar.gz",
-        "https://example.org/a/b.zip",
     ] {
         for (extra, time) in [(json!({}), None), (json!({"lastModified": 5}), Some(5))] {
             let source = check(url, &pin(url, url, extra)).unwrap();
@@ -288,6 +287,9 @@ fn a_plain_https_archive_is_pinned_by_its_hash() {
         "https://example.org/%2e%2e/a.tar.gz",
         "https://user@example.org/a.tar.gz",
         "https://example.org:8443/a.tar.gz",
+        // Formats jdix cannot unpack.
+        "https://example.org/a/b.zip",
+        "https://example.org/a/b.tar.bz2",
         // A movable ref, and hosts whose archives record a revision.
         "https://github.com/tools/data/archive/main.tar.gz",
         "https://github.com/tools/data/archive/refs/tags/v1.tar.gz",

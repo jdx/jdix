@@ -18,6 +18,7 @@ const RELEASES: [&str; 5] = [
 
 /// An archive URL that says nothing about its contents. A repository archive
 /// on GitHub names a commit or a movable ref, so only release assets count.
+/// Nix also unpacks zip and bzip2, but jdix has no decoder for them.
 fn plain(url: &str) -> bool {
     let Some(locator) = url.strip_prefix("https://") else {
         return false;
@@ -28,6 +29,8 @@ fn plain(url: &str) -> bool {
     url.len() <= 4096
         && !url.contains('?')
         && super::declarations::archive_locator(locator)
+        && !path.ends_with(".zip")
+        && !path.ends_with(".tar.bz2")
         && !RELEASES.contains(&host)
         && (host != "github.com" || release_asset(path))
 }
