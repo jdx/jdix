@@ -86,7 +86,9 @@ pub struct Fetcher<'a> {
 impl<'a> Fetcher<'a> {
     /// `upstream` receives an HTTPS URL from the derivation and returns the
     /// response body. Return an error for any unsuccessful response. Set
-    /// timeouts, send no credentials and restrict redirects.
+    /// timeouts and restrict redirects. The URL can come from a lockfile in the
+    /// source, so send a credential only to the exact host and port that it is
+    /// configured for, and never on a redirect.
     pub fn new<R: Read + 'a>(upstream: impl FnMut(&str) -> io::Result<R> + 'a) -> Self {
         Self {
             upstream: Upstream::Get(boxed(upstream)),
