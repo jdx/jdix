@@ -74,10 +74,17 @@ pub(super) fn parse(reference: &str) -> Result<Attrs, BuildError> {
         None => Vec::new(),
     };
     let mut attrs = Attrs::new();
-    if let Some((forge, path)) = ["github", "gitlab", "sourcehut"]
-        .iter()
-        .find_map(|forge| Some((*forge, base.strip_prefix(forge)?.strip_prefix(':')?)))
-    {
+    if let Some((forge, path)) = [
+        ("github", "//github.com/"),
+        ("gitlab", "//gitlab.com/"),
+        ("sourcehut", "//git.sr.ht/"),
+    ]
+    .iter()
+    .find_map(|(forge, host)| {
+        let path = base.strip_prefix(forge)?.strip_prefix(':')?;
+        // Nix drops any host here. Accept only the one it then uses.
+        Some((*forge, path.strip_prefix(host).unwrap_or(path)))
+    }) {
         // Path segments after the repository name one ref, as in
         // `github:NixOS/nixpkgs/pull/357207/head`.
         let mut parts = path.splitn(3, '/');
@@ -518,6 +525,29 @@ mod tests {
         assert_eq!(parse("github:o/r?ref=release/1.0").unwrap(), expected);
         assert_eq!(to_url(&expected), "github:o/r/release/1.0");
         assert!(parse("github:o/r/release/1.0?ref=x").is_err());
+    }
+
+    #[test]
+    fn forge_urls_can_name_only_the_default_host() {
+        for (url, plain) in [
+            ("github://github.com/o/r/main", "github:o/r/main"),
+            ("gitlab://gitlab.com/o/r?ref=main", "gitlab:o/r?ref=main"),
+            ("sourcehut://git.sr.ht/~o/r", "sourcehut:~o/r"),
+        ] {
+            assert_eq!(parse(url).unwrap(), parse(plain).unwrap(), "{url}");
+        }
+        for url in [
+            "github://example.org/o/r",
+            "github://user@github.com/o/r",
+            "github://github.com:443/o/r",
+            "github://github.com//o/r",
+            "github://github.com/o",
+            "github:///o/r",
+            "gitlab://github.com/o/r",
+            "sourcehut://hg.sr.ht/~o/r",
+        ] {
+            assert!(parse(url).is_err(), "{url}");
+        }
     }
 
     #[test]

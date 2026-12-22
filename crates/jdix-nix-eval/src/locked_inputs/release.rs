@@ -115,6 +115,7 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         .ok_or_else(unsupported)?;
     Ok(Source {
         forge: Forge::NixosReleases,
+        host: None,
         owner: release.channel,
         repo: release.path.into(),
         rev: rev.into(),
