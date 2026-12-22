@@ -76,8 +76,8 @@ class Refusal(unittest.TestCase):
             self.assertIsNone(policy.refusal(tool, {"prompt": "Never read github.com/NixOS/nix"}))
 
     def test_hook_answers_in_the_format_of_the_agents(self):
-        def run(url):
-            call = json.dumps({"tool_name": "WebFetch", "tool_input": {"url": url}})
+        def run(url=None, call=None):
+            call = call or json.dumps({"tool_name": "WebFetch", "tool_input": {"url": url}})
             result = subprocess.run([sys.executable, policy.__file__, "hook"], input=call, capture_output=True, text=True)
             self.assertEqual((result.returncode, result.stderr), (0, ""))
             return result.stdout
@@ -85,6 +85,8 @@ class Refusal(unittest.TestCase):
         self.assertEqual(run("https://example.org"), "")
         answer = json.loads(run("https://github.com/NixOS/nix"))["hookSpecificOutput"]
         self.assertEqual((answer["hookEventName"], answer["permissionDecision"]), ("PreToolUse", "deny"))
+        for call in ("{", "[]", "{}"):
+            self.assertEqual(json.loads(run(call=call))["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
 class Scan(unittest.TestCase):
@@ -144,6 +146,12 @@ class Scan(unittest.TestCase):
         code, output = self.scan(self.result("a preview"))
         self.assertTrue(code)
         self.assertIn("session.jsonl:large.txt: content: 3 lines", output)
+
+    def test_many_calls_do_not_hide_content(self):
+        call = {"message": {"content": [{"type": "tool_use", "name": "WebSearch", "input": {"query": "nix"}}]}}
+        _, output = self.scan(*[call] * 25, self.result("\n".join(self.LINES[:3])))
+        self.assertIn("session.jsonl: 1 content, 25 call", output)
+        self.assertIn(":26: content: 3 lines", output)
 
     def test_few_lines_or_published_ones_pass(self):
         code, _ = self.scan(self.result("\n".join([*self.LINES[:2], self.LINES[4]])))

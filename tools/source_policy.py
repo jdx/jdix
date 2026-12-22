@@ -93,8 +93,12 @@ def refusal(tool, tool_input):
 
 
 def hook():
-    call = json.load(sys.stdin)
-    reason = refusal(call["tool_name"], call.get("tool_input"))
+    try:
+        call = json.load(sys.stdin)
+        reason = refusal(call["tool_name"], call.get("tool_input"))
+    except Exception as error:
+        # The agents run a call whose hook fails, so refuse it instead.
+        reason = f"The hook could not check this call ({type(error).__name__})."
     if reason:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -170,7 +174,10 @@ def fingerprint(trees, ignored, output):
     labels = sorted(set(lines.values()))
     index = {label: i for i, label in enumerate(labels)}
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps({"files": labels, "lines": {key: index[label] for key, label in lines.items()}}))
+    # Replace the file in one step, because a scan may be reading it.
+    partial = output.with_name(f"{output.name}.{os.getpid()}")
+    partial.write_text(json.dumps({"files": labels, "lines": {key: index[label] for key, label in lines.items()}}))
+    partial.replace(output)
     print(f"{len(lines)} lines of {len(labels)} files in {output}")
 
 
@@ -303,8 +310,12 @@ def scan(paths):
         own = {digest(line) for line in candidates(listed.stdout.decode("utf8", "replace"))}
     bad = 0
     for path in paths:
-        findings = list(check(path, prints, own))
+        # Content comes first, so that the limit below can't hide it.
+        findings = sorted(check(path, prints, own), key=lambda finding: not finding[1].startswith("content"))
         bad += bool(findings)
+        content = sum(text.startswith("content") for _, text in findings)
+        # Name clean transcripts too, to show which sessions were checked.
+        print(f"{path}: {content} content, {len(findings) - content} call")
         for place, text in findings[:20]:
             print(f"{path}:{place}: {text}")
         if len(findings) > 20:
