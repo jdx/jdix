@@ -1,7 +1,7 @@
 //! Read authority for a single, independently realised derivation output.
 use super::{FlakeClosure, References};
 use crate::{Error, Result};
-use jdix_store::source::LargeSource;
+use jdix_store::source::{ClosureFiles, LargeSource};
 use std::sync::Arc;
 
 /// A file or directory output a caller has independently authenticated for evaluation.
@@ -13,6 +13,7 @@ pub struct ImportedOutput<'a> {
     pub(crate) path: &'a str,
     pub(crate) archive: &'a LargeSource<'a>,
     pub(crate) references: Arc<References>,
+    pub(crate) closure: Option<&'a ClosureFiles>,
 }
 
 impl<'a> ImportedOutput<'a> {
@@ -37,6 +38,7 @@ impl<'a> ImportedOutput<'a> {
             path,
             archive,
             references: Arc::default(),
+            closure: None,
         })
     }
 
@@ -56,6 +58,23 @@ impl<'a> ImportedOutput<'a> {
         references: impl IntoIterator<Item = R>,
     ) -> Result<Self> {
         self.references = Arc::new(References::new(references)?);
+        Ok(self)
+    }
+
+    /// Attach the runtime closure of this output, including the
+    /// output itself. Once the evaluation has read the output, Nix code can
+    /// also read the other objects, through a link or by their store path.
+    /// Each object that is consulted must match its NAR hash, and is recorded
+    /// like the output.
+    pub fn with_closure(mut self, closure: &'a ClosureFiles) -> Result<Self> {
+        if closure.object(self.path).map(|object| &object.nar_hash)
+            != Some(&self.archive.nix_nar_hash())
+        {
+            return Err(Error::InvalidPackage(
+                "import from derivation closure lacks its output",
+            ));
+        }
+        self.closure = Some(closure);
         Ok(self)
     }
 }
@@ -102,6 +121,7 @@ impl ImportRequest {
             path: &self.path,
             archive,
             references: Arc::clone(&self.references),
+            closure: None,
         }
     }
 }
