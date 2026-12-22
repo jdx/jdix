@@ -101,7 +101,8 @@ fn bare_indirect_nixpkgs_accepts_only_nixpkgs_unstable_releases() {
 
     let explicit = r#"{ inputs.nixpkgs.url = "nixpkgs"; outputs = { self, nixpkgs }: {}; }"#;
     let implicit = r#"{ outputs = { self, nixpkgs }: {}; }"#;
-    for manifest in [explicit, implicit] {
+    let scheme = r#"{ inputs.nixpkgs.url = "flake:nixpkgs"; outputs = { self, nixpkgs }: {}; }"#;
+    for manifest in [explicit, scheme, implicit] {
         let graph = reconcile(manifest, &data.to_string()).unwrap();
         let pin = graph.nodes["source"].source.as_ref().unwrap();
         assert_eq!(pin.forge, Forge::NixosReleases);
