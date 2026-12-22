@@ -608,7 +608,9 @@ where
                             _ => None,
                         }
                     });
-                    if unread_options && !self.keeps(&path, &original, flake, previous) {
+                    // An old entry with the same meaning would lock, but
+                    // evaluation still refuses this declaration.
+                    if unread_options {
                         return Err(BuildError::Invalid(format!(
                             "input '{}': evaluation reads Git URL options only as 'ref', 'rev', \
                              'dir' and 'shallow=1' without percent-encoding or empty options",
@@ -623,22 +625,6 @@ where
         Ok(())
     }
 
-    // Whether the old node of an input still records its declaration.
-    fn keeps(
-        &self,
-        path: &[String],
-        original: &Attrs,
-        flake: bool,
-        previous: Option<(usize, usize)>,
-    ) -> bool {
-        previous.is_some_and(|(lock, node)| {
-            let old = &self.olds[lock].graph.nodes[node];
-            !self.update.contains(path)
-                && same_declaration(&old.original, original)
-                && old.flake == flake
-        })
-    }
-
     fn input(
         &mut self,
         path: &[String],
@@ -647,10 +633,16 @@ where
         previous: Option<(usize, usize)>,
         parent_real: bool,
     ) -> Result<usize, BuildError> {
+        if optional(&original, "type") == Some("git") {
+            check_git_directory(&original, &path.join("/"))?;
+        }
         if let Some((lock, node)) = previous
-            && self.keeps(path, &original, flake, previous)
+            && !self.update.contains(path)
         {
-            return self.reuse(path, lock, node, parent_real);
+            let old = &self.olds[lock].graph.nodes[node];
+            if same_declaration(&old.original, &original) && old.flake == flake {
+                return self.reuse(path, lock, node, parent_real);
+            }
         }
         let fetched = self.fetch(path, &original, flake)?;
         let id = self.graph.add(Node {
@@ -827,6 +819,17 @@ fn in_input(path: &[String], err: BuildError) -> BuildError {
         BuildError::Invalid(message) => BuildError::Invalid(context(message)),
         BuildError::Unsupported(message) => BuildError::Unsupported(context(message)),
         other => other,
+    }
+}
+
+// The evaluator reads no other directory of a Git input, so do not record or
+// keep one.
+fn check_git_directory(original: &Attrs, label: &str) -> Result<(), BuildError> {
+    match original.get("dir") {
+        Some(dir) if !dir.as_str().is_some_and(plain_directory) => Err(BuildError::Invalid(
+            format!("input '{label}': invalid 'dir' {dir}"),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1278,14 +1281,7 @@ fn git_source<R: Read>(
             "input '{label}': Git submodules"
         )));
     }
-    // The evaluator reads no other form, so do not record one.
-    if let Some(dir) = original.get("dir")
-        && !dir.as_str().is_some_and(plain_directory)
-    {
-        return Err(BuildError::Invalid(format!(
-            "input '{label}': invalid 'dir' {dir}"
-        )));
-    }
+    check_git_directory(original, label)?;
     let url = text(original, "url", label)?;
     let shallow = flag(original, "shallow");
     let named = optional(original, "ref");

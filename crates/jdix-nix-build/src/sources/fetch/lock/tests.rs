@@ -1540,17 +1540,16 @@ fn locks_only_git_options_that_the_evaluator_reads() {
         format!(r#"{{ inputs.d.url = "{url}?{query}"; outputs = {{ self, d }}: {{ }}; }}"#)
     };
     let lock = |query: &str| FlakeLocker::new(&flake(query), None).resolve(offline);
-    let check = |query: &str| {
-        let locked = lock(query)?;
-        let text = locked.lock();
+    let evaluate = |flake: &str, text: &str| {
         let digest: [u8; 32] = Sha256::digest(text).into();
         let fetched = FetchedSources::fetch_with(text, digest, &Disabled, offline)?;
         let archives = fetched.archives()?;
         let archives = archives.iter().map(|(k, v)| (k.clone(), &**v)).collect();
-        let root = [("flake.nix".to_owned(), flake(query))].into();
+        let root = [("flake.nix".to_owned(), flake.to_owned())].into();
         let root_digest = crate::LockedFlakeBundle::digest(&root)?;
         FlakeSources::verify(text, digest, &archives)?.check_declarations(&root, root_digest)
     };
+    let check = |query: &str| evaluate(&flake(query), lock(query)?.lock());
     for query in [
         "dir=sub",
         "dir=top/deep",
@@ -1560,6 +1559,36 @@ fn locks_only_git_options_that_the_evaluator_reads() {
     ] {
         check(query).unwrap_or_else(|err| panic!("{query}: {err}"));
     }
+    // An old entry, even one with the same meaning or one that repeats the
+    // directory in its URL, does not make such a declaration readable.
+    let bare = FlakeLocker::new(&flake("").replace('?', ""), None);
+    let mut olds = vec![bare.resolve(offline).unwrap().lock().to_owned()];
+    for query in [
+        "dir=sub",
+        "dir=top/deep",
+        "shallow=1&dir=sub",
+        &format!("ref={head}"),
+        &format!("ref={head}&dir=sub"),
+    ] {
+        olds.push(lock(query).unwrap().lock().to_owned());
+    }
+    let mut legacy = json(&olds[1]);
+    for record in ["original", "locked"] {
+        let plain = url.strip_prefix("git+").unwrap();
+        legacy["nodes"]["d"][record]["url"] = format!("{plain}?dir=sub").into();
+    }
+    olds.push(legacy.to_string());
+    let refused = |declaration: &str, old: &str| {
+        let locked = FlakeLocker::new(declaration, Some(old)).resolve(offline);
+        assert!(
+            matches!(locked, Err(BuildError::Invalid(_))),
+            "{declaration} locks with {old}"
+        );
+        assert!(
+            evaluate(declaration, old).is_err(),
+            "{declaration} evaluates with {old}"
+        );
+    };
     for query in [
         "dir=./sub",
         "dir=sub/",
@@ -1584,6 +1613,22 @@ fn locks_only_git_options_that_the_evaluator_reads() {
             Err(err) => panic!("{query}: {err}"),
             Ok(_) => panic!("{query} locks, then: {:?}", check(query)),
         }
+        for old in &olds {
+            refused(&flake(query), old);
+        }
+    }
+    // Nor does an old entry with the same malformed directory.
+    for dir in ["./sub", "sub/", ""] {
+        let mut old = json(&olds[1]);
+        for record in ["original", "locked"] {
+            old["nodes"]["d"][record]["dir"] = dir.into();
+        }
+        refused(
+            &format!(
+                r#"{{ inputs.d = {{ url = "{url}"; dir = "{dir}"; }}; outputs = {{ self, d }}: {{ }}; }}"#
+            ),
+            &old.to_string(),
+        );
     }
     // Evaluation does not compare a declaration that an override replaces, nor
     // the override itself.
