@@ -1,10 +1,7 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
-use crate::derivation::{
-    Download, InlineMirrors, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash,
-    validate_store_build_json, write_text_mirrors,
-};
+use crate::derivation::{Download, InlineMirrors, fetch_input, supplied_nar_hash};
 use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use execute::Realization;
@@ -14,6 +11,7 @@ use jdix_store::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use siblings::{MirrorOrigin, PlanState, Siblings};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
@@ -27,6 +25,7 @@ mod options;
 mod program;
 mod receipt;
 mod replay;
+mod siblings;
 mod system;
 pub use develop::{DevShellInputs, dev_shell_inputs};
 pub use options::{BuildDirs, ClosureOptions, PlanOptions};
@@ -417,15 +416,11 @@ impl ClosurePlan {
         let mut bindings = BTreeMap::new();
         // The chosen derivation per fixed output path, so a source bound for
         // another build cannot change BuildGraph's choice and unused siblings
-        // never force their cargo-vendor src derivations to be planned.
+        // never force the src derivations they read to be planned.
         let mut preferred = BTreeSet::new();
-        let mut chosen_outs: BTreeSet<&str> = BTreeSet::new();
+        let mut chosen_outs: BTreeMap<&str, &str> = BTreeMap::new();
         let mut inline_mirrors = InlineMirrors::new();
-        enum MirrorOrigin {
-            LocalSource,
-            Cached,
-            Inline,
-        }
+        let mut fetchable = Siblings::new(&derivations, fixed_nars, git, public_go_proxy);
         loop {
             let mut found_paths: Vec<&str> = Vec::new();
             for &drv in derivations.order.iter().rev() {
@@ -463,7 +458,6 @@ impl ClosurePlan {
                 // Only a definite miss reaches here. Fetch the pinned output
                 // instead of running its builder, so its inputs are not needed.
                 if derivations.is_fixed(drv) {
-                    let json = serde_json::to_string(&closure.derivations[drv].json)?;
                     let declared = derivations.output(drv, "out")?;
                     if let Some(&nar) = fixed_nars.0.get(declared) {
                         if outputs.len() != 1 || !outputs.contains("out") {
@@ -471,6 +465,7 @@ impl ClosurePlan {
                                 "{drv}: expected only the fixed out output"
                             )));
                         }
+                        let json = serde_json::to_string(&closure.derivations[drv].json)?;
                         let hash = supplied_nar_hash(base(drv), &json, declared)?;
                         if supplied
                             .insert(declared, (hash, nar))
@@ -482,32 +477,9 @@ impl ClosurePlan {
                         }
                         continue;
                     }
-                    // BuildGraph parses every fixed derivation, so one it cannot
-                    // parse fails now. Only an unsupported fetcher can be left to
-                    // a sibling with the same output path.
-                    let mut input_outputs = BTreeMap::new();
-                    for (input_drv, names) in &derivations.edges[drv].drvs {
-                        for out_name in names {
-                            let out_path = derivations.output(input_drv, out_name)?;
-                            input_outputs.insert(
-                                Input::Output {
-                                    drv: base(input_drv).to_owned(),
-                                    output: out_name.clone(),
-                                },
-                                store_name(out_path)?.to_owned(),
-                            );
-                        }
-                    }
-                    let proxy = public_go_proxy.filter(|policy| policy.permits_derivation(drv));
-                    let download = fetch_input(base(drv), &json, declared, &input_outputs, proxy)
-                        .map_err(|e| match e {
-                            Unsupported(reason) => {
-                                Unsupported(format!("{drv} is not in the binary cache: {reason}"))
-                            }
-                            e => e,
-                        })?
-                        .map_err(|reason| format!("{drv} is not in the binary cache: {reason}"));
-                    fixed.insert(drv, download);
+                    // Only an unsupported fetcher can be left to a sibling with
+                    // the same output path.
+                    fixed.insert(drv, derivations.recipe(drv, public_go_proxy)?);
                     local.push(drv);
                     continue;
                 }
@@ -524,213 +496,95 @@ impl ClosurePlan {
             // Derivations with the same fixed output path are fetched once. Pick
             // the first, by .drv path and with fallbacks last, with a supported
             // fetcher and a URL it may download, after expanding mirror:// URLs
-            // with a cached mirrors list. Only the chosen sibling expands a
-            // cargo-vendor-staging `src` input derivation into `wanted`.
+            // with a cached mirrors list. Only the chosen sibling expands the
+            // `src` input derivation it reads into `wanted`. That can reveal
+            // siblings, so an output that none can fetch yet stays open until
+            // nothing else is wanted.
             let mut by_out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
             for &drv in fixed.keys() {
                 let out_path = derivations.output(drv, "out")?;
-                if !chosen_outs.contains(out_path) {
+                if !chosen_outs.contains_key(out_path) {
                     by_out.entry(out_path).or_default().push(drv);
                 }
             }
             if by_out.is_empty() {
                 break;
             }
-            let mut added_wanted = false;
-            for (out_path, mut siblings) in by_out {
+            let mut refused = None;
+            fetchable.retry();
+            for (&out_path, siblings) in &by_out {
                 // A fallback recipe only if no other sibling works, and prefer
-                // direct fetchers over cargo-vendor-staging siblings that need
-                // an extra `src` input.
+                // direct fetchers over siblings that read a lockfile from an extra
+                // `src` input.
+                let mut siblings = siblings.clone();
                 siblings.sort_by_key(|drv| {
                     (
                         matches!(&fixed[drv], Ok(d) if d.fallback()),
-                        matches!(&fixed[drv], Ok(d) if d.cargo_vendor_src().is_some()),
+                        matches!(&fixed[drv], Ok(d) if d.src().is_some()),
                     )
                 });
                 let mut reason = None;
-                let mut chosen = false;
+                let mut chosen = None;
+                let state = PlanState {
+                    supplied: &supplied,
+                    needed: &fixed,
+                    chosen: &chosen_outs,
+                    by_out: &by_out,
+                };
                 for drv in siblings {
-                    let download = match &fixed[drv] {
-                        Ok(download) => download,
+                    match fetchable.check(drv, &state, &mut sources, &mut cache)? {
+                        Ok(reads) => {
+                            chosen = Some((drv, reads));
+                            break;
+                        }
                         Err(e) => {
-                            reason.get_or_insert_with(|| e.clone());
-                            continue;
-                        }
-                    };
-                    // A source list among the local sources is read from its NAR here
-                    // and installed with them, after its store identity is checked.
-                    // An input-derivation output list comes from the signed binary
-                    // cache, or is extracted statically when it is a pure nixpkgs
-                    // `writeText` derivation.
-                    let list = match download.mirrors() {
-                        None => None,
-                        Some((mirror_input, name)) => {
-                            let path = format!("{STORE}{name}");
-                            let local_nar = matches!(mirror_input, Input::Source(_))
-                                .then(|| sources.get(&path))
-                                .flatten();
-                            let (text, origin) = if let Some(nar) = local_nar {
-                                // Bound it as a cached list's read is, before copying.
-                                match local_file(nar) {
-                                    Some(text) if text.len() as u64 <= MAX_MIRRORS => {
-                                        (text.to_vec(), MirrorOrigin::LocalSource)
-                                    }
-                                    _ => {
-                                        reason.get_or_insert_with(|| {
-                                            format!("{drv}: unsupported mirrors list {path}")
-                                        });
-                                        continue;
-                                    }
-                                }
-                            } else if cache.probe(&path)? {
-                                cache.install(&path)?;
-                                match read_list(&cache.objects[&path].path) {
-                                    Ok(text) => (text, MirrorOrigin::Cached),
-                                    Err(_) => {
-                                        reason.get_or_insert_with(|| {
-                                            format!("{drv}: unsupported mirrors list {path}")
-                                        });
-                                        continue;
-                                    }
-                                }
-                            } else if let Input::Output {
-                                drv: mirror_drv,
-                                output: mirror_out,
-                            } = mirror_input
-                                && let Some(text) = closure
-                                    .derivations
-                                    .get(&format!("{STORE}{mirror_drv}"))
-                                    .and_then(|d| write_text_mirrors(&d.json, mirror_out))
-                            {
-                                (text, MirrorOrigin::Inline)
-                            } else {
-                                reason.get_or_insert_with(|| {
-                                    format!(
-                                        "mirrors list {path} of {drv} is not in the binary cache"
-                                    )
-                                });
-                                continue;
-                            };
-                            Some((mirror_input, name, path, text, origin))
-                        }
-                    };
-                    // An unusable mirrors list leaves the choice to a sibling, as
-                    // the download is hash-checked whichever one is used.
-                    match download.has_url(list.as_ref().map(|(_, _, _, text, _)| text.as_slice()))
-                    {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            reason.get_or_insert_with(|| {
-                                format!(
-                                    "{drv} has no HTTPS URL to download after expanding mirrors"
-                                )
-                            });
-                            continue;
-                        }
-                        Err(Invalid(e)) => {
-                            reason.get_or_insert_with(|| format!("{drv}: {e}"));
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    // For a cargo-vendor-staging sibling whose `src` is an input
-                    // derivation, verify that `src` is cached, supplied, fixed, or
-                    // buildable before choosing it over another sibling.
-                    let cargo_src_edge = if let Some((
-                        Input::Output {
-                            drv: src_drv,
-                            output: src_out,
-                        },
-                        _,
-                    )) = download.cargo_vendor_src()
-                    {
-                        let mut found_edge = None;
-                        for (input_drv, names) in &derivations.edges[drv].drvs {
-                            if base(input_drv) == src_drv
-                                && let Some(out_name) = names.iter().find(|n| n.as_str() == src_out)
-                            {
-                                found_edge = Some((input_drv.as_str(), out_name.as_str()));
-                                break;
-                            }
-                        }
-                        let Some((full_src_drv, out_name)) = found_edge else {
-                            reason.get_or_insert_with(|| {
-                                format!("{drv}: missing cargo-vendor src derivation {src_drv}")
-                            });
-                            continue;
-                        };
-                        let src_out_path = derivations.output(full_src_drv, out_name)?;
-                        let src_usable = fixed_nars.0.contains_key(src_out_path)
-                            || cache.probe(src_out_path)?
-                            || derivations.is_fixed(full_src_drv)
-                            || (derivations.check_buildable(full_src_drv).is_ok()
-                                && serde_json::to_string(&closure.derivations[full_src_drv].json)
-                                    .ok()
-                                    .is_some_and(|json| {
-                                        validate_store_build_json(base(full_src_drv), &json).is_ok()
-                                    }));
-                        if !src_usable {
-                            reason.get_or_insert_with(|| {
-                                format!(
-                                    "{drv}: cargo-vendor src {full_src_drv} is neither cached nor buildable"
-                                )
-                            });
-                            continue;
-                        }
-                        Some((full_src_drv, out_name))
-                    } else {
-                        None
-                    };
-                    if let Some((mirror_input, name, path, text, origin)) = list {
-                        match origin {
-                            MirrorOrigin::LocalSource => {
-                                required_sources.insert(path.clone());
-                                bindings.insert(mirror_input.clone(), path);
-                            }
-                            MirrorOrigin::Cached => {
-                                if let Input::Output {
-                                    drv: mirror_drv,
-                                    output: mirror_out,
-                                } = mirror_input
-                                {
-                                    let full_drv = format!("{STORE}{mirror_drv}");
-                                    if !cached.iter().any(|c| {
-                                        c.drv == full_drv
-                                            && c.output == *mirror_out
-                                            && c.store_path == path
-                                    }) {
-                                        cached.push(CachedOutput {
-                                            drv: full_drv,
-                                            output: mirror_out.clone(),
-                                            store_path: path.clone(),
-                                        });
-                                    }
-                                }
-                                bindings.insert(mirror_input.clone(), path);
-                            }
-                            MirrorOrigin::Inline => {
-                                inline_mirrors
-                                    .insert(mirror_input.clone(), (name.to_owned(), text));
-                            }
+                            reason.get_or_insert(e);
                         }
                     }
-                    if let Some((full_src_drv, out_name)) = cargo_src_edge {
-                        wanted.entry(full_src_drv).or_default().insert(out_name);
-                        added_wanted = true;
-                    }
-                    preferred.insert(base(drv).to_owned());
-                    chosen_outs.insert(out_path);
-                    chosen = true;
-                    break;
                 }
-                if !chosen {
-                    return Err(Unsupported(
-                        reason.expect("a fixed output has a derivation"),
-                    ));
+                let Some((drv, reads)) = chosen else {
+                    refused = refused.or(reason);
+                    continue;
+                };
+                if let Some(list) = &reads.mirrors {
+                    let path = format!("{STORE}{}", list.name);
+                    match list.origin {
+                        MirrorOrigin::LocalSource => {
+                            required_sources.insert(path.clone());
+                            bindings.insert(list.input.clone(), path);
+                        }
+                        MirrorOrigin::Cached => {
+                            if let Input::Output { drv, output } = &list.input {
+                                let full_drv = format!("{STORE}{drv}");
+                                if !cached.iter().any(|c| {
+                                    c.drv == full_drv && c.output == *output && c.store_path == path
+                                }) {
+                                    cached.push(CachedOutput {
+                                        drv: full_drv,
+                                        output: output.clone(),
+                                        store_path: path.clone(),
+                                    });
+                                }
+                            }
+                            bindings.insert(list.input.clone(), path);
+                        }
+                        MirrorOrigin::Inline => {
+                            inline_mirrors
+                                .insert(list.input.clone(), (list.name.clone(), list.text.clone()));
+                        }
+                    }
                 }
+                for &(src_drv, output) in &reads.outputs {
+                    wanted.entry(src_drv).or_default().insert(output);
+                }
+                preferred.insert(base(drv).to_owned());
+                chosen_outs.insert(out_path, drv);
             }
-            if !added_wanted {
-                break;
+            if wanted.is_empty() {
+                match refused {
+                    Some(reason) => return Err(Unsupported(reason)),
+                    None => break,
+                }
             }
         }
 
@@ -750,11 +604,11 @@ impl ClosurePlan {
             Some(_) => &[],
             None => &derivations.edges[root].srcs,
         };
-        let fixed_cargo_srcs: Vec<&str> = fixed
+        let fixed_srcs: Vec<&str> = fixed
             .iter()
             .filter(|(drv, _)| preferred.contains(base(drv)))
             .filter_map(|(_, res)| res.as_ref().ok())
-            .filter_map(|download| match download.cargo_vendor_src() {
+            .filter_map(|download| match download.src() {
                 Some((Input::Source(src), _)) => Some(src.as_str()),
                 _ => None,
             })
@@ -771,10 +625,10 @@ impl ClosurePlan {
                 .flat_map(|&drv| &derivations.edges[drv].srcs)
                 .chain(shell_srcs)
                 .map(String::as_str)
-                .chain(fixed_cargo_srcs.iter().copied()),
+                .chain(fixed_srcs.iter().copied()),
         )?;
         // Only uncached, non-fixed builds, development shells, and
-        // cargo-vendor-staging fixed outputs stage their source edges. Count a
+        // fixed outputs that read their `src` stage their source edges. Count a
         // shared Git path once, even if several builders or the shell need it.
         if let Some(trees) = git {
             let paths: BTreeSet<String> = local
@@ -783,7 +637,7 @@ impl ClosurePlan {
                 .flat_map(|&drv| &derivations.edges[drv].srcs)
                 .chain(shell_srcs)
                 .map(|src| format!("{STORE}{src}"))
-                .chain(fixed_cargo_srcs.iter().map(|src| format!("{STORE}{src}")))
+                .chain(fixed_srcs.iter().map(|src| format!("{STORE}{src}")))
                 .chain(extra_sources.iter().map(|(_, path)| path.clone()))
                 .filter(|path| {
                     !supplied.contains_key(path.as_str())
@@ -881,7 +735,7 @@ impl ClosurePlan {
             if let Some(res) = fixed.get(drv) {
                 if preferred.contains(base(drv))
                     && let Ok(download) = res
-                    && let Some((src_input, _)) = download.cargo_vendor_src()
+                    && let Some((src_input, _)) = download.src()
                 {
                     match src_input {
                         Input::Source(src) => {
@@ -1327,6 +1181,38 @@ impl<'a> Derivations<'a> {
             edges,
             order,
         })
+    }
+
+    /// How to download the fixed output of a derivation the cache lacks, or
+    /// why its fetcher is unsupported. [BuildGraph] parses every fixed
+    /// derivation, so one it cannot parse is an error.
+    fn recipe(
+        &self,
+        drv: &str,
+        public_go_proxy: Option<&PublicGoProxy>,
+    ) -> Result<Result<Download, String>, BuildError> {
+        let json = serde_json::to_string(&self.closure.derivations[drv].json)?;
+        let declared = self.output(drv, "out")?;
+        let mut input_outputs = BTreeMap::new();
+        for (input_drv, names) in &self.edges[drv].drvs {
+            for name in names {
+                let path = self.output(input_drv, name)?;
+                input_outputs.insert(
+                    Input::Output {
+                        drv: base(input_drv).to_owned(),
+                        output: name.clone(),
+                    },
+                    store_name(path)?.to_owned(),
+                );
+            }
+        }
+        let proxy = public_go_proxy.filter(|policy| policy.permits_derivation(drv));
+        let uncached = |reason| format!("{drv} is not in the binary cache: {reason}");
+        match fetch_input(base(drv), &json, declared, &input_outputs, proxy) {
+            Ok(recipe) => Ok(recipe.map_err(uncached)),
+            Err(Unsupported(reason)) => Err(Unsupported(uncached(reason))),
+            Err(e) => Err(e),
+        }
     }
 
     fn output(&self, drv: &str, name: &str) -> Result<&'a str, BuildError> {

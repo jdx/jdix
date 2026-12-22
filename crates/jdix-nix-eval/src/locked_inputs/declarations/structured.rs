@@ -2,6 +2,7 @@
 
 use super::super::source::{component, revision, sha256_sri, subdirectory};
 use super::super::{Error, fetch, git};
+use super::registry::flake_id;
 use super::{Expr, Fields, Forge, literal, value};
 
 /// Check `type = "…"` and its attributes by syntax alone. The lock has no
@@ -89,14 +90,6 @@ fn uri_text(text: &str) -> bool {
         && parts.all(|part| {
             part.len() >= 2 && part.bytes().take(2).all(|b| b.is_ascii_hexdigit()) && plain(part)
         })
-}
-
-// Unlike an input name, a registry ID has no dots.
-fn flake_id(id: &str) -> bool {
-    id.starts_with(|c: char| c.is_ascii_alphabetic())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 #[cfg(test)]

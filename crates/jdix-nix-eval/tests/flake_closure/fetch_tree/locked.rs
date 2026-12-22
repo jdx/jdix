@@ -582,6 +582,7 @@ fn shallow_git_commits_fetch_like_an_explicit_grant() {
     for (request, hash) in [
         (request.clone(), None),
         (format!(r#"{request} narHash = "{HASH}";"#), Some(HASH)),
+        (request.replace(url, &format!("{url}/")), None),
     ] {
         let fetcher = Fetcher::new();
         let expr = format!(
@@ -604,6 +605,7 @@ fn shallow_git_commits_fetch_like_an_explicit_grant() {
                 url: url.into(),
                 rev: REV.into(),
                 nar_hash: hash.map(Into::into),
+                submodules: false,
             }]
         );
     }
