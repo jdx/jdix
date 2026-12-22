@@ -4,6 +4,9 @@
 //
 // - `Caml1999<kind><version>` files (`.cmt`, `.cmti`, `.cmi`, `.cmx`,
 //   `.cmxa`, `.cmo` and `.cma`): marshalled values after a 12-byte magic.
+//   `.cmo` and `.cma` files hold bytecode too. Their table records where the
+//   code and the debugging values of each unit are, and only the values can
+//   have store references.
 // - `#!` bytecode programs: code and marshalled sections, then a table of
 //   their names and lengths, a count and a magic.
 // - `runtime-launch-info`: the directory of the runtime, then a program. An
@@ -102,16 +105,30 @@ pub(super) fn rewrite(
         }
         offset = reference.end;
     }
-    let mut changed = false;
-    for string in strings {
-        changed |= rewrite(&mut bytes[string])?;
+    let mut originals = Vec::new();
+    let change = || {
+        let mut changed = false;
+        for string in strings {
+            if paths::next_reference(&bytes[string.clone()], 0).is_none() {
+                continue;
+            }
+            originals.push((string.start, bytes[string.clone()].to_vec()));
+            changed |= rewrite(&mut bytes[string])?;
+        }
+        if let (true, Format::LaunchInfo(program)) = (changed, format)
+            && bytes[program..].starts_with(ELF)
+        {
+            check_elf(&bytes[program..])?;
+        }
+        Ok(changed)
+    };
+    let result = change();
+    if result.is_err() {
+        for (at, original) in originals {
+            bytes[at..at + original.len()].copy_from_slice(&original);
+        }
     }
-    if let (true, Format::LaunchInfo(program)) = (changed, format)
-        && bytes[program..].starts_with(ELF)
-    {
-        check_elf(&bytes[program..])?;
-    }
-    Ok(changed)
+    result
 }
 
 /// The kind letter of the magic at `at`, which three digits follow.
@@ -141,28 +158,27 @@ fn object(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
             walk.value()?;
             walk.skip(16)?;
         }
-        // The offset of a table of contents. Bytecode and the debugging
-        // values of units compiled with `-g` lie in between.
+        // The offset of a table of contents, which says where the code and
+        // the debugging values of each unit in between are.
         Some(b'A' | b'O') => {
             let table = walk.word()?;
-            while walk.at < table {
-                let gap = bytes.get(walk.at..table).ok_or_else(malformed)?;
-                let Some(next) = memchr::memmem::find(gap, VALUE_MAGIC) else {
-                    break;
-                };
-                walk.at += next;
-                let (at, strings) = (walk.at, walk.strings.len());
-                // Bytecode can hold the same bytes.
-                if walk.value().is_err() || walk.at > table {
-                    walk.at = at + VALUE_MAGIC.len();
-                    walk.strings.truncate(strings);
+            let units_at = std::mem::replace(&mut walk.at, table);
+            let units = walk.marshalled(|walk| {
+                if magic == Some(b'O') {
+                    return Ok(vec![walk.unit()?]);
                 }
+                walk.library()
+            })?;
+            let end = std::mem::replace(&mut walk.at, units_at);
+            let of_table = std::mem::take(&mut walk.strings);
+            for unit in units {
+                walk.unit_data(&unit)?;
             }
-            if table < MAGIC_LEN + 4 {
+            if walk.at != table {
                 return Err(malformed());
             }
-            walk.at = table;
-            walk.value()?;
+            walk.at = end;
+            walk.strings.extend(of_table);
         }
         _ => return Err(malformed()),
     }
@@ -222,9 +238,20 @@ fn bytecode(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
     walk.end(table)
 }
 
+/// Where a `.cmo` or `.cma` holds a unit: its code, then its debugging values,
+/// which are empty without `-g`.
+struct Unit {
+    code_at: usize,
+    code_len: usize,
+    debug_at: usize,
+    debug_len: usize,
+}
+
 struct Walk<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// Where the data being read ends.
+    limit: usize,
     /// The strings long enough to hold a reference, in file order.
     strings: Vec<Range<usize>>,
 }
@@ -234,6 +261,7 @@ impl<'a> Walk<'a> {
         Self {
             bytes,
             at: 0,
+            limit: bytes.len(),
             strings: Vec::new(),
         }
     }
@@ -249,7 +277,7 @@ impl<'a> Walk<'a> {
         let end = self
             .at
             .checked_add(len)
-            .filter(|&end| end <= self.bytes.len())
+            .filter(|&end| end <= self.limit)
             .ok_or_else(malformed)?;
         let range = self.at..end;
         self.at = end;
@@ -283,10 +311,15 @@ impl<'a> Walk<'a> {
         self.skip(count.checked_mul(8).ok_or_else(malformed)?)
     }
 
-    /// One marshalled value: a header with the length of its data, then the
-    /// data, a tree in prefix order. Larger values and compressed ones start
-    /// with another magic and are refused.
+    /// One marshalled value.
     fn value(&mut self) -> io::Result<()> {
+        self.marshalled(|walk| walk.data(1))
+    }
+
+    /// A marshalled value whose data `read` consumes: a header with the length
+    /// of the data, then the data, a tree in prefix order. Larger values and
+    /// compressed ones start with another magic and are refused.
+    fn marshalled<T>(&mut self, read: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
         let header = self.take(VALUE_HEADER_LEN)?;
         if !self.bytes[header.clone()].starts_with(VALUE_MAGIC) {
             return Err(malformed());
@@ -294,10 +327,103 @@ impl<'a> Walk<'a> {
         self.at = header.start + VALUE_MAGIC.len();
         let len = self.word()?;
         self.at = header.end;
-        let end = header.end.checked_add(len).ok_or_else(malformed)?;
-        // How many values the data still has to hold. Each takes at least a
-        // byte, so a block that claims too many fields runs out of data.
-        let mut pending = 1u64;
+        let end = self.take(len)?.end;
+        self.at = header.end;
+        let limit = std::mem::replace(&mut self.limit, end);
+        let read = read(self)?;
+        if self.at != end {
+            return Err(malformed());
+        }
+        self.limit = limit;
+        Ok(read)
+    }
+
+    /// The table of a `.cma`: a list of units, then four other fields.
+    fn library(&mut self) -> io::Result<Vec<Unit>> {
+        self.block(5)?;
+        let mut units = Vec::new();
+        // An empty list is the integer zero.
+        while self.bytes.get(self.at) != Some(&0x40) {
+            self.block(2)?;
+            units.push(self.unit()?);
+        }
+        self.data(5)?;
+        Ok(units)
+    }
+
+    /// The table's entry for a unit. Every release has written ten fields: the
+    /// name, the position and length of the code, five others, then the
+    /// position and length of the debugging values.
+    fn unit(&mut self) -> io::Result<Unit> {
+        self.block(10)?;
+        self.data(1)?;
+        let code_at = self.integer()?;
+        let code_len = self.integer()?;
+        self.data(5)?;
+        Ok(Unit {
+            code_at,
+            code_len,
+            debug_at: self.integer()?,
+            debug_len: self.integer()?,
+        })
+    }
+
+    /// What a unit's entry describes. Units follow each other in the order of
+    /// the table with nothing in between, so no byte has two meanings.
+    fn unit_data(&mut self, unit: &Unit) -> io::Result<()> {
+        if self.at != unit.code_at {
+            return Err(malformed());
+        }
+        self.skip(unit.code_len)?;
+        if unit.debug_len == 0 && unit.debug_at == 0 {
+            return Ok(());
+        }
+        let at = self.at;
+        // The events, then the source directories.
+        self.value()?;
+        self.value()?;
+        if unit.debug_at != at || self.at - at != unit.debug_len {
+            return Err(malformed());
+        }
+        Ok(())
+    }
+
+    /// The start of a block without a tag that has `fields` fields.
+    fn block(&mut self, fields: usize) -> io::Result<()> {
+        let found = match self.byte()? {
+            tag @ 0x80.. if tag & 0xf == 0 => (tag >> 4) & 7,
+            0x08 => match self.word()? {
+                header if header & 0xff == 0 => header >> 10,
+                _ => return Err(malformed()),
+            },
+            _ => return Err(malformed()),
+        };
+        if found != fields {
+            return Err(malformed());
+        }
+        Ok(())
+    }
+
+    /// An integer that is not negative.
+    fn integer(&mut self) -> io::Result<usize> {
+        let len = match self.byte()? {
+            tag @ 0x40..0x80 => return Ok(tag & 0x3f),
+            0x00 => 1,
+            0x01 => 2,
+            0x02 => 4,
+            _ => return Err(malformed()),
+        };
+        let bytes = &self.bytes[self.take(len)?];
+        if bytes[0] >= 0x80 {
+            return Err(malformed());
+        }
+        Ok(bytes.iter().fold(0, |n, &byte| n << 8 | usize::from(byte)))
+    }
+
+    /// `pending` values of the data, with everything in them.
+    fn data(&mut self, mut pending: u64) -> io::Result<()> {
+        // Each value takes at least a byte, so a block that claims too many
+        // fields runs out of data.
         while pending > 0 {
             pending -= 1;
             match self.byte()? {
@@ -330,9 +456,6 @@ impl<'a> Walk<'a> {
                 0x19 => self.boxed_integer()?,
                 _ => return Err(malformed()),
             }
-        }
-        if self.at != end {
-            return Err(malformed());
         }
         Ok(())
     }

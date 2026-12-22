@@ -18,8 +18,9 @@ enum Value {
     Wide(Vec<Value>),
     /// Data copied as it is, which spells one value.
     Raw(&'static [u8]),
+    Owned(Vec<u8>),
 }
-use Value::{Block, Int, Raw, Str, Wide};
+use Value::{Block, Int, Owned, Raw, Str, Wide};
 
 impl Value {
     fn put(&self, out: &mut Vec<u8>) {
@@ -47,6 +48,7 @@ impl Value {
                 fields.iter().for_each(|field| field.put(out));
             }
             Raw(bytes) => out.extend(*bytes),
+            Owned(bytes) => out.extend(bytes),
         }
     }
 
@@ -106,13 +108,59 @@ fn object(kind: u8, parts: &[Vec<u8>]) -> Vec<u8> {
     bytes
 }
 
-/// A `.cmo` or `.cma` with `between` before its table of contents.
-fn library(kind: u8, between: &[u8], table: &Value) -> Vec<u8> {
+/// An integer in its four-byte form.
+fn wide_int(n: usize) -> Value {
+    let mut bytes = vec![2];
+    bytes.extend((n as u32).to_be_bytes());
+    Owned(bytes)
+}
+
+/// The code of a unit and its debugging values.
+type Unit = (Vec<u8>, Vec<u8>);
+
+/// The table's entry for a unit whose code starts at `at`.
+fn entry(path: &str, at: usize, (code, debug): &Unit) -> Value {
+    let debug_at = if debug.is_empty() { 0 } else { at + code.len() };
+    Wide(vec![
+        s("Karuta"),
+        wide_int(at),
+        wide_int(code.len()),
+        tree(path),
+        Int(0),
+        Int(0),
+        Block(vec![s(path), Int(0)]),
+        Int(0),
+        wide_int(debug_at),
+        wide_int(debug.len()),
+    ])
+}
+
+fn with_table(kind: u8, between: &[u8], table: &Value) -> Vec<u8> {
     let at = (16 + between.len()) as u32;
     object(
         kind,
         &[at.to_be_bytes().to_vec(), between.to_vec(), table.marshal()],
     )
+}
+
+/// A `.cmo` of one unit, or a `.cma`, whose table holds `path`.
+fn library(kind: u8, units: &[Unit], path: &str) -> Vec<u8> {
+    let mut between = Vec::new();
+    let mut entries = Vec::new();
+    for unit in units {
+        entries.push(entry(path, 16 + between.len(), unit));
+        between.extend(&unit.0);
+        between.extend(&unit.1);
+    }
+    let table = if kind == b'O' {
+        entries.remove(0)
+    } else {
+        let list = entries
+            .into_iter()
+            .rfold(Int(0), |tail, unit| Block(vec![unit, tail]));
+        Block(vec![list, Int(0), tree(path), Int(0), Int(0)])
+    };
+    with_table(kind, &between, &table)
 }
 
 fn bytecode(header: &str, sections: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
@@ -174,23 +222,23 @@ fn darwin_launch_info(path: &str, library: &str) -> Vec<u8> {
 fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
     let value = || tree(path).marshal();
     let interface = || object(b'I', &[value(), plain(), value()]);
-    // Code that holds the magic of a value, then two units' values.
-    let between = [
-        b"\x54\0\0\0\x84\x95\xa6\xbe\0\0\0\x01".to_vec(),
-        value(),
-        plain(),
-        vec![0x54, 0, 0, 0],
-        value(),
-    ]
-    .concat();
+    // Code that holds the magic of a value, and a unit without `-g`.
+    let units = [
+        (
+            b"\x54\0\0\0\x84\x95\xa6\xbe\0\0\0\x01".to_vec(),
+            [value(), plain()].concat(),
+        ),
+        (vec![0x54, 0, 0, 0], vec![]),
+        (vec![0x54, 0, 0, 0], [plain(), value()].concat()),
+    ];
     vec![
         ("a.cmt", object(b'T', &[value()])),
         ("a.cmi", interface()),
         ("a.cmti", [interface(), object(b'T', &[value()])].concat()),
         ("a.cmx", object(b'Y', &[value(), vec![0x41; 16]])),
         ("a.cmxa", object(b'Z', &[value()])),
-        ("a.cmo", library(b'O', b"\x54\0\0\0", &tree(path))),
-        ("a.cma", library(b'A', &between, &tree(path))),
+        ("a.cmo", library(b'O', &units[1..2], path)),
+        ("a.cma", library(b'A', &units, path)),
         ("a.byte", program(path)),
         ("runtime-launch-info", launch_info(path)),
         (
@@ -268,6 +316,7 @@ fn refuses_references_outside_strings() {
     let (store, _) = fixture();
     let path = store.store_path.as_bytes().to_vec();
     let digest = [path.clone(), vec![0; 16]].concat();
+    let value = tree(&store.store_path).marshal();
     let mut code = program(&store.store_path);
     let at = code.windows(4).position(|w| w == [0x54, 0, 0, 0]).unwrap();
     code.splice(at..at, path.clone());
@@ -276,8 +325,11 @@ fn refuses_references_outside_strings() {
     let len = (4 + path.len()) as u32;
     code[table + 4..table + 8].copy_from_slice(&len.to_be_bytes());
     for bytes in [
-        library(b'A', &path, &tree("/usr")),
-        library(b'O', &[plain(), path.clone()].concat(), &tree("/usr")),
+        library(b'A', &[(path.clone(), vec![])], "/usr"),
+        library(b'O', &[(path.clone(), plain())], "/usr"),
+        // Code that spells a whole value is still code.
+        library(b'O', &[(value.clone(), vec![])], "/usr"),
+        library(b'A', &[(value.clone(), plain())], "/usr"),
         code,
         // A rewrite would leave the program with a stale signature.
         darwin_launch_info("/usr", &store.store_path),
@@ -373,6 +425,159 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
     let mut launcher = format!("sh\n{}/bin\0\n\u{1}\0\0", store.store_path).into_bytes();
     let error = binary::rewrite(&mut launcher, &paths, &mut Report::default()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
+}
+
+// Every byte before the table belongs to the code or the debugging values of
+// a unit, in the order of the table.
+#[test]
+fn refuses_unit_tables_that_do_not_account_for_the_file() {
+    let (store, _) = fixture();
+    let path = store.store_path.as_str();
+    let value = [tree(path).marshal(), tree(path).marshal()].concat();
+    let code = [0x54, 0, 0, 0];
+    let between = [code.to_vec(), value.clone()].concat();
+    let unit = |at, code, debug_at, debug| {
+        Wide(vec![
+            s("Karuta"),
+            wide_int(at),
+            wide_int(code),
+            Int(0),
+            Int(0),
+            Int(0),
+            Int(0),
+            Int(0),
+            wide_int(debug_at),
+            wide_int(debug),
+        ])
+    };
+    let len = value.len();
+    let good = with_table(b'O', &between, &unit(16, 4, 20, len));
+    let (_, paths) = fixture();
+    assert!(binary::rewrite(&mut good.clone(), &paths, &mut Report::default()).is_ok());
+    for (name, table) in [
+        ("unclaimed debugging values", unit(16, 4, 0, 0)),
+        ("debugging values cut short", unit(16, 4, 20, len - 1)),
+        ("debugging values past the table", unit(16, 4, 20, len + 1)),
+        ("debugging values in the code", unit(16, 4 + len, 20, len)),
+        ("code after a gap", unit(17, 3, 20, len)),
+        ("code before the file's", unit(12, 8, 20, len)),
+        ("gap before the debugging values", unit(16, 3, 20, len)),
+        ("position without values", unit(16, 4 + len, 20, 0)),
+        ("unit of another shape", {
+            let Wide(mut fields) = unit(16, 4, 20, len) else {
+                unreachable!()
+            };
+            fields.insert(3, Int(0));
+            Wide(fields)
+        }),
+        ("few fields", Block(vec![s("Karuta"), wide_int(16)])),
+        ("no block", Int(0)),
+        (
+            "negative length",
+            Wide(vec![
+                s("Karuta"),
+                wide_int(16),
+                Raw(&[0x00, 0x80]),
+                Int(0),
+                Int(0),
+                Int(0),
+                Int(0),
+                Int(0),
+                wide_int(20),
+                wide_int(len),
+            ]),
+        ),
+        (
+            "shared position",
+            Wide(vec![
+                s("Karuta"),
+                Raw(&[0x04, 1]),
+                wide_int(4),
+                Int(0),
+                Int(0),
+                Int(0),
+                Int(0),
+                Int(0),
+                wide_int(20),
+                wide_int(len),
+            ]),
+        ),
+    ] {
+        let bytes = with_table(b'O', &between, &table);
+        assert_eq!(refused(&bytes).kind(), ErrorKind::Unsupported, "{name}");
+    }
+    let entry = || unit(16, 4, 20, len);
+    let library = |units| Block(vec![units, Int(0), Int(0), Int(0), Int(0)]);
+    let list = |units: Vec<Value>| {
+        let cons = |tail, unit| Block(vec![unit, tail]);
+        units.into_iter().rfold(Int(0), cons)
+    };
+    let good = with_table(b'A', &between, &library(list(vec![entry()])));
+    assert!(binary::rewrite(&mut good.clone(), &paths, &mut Report::default()).is_ok());
+    for (name, table) in [
+        ("library without units", library(list(vec![]))),
+        ("units that are no list", library(s("Karuta"))),
+        ("empty library record", Block(vec![])),
+        (
+            "library of another shape",
+            Block(vec![list(vec![entry()]), Int(0)]),
+        ),
+        ("unit twice", library(list(vec![entry(), entry()]))),
+    ] {
+        let bytes = with_table(b'A', &between, &table);
+        assert_eq!(refused(&bytes).kind(), ErrorKind::Unsupported, "{name}");
+    }
+}
+
+// Each record claims no data, then a block with millions of fields, which
+// would hold every record after it.
+fn runaway_values(count: usize) -> Vec<u8> {
+    let mut record = vec![0x84, 0x95, 0xa6, 0xbe];
+    record.extend([0; 16]);
+    record.extend([8, 0xff, 0xff, 0xff, 0xff]);
+    record.repeat(count)
+}
+
+#[test]
+fn values_end_where_their_header_says() {
+    let (store, paths) = fixture();
+    // Quadratic in the count when the code is searched for values.
+    let code = library(
+        b'O',
+        &[(runaway_values(100_000), vec![])],
+        &store.store_path,
+    );
+    let mut bytes = code.clone();
+    assert!(binary::rewrite(&mut bytes, &paths, &mut Report::default()).is_ok());
+    assert_eq!(bytes.len(), code.len());
+    let debug = library(
+        b'O',
+        &[(vec![], runaway_values(100_000))],
+        &store.store_path,
+    );
+    assert_eq!(refused(&debug).kind(), ErrorKind::Unsupported);
+}
+
+#[test]
+fn restores_the_file_when_a_rewrite_fails() {
+    let (store, _) = fixture();
+    let mut launcher = launch_info(&store.store_path);
+    // The program starts like an ELF one, but has no segments.
+    let program = launcher.windows(4).position(|w| w == b"\x7fELF").unwrap();
+    launcher[program + 56..program + 58].fill(0);
+    refused(&launcher);
+
+    // No alias of the second path fits after this prefix.
+    let prefix = format!("/tmp/{}", "p".repeat(41));
+    let paths = Paths::new(Path::new(&prefix), std::slice::from_ref(&store)).unwrap();
+    let dangling = format!("/nix/store/{}-x", "b".repeat(32));
+    let original = object(
+        b'T',
+        &[Block(vec![s(&store.store_path), s(dangling)]).marshal()],
+    );
+    let mut bytes = original.clone();
+    binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap_err();
+    assert_eq!(bytes, original);
 }
 
 #[test]
