@@ -21,15 +21,19 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod cargo_vendor;
+mod composer_deps;
 mod fetchpatch;
 mod go_proxy;
 mod npm_deps;
 mod pnpm_deps;
 mod pypi;
 mod tar;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unzip;
 mod yaml;
 mod yarn_deps;
 use cargo_vendor::CargoVendorStaging;
+use composer_deps::ComposerDeps;
 use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
@@ -209,6 +213,8 @@ enum Kind {
     PnpmDeps(PnpmDeps),
     /// nixpkgs `fetchYarnBerryDeps` offline cache.
     YarnDeps(YarnDeps),
+    /// nixpkgs `mkComposerRepository` package repository.
+    ComposerDeps(ComposerDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
 }
@@ -222,6 +228,7 @@ impl Kind {
             Kind::NpmDeps(deps) => vec![&deps.src],
             Kind::PnpmDeps(deps) => vec![&deps.src],
             Kind::YarnDeps(deps) => deps.sources(),
+            Kind::ComposerDeps(deps) => deps.sources(),
             _ => Vec::new(),
         }
     }
@@ -871,6 +878,9 @@ impl Fixed {
                 Kind::YarnDeps(deps) => {
                     yarn_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
+                Kind::ComposerDeps(deps) => {
+                    composer_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
             crate::output::canonicalize(&path, 0)?;
@@ -1131,7 +1141,8 @@ impl Fixed {
             Kind::CargoVendorStaging(_)
             | Kind::NpmDeps(_)
             | Kind::PnpmDeps(_)
-            | Kind::YarnDeps(_) => {
+            | Kind::YarnDeps(_)
+            | Kind::ComposerDeps(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),
@@ -2022,9 +2033,14 @@ fn dependencies(
     inputs: &BTreeSet<Input>,
     input_outputs: &BTreeMap<Input, String>,
 ) -> Option<Result<Recipe, String>> {
-    [npm_deps::recipe, pnpm_deps::recipe, yarn_deps::recipe]
-        .into_iter()
-        .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))
+    [
+        npm_deps::recipe,
+        pnpm_deps::recipe,
+        yarn_deps::recipe,
+        composer_deps::recipe,
+    ]
+    .into_iter()
+    .find_map(|recipe| recipe(json, structured, method, inputs, input_outputs))
 }
 
 /// Recognize nixpkgs' `fetchurl` before it used structured attributes, from

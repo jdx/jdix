@@ -5,6 +5,9 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
 
+#[cfg(target_os = "linux")]
+#[path = "closure/composer_deps.rs"]
+mod composer_deps;
 #[path = "closure/develop.rs"]
 mod develop;
 #[cfg(target_os = "linux")]

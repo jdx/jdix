@@ -1,0 +1,396 @@
+//! Native realization of the fixed-output derivation with the dependencies of
+//! nixpkgs' `php.buildComposerProject` (`*-composer-repository*.drv`), without
+//! running a builder or giving any sandbox network access.
+//!
+//! Composer's plugin `composer-local-repo-plugin` unpacks the `dist` archive of
+//! each package in `composer.lock` to `<name>/<version>`, the way Composer
+//! installs it. The lockfile itself is beside them.
+//!
+//! `composer.lock` names a commit for each archive from GitHub but no hash,
+//! because GitHub does not promise to keep an archive's bytes. A SHA-1 in the
+//! lockfile is checked here, and the caller checks the NAR hash of the output
+//! against the derivation's pinned `outputHash`.
+
+use super::npm_deps::{Attributes, Integrity, normal_url, read_file, read_lock, write_file};
+use super::tar::invalid;
+use super::{
+    Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
+    stdenv_script,
+};
+use crate::derivation::store::Pool;
+use crate::{BuildError, Input};
+use BuildError::{Invalid, Unsupported};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+
+const COMPOSER_LOCK: &str = "composer.lock";
+
+const MAX_PACKAGES: usize = 10_000;
+/// One downloaded archive.
+const MAX_ARCHIVE: u64 = 256 << 20;
+/// All downloaded and all unpacked archives, which are streamed through the disk.
+const MAX_DOWNLOADS: u64 = 4 << 30;
+const MAX_UNPACKED: u64 = 16 << 30;
+
+/// What `composerRepositoryHook` reads.
+#[derive(Debug)]
+pub(super) struct ComposerDeps {
+    /// A directory with a `composer.lock` in its root, unless `lock` replaces it.
+    src: SourceInput,
+    /// `composerLock`.
+    lock: Option<SourceInput>,
+    /// `composerNoDev`: leave out `packages-dev`.
+    no_dev: bool,
+}
+
+impl ComposerDeps {
+    pub(super) fn sources(&self) -> Vec<&SourceInput> {
+        std::iter::once(&self.src).chain(&self.lock).collect()
+    }
+}
+
+/// Recognize nixpkgs' `mkComposerRepository`, with or without structured
+/// attributes: a stdenv derivation with `composerRepositoryHook` among its
+/// `nativeBuildInputs`. Its phases only run hooks. Anything that could alter
+/// the lockfile or `$out` then fails closed.
+pub(super) fn recipe(
+    json: &Json,
+    structured: Option<&Map<String, Value>>,
+    method: Method,
+    inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
+) -> Option<Result<Recipe, String>> {
+    stdenv_script(json, "-default-builder.sh", inputs)?;
+    let attrs = Attributes {
+        env: &json.env,
+        structured,
+    };
+    let tools = attrs.get("nativeBuildInputs").ok()?;
+    tools
+        .split_ascii_whitespace()
+        .filter_map(|path| path.strip_prefix(STORE))
+        .find(|name| name.ends_with("-composer-repository-hook.sh") && check_name(name).is_ok())?;
+    Some(parse(&attrs, method, inputs, input_outputs))
+}
+
+fn parse(
+    attrs: &Attributes<'_>,
+    method: Method,
+    inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
+) -> Result<Recipe, String> {
+    if method != Method::Nar {
+        return Err("composerRepositoryHook requires a recursive output".into());
+    }
+    for (key, name) in [
+        ("configurePhase", "Configure"),
+        ("buildPhase", "Build"),
+        ("installPhase", "Install"),
+    ] {
+        if attrs.get(key)?.trim() != format!("runHook pre{name}\n\nrunHook post{name}") {
+            return Err(format!("unsupported composerRepositoryHook {key}"));
+        }
+    }
+    // Its shebangs would depend on the PHP among the build inputs.
+    if !attrs.flag("dontPatchShebangs")? {
+        return Err("composerRepositoryHook requires dontPatchShebangs".into());
+    }
+    for key in [
+        "dontUnpack",
+        "dontConfigure",
+        "dontBuild",
+        "dontInstall",
+        "doInstallCheck",
+        "doDist",
+    ] {
+        if attrs.flag(key)? {
+            return Err(format!("composerRepositoryHook {key} is unsupported"));
+        }
+    }
+    if attrs.flag("doCheck")? {
+        let phase = attrs.get("checkPhase")?;
+        if phase.trim() != "runHook preCheck\n\nrunHook postCheck" {
+            return Err("unsupported composerRepositoryHook checkPhase".into());
+        }
+    }
+    let hooks = STDENV_HOOKS
+        .iter()
+        .filter(|key| !matches!(**key, "configurePhase" | "installPhase"));
+    for key in hooks.chain(&["preCheck", "postCheck"]) {
+        if !attrs.get(key)?.is_empty() {
+            return Err(format!("composerRepositoryHook {key} is unsupported"));
+        }
+    }
+    let input = |key: &str| {
+        let path = attrs.get(key)?;
+        if path.is_empty() {
+            return Ok(None);
+        }
+        source_input(&path, inputs, input_outputs)
+            .map(Some)
+            .ok_or_else(|| format!("composerRepositoryHook requires {key} among the inputs"))
+    };
+    Ok(Recipe {
+        urls: Vec::new(),
+        mirrors: None,
+        kind: Kind::ComposerDeps(ComposerDeps {
+            src: input("src")?.ok_or("composerRepositoryHook requires src")?,
+            lock: input("composerLock")?,
+            // The hook tests for an empty value.
+            no_dev: !attrs.get("composerNoDev")?.is_empty(),
+        }),
+        fallback: false,
+    })
+}
+
+#[derive(Deserialize)]
+struct Lock {
+    packages: Vec<Entry>,
+    #[serde(default, rename = "packages-dev")]
+    packages_dev: Option<Vec<Entry>>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    name: String,
+    version: String,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    dist: Option<Dist>,
+}
+
+#[derive(Deserialize)]
+struct Dist {
+    #[serde(rename = "type")]
+    kind: String,
+    url: String,
+    #[serde(default)]
+    shasum: Option<String>,
+}
+
+/// Why a lockfile's packages cannot be fetched.
+#[derive(Debug, PartialEq, Eq)]
+enum LockError {
+    Unsupported(String),
+    Invalid(String),
+}
+use LockError::{Invalid as BadLock, Unsupported as UnsupportedLock};
+
+#[derive(Debug, PartialEq, Eq)]
+struct Package {
+    /// `<vendor>/<name>`.
+    name: String,
+    /// Part of a path, and may contain slashes.
+    version: String,
+    /// Nothing for a metapackage, which has no files.
+    archive: Option<Archive>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Archive {
+    url: String,
+    integrity: Option<Integrity>,
+}
+
+fn packages(text: &[u8], no_dev: bool) -> Result<Vec<Package>, LockError> {
+    let lock: Lock = serde_json::from_slice(text).map_err(|err| BadLock(err.to_string()))?;
+    let dev = lock.packages_dev.unwrap_or_default();
+    let dev = dev.into_iter().filter(|_| !no_dev);
+    let mut seen = BTreeSet::new();
+    lock.packages
+        .into_iter()
+        .chain(dev)
+        .map(|entry| {
+            let Entry { name, version, .. } = entry;
+            let part = |part: &str| {
+                part.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._+#-".contains(&b))
+            };
+            if name.split('/').count() != 2 || !name.split('/').all(part) {
+                return Err(BadLock(format!("package name {name:?}")));
+            }
+            if !version.split('/').all(part) {
+                return Err(BadLock(format!("{name}: version {version:?}")));
+            }
+            if !seen.insert(name.clone()) {
+                return Err(BadLock(format!("{name} is there twice")));
+            }
+            let archive = if entry.kind.as_deref() == Some("metapackage") {
+                None
+            } else {
+                let dist = entry
+                    .dist
+                    .ok_or_else(|| UnsupportedLock(format!("has no dist of {name}")))?;
+                Some(archive(&name, &dist)?)
+            };
+            Ok(Package {
+                name,
+                version,
+                archive,
+            })
+        })
+        .collect()
+}
+
+fn archive(name: &str, dist: &Dist) -> Result<Archive, LockError> {
+    if dist.kind != "zip" {
+        return Err(UnsupportedLock(format!(
+            "has a dist of {name} of type {:?}",
+            dist.kind
+        )));
+    }
+    let url = github_archive(&dist.url).unwrap_or_else(|| dist.url.clone());
+    if !normal_url(url.split('?').next().unwrap_or_default()) || !super::downloadable(&url) {
+        return Err(UnsupportedLock(format!(
+            "has an unsupported URL of {name}: {:?}",
+            dist.url
+        )));
+    }
+    let integrity = match dist.shasum.as_deref() {
+        None | Some("") => None,
+        Some(shasum) => Some(
+            hex::decode(shasum)
+                .ok()
+                .and_then(|digest| digest.try_into().ok())
+                .map(Integrity::Sha1)
+                .ok_or_else(|| BadLock(format!("{name}: shasum {shasum:?}")))?,
+        ),
+    };
+    Ok(Archive { url, integrity })
+}
+
+/// Where `https://api.github.com/repos/<owner>/<repo>/zipball/<commit>` redirects
+/// to. GitHub's API refuses more than 60 requests an hour without credentials.
+fn github_archive(url: &str) -> Option<String> {
+    let path = url.strip_prefix("https://api.github.com/repos/")?;
+    let [owner, repo, "zipball", commit] = path.split('/').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("https://codeload.github.com/{owner}/{repo}/legacy.zip/{commit}"))
+}
+
+/// Realize the repository at `out_path`.
+pub(super) fn realize(
+    drv: &str,
+    deps: &ComposerDeps,
+    pool: &Pool,
+    out_path: &Path,
+    upstream: &mut super::Upstream<'_>,
+) -> Result<(), BuildError> {
+    let failed = |reason: String| BuildError::Fixed {
+        drv: drv.to_owned(),
+        reason,
+    };
+    let unsupported = |reason: String| {
+        Unsupported(format!(
+            "fixed-output derivation {drv}: composerRepositoryHook {reason}"
+        ))
+    };
+    let bound = |input: &SourceInput| {
+        pool.get(&input.name)
+            .map(|object| object.path.clone())
+            .ok_or_else(|| Invalid(format!("missing Composer input {STORE}{}", input.name)))
+    };
+    let src = bound(&deps.src)?;
+    if !fs::symlink_metadata(&src)?.is_dir() {
+        return Err(unsupported("requires a directory src".into()));
+    }
+    let lock = match &deps.lock {
+        Some(lock) => read_file(&bound(lock)?, &lock.name, drv)?
+            .ok_or_else(|| failed(format!("{} does not exist", lock.name)))?,
+        None => read_lock(&src, &[COMPOSER_LOCK], drv)?,
+    };
+    let packages = packages(&lock, deps.no_dev).map_err(|error| match error {
+        UnsupportedLock(reason) => unsupported(format!("lockfile {reason}")),
+        BadLock(reason) => failed(format!("invalid {COMPOSER_LOCK}: {reason}")),
+    })?;
+    if packages.len() > MAX_PACKAGES {
+        return Err(failed(format!(
+            "{COMPOSER_LOCK} exceeds {MAX_PACKAGES} packages"
+        )));
+    }
+
+    fs::create_dir(out_path)?;
+    write_file(&out_path.join(COMPOSER_LOCK), &lock)?;
+    // Beside the output. The caller removes both on failure.
+    let scratch = out_path.with_file_name(".composer-deps");
+    let mut left = Left {
+        downloads: MAX_DOWNLOADS,
+        unpacked: MAX_UNPACKED,
+    };
+    for package in &packages {
+        let path = out_path.join(&package.name);
+        let Some(archive) = &package.archive else {
+            fs::create_dir_all(&path)?;
+            continue;
+        };
+        let path = path.join(&package.version);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        download(archive, &scratch, &path, &mut left, upstream).map_err(|err| match err {
+            BuildError::Io(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                failed(format!("{}: {err}", archive.url))
+            }
+            err => err,
+        })?;
+    }
+    Ok(())
+}
+
+/// The bytes that may still be written.
+struct Left {
+    downloads: u64,
+    unpacked: u64,
+}
+
+/// Unpack a package's archive as the new directory `path`.
+fn download(
+    archive: &Archive,
+    scratch: &Path,
+    path: &Path,
+    left: &mut Left,
+    upstream: &mut super::Upstream<'_>,
+) -> Result<(), BuildError> {
+    let url = &archive.url;
+    let mut body = upstream.get(url).map_err(|source| BuildError::Fetch {
+        url: url.clone(),
+        source,
+    })?;
+    let mut file = fs::File::create(scratch)?;
+    let limit = MAX_ARCHIVE.min(left.downloads);
+    let size = io::copy(&mut body.by_ref().take(limit + 1), &mut file)?;
+    drop(file);
+    if size > limit {
+        return Err(invalid("exceeds the download size limit").into());
+    }
+    left.downloads -= size;
+    if let Some(integrity) = &archive.integrity
+        && !integrity.matches(&mut fs::File::open(scratch)?)?
+    {
+        return Err(invalid("does not match its shasum").into());
+    }
+    left.unpacked -= unpack(scratch, path, left.unpacked)?;
+    fs::remove_file(scratch)?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::unzip::unpack;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn unpack(_: &Path, _: &Path, _: u64) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
