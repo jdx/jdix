@@ -61,9 +61,18 @@ fn reads_a_pinned_file_without_turning_it_into_a_directory() {
 }
 
 #[test]
-fn reads_a_pinned_raw_githubusercontent_file() {
-    let raw_url =
-        format!("https://raw.githubusercontent.com/demo/repo/{REV}/macosx-amd64/list.json");
+fn reads_a_pinned_file_from_other_hosts() {
+    let raw = format!("https://raw.githubusercontent.com/demo/repo/{REV}/macosx-amd64/list.json");
+    read_pinned(&raw, &["", "file+"]);
+    let branch = raw.replace(REV, "refs/heads/main");
+    read_pinned(&branch, &["", "file+"]);
+    read_pinned("https://example.org/releases/active", &["", "file+"]);
+    read_pinned("https://example.org/blob/raw?file=list.txt", &["", "file+"]);
+    // Without `file+`, Nix unpacks this one.
+    read_pinned("https://example.org/data.tar.gz", &["file+"]);
+}
+
+fn read_pinned(raw_url: &str, prefixes: &[&str]) {
     let lock = json!({
         "version": 7,
         "root": "root",
@@ -86,16 +95,18 @@ fn reads_a_pinned_raw_githubusercontent_file() {
     let archives = inputs.archives().unwrap();
     let bound = FlakeSources::verify(&lock, digest(&lock), &super::borrowed(&archives)).unwrap();
     assert_eq!(bound.source("child").unwrap().file("").unwrap(), DATA);
-    let flake = r#"{ inputs.file = { url = "URL"; flake = false; }; outputs = {self,file}: { packages.x86_64-linux.default = derivation { name="probe"; system="x86_64-linux"; builder="/bin/sh"; data=builtins.readFile file; src=file; metadata=builtins.toJSON (builtins.removeAttrs file.sourceInfo ["outPath"]); }; }; }"#.replace("URL", &raw_url);
-    let root = std::collections::BTreeMap::from([("flake.nix".to_owned(), flake.clone())]);
-    bound
-        .check_declarations(&root, crate::LockedFlakeBundle::digest(&root).unwrap())
-        .unwrap();
-    check(
-        &inputs,
-        &flake,
-        "/nix/store/xpfz4fmndvafwbnjbkvaswz3kpg48viy-probe.drv",
-    );
+    for prefix in prefixes {
+        let flake = r#"{ inputs.file = { url = "URL"; flake = false; }; outputs = {self,file}: { packages.x86_64-linux.default = derivation { name="probe"; system="x86_64-linux"; builder="/bin/sh"; data=builtins.readFile file; src=file; metadata=builtins.toJSON (builtins.removeAttrs file.sourceInfo ["outPath"]); }; }; }"#.replace("URL", &format!("{prefix}{raw_url}"));
+        let root = std::collections::BTreeMap::from([("flake.nix".to_owned(), flake.clone())]);
+        bound
+            .check_declarations(&root, crate::LockedFlakeBundle::digest(&root).unwrap())
+            .unwrap();
+        check(
+            &inputs,
+            &flake,
+            "/nix/store/xpfz4fmndvafwbnjbkvaswz3kpg48viy-probe.drv",
+        );
+    }
 }
 
 #[test]
@@ -138,11 +149,9 @@ fn reject_untrusted_or_mismatched_file_pins_before_transport() {
     for url in [
         URL.replace("demo/", "../"),
         URL.replace("github.com", "github.com@other.org"),
-        URL.replace("abcdef1", "0000000"),
-        URL.replace("abcdef1", "branch"),
         URL.replace("macosx-amd64", "."),
         URL.replace("macosx-amd64", "%2e%2e"),
-        URL.replace("list.json", "file.tar.gz"),
+        URL.replace("list.json", "a+b.json"),
         format!("{URL}?token=test.json"),
     ] {
         let mut data = file();

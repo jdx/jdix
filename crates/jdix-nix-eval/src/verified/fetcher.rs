@@ -9,9 +9,11 @@ use std::fmt;
 /// NAR hash.
 ///
 /// Every field comes from evaluated code. Treat the request as untrusted
-/// input to a transport: check the URL, send no credentials and bound the
-/// transfer. The evaluator checks the returned NAR against any hash the
-/// expression gave before it reads a single file.
+/// input to a transport: check the URL and bound the transfer. Send a
+/// credential only to the exact host and port that the user configured it
+/// for, and never forward it on a redirect: an untrusted expression can
+/// make any request to that host with it. The evaluator checks the returned
+/// NAR against any hash the expression gave before it reads a single file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum LockedFetch {
@@ -19,7 +21,8 @@ pub enum LockedFetch {
     /// from github.com as `https://github.com/<owner>/<repo>/archive/<rev>.tar.gz`.
     /// `rev` is a full lowercase SHA-1 commit. Without `nar_hash` the
     /// commit is the only lock, as in Nix: only HTTPS to github.com
-    /// authenticates the archive.
+    /// authenticates the archive. `builtins.getFlake` of a full commit and
+    /// GitHub inputs in that flake's lock make the same request.
     GitHub {
         owner: String,
         repo: String,
