@@ -176,3 +176,129 @@ fn file_and_tarball_groups_cannot_share_a_transport_result() {
     let lock = file().to_string();
     assert!(FetchedSources::fetch(&lock, digest(&lock), |_| Ok(b"changed".as_slice())).is_err());
 }
+
+const EMPTY_HASH: &str = "sha256-d6xi4mKdjkX2JFicDIv5niSzpyI0m/Hnm8GGAIU04kY=";
+
+fn null_lock(url: &str) -> Value {
+    json!({"version":7,"root":"root","nodes":{"root":{"inputs":{"file":"child"}},"child":{"flake":false,"original":{"type":"file","url":url},"locked":{"type":"file","url":url,"narHash":EMPTY_HASH}}}})
+}
+
+// devenv templates declare `devenv-root` as file+file:///dev/null, and
+// flake-parts projects declare `repo-git` as file+file:/dev/null.
+#[test]
+fn the_null_device_is_an_empty_file_that_is_never_opened() {
+    for url in ["file:///dev/null", "file:/dev/null"] {
+        let lock = null_lock(url).to_string();
+        let cache = MemoryCache::default();
+        for fetch in ["miss", "hit"] {
+            let inputs = FetchedSources::fetch_cached(
+                &lock,
+                digest(&lock),
+                &cache,
+                |_| -> io::Result<io::Empty> { panic!("unexpected download: {fetch}") },
+            )
+            .unwrap();
+            assert_eq!(inputs.downloads(), 0);
+            assert_eq!(
+                inputs.source("child").unwrap().source_path().unwrap(),
+                "/nix/store/sy3ism981f9xcbcmdc7gbk0yz28w6yjz-source"
+            );
+            let archives = inputs.archives().unwrap();
+            let bound =
+                FlakeSources::verify(&lock, digest(&lock), &super::borrowed(&archives)).unwrap();
+            assert_eq!(bound.source("child").unwrap().file("").unwrap(), b"");
+            for prefix in ["", "file+"] {
+                let flake = r#"{ inputs.file = { url = "URL"; flake = false; }; outputs = {self,file}: { packages.x86_64-linux.default = derivation { name="probe"; system="x86_64-linux"; builder="/bin/sh"; data=builtins.readFile file.outPath + builtins.readFileType file; src=file; metadata=builtins.toJSON (builtins.removeAttrs file.sourceInfo ["outPath"]); }; }; }"#.replace("URL", &format!("{prefix}{url}"));
+                let root =
+                    std::collections::BTreeMap::from([("flake.nix".to_owned(), flake.clone())]);
+                bound
+                    .check_declarations(&root, crate::LockedFlakeBundle::digest(&root).unwrap())
+                    .unwrap();
+                // Nix 2.36.0 gives this path for all four spellings.
+                check(
+                    &inputs,
+                    &flake,
+                    "/nix/store/q7i0cjbvfn32ps3683yxcyxicbkh9lz7-probe.drv",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn no_other_local_file_or_null_device_pin_is_accepted() {
+    let reject = |lock: &Value| {
+        let lock = lock.to_string();
+        assert!(
+            FetchedSources::fetch(&lock, digest(&lock), |_| -> io::Result<io::Empty> {
+                panic!("unexpected download")
+            })
+            .is_err(),
+            "{lock}"
+        );
+        assert!(
+            jdix_nix_eval::locked_inputs::resolve(&lock).is_err(),
+            "{lock}"
+        );
+    };
+    for url in [
+        "file:///etc/hostname",
+        "file:/etc/hostname",
+        "file:///dev/zero",
+        "file:///dev/null/",
+        "file:///dev/./null",
+        "file:///dev/../dev/null",
+        "file:////dev/null",
+        "file://localhost/dev/null",
+        "file:///dev/null?name=x",
+        "file:///dev/nul%6c",
+        "file:dev/null",
+        "file+file:///dev/null",
+        "/dev/null",
+        "FILE:///dev/null",
+    ] {
+        reject(&null_lock(url));
+    }
+    let valid = null_lock("file:///dev/null");
+    for (side, key, value) in [
+        ("locked", "narHash", json!(HASH)),
+        ("locked", "narHash", json!("bad")),
+        ("locked", "url", json!("file:/dev/null")),
+        ("locked", "lastModified", json!(1)),
+        ("original", "url", json!("file:/dev/null")),
+        ("original", "url", json!("file:///etc/hostname")),
+        ("original", "narHash", json!(EMPTY_HASH)),
+    ] {
+        let mut data = valid.clone();
+        data["nodes"]["child"][side][key] = value;
+        reject(&data);
+    }
+    let mut data = valid.clone();
+    data["nodes"]["child"]["flake"] = json!(true);
+    reject(&data);
+    let mut data = valid.clone();
+    data["nodes"]["child"]["locked"]
+        .as_object_mut()
+        .unwrap()
+        .remove("narHash");
+    reject(&data);
+    // The declaration must spell the locked URL.
+    let flake = |url: &str, flag: &str| {
+        format!(
+            r#"{{ inputs.file = {{ url = "{url}"; {flag} }}; outputs = {{ self, file }}: {{ }}; }}"#
+        )
+    };
+    let lock = valid.to_string();
+    let reconcile = jdix_nix_eval::locked_inputs::reconcile;
+    assert!(reconcile(&flake("file:///dev/null", "flake = false;"), &lock).is_ok());
+    for (url, flag) in [
+        ("file:/dev/null", "flake = false;"),
+        ("path:/dev/null", "flake = false;"),
+        ("/dev/null", "flake = false;"),
+        ("file+file+file:///dev/null", "flake = false;"),
+        ("file:///dev/null", ""),
+        ("file:///dev/null", "flake = true;"),
+    ] {
+        assert!(reconcile(&flake(url, flag), &lock).is_err(), "{url} {flag}");
+    }
+}
