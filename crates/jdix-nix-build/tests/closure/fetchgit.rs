@@ -166,6 +166,18 @@ impl SyntheticGit {
     }
 }
 
+/// A repository with these files in its root.
+pub(super) fn repo_with(files: &[(&str, &[u8])]) -> (SyntheticGit, Oid) {
+    let mut git = SyntheticGit::new();
+    let entries: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| ("100644", *name, git.blob(bytes)))
+        .collect();
+    let root = git.tree(&entries);
+    let commit = git.commit(root);
+    (git, commit)
+}
+
 pub(super) fn repo_fixture(with_submodule: bool) -> (SyntheticGit, Oid, Vec<u8>) {
     let mut git = SyntheticGit::new();
     let grammar = git.blob(GRAMMAR);

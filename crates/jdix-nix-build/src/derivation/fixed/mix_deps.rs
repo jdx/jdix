@@ -418,6 +418,7 @@ impl Projects for Fetch<'_, '_> {
         // A name in the tree has no `..` and does not pass through a link.
         let mut found = home.is_empty();
         let mut text = None;
+        let mut uses_rebar = false;
         for (name, entry) in tree.entries() {
             let name = std::str::from_utf8(name)
                 .map_err(|_| refused(format!("has {app}, with a path that is not UTF-8")))?;
@@ -466,9 +467,11 @@ impl Projects for Fetch<'_, '_> {
             if name == mix && !matches!(entry, Entry::Regular { .. }) {
                 return Err(refused(format!("has {app}, whose {mix} is not a file")));
             }
-            if rebar.iter().any(|file| file == name) {
-                return Err(refused(format!("has {app}, which uses Rebar")));
-            }
+            uses_rebar |= rebar.iter().any(|file| file == name);
+        }
+        // Mix only looks for Rebar's files if there is no mix.exs.
+        if uses_rebar && text.is_none() {
+            return Err(refused(format!("has {app}, which uses Rebar")));
         }
         let project = match home.as_str() {
             "" => path.clone(),
