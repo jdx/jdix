@@ -337,6 +337,29 @@ impl<'a> Eval<'a> {
                             .imports
                             .as_ref()
                             .is_some_and(|i| i.bundle.filtered_copy(tree).is_some()));
+                let source_error = |err: std::io::Error| match err.kind() {
+                    ErrorKind::QuotaExceeded => Error::Limit,
+                    ErrorKind::NotFound => Error::MissingSource(path.clone()),
+                    _ => Error::InvalidSourcePath,
+                };
+                let basename = path.rsplit('/').next().unwrap_or_default();
+                // A directory inside a filtered view, exported on its own.
+                if let Some((copied, copy)) = self
+                    .copy_view_directory(tree, &path, false, basename)
+                    .map_err(source_error)?
+                {
+                    output.push_str(&copied);
+                    let deps = output.context.dependencies(copied.into());
+                    deps.path = true;
+                    // As below, never replace an ordinary grant.
+                    if self.identities.records.is_some()
+                        && (deps.archive_copy.is_none()
+                            || self.restricted_grant(&deps.archive_copy))
+                    {
+                        deps.archive_copy = Some(super::context::ArchiveCopy::Filtered(copy));
+                    }
+                    return Ok(());
+                }
                 let charge = |bytes| {
                     self.charge(bytes + 32)
                         .map_err(|_| ErrorKind::QuotaExceeded.into())
@@ -347,11 +370,7 @@ impl<'a> Eval<'a> {
                 } else {
                     source.copied_path_metered(&path, charge)
                 }
-                .map_err(|err| match err.kind() {
-                    ErrorKind::QuotaExceeded => Error::Limit,
-                    ErrorKind::NotFound => Error::MissingSource(path.clone()),
-                    _ => Error::InvalidSourcePath,
-                })?;
+                .map_err(source_error)?;
                 let bundle = self
                     .imports
                     .as_ref()
@@ -450,7 +469,7 @@ impl<'a> Eval<'a> {
             "context-free algorithm for hashFile",
             "hashFile algorithm",
         )?;
-        let bytes = self.source_bytes(value, depth, "hashFile requires a source path")?;
+        let (_, bytes) = self.source_bytes(value, depth, "hashFile requires a source path")?;
         Ok(Head::String(digest(bytes).into()))
     }
 

@@ -42,6 +42,13 @@ impl Context {
             .chain(&self.rest)
     }
 
+    /// Whether no entry needs a derivation or its outputs.
+    #[cfg(feature = "verified-sources")]
+    pub(super) fn names_only_paths(&self) -> bool {
+        self.iter()
+            .all(|(_, deps)| deps.path && !deps.all_outputs && deps.outputs.is_empty())
+    }
+
     // A deep derivation reference becomes a reference to the recipe itself.
     // Explicit output selections on that same recipe are independent.
     #[cfg(feature = "verified-sources")]
@@ -241,8 +248,8 @@ impl<'a> Head<'a> {
 }
 
 impl Eval<'_> {
-    /// Whether a grant reaches only a filtered view, which cannot copy its
-    /// subdirectories.
+    /// Whether a grant reaches only a filtered view, which keeps no archive
+    /// bytes for its subdirectories.
     #[cfg(feature = "verified-sources")]
     pub(super) fn restricted_grant(&self, copy: &Option<ArchiveCopy>) -> bool {
         let tree = match copy {
@@ -263,7 +270,8 @@ impl Eval<'_> {
             let entry = dest.dependencies(path.clone());
             entry.path |= deps.path;
             // An ordinary grant can copy anything a filtered one with the
-            // same store path can, so it wins whichever came first.
+            // same store path can, for less work, so it wins whichever
+            // came first.
             #[cfg(feature = "verified-sources")]
             if deps.archive_copy.is_some()
                 && (entry.archive_copy.is_none()

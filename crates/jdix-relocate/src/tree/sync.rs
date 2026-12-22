@@ -46,6 +46,10 @@ impl Writes {
         if self.batched {
             return Ok(());
         }
+        #[cfg(test)]
+        if super::SKIP_SYNC.with(|skip| skip.get()) {
+            return Ok(());
+        }
         file.sync_all()
     }
 
@@ -61,7 +65,12 @@ impl Writes {
             return Ok(());
         };
         #[cfg(test)]
-        SYNCS.with(|n| n.set(n.get() + 1));
+        {
+            SYNCS.with(|n| n.set(n.get() + 1));
+            if super::SKIP_SYNC.with(|skip| skip.get()) {
+                return Ok(());
+            }
+        }
         Ok(rustix::io::retry_on_intr(|| rustix::fs::syncfs(&dir))?)
     }
 }

@@ -108,9 +108,11 @@ enum Mode<'a> {
 /// charged like other source reads. At most 64 outputs and 512 MiB of
 /// realized archives are read per resolution. Any failure, including a
 /// signature, hash or reference check, stops evaluation. The evaluator
-/// never reads a store path it did not receive from this realizer, and the
-/// outputs never change a derivation: only the producer's own graph and
-/// the bytes of the output are involved.
+/// never reads a store path it did not receive from this realizer. Only the
+/// producer's own graph, the bytes of the output and its verified references
+/// are involved. `builtins.readFile` puts the references that the file
+/// mentions into the context of its result, so a derivation that uses the
+/// text has them as input sources.
 pub struct DerivationImports<'a> {
     mode: Mode<'a>,
     fetches: Option<&'a dyn Fetched>,
@@ -240,8 +242,8 @@ impl<'a> DerivationImports<'a> {
         !matches!(self.mode, Mode::Disabled)
     }
 
-    /// Realize `producer`'s demanded output and return its logical path
-    /// and original bytes.
+    /// Realize `producer`'s demanded output and return its logical path,
+    /// original bytes and references.
     pub(crate) fn realize_output(
         &mut self,
         root: &LocalFlake,
