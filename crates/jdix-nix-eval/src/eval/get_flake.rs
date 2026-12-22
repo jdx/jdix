@@ -6,7 +6,7 @@
 
 use super::closure::{LockedNode, Meta};
 use super::fetch_tree::{full_rev, https, sri, valid_name};
-use super::{Eval, Head, Id, MAYBE_ABSENT};
+use super::{Eval, Head, Id, MAYBE_ABSENT, MAYBE_ABSENT_FIELDS};
 use crate::bundle::TreeId;
 use crate::locked_inputs::{self, Forge, Location};
 use crate::verified::LockedFetch;
@@ -260,14 +260,13 @@ impl<'a> Eval<'a> {
 }
 
 fn tarball_fields(nar_hash: &str) -> Info {
-    vec![
+    let mut info = vec![
         ("narHash", Meta::Text(nar_hash.to_owned())),
-        ("rev", Meta::Unknown(MAYBE_ABSENT)),
-        ("shortRev", Meta::Unknown(MAYBE_ABSENT)),
-        ("revCount", Meta::Unknown(MAYBE_ABSENT)),
         ("lastModified", Meta::Unknown(LINK_TIME)),
         ("lastModifiedDate", Meta::Unknown(LINK_TIME)),
-    ]
+    ];
+    info.extend(MAYBE_ABSENT_FIELDS.map(|name| (name, Meta::Unknown(MAYBE_ABSENT))));
+    info
 }
 
 // The request for one locked input. Only requests that fetchTree also

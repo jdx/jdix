@@ -318,6 +318,7 @@ impl<'a> Eval<'a> {
         for (key, value) in metadata {
             let value = match value {
                 Meta::Unknown(feature) => {
+                    self.optional_fields |= *feature == super::MAYBE_ABSENT;
                     let id = self.push(Thunk::Unsupported(feature));
                     info.insert(FieldName::from(*key), id);
                     continue;

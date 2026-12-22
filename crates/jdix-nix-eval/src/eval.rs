@@ -65,8 +65,11 @@ const MAX_DATA_DEPTH: usize = 64;
 pub(crate) const DEFAULT_TOML_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
 // The value of a field that Nix has only if a tarball's server named a
-// commit, which fetchers do not report. Even its presence is unknown.
+// commit, which fetchers do not report. Even its presence is unknown. See
+// `sets::optional` for the rules that every operation on sets follows.
 const MAYBE_ABSENT: &str = "rev or revCount of a builtins.getFlake tarball";
+/// The only names that such a field can have, in any set.
+const MAYBE_ABSENT_FIELDS: [&str; 3] = ["rev", "revCount", "shortRev"];
 type Env<'a> = Rc<Scope<'a>>;
 
 struct Scope<'a> {
@@ -223,6 +226,9 @@ struct Eval<'a> {
     // them. Pure evaluation never consults the process environment.
     environment: Option<&'a BTreeMap<String, String>>,
     imports: Option<Imports<'a>>,
+    // Whether any set has a field that Nix might omit. Most evaluations
+    // have none, and then skip every check for one.
+    optional_fields: bool,
     // Open builtins.tryEval calls. While any is open, the undo log holds
     // the previous contents of each thunk marked Busy.
     catching: usize,
@@ -387,6 +393,7 @@ impl<'a> Eval<'a> {
             target: None,
             environment: None,
             imports: None,
+            optional_fields: false,
             catching: 0,
             unwind: Vec::new(),
             error_at: None,

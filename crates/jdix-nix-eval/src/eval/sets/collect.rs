@@ -6,11 +6,11 @@ use std::rc::Rc;
 impl<'a> Eval<'a> {
     pub(in crate::eval) fn attr_values(&mut self, set: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(set, depth)?;
+        self.all_certain(&fields)?;
         // Fields already have the same key order as attrNames.
         self.charge(fields.len() * size_of::<(super::FieldName, super::Id)>())?;
         let mut values = Vec::with_capacity(fields.len());
         for (_, value) in fields.iter() {
-            self.certain(*value)?;
             values.push(*value);
         }
         Ok(self.list(values))
@@ -33,7 +33,6 @@ impl<'a> Eval<'a> {
             self.charge(32)?;
             let fields = self.ordinary_fields(item, depth)?;
             if let Some(value) = self.lookup(&fields, &name)? {
-                self.certain(value)?;
                 values.push(value);
             }
         }
@@ -57,7 +56,6 @@ impl<'a> Eval<'a> {
             let fields = self.ordinary_fields(item, depth)?;
             for (name, value) in fields.iter() {
                 self.charge_insert(name, groups.len())?;
-                self.certain(*value)?;
                 groups
                     .entry(name.clone())
                     .or_insert_with(Vec::new)
@@ -68,6 +66,11 @@ impl<'a> Eval<'a> {
         let mut result = Vec::with_capacity(groups.len());
         for (name, values) in groups {
             self.charge(128)?;
+            // Not even the number of values for this name is known.
+            if let Some(&unknown) = values.iter().find(|id| self.is_optional(**id)) {
+                result.push((name, unknown));
+                continue;
+            }
             let list = self.push(Thunk::Done(self.list(values)));
             let value = self.mapped_field(function, &name, list)?;
             result.push((name, value));

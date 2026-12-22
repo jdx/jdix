@@ -1,5 +1,6 @@
 mod closure;
 mod collect;
+mod optional;
 
 use super::{Eval, FieldName, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
@@ -20,16 +21,6 @@ impl<'a> Eval<'a> {
         }
     }
 
-    /// Refuse to reveal whether a field exists when Nix may omit it.
-    pub(super) fn certain(&self, id: Id) -> Result<()> {
-        match self.heap[id] {
-            Thunk::Unsupported(feature) if feature == super::MAYBE_ABSENT => {
-                Err(Error::Unsupported(feature))
-            }
-            _ => Ok(()),
-        }
-    }
-
     pub(super) fn map_attrs(&mut self, function: Id, set: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(set, depth)?;
         self.charge(32 * fields.len())?;
@@ -37,8 +28,11 @@ impl<'a> Eval<'a> {
         for (name, value) in fields.iter() {
             // mapAttrs defers even the callback type check until selection.
             self.charge(name.len())?;
-            self.certain(*value)?;
-            let result = self.mapped_field(function, name, *value)?;
+            let result = if self.is_optional(*value) {
+                *value
+            } else {
+                self.mapped_field(function, name, *value)?
+            };
             mapped.push((name.clone(), result));
         }
         Ok(Head::Set(Rc::new(mapped.into())))
@@ -104,11 +98,16 @@ impl<'a> Eval<'a> {
         let mut result = Vec::new();
         for (name, id) in small.iter() {
             self.charge(32)?;
-            if let Some(other) = self.lookup(large, name)? {
+            if let Some(other) = self.find(large, name)? {
                 self.charge(64 + name.len())?;
-                // The left-hand set decides which names survive.
-                self.certain(if scan_left { *id } else { other })?;
-                result.push((name.clone(), if scan_left { other } else { *id }));
+                let (key, value) = if scan_left {
+                    (*id, other)
+                } else {
+                    (other, *id)
+                };
+                // The name survives only if both sets have it.
+                let value = if self.is_optional(key) { key } else { value };
+                result.push((name.clone(), value));
             }
         }
         Ok(Head::Set(Rc::new(result.into())))
@@ -116,10 +115,10 @@ impl<'a> Eval<'a> {
 
     pub(super) fn attr_names(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(arg, depth)?;
+        self.all_certain(&fields)?;
         let mut names = Vec::new();
-        for (name, value) in fields.iter() {
+        for (name, _) in fields.iter() {
             self.charge(128 + name.len())?;
-            self.certain(*value)?;
             names.push(self.push(Thunk::Done(name.to_head())));
         }
         Ok(self.list(names))

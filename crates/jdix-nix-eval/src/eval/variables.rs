@@ -9,7 +9,23 @@ fn frames<'s, 'a>(env: &'s Env<'a>) -> impl Iterator<Item = &'s Scope<'a>> {
 }
 
 impl<'a> Eval<'a> {
+    /// Find a field by name. This tells the caller whether it exists, so a
+    /// field that Nix might omit is refused.
     pub(super) fn lookup(
+        &mut self,
+        fields: &Fields<'a>,
+        name: impl AsRef<[u8]>,
+    ) -> Result<Option<Id>> {
+        let found = self.find(fields, name)?;
+        if let Some(id) = found {
+            self.certain(id)?;
+        }
+        Ok(found)
+    }
+
+    /// Like `lookup`, but also finds a field that Nix might omit. The
+    /// caller must not let its result depend on whether the field exists.
+    pub(super) fn find(
         &mut self,
         fields: &Fields<'a>,
         name: impl AsRef<[u8]>,

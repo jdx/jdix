@@ -229,60 +229,191 @@ fn a_tarball_pinned_by_its_hash_is_called_like_a_locked_flake() {
     );
 }
 
-// Nix takes these fields from a `Link` header when the server sends one.
-#[test]
-fn metadata_that_a_tarball_server_may_set_is_refused() {
+// `flake` is a tarball. Nix takes these fields from a `Link` header when the
+// server sends one, so whether the flake has `rev`, `shortRev` and `revCount`
+// is unknown.
+fn evaluate_tarball(expr: &str) -> Result<FlakeClosure, Error> {
     let hash = plain().hash;
     let forge = Forge::new([(URL, plain())]);
+    let expr = format!(
+        r#"let flake = get "{URL}?narHash={hash}"; info = flake.sourceInfo;
+            bare = removeAttrs flake [ "rev" "shortRev" "revCount" ];
+            show = value: if value then "true" else "false";
+            names = set: toString (builtins.attrNames set); in {expr}"#
+    );
+    evaluate(Some(&forge), &expr)
+}
+
+#[test]
+fn metadata_that_a_tarball_server_may_set_is_refused() {
     let commit = "rev or revCount of a builtins.getFlake tarball";
     let time = "lastModified of a builtins.getFlake tarball";
     for (expr, expected) in [
+        // Find a field by its name.
+        ("flake.rev", commit),
         (r#"flake.rev or "dirty""#, commit),
-        (r#"flake.sourceInfo.shortRev or "dirty""#, commit),
-        (r#"if flake ? rev then "a" else "b""#, commit),
+        (r#"info.shortRev or "dirty""#, commit),
+        ("show (flake ? rev)", commit),
+        ("show (flake ? rev.x)", commit),
+        (r#"show (builtins.hasAttr "revCount" flake)"#, commit),
+        (r#"builtins.getAttr "rev" flake"#, commit),
+        ("with { rev = 1; }; with flake; toString rev", commit),
+        ("let inherit (flake) rev; in rev", commit),
+        (r#"show (builtins.catAttrs "rev" [ flake ] == [ ])"#, commit),
+        // Nix finds the flake's own `rev` when the server names no commit.
         (
-            r#"if builtins.hasAttr "revCount" flake then "a" else "b""#,
+            r#"show (builtins.unsafeGetAttrPos "rev" flake == null)"#,
             commit,
         ),
-        ("toString (builtins.attrNames flake)", commit),
-        ("toString (builtins.attrNames flake.sourceInfo)", commit),
+        // Call a function with a pattern.
+        (r#"({ rev, ... }: "x") flake"#, commit),
+        (r#"({ rev ? 1, ... }: "x") flake"#, commit),
         (
-            "toString (builtins.length (builtins.attrValues flake))",
-            commit,
-        ),
-        (
-            r#"toString (builtins.length (builtins.catAttrs "rev" [ flake ]))"#,
-            commit,
-        ),
-        (
-            "toString (builtins.attrNames (builtins.mapAttrs (n: v: n) flake))",
-            commit,
-        ),
-        (
-            "toString (builtins.attrNames (builtins.zipAttrsWith (n: v: n) [ flake ]))",
+            r#"({ outPath, ... }@args: show (args ? rev)) flake"#,
             commit,
         ),
         (
-            r#"toString (builtins.attrNames (builtins.intersectAttrs flake { rev = 1; }))"#,
+            r#"({ outPath, narHash, lastModified, lastModifiedDate }: "x") info"#,
             commit,
         ),
+        (
+            r#"({ outPath, narHash, lastModified, lastModifiedDate, rev ? 1, shortRev ? 1, revCount ? 1 }: "x") info"#,
+            commit,
+        ),
+        // Need all the names or their number.
+        ("names flake", commit),
+        ("names info", commit),
+        ("show (builtins.attrValues flake == [ ])", commit),
+        ("show (info == info)", commit),
+        ("show (info == removeAttrs info [ \"rev\" ])", commit),
+        ("show (info != bare.sourceInfo)", commit),
+        ("show (builtins.elem info [ (info // { x = 1; }) ])", commit),
+        // Force every field.
+        (r#"builtins.deepSeq (info // times) "x""#, commit),
+        (
+            "builtins.toJSON (removeAttrs (info // times) [ \"outPath\" ])",
+            commit,
+        ),
+        ("builtins.toXML (info // times)", commit),
+        (
+            r#"(derivation (info // times // { name = "x"; system = "x"; builder = "x"; })).drvPath"#,
+            commit,
+        ),
+        // Make another set, which is as uncertain.
+        ("names (builtins.mapAttrs (n: v: n) flake)", commit),
+        ("(builtins.mapAttrs (n: v: n) flake).rev", commit),
+        ("show (builtins.mapAttrs (n: v: n) flake ? rev)", commit),
+        ("names (builtins.zipAttrsWith (n: v: n) [ flake ])", commit),
+        (
+            "toString (builtins.zipAttrsWith (n: builtins.length) [ flake { rev = 1; } ]).rev",
+            commit,
+        ),
+        ("names (builtins.intersectAttrs flake { rev = 1; })", commit),
+        ("names (builtins.intersectAttrs { rev = 1; } flake)", commit),
+        (
+            "show (builtins.intersectAttrs { rev = 1; } flake == { })",
+            commit,
+        ),
+        (
+            "show (builtins.intersectAttrs (bare // { rev = 1; }) flake ? rev)",
+            commit,
+        ),
+        (
+            "toString (builtins.intersectAttrs flake { rev = 1; }).rev",
+            commit,
+        ),
+        (r#"show (removeAttrs flake [ "rev" ] ? shortRev)"#, commit),
+        (r#"names (removeAttrs flake [ "rev" "shortRev" ])"#, commit),
+        ("show ((flake // { x = 1; }) ? rev)", commit),
+        ("names (flake // { rev = 1; })", commit),
+        ("names ({ x = 1; } // info)", commit),
+        (
+            r#"show ((derivation (info // { name = "x"; system = "x"; builder = "x"; })) ? rev)"#,
+            commit,
+        ),
+        // These fields always exist.
         ("toString flake.lastModified", time),
-        ("flake.sourceInfo.lastModifiedDate", time),
+        ("info.lastModifiedDate", time),
     ] {
-        let expr = format!(r#"let flake = get "{URL}?narHash={hash}"; in {expr}"#);
+        let expr =
+            format!(r#"let times = {{ lastModified = 1; lastModifiedDate = "1"; }}; in {expr}"#);
         assert_eq!(
-            root(evaluate(Some(&forge), &expr).unwrap_err()),
+            root(evaluate_tarball(&expr).unwrap_err()),
             Error::Unsupported(expected),
             "{expr}"
         );
     }
-    // A value that replaces the field or removes it is certain.
-    let expr = format!(
-        r#"let flake = get "{URL}?narHash={hash}"; in
-        assert !(removeAttrs flake [ "rev" ] ? rev);
-        (flake // {{ rev = "mine"; }}).rev"#
-    );
-    assert_eq!(value(&evaluate(Some(&forge), &expr).unwrap()), "mine");
+}
+
+#[test]
+fn results_that_do_not_depend_on_tarball_metadata_are_allowed() {
+    let bare = "_type inputs lastModified lastModifiedDate me name narHash outPath outputs seen sourceInfo text";
+    for (expr, expected) in [
+        ("show (flake ? narHash)", "true"),
+        ("show (flake ? lastModified)", "true"),
+        ("show (flake ? other)", "false"),
+        (r#"flake.other or "none""#, "none"),
+        ("with flake; _type", "flake"),
+        ("({ _type, other ? _type, ... }: other) flake", "flake"),
+        ("(flake // { x = \"x\"; }).x", "x"),
+        ("(flake // { x = \"x\"; })._type", "flake"),
+        ("({ x = \"x\"; } // flake).x", "x"),
+        // A value that replaces the field or removes it is certain.
+        ("(flake // { rev = \"mine\"; }).rev", "mine"),
+        ("({ rev, ... }: rev) (flake // { rev = \"mine\"; })", "mine"),
+        (r#"show (removeAttrs flake [ "rev" ] ? rev)"#, "false"),
+        ("names bare", bare),
+        (
+            "names (flake // { rev = 1; shortRev = 1; revCount = 1; })",
+            "_type inputs lastModified lastModifiedDate me name narHash outPath outputs rev revCount seen shortRev sourceInfo text",
+        ),
+        ("(builtins.mapAttrs (n: v: n) flake).text", "text"),
+        ("names (builtins.mapAttrs (n: v: n) bare)", bare),
+        (
+            "toString (builtins.zipAttrsWith (n: builtins.length) [ flake { _type = 1; } ])._type",
+            "2",
+        ),
+        (
+            "names (builtins.intersectAttrs { _type = 1; } flake)",
+            "_type",
+        ),
+        (
+            "names (builtins.intersectAttrs flake { _type = 1; })",
+            "_type",
+        ),
+        (
+            "(builtins.intersectAttrs { rev = 1; _type = 1; } flake)._type",
+            "flake",
+        ),
+        (
+            r#"toString (builtins.length (builtins.catAttrs "_type" [ flake ]))"#,
+            "1",
+        ),
+        // The sizes differ whether or not the unknown fields exist.
+        ("show (flake == { })", "false"),
+        ("show ({ a = 1; } != flake)", "true"),
+        ("show (builtins.elem flake [ { } 1 ])", "false"),
+        (
+            r#"show (builtins.unsafeGetAttrPos "rev" bare == null)"#,
+            "true",
+        ),
+        (
+            "toString (builtins.length (builtins.genericClosure { startSet = [ (flake // { key = 1; }) ]; operator = x: [ ]; }))",
+            "1",
+        ),
+        (
+            "(builtins.listToAttrs [ { name = \"rev\"; value = flake; } ]).rev._type",
+            "flake",
+        ),
+        ("show (builtins.isAttrs flake)", "true"),
+        (
+            "show (builtins.toJSON flake == builtins.toJSON flake.outPath)",
+            "true",
+        ),
+    ] {
+        let found = evaluate_tarball(expr).unwrap_or_else(|err| panic!("{expr}: {err}"));
+        assert_eq!(value(&found), expected, "{expr}");
+    }
 }
 
 #[test]
