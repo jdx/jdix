@@ -1,4 +1,5 @@
 mod archive;
+mod archive_arrays;
 mod beam;
 mod clone;
 mod compact;

@@ -6,15 +6,20 @@
 //! OCaml's native compiler puts string literals in the writable data section;
 //! those count when the unit's data, delimited by its own symbols, reads as a
 //! whole. That layout comes from comparing the archives of released compilers.
+//! C compilers put a named character array in the read-only data section, next
+//! to numbers; one counts when its symbol delimits nothing but text. A
+//! compiler can also copy parts of a string or array into instructions. Those
+//! parts are not found and keep the original bytes, as in linked programs.
 //! Validate the entire archive against the original bytes before mapping a
 //! single path.
 use crate::paths::{Paths, SHORTEST_REFERENCE, next_reference};
 use crate::source::Source;
 use crate::unsupported;
-use object::read::elf::{FileHeader, Rela, SectionHeader, SectionTable, Sym};
+use object::read::elf::{FileHeader, Rel, Rela, SectionHeader, SectionTable, Sym};
 use object::read::macho::MachHeader;
 use object::{LittleEndian as LE, SectionIndex, elf, macho, pod};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 
@@ -297,12 +302,13 @@ fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
 }
 
 // Uncompressed, read-only, non-executable string sections that no
-// relocation writes to, and the OCaml strings in a data section. DMD does not
-// mark its string sections as such, so those count by name and content. No
+// relocation writes to, the character arrays in read-only data sections, and
+// the OCaml strings in a data section. DMD does not mark its string sections
+// as such, so those count by name and content. No
 // such section may share bytes with another one or the ELF headers. Compressed
 // sections, such as GCC's LTO bytecode, are not inspected and keep their
-// original bytes. An object with more than `most` sections, or whose OCaml
-// data has more than `most` marks, addresses or strings, is refused.
+// original bytes. An object with more than `most` sections or arrays, or whose
+// OCaml data has more than `most` marks, addresses or strings, is refused.
 fn object_strings<H: FileHeader<Endian = LE>>(
     header: &H,
     data: &[u8],
@@ -343,6 +349,7 @@ fn object_strings<H: FileHeader<Endian = LE>>(
         references.get(first).is_some_and(|&at| at < range.end)
     };
     let mut ocaml = false;
+    let mut arrays = None;
     // Sections that share no bytes hold no more text than the object has bytes.
     let mut unread = data.len();
     // Header zero holds extended counts rather than describing file data.
@@ -381,6 +388,11 @@ fn object_strings<H: FileHeader<Endian = LE>>(
             };
         let strings = if string || unmarked {
             vec![range.clone()]
+        } else if referenced(&range) && is_constants(section) {
+            if arrays.is_none() {
+                arrays = Some(text_arrays(&sections, data, referenced, most, &mut unread)?);
+            }
+            arrays.as_mut()?.remove(&index)?
         } else if referenced(&range) {
             // The compiler writes a single data section, and reading one goes
             // through every symbol.
@@ -411,11 +423,123 @@ fn object_strings<H: FileHeader<Endian = LE>>(
 
 /// Whether bytes are nothing but text strings that each end in NUL.
 fn whole_strings(bytes: &[u8]) -> bool {
-    bytes.last() == Some(&0)
-        && std::str::from_utf8(bytes).is_ok_and(|text| {
-            text.chars()
-                .all(|c| c == '\0' || c.is_whitespace() || !c.is_control())
-        })
+    bytes.last() == Some(&0) && bytes.split(|&b| b == 0).all(is_text)
+}
+
+fn is_text(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .is_ok_and(|text| text.chars().all(|c| c.is_whitespace() || !c.is_control()))
+}
+
+/// Whether a section holds read-only constants of any type and size.
+fn is_constants<S: SectionHeader<Endian = LE>>(section: &S) -> bool {
+    section.sh_type(LE) == elf::SHT_PROGBITS
+        && section.sh_flags(LE).0 == elf::SHF_ALLOC.0
+        && section.sh_entsize(LE).into() == 0
+}
+
+// The character arrays with a store reference in the sections of constants, by
+// section and sorted by start. The array is all the bytes of an object symbol:
+// text that may end in NULs, but need not. No other symbol may share some of
+// its bytes, and no relocation may write to them. The names Clang gives to the
+// first value of a local array are refused, because code only ever copies such
+// an array, often in parts that hold some of its text themselves. This reads the symbols and
+// relocations once for all sections, and takes what it reads from `unread`.
+fn text_arrays<H: FileHeader<Endian = LE>>(
+    sections: &SectionTable<'_, H>,
+    data: &[u8],
+    referenced: impl Fn(&Range<usize>) -> bool,
+    most: usize,
+    unread: &mut usize,
+) -> Option<BTreeMap<usize, Vec<Range<usize>>>> {
+    // Where bytes of a section of constants are in the file.
+    let place = |index: usize, start: u64, size: u64| {
+        let section = sections.section(SectionIndex(index)).ok()?;
+        let (offset, len) = section.file_range(LE).filter(|_| is_constants(section))?;
+        let end = start.checked_add(size).filter(|&end| end <= len)?;
+        let at = |position| usize::try_from(offset.checked_add(position)?).ok();
+        Some(at(start)?..at(end)?)
+    };
+    let symbols = sections.symbols(LE, data, elf::SHT_SYMTAB).ok()?;
+    // The section, file range and type of a symbol that names some bytes.
+    let named = |at, symbol: &H::Sym| {
+        let index = symbols.symbol_section(LE, symbol, at).ok()??.0;
+        let range = place(index, symbol.st_value(LE).into(), symbol.st_size(LE).into())?;
+        (!range.is_empty()).then_some((index, range, symbol.st_type() == elf::STT_OBJECT))
+    };
+    // The end of each array by section and start.
+    let mut arrays = BTreeMap::new();
+    for (at, symbol) in symbols.enumerate() {
+        if let Some((index, range, true)) = named(at, symbol)
+            && referenced(&range)
+        {
+            let name = symbol.name(LE, symbols.strings()).ok()?;
+            *unread = unread.checked_sub(name.len())?;
+            (!name.starts_with(b".L__const.")).then_some(())?;
+            arrays.insert((index, range.start), range.end);
+            (arrays.len() <= most).then_some(())?;
+        }
+    }
+    // The last array of a section that starts before `end`, if it reaches past
+    // `start`. Arrays may not overlap, so no earlier one does either.
+    let shared = |index: usize, start: usize, end: usize| {
+        let (&(_, first), &last) = arrays.range((index, 0)..(index, end)).next_back()?;
+        (start < last).then_some(first..last)
+    };
+    // This also refuses arrays that overlap each other.
+    for (at, symbol) in symbols.enumerate() {
+        if let Some((index, range, object)) = named(at, symbol)
+            && let Some(array) = shared(index, range.start, range.end)
+        {
+            (object && array == range).then_some(())?;
+        }
+    }
+    for section in sections.iter() {
+        let kind = section.sh_type(LE);
+        let index = section.sh_info(LE) as usize;
+        if !matches!(kind, elf::SHT_REL | elf::SHT_RELA | elf::SHT_CREL)
+            || arrays
+                .range((index, 0)..=(index, usize::MAX))
+                .next()
+                .is_none()
+        {
+            continue;
+        }
+        let size = usize::try_from(section.sh_size(LE).into()).ok()?;
+        *unread = unread.checked_sub(size)?;
+        let (base, _) = sections.section(SectionIndex(index)).ok()?.file_range(LE)?;
+        // No relocation in an object writes more than eight bytes.
+        let apart = |at: u64| {
+            let at = usize::try_from(base.checked_add(at)?).ok()?;
+            shared(index, at, at.checked_add(8)?)
+                .is_none()
+                .then_some(())
+        };
+        match kind {
+            elf::SHT_REL => {
+                let (entries, _) = section.rel(LE, data).ok()??;
+                entries
+                    .iter()
+                    .try_for_each(|e| apart(e.r_offset(LE).into()))?;
+            }
+            elf::SHT_RELA => {
+                let (entries, _) = section.rela(LE, data).ok()??;
+                entries
+                    .iter()
+                    .try_for_each(|e| apart(e.r_offset(LE).into()))?;
+            }
+            _ => return None,
+        }
+    }
+    let mut found: BTreeMap<usize, Vec<_>> = BTreeMap::new();
+    for ((index, start), end) in arrays {
+        let bytes = data.get(start..end)?;
+        *unread = unread.checked_sub(bytes.len())?;
+        let last = bytes.iter().rposition(|&b| b != 0)?;
+        is_text(&bytes[..=last]).then_some(())?;
+        found.entry(index).or_default().push(start..end);
+    }
+    Some(found)
 }
 
 /// What a symbol marks in the data of an OCaml unit, in the order they occur at
