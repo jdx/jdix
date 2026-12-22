@@ -508,4 +508,5 @@ fn bin_sh_builder_requires_sandbox_shell_or_unsandboxed() {
     assert!(matches!(err, Unsupported(s) if s.contains("sandbox /bin/sh")));
 }
 
+mod attributes;
 mod multi;

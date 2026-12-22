@@ -1,4 +1,4 @@
-use super::{Derivation, Document, relocate, rewrite, validate_staged};
+use super::{Derivation, Document, relocate, relocate_env, rewrite, validate_staged};
 use crate::{BuildError, BuildPlan, BuiltOutput, Input, StagedInput, output};
 use BuildError::{Invalid, Unsupported};
 use sha2::{Digest, Sha256};
@@ -111,15 +111,18 @@ impl RelocatedBuildGraph {
                 } else {
                     return Err(Invalid(format!("missing graph input {input:?}")));
                 };
-                paths.insert(object.as_str(), "");
+                paths.insert(object.as_str(), object.as_str());
             }
             // Check even the last consumer's literal references before
-            // starting work. Actual private paths depend on child digests.
+            // starting work. Actual private paths depend on child digests, so
+            // each object's own name stands in: two variables must not look
+            // equal here only because they name different objects.
             rewrite(&drv.builder, &paths)?;
             let out = &drv.outputs["out"].path;
-            paths.insert(out, "");
-            for value in drv.env.values().chain(&drv.args) {
-                relocate(value, out, &paths)?;
+            paths.insert(out, out);
+            relocate_env(&drv.env, out, &paths)?;
+            for arg in &drv.args {
+                relocate(arg, out, &paths)?;
             }
         }
         if order.len() != drvs.len() || used.len() != leaves.len() {

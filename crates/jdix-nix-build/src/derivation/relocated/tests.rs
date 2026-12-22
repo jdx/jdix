@@ -214,6 +214,36 @@ fn placeholders_resolve_before_relocation_but_keep_the_recipe_as_written() {
     assert!(plan(&joined).is_err());
 }
 
+#[test]
+fn placeholders_resolve_in_variable_names_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().canonicalize().unwrap();
+    let staged = [tool(&store, b"not executed")];
+    let mut doc = placeholder_document();
+    let name = format!("at{}", placeholder("out"));
+    doc["derivations"][SEED]["env"][&name] = json!("x");
+    // Names of different objects stay different names.
+    doc["derivations"][SEED]["env"]["at/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool"] =
+        json!("tool");
+    let plan = |doc: &Value| {
+        let json = serde_json::to_vec(doc).unwrap();
+        RelocatedBuildGraph::from_json(&json, SEED, &store, &staged)
+    };
+    plan(&doc)
+        .unwrap()
+        .run(&mut RelocatedBuildCache::default(), |plan: BuildPlan| {
+            let out = plan.output_path();
+            assert_eq!(plan.env[&format!("at{}", out.display())], "x");
+            assert!(!plan.env.contains_key(&name));
+            Err(BuildError::Invalid("not executed".into()))
+        })
+        .unwrap_err();
+    // Another variable already has that name, so neither may win.
+    doc["derivations"][SEED]["env"]["at/nix/store/55555555555555555555555555555555-seed"] =
+        json!("y");
+    assert!(matches!(plan(&doc), Err(BuildError::Unsupported(_))));
+}
+
 // CI can exercise scheduling, receipts and tree audits without user namespaces.
 // On Linux, only the opt-in sandbox test above launches a builder.
 #[test]

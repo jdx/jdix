@@ -285,6 +285,19 @@ impl Derivation {
         Ok(())
     }
 
+    /// The names in `passAsFile`, as written. With structured attributes it is
+    /// an attribute like any other and lists nothing.
+    fn pass_as_file(&self) -> BTreeSet<&str> {
+        let list = match &self.structured_attrs {
+            Some(_) => "",
+            None => self.env.get("passAsFile").map_or("", String::as_str),
+        };
+        // Any other blank, such as a form feed, belongs to a name.
+        list.split([' ', '\t', '\n', '\r'])
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
     /// Output names and store base names of an input-addressed derivation.
     /// Fixed and content-addressed outputs carry other fields and fail to
     /// parse earlier. Each path is named like Nix's: the derivation name,
@@ -466,7 +479,31 @@ fn rewrite(mut value: &str, paths: &BTreeMap<&str, &str>) -> Result<String, Buil
 /// An argument or variable as a relocated builder sees it: the placeholder of
 /// `out` resolved, and every store path mapped.
 fn relocate(value: &str, out: &str, paths: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
-    todo!()
+    let logical = value.replace(&store::placeholder("out"), &format!("{STORE}{out}"));
+    rewrite(&logical, paths)
+}
+
+/// The environment of a relocated builder. Nix resolves placeholders in names
+/// too, which can make two names equal. It then passes both, which a map
+/// cannot hold.
+fn relocate_env(
+    env: &BTreeMap<String, String>,
+    out: &str,
+    paths: &BTreeMap<&str, &str>,
+) -> Result<BTreeMap<String, String>, BuildError> {
+    let mut relocated = BTreeMap::new();
+    for (name, value) in env {
+        let key = relocate(name, out, paths)?;
+        if relocated
+            .insert(key, relocate(value, out, paths)?)
+            .is_some()
+        {
+            return Err(Unsupported(format!(
+                "variable {name:?} has the same name as another one"
+            )));
+        }
+    }
+    Ok(relocated)
 }
 
 struct Bindings<'a> {
@@ -590,11 +627,11 @@ impl BuildPlan {
         let mut hash = Sha256::new();
         hash.update(serde_json::to_vec(&(
             if !isolated {
-                "mise-pkg-nix-build-v3"
+                "mise-pkg-nix-build-v4"
             } else if cfg!(target_os = "macos") {
-                "mise-pkg-nix-build-seatbelt-v2"
+                "mise-pkg-nix-build-seatbelt-v3"
             } else {
-                "mise-pkg-nix-build-bwrap-v3"
+                "mise-pkg-nix-build-bwrap-v4"
             },
             prefix,
             staged,
@@ -613,11 +650,7 @@ impl BuildPlan {
             .iter()
             .map(|arg| relocate(arg, out, &paths))
             .collect::<Result<_, _>>()?;
-        let env = drv
-            .env
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), relocate(v, out, &paths)?)))
-            .collect::<Result<_, BuildError>>()?;
+        let env = relocate_env(&drv.env, out, &paths)?;
         Ok(Self {
             id,
             isolated,

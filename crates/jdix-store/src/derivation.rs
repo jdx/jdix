@@ -4,6 +4,8 @@
 //! No evaluation, store access, or builder execution occurs here.
 
 mod fixed;
+#[cfg(test)]
+mod nix_tests;
 
 use crate::{identity, metadata::path_hash};
 use sha2::{Digest, Sha256};
@@ -25,6 +27,7 @@ pub struct Derivation<'a> {
     /// Keyed by full logical store paths ending in .drv.
     pub inputs: BTreeMap<&'a str, Input<'a>>,
     pub sources: BTreeSet<&'a str>,
+    /// Written unescaped, so it cannot hold a quote, backslash or NUL.
     pub system: &'a str,
     pub builder: &'a str,
     pub args: Vec<&'a str>,
@@ -136,14 +139,18 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
 }
 
-/// Whether `system` can be a derivation's platform.
+/// Whether `system` can be a derivation's platform. Nix reads the field up to
+/// the next quote and rejects any backslash, so neither can be written.
 fn valid_system(system: &str) -> bool {
-    todo!()
+    !system.is_empty() && !system.contains(['"', '\\', '\0'])
 }
 
-/// The platform field, with its quotes.
+/// The platform field, with its quotes. Unlike every other string it is never
+/// escaped: a newline or tab stays as it is.
 fn write_system(s: &mut String, system: &str) {
-    todo!()
+    s.push('"');
+    s.push_str(system);
+    s.push('"');
 }
 
 fn edge(s: &mut String, key: &str, outputs: &BTreeSet<&str>) {
@@ -261,9 +268,23 @@ impl Derivation<'_> {
         inputs
     }
 
-    /// The input derivations as the masked text lists them.
+    /// The input derivations as the masked text lists them: by hash instead
+    /// of path. Inputs with the same hash are interchangeable, so they become
+    /// one entry with every output selected from any of them.
     fn masked_inputs(&self) -> String {
-        todo!()
+        let mut merged = BTreeMap::<_, BTreeSet<&str>>::new();
+        for input in self.inputs.values() {
+            merged
+                .entry(input.input_hash)
+                .or_default()
+                .extend(&input.outputs);
+        }
+        let mut inputs = String::new();
+        // Digests and their lowercase hex sort alike.
+        list(&mut inputs, &merged, |s, (hash, outputs)| {
+            edge(s, &identity::hex(hash), outputs)
+        });
+        inputs
     }
 
     fn fields(&self) -> String {

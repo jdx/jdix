@@ -19,16 +19,22 @@ mod log;
 mod mounts;
 #[cfg(target_os = "linux")]
 mod unsandboxed;
+mod variables;
 
+pub(crate) use jdix_store::identity::placeholder;
 pub(crate) use mounts::check_sandbox_paths;
+use variables::Variables;
+pub(super) use variables::{Placeholders, attribute_files};
 
 // v2: placeholders resolve to the output path, and structured attributes
-// reach the builder through files. v3: every output of a derivation.
+// reach the builder through files. v3: every output of a derivation. v4:
+// placeholders in variable names, and Nix's rules for `passAsFile`.
 #[cfg(not(target_os = "macos"))]
-const POLICY: &str = "mise-pkg-nix-build-store-v3";
+const POLICY: &str = "mise-pkg-nix-build-store-v4";
 // macOS builds in a relocated copy of the closure and restores the outputs.
+// v2 changes the same as v4 above.
 #[cfg(target_os = "macos")]
-const POLICY: &str = "mise-pkg-nix-build-store-darwin-v1";
+const POLICY: &str = "mise-pkg-nix-build-store-darwin-v2";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// A verified, unrelocated Nix store object in a private directory, such as an
@@ -86,8 +92,9 @@ pub struct StorePlan {
     pub(crate) env: BTreeMap<String, String>,
     /// Structured attributes or ordinary `passAsFile` values, relative to /build.
     pub(crate) build_files: Vec<(String, String)>,
-    /// Variables whose value is `/build` or a path below it. macOS moves
-    /// the build directory and rewrites only these.
+    /// Variables that jdix itself set to `/build` or a path below it, never
+    /// one the derivation sets. macOS moves the build directory and rewrites
+    /// only these.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) build_paths: BTreeSet<String>,
     /// `outputChecks` of structured attributes, by output name.
@@ -218,11 +225,6 @@ pub(crate) fn nix32(bytes: &[u8; 32]) -> String {
     result
 }
 
-/// The text that `builtins.placeholder output` evaluates to.
-pub(crate) fn placeholder(output: &str) -> String {
-    todo!()
-}
-
 /// The longest allowed object name that a greedily matched reference starts
 /// with. Text may follow a store path directly, as in nixpkgs' Haskell
 /// builder: `echo "Build with ${ghc}."`. Nix finds references by hash, and
@@ -259,6 +261,12 @@ pub(super) fn references(mut value: &str) -> Result<Vec<(usize, &str)>, BuildErr
     Ok(found)
 }
 
+/// Check a sandbox path source, a store object with an optional plain
+/// relative path below it, without resolving it.
+pub(super) fn check_sandbox_source(source: &str) -> Result<(), BuildError> {
+    mounts::split_source(source).map(drop)
+}
+
 /// Check that the builder starts inside a mounted object, and that the
 /// arguments and environment contain no NUL.
 ///
@@ -271,12 +279,6 @@ pub(super) fn references(mut value: &str) -> Result<Vec<(usize, &str)>, BuildErr
 /// builds and dev shells leave them as they are while relocating the rest,
 /// and Seatbelt hides the host's store. Relocated builds still refuse them,
 /// as they cannot rewrite them.
-/// Check a sandbox path source, a store object with an optional plain
-/// relative path below it, without resolving it.
-pub(super) fn check_sandbox_source(source: &str) -> Result<(), BuildError> {
-    mounts::split_source(source).map(drop)
-}
-
 pub(super) fn check_references(
     drv: &Derivation,
     allowed: impl Fn(&str) -> bool,
@@ -584,17 +586,27 @@ impl StorePlan {
             .iter()
             .map(|(name, path)| ((*name).to_owned(), (*path).to_owned()))
             .collect();
-        // Structured attributes reach the builder only through the two files.
-        let mut build_files = Vec::new();
-        let mut build_paths = BTreeSet::new();
         let checks = if built {
             drv.output_checks(&outputs)?
         } else {
             BTreeMap::new()
         };
-        // Fill `env`, `build_files` and `build_paths` from the derivation, with
-        // the placeholders of its outputs resolved.
-        todo!();
+        let placeholders = Placeholders::new(&owned);
+        let Variables {
+            env: own,
+            files: build_files,
+            mut build_paths,
+        } = Variables::new(drv, &owned, &placeholders)?;
+        // Only Linux builds follow an output path in a variable's name. macOS
+        // and development shells move the output but rewrite values alone.
+        if (!built || cfg!(target_os = "macos"))
+            && let Some(name) = drv.env.keys().find(|name| placeholders.found_in(name))
+        {
+            return Err(Unsupported(format!(
+                "output placeholder in the variable name {name:?}"
+            )));
+        }
+        env.extend(own);
         for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
             env.insert(name.into(), "/build".into());
             build_paths.insert(name.into());
@@ -606,8 +618,13 @@ impl StorePlan {
             directory: context.builds.join(hex::encode(place)),
             id,
             outputs: owned,
+            // Nix resolves placeholders everywhere but in the program it runs.
             builder: drv.builder.clone(),
-            args: todo!(),
+            args: drv
+                .args
+                .iter()
+                .map(|arg| placeholders.resolve(arg))
+                .collect(),
             env,
             build_files,
             build_paths,
