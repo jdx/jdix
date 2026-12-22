@@ -173,25 +173,7 @@ impl<'a> Eval<'a> {
                     _ => unreachable!("matched above"),
                 };
                 self.charge(128 + base.len() + suffix.len())?;
-                let joined = lexical_join(&format!("{base}{suffix}"))?;
-                // Keep the origin through intermediate joins, such as
-                // dirOf ./. + "/" + baseNameOf ./., which pass through /nix/store.
-                if let Some(path) = &origin {
-                    let (tree, relative) = path.target();
-                    if relative.is_empty() {
-                        let root = self.source_root(tree)?;
-                        if joined == root {
-                            return Ok(Head::Path(path.clone()));
-                        }
-                        if let Some(sub) =
-                            joined.strip_prefix(root).and_then(|s| s.strip_prefix('/'))
-                            && let Ok(entry) = crate::bundle::SourcePath::archive_entry(tree, sub)
-                        {
-                            return Ok(Head::Path(Rc::new(entry)));
-                        }
-                    }
-                }
-                Head::LexicalPath(joined.into(), origin)
+                self.lexical_path(&format!("{base}{suffix}"), origin)?
             }
             (Arithmetic::Add, Head::Path(_), _) | (Arithmetic::Add, _, Head::Path(_)) => {
                 return Err(Error::Unsupported("path addition"));
@@ -213,11 +195,13 @@ impl<'a> Eval<'a> {
     /// `path + text` in an archive. Nix joins lexically, resolving `.`,
     /// `..` and empty components of a child suffix as in nix-filter's
     /// `root + ("/" + "nix/")`, and checks names only when it reads. A
-    /// parent component never leaves the tree here. No file has a component
-    /// over 255 bytes, so a join whose only fault is such a component,
-    /// possibly the base's own name extended by the text, is an inert
-    /// lexical path with the text `toString` shows. Other invalid names
-    /// still fail, as for short names.
+    /// parent component that leaves the tree, as when poetry2nix walks up
+    /// with `path + "/.."`, gives the inert lexical path that `dirOf` gives
+    /// above the root. No file has a component over 255 bytes, so a join
+    /// whose only fault is such a component, possibly the base's own name
+    /// extended by the text, is an inert lexical path with the text
+    /// `toString` shows. Other invalid names inside the tree still fail, as
+    /// for short names. An inert path may contain them, as in Nix.
     fn append_to_path(
         &mut self,
         base: Rc<crate::bundle::SourcePath>,
@@ -234,6 +218,17 @@ impl<'a> Eval<'a> {
             Err(error) => return Err(error),
         };
         let (tree, relative) = base.target();
+        if self.archive_mode()
+            && let Some(rest) = suffix.strip_prefix('/')
+            && crate::bundle::lexical_join(relative.clone(), rest).is_none()
+        {
+            let root = self.source_root(tree)?;
+            let origin = match &self.identities.records {
+                Some(_) => Some(Rc::new(crate::bundle::SourcePath::archive_entry(tree, "")?)),
+                None => None,
+            };
+            return self.lexical_path(&format!("{root}/{relative}{suffix}"), origin);
+        }
         let raw = match suffix.strip_prefix('/') {
             Some(rest) => format!("{relative}/{rest}"),
             None if relative.is_empty() => return Err(error),
@@ -262,18 +257,39 @@ impl<'a> Eval<'a> {
         let text = format!("{root}/{joined}");
         Ok(Head::LexicalPath(text.into(), None))
     }
-}
 
-/// The canonical text of a lexical join. Its input is bounded by the work
-/// already charged, and its result by the longest path an archive allows.
-#[cfg(feature = "verified-sources")]
-fn lexical_join(text: &str) -> Result<String> {
-    if text.contains('\0') {
-        return Err(Error::InvalidSourcePath);
+    /// The path `text` names once joined lexically. It is inert, unless
+    /// `origin` is the root of a source tree and the result is that root or
+    /// a valid path below it.
+    fn lexical_path(
+        &mut self,
+        text: &str,
+        origin: Option<Rc<crate::bundle::SourcePath>>,
+    ) -> Result<Head<'a>> {
+        if text.contains('\0') {
+            return Err(Error::InvalidSourcePath);
+        }
+        let joined = crate::parse::canonical_absolute(text);
+        // Keep the origin through intermediate joins, such as
+        // dirOf ./. + "/" + baseNameOf ./., which pass through /nix/store.
+        if let Some(path) = &origin {
+            let (tree, relative) = path.target();
+            if relative.is_empty() {
+                let root = self.source_root(tree)?;
+                if joined == root {
+                    return Ok(Head::Path(path.clone()));
+                }
+                if let Some(sub) = joined.strip_prefix(root).and_then(|s| s.strip_prefix('/'))
+                    && let Ok(entry) = crate::bundle::SourcePath::archive_entry(tree, sub)
+                {
+                    return Ok(Head::Path(Rc::new(entry)));
+                }
+            }
+        }
+        // A path in the source has its own limit, on the part below the root.
+        if joined.len() > crate::bundle::MAX_PATH {
+            return Err(Error::InvalidSourcePath);
+        }
+        Ok(Head::LexicalPath(joined.into(), origin))
     }
-    let joined = crate::parse::canonical_absolute(text);
-    if joined.len() > crate::bundle::MAX_PATH {
-        return Err(Error::InvalidSourcePath);
-    }
-    Ok(joined)
 }
