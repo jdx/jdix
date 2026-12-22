@@ -536,6 +536,120 @@ fn plain_copies_of_filtered_copies_are_exported() {
     );
 }
 
+// Go vendoring copies a module's local replacements out of a filtered
+// source, as `builtins.path { path = "${src}/cmd/tool/../../"; }`. Nix 2.36
+// copies only what the filter kept, whether the copy itself has a filter,
+// is made from another copy, or comes from an interpolated path.
+#[test]
+fn directories_inside_filtered_copies_are_copied_and_exported() {
+    let flake = r#"{
+      outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: ! builtins.elem (builtins.baseNameOf p) [ "drop" "gone" "flake.nix" ];
+        };
+        copy = path: builtins.path { inherit path; name = "source"; };
+        lib = copy "${view}/cmd/tool/../../lib/";
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        inherit lib;
+        same = [
+          (copy "${view}/lib")
+          (copy "${view}/alias")
+          (builtins.path { path = "${view}/lib"; name = "source"; filter = _: _: true; })
+        ];
+        deep = copy "${lib}/deep";
+        interpolated = import "${view}/mod.nix";
+        read = [
+          (builtins.attrNames (builtins.readDir lib))
+          (builtins.readFile "${lib}/deep/keep")
+          (builtins.pathExists "${lib}/drop")
+          (builtins.attrNames (builtins.readDir "${import "${view}/mod.nix"}"))
+        ];
+      }; };
+    }"#;
+    let files = [
+        ("cmd/tool/go.mod", "tool"),
+        ("lib/deep/keep", "two"),
+        ("lib/keep", "one"),
+        ("mod.nix", r#""${./lib}""#),
+    ];
+    let dropped = [
+        ("flake.nix", flake),
+        ("gone/keep", "no"),
+        ("lib/deep/drop", "no"),
+        ("lib/drop", "no"),
+        ("lib/gone/keep", "no"),
+    ];
+    let mut all = [files.as_slice(), &dropped].concat();
+    all.sort();
+    // The link sorts before the other entries.
+    let mut nar = Vec::new();
+    nar::tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    let header = nar.len();
+    nar::link(&mut nar, "alias", b"lib");
+    nar.extend(&archive(&all).nar[header..]);
+    let verified = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+
+    let lib = archive(&[("deep/keep", "two"), ("keep", "one")]);
+    let deep = archive(&[("keep", "two")]);
+    let named = |source: &Archive, name: &str| {
+        LargeSource::verify(&source.nar, &source.hash)
+            .unwrap()
+            .named_path_metered("", name, |_| Ok(()))
+            .unwrap()
+    };
+    let env = &result.derivations[&result.drv_path].json["env"];
+    let (copied, interpolated) = (named(&lib, "source"), named(&lib, "lib"));
+    assert_eq!(env["lib"], json!(copied));
+    assert_eq!(env["same"], json!([copied.as_str(); 3].join(" ")));
+    assert_eq!(env["interpolated"], json!(interpolated));
+    assert_eq!(env["read"], json!("deep keep two  deep keep"));
+    assert_eq!(
+        result.generated_sources,
+        [
+            (copied, lib.nar.clone()),
+            (named(&deep, "source"), deep.nar.clone()),
+            (interpolated, lib.nar.clone()),
+        ]
+        .into()
+    );
+}
+
+// Each copy of a directory inside a filtered view hashes its files again,
+// so repeating it spends the evaluation's work budget.
+#[test]
+fn directory_copies_inside_filtered_views_are_charged() {
+    let flake = r#"{ outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p != "flake.nix";
+        };
+        copies = builtins.genList
+          (i: builtins.path { path = "${view}/dir"; name = "c${toString i}"; }) COUNT;
+      in { packages.x86_64-linux.default = builtins.deepSeq copies (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/never";
+      }); }; }"#;
+    let big = "x".repeat(32 << 20);
+    let evaluate = |count: usize| {
+        let flake = flake.replace("COUNT", &count.to_string());
+        profiled(
+            &archive(&[("dir/big", &big), ("flake.nix", &flake)]),
+            ClosureProfile::Standard,
+        )
+    };
+    evaluate(2).unwrap();
+    assert_eq!(evaluate(160).unwrap_err().root(), &Error::Limit);
+}
+
 // Renamed copies of a filtered view reuse its cached digest, but the closure
 // rebuilds each one, so each new name is charged for its archive.
 #[test]
@@ -566,8 +680,8 @@ fn renamed_copies_of_filtered_views_are_charged_for_their_archives() {
 }
 
 // A filter that keeps a whole directory under its basename has the same
-// store path as an ordinary copy. When a string carries both, the ordinary
-// grant, which can copy a subdirectory, wins in either order.
+// store path as an ordinary copy. A subdirectory has the same copy through
+// either grant, and through a string that carries both in either order.
 #[test]
 fn ordinary_grants_win_over_filtered_grants_for_one_store_path() {
     let flake = r#"{
@@ -596,12 +710,11 @@ fn ordinary_grants_win_over_filtered_grants_for_one_store_path() {
     let copied = child("ordinary").unwrap();
     assert_eq!(child("plain").unwrap(), copied);
     assert_eq!(child("filtered").unwrap(), copied);
-    // The filtered view alone keeps no bytes for its subdirectories.
-    assert!(child("all").is_err());
+    assert_eq!(child("all").unwrap(), copied);
 }
 
 // Interpolating the same store path's root through a filtered view and an
-// ordinary copy keeps the ordinary grant in either order.
+// ordinary copy gives its subdirectory the same copy in either order.
 #[test]
 fn ordinary_root_grants_win_within_one_interpolation() {
     let flake = r#"{
@@ -633,7 +746,7 @@ fn ordinary_root_grants_win_within_one_interpolation() {
     let copied = child("ordinary").unwrap();
     assert_eq!(child(r#"first "${ordinary}${filtered}""#).unwrap(), copied);
     assert_eq!(child(r#"first "${filtered}${ordinary}""#).unwrap(), copied);
-    assert!(child("filtered").is_err());
+    assert_eq!(child("filtered").unwrap(), copied);
 }
 
 // A module inside a filtered view of a locked input that interpolates a

@@ -194,7 +194,7 @@ fn reads_inside_filtered_copies_see_only_kept_entries() {
         r#"builtins.readFile "${pruned}/alias/keep""#,
         r#"builtins.readFile "${nested}/child/never""#,
         r#"builtins.readFile "${pruned}/../keep""#,
-        // A filtered subdirectory has no NAR of its own to copy.
+        // The subdirectory has no default.nix.
         r#"import "${nested}/child""#,
     ] {
         assert!(eval(expr).is_err(), "{expr}");

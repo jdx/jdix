@@ -69,7 +69,7 @@ struct Archive<'a> {
     root: String,
     copied: Cell<bool>,
     // A read-only view of a filtered copy. Ordinary copies never share
-    // its slot, since the view cannot copy its subdirectories.
+    // its slot, since the view keeps no archive bytes for its directories.
     filtered: Option<Rc<crate::eval::FilteredCopy>>,
     // Authenticated store-path references of an imported derivation output,
     // used by `builtins.readFile` to attach `Opaque` string context.
