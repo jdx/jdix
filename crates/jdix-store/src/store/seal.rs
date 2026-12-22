@@ -98,6 +98,17 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    // Removing what a directory holds needs write access to it.
+    fn remove(temp: tempfile::TempDir) {
+        for entry in fs::read_dir(temp.path()).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        temp.close().unwrap();
+    }
+
     fn mode(path: &Path) -> u32 {
         path.symlink_metadata().unwrap().mode() & 0o7777
     }
@@ -114,6 +125,7 @@ mod tests {
         assert_eq!(mode(&from), 0o555);
         assert_eq!(fs::read(from.join("file")).unwrap(), b"data");
         assert!(!to.exists());
+        remove(temp);
     }
 
     #[test]
@@ -127,6 +139,7 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
             assert_eq!((mode(&from), mode(&to)), (0o555, 0o555));
         }
+        remove(temp);
     }
 
     #[test]
@@ -142,6 +155,7 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         }
         assert_eq!(mode(&from), 0o500);
+        remove(temp);
     }
 
     #[test]
@@ -163,5 +177,6 @@ mod tests {
         std::os::unix::fs::symlink(&other, &link).unwrap();
         reseal_root(&link).unwrap();
         assert_eq!(mode(&other), 0o1755);
+        remove(temp);
     }
 }
