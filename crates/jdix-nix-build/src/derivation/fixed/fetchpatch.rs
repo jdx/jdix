@@ -505,7 +505,7 @@ impl FetchPatch {
         if raw.is_empty() {
             return Err("fetched patch is empty".into());
         }
-        if raw.iter().filter(|&&b| b == b'\n').count() > MAX_LINES {
+        if raw.split_inclusive(|&b| b == b'\n').count() > MAX_LINES {
             return Err(format!("fetched patch has more than {MAX_LINES} lines"));
         }
         let lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
@@ -1429,11 +1429,15 @@ mod tests {
                 .normalize(&raw)
                 .is_err_and(|e| e.contains("more than"))
         );
-        raw.push(b'\n');
-        assert_eq!(
-            patch.normalize(&raw).unwrap_err(),
-            "fetched patch has more than 4194304 lines"
-        );
+        // The last line counts with or without a line feed.
+        for last in *b"\nx" {
+            raw.push(last);
+            assert_eq!(
+                patch.normalize(&raw).unwrap_err(),
+                "fetched patch has more than 4194304 lines"
+            );
+            raw.pop();
+        }
     }
 
     #[test]
