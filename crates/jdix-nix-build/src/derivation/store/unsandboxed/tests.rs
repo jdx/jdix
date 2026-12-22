@@ -95,6 +95,7 @@ impl Fixture {
             directory: self.builds.join("fixture"),
             outputs: BTreeMap::from([("out".to_owned(), OUT.to_owned())]),
             builder: "/bin/sh".into(),
+            linux32: false,
             args: vec!["-c".into(), script.into()],
             env,
             build_files: vec![("attrs".into(), "text".into())],
@@ -110,6 +111,19 @@ impl Fixture {
 
     fn build(&self, script: &str) -> Result<Built, BuildError> {
         self.plan(script).execute_unsandboxed_in(&|| self.open())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn an_i686_builder_sees_an_i686_machine() {
+    for (linux32, machine) in [(false, "x86_64\n"), (true, "i686\n")] {
+        let fixture = Fixture::new();
+        let mut plan = fixture.plan(r#"uname -m > "$out""#);
+        plan.linux32 = linux32;
+        let built = plan.execute_unsandboxed_in(&|| fixture.open()).unwrap();
+        let text = fs::read_to_string(&built.outputs["out"].object.path).unwrap();
+        assert_eq!(text, machine);
     }
 }
 

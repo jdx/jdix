@@ -375,6 +375,23 @@ fn missing_option(
         .copied()
 }
 
+/// `program` with the 32-bit personality, under which the kernel reports an
+/// i686 machine. util-linux sets it and then executes `program` in the same
+/// process, so its descriptors, process group and parent stay as set here.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux32(program: impl AsRef<OsStr>) -> Result<Command, BuildError> {
+    const SETARCH: &str = "/usr/bin/setarch";
+    if !Path::new(SETARCH).exists() {
+        return Err(BuildError::Unsupported(format!(
+            "system {} without {SETARCH} (install util-linux to build it)",
+            crate::derivation::LINUX32
+        )));
+    }
+    let mut command = Command::new(SETARCH);
+    command.arg("i686").arg(program);
+    Ok(command)
+}
+
 fn sandbox_command() -> Command {
     guarded_sandbox(Command::new(LAUNCHER))
 }
@@ -680,6 +697,16 @@ fn dev_file(child_fd: i32, contents: &[u8], terminate: bool) -> io::Result<comma
 }
 
 impl StorePlan {
+    /// The sandbox for this plan's builder, with the personality Nix gives
+    /// it. Bubblewrap and everything it starts inherit the personality.
+    fn sandbox_command(&self) -> Result<Command, BuildError> {
+        #[cfg(target_os = "linux")]
+        if self.linux32 {
+            return Ok(guarded_sandbox(linux32(LAUNCHER)?));
+        }
+        Ok(sandbox_command())
+    }
+
     /// Mount the closure read-only at its original store paths, over a
     /// writable private `/nix/store` that receives the output. Bubblewrap
     /// creates empty mount points for the objects in that directory.
@@ -689,7 +716,7 @@ impl StorePlan {
         build: &Path,
         etc: &Path,
     ) -> Result<Command, BuildError> {
-        let mut sandbox = sandbox_command();
+        let mut sandbox = self.sandbox_command()?;
         sandbox.arg("--bind").arg(store).arg("/nix/store");
         // Provide a private writable /tmp before mounting sandbox_paths so
         // any caller-configured path under /tmp mounts on top of it, matching
@@ -712,7 +739,7 @@ impl StorePlan {
         libraries: Option<&crate::DevShellLibraries>,
     ) -> Result<(Command, Option<snapshot::Lower>), BuildError> {
         use command_fds::{CommandFdExt, FdMapping};
-        let mut sandbox = sandbox_command();
+        let mut sandbox = self.sandbox_command()?;
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
         self.mount_inputs(&mut sandbox)?;
         let mut mappings = Vec::new();
@@ -799,7 +826,7 @@ impl StorePlan {
         files: &[(String, String)],
     ) -> Result<Command, BuildError> {
         use command_fds::CommandFdExt;
-        let mut sandbox = sandbox_command();
+        let mut sandbox = self.sandbox_command()?;
         sandbox.args(["--tmpfs", "/build"]);
         sandbox.arg("--ro-bind").arg(inputs).arg(inputs);
         sandbox.arg("--ro-bind").arg(builder).arg("/bin/sh");
@@ -934,6 +961,7 @@ mod tests {
             directory: "/private/builds/fixture".into(),
             outputs: [("out".into(), "cccccccccccccccccccccccccccccccc-out".into())].into(),
             builder: format!("/nix/store/{name}/bin/sh"),
+            linux32: false,
             args: vec!["-c".into(), "two words".into()],
             env: [("LD_PRELOAD".to_owned(), "inside".to_owned())].into(),
             build_files: Vec::new(),
@@ -974,6 +1002,43 @@ mod tests {
                 command.get_args().any(|arg| arg == "--ro-bind-data"),
                 hook.is_some()
             );
+        }
+    }
+
+    /// Only the program that starts Bubblewrap differs for i686-linux: the
+    /// isolation, mounts and checked options are the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn i686_plans_set_the_personality_before_bubblewrap() {
+        let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
+        let dir = Path::new("/private/builds/fixture");
+        let commands = |linux32| {
+            let mut plan = store_plan(name);
+            plan.linux32 = linux32;
+            [
+                plan.isolate(&dir.join("store"), &dir.join("build"), &dir.join("etc"))
+                    .unwrap(),
+                plan.dev_command(&dir.join("etc"), None, None, None)
+                    .unwrap()
+                    .0,
+                plan.relocated_dev_command(
+                    &dir.join("etc"),
+                    &dir.join("inputs"),
+                    "/bin/sh",
+                    &Default::default(),
+                    &[],
+                )
+                .unwrap(),
+            ]
+        };
+        for (native, wrapped) in commands(false).iter().zip(&commands(true)) {
+            assert_eq!(native.get_program(), LAUNCHER);
+            assert_eq!(wrapped.get_program(), "/usr/bin/setarch");
+            let mut args = wrapped.get_args();
+            assert_eq!(args.next().unwrap(), "i686");
+            assert_eq!(args.next().unwrap(), LAUNCHER);
+            assert!(args.eq(native.get_args()));
+            assert_eq!(wrapped.get_envs().count(), 0);
         }
     }
 

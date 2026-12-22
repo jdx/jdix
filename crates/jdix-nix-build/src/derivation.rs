@@ -114,6 +114,15 @@ pub(crate) fn host_system() -> String {
     format!("{}-{os}", std::env::consts::ARCH)
 }
 
+/// The 32-bit system an x86_64-linux machine also builds for, as Nix does by
+/// default (see `extra-platforms` in its manual).
+pub(crate) const LINUX32: &str = "i686-linux";
+
+/// Whether a machine of system `host` runs builders for `system` itself.
+fn builds_on(host: &str, system: &str) -> bool {
+    system == host || (host == "x86_64-linux" && system == LINUX32)
+}
+
 impl Derivation {
     /// Parse one derivation, naming content-addressed and other outputs
     /// without a store path instead of failing on their extra fields.
@@ -169,7 +178,14 @@ impl Derivation {
         if !valid_builder {
             return Err(Unsupported(format!("builder {}", self.builder)));
         }
-        if self.system != host_system() || !cfg!(any(target_os = "linux", target_os = "macos")) {
+        // A relocated build runs with the host's own personality, so it only
+        // builds for the host's system.
+        let host = host_system();
+        let buildable = match purpose {
+            Purpose::Build => self.system == host,
+            Purpose::StoreBuild | Purpose::DevRoot => builds_on(&host, &self.system),
+        };
+        if !buildable || !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Unsupported(format!("system {}", self.system)));
         }
         let outputs = self.output_paths()?;

@@ -330,7 +330,11 @@ impl StorePlan {
         let top = build
             .to_str()
             .ok_or_else(|| Invalid("non-UTF-8 build directory".into()))?;
-        let mut command = Command::new(&self.builder);
+        let mut command = if self.linux32 {
+            crate::sandbox::linux32(&self.builder)?
+        } else {
+            Command::new(&self.builder)
+        };
         command.env_clear().args(&self.args).current_dir(build);
         for (key, value) in &self.env {
             match value.strip_prefix("/build") {
