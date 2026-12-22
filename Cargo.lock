@@ -2134,6 +2134,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "tempfile",
  "toml",
  "toml_parser",
 ]

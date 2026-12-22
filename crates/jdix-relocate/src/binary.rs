@@ -3,6 +3,7 @@ pub(crate) mod adhoc;
 mod archive;
 mod beam;
 mod jimage;
+mod ocaml;
 pub(crate) mod python;
 pub(crate) mod zsh;
 
@@ -166,6 +167,11 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     }
     if paths::next_reference(bytes, 0).is_none() {
         return Ok(Rewritten::UNCHANGED);
+    }
+    if let Some(format) = ocaml::format(bytes) {
+        let changed = ocaml::rewrite(bytes, format, |string| paths.rewrite(string))?;
+        report.ocaml_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
     }
     if beam::is_module(bytes) {
         let changed = beam::rewrite(bytes, |string| paths.rewrite(string))?;
@@ -432,6 +438,12 @@ pub(crate) fn count_renamed(
         report.ghc_pkg_db_files_changed += 1;
     } else if jimage::is_jimage(head) {
         report.jimage_files_changed += 1;
+    } else if ocaml::is_object(head) {
+        if text() {
+            report.text_files_changed += 1;
+        } else {
+            report.ocaml_files_changed += 1;
+        }
     } else if beam::is_module(head) {
         report.beam_files_changed += 1;
     } else if text() {

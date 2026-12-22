@@ -182,6 +182,10 @@ pub struct Report {
     pub ghc_pkg_db_files_changed: usize,
     /// OpenJDK `jimage` module archives (`lib/modules`).
     pub jimage_files_changed: usize,
+    /// Compiled OCaml files (`.cmt`, `.cmti`, `.cmi`, `.cmx`, `.cmxa`, `.cmo`,
+    /// `.cma`), and bytecode programs and `runtime-launch-info` files except
+    /// when only the store directory is renamed.
+    pub ocaml_files_changed: usize,
     /// Compiled Erlang modules (`.beam`).
     pub beam_files_changed: usize,
     pub links_changed: usize,
