@@ -189,13 +189,50 @@ pub(super) fn flakehub_range(locator: &str) -> bool {
     github_owner(org) && component(project) && project.len() <= 100 && version_range(range)
 }
 
+/// Whether two FlakeHub release URLs spell the same declaration. Nix compares
+/// decoded URLs, so `*` and `%2A` are one range. The rest of the URL must be equal.
+pub(super) fn same_range(declared: &str, original: &str) -> bool {
+    let split = |url: &str| {
+        let locator = url.strip_prefix("https://")?;
+        if !flakehub_range(locator) {
+            return None;
+        }
+        let (project, range) = locator.rsplit_once('/')?;
+        Some((project.to_owned(), decoded_range(range)?))
+    };
+    split(declared).is_some_and(|declared| Some(declared) == split(original))
+}
+
 // A FlakeHub version requirement such as `0`, `0.1`, `*`, `=2.36.0`,
 // `~0.2305`, `^1` or `1.tar.gz`.
 fn version_range(range: &str) -> bool {
-    let range = range.strip_suffix(".tar.gz").unwrap_or(range);
-    !range.is_empty()
-        && range.len() <= 64
-        && range
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".*-+=~^".contains(&b))
+    decoded_range(range).is_some_and(|decoded| {
+        let decoded = decoded.strip_suffix(".tar.gz").unwrap_or(&decoded);
+        !decoded.is_empty()
+            && decoded.len() <= 64
+            && decoded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".*-+=~^%".contains(&b))
+    })
+}
+
+// Decode the operators of a version range. Nix does not read a literal `^`
+// as an encoded one, so `%5E` stays encoded. No other escape is accepted:
+// an encoded separator or dot must not pass as part of a range.
+fn decoded_range(range: &str) -> Option<String> {
+    let mut parts = range.split('%');
+    let mut decoded = parts.next()?.to_owned();
+    for part in parts {
+        let (code, rest) = part.split_at_checked(2)?;
+        decoded.push_str(match code.to_ascii_uppercase().as_str() {
+            "2A" => "*",
+            "2B" => "+",
+            "3D" => "=",
+            "5E" => "%5E",
+            "7E" => "~",
+            _ => return None,
+        });
+        decoded.push_str(rest);
+    }
+    Some(decoded)
 }

@@ -31,6 +31,9 @@ pub(super) fn direct_matches(
             return Err(unsupported("unsupported direct input option"));
         }
         let declared = literal(declaration, "url")?;
+        // Read an equal FlakeHub range in the lock's own spelling.
+        let same_range = super::super::archives::same_range(declared, url);
+        let declared = if same_range { url } else { declared };
         if original.get("type").and_then(|v| v.as_str()) == Some("file") {
             return Ok(declared.strip_prefix("file+") == Some(url)
                 || (declared == url && !declared_flake && !names_archive(url)));
