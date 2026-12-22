@@ -202,8 +202,93 @@ fn a_url_and_a_follows_declaration_are_not_interchangeable() {
     }
 }
 
+// A server can name an immutable URL and a revision for the lock. The URL
+// must stay in the declared directory, also once its escapes are decoded.
+#[test]
+fn an_immutable_link_locks_a_movable_https_archive() {
+    let latest = "https://example.org/pkgs/latest.tar.zst";
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let check = |declared: &str, original: &str, locked: &str, extra: &Value| {
+        let mut lock = lock();
+        let node = &mut lock["nodes"]["helpers_2"];
+        let hash = node["locked"]["narHash"].clone();
+        node["original"] = json!({"type": "tarball", "url": original});
+        node["locked"] = json!({"type": "tarball", "url": locked, "narHash": hash});
+        for (key, value) in extra.as_object().unwrap() {
+            node["locked"][key] = value.clone();
+        }
+        reconcile(
+            &flake(&format!(r#"lib.url = "{declared}";"#)),
+            &lock.to_string(),
+        )
+        .map(|graph| graph.nodes["helpers_2"].source.clone().unwrap())
+    };
+    for locked in [
+        latest,
+        "https://example.org/pkgs/b.tar.zst",
+        "https://example.org/pkgs/snapshots/sha256-WL03%2Bz%2FTU%3D.tar.zst",
+    ] {
+        for (extra, count) in [
+            (json!({"rev": rev}), None),
+            (
+                json!({"rev": rev, "revCount": 7, "lastModified": 5}),
+                Some(7),
+            ),
+        ] {
+            let source = check(latest, latest, locked, &extra).unwrap();
+            assert_eq!(source.forge, Forge::Tarball);
+            // The URL to fetch keeps its escapes.
+            assert_eq!(source.repo, locked);
+            assert_eq!((source.rev.as_str(), source.rev_count), (rev, count));
+        }
+        assert_eq!(
+            check(latest, latest, locked, &json!({})).unwrap().rev,
+            "",
+            "{locked}"
+        );
+    }
+    // The declaration still has to be the lock's original URL.
+    let snapshot = "https://example.org/pkgs/b.tar.zst";
+    assert_eq!(
+        check(snapshot, latest, snapshot, &json!({})),
+        Err(Error::DeclarationMismatch("lib".into()))
+    );
+    let escaped = "https://example.org/pkgs/a%3D.tar.gz";
+    assert!(check(escaped, escaped, escaped, &json!({})).is_ok());
+    for (declared, locked) in [
+        (latest, "https://example.org/other/b.tar.zst"),
+        (latest, "https://example.org/pkgs-other/b.tar.zst"),
+        (latest, "https://example.org/b.tar.zst"),
+        (latest, "https://example.net/pkgs/b.tar.zst"),
+        (latest, "https://example.org.evil.net/pkgs/b.tar.zst"),
+        (latest, "http://example.org/pkgs/b.tar.zst"),
+        (latest, "https://example.org/pkgs/../other/b.tar.zst"),
+        (latest, "https://example.org/pkgs/..%2Fother/b.tar.zst"),
+        (latest, "https://example.org/pkgs/%2E%2E/other/b.tar.zst"),
+        (latest, "https://example.org/pkgs%2Fb.tar.zst"),
+        (latest, "https://example.org/pkgs/b.tar.zst?token=1"),
+        (latest, "https://example.org/pkgs/b.json"),
+        // Not an archive URL jdix can declare.
+        (
+            "https://example.org/pkgs/latest",
+            "https://example.org/pkgs/b.tar.zst",
+        ),
+        // GitHub assets have no immutable links.
+        (
+            "https://github.com/tools/data/releases/download/v1/a.tar.gz",
+            "https://github.com/tools/data/releases/download/v1/b.tar.gz",
+        ),
+    ] {
+        assert!(
+            check(declared, declared, locked, &json!({"rev": rev})).is_err(),
+            "{declared} {locked}"
+        );
+    }
+}
+
 // The hash is the only pin of an archive at an arbitrary URL, so the
-// declaration, original and lock must all name the same one.
+// declaration and original must name the same one, and the lock too unless
+// it is an immutable link below the same directory.
 #[test]
 fn a_plain_https_archive_is_pinned_by_its_hash() {
     let asset = "https://github.com/tools/data/releases/download/v1.4.0/general.tar.gz";
@@ -262,7 +347,13 @@ fn a_plain_https_archive_is_pinned_by_its_hash() {
         }
     }
     for extra in [
-        json!({"rev": "0123456789abcdef0123456789abcdef01234567"}),
+        json!({"rev": "0123456"}),
+        json!({"rev": null}),
+        json!({"rev": ""}),
+        json!({"rev": "", "revCount": 5}),
+        json!({"rev": "0000000000000000000000000000000000000000"}),
+        json!({"rev": "0123456789abcdef0123456789abcdef01234567", "revCount": 0}),
+        json!({"rev": "0123456789abcdef0123456789abcdef01234567", "revCount": -1}),
         json!({"revCount": 5}),
         json!({"dir": "sub"}),
         json!({"lastModified": -1}),
@@ -285,6 +376,26 @@ fn a_plain_https_archive_is_pinned_by_its_hash() {
         "https://example.org/a.tar.gz#x",
         "https://example.org/../a.tar.gz",
         "https://example.org/%2e%2e/a.tar.gz",
+        "https://example.org/%2E%2E/a.tar.gz",
+        "https://example.org/x/..%2Fa.tar.gz",
+        "https://example.org/x%2F..%2Fa.tar.gz",
+        "https://example.org/x%2F%2Fa.tar.gz",
+        "https://example.org/%2Fa.tar.gz",
+        "https://example.org%2Fx/a.tar.gz",
+        "https://user%40example.org/a.tar.gz",
+        "https://example.org/a%3Ftoken=1.tar.gz",
+        "https://example.org/a%23.tar.gz",
+        "https://example.org/a%252F.tar.gz",
+        "https://example.org/a%%2F2F.tar.gz",
+        "https://example.org/a%00.tar.gz",
+        "https://example.org/a%5C.tar.gz",
+        "https://example.org/a%41.tar.gz",
+        // Nix writes upper-case escapes and no bare `=`.
+        "https://example.org/a%3d.tar.gz",
+        "https://example.org/a=.tar.gz",
+        "https://example.org/a%3.tar.gz",
+        "https://example.org/a%zz.tar.gz",
+        "https://github.com/tools/data/releases/download/v1%2F../a.tar.gz",
         "https://user@example.org/a.tar.gz",
         "https://example.org:8443/a.tar.gz",
         // Formats jdix cannot unpack.

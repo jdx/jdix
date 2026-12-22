@@ -26,13 +26,32 @@ fn plain(url: &str) -> bool {
     let Some((host, path)) = locator.split_once('/') else {
         return false;
     };
+    // Nix writes these three escapes in upper case and sends them as they
+    // are. A server may read `%2F` as a separator, so check the path as if
+    // it were one. Any other escape is left in place and refused.
+    let decoded = path
+        .replace("%2F", "/")
+        .replace("%3D", "-")
+        .replace("%2B", "-");
     url.len() <= 4096
         && !url.contains('?')
-        && super::declarations::archive_locator(locator)
+        && super::declarations::archive_locator(&format!("{host}/{decoded}"))
         && !path.ends_with(".zip")
         && !path.ends_with(".tar.bz2")
         && !RELEASES.contains(&host)
         && (host != "github.com" || release_asset(path))
+}
+
+/// A server can answer a movable URL with an immutable one for the lock,
+/// such as `latest.tar.zst` with `snapshots/HASH.tar.zst`. Nix accepts any
+/// URL there. Require one below the declared archive's directory, so that a
+/// lock cannot name another project or host. GitHub never sends such a link.
+fn immutable_link(declared: &str, locked: &str) -> bool {
+    plain(declared)
+        && !declared.starts_with(GH)
+        && declared
+            .rfind('/')
+            .is_some_and(|end| locked.starts_with(&declared[..=end]))
 }
 
 fn release_asset(path: &str) -> bool {
@@ -121,20 +140,36 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
             Some(_) => Some(number("lastModified")?),
             None => None,
         };
-        if attrs.len() != 3 + usize::from(last_modified.is_some()) {
+        // The server may also report the revision it packed. Like the
+        // time, it describes the archive and pins nothing.
+        let rev = match attrs.get("rev") {
+            Some(_) => text("rev")?,
+            None => "",
+        };
+        let rev_count = match attrs.get("revCount") {
+            Some(_) if !rev.is_empty() => Some(number("revCount")?),
+            _ => None,
+        };
+        let known = 3
+            + usize::from(last_modified.is_some())
+            + usize::from(attrs.contains_key("rev"))
+            + usize::from(rev_count.is_some());
+        if attrs.len() != known || rev_count == Some(0) {
             return Err(unsupported());
         }
-        if !sha256_sri(hash) {
+        if !sha256_sri(hash)
+            || attrs.contains_key("rev") && (!revision(rev) || rev.bytes().all(|b| b == b'0'))
+        {
             return Err(invalid());
         }
         return Ok(Source {
             forge: Forge::Tarball,
             owner: String::new(),
             repo: url.into(),
-            rev: String::new(),
+            rev: rev.into(),
             nar_hash: hash.into(),
             last_modified,
-            rev_count: None,
+            rev_count,
             dir: None,
             submodules: false,
         });
@@ -210,10 +245,12 @@ pub(super) fn declaration(
                     return Ok(expected);
                 }
             }
-            // Nix lets the server name another immutable URL for the lock.
-            // Nothing would tie that one to the declaration.
-            (Forge::Tarball, Some("tarball")) if text("url") == Some(source.repo.as_str()) => {
-                return Ok(source.repo.clone());
+            (Forge::Tarball, Some("tarball")) => {
+                if let Some(url) = text("url")
+                    && (url == source.repo || immutable_link(url, &source.repo))
+                {
+                    return Ok(url.into());
+                }
             }
             (Forge::FlakeHub, Some("indirect"))
                 if text("id") == Some("nixpkgs")

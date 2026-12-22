@@ -74,8 +74,8 @@ pub struct Source {
     /// For [Forge::Tarball], the literal archive URL.
     pub repo: String,
     /// Full revision from the lock or the GitHub archive URL. Empty
-    /// for raw files, cached paths, other archives and release tarballs
-    /// without a revision.
+    /// for raw files, cached paths and archives without a revision. For
+    /// [Forge::Tarball] it only repeats what the lock says.
     pub rev: String,
     /// Canonical SHA-256 SRI of the entire expected NAR, including when
     /// `dir` selects a flake below the repository root.
