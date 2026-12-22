@@ -284,6 +284,20 @@ fn retry_after_detach_preserves_survivor_age_and_obeys_a_new_owner() -> io::Resu
 }
 
 #[test]
+fn recovers_a_detach_interrupted_before_the_root_was_resealed() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = interrupted(tmp.path(), "renamed")?;
+    let mode = fs::Permissions::from_mode(crate::store::PUBLISHING.into());
+    fs::set_permissions(store.join(TRASH), mode)?;
+    let registry = Registry::open(&store)?;
+    let cache = package();
+    registry.reclaim(&cache.client, 2, 0, 0, || Ok(vec![]))?;
+    assert!(!store.join(TRASH).try_exists()?);
+    assert!(!store.join(RECORD).parent().unwrap().try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn prepared_removal_does_not_outlive_a_new_pin() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = interrupted(tmp.path(), "prepared")?;

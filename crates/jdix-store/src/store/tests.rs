@@ -368,6 +368,33 @@ fn concurrent_publish_and_warm_verification() {
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+// macOS 15 renames an object's root while it is writable. A crash there
+// leaves a complete object, which reuse seals again and still hashes.
+#[cfg(target_os = "macos")]
+#[test]
+fn reuse_reseals_an_interrupted_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("bin", "bin");
+    let cache = Cache::new(&bytes, &bytes);
+    let installed = cache.install(&store).unwrap();
+    let root = store.join(NAME);
+    let unseal = || fs::set_permissions(&root, fs::Permissions::from_mode(0o1755)).unwrap();
+    unseal();
+    assert_eq!(cache.install(&store).unwrap(), installed);
+    assert_eq!(root.metadata().unwrap().mode() & 0o7777, 0o555);
+
+    let file = root.join("bin");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&file, b"edit").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
+    nar::normalize_mtime(&file).unwrap();
+    unseal();
+    let err = cache.install(&store).unwrap_err();
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 fn uncompressed_file_roots_are_read_only_and_reused() {
     let temp = tempfile::tempdir().unwrap();

@@ -7,7 +7,7 @@ use crate::{
     metadata::{MAX_CLOSURE_SIZE, MAX_FILE_SIZE, PREFIX},
 };
 use jdix_core::progress::Task;
-use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
+use rustix::fs::{CWD, fsync};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -23,6 +23,7 @@ mod fingerprint;
 mod nar;
 mod owner;
 mod replay;
+mod seal;
 
 pub use claim::Claim;
 
@@ -1807,7 +1808,7 @@ fn publish_staged(
         verify(&staged.tree)?;
         publication = crate::gc::lock_publication(links.store, basename)?;
         admit()?;
-        renameat_with(CWD, &staged.tree, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
+        seal::rename_noreplace(CWD, &staged.tree, CWD, path)
     })();
     if let Err(error) = published {
         drop(publication);
@@ -2063,6 +2064,7 @@ fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
 
 pub(crate) use nar::{is_local_root_link, is_store_root_link};
 pub(crate) use owner::{Ownership, set_directory_mode};
+pub(crate) use seal::{PUBLISHING, rename_noreplace};
 
 // Who owns this installed object's tree, by metadata alone. See
 // [owner::ownership] for `restore`.
@@ -2074,6 +2076,7 @@ pub(crate) fn ownership(store: &Path, object: &Object, restore: bool) -> io::Res
 // the canonical store timestamp. Contents are not read.
 pub(crate) fn check_inventory_root(store: &Path, object: &Object) -> io::Result<()> {
     let path = store.join(&object.store_path[PREFIX.len()..]);
+    seal::reseal(&path)?;
     nar::check_root(&path, false).or_else(|error| {
         // Only a recorded object may have a linked file root.
         if crate::gc::linked(store, object)? {
@@ -2094,6 +2097,7 @@ fn verify_existing(
     // Ownership is settled over the whole tree before any shape or hash
     // check, so another user's tree is always refused as such.
     owner::ownership(path, false)?.require_own()?;
+    seal::reseal(path)?;
     let mut hash = CheckedWriter::new(io::sink(), nar_size);
     nar::encode(path, &mut hash, links, shared)?;
     hash.finish(nar_hash)

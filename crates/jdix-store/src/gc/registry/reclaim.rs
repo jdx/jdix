@@ -3,7 +3,6 @@
 use super::{Client, Registry, Root, history, invalid, inventory, metadata, store, sync_directory};
 use crate::gc::{Plan, Reason, RootKind};
 use journal::Journal;
-use rustix::fs::{RenameFlags, renameat_with};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
@@ -200,7 +199,7 @@ impl Registry {
                 let tx = Journal::prepare(store, object, &directory, &journal)?;
                 #[cfg(test)]
                 INTERRUPT.get()("prepared")?;
-                renameat_with(store, name, store, DETACHED, RenameFlags::NOREPLACE)?;
+                store::rename_noreplace(store, name.as_ref(), store, DETACHED.as_ref())?;
                 #[cfg(test)]
                 INTERRUPT.get()("renamed")?;
                 // Persist the detach before retiring the local record, while

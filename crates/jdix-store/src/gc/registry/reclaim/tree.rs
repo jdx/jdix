@@ -144,8 +144,11 @@ impl Walk {
         let mut directory = None;
         match kind {
             FileType::Directory => {
-                // A previous interrupted purge may already have unsealed it.
-                if !matches!(stat.st_mode & 0o7777, 0o555 | 0o700) {
+                // A previous interrupted purge may already have unsealed it,
+                // or an interrupted detach its root.
+                let mode = stat.st_mode & 0o7777;
+                let detaching = depth == 0 && mode == crate::store::PUBLISHING;
+                if !detaching && !matches!(mode, 0o555 | 0o700) {
                     return Err(invalid("unexpected directory permissions"));
                 }
                 hash.update(b"d");
