@@ -319,14 +319,13 @@ fn check_input_overrides(
                         .insert(dep.clone());
                 }
             }
-            // Nix warns about stale overrides. Ignore only a same-name sibling
-            // pin (directly or nested under `inputs`), never invent an edge or
-            // grant an override when checking the child.
-            None if dep != ctx.root_input
-                && matches!(ctx.edges.get(dep), Some(Input::Direct(_)))
-                && follows(fields, &[], std::slice::from_ref(dep))? => {}
-            None if fields.len() == 1
-                && input_name(dep)
+            // Nix warns about stale overrides. Ignore only one that follows a
+            // direct sibling pin (itself or nested under `inputs`), never
+            // invent an edge or grant an override when checking the child.
+            // That check fails if the child does declare the input.
+            None if override_name(dep) && stale_follows(ctx, fields)? => {}
+            None if only(fields, "inputs")?
+                && override_name(dep)
                 && let Some(nested_binding) = fields.get("inputs")
                 && stale_nested_overrides(
                     ctx,
@@ -349,35 +348,48 @@ fn stale_nested_overrides(
     }
     for (dep, binding) in overrides {
         let fields = nested_fields(value(binding)?)?;
-        if fields.len() == 1
+        if only(fields, "inputs")?
             && let Some(nested_binding) = fields.get("inputs")
         {
-            if !input_name(dep)
+            if !override_name(dep)
                 || !stale_nested_overrides(ctx, nested_fields(value(nested_binding)?)?, depth + 1)?
             {
                 return Ok(false);
             }
-        } else if dep == ctx.root_input
-            || !matches!(ctx.edges.get(dep), Some(Input::Direct(_)))
-            || !follows(fields, &[], std::slice::from_ref(dep))?
-        {
+        } else if !override_name(dep) || !stale_follows(ctx, fields)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-// Nix ignores empty path components, so `""` and `"/"` both name the declaring
-// flake itself. Every other component must equal the locked path's.
+// The stale override's own name selects nothing, so it can differ from the
+// sibling it follows, as when the child renamed or dropped that input. The
+// sibling can itself be a `follows`, as when a parent replaces it.
+fn stale_follows(ctx: &OverrideContext<'_>, declaration: &Fields) -> Result<bool, Error> {
+    if !only(declaration, "follows")? {
+        return Ok(false);
+    }
+    let target = literal(declaration, "follows")?;
+    Ok(target != ctx.root_input && ctx.edges.contains_key(target))
+}
+
 // The followed input decides whether it is a flake. Nix still requires a
-// Boolean `flake` here, but its value has no effect.
-fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
+// Boolean `flake` beside `follows`, but its value has no effect. The same goes
+// for a stale override's nested `inputs`.
+fn only(declaration: &Fields, field: &str) -> Result<bool, Error> {
     let flag = match declaration.get("flake").map(value).transpose()? {
         None => false,
         Some(Expr::Var(flag, _)) if flag == "true" || flag == "false" => true,
         Some(_) => return Ok(false),
     };
-    if declaration.len() != 1 + usize::from(flag) || !declaration.contains_key("follows") {
+    Ok(declaration.len() == 1 + usize::from(flag) && declaration.contains_key(field))
+}
+
+// Nix ignores empty path components, so `""` and `"/"` both name the declaring
+// flake itself. Every other component must equal the locked path's.
+fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
+    if !only(declaration, "follows")? {
         return Ok(false);
     }
     let components = literal(declaration, "follows")?
@@ -609,6 +621,12 @@ fn replaced_overrides(inputs: &Expr, depth: usize) -> Result<bool, Error> {
         }
     }
     Ok(true)
+}
+
+/// `self` names the flake itself. Nix refuses it as an input at any depth, but
+/// never looks at the overrides of a replaced input.
+fn override_name(name: &str) -> bool {
+    name != "self" && input_name(name)
 }
 
 /// The documented input names: dots only singly and inside the name.
