@@ -182,8 +182,15 @@ impl Mirror {
                 )))
             }
             "200" => {
+                // Before the body, which marks the entry as complete. An
+                // earlier interrupted download may have left a stale one.
+                let sidecar = file.with_extension("url");
                 if final_url != url {
-                    fs::write(file.with_extension("url"), final_url)?;
+                    fs::write(sidecar, final_url)?;
+                } else if let Err(e) = fs::remove_file(sidecar)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(e);
                 }
                 fs::rename(&tmp, &file)?;
                 self.downloads += 1;

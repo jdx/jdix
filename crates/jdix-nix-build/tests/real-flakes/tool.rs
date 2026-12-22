@@ -218,6 +218,21 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
     drop(stdin);
     // Only Git's small capability advertisement asks for the final URL.
     if let Some(final_url) = request.final_url {
+        // Git's fetcher reads at most 1 MiB of it. curl reports the URL only
+        // once it is done, so the body has to be buffered here.
+        const LIMIT: u64 = 1 << 20;
+        let mut body = Vec::new();
+        let stdout = child.stdout.take().expect("piped");
+        let read = stdout.take(LIMIT + 1).read_to_end(&mut body);
+        if read.is_err() || body.len() as u64 > LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            read?;
+            return Err(io::Error::other(format!(
+                "curl {}: response exceeds {LIMIT} bytes",
+                request.url
+            )));
+        }
         let output = child.wait_with_output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success() {
@@ -227,7 +242,7 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
             )));
         }
         let _ = final_url.set(stderr.into_owned());
-        return Ok(Box::new(io::Cursor::new(output.stdout)));
+        return Ok(Box::new(io::Cursor::new(body)));
     }
     let stdout = child.stdout.take().expect("piped");
     Ok(Box::new(Curl {
