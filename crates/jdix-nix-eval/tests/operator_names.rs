@@ -172,3 +172,20 @@ fn a_replaced_search_path_alone_is_refused() {
         );
     }
 }
+
+#[test]
+fn looking_for_replaced_operators_costs_work() {
+    // The first operand fails, so nothing else in the run is evaluated. A
+    // binding of an operator name makes every attempt look through the run.
+    let sum = |terms: usize, tries: usize| {
+        let run = "+1".repeat(terms);
+        evaluate(&format!(
+            r#"let __sub = a: b: 98;
+                try = _: !(builtins.tryEval (throw "x" {run})).success;
+            in builtins.all try (builtins.genList (n: n) {tries})"#
+        ))
+    };
+    assert_eq!(sum(4, 1500), Ok(Value::Bool(true)));
+    assert_eq!(sum(8000, 100), Ok(Value::Bool(true)));
+    assert_eq!(sum(8000, 1500), Err(Error::Limit));
+}

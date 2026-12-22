@@ -74,6 +74,8 @@ impl<'a> Eval<'a> {
         if !self.order.redefines_operators() {
             return Ok(None);
         }
+        // A failure in an operand can be caught, and the run tried again.
+        self.charge(count)?;
         for (index, (op, term)) in rest[..count].iter().enumerate().rev() {
             let name = match op {
                 Arithmetic::Add => continue,
