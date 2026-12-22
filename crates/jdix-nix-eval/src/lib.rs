@@ -484,7 +484,8 @@ impl CompatibilityTarget {
     /// `pathExists` returns false for a plain absolute string outside the
     /// store, as pure evaluation does, without checking the host. Other
     /// strings for the store, its parents or the archive fail.
-    /// `builtins.scopedImport` takes the same paths as `import`. Its set adds
+    /// `builtins.scopedImport` takes the same archive paths as `import`, but not
+    /// `<nix/fetchurl.nix>`. Its set adds
     /// names over the globals for that file alone, and each call evaluates the
     /// file again. A set that defines `__sub`, `__mul`, `__div`, `__lessThan`,
     /// `__findFile` or `__nixPath` is refused, because Nix would use them for
