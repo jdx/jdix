@@ -1,6 +1,6 @@
 use super::{
     Error, Expr, Fields, Forge, forge_locator, github_archive_ref, github_ref, literal, revision,
-    unsupported, value, wire,
+    take_dir, unsupported, value, wire,
 };
 
 pub(super) fn direct_matches(
@@ -52,6 +52,10 @@ pub(super) fn direct_matches(
         if original.get("type").and_then(|v| v.as_str()) == Some("git") {
             return Ok(super::super::git::url_matches(declared, url));
         }
+        // `flake:nixpkgs` is the full spelling of `nixpkgs`.
+        if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
+            return Ok(declared.strip_prefix("flake:").unwrap_or(declared) == url);
+        }
         let declared = match declared.split_once(':') {
             Some((forge, locator)) => format!("{forge}:{}", forge_locator(forge, locator)),
             None => declared.to_owned(),
@@ -60,7 +64,7 @@ pub(super) fn direct_matches(
             || forge_pin_query(&declared, url)
             || sourcehut_pin_query(&declared, url));
     }
-    forge_fields_match(declaration, original)
+    fields_match(declaration, original)
 }
 
 // The caller checked that this flake is the one recorded as the parent.
@@ -124,10 +128,10 @@ fn typed_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<boo
 // direct_urls already validated the original against the resolved source.
 // Check the declaration against that original, so a branch cannot silently
 // become a revision or acquire an extra directory or fetch option.
-fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
+fn fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
     if !matches!(
         original.get("type").and_then(|v| v.as_str()),
-        Some("github" | "gitlab" | "sourcehut")
+        Some("github" | "gitlab" | "sourcehut" | "indirect")
     ) {
         return Ok(false);
     }
@@ -137,11 +141,11 @@ fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bo
     for (key, binding) in declaration {
         match key.as_str() {
             "flake" | "inputs" => continue,
-            "type" | "host" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
+            "type" | "host" | "id" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
             _ => return Err(unsupported("unsupported direct input option")),
         }
         let Expr::String(text) = value(binding)? else {
-            return Err(unsupported("non-literal forge input field"));
+            return Err(unsupported("non-literal input field"));
         };
         if original.get(key).and_then(|v| v.as_str()) != Some(text.as_ref()) {
             return Ok(false);
@@ -152,9 +156,9 @@ fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bo
 
 // Compare the two literal spellings of a GitHub or GitLab pin or ref. The
 // canonical URL is derived from matching original and locked fields.
-// No query decoding, duplicate options or directory suffixes.
+// No query decoding or duplicate options.
 fn forge_pin_query(declared: &str, canonical: &str) -> bool {
-    let Some((base, query)) = declared.split_once('?') else {
+    let Some((base, query, canonical)) = without_dir(declared, canonical) else {
         return false;
     };
     let Some((forge @ ("github" | "gitlab"), path)) = base.split_once(':') else {
@@ -176,6 +180,20 @@ fn forge_pin_query(declared: &str, canonical: &str) -> bool {
             .strip_prefix(base)
             .and_then(|tail| tail.strip_prefix('/'))
             == Some(pin)
+}
+
+// Split a declared URL into its base and pin option. A `dir` option beside the
+// pin must equal the canonical URL's, and is removed from both. Without one,
+// the caller compares the canonical URL's `?dir=` as part of the pin, so a
+// directory that only the lock names never matches.
+fn without_dir<'a>(declared: &'a str, canonical: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    let (base, query) = declared.split_once('?')?;
+    let (pin, dir) = take_dir(query);
+    let canonical = match dir {
+        None => canonical,
+        Some(dir) => canonical.strip_suffix(dir)?.strip_suffix("?dir=")?,
+    };
+    Some((base, pin, canonical))
 }
 
 // Compare each field of a GitLab URL with a `host` option with the original,
@@ -244,7 +262,7 @@ pub(super) fn pin_option<'a>(forge: &str, query: &'a str) -> Option<&'a str> {
 }
 
 fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
-    let Some((base, query)) = declared.split_once('?') else {
+    let Some((base, query, canonical)) = without_dir(declared, canonical) else {
         return false;
     };
     let pin = match query.split_once('=') {
