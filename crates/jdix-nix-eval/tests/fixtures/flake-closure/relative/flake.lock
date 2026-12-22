@@ -1,0 +1,79 @@
+{
+  "nodes": {
+    "data": {
+      "flake": false,
+      "locked": {
+        "path": "./data/",
+        "type": "path"
+      },
+      "original": {
+        "path": "./data/",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "file": {
+      "flake": false,
+      "locked": {
+        "path": "f/./hello",
+        "type": "path"
+      },
+      "original": {
+        "path": "f/./hello",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "inner": {
+      "locked": {
+        "path": "./inner",
+        "type": "path"
+      },
+      "original": {
+        "path": "./inner",
+        "type": "path"
+      },
+      "parent": [
+        "sub"
+      ]
+    },
+    "root": {
+      "inputs": {
+        "data": "data",
+        "file": "file",
+        "sub": "sub"
+      }
+    },
+    "sub": {
+      "inputs": {
+        "inner": "inner",
+        "up": "up"
+      },
+      "locked": {
+        "path": "./f/sub",
+        "type": "path"
+      },
+      "original": {
+        "path": "./f/sub",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "up": {
+      "flake": false,
+      "locked": {
+        "path": "../top",
+        "type": "path"
+      },
+      "original": {
+        "path": "../top",
+        "type": "path"
+      },
+      "parent": [
+        "sub"
+      ]
+    }
+  },
+  "root": "root",
+  "version": 7
+}

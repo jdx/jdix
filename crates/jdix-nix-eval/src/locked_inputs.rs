@@ -24,7 +24,7 @@ mod wire;
 
 pub(crate) const MAX_NODES: usize = 512;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub use declarations::reconcile;
@@ -51,11 +51,23 @@ pub struct Graph {
 pub struct Node {
     /// Input name to node label, with all root-relative follows resolved.
     pub inputs: BTreeMap<String, String>,
-    /// The root and its optional in-snapshot ancestor share the caller's
-    /// root NAR and have no separate pin. All other nodes have a source.
+    /// The root and every [relative](Self::relative) input have no separate
+    /// pin. All other nodes have a source.
     pub source: Option<Source>,
+    /// Set for an input inside the source tree of the flake declaring it.
+    pub relative: Option<RelativePath>,
     /// False for source-only inputs, which cannot have their own inputs.
     pub flake: bool,
+}
+
+/// A `path:./sub` input. It shares the NAR of the flake that declared it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelativePath {
+    /// Label of the declaring flake, whose directory the path starts at.
+    pub parent: String,
+    /// The literal path from the lock. It can contain `.` and `..`, so it
+    /// may still leave the source tree.
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,9 +163,10 @@ impl std::error::Error for Error {
 /// Git LFS, export filtering or a subdirectory selector.
 /// Raw files and cached paths require matching original declarations.
 /// No input is fetched and no registry lookup is performed.
-/// A direct root input with `parent: []` may point to a single ancestor
-/// using only parent components. This checks syntax only. The complete
-/// root NAR and selected flake directory are required to bind the input.
+/// A `path` node with a relative path and a `parent` names a directory or
+/// file in the source tree of the flake at that input path. This checks
+/// syntax only. The complete NAR containing the declaring flake is required
+/// to bind the input. Paths may use ASCII letters, digits and `+-._/`.
 /// A resolved `follows` can refer back to the root or a direct ancestor
 /// along an unambiguous parent chain. Other cycles are rejected.
 ///
@@ -166,33 +179,17 @@ pub fn resolve(lock: &str) -> Result<Graph, Error> {
     resolve_lock(&wire::parse(lock)?)
 }
 
-#[cfg(feature = "verified-sources")]
-pub(crate) fn in_snapshot(lock: &str, dir: &str) -> Result<(Graph, Option<String>), Error> {
-    let raw = wire::parse(lock)?;
-    let mut alias = None;
-    for (label, node) in &raw.nodes {
-        if let Some(path) = node.ancestor() {
-            // The caller checked dir against the verified archive. Match
-            // only its exact path back to the archive root, no host lookup.
-            if dir.is_empty() || dir.split('/').count() != path.split('/').count() {
-                return Err(Error::UnsupportedSource(label.clone()));
-            }
-            alias = Some(format!("{dir}/{path}"));
-        }
-    }
-    Ok((resolve_lock(&raw)?, alias))
-}
-
 fn resolve_lock(raw: &wire::Lock) -> Result<Graph, Error> {
     let mut nodes = BTreeMap::new();
     let mut resolved = BTreeMap::new();
     for (id, node) in &raw.nodes {
+        let relative = relative_path(raw, id, node)?;
         let source = if id == &raw.root {
             if node.locked.is_some() || node.original.is_some() || !node.flake {
                 return Err(Error::InvalidLock);
             }
             None
-        } else if node.ancestor().is_some() {
+        } else if relative.is_some() {
             None
         } else {
             Some(Source::parse(id, node)?)
@@ -207,6 +204,7 @@ fn resolve_lock(raw: &wire::Lock) -> Result<Graph, Error> {
             Node {
                 inputs,
                 source,
+                relative,
                 flake: node.flake,
             },
         );
@@ -216,7 +214,35 @@ fn resolve_lock(raw: &wire::Lock) -> Result<Graph, Error> {
         nodes,
     };
     graph.check_connected(raw)?;
+    graph.check_relative()?;
     Ok(graph)
+}
+
+// Nix records the input path of the declaring flake, which it locked itself.
+// Follow only direct edges, so an alias cannot select another source tree.
+fn relative_path(
+    raw: &wire::Lock,
+    id: &str,
+    node: &wire::Node,
+) -> Result<Option<RelativePath>, Error> {
+    let (Some(path), Some(parent)) = (node.relative(), &node.parent) else {
+        return Ok(None);
+    };
+    let unsupported = || Error::UnsupportedSource(id.into());
+    let mut label = &raw.root;
+    for name in parent {
+        let Some(wire::Input::Direct(next)) = raw.nodes[label].inputs.get(name) else {
+            return Err(unsupported());
+        };
+        if !raw.nodes.get(next).is_some_and(|node| node.flake) {
+            return Err(unsupported());
+        }
+        label = next;
+    }
+    Ok(Some(RelativePath {
+        parent: label.clone(),
+        path: path.into(),
+    }))
 }
 
 type Edge<'a> = (&'a str, &'a str);
@@ -275,12 +301,37 @@ fn resolve_edge<'a>(
 }
 
 impl Graph {
-    /// A direct ancestor shares the verified root NAR. Its literal relative
-    /// path remains in the lock until the caller selects a snapshot directory.
-    pub fn ancestor_label(&self) -> Option<&str> {
-        self.nodes.iter().find_map(|(label, node)| {
-            (label != &self.root && node.source.is_none()).then_some(label.as_str())
-        })
+    /// Whether any input shares the NAR of its declaring flake. Such an
+    /// input cannot be supplied as an independent source or file map.
+    pub fn has_relative_inputs(&self) -> bool {
+        self.nodes.values().any(|node| node.relative.is_some())
+    }
+
+    /// The number of inputs with an independent source.
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn pinned_inputs(&self) -> usize {
+        self.nodes.values().filter(|n| n.source.is_some()).count()
+    }
+
+    // Every chain of declaring flakes must end at the root or a pinned
+    // source. An untrusted lock can name an input as its own parent.
+    fn check_relative(&self) -> Result<(), Error> {
+        let mut settled = BTreeSet::new();
+        for start in self.nodes.keys() {
+            let mut chain = BTreeSet::new();
+            let mut label = start;
+            while let Some(relative) = &self.nodes[label].relative {
+                if settled.contains(label) {
+                    break;
+                }
+                if !chain.insert(label) {
+                    return Err(Error::Cycle);
+                }
+                label = &relative.parent;
+            }
+            settled.append(&mut chain);
+        }
+        Ok(())
     }
 
     // Alias loops above are distinct from cycles in the resulting graph.

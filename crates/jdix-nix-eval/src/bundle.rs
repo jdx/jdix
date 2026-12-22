@@ -33,6 +33,11 @@ impl TreeId {
     pub(crate) const fn archive(index: usize) -> Self {
         Self(index)
     }
+
+    #[cfg(feature = "verified-sources")]
+    pub(crate) const fn index(self) -> usize {
+        self.0
+    }
 }
 
 pub(crate) struct Origin {
@@ -81,8 +86,6 @@ pub(crate) struct Bundle<'a> {
     archive: Option<archive::Archives<'a>>,
     #[cfg(feature = "verified-sources")]
     local: Option<local::LocalDir>,
-    #[cfg(feature = "verified-sources")]
-    pub(crate) ancestor_alias: Option<String>,
     trees: Vec<Tree<'a>>,
     remaining_files: usize,
     remaining_bytes: usize,
@@ -96,8 +99,6 @@ impl<'a> Bundle<'a> {
             archive: None,
             #[cfg(feature = "verified-sources")]
             local: None,
-            #[cfg(feature = "verified-sources")]
-            ancestor_alias: None,
             trees: Vec::new(),
             remaining_files: MAX_FILES,
             remaining_bytes: parse::MAX_SOURCE,
@@ -118,7 +119,6 @@ impl<'a> Bundle<'a> {
         let bundle = Self {
             archive: None,
             local: Some(local),
-            ancestor_alias: None,
             trees: Vec::new(),
             remaining_files: limits.files,
             remaining_bytes: limits.bytes,
@@ -485,6 +485,26 @@ impl SourcePath {
             prefix_len: 0,
             tail,
         })
+    }
+
+    /// The target relative to the directory of the file naming it, in normal
+    /// form. Nix 2.36 locks a path literal in a flake's inputs this way.
+    pub(crate) fn relative_to_importer(&self) -> String {
+        let (_, target) = self.target();
+        let split = |path: &str| -> Vec<String> {
+            let parts = path.split('/').filter(|part| !part.is_empty());
+            parts.map(str::to_owned).collect()
+        };
+        let mut from = split(&self.importer.path);
+        from.pop();
+        let to = split(&target);
+        let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+        let mut path = vec!["..".to_owned(); from.len() - shared];
+        path.extend_from_slice(&to[shared..]);
+        if path.is_empty() {
+            return ".".into();
+        }
+        path.join("/")
     }
 
     pub(crate) fn target_len(&self) -> usize {

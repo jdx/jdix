@@ -191,29 +191,10 @@ impl<'a> Eval<'a> {
                 .unwrap_or(rest),
             _ => rest,
         };
-        // Nix preserves the literal ../.. suffix of an in-snapshot
-        // ancestor. Recognize only the exact, verified root alias and
-        // keep validating the remainder as an ordinary archive path.
-        let rest = if tree == crate::bundle::ROOT_TREE
-            && matches!(
-                deps.archive_copy,
-                Some(ArchiveCopy::Root(crate::bundle::ROOT_TREE))
-            )
-            && let Some(alias) = &bundle.ancestor_alias
-        {
-            if rest == alias {
-                ""
-            } else {
-                rest.strip_prefix(alias)
-                    .and_then(|s| s.strip_prefix('/'))
-                    .unwrap_or(rest)
-            }
-        } else {
-            rest
-        };
         // Nix 2.36 resolves `.`, `..` and empty components of a store
         // path string lexically, as in naersk's `readDir "${root}/."` and
-        // blueprint's `"${self}/nix/" + "/packages"`. `..` never leaves the
+        // blueprint's `"${self}/nix/" + "/packages"`, and the literal `../..`
+        // kept in the `outPath` of a relative input. `..` never leaves the
         // copy. The result is never longer than `rest`, whose size the
         // archive check then bounds.
         if crate::bundle::needs_lexical_join(rest) {

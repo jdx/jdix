@@ -25,10 +25,11 @@ pub(super) struct Node {
     pub locked: Option<Attrs>,
     #[serde(default, deserialize_with = "attrs")]
     pub original: Option<Attrs>,
-    // Missing and [] are distinct. An empty parent edge path names
-    // the root of the lock graph. Reject null and non-root parents.
+    // The root-relative input path of the flake that declared a relative
+    // path input. Missing and [] are distinct, as [] names the root. Reject
+    // null.
     #[serde(default, deserialize_with = "parent")]
-    parent: Option<Vec<String>>,
+    pub parent: Option<Vec<String>>,
 }
 
 fn nodes<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Node>, D::Error> {
@@ -44,19 +45,35 @@ fn parent<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Err
 }
 
 impl Node {
-    // Only a pure sequence of 1–64 parent components. The verified
-    // snapshot must prove the exact depth before loading the ancestor.
-    pub(super) fn ancestor(&self) -> Option<&str> {
-        if self.parent.as_ref()?.is_empty() && self.flake && self.original == self.locked {
-            let attrs = self.locked.as_ref()?;
-            if attrs.len() == 2 && attrs.get("type")?.as_str()? == "path" {
-                let path = attrs.get("path")?.as_str()?;
-                if path.len() <= 191 && path.split('/').all(|part| part == "..") {
-                    return Some(path);
-                }
-            }
+    // The literal path of an input inside its declaring flake's own source
+    // tree. Nix locks it to nothing but the declaration and the declaring
+    // flake. The verified tree decides whether the path stays inside.
+    pub(super) fn relative(&self) -> Option<&str> {
+        self.parent.as_ref()?;
+        let attrs = self.locked.as_ref()?;
+        if self.original.as_ref() != Some(attrs)
+            || attrs.len() != 2
+            || attrs.get("type")?.as_str()? != "path"
+        {
+            return None;
         }
-        None
+        let path = attrs.get("path")?.as_str()?;
+        (!path.is_empty()
+            && path.len() <= crate::bundle::MAX_PATH
+            && !path.starts_with('/')
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-._/".contains(&b)))
+        .then_some(path)
+    }
+
+    // A flake above the root flake in the same snapshot.
+    pub(super) fn ancestor(&self) -> bool {
+        self.flake
+            && self.parent.as_ref().is_some_and(Vec::is_empty)
+            && self
+                .relative()
+                .is_some_and(|path| path.split('/').all(|part| part == ".."))
     }
 }
 
@@ -145,21 +162,18 @@ pub(super) fn parse(text: &str) -> Result<Lock, Error> {
         return Err(Error::MissingNode(lock.root));
     }
     let mut remaining: usize = 4096;
-    let mut has_ancestor = false;
     for (id, node) in &lock.nodes {
         check_name(id)?;
-        if node.parent.is_some() {
-            if has_ancestor
-                || node.ancestor().is_none()
-                || id == &lock.root
-                || !lock.nodes[&lock.root]
-                    .inputs
-                    .values()
-                    .any(|edge| matches!(edge,Input::Direct(target) if target==id))
-            {
+        if let Some(parent) = &node.parent {
+            if node.relative().is_none() || id == &lock.root {
                 return Err(Error::UnsupportedSource(id.clone()));
             }
-            has_ancestor = true;
+            if parent.len() > 64 {
+                return Err(Error::Limit);
+            }
+            for part in parent {
+                check_input(part)?;
+            }
         }
         remaining = remaining
             .checked_sub(node.inputs.len())

@@ -391,7 +391,7 @@ let sources = FlakeSources::verify(lock, lock_sha256, &borrowed)?;
 | `file` | A non-flake `https://github.com/OWNER/REPO/raw/HEX/PATH.json` with an identical original URL and a locked SHA-256 NAR hash. |
 | `path` | Cache only. A bare indirect `nixpkgs` input must lock the exact `/nix/store/<hash>-source` identity derived from its SHA-256 NAR hash. |
 
-Use `fetch_cached` or `fetch_with` for this path form. The evaluator never opens the path, contacts a registry or downloads a replacement. It checks the canonical store identity and re-verifies the entire cached NAR against the trusted lock. Missing or corrupt data fails before any download. The in-snapshot ancestor described below is handled separately. No other relative or host paths are supported.
+Use `fetch_cached` or `fetch_with` for this path form. The evaluator never opens the path, contacts a registry or downloads a replacement. It checks the canonical store identity and re-verifies the entire cached NAR against the trusted lock. Missing or corrupt data fails before any download. [Relative inputs](#relative-path-inputs) are inside another source and are handled separately. No host path is supported.
 
 For a raw file, the transport supplies the response body without unpacking. The 7–40 lowercase hexadecimal digits locate the data. The authenticated lock pins the recursive NAR hash of one non-executable regular file. A directory containing that file has a different identity. Cache reads enforce the same root type and a 64 MiB NAR limit. Access the root file with `BoundSource::file("")`. The flake URL may use an explicit `file+` prefix.
 
@@ -454,7 +454,7 @@ Call `sources.check_declarations(&root, root_sha256)?` to authenticate the separ
 
 The root and all selected directories together must fit 128 files and 1 MiB of UTF-8 text. Paths use the evaluator's relative path syntax and a 512-byte limit. Checks reject symlinks in the selected trees. Unlike Nix, a selected `dir` bounds the entire input view, even if a parent file has the same archive pin. The executable `BuildPlan` constructors for locked flakes still require self-contained sources.
 
-For a local snapshot on Linux or macOS, use `flake.check_cached_declarations(&cache)?` for an offline check of the entrypoints alone. Authenticate the snapshot first and provide a trusted read-only `SourceCache`. The check streams and verifies each locked directory NAR, retaining just the requested regular `flake.nix` and dropping the index before opening the next input. Identical selections share a read. Each label counts against the full fetch budgets and each manifest counts against the 128-file and 1 MiB text budgets, even with `ClosureProfile::Nixpkgs`. Raw file inputs retain their existing 64 MiB verification path. Missing cache entries and linked input manifests fail the check. This file-map check requires an independent pin for each input and rejects ancestor aliases, expanded Git snapshots and requests for submodules.
+For a local snapshot on Linux or macOS, use `flake.check_cached_declarations(&cache)?` for an offline check of the entrypoints alone. Authenticate the snapshot first and provide a trusted read-only `SourceCache`. The check streams and verifies each locked directory NAR, retaining just the requested regular `flake.nix` and dropping the index before opening the next input. Identical selections share a read. Each label counts against the full fetch budgets and each manifest counts against the 128-file and 1 MiB text budgets, even with `ClosureProfile::Nixpkgs`. Raw file inputs retain their existing 64 MiB verification path. Missing cache entries and linked input manifests fail the check. This file-map check requires an independent pin for each input and rejects [relative inputs](#relative-path-inputs), expanded Git snapshots and requests for submodules.
 
 This checks input declarations without evaluating outputs, validating imports, or certifying every file as a bundle member. Fetch and verify again for evaluation. Skip this separate pass when already planning the full closure.
 
@@ -473,9 +473,22 @@ An input declared with `flake = false` supplies files without evaluating its `fl
 
 For a trusted snapshot with pinned nixpkgs inputs, use `let flake = flake.with_closure_profile(jdix_nix_build::ClosureProfile::Nixpkgs);` before resolution to allow larger evaluations. The choice applies to this snapshot, including each retry after a Git or generated input is supplied. Each attempt gets a fresh work budget and can use over 2 GiB of memory. Bound concurrency and total time separately. The default remains `ClosureProfile::Standard`. The choice grants no source or build permissions.
 
+### Relative path inputs
+
+An input can be a flake, directory or file inside the source tree of the flake that declares it:
+
+```nix
+inputs.tools.url = "path:./tools"; # or "./tools", or the path literal ./tools
+inputs.data = { url = "path:../data"; flake = false; };
+```
+
+As in Nix, the lock node has no hash. Its original and locked records must both contain exactly `type = "path"` and the declared `path`, and its `parent` must be the input path of the declaring flake, with `[]` for the root. A string must match the lock byte for byte. A path literal is locked in normal form without a leading `./`. Paths are relative to the directory of the declaring flake and can use ASCII letters, digits and `+-._/`, up to 512 bytes.
+
+The evaluator resolves the path only inside the already verified NAR of the declaring flake, whether that is the root or a pinned input. It never opens a host path. Absolute paths and paths leaving the tree fail, as does a flake directory reached through a symlink. The input has no separate pin, download or cache entry. It shares the NAR hash, store path and source metadata of the containing tree, and its `outPath` keeps the literal spelling below that store path. APIs taking independent file maps reject these inputs. So does an `--override-input` that names one.
+
 ### Bind a nested flake or a Git root with submodules
 
-`LocalFlake::snapshot_at(root, "benches/pg18_io", include)` captures the complete selected source tree. A direct root input named `nucleus` can declare `inputs.nucleus.url = "path:../.."` if the original and locked records both contain exactly `{"type":"path","path":"../.."}` and the node has `parent: []`. A lock may have one such ancestor. Its 1–64 parent components must lead exactly to the top of the snapshot. The evaluator reads that tree's `flake.nix` and shares its NAR hash, store identity and Git metadata. As in Nix, `outPath` keeps the literal suffix. No parent directory on the host is opened. The input has no separate pin, download or cache entry. APIs taking independent file maps cannot supply that binding.
+`LocalFlake::snapshot_at(root, "benches/pg18_io", include)` captures the complete selected source tree. A direct root input named `nucleus` can declare `inputs.nucleus.url = "path:../.."`, a [relative input](#relative-path-inputs) that leads back to the top of the snapshot. The evaluator reads that tree's `flake.nix` and shares its Git metadata. No parent directory on the host is opened.
 
 Call `snapshot.requests_submodules()?` on the initial selection before deciding whether to collect submodules. It reads only the selected snapshot's `flake.nix` using the selected closure profile’s parser limits. Missing or literal false returns false. Malformed and unsupported self options fail. This query never evaluates outputs or authorizes fetching. Recheck the selected declaration after collecting the expanded tree.
 

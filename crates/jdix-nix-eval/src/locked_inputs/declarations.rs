@@ -66,8 +66,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Other implicit inputs are unsupported. The root and its shared ancestor may declare
 /// `inputs.self.submodules`, and it must be a literal boolean. This check
 /// never activates Git fetching. Evaluation requires a matching snapshot
-/// supplied by the caller. One direct ancestor input may declare an exact
-/// `path:../..`-style URL with a root-relative parent and no other options.
+/// supplied by the caller. A relative input is declared as `path:./sub`,
+/// `./sub` in a string, a literal `type` and `path`, or a path literal. The
+/// lock must repeat a string byte for byte. It stores a path literal in
+/// normal form, relative to the directory of the declaring flake.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
@@ -154,7 +156,7 @@ pub(super) fn check_inputs(
     let empty = Fields::default();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
-    let submodules = if prefix.is_empty() || node.ancestor().is_some() {
+    let submodules = if prefix.is_empty() || node.ancestor() {
         submodule_flag(inputs)?
     } else {
         None
@@ -209,7 +211,7 @@ pub(super) fn check_inputs(
                 if overridden.contains(name) {
                     overridden_declaration_valid(declaration)?
                 } else {
-                    direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
+                    direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id], prefix)?
                 }
             }
             // The parent already checked this exact edge. Its replacement
@@ -282,6 +284,7 @@ fn check_input_overrides(
                         fields,
                         &ctx.urls[dep_id.as_str()],
                         &ctx.raw.nodes[dep_id],
+                        ctx.prefix,
                     )? {
                         return Err(mismatch());
                     }
@@ -704,7 +707,7 @@ pub(super) fn direct_urls<'a>(
                 if urls.contains_key(id.as_str()) {
                     return Err(Error::SharedNode(id.clone()));
                 }
-                if let Some(path) = raw.nodes[id].ancestor() {
+                if let Some(path) = raw.nodes[id].relative() {
                     urls.insert(id.as_str(), format!("path:{path}"));
                     continue;
                 }

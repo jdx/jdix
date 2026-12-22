@@ -36,8 +36,9 @@ pub(crate) struct LockedNode<'s> {
     pub flake: bool,
     /// The flake's subdirectory inside its archive, or empty.
     pub dir: &'s str,
-    /// Lexical outPath suffix for an ancestor bound to the root tree.
-    pub display: Option<&'s str>,
+    /// The `outPath` below the store path. A relative input keeps the
+    /// spelling of its declaration, so this can differ from `dir`.
+    pub display: &'s str,
     /// Input name to lock label, with follows resolved.
     pub inputs: &'s BTreeMap<String, String>,
     /// `sourceInfo` fields other than `outPath`, such as `narHash` and `rev`.
@@ -60,6 +61,8 @@ pub(crate) struct Evaluated {
 
 pub(crate) struct Inputs<'s, 'a> {
     pub nodes: &'s BTreeMap<String, LockedNode<'s>>,
+    /// Archives of the root and the pinned inputs. Relative inputs share one.
+    pub archives: usize,
     pub root: &'s str,
     pub extras: &'s [crate::verified::FetchTree<'s>],
     pub fetcher: Option<&'a dyn crate::verified::LockedFetcher>,
@@ -88,7 +91,7 @@ pub(crate) fn evaluate<'a>(
     // Extras follow the graph archives in the bundle. Register only their
     // sourceInfo, without adding names, inputs or callable flakes.
     for (offset, extra) in inputs.extras.iter().enumerate() {
-        let tree = TreeId::archive(inputs.nodes.len() + offset);
+        let tree = TreeId::archive(inputs.archives + offset);
         eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
     match eval.locked_package(inputs.nodes, inputs.root, system, installable) {
@@ -137,7 +140,7 @@ pub(crate) fn print<'a>(
     eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
     eval.environment = request.environment;
     for (offset, extra) in inputs.extras.iter().enumerate() {
-        let tree = TreeId::archive(inputs.nodes.len() + offset);
+        let tree = TreeId::archive(inputs.archives + offset);
         eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
     eval.print_locked(
@@ -338,7 +341,7 @@ impl<'a> Eval<'a> {
     ) -> Result<Thunk<'a>> {
         let mut overlay = self.source_overlay(
             node.tree,
-            node.display.unwrap_or(node.dir),
+            node.display,
             node.pin
                 .filter(|p| p.forge == crate::locked_inputs::Forge::Github)
                 .map(TreePin::GitHub),

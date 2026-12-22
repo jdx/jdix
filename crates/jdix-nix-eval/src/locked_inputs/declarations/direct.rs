@@ -7,6 +7,7 @@ pub(super) fn direct_matches(
     declaration: &Fields,
     url: &str,
     node: &wire::Node,
+    prefix: &[&str],
 ) -> Result<bool, Error> {
     if declaration.contains_key("follows") {
         return Ok(false);
@@ -20,6 +21,10 @@ pub(super) fn direct_matches(
         return Ok(false);
     }
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
+    if let Some(parent) = &node.parent {
+        let declared_here = parent.iter().map(String::as_str).eq(prefix.iter().copied());
+        return Ok(declared_here && relative_matches(declaration, node)?);
+    }
     if declaration.contains_key("url") {
         // GitLab refs are compared as separate fields only. A canonical
         // spelling used for lock validation does not enable a new URL form.
@@ -46,6 +51,34 @@ pub(super) fn direct_matches(
             || sourcehut_pin_query(declared, url));
     }
     forge_fields_match(declaration, original)
+}
+
+// The caller checked that this flake is the one recorded as the parent.
+fn relative_matches(declaration: &Fields, node: &wire::Node) -> Result<bool, Error> {
+    let path = node.relative().ok_or(Error::InvalidLock)?;
+    let kind = if declaration.contains_key("url") {
+        "url"
+    } else {
+        "path"
+    };
+    for key in declaration.keys() {
+        if !(key == kind
+            || key == "type" && kind == "path"
+            || matches!(key.as_str(), "flake" | "inputs"))
+        {
+            return Err(unsupported("unsupported direct input option"));
+        }
+    }
+    if kind == "path" {
+        return Ok(literal(declaration, "type")? == "path" && literal(declaration, "path")? == path);
+    }
+    if let Some(Expr::Path(literal)) = declaration.get("url").map(value).transpose()? {
+        return Ok(literal.relative_to_importer() == path);
+    }
+    let url = literal(declaration, "url")?;
+    // Without a scheme, any other first component is a registry name.
+    let bare = matches!(path.split('/').next(), Some("." | ".."));
+    Ok(url.strip_prefix("path:").or(bare.then_some(url)) == Some(path))
 }
 
 // direct_urls already validated the original against the resolved source.
