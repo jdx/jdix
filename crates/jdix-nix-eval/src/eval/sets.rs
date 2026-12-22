@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 impl<'a> Eval<'a> {
-    fn ordinary_fields(&mut self, arg: Id, depth: usize) -> Result<Rc<Fields<'a>>> {
+    pub(super) fn ordinary_fields(&mut self, arg: Id, depth: usize) -> Result<Rc<Fields<'a>>> {
         match self.force(arg, depth)? {
             Head::Set(fields) => Ok(fields),
             #[cfg(feature = "verified-sources")]

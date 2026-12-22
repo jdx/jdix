@@ -79,9 +79,10 @@ pub struct EvaluatedAttribute {
 ///
 /// Printing forces every attribute and list item of the result. A set whose
 /// `type` is `"derivation"` is not entered: only its `drvPath` and
-/// `outPath` are forced. No derivation is built and no output is read
-/// unless an [super::ImportedOutput] authorizes it. Evaluation errors
-/// carry the innermost known binding position in [crate::Error::At].
+/// `outPath` are forced. No derivation is built. An output is read only
+/// if [SourceOptions::imports] holds it or [SourceOptions::realizer]
+/// supplies it. Evaluation errors carry the innermost known binding
+/// position in [crate::Error::At].
 pub fn evaluate_attribute(
     lock: &str,
     root: &LargeSource<'_>,

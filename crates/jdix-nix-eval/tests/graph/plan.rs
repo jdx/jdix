@@ -189,6 +189,32 @@ fn declarations_are_checked_eagerly_but_outputs_are_demanded_lazily() {
 }
 
 #[test]
+fn other_attributes_of_an_input_are_neither_forced_nor_visible() {
+    let old = LEAF.replacen('{', r#"{ edition = throw "edition"; "#, 1);
+    let args = r#"inputs.direct.value (inputs.direct.edition or "absent")"#;
+    assert_eq!(plan(args, &old).unwrap().args, ["ok", "absent"]);
+}
+
+// Nix 2.36.0 gives the same three results for a locked input, and the input has
+// no `edition` attribute there either.
+#[test]
+fn outputs_of_a_recursive_input_can_read_its_other_attributes() {
+    let args = r#"inputs.direct.value (inputs.direct.edition or "absent")"#;
+    let child = |edition: &str, value: &str| {
+        format!("rec {{ edition = {edition}; outputs = {{ self }}: {{ value = {value}; }}; }}")
+    };
+    let read = child(r#""2019""#, "edition");
+    assert_eq!(plan(args, &read).unwrap().args, ["2019", "absent"]);
+    let unread = child(r#"throw "edition""#, r#""ok""#);
+    assert_eq!(plan(args, &unread).unwrap().args, ["ok", "absent"]);
+    let thrown = child(r#"throw "edition""#, "edition");
+    assert_eq!(
+        plan(args, &thrown).unwrap_err(),
+        Error::Throw("edition".into())
+    );
+}
+
+#[test]
 fn aliases_share_thunks_and_do_not_reset_the_work_budget() {
     let costly = format!(
         r#"let s = "{}"; sum = {}s; in if sum == sum then "yes" else "no""#,

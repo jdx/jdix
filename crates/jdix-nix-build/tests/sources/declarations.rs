@@ -1,6 +1,7 @@
 use super::fixture::{directory, file, from_entries, symlink};
 use super::{closure, digest, package};
 use jdix_nix_build::{BuildError, FlakeSources, LockedFlakeBundle};
+use jdix_store::source::nar_hash;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -69,6 +70,28 @@ fn preflight_checks_the_entire_root_bundle_without_forcing_outputs() {
     root.insert("name.nix".into(), "changed".into());
     let err = sources.check_declarations(&root, pin).unwrap_err();
     assert!(err.to_string().contains("digest mismatch"));
+}
+
+#[test]
+fn reads_a_flake_below_a_directory_with_extra_slashes() {
+    let nar = archive(&library());
+    let hash = nar_hash(&nar);
+    for dir in ["/sub", "sub/", "//sub/.", "./sub"] {
+        let mut lock = lock(&hash);
+        for record in ["original", "locked"] {
+            lock["nodes"]["child"][record]["dir"] = json!(dir);
+        }
+        let lock = lock.to_string();
+        let mut root = root();
+        let bare = LockedFlakeBundle::digest(&root).unwrap();
+        // The declaration still says `dir=sub`.
+        assert!(bind(&lock, &nar).check_declarations(&root, bare).is_err());
+        let flake = ROOT.replace("dir=sub", &format!("dir={dir}"));
+        root.insert("flake.nix".into(), flake);
+        let pin = LockedFlakeBundle::digest(&root).unwrap();
+        let checked = bind(&lock, &nar).check_declarations(&root, pin);
+        assert!(checked.is_ok(), "{dir}: {:?}", checked.err());
+    }
 }
 
 #[test]
