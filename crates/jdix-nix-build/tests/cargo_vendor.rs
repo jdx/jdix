@@ -730,6 +730,85 @@ fn graph_skips_cargo_vendor_sibling_whose_output_src_is_missing() {
     assert_eq!(outputs["out"].object.store_path, out_path);
 }
 
+/// The source is staged as another derivation's input, but not as the
+/// fetcher's own `src`, so its lockfile must not name any download.
+#[test]
+fn does_not_read_a_cargo_src_staged_for_another_derivation() {
+    let tmp = temp_dir();
+    let builds = private_dir(&tmp, "builds");
+    let store = private_dir(&tmp, "store");
+
+    let cargo_lock = "version = 4\n";
+    let (deps_out, sri, _) = fixed_nar_out(
+        "cargo-deps-vendor-staging",
+        &[("Cargo.lock", cargo_lock.as_bytes())],
+    );
+    let src = "22222222222222222222222222222222-source";
+    let object = stage_dir_object(&store, src, &[("Cargo.lock", cargo_lock.as_bytes())]);
+    let source = object.store_path.clone();
+    let producer = "99999999999999999999999999999999-source.drv";
+    let deps = "00000000000000000000000000000000-cargo-deps-vendor-staging.drv";
+    let user = "11111111111111111111111111111111-user.drv";
+    let out = format!("{STORE}11111111111111111111111111111111-user");
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    let system = format!("{}-{os}", std::env::consts::ARCH);
+    let doc = serde_json::to_vec(&json!({
+        "version": 4,
+        "derivations": {
+            user: {
+                "version": 4,
+                "name": "user",
+                "system": system,
+                "builder": format!("{source}/builder"),
+                "args": ["-c", ":"],
+                "env": { "out": out, "src": source, "deps": deps_out },
+                "inputs": {
+                    "srcs": [],
+                    "drvs": { deps: { "outputs": ["out"], "dynamicOutputs": {} }, producer: { "outputs": ["out"], "dynamicOutputs": {} } },
+                },
+                "outputs": { "out": { "path": &out[STORE.len()..] } },
+            },
+            deps: staging_drv_json(
+                &deps_out,
+                &sri,
+                &source,
+                vec![DEFAULT_BUILDER, src],
+                json!({}),
+                &[],
+            ),
+        },
+    }))
+    .unwrap();
+    let inputs = StoreInputs {
+        bindings: BTreeMap::from([(
+            Input::Output {
+                drv: producer.into(),
+                output: "out".into(),
+            },
+            source.clone(),
+        )]),
+        objects: vec![object],
+        sandbox_paths: BTreeMap::new(),
+        cores: Some(1),
+    };
+    let graph = BuildGraph::from_json(&doc, user, &builds, &inputs).unwrap();
+    let mut fetcher = Fetcher::new(|url: &str| -> io::Result<Cursor<Vec<u8>>> {
+        panic!("unexpected download of {url}")
+    });
+    let error = graph
+        .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut fetcher)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("missing cargo-vendor src {source}")),
+        "{error}"
+    );
+}
+
 #[test]
 fn closure_plan_skips_unused_cargo_vendor_sibling_src() {
     let cargo_lock = "version = 4\n";
