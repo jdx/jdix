@@ -42,7 +42,11 @@ CODE_SEARCH_TOOL = re.compile(r"search_?code|code_?search", re.I)
 SCOPES = re.compile(r"""(?:\b(?:repo|user|org):|--(?:repo|owner)[= ]|(?<!\S)-R[= ]?)["']?((?:,[\s"']*|[^\s"'`,;|&+)])+)""", re.I)
 # Release files are binaries, but --archive downloads the source. A command
 # inside this one, as in $(...) or <(...), is not part of the match.
-RELEASE = re.compile(r"""\bgh\s+release\s+(?:download|view|list)\b(?!.*[\s"'](?:--archive|-[a-z]*A))(?:[<>][&|]|&>|(?![$<>]\()[^;|&`()\n])*""", re.S)
+RELEASE = re.compile(r"""\bgh\s+release\s+(?:download|view|list)\b(?:[<>][&|]|&>|(?![$<>]\()[^;|&`()\n])*""")
+ARCHIVE = re.compile(r"""(?:^|[\s"'=(`])(?:--archive|-[a-z]*A)""")
+# A quoted script, as in bash -c '...' or ssh host '...'.
+QUOTED = re.compile(r"""'([^']*)'|"((?:\\.|[^"\\])*)\"""", re.S)
+SCRIPT = re.compile(r"\b(?:gh|curl|wget)\s")
 # A command that only names a repository, such as a search in this tree, is fine.
 FETCH = re.compile(
     r"""(?:^|[\s;|&(`"'/])(?:
@@ -81,6 +85,7 @@ def commands(text):
             if token[-1] == quote == "'":
                 frame[1] = ""
         elif token == "`" and end != "`" or token == "(" and (not quote or written.endswith("$")):
+            frame[0] += "$" if token == "`" else ""
             stack.append(["", "", {"`": "`", "(": ")"}[token]])
             continue
         elif token == end and not quote:
@@ -102,6 +107,30 @@ def commands(text):
     return done + [written for written, _, _ in stack]
 
 
+def all_commands(text):
+    """The commands of a shell script and of the scripts quoted in it."""
+    for command in commands(text):
+        scripts = []
+
+        def take(match):
+            body = match[1] if match[1] is not None else re.sub(r"\\(.)", r"\1", match[2], flags=re.S)
+            if not SCRIPT.search(body):
+                return match[0]
+            scripts.append(body)
+            return "''"
+
+        yield QUOTED.sub(take, command)
+        for script in scripts:
+            yield from all_commands(script)
+
+
+def without_release(command, text):
+    """A command of this text, less a release command that only gets binaries."""
+    # A variable or a substitution can hold the flag.
+    archive = ARCHIVE.search(command) or "$" in command and ARCHIVE.search(text)
+    return command if archive else RELEASE.sub("", command)
+
+
 def in_scope(search):
     """Whether a code search only covers repositories of jdx."""
     # Several scopes in one query add up.
@@ -112,6 +141,9 @@ def in_scope(search):
 def refusal(tool, tool_input):
     """Say why a tool call is not allowed, or return None."""
     fields = tool_input if isinstance(tool_input, dict) else {}
+    if tool == "Bash" and fields:
+        # This says what the command does, and does not run.
+        tool_input = {key: value for key, value in fields.items() if key != "description"}
     # The prompt of a WebFetch may name a repository.
     texts = list(strings(fields.get("url") if tool == "WebFetch" else tool_input))
     if CODE_SEARCH_TOOL.search(tool) and TOPIC.search("\n".join(texts)) and not in_scope("\n".join(texts)):
@@ -130,15 +162,15 @@ def refusal(tool, tool_input):
         text = re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", text)
     if not shell and tool != "WebFetch" and not tool.startswith("mcp__"):
         return None
-    parts = commands(text) if shell else [text]
+    parts = list(all_commands(text)) if shell else [text]
     if TOPIC.search(text):
         for part in parts:
-            # A quoted script can hold several searches. Each needs a scope.
+            # Several searches can remain in one part. Each needs a scope.
             starts = [match.start() for match in CODE_SEARCH.finditer(part)]
             if not all(in_scope(part[start:end]) for start, end in zip(starts, [*starts[1:], None])):
                 return "Code searches about Nix can show source."
     if shell:
-        text = ";".join(RELEASE.sub("", part) for part in parts)
+        text = ";".join(without_release(part, text) for part in parts)
     found = UPSTREAM.search(text)
     if found and (not shell or FETCH.search(UPSTREAM.sub("", text))):
         return f"{found[0]} serves the source of a Nix implementation."

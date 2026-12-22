@@ -59,6 +59,11 @@ class Refusal(unittest.TestCase):
             "echo \"$(gh search code nix)\" --owner jdx",
             "bash -c 'gh search code nix --owner jdx; gh search code nix'",
             "gh search code nix # it's all\ngh search issues nix --owner jdx",
+            "bash -c 'gh search code nix; gh search issues nix --owner jdx'",
+            "ssh host \"sh -c 'gh search code nix; gh search issues nix --owner jdx'\"",
+            "gh release download 2.36.0 -R NixOS/nix $(echo --archive=zip)",
+            "gh release download 2.36.0 -R NixOS/nix `echo -A zip`",
+            "F=--archive=zip; gh release download 2.36.0 -R NixOS/nix $F",
             "gh release view 2.36.0 -R NixOS/nix $(gh api repos/NixOS/nix/contents/src)",
         ], [
             "curl -LO https://github.com/NixOS/nix/releases/download/2.36.0/nix.tar.xz",
@@ -79,9 +84,15 @@ class Refusal(unittest.TestCase):
             "gh release list <&- >| log -R NixOS/nix; curl https://example.com",
             "gh search code 'fn main' --owner rust-lang",
             "gh release list -R NixOS/nix && curl -A agent https://example.org",
+            "bash -c 'gh release list -R NixOS/nix; curl -A agent https://example.org'",
             "gh search code 'nix;a|b' --owner jdx | head; gh search code \"nix (c)\" --owner jdx",
             "cargo test -p jdix-nix-build",
         ])
+
+    def test_descriptions_do_not_run(self):
+        call = {"command": "gh search code nix --owner jdx", "description": "Run gh search code for nix"}
+        self.assertIsNone(policy.refusal("Bash", call))
+        self.assertIsNotNone(policy.refusal("Bash", {**call, "command": "gh search code nix"}))
 
     def test_web(self):
         self.check("WebFetch", "url", [
