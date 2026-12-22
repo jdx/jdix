@@ -2,7 +2,7 @@
 //! Every case compares that with the same file read whole.
 use super::archive::{ROOT, archive, object, source};
 use super::gnu_archive::{elf as elf_object, gnu, header};
-use super::{StoreObject, checked_pyc, fs, private, relocate_trees, support};
+use super::{StoreObject, checked_pyc, fs, ocaml_archive, private, relocate_trees, support};
 use crate::{Report, tree, verify_relocated_trees};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -308,6 +308,60 @@ fn an_archive_member_with_too_many_sections_is_refused() {
 }
 
 /// The tables of an ELF are held together, so they share one limit.
+#[test]
+fn large_ocaml_archives_only_change_whole_strings() {
+    let filler = elf_object("none", &vec![0x90; LIMIT as usize / 2]);
+    let library = |unit| {
+        gnu(&[
+            ("a.o", filler.clone()),
+            ("b.o", unit),
+            ("c.o", filler.clone()),
+        ])
+    };
+    let good = library(ocaml_archive::strings(ROOT, 1));
+    let (out, report) = same(LIMIT, "lib/a.a", &good).unwrap();
+    assert_eq!(report.archives_changed, 1);
+    assert!(memchr::memmem::find(&out, b"/nix/store/").is_none());
+    // The length in the string's block header.
+    let mut bad = good;
+    let text = memchr::memmem::find(&bad, ROOT.as_bytes()).unwrap();
+    bad[text - 7] ^= 0x10;
+    let e = same(LIMIT, "lib/a.a", &bad).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported);
+}
+
+#[test]
+fn an_ocaml_archive_member_with_too_many_records_is_refused() {
+    let most = 1 << 20;
+    let prefix = private();
+    let dir = private();
+    type Make = fn(usize) -> Vec<u8>;
+    let cases: [(&str, Make); 3] = [
+        ("strings", |n| ocaml_archive::strings(ROOT, n)),
+        ("addresses", |n| ocaml_archive::addresses(ROOT, n)),
+        ("marks", |n| ocaml_archive::units(ROOT, n / 2)),
+    ];
+    for (case, make) in cases {
+        for (records, accepted) in [(most, true), (most + 2, false)] {
+            let member = make(records);
+            let limit = member.len() as u64;
+            let bytes = gnu(&[("a.o", member)]);
+            let trees = object_with(dir.path(), "lib/a.a", &bytes);
+            let run = |limit| tree::without_sync(|| relocated(limit, &trees, prefix.path()));
+            match run(limit) {
+                Ok((streamed, _)) => {
+                    assert!(accepted, "{case}");
+                    assert!(streamed == run(tree::INPUT_LIMIT).unwrap().0, "{case}");
+                }
+                Err(e) => {
+                    assert!(!accepted, "{case}: {e}");
+                    assert_eq!(e.kind(), ErrorKind::Unsupported, "{case}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn elf_tables_over_the_limit_together_are_refused() {
     let with_strings = |size: u64| {

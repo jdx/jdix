@@ -314,7 +314,9 @@ impl Report {
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
 /// In static archives only references in object string literals can change:
 /// in GNU archives, uncompressed read-only merged string sections of x86-64
-/// and arm64 ELF relocatable objects; in BSD archives, the C string section
+/// and arm64 ELF relocatable objects, and the strings in the data of units
+/// compiled by `ocamlopt`, when the whole unit reads as OCaml blocks and no
+/// relocation touches the string; in BSD archives, the C string section
 /// of unsigned arm64 Mach-O objects. These members are linker inputs and are
 /// never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
@@ -329,6 +331,10 @@ impl Report {
 /// 1,048,576 members, and an ELF member with references as many sections. A
 /// signed Mach-O image may grow to 528 MiB. Verification streams files of up to
 /// 4 GiB.
+/// A ZIP or tar archive whose bytes would change is refused, as its checksums
+/// cover them. A script before a ZIP, as in an Erlang escript or a Python
+/// zipapp, is rewritten if the store paths are only in the script, which no
+/// checksum covers: members are inflated to look for others.
 /// Unrecognized binaries without store references are copied unchanged.
 /// Symlinks inside an object that target `/etc`, `/run` or `/dev/null`
 /// (either directly or by climbing out of `/nix/store/<object>/…` with

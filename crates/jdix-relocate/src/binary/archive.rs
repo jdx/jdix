@@ -3,12 +3,15 @@
 //! Nothing moves. A path is only rewritten in place, at the same width, in an
 //! object's string literals, so member sizes, header fields, symbol table
 //! offsets and each object's own offsets and relocation records stay valid.
+//! OCaml's native compiler puts string literals in the writable data section;
+//! those count when the unit's data, delimited by its own symbols, reads as a
+//! whole. That layout comes from comparing the archives of released compilers.
 //! Validate the entire archive against the original bytes before mapping a
 //! single path.
 use crate::paths::{Paths, SHORTEST_REFERENCE, next_reference};
 use crate::source::Source;
 use crate::unsupported;
-use object::read::elf::{FileHeader, SectionHeader};
+use object::read::elf::{FileHeader, SectionHeader, SectionTable, Sym};
 use object::read::macho::MachHeader;
 use object::{LittleEndian as LE, SectionIndex, elf, macho, pod};
 use std::borrow::Cow;
@@ -273,10 +276,11 @@ fn elf_object(data: &[u8]) -> Option<&elf::FileHeader64<LE>> {
 }
 
 // Uncompressed, read-only, non-executable string sections that no
-// relocation writes to and that share no bytes with another section or the
-// ELF headers. Compressed sections, such as GCC's LTO bytecode, are not
-// inspected and keep their original bytes. An object with more than `most`
-// sections is refused.
+// relocation writes to, and the OCaml strings in a data section. Neither kind
+// of section may share bytes with another one or the ELF headers. Compressed
+// sections, such as GCC's LTO bytecode, are not inspected and keep their
+// original bytes. An object with more than `most` sections, or whose OCaml
+// data has more than `most` marks, addresses or strings, is refused.
 fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
     let header = elf_object(data)?;
     let sections = header.sections(LE, data).ok()?;
@@ -286,10 +290,10 @@ fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
     (names.ok()?.sh_type(LE) == elf::SHT_STRTAB).then_some(())?;
     let table = usize::try_from(header.e_shoff(LE)).ok()?;
     let mut used = vec![
-        (0..size_of_val(header), false),
+        (0..size_of_val(header), Vec::new()),
         (
             table..table.checked_add(size_of_val(sections.iter().as_slice()))?,
-            false,
+            Vec::new(),
         ),
     ];
     let mut relocated = vec![false; sections.len()];
@@ -302,6 +306,17 @@ fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
             *target = true;
         }
     }
+    // Sections may overlap until the check below, so look for references once.
+    // Their offsets take at most a fifth of the space of the object.
+    let mut references = Vec::new();
+    while let Some(reference) = next_reference(data, references.last().map_or(0, |r| r + 1)) {
+        references.push(reference.start);
+    }
+    let referenced = |range: &Range<usize>| {
+        let first = references.partition_point(|&at| at < range.start);
+        references.get(first).is_some_and(|&at| at < range.end)
+    };
+    let mut ocaml = false;
     // Header zero holds extended counts rather than describing file data.
     for (index, section) in sections.iter().enumerate().skip(1) {
         let Some((offset, size)) = section.file_range(LE) else {
@@ -322,21 +337,172 @@ fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
             && section.sh_entsize(LE) == 1
             && bytes.last() == Some(&0)
             && !relocated[index];
-        used.push((range, string));
+        let strings = if string {
+            vec![range.clone()]
+        } else if referenced(&range) {
+            // The compiler writes a single data section, and reading one goes
+            // through every symbol.
+            (!ocaml).then_some(())?;
+            ocaml = true;
+            ocaml_strings(header, &sections, data, index, &range, referenced, most)?
+        } else {
+            Vec::new()
+        };
+        used.push((range, strings));
     }
     // After sorting by start, a range overlaps another exactly when an
     // earlier range reaches past its start or the next one starts before
     // its end.
-    used.sort_unstable_by_key(|(range, _)| (range.start, range.end));
+    used.sort_by_key(|(range, _)| (range.start, range.end));
     let mut reach = 0;
     let mut strings = Vec::new();
-    for (i, (range, string)) in used.iter().enumerate() {
-        if *string {
+    for (i, (range, within)) in used.iter().enumerate() {
+        if !within.is_empty() {
             let next = used.get(i + 1).map_or(usize::MAX, |(next, _)| next.start);
             (reach <= range.start && range.end <= next).then_some(())?;
-            strings.push(range.clone());
+            strings.extend_from_slice(within);
         }
         reach = reach.max(range.end);
+    }
+    Some(strings)
+}
+
+/// What a symbol marks in the data of an OCaml unit, in the order they occur at
+/// one address: a unit may start where another ends.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Mark {
+    End,
+    Begin,
+    Addresses,
+}
+
+/// The tag of a string block.
+const STRING: u64 = 252;
+
+// The text of the strings in a data section written by OCaml's native
+// compiler, sorted by start. A unit's data lies between two symbols named
+// after it and is a sequence of blocks: a header word holding the number of
+// words that follow and a tag, then those words. One table of addresses that
+// ends with a zero word may stand between two blocks, under a symbol of its
+// own. A string's last byte counts the zero bytes before it that pad the text
+// to a whole word. Only units with a store reference are read, and each of
+// them must read as a whole.
+fn ocaml_strings(
+    header: &elf::FileHeader64<LE>,
+    sections: &SectionTable<'_, elf::FileHeader64<LE>>,
+    data: &[u8],
+    index: usize,
+    range: &Range<usize>,
+    referenced: impl Fn(&Range<usize>) -> bool,
+    most: usize,
+) -> Option<Vec<Range<usize>>> {
+    let section = sections.section(SectionIndex(index)).ok()?;
+    let align = section.sh_addralign(LE);
+    (section.sh_type(LE) == elf::SHT_PROGBITS
+        && section.sh_flags(LE).0 == elf::SHF_ALLOC.0 | elf::SHF_WRITE.0
+        && align != 0
+        && align.is_multiple_of(8))
+    .then_some(())?;
+    let bytes = data.get(range.clone())?;
+
+    // Words the linker fills in, each eight bytes wide.
+    let word = match header.e_machine(LE) {
+        elf::EM_X86_64 => elf::R_X86_64_64,
+        _ => elf::R_AARCH64_ABS64,
+    };
+    let mut filled = Vec::new();
+    for section in sections.iter() {
+        if section.sh_info(LE) as usize != index {
+            continue;
+        }
+        match section.sh_type(LE) {
+            elf::SHT_REL | elf::SHT_CREL => return None,
+            elf::SHT_RELA => {
+                for entry in section.rela(LE, data).ok()??.0 {
+                    (entry.r_type(LE, false) == word && filled.len() < most).then_some(())?;
+                    filled.push(usize::try_from(entry.r_offset.get(LE)).ok()?);
+                }
+            }
+            _ => {}
+        }
+    }
+    filled.sort_unstable();
+    // Whether a relocation writes to any byte of a range.
+    let written = |range: Range<usize>| {
+        let first = filled.partition_point(|&at| at.saturating_add(8) <= range.start);
+        filled.get(first).is_some_and(|&at| at < range.end)
+    };
+
+    let symbols = sections.symbols(LE, data, elf::SHT_SYMTAB).ok()?;
+    let mut marks = Vec::new();
+    // Symbols can share a long name, which each of them reads to its end.
+    let mut unread = data.len();
+    for (at, symbol) in symbols.enumerate() {
+        if symbols.symbol_section(LE, symbol, at).ok()? != Some(SectionIndex(index)) {
+            continue;
+        }
+        let name = symbol.name(LE, symbols.strings()).ok()?;
+        unread = unread.checked_sub(name.len())?;
+        let Some(unit) = name.strip_prefix(b"caml") else {
+            continue;
+        };
+        // The separator changed from `__` to `.` in OCaml 5.1.
+        let mark = [
+            (&b"data_begin"[..], Mark::Begin),
+            (b"gc_roots", Mark::Addresses),
+            (b"data_end", Mark::End),
+        ]
+        .into_iter()
+        .find_map(|(suffix, mark)| Some((unit.strip_suffix(suffix)?, mark)));
+        if let Some((unit, mark)) = mark
+            && let Some(unit) = unit.strip_suffix(b"__").or(unit.strip_suffix(b"."))
+        {
+            (marks.len() < most).then_some(())?;
+            marks.push((usize::try_from(symbol.st_value(LE)).ok()?, mark, unit));
+        }
+    }
+    marks.sort_unstable();
+    let mut strings = Vec::new();
+    let mut marks = marks.into_iter().peekable();
+    while let Some((start, mark, unit)) = marks.next() {
+        (mark == Mark::Begin && start.is_multiple_of(8)).then_some(())?;
+        let mut addresses = marks
+            .next_if(|&(_, mark, same)| mark == Mark::Addresses && unit == same)
+            .map(|(at, ..)| at);
+        let (end, mark, same) = marks.next()?;
+        (mark == Mark::End && unit == same).then_some(())?;
+        (end <= bytes.len()).then_some(())?;
+        if !referenced(&(range.start + start..range.start + end)) {
+            continue;
+        }
+        let mut at = start;
+        while at < end {
+            if addresses == Some(at) {
+                addresses = None;
+                while filled.binary_search(&at).is_ok() {
+                    at += 8;
+                }
+                (bytes.get(at..at + 8)? == [0; 8] && !written(at..at + 8)).then_some(())?;
+                at += 8;
+                continue;
+            }
+            let word = u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?);
+            let next = usize::try_from(word >> 10)
+                .ok()?
+                .checked_mul(8)?
+                .checked_add(at + 8)?;
+            (next <= end && !written(at..at + 8)).then_some(())?;
+            if word & 0xff == STRING {
+                let (&padding, text) = bytes[at + 8..next].split_last()?;
+                (padding < 8 && !written(at..next) && strings.len() < most).then_some(())?;
+                let (text, zeros) = text.split_at(text.len() - usize::from(padding));
+                zeros.iter().all(|&b| b == 0).then_some(())?;
+                let text_start = range.start + at + 8;
+                strings.push(text_start..text_start + text.len());
+            }
+            at = next;
+        }
+        (at == end && addresses.is_none()).then_some(())?;
     }
     Some(strings)
 }
