@@ -1,23 +1,26 @@
 //! JSON values as PHP decodes them to arrays and encodes them again.
 
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
 /// A JSON value whose objects keep their order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Value {
     Null,
     Bool(bool),
     Integer(i64),
+    /// A number with a fraction or an exponent, or one that is out of range for
+    /// an integer.
+    Float(f64),
     String(String),
     List(Vec<Value>),
     Object(Object),
 }
 
 /// An object without duplicate keys.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Object(Vec<(String, Value)>);
 
 impl Object {
@@ -104,6 +107,7 @@ impl Value {
             Self::Null => true,
             Self::Bool(value) => !value,
             Self::Integer(value) => *value == 0,
+            Self::Float(value) => *value == 0.0,
             Self::String(text) => text.is_empty() || text == "0",
             Self::List(items) => items.is_empty(),
             Self::Object(object) => object.0.is_empty(),
@@ -123,6 +127,7 @@ impl Value {
             Self::Null => text.push_str("null"),
             Self::Bool(value) => text.push_str(if *value { "true" } else { "false" }),
             Self::Integer(value) => text.push_str(&value.to_string()),
+            Self::Float(value) => write_json_float(text, *value),
             Self::String(value) => write_json_string(text, value),
             Self::List(items) => {
                 let items = items.iter().map(|item| (None, item));
@@ -166,6 +171,25 @@ fn write_json_items<'a>(
         text.push_str(&"    ".repeat(level));
     }
     text.push(close);
+}
+
+/// `json_encode` of a float with a `serialize_precision` of -1, PHP's default:
+/// the fewest digits that tell it from other floats, and an exponent only for
+/// long numbers.
+fn write_json_float(text: &mut String, value: f64) {
+    let scientific = format!("{value:e}");
+    let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or_default();
+    if (-4..17).contains(&exponent) {
+        // Without an exponent, `Display` writes all digits.
+        text.push_str(&value.to_string());
+        return;
+    }
+    text.push_str(digits);
+    if !digits.contains('.') {
+        text.push_str(".0");
+    }
+    text.push_str(&format!("e{exponent:+}"));
 }
 
 fn write_json_string(text: &mut String, value: &str) {
@@ -229,7 +253,7 @@ impl<'de> Deserialize<'de> for Value {
             type Value = Value;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON value without fractions")
+                f.write_str("a JSON value")
             }
 
             fn visit_unit<E>(self) -> Result<Value, E> {
@@ -244,10 +268,12 @@ impl<'de> Deserialize<'de> for Value {
                 Ok(Value::Integer(value))
             }
 
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
-                i64::try_from(value)
-                    .map(Value::Integer)
-                    .map_err(|_| E::custom("integer out of range"))
+            fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+                Ok(i64::try_from(value).map_or(Value::Float(value as f64), Value::Integer))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+                Ok(Value::Float(value))
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Value, E> {
@@ -315,7 +341,36 @@ mod tests {
             encode(r#""\u00e9 \/ \" \\ \n \u0001 \u007f \u2028""#),
             "\"é / \\\" \\\\ \\n \\u0001 \u{7f} \\u2028\""
         );
-        assert!(serde_json::from_str::<Value>("[1.5]").is_err());
+    }
+
+    /// What Composer 2.11.4 on PHP 8.3 writes to `installed.json` for numbers in
+    /// a lockfile.
+    #[test]
+    fn encodes_numbers_like_php() {
+        for (number, encoded) in [
+            ("1.5", "1.5"),
+            ("1.0", "1"),
+            ("-0.0", "-0"),
+            ("1e2", "100"),
+            ("999999999999999.0", "999999999999999"),
+            ("1e16", "10000000000000000"),
+            ("1e17", "1.0e+17"),
+            ("123456789012345678.0", "1.2345678901234568e+17"),
+            ("0.00012", "0.00012"),
+            ("0.0001", "0.0001"),
+            ("0.00001", "1.0e-5"),
+            ("0.0000123", "1.23e-5"),
+            ("1e25", "1.0e+25"),
+            ("1.5e300", "1.5e+300"),
+            ("-2.5e-7", "-2.5e-7"),
+            ("9223372036854775807", "9223372036854775807"),
+            ("9223372036854775808", "9.223372036854776e+18"),
+            ("18446744073709551616", "1.8446744073709552e+19"),
+            ("0.30000000000000004", "0.30000000000000004"),
+            ("3.14159265358979", "3.14159265358979"),
+        ] {
+            assert_eq!(encode(number), encoded, "{number}");
+        }
     }
 
     #[test]

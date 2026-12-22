@@ -355,6 +355,41 @@ mod tests {
     }
 
     #[test]
+    fn a_dependency_overrides_the_source_that_others_declare() {
+        let git = "{:git, git: \"https://example.invalid/g\", override: true}";
+        let root =
+            |deps: &str| -> &'static str { format!("def project, do: [deps: [{deps}]]").leak() };
+        for deps in [
+            format!("{{:a, \"1\"}}, {git}"),
+            format!("{git}, {{:a, \"1\"}}"),
+        ] {
+            let texts = [("", root(&deps))];
+            // Directly, and below another package.
+            for packages in [&["a>git"][..], &["a>b", "b>git"]] {
+                let names: Vec<_> = packages.iter().map(|name| &name[..1]).collect();
+                let expected = format!("git {}", names.join(" "));
+                assert_eq!(fetched(&texts, packages, Some("prod")), Ok(expected));
+            }
+        }
+        // It also decides that this environment does not have it.
+        let test = git.replace("override", "only: :test, override");
+        let texts = [("", root(&format!("{{:a, \"1\"}}, {test}")))];
+        assert_eq!(fetched(&texts, &["a>git"], Some("prod")), Ok("a".into()));
+    }
+
+    #[test]
+    fn dependencies_of_every_target_are_fetched() {
+        // Only `mix deps.get --target` leaves any out, not MIX_TARGET.
+        let root = r#"def project, do: [deps: [
+            {:a, "1", targets: :host}, {:b, "1", targets: [:rpi]}]]"#;
+        let packages = ["a", "b"];
+        assert_eq!(
+            fetched(&[("", root)], &packages, Some("prod")),
+            Ok("a b".into())
+        );
+    }
+
+    #[test]
     fn an_incomplete_lockfile_is_refused() {
         for (deps, packages, reason) in [
             ("{:a, \"1\"}", &[][..], "mix.lock does not have a"),

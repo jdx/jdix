@@ -14,7 +14,8 @@ const PROJECT: &str = r#"{
     "name": "Acme/App",
     "type": "project",
     "require": { "acme/one": "^1.0" },
-    "provide": { "acme/log-implementation": "2.0" }
+    "provide": { "acme/log-implementation": "2.0" },
+    "ratio": 0.5
 }"#;
 const SHELL_URL: &str = "https://example.invalid/shell.zip";
 const DEBUG_URL: &str = "https://example.invalid/debug.zip";
@@ -49,7 +50,7 @@ const VENDOR_LOCK: &str = r#"{
                 "url": "https:\/\/github.com/acme/one-src.git"
             },
             "autoload": { "psr-4": { "Acme\\One\\": "src/", "": [] }, "files": [] },
-            "extra": {},
+            "extra": { "weight": 2.50, "size": 1e2 },
             "scripts": { "test": "phpunit" },
             "license": "MIT",
             "keywords": ["z", "Caché", "a"],
@@ -57,7 +58,7 @@ const VENDOR_LOCK: &str = r#"{
             "description": "It's \"one\"\n",
             "support": { "issues": "https://example.invalid/issues" },
             "abandoned": "acme/two",
-            "unknown": 1,
+            "unknown": 1.5,
             "notification-url": "https://packagist.org/downloads/",
             "time": "2024-01-02T03:04:05+00:00"
         },
@@ -127,6 +128,10 @@ const INSTALLED_JSON: &str = r#"{
                 "bin/missing"
             ],
             "type": "library",
+            "extra": {
+                "weight": 2.5,
+                "size": 100
+            },
             "installation-source": "dist",
             "autoload": {
                 "psr-4": {
@@ -488,6 +493,21 @@ fn realizes_a_vendor_directory_with_an_autoloader() {
     assert!(result.unwrap_err().to_string().contains("hash mismatch"));
 }
 
+/// Composer stops there as well.
+#[test]
+fn rejects_missing_classmap_paths() {
+    let from = r#""type": "project""#;
+    let to = r#""type": "project", "autoload": {"classmap": ["gone"]}"#;
+    let dirs = Dirs::new();
+    let project = PROJECT.replacen(from, to, 1);
+    let files = [("composer.json", &*project), ("composer.lock", VENDOR_LOCK)];
+    let inputs = dirs.source(&files, None);
+    let drv = vendor(vendor_hash(false));
+    let error = dirs.realize(&drv, &inputs, vendor_get).unwrap_err();
+    let reason = "classmap path \"gone\" is not there";
+    assert!(error.to_string().contains(reason), "{error}");
+}
+
 #[test]
 fn rejects_other_archives_and_sources_of_composer() {
     let dirs = Dirs::new();
@@ -593,12 +613,6 @@ fn fails_closed_on_projects_that_composer_installs_otherwise() {
             kind,
             r#""type": "metapackage", "time": "2024-01-02""#,
             "has an unusual time of acme/meta",
-        ),
-        (
-            &drv,
-            kind,
-            r#""type": "metapackage", "extra": 1.5"#,
-            "without fractions",
         ),
         (
             &drv,

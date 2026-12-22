@@ -905,9 +905,9 @@ struct Exclusion {
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Text(String),
-    /// `*`: something without a slash.
+    /// `*`: at least one character, none of them a slash.
     Name,
-    /// `**`: anything.
+    /// `**`: at least one character.
     Path,
 }
 
@@ -1156,10 +1156,54 @@ mod tests {
             assert_eq!(matches(vec![Token::Name, text("/Tests")], path), name);
             assert_eq!(matches(vec![Token::Path, text("/Tests")], path), any);
         }
+        // Neither matches nothing, as in `*Test.php` and `**/end.php`.
+        for (path, name, any) in [
+            ("src/Test.php", false, false),
+            ("src/ATest.php", true, true),
+            ("src/A/Test.php", false, true),
+        ] {
+            assert_eq!(matches(vec![Token::Name, text("Test.php")], path), name);
+            assert_eq!(matches(vec![Token::Path, text("Test.php")], path), any);
+        }
         // Every end of the first pattern counts.
         let pattern = || vec![Token::Name, text("a"), Token::Name, text("b/c")];
         assert!(matches(pattern(), "src/xaaxb/c/d.php"));
         assert!(!matches(pattern(), "src/xa/xb/c/d.php"));
+    }
+
+    /// Composer keeps a package that provides what is required, but does not
+    /// look at what that package requires. It does for one that replaces it.
+    #[test]
+    fn follows_requirements_of_replacements_only() {
+        let names = |names: &[&str]| -> BTreeMap<String, String> {
+            names
+                .iter()
+                .map(|name| ((*name).to_owned(), "*".to_owned()))
+                .collect()
+        };
+        let none = Links::default();
+        let provides = Links {
+            provide: names(&["virtual/a"]),
+            ..Links::default()
+        };
+        let replaces = Links {
+            replace: names(&["virtual/b"]),
+            ..Links::default()
+        };
+        let package = |name, links, requires| {
+            let json = Object::default();
+            Package::new(name, None, &json, links, names(requires), false, false).unwrap()
+        };
+        let root = package("acme/app", &none, &["virtual/a", "virtual/b"]);
+        let packages = [
+            package("acme/a", &provides, &["acme/for-a"]),
+            package("acme/b", &replaces, &["acme/for-b"]),
+            package("acme/for-a", &none, &[]),
+            package("acme/for-b", &none, &[]),
+        ];
+        let kept = required(&root, packages.iter().collect());
+        let kept: Vec<_> = kept.iter().map(|package| package.name).collect();
+        assert_eq!(kept, ["acme/a", "acme/b", "acme/for-b"]);
     }
 
     #[test]

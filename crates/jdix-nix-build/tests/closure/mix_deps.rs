@@ -1,6 +1,6 @@
 //! ClosurePlan's choice among `fetchMixDeps` siblings with the same output, and
 //! what it realizes from a cached project with a package and a Git dependency.
-use super::fetchgit::{BUILD_SCRIPT, GRAMMAR, REPO_URL, repo_fixture};
+use super::fetchgit::{BUILD_SCRIPT, GRAMMAR, REPO_URL, repo_fixture, repo_with};
 use super::*;
 use flate2::{Compression, write::GzEncoder};
 use std::io::Write;
@@ -318,6 +318,72 @@ fn marks_only_the_project_within_a_checkout() {
                 let error = result.err().unwrap().to_string();
                 assert!(error.contains(reason), "{subdir}: {error}");
             }
+        }
+    }
+}
+
+/// Mix reads Rebar's files only in a checkout without a `mix.exs`.
+#[test]
+fn a_mix_project_may_also_have_files_of_rebar() {
+    const MIX: &[u8] = b"def project, do: [app: :json, deps: [{:one, \"~> 1.0\"}]]\n";
+    const REBAR: &[u8] = b"{deps, [other]}.\n";
+    for (files, accepted) in [
+        (&[("mix.exs", MIX), ("rebar.config", REBAR)][..], true),
+        (&[("rebar.config", REBAR)], false),
+    ] {
+        let (git, commit) = repo_with(files);
+        let commit = hex::encode(commit);
+        let file = |bytes: &[u8]| Node::File(bytes.into(), false);
+        let Node::Dir(mut source) = project() else {
+            unreachable!()
+        };
+        for (_, node) in &mut source {
+            let Node::File(text, _) = node else {
+                unreachable!()
+            };
+            let changed = String::from_utf8(text.to_vec()).unwrap();
+            let changed = changed.replace("      {:one, \"~> 1.0\"},\n", "");
+            *text = changed.replace(&self::commit(), &commit).into();
+        }
+
+        let head = Node::Dir(vec![("HEAD", file(format!("{commit}\n").as_bytes()))]);
+        let mut json = vec![(".git", head)];
+        json.extend(files.iter().map(|(name, bytes)| (*name, file(bytes))));
+        let Node::Dir(mut expected) = expected() else {
+            unreachable!()
+        };
+        expected[0].1 = Node::Dir(json);
+        let output = output_of(&Node::Dir(expected));
+        let mut closure = with_source(|_| {});
+        closure.drv_path = SRC_DRV.into();
+        let entry = closure.derivations.get_mut(SRC_DRV).unwrap();
+        entry.outputs.insert("out".into(), output.0.clone());
+        entry.json = mix_deps_of(PROJECT, output);
+        closure
+            .sources
+            .extend([MIX_BUILDER, PROJECT].map(Into::into));
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        cache.add(PROJECT, Node::Dir(source), &[]);
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&closure, &cache).unwrap();
+        let result = plan.execute_trusted_with_requests(
+            &mut BuildCache::default(),
+            |request| {
+                if request.url == ONE_URL {
+                    Ok(Cursor::new(package().0))
+                } else {
+                    git.respond(request)
+                }
+            },
+            &dirs.prefix,
+            &dirs.prefix,
+        );
+        if accepted {
+            result.unwrap();
+        } else {
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains("json, which uses Rebar"), "{error}");
         }
     }
 }
