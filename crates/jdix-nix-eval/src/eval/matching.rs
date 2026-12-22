@@ -1,10 +1,13 @@
 use super::class::Class;
 use super::{Eval, Head, Id, Thunk};
 use crate::{Error, Result};
-use std::{iter::Peekable, ops::Range, str::Bytes};
+use std::{collections::BTreeMap, iter::Peekable, ops::Range, rc::Rc, str::Bytes};
 
 const MAX_PATTERN: usize = 1024;
 const MAX_NESTING: usize = 16;
+// A flake applies a few patterns to thousands of names. At most 1024 bytes
+// each, so the ones kept stay below 16 MiB whatever the work budget.
+const MAX_PATTERNS: usize = 64;
 const META: &[u8] = br"\[{()^$?*+|.";
 const INVALID: Error = Error::Unsupported("match regular expression");
 
@@ -150,6 +153,9 @@ pub(super) struct Found {
     pub(super) steps: usize,
 }
 
+/// Compiled `match` patterns by their source.
+pub(super) type Patterns = BTreeMap<Box<str>, Rc<Pattern>>;
+
 pub(super) struct Pattern {
     steps: Vec<Step>,
     start: usize,
@@ -289,62 +295,80 @@ impl Pattern {
         Ok(())
     }
 
-    fn boundaries(&self, text: &[u8], cells: usize) -> Option<Vec<Option<Range<usize>>>> {
-        // Can this instruction and offset finish the entire subject?
+    // Follow the preferred edge first. The first path to finish the entire
+    // subject is then the one Nix takes. Whether a state can finish depends
+    // only on its offset, so a state reached again there has already failed.
+    // Most states never meet most offsets: a literal prefix is one path.
+    fn boundaries(
+        &self,
+        text: &[u8],
+        mut charge: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Option<Vec<Option<Range<usize>>>>> {
         let stride = self.steps.len();
-        let mut ok = vec![false; cells];
-        for pos in (0..=text.len()).rev() {
-            let base = pos * stride;
-            for &i in &self.order {
-                ok[base + i] = match &self.steps[i] {
-                    Step::Accept => pos == text.len(),
-                    Step::Byte(c, next) => {
-                        pos < text.len() && c.contains(text[pos]) && ok[base + stride + next]
-                    }
-                    Step::Split(x, y) | Step::Alt(x, y) => ok[base + x] || ok[base + y],
-                    Step::Save(_, next) => ok[base + next],
-                    Step::Anchor(begin, next) => {
-                        pos == if *begin { 0 } else { text.len() } && ok[base + next]
-                    }
-                };
-            }
-        }
-        if !ok[self.start] {
-            return None;
-        }
-        // Only walk the winning path. A capture skipped by a later
-        // iteration retains its most recent participating match.
-        let mut slots = vec![[None; 2]; self.captures];
-        slots[..self.whole_captures].fill([Some(0), Some(text.len())]);
-        let mut i = self.start;
-        let mut pos = 0;
+        let words = (text.len() + 1)
+            .checked_mul(stride)
+            .ok_or(Error::Limit)?
+            .div_ceil(64);
+        charge(words.checked_mul(8).ok_or(Error::Limit)?)?;
+        let small = |n: usize| u32::try_from(n).map_err(|_| Error::Limit);
+        small(text.len())?;
+        let mut seen = vec![0u64; words];
+        // Untried edges, with the number of captures set before each.
+        let mut untried = Vec::new();
+        let mut saved = Vec::new();
+        let (mut i, mut pos) = (self.start, 0);
         loop {
-            i = match self.steps[i] {
-                Step::Accept => break,
-                Step::Byte(_, next) => {
-                    pos += 1;
-                    next
-                }
+            // Pays for the visit and the one entry it can add below.
+            charge(16)?;
+            let cell = pos * stride + i;
+            let bit = 1 << (cell % 64);
+            let fresh = seen[cell / 64] & bit == 0;
+            seen[cell / 64] |= bit;
+            let next = match self.steps[i] {
+                _ if !fresh => None,
+                Step::Accept if pos == text.len() => break,
+                Step::Accept => None,
+                Step::Byte(ref class, next) => (pos < text.len() && class.contains(text[pos]))
+                    .then(|| {
+                        pos += 1;
+                        next
+                    }),
                 Step::Split(x, y) | Step::Alt(x, y) => {
-                    if ok[pos * stride + x] {
-                        x
-                    } else {
-                        y
-                    }
+                    untried.push([small(y)?, small(pos)?, small(saved.len())?]);
+                    Some(x)
                 }
                 Step::Save(slot, next) => {
-                    slots[slot / 2][slot % 2] = Some(pos);
-                    next
+                    saved.push([small(slot)?, small(pos)?]);
+                    Some(next)
                 }
-                Step::Anchor(_, next) => next,
+                Step::Anchor(begin, next) => {
+                    (pos == if begin { 0 } else { text.len() }).then_some(next)
+                }
+            };
+            i = if let Some(next) = next {
+                next
+            } else {
+                let Some([next, at, captures]) = untried.pop() else {
+                    return Ok(None);
+                };
+                saved.truncate(captures as usize);
+                pos = at as usize;
+                next as usize
             };
         }
-        Some(
+        // A capture skipped by a later iteration retains its most recent
+        // participating match.
+        let mut slots = vec![[None; 2]; self.captures];
+        slots[..self.whole_captures].fill([Some(0), Some(text.len())]);
+        for [slot, at] in saved {
+            slots[slot as usize / 2][slot as usize % 2] = Some(at as usize);
+        }
+        Ok(Some(
             slots
                 .into_iter()
                 .map(|[start, end]| Some(start?..end?))
                 .collect(),
-        )
+        ))
     }
 }
 
@@ -434,17 +458,31 @@ impl<'a> Eval<'a> {
         let pattern = self
             .force(pattern, depth)?
             .plain_string("string pattern for match")?;
-        let pattern = self.regex(&pattern, false)?;
+        let pattern = self.match_pattern(&pattern)?;
         // Nix allows context on the subject only. Captures are plain strings.
         let text = self
             .force(arg, depth)?
             .without_context()
             .plain_string("string argument to match")?;
-        let cells = self.regex_cells(&pattern, text.len())?;
-        let Some(captures) = pattern.boundaries(text.as_bytes(), cells) else {
+        let found = pattern.boundaries(text.as_bytes(), |amount| self.charge(amount))?;
+        let Some(captures) = found else {
             return Ok(Head::Null);
         };
         self.captures(&text, captures, "non-UTF-8 match capture")
+    }
+
+    fn match_pattern(&mut self, source: &str) -> Result<Rc<Pattern>> {
+        // Finding one compares the source with a few others.
+        self.charge(64 + source.len())?;
+        if let Some(pattern) = self.patterns.get(source) {
+            return Ok(pattern.clone());
+        }
+        let pattern = Rc::new(self.regex(source, false)?);
+        if self.patterns.len() == MAX_PATTERNS {
+            self.patterns.clear();
+        }
+        self.patterns.insert(source.into(), pattern.clone());
+        Ok(pattern)
     }
 
     /// Parse a pattern for `match`, or for `split` to search with.
@@ -459,14 +497,12 @@ impl<'a> Eval<'a> {
         })
     }
 
-    /// Precharge every cell of a table for a subject of `len` bytes.
-    fn regex_cells(&mut self, pattern: &Pattern, len: usize) -> Result<usize> {
-        let width = len + 1;
+    /// The search table for `split`, bounded in memory as well as work.
+    pub(super) fn search_table(&mut self, pattern: &Pattern, text: &[u8]) -> Result<Vec<u32>> {
+        let width = text.len() + 1;
         let cells = width.checked_mul(pattern.steps.len()).ok_or(Error::Limit)?;
-        // A split tests reachability in the same column. Byte tests and
-        // capture writes do more work. In particular, a byte, its greedy
-        // split and the accepting state still cost the same 32 units per
-        // offset as a single repeated atom did previously.
+        // Precharge every cell. A split tests reachability in the same
+        // column. Byte tests and capture writes do more work.
         let work: usize = pattern
             .steps
             .iter()
@@ -476,12 +512,6 @@ impl<'a> Eval<'a> {
             })
             .sum();
         self.charge(width.checked_mul(work).ok_or(Error::Limit)?)?;
-        Ok(cells)
-    }
-
-    /// The search table for `split`, bounded in memory as well as work.
-    pub(super) fn search_table(&mut self, pattern: &Pattern, text: &[u8]) -> Result<Vec<u32>> {
-        let cells = self.regex_cells(pattern, text.len())?;
         if cells > MAX_SEARCH_CELLS || text.len() >= NO_MATCH as usize {
             return Err(Error::Limit);
         }
