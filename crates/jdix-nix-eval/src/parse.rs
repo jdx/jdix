@@ -5,6 +5,8 @@ mod number;
 mod validate;
 pub(crate) use validate::validate;
 mod position;
+#[cfg(test)]
+pub(crate) use position::File;
 pub(crate) use position::Position;
 mod strings;
 pub(crate) use strings::canonical_absolute;
@@ -421,6 +423,7 @@ pub(crate) fn parse_module(
     // lessThan even without an operator in the source. Record identifier
     // order across all demanded files, never in source map order.
     state.order.record(&tokens, tokens.len())?;
+    let origin = origin.map(Rc::new);
     let mut parser = Parser {
         #[cfg(feature = "verified-sources")]
         compact: None,
@@ -428,8 +431,8 @@ pub(crate) fn parse_module(
         tokens: &tokens,
         cursor: file
             .filter(|_| state.archive)
-            .map(|name| position::Cursor::new(name, source)),
-        origin: origin.map(Rc::new),
+            .map(|name| position::Cursor::new(name, source, origin.as_ref())),
+        origin,
         operators: false,
     };
     let expr = parser.expression(0)?;

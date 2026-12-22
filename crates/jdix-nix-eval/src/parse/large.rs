@@ -72,6 +72,7 @@ pub(super) fn parse(
     let state = ParseState::archive(MAX_TOKENS, MAX_BYTES);
     let tokens = tokenize(source, true, &state)?;
     let openings = flat_sets(&tokens)?;
+    let origin = Rc::new(origin);
     let mut parser = Parser {
         compact: Some(Sets {
             openings,
@@ -81,8 +82,8 @@ pub(super) fn parse(
             remaining: Rc::new(Cell::new(RETAINED_TOKENS)),
         }),
         stop: tokens.len().saturating_sub(FIELD_TOKENS),
-        cursor: Some(Cursor::new(file, source)),
-        origin: Some(Rc::new(origin)),
+        cursor: Some(Cursor::new(file, source, Some(&origin))),
+        origin: Some(origin),
         tokens: &tokens,
         operators: false,
     };

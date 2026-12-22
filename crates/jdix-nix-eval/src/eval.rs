@@ -659,7 +659,7 @@ impl<'a> Eval<'a> {
     fn located(&mut self, error: Error) -> Error {
         match self.error_at.take() {
             Some(pos) if !matches!(error, Error::At { .. }) => Error::At {
-                file: pos.file.to_string(),
+                file: pos.file.name.to_string(),
                 line: pos.line,
                 column: pos.column,
                 error: Box::new(error),

@@ -266,7 +266,7 @@ impl FetchedSources {
                 .entry((
                     download_key(label, pin)?,
                     pin.nar_hash.as_str(),
-                    matches!(pin.location, Location::File { .. }),
+                    matches!(pin.location, Location::File { .. } | Location::EmptyFile),
                 ))
                 .or_insert_with(|| (pin, Vec::new()))
                 .1
@@ -309,6 +309,13 @@ impl FetchedSources {
                 cache::verify(cached, nar_hash, limits, shared[0], file)?
             } else {
                 let input = match &pin.location {
+                    // The lock can only pin the known contents.
+                    Location::EmptyFile => limits
+                        .pin_file(b"", nar_hash)
+                        .map(|pinned| (pinned, 1))
+                        .map_err(|err| {
+                            BuildError::Invalid(format!("source node {:?}: {err}", shared[0]))
+                        })?,
                     Location::Git {
                         url,
                         rev,
@@ -364,7 +371,7 @@ impl FetchedSources {
                 let nar = input.0.nar()?;
                 with_room(&mut nars, &mut files, |_| cache.store(nar_hash, &nar))?;
                 drop(nar);
-                downloads += 1;
+                downloads += usize::from(pin.location != Location::EmptyFile);
                 if files > 0 {
                     reopen(cache, nar_hash, limits, file).unwrap_or(input)
                 } else {
@@ -650,10 +657,10 @@ fn download<R: Read>(
     Ok((unpacked.archive, entries))
 }
 
-/// The transport key for a pin. A cache-only input has no download URL.
+/// The transport key for a pin. A cache-only or known input has no download URL.
 fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildError> {
     let key = match &pin.location {
-        Location::CachedPath => return Ok(None),
+        Location::CachedPath | Location::EmptyFile => return Ok(None),
         Location::Forge {
             forge: Forge::Github,
             host: None,
