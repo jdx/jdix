@@ -1,6 +1,6 @@
 use super::{
-    Error, Expr, Fields, Forge, github_archive_ref, github_ref, literal, revision, unsupported,
-    value, wire,
+    Error, Expr, Fields, Forge, github_archive_ref, github_ref, gitlab_ref, literal, revision,
+    unsupported, value, wire,
 };
 
 pub(super) fn direct_matches(
@@ -121,7 +121,7 @@ pub(super) fn pin_option<'a>(forge: &str, query: &'a str) -> Option<&'a str> {
     match query.split_once('=')? {
         ("rev", rev) if revision(rev) => Some(rev),
         ("ref", name) if forge == "github" && github_archive_ref(name, None) => Some(name),
-        ("ref", name) if forge == "gitlab" && github_ref(name) => Some(name),
+        ("ref", name) if forge == "gitlab" && gitlab_ref(name, None) => Some(name),
         _ => None,
     }
 }

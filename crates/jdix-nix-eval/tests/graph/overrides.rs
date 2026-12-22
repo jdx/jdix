@@ -65,6 +65,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
         "gitlab:sample/original/nixos-26.05",
         "gitlab:sample/original?ref=nixos-26.05",
+        "gitlab:sample/original/deadbeef",
+        "gitlab:sample/original?ref=deadbeef",
         "gitlab:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "gitlab:sample/original?dir=flakes/library",
     ] {
@@ -159,7 +161,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "?rev=".into(),
         "?rev=main".into(),
         "?ref=HEAD".into(),
-        "?ref=deadbeef".into(),
+        "?ref=deadbee".into(),
+        "?ref=DEADBEEF".into(),
         "?ref=a..b".into(),
         "?ref=main/extra".into(),
         "?tag=main".into(),

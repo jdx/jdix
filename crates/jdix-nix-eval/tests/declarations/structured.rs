@@ -106,7 +106,8 @@ fn gitlab_url_refs_match_the_exact_original_and_never_a_revision() {
     }
     let url = |suffix: &str| flake(&format!(r#"lib.url = "gitlab:tools/helpers{suffix}";"#));
     let plain = lock.to_string();
-    for name in ["main", "v1.2.3", "24.05"] {
+    // GitLab abbreviates a commit to eight digits.
+    for name in ["main", "v1.2.3", "24.05", &REV[..8], &REV[..12], &REV[..39]] {
         lock["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
         let raw = lock.to_string();
         for suffix in [format!("/{name}"), format!("?ref={name}")] {
@@ -134,11 +135,32 @@ fn gitlab_url_refs_match_the_exact_original_and_never_a_revision() {
             );
         }
     }
-    // An abbreviated commit stays ambiguous, even one that matches the pin.
-    for name in ["HEAD", "deadbeef", &REV[..12], REV] {
+    // An abbreviated commit must begin the locked revision, and equal the ref.
+    for name in [
+        "HEAD",
+        "deadbeef",
+        &REV[..7],
+        &REV[1..9],
+        &REV[..8].to_uppercase(),
+        REV,
+    ] {
         lock["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
-        assert!(reconcile(&url(&format!("/{name}")), &lock.to_string()).is_err());
+        for suffix in [format!("/{name}"), format!("?ref={name}")] {
+            assert!(
+                reconcile(&url(&suffix), &lock.to_string()).is_err(),
+                "{suffix}"
+            );
+        }
     }
+    let original = |key: &str, value: &str| {
+        let mut lock: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        lock["nodes"]["helpers_2"]["original"][key] = json!(value);
+        lock.to_string()
+    };
+    let short = &REV[..8];
+    assert!(reconcile(&url(&format!("/{}", &REV[..9])), &original("ref", short)).is_err());
+    assert!(reconcile(&url(&format!("/{REV}")), &original("ref", short)).is_err());
+    assert!(reconcile(&url(&format!("/{short}")), &original("rev", REV)).is_err());
     // A subdirectory stays part of the declaration.
     let node = &mut lock["nodes"]["helpers_2"];
     node["original"]["ref"] = json!("main");

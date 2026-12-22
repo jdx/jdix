@@ -474,7 +474,8 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
             Some(reference) => {
                 revision(reference)
                     || (forge == "github" && github_archive_ref(reference, None))
-                    || (matches!(forge, "gitlab" | "sourcehut") && github_ref(reference))
+                    || (forge == "gitlab" && gitlab_ref(reference, None))
+                    || (forge == "sourcehut" && github_ref(reference))
             }
         })
 }
@@ -737,11 +738,7 @@ fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
     if name.len() <= 255 && (github_ref(short) || slashed_ref(short)) {
         return true;
     }
-    if (12..40).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if name.len() >= 12 && abbreviated_commit(name) {
         return rev.is_none_or(|full| full.starts_with(name));
     }
     let Some((number, kind)) = name.strip_prefix("pull/").and_then(|s| s.split_once('/')) else {
@@ -751,6 +748,22 @@ fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
         && !number.starts_with('0')
         && number.bytes().all(|b| b.is_ascii_digit())
         && number.parse::<u64>().is_ok()
+}
+
+// GitLab shows a commit as its first eight digits. Like a longer prefix, such
+// a ref must begin the locked revision when there is one.
+fn gitlab_ref(name: &str, rev: Option<&str>) -> bool {
+    github_ref(name)
+        || name.len() >= 8
+            && abbreviated_commit(name)
+            && rev.is_none_or(|full| full.starts_with(name))
+}
+
+fn abbreviated_commit(name: &str) -> bool {
+    name.len() < 40
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 // A branch or tag such as `release/1.0` or `user/topic`. The slash keeps it
@@ -775,14 +788,12 @@ fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result
     original
         .get("ref")
         .and_then(|value| value.as_str())
-        .filter(|name| {
-            if source.forge == Forge::Github
-                && original.get("type").and_then(|v| v.as_str()) == Some("github")
-            {
+        .filter(|name| match original.get("type").and_then(|v| v.as_str()) {
+            Some("github") if source.forge == Forge::Github => {
                 github_archive_ref(name, Some(&source.rev)) || **name == source.rev
-            } else {
-                github_ref(name)
             }
+            Some("gitlab") if source.forge == Forge::Gitlab => gitlab_ref(name, Some(&source.rev)),
+            _ => github_ref(name),
         })
         .ok_or_else(|| Error::UnsupportedSource(id.into()))
 }
