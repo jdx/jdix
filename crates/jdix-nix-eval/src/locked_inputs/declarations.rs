@@ -37,6 +37,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// can pin an official nixexprs release tarball. A literal channels.nixos.org
 /// URL must match the locked channel and compression. An indirect
 /// `nixpkgs/CHANNEL` must match the original ID and channel.
+/// The bare names `nixpkgs-unstable`, `nixos-unstable` and `nixos-unstable-small`
+/// must match an indirect original with that ID, locked to a release of the
+/// channel of the same name.
 /// A literal GitHub `/archive/FULL_REV.tar.gz` URL must match the lock
 /// byte for byte. Any other plain HTTPS archive URL must equal the original,
 /// and the lock records it again or the server's immutable link for it.
@@ -89,7 +92,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// argument can omit its declaration when the original is exactly the matching
 /// indirect ID and the lock pins the root of GitHub's `hercules-ci/flake-parts`,
 /// `numtide/flake-utils`, `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs`
-/// respectively, or the matching bare nixpkgs archive or cached path described above. No registry is consulted.
+/// respectively, or the matching bare nixpkgs archive or cached path described above.
+/// An argument named after one of the three unstable channels above works the same way.
+/// No registry is consulted.
 /// Other implicit inputs are unsupported. The root and relative inputs may declare
 /// `inputs.self.submodules`, and it must be a literal boolean. As in Nix, only
 /// the root's has an effect. This check
