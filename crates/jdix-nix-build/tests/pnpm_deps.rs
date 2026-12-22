@@ -231,7 +231,7 @@ fn store(pnpm: u8, packages: &[(&str, &[Entry])]) -> Files {
     for (id, entries) in packages {
         let tarball = tarball(entries);
         let digest = match *id {
-            "tool@3.0.0" => hex::encode(Sha1::digest(&tarball)),
+            "tool@3.0.0" | "tool@3.0.0+twin" => hex::encode(Sha1::digest(&tarball)),
             _ => hex::encode(Sha512::digest(&tarball)),
         };
         let last: BTreeMap<_, _> = entries
@@ -537,18 +537,123 @@ fn realizes_the_store_of_each_fetcher_version() {
     }
 }
 
+/// The lockfile of a workspace whose root project does not link to another one,
+/// but `packages/other` does.
+fn unlinked() -> String {
+    let link = "      web:
+        specifier: workspace:*
+        version: link:packages/web
+";
+    let lock = lock();
+    assert!(lock.contains(link));
+    let other = format!(
+        "  packages/other:\n    dependencies:\n{}\npackages:\n",
+        link.replace("link:packages/web", "link:../web")
+    );
+    lock.replace(link, "").replace("packages:\n", &other)
+}
+
 #[test]
 fn installs_only_the_filtered_workspaces() {
-    for (filter, packages) in [
-        ("'--filter=@app/web'", &ALL[2..]),
-        ("--filter=app", &ALL[..2]),
-        ("'--filter=.'", &ALL[..2]),
-        ("'--filter=.' '--filter=@app/web'", ALL),
-    ] {
+    type Cases<'a> = &'a [(&'a str, &'a [(&'a str, &'a [Entry])])];
+    let filters = |pnpm: &str, npmrc: &str, lock: String, cases: Cases| {
+        for (filter, packages) in cases {
+            let dirs = Dirs::new();
+            let inputs = dirs.source(&[
+                ("package.json", "{\"name\":\"app\"}"),
+                ("packages/other/package.json", "{\"name\":\"other\"}"),
+                ("packages/web/package.json", "{\"name\":\"@app/web\"}"),
+                ("pnpm-lock.yaml", &lock),
+                (".npmrc", npmrc),
+            ]);
+            let drv = deps(&expected(2, 9, packages), 2, pnpm, filter);
+            if let Err(error) = dirs.realize(&drv, &inputs, get) {
+                panic!("{filter}: {error}");
+            }
+        }
+    };
+    // The root project is always part of it.
+    filters(
+        PNPM_9,
+        "",
+        unlinked(),
+        &[
+            ("--filter=app", &ALL[..2]),
+            ("'--filter=.'", &ALL[..2]),
+            ("'--filter=@app/web'", ALL),
+            ("'--filter=.' '--filter=@app/web'", ALL),
+            // pnpm does not follow a link between two other projects.
+            ("--filter=other", &ALL[..2]),
+        ],
+    );
+    // So is a project it links to.
+    filters(
+        PNPM_9,
+        "node-linker=isolated",
+        lock(),
+        &[("--filter=app", ALL), ("'--filter=.'", ALL)],
+    );
+    // These install the whole workspace.
+    let old = PNPM_9.replace("9.15.9", "9.4.0");
+    filters(&old, "", unlinked(), &[("--filter=app", ALL)]);
+    filters(
+        PNPM_9,
+        "node-linker = hoisted",
+        unlinked(),
+        &[("--filter=app", ALL)],
+    );
+}
+
+#[test]
+fn stores_packages_with_the_same_tarball() {
+    // The IDs differ, but not the bytes.
+    let twin = |lock: String| {
+        let tool = "  tool@3.0.0:\n";
+        let (_, resolution) = lock.split_once(tool).unwrap();
+        let resolution = resolution.split("\n\n").next().unwrap();
+        let twin = format!("  tool@3.0.0+twin:\n{resolution}\n\n{tool}");
+        lock.replacen(tool, &twin, 1)
+            .replace("  tool@3.0.0: {}", "  tool@3.0.0+twin: {}\n\n  tool@3.0.0: {}")
+            .replace(
+                "    devDependencies:\n",
+                "    devDependencies:\n      twin:\n        specifier: npm:tool@3.0.0+twin\n        version: tool@3.0.0+twin\n",
+            )
+    };
+    // pnpm 9 has one index for both, pnpm 10 one for each.
+    let mut both = ALL.to_vec();
+    both.push(("tool@3.0.0+twin", TOOL));
+    for (version, pnpm, major) in [(2, PNPM_9, 9), (3, PNPM_10, 10)] {
         let dirs = Dirs::new();
-        let inputs = dirs.workspace();
-        let drv = deps(&expected(2, 9, packages), 2, PNPM_9, filter);
+        let inputs = dirs.source(&[
+            ("package.json", "{\"name\":\"app\"}"),
+            ("pnpm-lock.yaml", &twin(lock())),
+        ]);
+        let drv = deps(&expected(version, major, &both), version, pnpm, "");
         dirs.realize(&drv, &inputs, get).unwrap();
+    }
+}
+
+#[test]
+fn accepts_the_default_registry_and_date() {
+    for (version, key, value) in [
+        (3, "NIX_NPM_REGISTRY", ""),
+        (3, "NIX_NPM_REGISTRY", "https://registry.npmjs.org"),
+        (3, "SOURCE_DATE_EPOCH", "315532800"),
+        // Only the archive has a date.
+        (2, "SOURCE_DATE_EPOCH", "1"),
+    ] {
+        let (pnpm, major) = if version > 2 {
+            (PNPM_10, 10)
+        } else {
+            (PNPM_9, 9)
+        };
+        let mut drv = deps(&expected(version, major, ALL), version, pnpm, "");
+        drv["env"][key] = json!(value);
+        for drv in [drv.clone(), structured(drv)] {
+            let dirs = Dirs::new();
+            let inputs = dirs.workspace();
+            dirs.realize(&drv, &inputs, get).unwrap();
+        }
     }
 }
 
@@ -620,6 +725,17 @@ fn fails_closed_on_unsupported_derivations() {
             "/nix/store/99999999999999999999999999999999-other".into(),
             "requires src",
         ),
+        (
+            "NIX_NPM_REGISTRY",
+            "https://npm.example.invalid/".into(),
+            "with the registry https://npm.example.invalid/",
+        ),
+        (
+            "npm_config_node_linker",
+            "hoisted".into(),
+            "npm_config_node_linker is unsupported",
+        ),
+        ("SOURCE_DATE_EPOCH", "1".into(), "with SOURCE_DATE_EPOCH 1"),
     ] {
         let mut drv = drv.clone();
         drv["env"][key] = json!(value);
@@ -689,6 +805,14 @@ fn fails_closed_on_unsupported_sources() {
             ],
             "",
             "@x:registry in .npmrc",
+        ),
+        (
+            vec![
+                (".npmrc", "production=true".into()),
+                ("pnpm-lock.yaml", lock.clone()),
+            ],
+            "",
+            "production in .npmrc",
         ),
         (
             vec![

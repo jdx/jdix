@@ -35,6 +35,9 @@ use std::path::{Path, PathBuf};
 const PNPM_LOCK: &str = "pnpm-lock.yaml";
 const REGISTRY: &str = "https://registry.npmjs.org/";
 
+/// 1980-01-01, stdenv's date for everything without one of its own.
+const SOURCE_DATE_EPOCH: u64 = 315_532_800;
+
 const MAX_PACKAGES: usize = 10_000;
 /// Files of one package.
 const MAX_FILES: usize = 100_000;
@@ -177,6 +180,8 @@ pub(super) struct PnpmDeps {
     /// The names of the projects to install, or `.` for the root one. All
     /// projects if empty.
     filters: BTreeSet<String>,
+    /// Whether this pnpm installs the whole workspace despite the filters.
+    whole: bool,
 }
 
 /// Recognize nixpkgs' `fetchPnpmDeps`, with or without structured attributes: a
@@ -261,6 +266,22 @@ fn parse(
             return Err(format!("fetchPnpmDeps {key} is unsupported"));
         }
     }
+    let registry = attrs.get("NIX_NPM_REGISTRY")?;
+    if !registry.is_empty() && !is_registry(&registry) {
+        return Err(format!("fetchPnpmDeps with the registry {registry}"));
+    }
+    // Any setting of pnpm can also be a variable.
+    if let Some(key) = attrs.exported_keys().find(|key| {
+        let key = key.to_ascii_lowercase();
+        key.starts_with("npm_config_") || key.starts_with("pnpm_config_")
+    }) {
+        return Err(format!("fetchPnpmDeps {key} is unsupported"));
+    }
+    // The archive has this time in its headers.
+    let epoch = attrs.get("SOURCE_DATE_EPOCH")?;
+    if fetcher_version > 2 && !epoch.is_empty() && epoch != SOURCE_DATE_EPOCH.to_string() {
+        return Err(format!("fetchPnpmDeps with SOURCE_DATE_EPOCH {epoch}"));
+    }
     let major = version.split('.').next().unwrap_or_default();
     let render = |line: &&str| {
         line.replace("@v@", &fetcher_version.to_string())
@@ -289,7 +310,7 @@ fn parse(
         return Err("unsupported fetchPnpmDeps fixupPhase".into());
     }
     // Since pnpm 10.27 the store links to the projects that use it.
-    if pnpm == Pnpm::V10 && !fixup.contains("/projects") && !before_projects(version) {
+    if pnpm == Pnpm::V10 && !fixup.contains("/projects") && !before(version, 10, 27) {
         return Err(format!(
             "fetchPnpmDeps with pnpm {version} keeps links to its projects"
         ));
@@ -304,9 +325,15 @@ fn parse(
             fetcher_version,
             pnpm,
             filters,
+            whole: before(version, 9, 5),
         }),
         fallback: false,
     })
+}
+
+/// Whether `url` is the registry that a lockfile's packages are taken from.
+fn is_registry(url: &str) -> bool {
+    url.trim_end_matches('/') == REGISTRY.trim_end_matches('/')
 }
 
 /// The commands of a script, one for each line.
@@ -317,10 +344,10 @@ fn lines(script: &str) -> impl Iterator<Item = &str> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
 }
 
-/// Whether pnpm 10 is older than 10.27, which began to register projects.
-fn before_projects(version: &str) -> bool {
-    let minor = version.split('.').nth(1).and_then(|n| n.parse().ok());
-    minor.is_some_and(|minor: u32| minor < 27)
+/// Whether a version is older than `major.minor` in that major version.
+fn before(version: &str, major: u32, minor: u32) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
+    parts.next().flatten() == Some(major) && parts.next().flatten().is_some_and(|part| part < minor)
 }
 
 /// The project names in a line of `--filter=<name>` words, or nothing if it is
@@ -397,17 +424,32 @@ fn packages<E: From<LockError>>(
     let importers = section(lock, "importers")?;
     let snapshots = section(lock, "snapshots")?;
     let packages = section(lock, "packages")?;
-    let mut queue = Vec::new();
-    for (path, importer) in importers.into_iter().flatten() {
-        if !selected(path)? {
-            continue;
+    // pnpm always takes the root project along, and the projects it links to.
+    let mut projects = Vec::new();
+    let mut taken = BTreeSet::new();
+    for path in importers.into_iter().flat_map(BTreeMap::keys) {
+        if selected(path)? || path == "." {
+            projects.push(path.as_str());
+            taken.insert(path.as_str());
         }
+    }
+    let mut queue = Vec::new();
+    while let Some(path) = projects.pop() {
+        let importer = &importers.expect("a project of the lockfile")[path];
         for kind in ["dependencies", "devDependencies", "optionalDependencies"] {
             for (name, dependency) in section(importer, kind)?.into_iter().flatten() {
                 let version = dependency
                     .get("version")
                     .and_then(Yaml::text)
                     .ok_or_else(|| BadLock(format!("{path}: {name} has no version")))?;
+                // The link is relative to its project, but pnpm looks it up as
+                // it is, so links between two nested projects are not followed.
+                if let Some(link) = version.strip_prefix("link:")
+                    && let Some((linked, _)) = importers.and_then(|i| i.get_key_value(link))
+                    && taken.insert(linked)
+                {
+                    projects.push(linked);
+                }
                 queue.extend(snapshot_key(name, version));
             }
         }
@@ -574,17 +616,18 @@ pub(super) fn realize(
     let bad_lock = |reason: String| failed(format!("invalid {PNPM_LOCK}: {reason}"));
     let lock = String::from_utf8(lock).map_err(|_| bad_lock("not UTF-8".into()))?;
     let lock = Yaml::parse(&lock).map_err(bad_lock)?;
-    check_settings(&src).map_err(|error| match error {
-        Failure::Lock(BadLock(reason) | UnsupportedLock(reason)) => unsupported(reason),
-        Failure::Build(error) => error,
-    })?;
+    let whole = deps.whole
+        | check_settings(&src).map_err(|error| match error {
+            Failure::Lock(BadLock(reason) | UnsupportedLock(reason)) => unsupported(reason),
+            Failure::Build(error) => error,
+        })?;
 
     let mut unmatched = deps.filters.clone();
     let packages = packages(&lock, |importer| {
         if deps.filters.is_empty() {
             return Ok(true);
         }
-        let mut selected = false;
+        let mut selected = whole;
         if importer == "." && deps.filters.contains(".") {
             unmatched.remove(".");
             selected = true;
@@ -677,10 +720,28 @@ pub(super) fn realize(
     Ok(())
 }
 
-/// Refuse project settings that add packages to the store, or that take them
-/// from a registry which the lockfile does not name.
-fn check_settings(src: &Path) -> Result<(), Failure> {
-    let refuse = |file: &str, key: &str| {
+/// Refuse project settings that change which packages are in the store, or that
+/// take them from a registry which the lockfile does not name. Returns whether
+/// pnpm installs the whole workspace whatever its filters are.
+fn check_settings(src: &Path) -> Result<bool, Failure> {
+    let mut whole = false;
+    let mut check = |file: &str, key: &str, value: &str| {
+        // The files spell a setting `node-linker` and `nodeLinker`.
+        let name = key.replace('-', "").to_ascii_lowercase();
+        let value = value.trim_matches(['"', '\'', ' ']);
+        let supported = match name.as_str() {
+            "configdependencies" | "registries" | "include" | "omit" | "only" => false,
+            "dev" | "prod" | "production" => value == "false",
+            "optional" => value == "true",
+            "nodelinker" => {
+                whole |= value == "hoisted";
+                matches!(value, "hoisted" | "isolated")
+            }
+            _ => !name.ends_with("registry") || is_registry(value),
+        };
+        if supported {
+            return Ok(());
+        }
         Err(Failure::Lock(UnsupportedLock(format!(
             "{key} in {file} is unsupported"
         ))))
@@ -688,23 +749,25 @@ fn check_settings(src: &Path) -> Result<(), Failure> {
     for line in read_text(&src.join("pnpm-workspace.yaml"))?
         .unwrap_or_default()
         .lines()
+        .filter(|line| !line.starts_with([' ', '#', '-']))
     {
-        let key = line.split(':').next().unwrap_or_default();
-        let key = key.trim_matches(['"', '\'', ' ']);
-        if !line.starts_with(' ') && matches!(key, "configDependencies" | "registries" | "registry")
-        {
-            return refuse("pnpm-workspace.yaml", key);
+        if let Some((key, value)) = line.split_once(':') {
+            let value = value.split(" #").next().unwrap_or_default();
+            check(
+                "pnpm-workspace.yaml",
+                key.trim_matches(['"', '\'', ' ']),
+                value,
+            )?;
         }
     }
     for line in read_text(&src.join(".npmrc"))?.unwrap_or_default().lines() {
         if let Some((key, value)) = line.split_once('=')
-            && key.trim().ends_with("registry")
-            && value.trim().trim_end_matches('/') != REGISTRY.trim_end_matches('/')
+            && !line.trim_start().starts_with(['#', ';'])
         {
-            return refuse(".npmrc", key.trim());
+            check(".npmrc", key.trim(), value)?;
         }
     }
-    Ok(())
+    Ok(whole)
 }
 
 /// The name in the `package.json` of the project at `importer`, a path that the
@@ -860,7 +923,12 @@ impl<'a> Store<'a> {
         };
         let mut json = serde_json::to_vec_pretty(&index)?;
         json.push(b'\n');
-        write_file(&self.index_path(package)?, &json)?;
+        // With pnpm 9 packages with the same tarball share their index, which
+        // depends on nothing else.
+        let path = self.index_path(package)?;
+        if !path.try_exists()? {
+            write_file(&path, &json)?;
+        }
         Ok(size)
     }
 
@@ -1163,8 +1231,6 @@ struct Archive<W> {
 }
 
 impl<W: Write> Archive<W> {
-    /// 1980-01-01, the date stdenv gives a source without files of its own.
-    const MTIME: u64 = 315_532_800;
     /// GNU tar writes records of 20 blocks.
     const RECORD: u64 = 20 * 512;
 
@@ -1261,7 +1327,7 @@ impl<W: Write> Archive<W> {
         field(108, "0000000");
         field(116, "0000000");
         field(124, &format!("{size:011o}"));
-        field(136, &format!("{:011o}", Self::MTIME));
+        field(136, &format!("{:011o}", SOURCE_DATE_EPOCH));
         field(148, "        ");
         field(257, "ustar\x0000");
         header[156] = kind;

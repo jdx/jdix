@@ -185,6 +185,17 @@ impl Attributes<'_> {
         }
     }
 
+    /// The names of the variables a derivation exports.
+    pub(super) fn exported_keys(&self) -> impl Iterator<Item = &str> {
+        let nested = self.structured.map(|attrs| attrs.get("env"));
+        let nested = nested.flatten().and_then(Value::as_object);
+        let plain = self.structured.is_none().then_some(self.env);
+        let plain = plain.into_iter().flat_map(BTreeMap::keys);
+        plain
+            .chain(nested.into_iter().flat_map(Map::keys))
+            .map(String::as_str)
+    }
+
     /// A shell variable of the builder, exported or not.
     pub(super) fn get(&self, key: &str) -> Result<String, String> {
         match self.structured.and_then(|attrs| attrs.get(key)) {
