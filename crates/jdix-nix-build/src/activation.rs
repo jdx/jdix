@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAGIC: &[u8; 16] = b"mise-pkg-activ\x00\x01";
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 // A file changed less than this long before it was fingerprinted could
 // change again without a visible stat change, so it is always rehashed.
 const RACY: Duration = Duration::from_secs(2);
@@ -105,6 +105,9 @@ pub struct ActivationSource<'a> {
     pub gitlinks: &'a BTreeSet<PathBuf>,
     /// The Git metadata the caller would attach now.
     pub git: Option<&'a LocalGitRevision>,
+    /// Whether the caller would call [LocalFlake::with_archive_source]. The
+    /// same files evaluate differently as an archive and as a Git tree.
+    pub archive: bool,
 }
 
 /// A saved evaluation whose inputs are unchanged. A lookup reads only the
@@ -183,7 +186,8 @@ pub enum Miss {
     Unreadable,
     /// The entry was saved by a different build of the evaluator.
     Evaluator,
-    /// The Git metadata differs in a way the evaluation could see.
+    /// The Git metadata differs in a way the evaluation could see, or only
+    /// one of the two sources is an archive.
     Git,
     /// A source path the evaluation read changed. Holds the archive path.
     Changed(String),
@@ -200,8 +204,7 @@ pub enum Skipped {
     /// Evaluated code fetched a source, whose metadata comes from the
     /// fetcher rather than the snapshot.
     Fetches,
-    /// The snapshot includes expanded Git submodules, or it is an archive for
-    /// which Nix ignores the flake's request for them.
+    /// The snapshot includes expanded Git submodules.
     Submodules,
     /// The key or the evaluation does not describe this snapshot.
     Key,
@@ -276,7 +279,9 @@ impl ActivationCache {
             Some(identity) if identity == stored.evaluator => {}
             _ => return Lookup::Miss(Miss::Evaluator),
         }
-        if !git_matches(&stored.git, source.git, stored.metadata) {
+        if stored.archive != source.archive
+            || !git_matches(&stored.git, source.git, stored.metadata)
+        {
             return Lookup::Miss(Miss::Git);
         }
         let mut host = match Host::new(key.root, source.include, source.gitlinks) {
@@ -329,11 +334,7 @@ impl ActivationCache {
         if traced.fetched() {
             return Ok(Err(Skipped::Fetches));
         }
-        // A lookup cannot tell an archive from a Git tree. They differ only
-        // when the flake asks for its submodules, or has Git metadata.
-        let archive = flake.is_archive()
-            && (flake.git().is_some() || !matches!(flake.declares_submodules(), Ok(false)));
-        if archive || flake.git().is_some_and(LocalGitRevision::has_submodules) {
+        if flake.git().is_some_and(LocalGitRevision::has_submodules) {
             return Ok(Err(Skipped::Submodules));
         }
         // Compare resolved paths: a root reached through a link or given
@@ -352,6 +353,7 @@ impl ActivationCache {
             flake_dir: flake.flake_dir().to_owned(),
             profile: flake.profile(),
             git: flake.git().cloned(),
+            archive: flake.is_archive(),
             system: key.system.to_owned(),
             installable: format!("{:?}", key.installable),
         };
@@ -370,6 +372,7 @@ impl ActivationCache {
             evaluator,
             lock: hex(&Sha256::digest(flake.lock())),
             git: flake.git().map(StoredGit::from),
+            archive: flake.is_archive(),
             identity: reads.identity,
             metadata: reads.metadata,
             facts,
@@ -1390,6 +1393,7 @@ struct Header {
     // Recorded for diagnostics. The lock file is also a traced node.
     lock: String,
     git: Option<StoredGit>,
+    archive: bool,
     // Recorded for diagnostics. The facts already cover every node.
     identity: bool,
     metadata: bool,

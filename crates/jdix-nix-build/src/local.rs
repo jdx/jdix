@@ -132,11 +132,6 @@ impl LocalFlake {
         if self.archive {
             return Ok(false);
         }
-        self.declares_submodules()
-    }
-
-    /// The literal flag, also for an archive, which ignores it.
-    pub(crate) fn declares_submodules(&self) -> Result<bool, BuildError> {
         jdix_nix_eval::verified::requests_submodules(&self.source()?, &self.flake_dir, self.profile)
             .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
     }
@@ -500,6 +495,7 @@ impl LocalFlake {
                 flake_dir: self.flake_dir.clone(),
                 profile: self.profile,
                 git: self.git.clone(),
+                archive: self.archive,
                 system: system.to_owned(),
                 installable: format!("{installable:?}"),
             },
@@ -535,6 +531,7 @@ pub(crate) struct TracedContext {
     pub(crate) flake_dir: String,
     pub(crate) profile: ClosureProfile,
     pub(crate) git: Option<LocalGitRevision>,
+    pub(crate) archive: bool,
     pub(crate) system: String,
     pub(crate) installable: String,
 }

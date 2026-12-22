@@ -336,6 +336,7 @@ fn activate(args: &[String]) -> Value {
             include: &mut includes,
             gitlinks: &gitlinks,
             git: Some(&revision),
+            archive: false,
         },
     );
     let check_us = start.elapsed().as_micros();
