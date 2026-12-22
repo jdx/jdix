@@ -168,10 +168,19 @@ fn an_unsupported_host_is_named_as_the_reason() {
             .to_string()
     };
     let reason = |call: &str, url: &str, rev: &str| reason_with(call, url, rev, "");
-    for call in ["fetchGit", "fetchTree"] {
+    for (call, other) in [
+        (
+            "fetchGit",
+            "builtins.fetchGit expects an HTTPS URL and a full revision",
+        ),
+        (
+            "fetchTree",
+            "builtins.fetchTree expects a pinned GitHub or shallow Git request",
+        ),
+    ] {
         let url = "https://example.com/example/grammars";
         let err = reason_with(call, url, REV, r#"narHash = "wrong";"#);
-        assert!(!err.contains("host"), "{err}");
+        assert!(err.contains(other), "{err}");
         for url in [
             "https://example.com/example/grammars",
             "https://example.com/grammars.git",
@@ -199,8 +208,7 @@ fn an_unsupported_host_is_named_as_the_reason() {
             ("http://example.com/example/grammars", REV),
         ] {
             let err = reason(call, url, rev);
-            assert!(err.contains("expects a"), "{url}: {err}");
-            assert!(!err.contains("host"), "{url}: {err}");
+            assert!(err.contains(other), "{url}: {err}");
         }
     }
     assert!(fetcher.calls().is_empty());
