@@ -311,6 +311,9 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// URLs.
 pub(super) const MAX_VERSION: usize = 255;
 
+/// How long a package name may be, since URLs can repeat it with `%package%`.
+const MAX_NAME: usize = 255;
+
 pub(super) fn packages(
     text: &[u8],
     no_dev: bool,
@@ -333,6 +336,11 @@ pub(super) fn packages(
             };
             if name.split('/').count() != 2 || !name.split('/').all(part) {
                 return Err(BadLock(format!("package name {name:?}")));
+            }
+            if name.len() > MAX_NAME {
+                return Err(UnsupportedLock(format!(
+                    "has a package name with more than {MAX_NAME} bytes"
+                )));
             }
             if version.len() > MAX_VERSION {
                 return Err(UnsupportedLock(format!(

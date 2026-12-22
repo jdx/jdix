@@ -707,12 +707,17 @@ fn bounds_the_directories_of_packages() {
         json!({ "packages": packages, "packages-dev": [], "plugin-api-version": "2.6.0" })
             .to_string()
     };
-    for (count, depth, reason) in [
-        (4_000, 100, "too many files and directories"),
-        (1, 127, "a version of acme/p0 with more than 255 bytes"),
+    let long_name = packages(1, 1).replace("acme/p0", &format!("acme/{}", "p".repeat(251)));
+    for (lock, reason) in [
+        (packages(4_000, 100), "too many files and directories"),
+        (
+            packages(1, 127),
+            "a version of acme/p0 with more than 255 bytes",
+        ),
+        (long_name, "a package name with more than 255 bytes"),
     ] {
         let dirs = Dirs::new();
-        let inputs = dirs.inputs(&packages(count, depth), None);
+        let inputs = dirs.inputs(&lock, None);
         let error = dirs
             .realize(&deps(repository(false)), &inputs, no_download)
             .unwrap_err();

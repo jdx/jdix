@@ -171,9 +171,14 @@ impl Bound {
             Some((numbers, stability)) => (numbers, Some(stability)),
             None => (version.as_str(), None),
         };
+        // Composer's message has the numbers as the constraint spells them, so
+        // refuse a leading zero rather than leave it out.
         let numbers: Vec<_> = numbers
             .split('.')
-            .map(|part| part.parse::<u32>().ok().filter(|part| *part < 10_000))
+            .map(|part| {
+                let number = part.parse::<u32>().ok().filter(|part| *part < 10_000);
+                number.filter(|_| part == "0" || !part.starts_with('0'))
+            })
             .collect::<Option<_>>()?;
         let stability = match stability {
             None => STABLE,
@@ -206,7 +211,7 @@ impl Bound {
     /// The bound before all prereleases of a release, or at a prerelease.
     fn before(version: &str) -> Option<Self> {
         let mut bound = Self::at(version)?;
-        if bound.stability == STABLE && !version.contains("stable") {
+        if bound.stability == STABLE && !version.to_ascii_lowercase().contains("stable") {
             bound.stability = DEV;
         }
         Some(bound)
@@ -339,7 +344,9 @@ mod tests {
         for constraint in ["*", "<9", "0.*", "^7.0 || *", "!=7.0"] {
             assert_eq!(lower_bound(constraint), Some(Bound::zero()), "{constraint}");
         }
-        for constraint in ["", "dev-main", "^8.0@dev", "~>7.0", "8 as 7", ">="] {
+        for constraint in [
+            "", "dev-main", "^8.0@dev", "~>7.0", "8 as 7", ">=", ">=7.04", "08.1", "8.00",
+        ] {
             assert_eq!(lower_bound(constraint), None, "{constraint}");
         }
         // A bound is before the prereleases of its version.
@@ -349,5 +356,9 @@ mod tests {
         assert!(compare("8.0.0RC2", "8.0").is_lt());
         assert!(compare("8.0", "8.0.0-p1").is_lt());
         assert!(compare("8.0", ">8.0").is_lt());
+        // Unless it names the release, in any case.
+        for stable in [">=8.1-stable", ">=8.1-STABLE"] {
+            assert!(compare(stable, "8.1").is_eq(), "{stable}");
+        }
     }
 }
