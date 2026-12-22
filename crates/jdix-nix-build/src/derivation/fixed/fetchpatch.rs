@@ -557,9 +557,11 @@ impl FetchPatch {
 
             out.extend_from_slice(b"--- ");
             out.extend_from_slice(&old_path);
+            out.extend_from_slice(sec.old_time);
             out.push(b'\n');
             out.extend_from_slice(b"+++ ");
             out.extend_from_slice(&new_path);
+            out.extend_from_slice(sec.new_time);
             out.push(b'\n');
             for hunk in &sec.hunks {
                 out.extend_from_slice(&hunk.header);
@@ -643,7 +645,11 @@ fn parse_filter_flags<'a>(input: &'a str, flag: &str) -> Option<(Vec<String>, &'
 
 struct Section<'a> {
     old_path: &'a [u8],
+    /// What follows the path in its line: `--clean` keeps timestamps, and a
+    /// carriage return.
+    old_time: &'a [u8],
     new_path: &'a [u8],
+    new_time: &'a [u8],
     hunks: Vec<Hunk<'a>>,
 }
 
@@ -666,17 +672,19 @@ fn lsdiff_name<'a>(old_path: &'a [u8], new_path: &'a [u8]) -> &'a [u8] {
     }
 }
 
-fn parse_header_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+/// The path in a `---` or `+++` line, and all that follows it, such as a tab and
+/// a timestamp.
+fn parse_header_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
     let rest = line.strip_prefix(prefix)?;
     let split = rest
         .iter()
         .position(|&b| b == b'\t' || b == b'\r' || b == b'\n')
         .unwrap_or(rest.len());
-    let path = &rest[..split];
+    let (path, time) = rest.split_at(split);
     if path.is_empty() {
         return None;
     }
-    Some(path)
+    Some((path, time.strip_suffix(b"\n").unwrap_or(time)))
 }
 
 fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, String> {
@@ -687,8 +695,8 @@ fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, St
             && lines[i].starts_with(b"--- ")
             && lines[i + 1].starts_with(b"+++ ")
             && lines[i + 2].starts_with(b"@@ ")
-            && let Some(old_path) = parse_header_line(lines[i], b"--- ")
-            && let Some(new_path) = parse_header_line(lines[i + 1], b"+++ ")
+            && let Some((old_path, old_time)) = parse_header_line(lines[i], b"--- ")
+            && let Some((new_path, new_time)) = parse_header_line(lines[i + 1], b"+++ ")
         {
             i += 2;
             let mut hunks = Vec::new();
@@ -744,7 +752,9 @@ fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, St
             }
             sections.push(Section {
                 old_path,
+                old_time,
                 new_path,
+                new_time,
                 hunks,
             });
         } else {
@@ -1468,32 +1478,23 @@ index 3333333..4444444 100644
     }
 
     #[test]
-    fn strips_header_timestamps_like_filterdiff_clean() {
-        let raw = b"\
---- a/foo.txt\t2024-01-02 03:04:05.000000000 +0000
-+++ b/foo.txt\t2024-01-02 03:04:06.000000000 +0000
-@@ -1 +1 @@
--old
-+new
-";
+    fn keeps_what_follows_a_path_like_filterdiff_clean() {
         let patch = FetchPatch {
             relative: None,
-            strip_len: 0,
-            extra_prefix: None,
+            strip_len: 1,
+            extra_prefix: Some("src/".into()),
             excludes: Vec::new(),
             includes: Vec::new(),
         };
-        let normalized = patch.normalize(raw).unwrap();
-        assert_eq!(
-            String::from_utf8(normalized).unwrap(),
-            "\
---- a/foo.txt
-+++ b/foo.txt
-@@ -1 +1 @@
--old
-+new
-"
-        );
+        let time = "\t2024-01-02 03:04:05.000000000 +0000";
+        for (old, new) in [(time, time), (time, ""), ("\t\t", ""), ("\r", "\r")] {
+            let text = |a: &str, b: &str| {
+                format!("--- {a}foo.txt{old}\n+++ {b}foo.txt{new}\n@@ -1 +1 @@\n-old\n+new\n")
+            };
+            let normalized = patch.normalize(text("a/", "b/").as_bytes()).unwrap();
+            let expected = text("a/src/", "b/src/");
+            assert_eq!(String::from_utf8(normalized).unwrap(), expected);
+        }
     }
 
     #[test]
