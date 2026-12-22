@@ -5,7 +5,7 @@ use super::source::{revision, sha256_sri};
 use super::{Error, Forge, Source, wire};
 
 /// Return the exact relative archive key of an official NixOS stable,
-/// NixOS unstable or nixpkgs unstable release URL. Moving channel URLs,
+/// NixOS unstable, nixpkgs unstable or Darwin release URL. Moving channel URLs,
 /// queries, fragments, encoded paths and other origins are rejected.
 ///
 /// This checks syntax only. Use a fixed HTTPS origin with no redirects,
@@ -16,7 +16,7 @@ pub fn nixos_release_path(url: &str) -> Option<&str> {
 
 struct Release<'a> {
     path: &'a str,
-    channel: &'a str,
+    channel: String,
     short_rev: &'a str,
 }
 
@@ -28,23 +28,33 @@ fn release(url: &str) -> Option<Release<'_>> {
     let (name, file) = path.rsplit_once('/')?;
     let (stem, short_rev) = name.rsplit_once('.')?;
     // Unstable channels use YY.MMpreBUILD. Stable NixOS releases repeat
-    // the series in the directory and in the channel name before .BUILD
-    // or betaBUILD.
+    // the series in the directory and in the archive name before .BUILD
+    // or betaBUILD. Only the directory says that a channel is a small one.
     let (channel, (series, build)) = if let Some(v) = stem.strip_prefix("nixos/unstable/nixos-") {
-        ("nixos-unstable", v.split_once("pre")?)
+        ("nixos-unstable".to_owned(), v.split_once("pre")?)
     } else if let Some(v) = stem.strip_prefix("nixos/unstable-small/nixos-") {
-        ("nixos-unstable-small", v.split_once("pre")?)
+        ("nixos-unstable-small".to_owned(), v.split_once("pre")?)
     } else if let Some(v) = stem.strip_prefix("nixpkgs/nixpkgs-") {
-        ("nixpkgs-unstable", v.split_once("pre")?)
-    } else {
-        let (dir, release) = stem.strip_prefix("nixos/")?.split_once('/')?;
-        let (channel, build) = release
-            .rsplit_once("beta")
-            .or_else(|| release.rsplit_once('.'))?;
-        if channel.strip_prefix("nixos-")? != dir {
+        ("nixpkgs-unstable".to_owned(), v.split_once("pre")?)
+    } else if let Some(v) = stem.strip_prefix("nixpkgs/") {
+        // The Darwin channel of a stable series, which uses preBUILD too.
+        let (dir, release) = v.split_once('/')?;
+        let release = release.strip_prefix("nixpkgs-darwin-")?;
+        let (series, build) = release.split_once("pre")?;
+        if dir.strip_suffix("-darwin")? != series {
             return None;
         }
-        (channel, (dir, build))
+        (format!("nixpkgs-{dir}"), (series, build))
+    } else {
+        let (dir, release) = stem.strip_prefix("nixos/")?.split_once('/')?;
+        let series = dir.strip_suffix("-small").unwrap_or(dir);
+        let (name, build) = release
+            .rsplit_once("beta")
+            .or_else(|| release.rsplit_once('.'))?;
+        if name.strip_prefix("nixos-")? != series {
+            return None;
+        }
+        (format!("nixos-{dir}"), (series, build))
     };
     let (year, month) = series.split_once('.')?;
     (matches!(file, "nixexprs.tar.xz" | "nixexprs.tar.zst")
@@ -105,7 +115,8 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         .ok_or_else(unsupported)?;
     Ok(Source {
         forge: Forge::NixosReleases,
-        owner: release.channel.into(),
+        host: None,
+        owner: release.channel,
         repo: release.path.into(),
         rev: rev.into(),
         nar_hash: nar_hash.into(),

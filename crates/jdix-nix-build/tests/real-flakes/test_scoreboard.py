@@ -158,6 +158,78 @@ class LogTailTest(unittest.TestCase):
             self.assertEqual(tail, "keep1\nkeep2")
 
 
+class ErrorTailTest(unittest.TestCase):
+    def test_quoted_source_is_dropped_and_positions_stay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            log.write_text(
+                "error:\n"
+                "       … while calling the 'example' builtin\n"
+                "         at /nix/store/x/a.nix:9:3:\n"
+                "            8| let\n"
+                "            9|   secret = 1;\n"
+                "             |   ^\n"
+                "           10|\n"
+                "\n"
+                "       error: undefined variable 'b' | c\n")
+            text = scoreboard.h.error_tail(log, 2000)
+            self.assertEqual(text, "error:\n"
+                             "       … while calling the 'example' builtin\n"
+                             "         at /nix/store/x/a.nix:9:3:\n"
+                             "\n"
+                             "       error: undefined variable 'b' | c\n")
+            self.assertEqual(scoreboard.h.error_tail(log, 4), "| c\n")
+            self.assertEqual(scoreboard.log_tail(log), text.rstrip("\n"))
+            log.write_text("123|build step failed\n  4| retry\n"
+                           "  at «string»:1:2:\n   1| secret")
+            self.assertEqual(scoreboard.h.error_tail(log, 2000),
+                             "123|build step failed\n  4| retry\n  at «string»:1:2:\n")
+            self.assertEqual(scoreboard.h.error_tail(log.with_name("none"), 4), "")
+            # A command's own position line names no column.
+            log.write_text("  at job.log:9:\n123|build step failed\n  4| retry\n")
+            self.assertEqual(scoreboard.h.error_tail(log, 2000), log.read_text())
+
+    def test_quoted_source_is_dropped_across_the_read_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            quoted = ("  at /nix/store/x/a.nix:2:3:\n   1| secret\n   2| secret\n"
+                      "    |   ^\n   3| secret\n   4| secret\nend\n")
+            log.write_text("start\n" * 40 + quoted)
+            for window in range(8, len(quoted) + 8):
+                with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", window):
+                    self.assertNotIn("secret", scoreboard.log_tail(log, max_bytes=4))
+                    self.assertNotIn("secret", scoreboard.log_tail(log, max_bytes=window // 2))
+            log.write_text("start\n" * 40 + "1|step\n2|step\n")
+            with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 8):
+                self.assertEqual(scoreboard.log_tail(log, max_bytes=6), "2|step")
+
+    def test_quoted_source_is_dropped_when_only_part_of_its_line_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            log.write_text("  at /nix/store/x/a.nix:1:1:\n   1| " + "secret" * 20 + "\n")
+            with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 8):
+                self.assertEqual(scoreboard.log_tail(log, max_bytes=4), "1:1:")
+                with mock.patch.object(scoreboard, "LOG_TAIL_MAX_READ_BYTES", 32):
+                    self.assertEqual(scoreboard.log_tail(log, max_bytes=4), "")
+
+    def test_numbered_lines_past_the_read_limit_are_dropped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            log.write_text("  at /nix/store/x/a.nix:1:1:\n" + "   1| secret\n" * 40 + "end\n")
+            with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 16), \
+                    mock.patch.object(scoreboard, "LOG_TAIL_MAX_READ_BYTES", 64):
+                self.assertEqual(scoreboard.log_tail(log, max_bytes=8), "end")
+
+    def test_a_long_line_before_lines_that_only_hold_escapes_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            for blank in ("\x1b[0m\n", "\x01\n", " \n"):
+                with self.subTest(blank=blank):
+                    log.write_text("first\nerror: " + "x" * 40 + "\n" + blank)
+                    with mock.patch.object(scoreboard, "LOG_TAIL_READ_BYTES", 16):
+                        self.assertEqual(scoreboard.log_tail(log, max_bytes=8), "x" * 8)
+
+
 class ScoreboardFixesTest(unittest.TestCase):
     def test_enumerate_project_inits_ifd_cache_and_keeps_seed_error(self):
         with tempfile.TemporaryDirectory() as tmp:

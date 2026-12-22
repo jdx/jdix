@@ -79,11 +79,11 @@ pub enum ClosureProfile {
     /// The default limits documented on [crate::verified::flake_closure].
     #[default]
     Standard,
-    /// For large nixpkgs workloads, allow 6,144 files, 7,168 lookup paths,
-    /// 1 MiB per TOML document,
-    /// 40 MiB of ordinary source, 3,670,016 tokens, depth 8,192, 8 MiB per
-    /// ordinary JSON document and 3,072 times the basic work budget (capped
-    /// at `usize::MAX`). The scoped worker has a 64 MiB stack in release
+    /// For large nixpkgs workloads, allow 8,192 files, 9,216 lookup paths,
+    /// 2 MiB and 524,288 tokens per TOML document, 64 MiB of ordinary
+    /// source, 6,291,456 tokens, depth 8,192, 8 MiB per ordinary JSON
+    /// document and 3,072 times the basic work budget (capped at
+    /// `usize::MAX`). The scoped worker has a 64 MiB stack in release
     /// builds (256 MiB with debug assertions). Large
     /// evaluations can use over 2 GiB of memory. Bound concurrent evaluations
     /// independently. A directory import caches the directory and its
@@ -110,18 +110,29 @@ impl ClosureProfile {
                 json_bytes: MAX_MANIFEST,
                 // Proxmox opens 3,835 distinct files and 463 directories.
                 // Ghostty's wayland-cinnamon app at 6f8ac8af opens over
-                // 4,096 files and looks up 5,437 paths. The byte limit below
-                // still bounds what the files hold.
-                files: 6144,
-                paths: 7168,
+                // 4,096 files and looks up 5,437 paths. The nixos-homepage
+                // shell at ebcc9d3b evaluates 7,444 files of three nixpkgs
+                // revisions, as official Nix does, and looks up over 8,200
+                // paths. The byte limit below still bounds what the files hold.
+                files: 8192,
+                paths: 9216,
                 // rust-overlay at d7247da5 forces all 960 release manifests
                 // (26.6 MB) for its package set: 32,621,991 source bytes and
                 // 2,942,802 tokens with nixpkgs. Official Nix reads them too.
-                bytes: 40 << 20,
-                tokens: 7 << 19,
+                // The nixos-homepage shell needs 56,747,928 bytes and
+                // 5,486,552 tokens. nixpkgs averages about 80 bytes of syntax
+                // tree per token, so this budget holds about 480 MiB of its
+                // syntax. The densest syntax measured, a list of `({a}:a)`,
+                // fills the budget with 1.2 GiB in 1.5 seconds.
+                bytes: 64 << 20,
+                tokens: 3 << 21,
                 // A Rust channel manifest that atuin's toolchain reads has
-                // 898,637 bytes and 180,158 tokens.
-                toml_bytes: 1 << 20,
+                // 898,637 bytes and 180,158 tokens. nixpkgs' catalog of Typst
+                // packages at 9215894a has 1,725,971 bytes and 267,830 tokens,
+                // and its tree takes 9 MiB. The densest document measured,
+                // a list of inline tables, takes 95 MiB and 0.1 seconds. The
+                // work budget charges every parse, so it bounds the total.
+                toml_bytes: 2 << 20,
                 // The flox crate2nix shell needs 20.7 billion units and
                 // 2.3 GiB of peak RSS. dune's packages need 18.3 billion.
                 work: eval::WORK_BUDGET.saturating_mul(3072),
@@ -223,7 +234,7 @@ mod tests {
             (ArchiveProfile::Standard.limits(), 131_072),
             (ArchiveProfile::Nixpkgs.limits(), 589_824),
             (ClosureProfile::Standard.limits(), 1_048_576),
-            (ClosureProfile::Nixpkgs.limits(), 3_670_016),
+            (ClosureProfile::Nixpkgs.limits(), 6_291_456),
         ] {
             let state = parse::ParseState::archive(limits.tokens, limits.module_bytes);
             for _ in 0..tokens / CHUNK {
@@ -237,12 +248,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_nixpkgs_closure_profile_reads_megabyte_toml_documents() {
+    fn only_the_nixpkgs_closure_profile_reads_two_megabyte_toml_documents() {
         for (limits, bytes) in [
             (ArchiveProfile::Standard.limits(), eval::DEFAULT_TOML_BYTES),
             (ArchiveProfile::Nixpkgs.limits(), 512 * 1024),
             (ClosureProfile::Standard.limits(), 512 * 1024),
-            (ClosureProfile::Nixpkgs.limits(), 1 << 20),
+            (ClosureProfile::Nixpkgs.limits(), 2 << 20),
         ] {
             assert_eq!(limits.toml_bytes, bytes);
         }

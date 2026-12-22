@@ -408,6 +408,7 @@ impl<'a> Eval<'a> {
         {
             return Err(REQUEST);
         }
+        let url = git::repository_url(url);
         self.charge((128 + url.len() + rev.len()).saturating_mul(self.git_trees.len()))?;
         // SourceOptions rejects duplicate URL/revision pairs before evaluation.
         let Some(tree) = self.git_trees.iter().find(|p| p.url == url && p.rev == rev) else {
@@ -418,6 +419,7 @@ impl<'a> Eval<'a> {
                     url,
                     rev: rev.clone(),
                     nar_hash: hash,
+                    submodules: false,
                 };
                 let (tree, modified) = self.locked_fetch(request, "source")?;
                 let source = self.archive_source(tree)?;
@@ -629,6 +631,8 @@ impl<'a> Eval<'a> {
 
     // The locked NAR hash of a matching pin, with its tree when the pin's
     // metadata lets the lock serve it. None when the lock has no such pin.
+    // GitHub ignores ASCII case in names, and a lock may spell one repository
+    // in several ways.
     fn github_tree(
         &mut self,
         owner: &str,
@@ -639,10 +643,11 @@ impl<'a> Eval<'a> {
         // when the first candidate matches. Never select by label order.
         let cost = 128 + owner.len() + repo.len() + rev.len();
         self.charge(cost.saturating_mul(self.github_trees.len()))?;
-        let mut matching = self
-            .github_trees
-            .iter()
-            .filter(|(pin, _)| pin.owner == owner && pin.repo == repo && pin.rev == rev);
+        let mut matching = self.github_trees.iter().filter(|(pin, _)| {
+            pin.owner.eq_ignore_ascii_case(owner)
+                && pin.repo.eq_ignore_ascii_case(repo)
+                && pin.rev == rev
+        });
         let Some((pin, id)) = matching.next() else {
             return Ok(None);
         };

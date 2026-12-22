@@ -38,6 +38,13 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default")
     };
     for url in [
+        "github:sample/original?dir=lib&ref=v0.45.2",
+        "gitlab:sample/original?dir=lib&ref=v0.45.2",
+        "gitlab:sample/original?ref=v0.45.2&dir=lib",
+        "gitlab:sample/original?dir=lib&rev=0123456789abcdef0123456789abcdef01234567",
+        "github:sample/original?ref=v0.45.2&dir=lib",
+        "github:sample/original?ref=pull/1/head&dir=sub",
+        "github:sample/original?dir=lib&rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original",
         "git+https://github.com/sample/original",
         "git+https://github.com/sample/original.git?shallow=1",
@@ -52,21 +59,94 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "github:sample/original/release-26.05?dir=flakes/library",
         "github:sample/original/pull/41/merge?dir=flakes/library",
         "github:sample/original?ref=pull/41/head",
+        "github:sample/original/refs/pull/41/head",
+        "github:sample/original?ref=refs/pull/41/merge",
+        "github:sample/original/user/topic?dir=flakes/library",
+        "github:sample/original?ref=user/topic",
         "github:sample/original/0123456789abcdef",
         "github:sample/original?ref=0123456789abcdef",
+        "github:sample/original?ref=0123456789abcdef0123456789abcdef01234567",
+        "github:sample/original?ref=0123456789abcdef0123456789abcdef01234567&dir=flakes/library",
+        "github:sample/original?dir=flakes/library&ref=0123456789abcdef0123456789abcdef01234567",
+        "github:sample/original?ref=0123456&dir=flakes/library",
+        "github:sample/original?dir=flakes/library&ref=0123456789abcdef",
         "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original?dir=flakes/library",
+        "github://github.com/sample/original/release-26.05",
+        "gitlab://gitlab.com/sample/original?ref=main",
+        "sourcehut://git.sr.ht/~sample/original?ref=main",
         // easy-template declares FlakeHub ranges that the root replaces.
         "https://flakehub.com/f/NixOS/nixpkgs/0.1",
         "https://flakehub.com/f/ipetkov/crane/*",
+        "https://flakehub.com/f/ipetkov/crane/%2A?dir=x",
+        "https://example.org/releases/active",
+        "https://Example.org/lib.tar.gz",
+        "https://[::1]/lib.tar.gz",
+        "https://example.org/data.json?version=1&raw=true",
+        "file+https://example.org/data.tar.gz",
+        "tarball+https://example.org/releases/active",
+        "file:///dev/null",
+        "file+file:///dev/null",
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
+        "nixpkgs",
+        "nixpkgs/some-branch",
+        "flake:nixpkgs/some-branch/0123456789abcdef0123456789abcdef01234567",
         "gitlab:sample/original/nixos-26.05",
         "gitlab:sample/original?ref=nixos-26.05",
+        "gitlab:sample/original/deadbeef",
+        "gitlab:sample/original?ref=deadbeef",
         "gitlab:sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "gitlab:sample/original?dir=flakes/library",
+        "gitlab:sample/original?host=gitlab.example.org",
+        "gitlab:sample/original/main?host=gitlab.example.org",
+        "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?host=gitlab.example.org",
+        "gitlab:sample/original?host=gitlab.example.org&dir=flakes/library",
+        "gitlab:sample/original?dir=flakes/library&host=gitlab.example.org",
+        "gitlab:sample/original?ref=main&host=gitlab.example.org",
+        "gitlab:sample/original/main?host=gitlab.example.org&dir=flakes/library",
+        "gitlab:sample/original/deadbeef?host=gitlab.example.org",
+        "gitlab:sample/original?ref=deadbeef&host=gitlab.example.org",
+        "gitlab:sample/original?host=gitlab.example.org&ref=deadbeef",
+        "gitlab:sample/original/deadbeef?host=gitlab.example.org&dir=flakes/library",
     ] {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
+    }
+    for query in [
+        "ref=0123456789abcdef0123456789abcdef01234567&ref=main",
+        "ref=0123456789abcdef0123456789abcdef01234567&dir=../library",
+        "ref=0123456789abcdef0123456789abcdef01234567&dir=flakes/library&dir=flakes/library",
+        "dir=flakes/library&ref=0123456789abcdef0123456789abcdef01234567&dir=flakes/library",
+        "rev=0123456789abcdef0123456789abcdef01234567&ref=main",
+        "ref=012345&dir=flakes/library",
+        "ref=ABCDEF0&dir=flakes/library",
+        "ref=0123456&dir=../library",
+        "ref=0123456&ref=0123456&dir=flakes/library",
+        "rev=0123456&dir=flakes/library",
+    ] {
+        let child = consumer.replace("sample/original", &format!("sample/original?{query}"));
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{query}"
+        );
+    }
+    // An abbreviated GitLab commit has at least eight lower-case digits.
+    for tail in [
+        "/deadbee?host=gitlab.example.org",
+        "/DEADBEEF?host=gitlab.example.org",
+        "/deadbeef?host=gitlab.example.org&ref=main",
+        "/deadbeef?host=gitlab.example.org/x",
+        "?ref=deadbee&host=gitlab.example.org",
+        "?rev=deadbeef&host=gitlab.example.org",
+    ] {
+        let child = consumer.replace(
+            "github:sample/original",
+            &format!("gitlab:sample/original{tail}"),
+        );
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{tail}"
+        );
     }
     let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;
     assert_eq!(check(&helpers, implicit).unwrap().args, ["ok"]);
@@ -103,6 +183,13 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs";"#,
         r#"inputs.dep.inputs = { nixpkgs.follows = ""; lib.follows = "a/b-c.d_e"; };"#,
         r#"inputs.dep = { inputs.nixpkgs.follows = "nixpkgs"; flake = false; };"#,
+        // As TrevRPC overrides an input of gomod2nix's flake-utils.
+        r#"inputs.dep.inputs = { nixpkgs.follows = "nixpkgs"; utils.inputs.systems.follows = "systems"; };"#,
+        r#"inputs.dep.inputs.a.inputs.b.inputs.c.follows = "gone/too";"#,
+        r#"inputs.dep.inputs = { nixpkgs.follows = "/"; lib.follows = "//lib"; };"#,
+        r#"inputs.dep.inputs = { nixpkgs.follows = "nixpkgs/"; lib.follows = "a//b"; };"#,
+        r#"inputs.dep.inputs = { nixpkgs.follows = "self"; lib.follows = "a/self/b"; };"#,
+        r#"inputs.dep.inputs.self.follows = "nixpkgs";"#,
     ];
     for overrides in nested {
         let child = consumer.replace("outputs =", &format!("{overrides} outputs ="));
@@ -119,10 +206,16 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         r#"inputs.dep.inputs = { };"#,
         r#"inputs.dep.inputs.nixpkgs.url = "github:sample/nixpkgs";"#,
         r#"inputs.dep.inputs.nixpkgs = { follows = "nixpkgs"; flake = false; };"#,
-        r#"inputs.dep.inputs.nixpkgs.inputs.lib.follows = "lib";"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs = { };"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs.lib = { };"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs.lib.url = "github:sample/lib";"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs.lib.follows = "../lib";"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs."1x".follows = "lib";"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs.lib.follows = (throw "computed");"#,
+        r#"inputs.dep.inputs.nixpkgs = { flake = 0; inputs.lib.follows = "lib"; };"#,
         r#"inputs.dep.inputs.nixpkgs.follows = "../nixpkgs";"#,
-        r#"inputs.dep.inputs.nixpkgs.follows = "a//b";"#,
-        r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs/";"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = "a//..";"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = "/1x";"#,
         r#"inputs.dep.inputs."1x".follows = "nixpkgs";"#,
         r#"inputs.dep.inputs."bad..name".follows = "nixpkgs";"#,
         r#"inputs.dep.inputs."trailing.".follows = "nixpkgs";"#,
@@ -137,6 +230,19 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "{child}"
         );
     }
+    // Nix has no limit of its own. Here `inputs` may nest up to 16 deep.
+    let nested = |depth| {
+        let names = "a.inputs.".repeat(depth);
+        consumer.replace(
+            "outputs =",
+            &format!("inputs.dep.inputs.{names}b.follows = \"b\"; outputs ="),
+        )
+    };
+    check(&helpers, &nested(15)).unwrap();
+    assert!(matches!(
+        check(&helpers, &nested(16)),
+        Err(Error::Inputs(_))
+    ));
     // Nix 2.36.0 uses the replacement's flake status, even when the
     // child requested a non-flake. The selected flake exports value.
     for flag in ["false", "true"] {
@@ -149,18 +255,93 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             check(&helpers, consumer).unwrap()
         );
     }
-    // The same query forms as for a direct input, and one pin at most.
+    // The attribute form of each source, and no source at all, as in Nix 2.36.0.
     let rev = "0123456789abcdef0123456789abcdef01234567";
+    let hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let github = r#"type = "github"; owner = "sample"; repo = "original";"#;
+    let registry = r#"type = "indirect"; id = "nixpkgs";"#;
+    let git = r#"type = "git"; url = "https://example.org/original.git";"#;
+    let file = r#"type = "file"; url = "https://example.org/data.json";"#;
+    let with = |attributes: &str| {
+        consumer.replace(
+            r#"inputs.dep.url = "github:sample/original";"#,
+            &format!("inputs.dep = {{ {attributes} }};"),
+        )
+    };
+    for attributes in [
+        String::new(),
+        "flake = false;".into(),
+        r#"inputs.nixpkgs.follows = "nixpkgs";"#.into(),
+        github.into(),
+        format!(r#"{github} flake = false; inputs.nixpkgs.follows = "nixpkgs";"#),
+        format!(r#"{github} ref = "refs/pull/1/head"; dir = "flakes/library";"#),
+        format!(r#"{github} rev = "{rev}"; narHash = "{hash}";"#),
+        format!(r#"{github} host = "git.example.org"; ref = "release/v1";"#),
+        r#"type = "gitlab"; owner = "group%2Fsub"; repo = "original"; ref = "main";"#.into(),
+        format!(r#"type = "sourcehut"; owner = "~sample"; repo = "original"; rev = "{rev}";"#),
+        registry.into(),
+        format!(r#"{registry} ref = "nixos-26.05"; rev = "{rev}"; dir = "lib";"#),
+        git.into(),
+        format!(r#"{git} ref = "main"; rev = "{rev}"; dir = "lib"; narHash = "{hash}";"#),
+        format!(r#"{git} submodules = true; shallow = false; allRefs = true;"#),
+        file.into(),
+        format!(r#"{file} narHash = "{hash}"; flake = false;"#),
+        r#"type = "file"; url = "file:///dev/null"; flake = false;"#.into(),
+        r#"type = "tarball"; url = "https://example.org/releases/active"; dir = "lib";"#.into(),
+    ] {
+        let child = with(&attributes);
+        assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{child}");
+    }
+    for attributes in [
+        format!(r#"{github} ref = "main"; rev = "{rev}";"#),
+        format!(r#"{github} ref = "a..b";"#),
+        format!(r#"{github} ref = "-x";"#),
+        format!(r#"{github} rev = "0123456789ab";"#),
+        format!(r#"{github} host = "bad host";"#),
+        format!(r#"{github} submodules = true;"#),
+        format!(r#"{github} url = "github:sample/original";"#),
+        format!(r#"{github} follows = "shared";"#),
+        format!(r#"{github} flake = 0;"#),
+        format!(r#"{github} inputs.nixpkgs.follows = "../nixpkgs";"#),
+        r#"type = "github"; owner = "sample";"#.into(),
+        r#"type = "github"; owner = "sample"; repo = 1;"#.into(),
+        r#"type = "github"; owner = "sample"; repo = (throw "computed");"#.into(),
+        r#"owner = "sample"; repo = "original";"#.into(),
+        r#"type = "indirect";"#.into(),
+        r#"type = "indirect"; id = "1x";"#.into(),
+        format!(r#"{registry} owner = "sample";"#),
+        r#"type = "git";"#.into(),
+        format!(r#"{git} submodules = "1";"#),
+        format!(r#"{git} ref = "a b";"#),
+        format!(r#"{git} owner = "sample";"#),
+        format!(r#"{file} ref = "main";"#),
+        // Nix accepts these. A child naming a host path or an unknown type
+        // stays refused.
+        r#"type = "path"; path = "/outside";"#.into(),
+        r#"type = "file"; url = "file:///outside";"#.into(),
+        r#"type = "other"; url = "https://example.org/original";"#.into(),
+    ] {
+        let child = with(&attributes);
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{child}"
+        );
+    }
+    // The same query forms as for a direct input, and one pin at most.
     for suffix in [
         "?ref=".into(),
         "?rev=".into(),
         "?rev=main".into(),
         "?ref=HEAD".into(),
-        "?ref=deadbeef".into(),
+        "?ref=deadbee".into(),
+        "?ref=DEADBEEF".into(),
         "?ref=a..b".into(),
         "?ref=main/extra".into(),
         "?tag=main".into(),
         "?ref=main&ref=main".into(),
+        "?dir=../x&ref=main".into(),
+        "?dir=x&dir=x&ref=main".into(),
+        "/main?dir=x&ref=main".into(),
         "/main?ref=main".into(),
         "/main?ref=other".into(),
         format!("?rev={}", &rev[..12]),
@@ -169,6 +350,21 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         format!("/main?rev={rev}"),
         format!("/{rev}?rev={rev}"),
         format!("/{rev}?ref=main"),
+        "?host=".into(),
+        "?host=bad host".into(),
+        "?host=user@example.org".into(),
+        "?host=example.org/path".into(),
+        "?host=example.org&host=example.org".into(),
+        "?host=example.org&dir=".into(),
+        "?host=example.org&dir=../x".into(),
+        "?host=example.org&token=x".into(),
+        "?host=example.org&".into(),
+        "?host=example.org&ref=HEAD".into(),
+        "?host=example.org&rev=main".into(),
+        "/main?host=example.org&ref=main".into(),
+        "/main/extra?host=example.org".into(),
+        format!("?host=example.org&ref=main&rev={rev}"),
+        format!("/{rev}?host=example.org&ref=main"),
     ] {
         let url = format!("gitlab:sample/original{suffix}");
         let child = consumer.replace("github:sample/original", &url);
@@ -199,21 +395,24 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "git+https://github.com/sample/original?lfs=1",
         ),
         consumer.replace("github:sample/original", "path:/outside"),
+        consumer.replace("github:sample/original", "nixpkgs/a..b"),
+        consumer.replace("github:sample/original", "nixpkgs//some-branch"),
+        consumer.replace("github:sample/original", "flake:nixpkgs?dir=lib"),
         consumer.replace(
             "github:sample/original",
-            "https://flakehub.com/f/NixOS/nixpkgs/0.1?dir=x",
+            "github://example.org/sample/original",
         ),
         consumer.replace(
             "github:sample/original",
-            "https://flakehub.com/f/NixOS/nixpkgs/0.1/extra",
+            "github://github.com:443/sample/original",
         ),
         consumer.replace(
             "github:sample/original",
-            "https://flakehub.com/f/NixOS/../0.1",
+            "gitlab://github.com/sample/original",
         ),
         consumer.replace(
             "github:sample/original",
-            "https://flakehub.com/NixOS/nixpkgs/0.1",
+            "sourcehut://git.sr.ht//~sample/original",
         ),
         consumer.replace(
             "github:sample/original",
@@ -230,7 +429,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         ),
         consumer.replace(
             "github:sample/original",
-            "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567&dir=sub",
+            "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567&dir=../sub",
         ),
         consumer.replace(
             "github:sample/original",
@@ -246,7 +445,15 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         ),
         consumer.replace(
             "github:sample/original",
-            "github:sample/original?ref=pull/1/head&dir=sub",
+            "github:sample/original?ref=pull/1/head&dir=sub&dir=sub",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original?dir=sub&ref=main&rev=0123456789abcdef0123456789abcdef01234567",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original/main?dir=sub&ref=main",
         ),
         consumer.replace(
             "github:sample/original",
@@ -256,7 +463,10 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "github:sample/original",
             "gitlab:sample/original/pull/1/head",
         ),
-        consumer.replace("github:sample/original", "github:sample/original/ref/extra"),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original/ref//extra",
+        ),
         consumer.replace(
             "github:sample/original",
             "gitlab:sample/original/nixos-26.05/extra",

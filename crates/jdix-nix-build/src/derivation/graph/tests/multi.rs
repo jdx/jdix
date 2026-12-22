@@ -382,45 +382,37 @@ fn structured_output_checks_apply_per_output() {
     );
 }
 
-/// The reference lists of an ordinary derivation apply to every output, are
-/// checked before a consumer or the caller sees any output.
+/// The lists of an ordinary derivation apply to each of its outputs.
 #[test]
-fn legacy_allowlists_apply_to_every_output() {
+fn ordinary_reference_lists_apply_to_every_output() {
     let tmp = tempfile::tempdir().unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
-    let run = |attr: &str, value: &str, out: &str, dev: &str| {
-        let mut doc = document(&[("out", OUT), ("dev", DEV)]);
-        doc["derivations"][MULTI]["env"][attr] = json!(value);
-        let result =
-            graph(&builds, &doc, MULTI, &inputs).run(&mut BuildCache::default(), None, |plan| {
-                assert_eq!(plan.env[attr], value);
-                write(plan, &[("out", out.into()), ("dev", dev.into())])
-            });
+    let run = |list: &str, items: &str, dev: String| {
         for entry in builds.read_dir().unwrap() {
             crate::derivation::store::remove_tree(&entry.unwrap().path()).unwrap();
         }
-        result
+        let mut doc = document(&[("out", OUT), ("dev", DEV)]);
+        doc["derivations"][MULTI]["env"][list] = json!(items);
+        graph(&builds, &doc, MULTI, &inputs).run(&mut BuildCache::default(), None, |plan| {
+            write(plan, &[("out", TOOL.into()), ("dev", dev.clone())])
+        })
     };
-    for (attr, value, out, dev, rejected) in [
-        ("allowedReferences", "", "", "", None),
-        ("allowedReferences", "", "", TOOL, Some((DEV, TOOL))),
-        ("allowedReferences", "", OUT, "", Some((OUT, OUT))),
-        ("allowedReferences", "out", OUT, OUT, None),
-        ("allowedReferences", TOOL, TOOL, OUT, Some((DEV, OUT))),
-        ("allowedRequisites", "", OUT, DEV, None),
-        ("allowedRequisites", "out", TOOL, OUT, Some((DEV, TOOL))),
-        ("allowedRequisites", TOOL, TOOL, TOOL, None),
+    // `dev` reaches the tool only through `out`, and never counts itself.
+    let dev = format!("{OUT} {DEV}");
+    run("allowedRequisites", &format!("out {TOOL}"), dev.clone()).unwrap();
+    run("disallowedRequisites", "dev", dev.clone()).unwrap();
+    for (list, items, output, path) in [
+        ("allowedRequisites", TOOL, DEV, OUT),
+        ("disallowedRequisites", TOOL, DEV, TOOL),
+        ("disallowedReferences", TOOL, OUT, TOOL),
+        ("disallowedReferences", "dev", DEV, DEV),
     ] {
-        let result = run(attr, value, out, dev);
-        let case = format!("{attr}={value:?} out={out:?} dev={dev:?}");
-        match rejected {
-            None => assert_eq!(result.unwrap().len(), 2, "{case}"),
-            Some((output, path)) => assert!(
-                matches!(&result, Err(BuildError::Disallowed { output: o, paths })
-                    if o == output && paths == &[path]),
-                "{case}: {:?}",
-                result.err()
-            ),
+        match run(list, items, dev.clone()) {
+            Err(BuildError::Disallowed {
+                output: failing,
+                paths,
+            }) => assert_eq!((failing.as_str(), paths), (output, vec![path.to_owned()])),
+            other => panic!("{list} {items}: {other:?}"),
         }
     }
 }

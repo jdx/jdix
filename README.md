@@ -1,6 +1,6 @@
 # jdix
 
-A ground-up, clean-room MIT reimplementation of [Nix](https://nixos.org/) in Rust — evaluator, store, binary relocator, and sandboxed builder. No daemon, no root, no `/nix`, and no Nix installation required.
+An MIT-licensed reimplementation of [Nix](https://nixos.org/) in Rust — evaluator, store, binary relocator, and sandboxed builder. No daemon, no root, no `/nix`, and no Nix installation required.
 
 `jdix` is a standalone CLI and a set of Rust libraries. The `jdix-*` workspace crates also power [mise](https://mise.jdx.dev)'s native Nix (as well as Conda and Homebrew) package engine. Documentation: [jdix.jdx.dev](https://jdix.jdx.dev).
 
@@ -15,7 +15,7 @@ Prebuilt binaries for Linux (`x86_64` and `aarch64`, glibc and musl) and Apple S
 
 ## Goals & Design
 
-- **Clean-room MIT Rust:** Reimplemented from published formats and black-box differential tests against upstream Nix 2.36. No Nix, Lix, GPL, or LGPL code or dependencies, and `unsafe_code = "forbid"` across the workspace.
+- **MIT-licensed Rust:** Compatibility is checked with differential tests against upstream Nix 2.36. No dependencies on Nix, Lix, or GPL/LGPL crates, and `unsafe_code = "forbid"` across the workspace.
 - **Rootless by default:** Installs verified closures into a private store under `$HOME` with fixed-width binary relocation (ELF, Mach-O with in-place ad-hoc signing on macOS, `ar` archives, CPython bytecode, zsh wordcode, terminfo) and hard-link / reflink deduplication.
 - **Opt-in `/nix/store` for zero-relocation speed:** Users who want binaries to run verbatim at their original `/nix/store` paths can opt into a single-user store (including FileVault-encrypted APFS volumes on macOS) via interactive `setup`, `status`, and `teardown` commands — no daemon, and never touching an existing Nix installation.
 - **Authenticated substitution & sandboxed local builds:** Verifies Ed25519 `cache.nixos.org` signatures and NAR hashes before extraction, and builds cache misses locally in isolated sandboxes (Bubblewrap on Linux, Seatbelt on macOS) with fixed-output derivations, multiple outputs, `__structuredAttrs`, and import-from-derivation.
@@ -150,4 +150,4 @@ mise run render      # regenerate CLI usage specs (jdix.usage.kdl, mise-pkg.usag
 
 ## License
 
-MIT — see [LICENSE](https://github.com/jdx/jdix/blob/main/LICENSE). All implementations are written clean-room from published formats and black-box behavioral tests; GPL and LGPL code and dependencies are prohibited and enforced with `cargo-deny`.
+MIT — see [LICENSE](https://github.com/jdx/jdix/blob/main/LICENSE). GPL and LGPL dependencies are prohibited, enforced with `cargo-deny`.
