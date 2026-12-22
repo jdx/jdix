@@ -516,8 +516,10 @@ fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
 }
 
 /// A follows path is empty, for the root, or slash-separated input names.
+// Nix ignores empty components, so "a//b" is "a/b" and "/" is the root.
 fn follows_path(path: &str) -> bool {
-    path.is_empty() || path.split('/').all(input_name)
+    path.split('/')
+        .all(|name| name.is_empty() || input_name(name))
 }
 
 /// The documented input names: dots only singly and inside the name.
