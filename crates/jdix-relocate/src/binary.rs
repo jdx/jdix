@@ -179,7 +179,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         return Ok(Rewritten::changed(changed));
     }
     let text = !bytes.starts_with(b"\x7fELF") && !is_macho(bytes) && is_relocatable_text(bytes);
-    let split = bytes.starts_with(b"\x7fELF") && split::rewrite(bytes, paths)?;
+    let split = bytes.starts_with(b"\x7fELF") && split::rewrite(bytes, paths);
     if !paths.rewrite(bytes)? && !split {
         return Ok(Rewritten::UNCHANGED);
     }

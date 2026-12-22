@@ -9,17 +9,15 @@
 //! ```
 //!
 //! Such a constant has no store path of its own for a scan to find. Two
-//! rules find those a file gives enough evidence of. Neither covers 8-byte
-//! constants, which are inside instructions and too short to identify.
-use crate::paths::{Paths, STORE, name_byte, next_reference};
-use crate::unsupported;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io;
+//! rules find those that directly follow the store path they repeat. The same
+//! bytes anywhere else are often other text, such as a build directory named
+//! after the package, and stay. Neither rule covers 8-byte constants, which
+//! are inside instructions and too short to identify.
+use crate::paths::{Paths, name_byte, next_reference};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The size and alignment of a constant.
 const CONSTANT: usize = 16;
-/// Pieces of store paths one file may name: 128 bytes each of 8,192 paths.
-const MAX_PIECES: usize = 1 << 20;
 
 /// New bytes by offset.
 type Patches = BTreeMap<usize, Vec<u8>>;
@@ -35,23 +33,15 @@ struct Visible {
 
 /// Rewrite the constants of an ELF file that hold part of a store name.
 /// Call this before the references, which identify them, are rewritten.
-pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
+pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> bool {
     let visible = visible(bytes);
-    let mut patches = cut_names(bytes, paths, &visible);
-    for (at, new) in repeated_pieces(bytes, paths, &visible)? {
-        // The constant that completes a cut name is settled.
-        let settled = patches
-            .range(..at + CONSTANT)
-            .next_back()
-            .is_some_and(|(start, new)| start + new.len() > at);
-        if !settled {
-            patches.insert(at, new);
-        }
-    }
+    // The first rule is about names of objects, the second about other names.
+    let mut patches = repeated_names(bytes, paths, &visible);
+    patches.extend(cut_names(bytes, paths, &visible));
     for (at, new) in &patches {
         bytes[*at..at + new.len()].copy_from_slice(new);
     }
-    Ok(!patches.is_empty())
+    !patches.is_empty()
 }
 
 fn path_byte(byte: u8) -> bool {
@@ -125,78 +115,52 @@ fn key<'a>(bytes: &'a [u8], reference: &Visible) -> &'a str {
     std::str::from_utf8(&bytes[reference.start..reference.name_end]).expect("ASCII store path")
 }
 
-/// Constants equal to 16 bytes of a path the file also names whole. Those
-/// bytes include some of its store name, and nothing else is as good a match.
-fn repeated_pieces(bytes: &[u8], paths: &Paths, visible: &[Visible]) -> io::Result<Patches> {
-    let mut seen = BTreeSet::new();
-    // Each path with its relocated spelling, and its pieces: the path's
-    // index, and the piece's offset in it.
-    let mut texts: Vec<(&[u8], Vec<u8>)> = Vec::new();
-    let mut pieces: HashMap<&[u8], Vec<(usize, usize)>> = HashMap::new();
-    let mut count = 0;
-    for reference in visible {
-        let Some((source, target)) = paths.object(key(bytes, reference)) else {
-            continue;
-        };
-        // Later bytes share no constant with the store name.
-        let end = reference
-            .end
-            .min(reference.start + source.len() + CONSTANT - 1);
-        let text = &bytes[reference.start..end];
-        if !seen.insert(text) {
+/// The last constant of a path whose store name ends before it. The file also
+/// names a path whole that starts with the same constants, and the last one
+/// repeats the end of those and continues that path.
+fn repeated_names(bytes: &[u8], paths: &Paths, visible: &[Visible]) -> Patches {
+    // The references to objects, with their relocated path and all the text
+    // that can share a constant with the store name.
+    let named: Vec<_> = visible
+        .iter()
+        .filter_map(|reference| {
+            let (source, target) = paths.object(key(bytes, reference))?;
+            let end = reference
+                .end
+                .min(reference.start + source.len() + CONSTANT - 1);
+            Some((reference, target, &bytes[reference.start..end]))
+        })
+        .collect();
+    let texts: BTreeSet<&[u8]> = named.iter().map(|&(.., text)| text).collect();
+    let mut patches = Patches::new();
+    for &(reference, target, own) in &named {
+        let (start, name) = (reference.start, target.len());
+        // The only step that leaves less than a constant after the name.
+        let cut = name.next_multiple_of(CONSTANT);
+        let at = start + cut;
+        if !start.is_multiple_of(CONSTANT) || reference.end < at {
             continue;
         }
-        for (from, piece) in text.windows(CONSTANT).enumerate().take(source.len()) {
-            if from + CONSTANT > STORE.len() {
-                pieces.entry(piece).or_default().push((texts.len(), from));
-                count += 1;
+        let Some(constant) = bytes.get(at..at + CONSTANT) else {
+            continue;
+        };
+        let head = &bytes[start..at];
+        for from in cut - (CONSTANT - 1)..name {
+            let (repeated, rest) = constant.split_at(cut - from);
+            if !head.ends_with(repeated) {
+                continue;
+            }
+            let whole = [head, rest].concat();
+            // Not this path itself, whose name may repeat the same bytes.
+            let named = texts
+                .range(whole.as_slice()..)
+                .take_while(|text| text.starts_with(&whole))
+                .any(|&text| text != own);
+            if named {
+                patches.insert(at, target[from..].to_vec());
+                break;
             }
         }
-        if count > MAX_PIECES {
-            return Err(unsupported("too many store paths in one ELF file"));
-        }
-        let mut new = target.to_vec();
-        new.extend_from_slice(&text[source.len()..]);
-        texts.push((text, new));
     }
-    let mut patches = Patches::new();
-    if pieces.is_empty() {
-        return Ok(patches);
-    }
-    let (constants, _) = bytes.as_chunks::<CONSTANT>();
-    for (index, constant) in constants.iter().enumerate() {
-        if !constant.iter().all(|&byte| path_byte(byte)) {
-            continue;
-        }
-        let Some(candidates) = pieces.get(constant.as_slice()) else {
-            continue;
-        };
-        let at = index * CONSTANT;
-        let before = visible.partition_point(|reference| reference.start < at + CONSTANT);
-        let last = before.checked_sub(1).map(|last| &visible[last]);
-        // A visible store path is rewritten as a whole.
-        if last.is_some_and(|reference| reference.name_end > at) {
-            continue;
-        }
-        // Inside a longer path, only a constant that continues it counts:
-        // what comes before is the start of the path, and it repeats some.
-        let head = last
-            .filter(|reference| reference.end > at)
-            .map(|reference| &bytes[reference.start..at]);
-        let mut found = candidates
-            .iter()
-            .filter(|&&(text, from)| {
-                head.is_none_or(|head| texts[text].0.starts_with(head) && from < head.len())
-            })
-            .map(|&(text, from)| &texts[text].1[from..from + CONSTANT]);
-        let Some(new) = found.next() else { continue };
-        if found.any(|other| other != new) {
-            return Err(unsupported(format!(
-                "a 16-byte constant could be part of several store paths: {}",
-                String::from_utf8_lossy(constant)
-            )));
-        }
-        patches.insert(at, new.to_vec());
-    }
-    Ok(patches)
+    patches
 }

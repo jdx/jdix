@@ -1,5 +1,5 @@
 use super::{input, private, support};
-use crate::{StoreObject, relocate, verify_relocated};
+use crate::{StoreObject, relocate};
 use std::fs;
 use std::io;
 
@@ -7,11 +7,12 @@ const LIBC: &str = "/nix/store/00000000000000000000000000000001-glibc-2.42";
 const PATCH: &str = "/nix/store/00000000000000000000000000000002-patch-2.7.6";
 const CLANG: &str = "/nix/store/00000000000000000000000000000003-clang-21.1.8-lib";
 const OTHER: &str = "/nix/store/00000000000000000000000000000004-llvm-21.1.8-lib";
+const SOURCE: &str = "/nix/store/00000000000000000000000000000005-source-highlight-3.1.9";
 
 /// Relocate an ELF file that ends with `data`, which starts at a multiple of
 /// 16 bytes. Returns the new data and the aliases of the objects above.
-fn relocated(runpath: &str, data: &[u8]) -> io::Result<(Vec<u8>, [String; 4])> {
-    let objects = [LIBC, PATCH, CLANG, OTHER].map(|path| StoreObject {
+fn relocated(runpath: &str, data: &[u8]) -> io::Result<(Vec<u8>, [String; 5])> {
+    let objects = [LIBC, PATCH, CLANG, OTHER, SOURCE].map(|path| StoreObject {
         store_path: path.into(),
         nar_hash: format!("sha256:{}", "0".repeat(52)),
     });
@@ -27,11 +28,12 @@ fn relocated(runpath: &str, data: &[u8]) -> io::Result<(Vec<u8>, [String; 4])> {
     let prefix = private();
     let report = relocate(source.path(), prefix.path(), prefix.path(), &objects)?;
     // Checking an installed prefix applies the same rules.
+    #[cfg(target_os = "linux")]
     assert_eq!(
-        verify_relocated(source.path(), prefix.path(), &objects).unwrap(),
+        crate::verify_relocated(source.path(), prefix.path(), &objects).unwrap(),
         report
     );
-    let aliases = [0, 1, 2, 3].map(|i| report.objects[i].path.to_str().unwrap().to_owned());
+    let aliases = [0, 1, 2, 3, 4].map(|i| report.objects[i].path.to_str().unwrap().to_owned());
     let bytes = fs::read(report.objects[1].path.join("file")).unwrap();
     assert_eq!(bytes.len(), file.len());
     Ok((bytes[start..].to_vec(), aliases))
@@ -45,26 +47,6 @@ fn constants(text: &str) -> String {
 }
 
 #[test]
-fn a_constant_that_repeats_a_named_path_is_rewritten() {
-    // The file names the path whole, and elsewhere stores its last 16 bytes.
-    let text = format!("{CLANG}/lib/clang/21");
-    let piece = &text[57..73];
-    assert_eq!(piece, "lib/lib/clang/21");
-    let mut data = format!("{text}\0").into_bytes();
-    data.resize(data.len().next_multiple_of(16), 0);
-    let at = data.len();
-    data.extend_from_slice(piece.as_bytes());
-    data.extend_from_slice(b"\0not a store path");
-    let (new, [_, _, clang, _]) = relocated("", &data).unwrap();
-    let local = format!("{clang}/lib/clang/21");
-    assert_eq!(&new[..73], local.as_bytes());
-    assert_eq!(&new[at..at + 16], &local.as_bytes()[57..73]);
-    assert_eq!(new[at + 16..], data[at + 16..]);
-    // The bytes that repeat the name changed.
-    assert_ne!(&new[at..at + 3], b"lib");
-}
-
-#[test]
 fn a_constant_after_the_path_it_continues_is_rewritten() {
     // 64 bytes in steps, then the last 16, right behind them.
     let text = format!("{CLANG}/lib/clang/21");
@@ -72,49 +54,70 @@ fn a_constant_after_the_path_it_continues_is_rewritten() {
         "{}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0{text}\0",
         constants(&text)
     );
-    let (new, [_, _, clang, _]) = relocated("", data.as_bytes()).unwrap();
+    let (new, [_, _, clang, ..]) = relocated("", data.as_bytes()).unwrap();
     let local = format!("{clang}/lib/clang/21");
     assert_eq!(&new[..80], constants(&local).as_bytes());
     assert_eq!(&new[96..96 + 73], local.as_bytes());
 }
 
 #[test]
-fn a_constant_that_could_be_part_of_two_paths_is_refused() {
-    let data = |first: &str, second: &str| {
-        let mut data = format!("{first}/lib/clang/21\0{second}/lib/clang/21\0").into_bytes();
-        data.resize(data.len().next_multiple_of(16), 0);
-        data.extend_from_slice(b"lib/lib/clang/21");
-        data
-    };
-    let error = relocated("", &data(CLANG, OTHER)).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    assert!(error.to_string().contains("several store paths"), "{error}");
-    // One path named twice is not ambiguous.
-    relocated("", &data(CLANG, CLANG)).unwrap();
+fn other_bytes_that_match_a_store_name_are_left_alone() {
+    let text = format!("{CLANG}/lib/clang/21");
+    let steps = &text[..64];
+    let piece = &text[57..73];
+    assert_eq!(piece, "lib/lib/clang/21");
+    let cases = [
+        // Text of its own, after a build directory or after a path that was
+        // replaced with one that does not exist.
+        format!("\0{piece}"),
+        "clang-21.1.8-lib".to_owned(),
+        "--source /build/clang-21.1.8-lib/lib/clang".to_owned(),
+        format!(
+            "/nix/store/{}-clang-21.1.8-lib/lib/clang/21",
+            "e".repeat(32)
+        ),
+        // After another object's path, or not directly after this one's.
+        format!("{}{piece}", &format!("{OTHER}/lib/clang")[..64]),
+        format!("{steps}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0{piece}"),
+        // Not at a multiple of 16 bytes.
+        format!("\0\0\0\0\0\0\0\0{steps}{piece}"),
+        // It repeats too much or too little, or continues another way.
+        format!("{steps}ib/lib/clang/21\0"),
+        format!("{steps}/lib/lib/clang/2"),
+        format!("{steps}lib/lib/clang/22"),
+        // No part of a store name.
+        format!("{steps}/lib/clang/21\0\0\0"),
+    ];
+    for case in cases {
+        let data = format!("{case:\0<144}{text}\0");
+        let (new, [_, _, clang, other, _]) = relocated("", data.as_bytes()).unwrap();
+        // As without the rules: only whole paths change.
+        let local = data.replace(CLANG, &clang).replace(OTHER, &other);
+        assert_eq!(new, local.as_bytes(), "{case:?}");
+    }
+    // The file does not name the path elsewhere.
+    let data = constants(&text);
+    let (new, [_, _, clang, ..]) = relocated("", data.as_bytes()).unwrap();
+    assert_eq!(new, data.replace(CLANG, &clang).as_bytes());
 }
 
 #[test]
-fn other_bytes_that_match_a_piece_are_left_alone() {
-    // At an offset no constant has.
-    let named = format!("{CLANG}/lib/clang/21\0");
-    let mut data = named.clone().into_bytes();
-    data.resize(data.len().next_multiple_of(16) + 8, 0);
-    let at = data.len();
-    data.extend_from_slice(b"lib/lib/clang/21\0");
-    let (new, _) = relocated("", &data).unwrap();
-    assert_eq!(new[at..], data[at..]);
+fn a_path_that_repeats_itself_is_not_its_own_evidence() {
+    let text = format!("{CLANG}/lib{}", "b/lib".repeat(4));
+    assert_eq!(&text[59..75], &text[64..80]);
+    let (new, [_, _, clang, ..]) = relocated("", text.as_bytes()).unwrap();
+    assert_eq!(new, text.replace(CLANG, &clang).as_bytes());
+}
 
-    // The file does not name the path.
-    let (new, _) = relocated("", b"lib/lib/clang/21").unwrap();
-    assert_eq!(new, b"lib/lib/clang/21");
-
-    // Only the directory is shared: no part of a store name.
-    let mut data = named.into_bytes();
-    data.resize(data.len().next_multiple_of(16), 0);
-    let at = data.len();
-    data.extend_from_slice(b"/lib/clang/21\0\0\0");
-    let (new, _) = relocated("", &data).unwrap();
-    assert_eq!(new[at..], data[at..]);
+#[test]
+fn a_directory_named_after_its_package_is_left_alone() {
+    // The second constant equals 16 bytes of the store name, and follows the
+    // path it is part of.
+    let text = format!("{SOURCE}/share/source-source-highlight");
+    assert_eq!(&text[80..], &SOURCE[44..60]);
+    let data = format!("{text}\0{SOURCE}/share/source-highlight\0");
+    let (new, [.., local]) = relocated("", data.as_bytes()).unwrap();
+    assert_eq!(new, data.replace(SOURCE, &local).as_bytes());
 }
 
 #[test]
@@ -126,7 +129,7 @@ fn a_list_of_paths_is_rewritten_as_paths() {
             "{}{CLANG}/lib:{OTHER}/lib:{PATCH}/lib:{CLANG}/lib64\0",
             "\0".repeat(pad)
         );
-        let (new, [_, patch, clang, other]) = relocated("", list.as_bytes()).unwrap();
+        let (new, [_, patch, clang, other, _]) = relocated("", list.as_bytes()).unwrap();
         let local = list
             .replace(CLANG, &clang)
             .replace(OTHER, &other)
