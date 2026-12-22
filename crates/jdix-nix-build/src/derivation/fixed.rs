@@ -24,7 +24,9 @@ mod cargo_vendor;
 mod fetchpatch;
 mod go_proxy;
 mod npm_deps;
+mod pnpm_deps;
 mod pypi;
+mod yaml;
 mod yarn_classic;
 use cargo_vendor::CargoVendorStaging;
 use fetchpatch::{FetchPatch, MAX_PATCH};
@@ -33,6 +35,7 @@ pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use go_proxy::{GoProxyInput, GoProxyLimits};
 use npm_deps::NpmDeps;
+use pnpm_deps::PnpmDeps;
 use pypi::PypiFetch;
 use yarn_classic::YarnClassic;
 
@@ -85,7 +88,9 @@ pub struct Fetcher<'a> {
 impl<'a> Fetcher<'a> {
     /// `upstream` receives an HTTPS URL from the derivation and returns the
     /// response body. Return an error for any unsuccessful response. Set
-    /// timeouts, send no credentials and restrict redirects.
+    /// timeouts and restrict redirects. The URL can come from a lockfile in the
+    /// source, so send a credential only to the exact host and port that it is
+    /// configured for, and never on a redirect.
     pub fn new<R: Read + 'a>(upstream: impl FnMut(&str) -> io::Result<R> + 'a) -> Self {
         Self {
             upstream: Upstream::Get(boxed(upstream)),
@@ -203,6 +208,8 @@ enum Kind {
     CargoVendorStaging(CargoVendorStaging),
     /// nixpkgs `fetchNpmDeps` npm cache directory.
     NpmDeps(NpmDeps),
+    /// nixpkgs `fetchPnpmDeps` pnpm store.
+    PnpmDeps(PnpmDeps),
     /// nixpkgs `fetchYarnDeps` offline cache of Yarn 1.
     YarnClassic(YarnClassic),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
@@ -215,6 +222,7 @@ impl Kind {
         match self {
             Kind::CargoVendorStaging(staging) => Some(&staging.src),
             Kind::NpmDeps(deps) => Some(&deps.src),
+            Kind::PnpmDeps(deps) => Some(&deps.src),
             Kind::YarnClassic(deps) => Some(&deps.src),
             _ => None,
         }
@@ -409,7 +417,7 @@ impl Download {
     }
 
     /// Declared input and store base name of the `src` a dependency fetcher
-    /// (`fetchCargoVendor`, `fetchNpmDeps`, `fetchYarnDeps`) reads its lockfile from, if any.
+    /// (such as `fetchNpmDeps`) reads its lockfile from, if any.
     pub(crate) fn src(&self) -> Option<(&Input, &str)> {
         let src = self.recipe.kind.src()?;
         Some((&src.input, src.name.as_str()))
@@ -617,6 +625,15 @@ impl Fixed {
                     } else {
                         npm_deps::recipe(&json, Some(attrs), method, &inputs, input_outputs)
                             .or_else(|| {
+                                pnpm_deps::recipe(
+                                    &json,
+                                    Some(attrs),
+                                    method,
+                                    &inputs,
+                                    input_outputs,
+                                )
+                            })
+                            .or_else(|| {
                                 yarn_classic::recipe(
                                     &json,
                                     Some(attrs),
@@ -654,6 +671,7 @@ impl Fixed {
                         })
                         .or_else(|| inline_shell_file(&json, method, &inputs))
                         .or_else(|| npm_deps::recipe(&json, None, method, &inputs, input_outputs))
+                        .or_else(|| pnpm_deps::recipe(&json, None, method, &inputs, input_outputs))
                         .or_else(|| {
                             yarn_classic::recipe(&json, None, method, &inputs, input_outputs)
                         })
@@ -875,6 +893,7 @@ impl Fixed {
         if recipe.kind.src().is_some() {
             let path = directory.join(&self.out);
             let upstream = &mut fetcher.upstream;
+            let mut ignored = None;
             match &recipe.kind {
                 Kind::CargoVendorStaging(staging) => {
                     cargo_vendor::realize(&self.drv, staging, pool, &path, upstream)?;
@@ -882,13 +901,22 @@ impl Fixed {
                 Kind::NpmDeps(deps) => {
                     npm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
+                Kind::PnpmDeps(deps) => {
+                    ignored = pnpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
+                }
                 Kind::YarnClassic(deps) => {
                     yarn_classic::realize(&self.drv, deps, pool, &path, upstream)?;
                 }
                 _ => unreachable!("only dependency fetchers have a src"),
             }
             crate::output::canonicalize(&path, 0)?;
-            self.verify(&path)?;
+            self.verify(&path).map_err(|error| match (error, ignored) {
+                (BuildError::Fixed { drv, reason }, Some(ignored)) => BuildError::Fixed {
+                    drv,
+                    reason: format!("{reason}; {ignored}"),
+                },
+                (error, _) => error,
+            })?;
             return Ok((
                 LocalObject {
                     store_path: self.store_path(),
@@ -1137,7 +1165,10 @@ impl Fixed {
             }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
-            Kind::CargoVendorStaging(_) | Kind::NpmDeps(_) | Kind::YarnClassic(_) => {
+            Kind::CargoVendorStaging(_)
+            | Kind::NpmDeps(_)
+            | Kind::PnpmDeps(_)
+            | Kind::YarnClassic(_) => {
                 unreachable!("dependency fetcher outputs are handled in fill")
             }
             Kind::Pypi(_) => unreachable!("pypi outputs are handled in fill"),

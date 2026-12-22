@@ -182,8 +182,19 @@ impl Attributes<'_> {
         }
     }
 
+    /// The names of the variables a derivation exports.
+    pub(super) fn exported_keys(&self) -> impl Iterator<Item = &str> {
+        let nested = self.structured.map(|attrs| attrs.get("env"));
+        let nested = nested.flatten().and_then(Value::as_object);
+        let plain = self.structured.is_none().then_some(self.env);
+        let plain = plain.into_iter().flat_map(BTreeMap::keys);
+        plain
+            .chain(nested.into_iter().flat_map(Map::keys))
+            .map(String::as_str)
+    }
+
     /// An exported variable, or nothing if it is unset.
-    fn exported(&self, key: &str) -> Result<String, String> {
+    pub(super) fn exported(&self, key: &str) -> Result<String, String> {
         let Some(attrs) = self.structured else {
             return Ok(self.env.get(key).cloned().unwrap_or_default());
         };
@@ -354,7 +365,7 @@ impl Integrity {
         }
     }
 
-    fn digest(&self) -> &[u8] {
+    pub(super) fn digest(&self) -> &[u8] {
         match self {
             Self::Sha1(digest) => digest,
             Self::Sha512(digest) => digest,
@@ -471,7 +482,7 @@ pub(super) fn realize(
 }
 
 /// The first of `names` in the root of `src`, without following symlinks.
-fn read_lock(src: &Path, names: &[&str], drv: &str) -> Result<Vec<u8>, BuildError> {
+pub(super) fn read_lock(src: &Path, names: &[&str], drv: &str) -> Result<Vec<u8>, BuildError> {
     for name in names {
         if let Some(lock) = read_file(&src.join(name), name, drv)? {
             return Ok(lock);
