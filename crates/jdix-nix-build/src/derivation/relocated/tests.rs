@@ -214,6 +214,36 @@ fn placeholders_resolve_before_relocation_but_keep_the_recipe_as_written() {
     assert!(plan(&joined).is_err());
 }
 
+#[test]
+fn placeholders_resolve_in_variable_names_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().canonicalize().unwrap();
+    let staged = [tool(&store, b"not executed")];
+    let mut doc = placeholder_document();
+    let name = format!("at{}", placeholder("out"));
+    doc["derivations"][SEED]["env"][&name] = json!("x");
+    // Names of different objects stay different names.
+    doc["derivations"][SEED]["env"]["at/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool"] =
+        json!("tool");
+    let plan = |doc: &Value| {
+        let json = serde_json::to_vec(doc).unwrap();
+        RelocatedBuildGraph::from_json(&json, SEED, &store, &staged)
+    };
+    plan(&doc)
+        .unwrap()
+        .run(&mut RelocatedBuildCache::default(), |plan: BuildPlan| {
+            let out = plan.output_path();
+            assert_eq!(plan.env[&format!("at{}", out.display())], "x");
+            assert!(!plan.env.contains_key(&name));
+            Err(BuildError::Invalid("not executed".into()))
+        })
+        .unwrap_err();
+    // Another variable already has that name, so neither may win.
+    doc["derivations"][SEED]["env"]["at/nix/store/55555555555555555555555555555555-seed"] =
+        json!("y");
+    assert!(matches!(plan(&doc), Err(BuildError::Unsupported(_))));
+}
+
 // CI can exercise scheduling, receipts and tree audits without user namespaces.
 // On Linux, only the opt-in sandbox test above launches a builder.
 #[test]
@@ -263,4 +293,85 @@ fn reuse_requires_verified_dependencies_and_propagates_receipt_changes() {
         graph.run(&mut cache, |_| panic!("cache miss")),
         Err(BuildError::Output(path)) if path == calls[0].1
     ));
+}
+
+/// `left` and its input `seed`, with these extra variables in `left`.
+fn left_graph(store: &Path, names: &[String]) -> Result<RelocatedBuildGraph, BuildError> {
+    let mut doc = document();
+    let drvs = doc["derivations"].as_object_mut().unwrap();
+    drvs.retain(|name, _| name == SEED || name == LEFT);
+    for name in names {
+        drvs[LEFT]["env"][name] = json!("x");
+    }
+    let json = serde_json::to_vec(&doc).unwrap();
+    RelocatedBuildGraph::from_json(&json, LEFT, store, &[tool(store, b"not executed")])
+}
+
+/// The environment of `left` as its build prepares it. Only `seed` gets an
+/// output, and no builder runs.
+fn left_env(graph: &RelocatedBuildGraph) -> Result<BTreeMap<String, String>, BuildError> {
+    let mut env = None;
+    let result = graph.run(&mut RelocatedBuildCache::default(), |plan: BuildPlan| {
+        let path = plan.output_path();
+        if plan.env["name"] == "left" {
+            env = Some(plan.env);
+            return Err(BuildError::Invalid("not executed".into()));
+        }
+        fs::create_dir_all(&plan.directory)?;
+        fs::write(&path, "seed")?;
+        Ok(BuiltOutput {
+            recipe_id: plan.id,
+            tree_sha256: output::digest(&path, &plan.inputs)?,
+            path,
+        })
+    });
+    env.ok_or_else(|| result.unwrap_err())
+}
+
+#[test]
+fn a_variable_may_be_named_like_the_base_name_of_an_object() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().canonicalize().unwrap();
+    for (object, reference) in [
+        ("66666666666666666666666666666666-left", placeholder("out")),
+        // A built and a staged input.
+        (
+            "55555555555555555555555555555555-seed",
+            "/nix/store/55555555555555555555555555555555-seed".into(),
+        ),
+        (
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool",
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool".into(),
+        ),
+    ] {
+        let named = format!("at{object}");
+        let graph = left_graph(&store, &[format!("at{reference}"), named.clone()])
+            .unwrap_or_else(|e| panic!("{object}: {e}"));
+        let env = left_env(&graph).unwrap();
+        assert!(env.contains_key(&named), "{object}");
+        let private = format!("at{}/", store.display());
+        assert!(
+            env.keys().any(|name| name.starts_with(&private)),
+            "{object}"
+        );
+    }
+}
+
+#[test]
+fn variables_with_the_same_private_path_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().canonicalize().unwrap();
+    let seed = "at/nix/store/55555555555555555555555555555555-seed".to_owned();
+    // Nothing has to be built to know where a staged input is.
+    let tool = "at/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool".to_owned();
+    let literal = format!("at{}/tool", store.display());
+    assert!(matches!(
+        left_graph(&store, &[tool, literal]),
+        Err(BuildError::Unsupported(_))
+    ));
+    // The path of a built input is known only when its consumer is prepared.
+    let env = left_env(&left_graph(&store, std::slice::from_ref(&seed)).unwrap()).unwrap();
+    let private = env.keys().find(|name| name.starts_with("at")).unwrap();
+    let graph = left_graph(&store, &[seed, private.clone()]).unwrap();
+    assert!(matches!(left_env(&graph), Err(BuildError::Unsupported(_))));
 }

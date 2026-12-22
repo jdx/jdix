@@ -66,6 +66,31 @@ fn reads_of_a_substituted_output_match_the_literal_and_replay_offline() {
                builtins.concatStringsSep "" (builtins.attrNames (builtins.readDir generated))"#,
             Node::Dir(vec![("an", file("")), ("swer", file(""))]),
         ),
+        // Empty, `.` and `..` components are resolved before any symlink,
+        // as in `"${src}/${subdir}/file"` with an empty `subdir`, or crane's
+        // `cargoToml + "/../."`.
+        (
+            r#"let exists = path: builtins.pathExists "${generated}${path}"; in
+               assert builtins.all exists
+                 [ "/" "//" "//name" "/./name" "/sub/../name" "/sub//" "/link/../name" ];
+               assert !(builtins.any exists
+                 [ "//missing" "/name/" "/name/." "//name//x" "/link/../default.nix" ]);
+               assert builtins.attrNames (builtins.readDir "${generated}//sub/") == [ "deep" ];
+               assert builtins.readDir "${generated}/name/../." == builtins.readDir generated;
+               assert import "${generated}/sub/deep/" == "deep";
+               builtins.readFile "${generated}//name""#,
+            Node::Dir(vec![
+                ("link", Node::Link("sub/deep")),
+                ("name", file("answer")),
+                (
+                    "sub",
+                    Node::Dir(vec![(
+                        "deep",
+                        Node::Dir(vec![("default.nix", file(r#""deep""#))]),
+                    )]),
+                ),
+            ]),
+        ),
     ];
     for (read, output) in cases {
         let (root, sources, system) = substituted(read);
