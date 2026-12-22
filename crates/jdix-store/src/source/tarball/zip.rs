@@ -18,9 +18,14 @@ use std::io::{self, Read};
 /// by a DOS or Windows tool are plain files and directories. Stored and
 /// deflated contents are read, and their sizes and CRC-32 are checked.
 /// Encryption, other methods, split archives and names that `unzip` would
-/// change fail with [io::ErrorKind::Unsupported]. Local and central headers
-/// that disagree, overlapping entries and data after the end record are
-/// rejected. Bound the compressed transfer separately.
+/// change fail with [io::ErrorKind::Unsupported]. Such names have an empty or
+/// "." component, a control character, a `;` at the end with or without a version
+/// number, a backslash but no slash, or non-ASCII bytes that `unzip` would not
+/// read as UTF-8. Absolute paths, ".." components, NUL bytes and overlong
+/// names are invalid in every source archive and fail with
+/// [io::ErrorKind::InvalidData] instead. Local and central headers that
+/// disagree, overlapping entries and data after the end record are rejected
+/// too. Bound the compressed transfer separately.
 pub fn nar_from_zip(
     archive: &[u8],
     nar_hash: &str,
