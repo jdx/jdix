@@ -1832,14 +1832,20 @@ fn extra_sha256_sri_padding_is_preserved_in_the_recipe_only() {
         drv.outputs["out"],
         "/nix/store/lyjr1s2x9ycq3d6j99pjmn7w2ky5dzwf-hash-probe"
     );
-    for invalid in [
+    // Nix 2.36.0 gives each of these the same output path too.
+    for loose in [
         padded.replace("8==", "9=="), // nonzero trailing bits
-        padded.replace("8==", "=="),  // short digest
         padded.replace("8==", "8=A"),
         format!("{padded}="),
     ] {
-        assert!(plan(&invalid).is_err(), "{invalid}");
+        let result = plan(&loose).unwrap();
+        let actual = &result.derivations[&result.drv_path];
+        assert_eq!(actual.json["env"]["outputHash"], loose);
+        assert_eq!(actual.json["outputs"]["out"]["hash"], canonical);
+        assert_eq!(actual.outputs["out"], drv.outputs["out"]);
     }
+    let short = padded.replace("8==", "==");
+    assert!(plan(&short).is_err(), "{short}");
 }
 
 #[test]
@@ -1875,12 +1881,14 @@ fn trailing_whitespace_on_sri_output_hash_is_preserved_in_the_recipe_only() {
         drv.outputs["out"],
         "/nix/store/4mpdrjihdavh8b0hxy640pfih6y6ncz5-t"
     );
-    // Padded SRI accepts trailing ASCII whitespace (space, tab, CRLF, LF LF, FF).
+    // Nix ignores whatever follows the padding.
     for (suffix_expr, suffix_raw) in [
         (format!("\"{canonical} \""), " "),
         (format!("\"{canonical}\\t\""), "\t"),
         (format!("\"{canonical}\\r\\n\""), "\r\n"),
         (format!("\"{canonical}\\n\\n\""), "\n\n"),
+        // nixpkgs' azure-mgmt-devtestlabs 4.0.0 ends in a stray letter.
+        (format!("\"{canonical}r\""), "r"),
         (
             format!("builtins.fromJSON \"\\\"{canonical}\\\\u000c\\\"\""),
             "\x0c",
