@@ -13,6 +13,7 @@ mod ghc_iface;
 mod ghc_pkg_db;
 mod gnu_archive;
 mod jimage;
+mod large;
 #[cfg(target_os = "linux")]
 mod link;
 mod nixpkgs;
