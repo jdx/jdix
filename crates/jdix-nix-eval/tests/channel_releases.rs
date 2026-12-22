@@ -45,6 +45,11 @@ fn channel_declarations_match_only_the_corresponding_release() {
             "https://channels.nixos.org/nixos-unstable-small/nixexprs.tar.xz",
             "https://releases.nixos.org/nixos/unstable-small/nixos-26.05pre982961.0123456789ab/nixexprs.tar.xz",
         ),
+        // The archive of a small stable channel has the name of the series.
+        (
+            "https://channels.nixos.org/nixos-25.05-small/nixexprs.tar.xz",
+            "https://releases.nixos.org/nixos/25.05-small/nixos-25.05.813814.0123456789ab/nixexprs.tar.xz",
+        ),
         // The older spelling redirects to the same channel.
         (
             "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.xz",
@@ -75,6 +80,19 @@ fn channel_declarations_match_only_the_corresponding_release() {
     ] {
         assert!(reconcile(&flake(&wrong), &lock(&wrong, RELEASE).to_string()).is_err());
     }
+}
+
+#[test]
+fn a_small_stable_channel_is_distinct_from_the_full_one() {
+    let small = STABLE.replace("25.05", "25.05-small");
+    let archive = ARCHIVE.replace("25.05/", "25.05-small/");
+    let check = |channel: &str, url: &str| {
+        reconcile(&flake(channel), &lock(channel, url).to_string()).is_ok()
+    };
+    assert!(check(&small, &archive));
+    assert!(!check(STABLE, &archive));
+    assert!(!check(&small, ARCHIVE));
+    assert!(!check(&small.replace("25.05", "25.11"), &archive));
 }
 
 #[test]
@@ -215,6 +233,11 @@ fn transport_and_lock_reject_malformed_release_keys() {
         ARCHIVE.replace(".org/", ".org@other.invalid/"),
         ARCHIVE.replace("25.05/", "25.11/"),
         ARCHIVE.replace("25.05/", "unstable/"),
+        ARCHIVE.replace("25.05/", "25.11-small/"),
+        ARCHIVE.replace("25.05/", "25.05-large/"),
+        ARCHIVE.replace("25.05/", "-small/"),
+        ARCHIVE.replace("25.05/", "25.05-small-small/"),
+        ARCHIVE.replace("25.05", "25.05-small"),
         ARCHIVE.replace("25.05/", "25.05/../25.05/"),
         ARCHIVE.replace("25.05", "25.06"),
         ARCHIVE.replace("25.05", "5.05"),
