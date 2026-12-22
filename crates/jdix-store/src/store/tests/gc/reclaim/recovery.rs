@@ -287,8 +287,7 @@ fn retry_after_detach_preserves_survivor_age_and_obeys_a_new_owner() -> io::Resu
 fn recovers_a_detach_interrupted_before_the_root_was_resealed() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = interrupted(tmp.path(), "renamed")?;
-    let mode = fs::Permissions::from_mode(crate::store::PUBLISHING.into());
-    fs::set_permissions(store.join(TRASH), mode)?;
+    fs::set_permissions(store.join(TRASH), fs::Permissions::from_mode(0o1755))?;
     let registry = Registry::open(&store)?;
     let cache = package();
     registry.reclaim(&cache.client, 2, 0, 0, || Ok(vec![]))?;
