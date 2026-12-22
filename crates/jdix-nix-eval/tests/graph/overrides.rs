@@ -88,6 +88,10 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "gitlab:sample/original?dir=flakes/library&host=gitlab.example.org",
         "gitlab:sample/original?ref=main&host=gitlab.example.org",
         "gitlab:sample/original/main?host=gitlab.example.org&dir=flakes/library",
+        "gitlab:sample/original/deadbeef?host=gitlab.example.org",
+        "gitlab:sample/original?ref=deadbeef&host=gitlab.example.org",
+        "gitlab:sample/original?host=gitlab.example.org&ref=deadbeef",
+        "gitlab:sample/original/deadbeef?host=gitlab.example.org&dir=flakes/library",
     ] {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
@@ -107,6 +111,24 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         assert!(
             matches!(check(&helpers, &child), Err(Error::Inputs(_))),
             "{query}"
+        );
+    }
+    // An abbreviated GitLab commit has at least eight lower-case digits.
+    for tail in [
+        "/deadbee?host=gitlab.example.org",
+        "/DEADBEEF?host=gitlab.example.org",
+        "/deadbeef?host=gitlab.example.org&ref=main",
+        "/deadbeef?host=gitlab.example.org/x",
+        "?ref=deadbee&host=gitlab.example.org",
+        "?rev=deadbeef&host=gitlab.example.org",
+    ] {
+        let child = consumer.replace(
+            "github:sample/original",
+            &format!("gitlab:sample/original{tail}"),
+        );
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{tail}"
         );
     }
     let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;

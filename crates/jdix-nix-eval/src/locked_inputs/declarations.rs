@@ -447,7 +447,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
             "owner" | "repo" => component(text),
             "host" => super::fetch::hostname(text),
             "dir" => subdirectory(text),
-            "ref" => github_ref(text),
+            "ref" => gitlab_ref(text, None),
             "rev" => revision(text),
             _ => true,
         }));
