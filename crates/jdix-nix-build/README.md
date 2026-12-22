@@ -74,25 +74,7 @@ A derivation with `__structuredAttrs = true` is built as Nix 2.36 builds it. Its
 
 The file contents follow the official binary byte for byte, including its quirks. Numbers in `.attrs.sh` are truncated to 32 bits. A float appears there only if it is integral in single precision. `true` becomes `1` and `false` an empty word. The one known difference is in `.attrs.json`: floats use the shortest digits that read back exactly, where Nix's JSON library occasionally prints a longer form, such as `9.999999999999999e+22` for `1e23`.
 
-The checks in `outputChecks.<name>` apply to output `<name>` after the reference scan and the cycle check:
-
-- `allowedReferences` and `disallowedReferences` apply to the output's references.
-- `allowedRequisites` and `disallowedRequisites` apply to its runtime closure, which always includes the output itself and includes any sibling output it refers to.
-- Each list holds store paths, or output names such as `"out"` or `"dev"` for those outputs of the derivation. A self-reference fails `allowedReferences` unless the list contains the output's own name. A name the derivation lacks is invalid.
-- `maxSize` limits the output's NAR size in bytes.
-
-A failed check returns `BuildError::Disallowed` or `BuildError::TooLarge`, naming the output, and removes the build directory. As in Nix 2.36, `ignoreSelfRefs`, unknown keys and checks for outputs the derivation lacks have no effect, and the top-level `allowedReferences` and similar attributes are ignored. `maxClosureSize` returns `BuildError::Unsupported`, because cached objects carry no NAR sizes. So do non-empty `exportReferencesGraph`, `passAsFile`, `requiredSystemFeatures`, `impureEnvVars`, `unsafeDiscardReferences`, `outputHash*` and `__`-prefixed attributes. The `outputs` list must name each output of the derivation once. Every string in the attributes, keys included, must be a literal store reference the build can see.
-
-### Reference constraints
-
-A derivation without structured attributes can constrain its outputs with the variables `allowedReferences`, `allowedRequisites`, `disallowedReferences` and `disallowedRequisites`. Store-path builds enforce them after the build and before the result is returned, with the same errors as `outputChecks`. As in Nix 2.36:
-
-- Each variable is a whitespace-separated list of store paths and output names, and applies to every output of the derivation. Any other entry is invalid, and fails planning.
-- An allowlist that is present but empty permits nothing. That is what `[ ]`, `null` and `false` all become. An empty denylist has no effect.
-- The references lists check a self-reference like any other, so `allowedReferences` must name the output for it to refer to itself.
-- The requisites lists never apply to the output itself, only to the rest of its runtime closure, sibling outputs included. This differs from `outputChecks`.
-
-A development shell's root ignores these variables, since its outputs are never built. Pre-relocated builds reject them when they are not empty, and reject an allowlist even then.
+Non-empty `exportReferencesGraph`, `passAsFile`, `requiredSystemFeatures`, `impureEnvVars`, `unsafeDiscardReferences`, `outputHash*` and `__`-prefixed attributes return `BuildError::Unsupported`. The `outputs` list must name each output of the derivation once. Every string in the attributes, keys included, must be a literal store reference the build can see.
 
 ### Local graphs
 

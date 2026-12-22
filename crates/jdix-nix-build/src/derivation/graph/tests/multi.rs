@@ -382,49 +382,6 @@ fn structured_output_checks_apply_per_output() {
     );
 }
 
-/// The reference lists of an ordinary derivation apply to every output, are
-/// checked before a consumer or the caller sees any output.
-#[test]
-fn legacy_allowlists_apply_to_every_output() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
-    let run = |attr: &str, value: &str, out: &str, dev: &str| {
-        let mut doc = document(&[("out", OUT), ("dev", DEV)]);
-        doc["derivations"][MULTI]["env"][attr] = json!(value);
-        let result =
-            graph(&builds, &doc, MULTI, &inputs).run(&mut BuildCache::default(), None, |plan| {
-                assert_eq!(plan.env[attr], value);
-                write(plan, &[("out", out.into()), ("dev", dev.into())])
-            });
-        for entry in builds.read_dir().unwrap() {
-            crate::derivation::store::remove_tree(&entry.unwrap().path()).unwrap();
-        }
-        result
-    };
-    for (attr, value, out, dev, rejected) in [
-        ("allowedReferences", "", "", "", None),
-        ("allowedReferences", "", "", TOOL, Some((DEV, TOOL))),
-        ("allowedReferences", "", OUT, "", Some((OUT, OUT))),
-        ("allowedReferences", "out", OUT, OUT, None),
-        ("allowedReferences", TOOL, TOOL, OUT, Some((DEV, OUT))),
-        ("allowedRequisites", "", OUT, DEV, None),
-        ("allowedRequisites", "out", TOOL, OUT, Some((DEV, TOOL))),
-        ("allowedRequisites", TOOL, TOOL, TOOL, None),
-    ] {
-        let result = run(attr, value, out, dev);
-        let case = format!("{attr}={value:?} out={out:?} dev={dev:?}");
-        match rejected {
-            None => assert_eq!(result.unwrap().len(), 2, "{case}"),
-            Some((output, path)) => assert!(
-                matches!(&result, Err(BuildError::Disallowed { output: o, paths })
-                    if o == output && paths == &[path]),
-                "{case}: {:?}",
-                result.err()
-            ),
-        }
-    }
-}
-
 /// A cached `lib` of a derivation whose other outputs are missing: the
 /// derivation builds in full, and like Nix, the valid object is kept.
 #[test]

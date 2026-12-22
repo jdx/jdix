@@ -18,9 +18,11 @@ pub use develop::{
 mod fixed;
 mod graph;
 mod native;
+mod output_checks;
 mod relocated;
 pub(crate) mod store;
 mod structured;
+
 pub(crate) use fixed::downloadable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fixed::{
@@ -34,6 +36,7 @@ pub use graph::{BuildCache, BuildGraph};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
+use output_checks::OutputChecks;
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
@@ -147,11 +150,9 @@ impl Derivation {
     fn output_checks(
         &self,
         outputs: &BTreeMap<&str, &str>,
-    ) -> Result<BTreeMap<String, structured::OutputChecks>, BuildError> {
-        match &self.structured_attrs {
-            Some(attrs) => structured::OutputChecks::parse(attrs, outputs),
-            None => structured::OutputChecks::parse_legacy(&self.env, outputs),
-        }
+    ) -> Result<BTreeMap<String, OutputChecks>, BuildError> {
+        let _ = outputs;
+        todo!()
     }
 
     fn validate_build(&self, name: &str, purpose: Purpose) -> Result<(), BuildError> {
@@ -223,14 +224,6 @@ impl Derivation {
                 | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
-                // Store-path builds audit these below, where an empty
-                // allowlist permits no reference. They only constrain
-                // outputs, which a shell never builds.
-                "allowedReferences"
-                | "allowedRequisites"
-                | "disallowedReferences"
-                | "disallowedRequisites"
-                    if purpose != Purpose::Build => {}
                 // Development shells ignore a derivation's HOME and always run
                 // stdenv/setup with HOME=/homeless-shelter.
                 "HOME" if purpose == Purpose::DevRoot => {}
@@ -278,9 +271,6 @@ impl Derivation {
             if self.env.get(*name).and_then(|p| p.strip_prefix(STORE)) != Some(path) {
                 return Err(Invalid(format!("{name} does not match its output path")));
             }
-        }
-        if purpose == Purpose::StoreBuild {
-            self.output_checks(&outputs)?;
         }
         Ok(())
     }

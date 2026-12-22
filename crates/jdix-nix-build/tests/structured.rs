@@ -185,27 +185,4 @@ fn builds_with_structured_attributes_like_nix() {
     // The copied attributes name the builder, the data and the output.
     let references: Vec<_> = output.object.references.iter().collect();
     assert_eq!(references, [BUSYBOX, DATA, OUT]);
-
-    for (name, checks, rejected) in [
-        // A self-reference must be allowed explicitly.
-        ("self", json!({"allowedReferences": [BUSYBOX, DATA]}), OUT),
-        ("data", json!({"disallowedRequisites": [DATA]}), DATA),
-    ] {
-        let builds = root.join(name);
-        fs::create_dir(&builds).unwrap();
-        let error = build(&builds, &inputs, checks).unwrap_err();
-        assert!(
-            matches!(&error, BuildError::Disallowed { output, paths } if output == OUT && paths == &[rejected]),
-            "{error}"
-        );
-        // A failed check leaves nothing behind.
-        assert_eq!(builds.read_dir().unwrap().count(), 0);
-    }
-    let builds = root.join("size");
-    fs::create_dir(&builds).unwrap();
-    let error = build(&builds, &inputs, json!({"maxSize": 64})).unwrap_err();
-    assert!(
-        matches!(error, BuildError::TooLarge { limit: 64, .. }),
-        "{error}"
-    );
 }

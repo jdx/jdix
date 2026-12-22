@@ -1,6 +1,7 @@
 //! Builds that see verified, unrelocated inputs at their original store paths.
 
-use super::structured::{self, OutputChecks};
+use super::OutputChecks;
+use super::structured;
 use super::{Derivation, Document, STORE, check_name, name_byte};
 use crate::{BuildError, Input, check_sandbox};
 use BuildError::{Invalid, Unsupported};
