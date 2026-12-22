@@ -443,7 +443,8 @@ pub(super) fn realize(
     Ok(())
 }
 
-/// The first of `names` in the root of `src`, without following symlinks.
+/// The first of `names` in the root of `src`, without following symlinks. Like
+/// the build phases' `-f` test, skip a directory.
 pub(super) fn read_lock(src: &Path, names: &[&str], drv: &str) -> Result<Vec<u8>, BuildError> {
     let failed = |reason: String| BuildError::Fixed {
         drv: drv.to_owned(),
@@ -456,6 +457,9 @@ pub(super) fn read_lock(src: &Path, names: &[&str], drv: &str) -> Result<Vec<u8>
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
+        if meta.is_dir() {
+            continue;
+        }
         if !meta.is_file() {
             return Err(failed(format!("{name} is not a regular file")));
         }
