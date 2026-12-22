@@ -397,11 +397,21 @@ fn a_missing_plain_url_keeps_the_kind_its_flag_selects() {
         ("tarball", plain, ""),
         ("tarball", named, ""),
         ("tarball", named, source),
+        // Only the path can name an archive, not the host.
+        ("file", "https://example.zip", source),
+        ("file", "http://example.zip", source),
+        ("file", "https://example.zip/x", source),
+        ("tarball", "http://example.zip", ""),
     ] {
         let found = run(kind, url, flag).unwrap();
         assert_eq!(names(&found), ["lib"], "{kind} {url} {flag}");
     }
-    for (kind, url, flag) in [("file", plain, ""), ("tarball", plain, source)] {
+    for (kind, url, flag) in [
+        ("file", plain, ""),
+        ("tarball", plain, source),
+        ("tarball", "https://example.zip", source),
+        ("tarball", "http://example.zip", source),
+    ] {
         let err = run(kind, url, flag).unwrap_err();
         assert!(
             matches!(err.root(), Error::Inputs(_)),
@@ -539,5 +549,118 @@ fn a_node_without_a_hash_is_never_a_source() {
     for missing in [&[][..], &["parent"]] {
         let err = data.run(&flake, &lock, &given, missing).unwrap_err();
         assert!(matches!(err.root(), Error::Inputs(_)), "{err}");
+    }
+}
+
+/// A `parent` flake with a relative input `sub`, which has its own `inner`.
+struct Nested {
+    parent: Archive,
+    nodes: Value,
+}
+
+impl Nested {
+    fn new(data: &Fixture) -> Self {
+        let parent = archive(&[
+            (
+                "flake.nix",
+                r#"{
+  inputs.sub.url = "path:./sub";
+  outputs = { self, sub }: { name = "parent-" + sub.name; };
+}"#,
+            ),
+            (
+                "sub/flake.nix",
+                r#"{
+  inputs.inner.url = "path:./inner";
+  outputs = { self, inner }: { name = "sub-" + inner.name; };
+}"#,
+            ),
+            (
+                "sub/inner/flake.nix",
+                r#"{ outputs = { self }: { name = "inner"; }; }"#,
+            ),
+        ]);
+        let mut top = github("parent", &parent.hash);
+        top["inputs"] = json!({ "sub": "sub" });
+        let mut sub = relative::node("./sub", json!(["parent"]));
+        sub["inputs"] = json!({ "inner": "inner" });
+        let nodes = json!({
+            "lib": github("lib", &data.lib.hash),
+            "parent": top,
+            "sub": sub,
+            "inner": relative::node("./inner", json!(["parent", "sub"])),
+        });
+        Self { parent, nodes }
+    }
+}
+
+#[test]
+fn a_relative_input_inside_a_missing_flake_is_missing_too() {
+    let data = Fixture::new();
+    let nested = Nested::new(&data);
+    let lock = lock(
+        nested.nodes.clone(),
+        json!({
+            "lib": "lib",
+            "parent": "parent",
+            "one": ["parent", "sub"],
+            "two": ["parent", "sub", "inner"],
+        }),
+    );
+    let follows = r#"inputs.one.follows = "parent/sub"; inputs.two.follows = "parent/sub/inner";"#;
+    let all = [("lib", &data.lib), ("parent", &nested.parent)];
+    for (used, expected, name) in [
+        ("inputs.lib.name", None, "lib"),
+        (
+            r#"inputs.lib.name + (if inputs ? two then "" else "x")"#,
+            None,
+            "lib",
+        ),
+        ("inputs.parent.name", Some("parent"), "parent-sub-inner"),
+        ("inputs.one.name", Some("sub"), "sub-inner"),
+        ("inputs.two.name", Some("inner"), "inner"),
+        (
+            r#"if (builtins.tryEval inputs.two.name).success then "inner" else "b""#,
+            Some("inner"),
+            "inner",
+        ),
+    ] {
+        let flake = root(follows, used);
+        let complete = data.run(&flake, &lock, &all, &[]).unwrap();
+        assert_eq!(names(&complete), [name], "{used}");
+        let without = data.run(&flake, &lock, &all[..1], &["parent"]);
+        match expected {
+            None => assert_eq!(without.unwrap().drv_path, complete.drv_path),
+            Some(input) => {
+                let reason = unavailable(without.unwrap_err(), input);
+                assert!(reason.ends_with("host is gone"), "{reason}");
+                assert_eq!(reason.contains("part of \"parent\""), input != "parent");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lock_cannot_place_a_relative_input_in_a_missing_flake() {
+    let data = Fixture::new();
+    let nested = Nested::new(&data);
+    // `lib` declares no input, and the root does not declare "sub" either.
+    for owner in ["lib", "root"] {
+        let mut nodes = nested.nodes.clone();
+        nodes["parent"].as_object_mut().unwrap().remove("inputs");
+        let mut inputs = json!({ "lib": "lib", "parent": "parent" });
+        let edges = json!({ "sub": "sub" });
+        if owner == "lib" {
+            nodes["lib"]["inputs"] = edges;
+        } else {
+            inputs["sub"] = json!("sub");
+        }
+        let lock = lock(nodes, inputs);
+        for name in ["inputs.lib.name", "inputs.parent.name"] {
+            let err = data
+                .run(&root("", name), &lock, &[("lib", &data.lib)], &["parent"])
+                .unwrap_err();
+            assert!(matches!(err.root(), Error::Inputs(_)), "{owner}: {err}");
+        }
     }
 }

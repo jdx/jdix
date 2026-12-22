@@ -1,7 +1,7 @@
 //! Parse `.gitattributes` files and apply `eol=crlf` checkout line-ending
 //! conversion for native `fetchgit` checkouts.
 
-use super::invalid;
+use super::{invalid, too_large};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -169,7 +169,7 @@ impl AttributeStack {
     /// Parse a `.gitattributes` blob at `dir_depth` and push its rules.
     pub(super) fn push(&mut self, dir_depth: usize, data: &[u8]) -> io::Result<()> {
         if data.len() > MAX_GITATTRIBUTES_BYTES {
-            return Err(invalid(".gitattributes exceeds size limit"));
+            return Err(too_large(".gitattributes exceeds size limit"));
         }
         let remaining = MAX_GITATTRIBUTES_RULES.saturating_sub(self.total_rules);
         let allow_macros = dir_depth == 0;
@@ -311,7 +311,7 @@ fn lf_to_crlf<'a>(contents: &'a [u8], max_bytes: usize) -> io::Result<Cow<'a, [u
         .len()
         .checked_add(lone_lf)
         .filter(|&len| len <= max_bytes)
-        .ok_or_else(|| invalid("source archive exceeds size limit"))?;
+        .ok_or_else(|| too_large("source archive exceeds size limit"))?;
     let mut out = Vec::with_capacity(out_len);
     prev = 0;
     for &b in contents {
@@ -355,7 +355,7 @@ fn parse_gitattributes(
                 && !raw_macros.contains_key(name)
                 && macros.len() + raw_macros.len() >= MAX_GITATTRIBUTES_MACROS
             {
-                return Err(invalid(".gitattributes exceeds macro limit"));
+                return Err(too_large(".gitattributes exceeds macro limit"));
             }
             raw_macros.insert(name.to_vec(), &after_prefix[name_end..]);
         }
@@ -401,7 +401,7 @@ fn parse_gitattributes(
             continue;
         }
         if rules.len() >= max_rules {
-            return Err(invalid(".gitattributes exceeds rule limit"));
+            return Err(too_large(".gitattributes exceeds rule limit"));
         }
         let pattern = compile_pattern(&pattern_bytes);
         rules.push(Rule { pattern, tokens });
