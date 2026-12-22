@@ -19,6 +19,9 @@ mod git;
 
 const REQUEST: Error =
     Error::Unsupported("builtins.fetchTree expects a pinned GitHub or shallow Git request");
+const GIT_HOST: Error = Error::Unsupported(
+    "builtins.fetchTree of Git from a host other than github.com, gitlab.com, codeberg.org or git.sr.ht",
+);
 const TARBALL: Error = Error::Unsupported("builtins.fetchTarball expects an HTTPS URL");
 const FETCHURL: Error = Error::Unsupported("builtins.fetchurl expects an HTTPS URL");
 // Nix reads an empty hash as SHA-256 zero, fetches and then reports the
@@ -413,7 +416,13 @@ impl<'a> Eval<'a> {
         // SourceOptions rejects duplicate URL/revision pairs before evaluation.
         let Some(tree) = self.git_trees.iter().find(|p| p.url == url && p.rev == rev) else {
             // Keep arbitrary locations out of typed requests and diagnostics.
-            FetchPin::shallow_request(&url, &rev, hash.as_deref()).ok_or(REQUEST)?;
+            FetchPin::shallow_request(&url, &rev, hash.as_deref()).ok_or_else(|| {
+                if FetchPin::unsupported_git_host(&url, &rev, hash.as_deref()) {
+                    GIT_HOST
+                } else {
+                    REQUEST
+                }
+            })?;
             if self.fetched.fetcher.is_some() {
                 let request = LockedFetch::Git {
                     url,
@@ -631,6 +640,8 @@ impl<'a> Eval<'a> {
 
     // The locked NAR hash of a matching pin, with its tree when the pin's
     // metadata lets the lock serve it. None when the lock has no such pin.
+    // GitHub ignores ASCII case in names, and a lock may spell one repository
+    // in several ways.
     fn github_tree(
         &mut self,
         owner: &str,
@@ -641,10 +652,11 @@ impl<'a> Eval<'a> {
         // when the first candidate matches. Never select by label order.
         let cost = 128 + owner.len() + repo.len() + rev.len();
         self.charge(cost.saturating_mul(self.github_trees.len()))?;
-        let mut matching = self
-            .github_trees
-            .iter()
-            .filter(|(pin, _)| pin.owner == owner && pin.repo == repo && pin.rev == rev);
+        let mut matching = self.github_trees.iter().filter(|(pin, _)| {
+            pin.owner.eq_ignore_ascii_case(owner)
+                && pin.repo.eq_ignore_ascii_case(repo)
+                && pin.rev == rev
+        });
         let Some((pin, id)) = matching.next() else {
             return Ok(None);
         };

@@ -159,6 +159,29 @@ fn repeated_small_overlays_fit_the_normal_budget() {
 }
 
 #[test]
+fn an_overlay_does_not_pay_for_the_fields_it_shares() {
+    // 200 copies of the base would take 26 MB of the 8 MiB budget.
+    let source = r#"
+      let
+        field = i: { name = toString i; value = throw "unused"; };
+        base = builtins.listToAttrs (builtins.genList field 4096);
+        overlay = i: (base // { answer = i; }).answer == i;
+      in builtins.all overlay (builtins.genList (i: i) 200)
+    "#;
+    assert_eq!(evaluate(source), Ok(Value::Bool(true)));
+    // An overlay still pays for its own fields.
+    let source = r#"
+      let
+        field = i: { name = toString i; value = i; };
+        base = builtins.listToAttrs (builtins.genList field 4096);
+        some = builtins.listToAttrs (builtins.genList field 512);
+        overlay = _: (base // some) ? "1";
+      in builtins.all overlay (builtins.genList (i: i) 200)
+    "#;
+    assert_eq!(evaluate(source), Err(Error::Limit));
+}
+
+#[test]
 fn chained_overlays_keep_the_last_thunk_and_fit_the_normal_budget() {
     let source = r#"
       let

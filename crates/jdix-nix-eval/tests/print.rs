@@ -198,6 +198,21 @@ fn describe_functions_by_binding_name_and_position() {
         show("let\n  id =\n    v: v;\nin id"),
         "«lambda id @ «string»:3:5»"
     );
+    // A function that a named function directly returns has the same name.
+    assert_eq!(
+        show(
+            "let s = { f = x: (y: { a }: x); g = x: { h = y: x; }; }; in [ (s.f 1) (s.f 1 2) (s.g 1) ]"
+        ),
+        "[ «lambda f @ «string»:1:19» «lambda f @ «string»:1:22» { h = «lambda h @ «string»:1:46»; } ]"
+    );
+    assert_eq!(
+        show("{ f = let z = 1; in x: z; g = (x: y: x) 1; }"),
+        "{ f = «lambda @ «string»:1:21»; g = «lambda @ «string»:1:35»; }"
+    );
+    assert_eq!(
+        show(r#"{ "a b" = x: x; "if" = x: x; or = x: x; }"#),
+        r#"{ "a b" = «lambda "a b" @ «string»:1:11»; "if" = «lambda "if" @ «string»:1:24»; or = «lambda or @ «string»:1:35»; }"#
+    );
     // A function in a list or returned by a call keeps its own name, if any.
     assert_eq!(
         show("[ (a: a) ((f: f) (b: b)) ]"),
@@ -696,4 +711,104 @@ fn print_failing_members_inline_in_display_mode() {
     let err = Printed::Error("unused".into());
     assert_eq!(err.to_json().unwrap_err().to_string(), "unused");
     assert_eq!(err.to_raw().unwrap_err().to_string(), "unused");
+}
+
+#[test]
+fn paths_below_the_root_directory_compare_by_their_text() {
+    for source in [
+        "!(./b < /a) && /a < ./b && ./b < /c",
+        "./b == /b && /b == ./b && ./b != /c && !(./b < /b)",
+        "./. == /. && ./. < /b && !(./b < /.)",
+    ] {
+        let mut expression = Expression::new(source);
+        expression.root_dir = Some(std::path::Path::new("/"));
+        let printed = CompatibilityTarget::Nix2_36
+            .evaluate_printed(&expression)
+            .unwrap();
+        assert_eq!(printed.to_string(), "true", "{source}");
+    }
+}
+
+#[test]
+fn printing_asks_for_the_outputs_it_reads() {
+    use jdix_nix_eval::verified::{FlakeClosure, ImportedOutput, OutputRealizer};
+    use std::cell::OnceCell;
+
+    struct Known<'a> {
+        producer: OnceCell<(FlakeClosure, String)>,
+        output: &'a LargeSource<'a>,
+    }
+    impl<'a> OutputRealizer<'a> for &'a Known<'a> {
+        fn realize(&self, producer: &FlakeClosure) -> Option<ImportedOutput<'a>> {
+            let this: &'a Known<'a> = self;
+            let path = producer.outputs()["out"].clone();
+            let known = (producer.clone(), path);
+            assert!(this.producer.set(known).is_ok(), "asked twice");
+            let (producer, path) = this.producer.get().unwrap();
+            Some(ImportedOutput::from_trusted_output(producer, path, this.output).unwrap())
+        }
+    }
+    struct Refuse;
+    impl<'a> OutputRealizer<'a> for Refuse {
+        fn realize(&self, _: &FlakeClosure) -> Option<ImportedOutput<'a>> {
+            None
+        }
+    }
+
+    let (nar, hash) = archive(&[("default.nix", "{ a = 1; }")]);
+    let output = LargeSource::verify(&nar, &hash).unwrap();
+    let source = r#"{ outputs = { self }: rec {
+        generated = derivation {
+          name = "generated";
+          system = "x86_64-linux";
+          builder = "/never-run";
+        };
+        value = [ (import generated) (import generated).a ];
+      }; }"#;
+    let (nar, hash) = archive(&[("flake.nix", source)]);
+    let root = LargeSource::verify(&nar, &hash).unwrap();
+    fn print(
+        root: &LargeSource<'_>,
+        (attribute, apply): (Attribute<'_>, Option<&str>),
+        options: SourceOptions<'_>,
+    ) -> Result<EvaluatedAttribute, Error> {
+        let mut request = AttributeRequest::new(attribute);
+        request.apply = apply;
+        let inputs = BTreeMap::new();
+        evaluate_attribute(ROOT_LOCK, root, "", &inputs, SYSTEM, request, options)
+    }
+    for (attribute, apply, expected) in [
+        (Attribute::Fragment("value"), None, "[ { a = 1; } 1 ]"),
+        (
+            Attribute::Fragment("generated"),
+            Some("x: (import x).a"),
+            "1",
+        ),
+        (Attribute::Outputs, Some("x: x.value"), "[ { a = 1; } 1 ]"),
+    ] {
+        let known = Known {
+            producer: OnceCell::new(),
+            output: &output,
+        };
+        let known = &known;
+        let options = SourceOptions {
+            realizer: Some(&known),
+            ..Default::default()
+        };
+        let printed = print(&root, (attribute, apply), options).unwrap();
+        assert_eq!(printed.value.to_string(), expected);
+        assert!(known.producer.get().is_some());
+
+        for realizer in [None, Some(&Refuse as &dyn OutputRealizer<'_>)] {
+            let options = SourceOptions {
+                realizer,
+                ..Default::default()
+            };
+            let error = print(&root, (attribute, apply), options).unwrap_err();
+            assert!(
+                matches!(error.root(), Error::UnrealizedOutput { output, .. } if output == "out"),
+                "{error}"
+            );
+        }
+    }
 }
