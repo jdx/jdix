@@ -201,6 +201,19 @@ fn program(path: &str) -> Vec<u8> {
     )
 }
 
+/// A program linked with `-use-runtime`, whose first line is partly in a
+/// section of its own.
+fn chosen_runtime(path: &str) -> Vec<u8> {
+    bytecode(
+        "#!",
+        &[
+            (b"RNTM", format!("{path}/bin/ocamlrun\n").into_bytes()),
+            (b"CODE", vec![0x54, 0, 0, 0]),
+            (b"DATA", tree(path).marshal()),
+        ],
+    )
+}
+
 fn launch_info(path: &str) -> Vec<u8> {
     let mut bytes = format!("sh\n{path}/bin\0\n").into_bytes();
     bytes.extend(support::elf(
@@ -240,6 +253,7 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
         ("a.cmo", library(b'O', &units[1..2], path)),
         ("a.cma", library(b'A', &units, path)),
         ("a.byte", program(path)),
+        ("runtime.byte", chosen_runtime(path)),
         ("runtime-launch-info", launch_info(path)),
         (
             "darwin/runtime-launch-info",
@@ -343,6 +357,14 @@ fn refuses_references_outside_strings() {
             "#!/bin/ocamlrun\n",
             &[(b"XTRA", tree(&store.store_path).marshal())],
         ),
+        // Only the first section can be part of the first line.
+        bytecode(
+            "#!/bin/ocamlrun\n",
+            &[
+                (b"CODE", vec![]),
+                (b"RNTM", format!("{}\n", store.store_path).into_bytes()),
+            ],
+        ),
         // Not the single digest that ends a `.cmx`.
         object(b'Y', &[plain(), digest]),
         // The length of the next string, `-`, completes a reference that no
@@ -363,6 +385,7 @@ fn refuses_references_outside_strings() {
 #[test]
 fn refuses_compiled_ocaml_files_of_another_layout() {
     let (store, _) = fixture();
+    let path = &store.store_path;
     let value = || tree(&store.store_path).marshal();
     // Compressed, and too large for the short header.
     let other_header = |last| {
@@ -422,6 +445,17 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
         (
             "debugging data without a count",
             bytecode("#!/bin/ocamlrun\n", &[(b"DBUG", value())]),
+        ),
+        (
+            "first line without an end",
+            bytecode(
+                "#!",
+                &[(b"RNTM", format!("{path}/bin/ocamlrun").into_bytes())],
+            ),
+        ),
+        (
+            "binary first line",
+            bytecode("#!", &[(b"RNTM", format!("{path}\0\x01\n").into_bytes())]),
         ),
         (
             "binary header",
@@ -633,7 +667,7 @@ fn refuses_every_truncated_compiled_ocaml_file() {
     let (store, _) = fixture();
     for (name, bytes) in files(&store.store_path) {
         // A program loses its magic, and a launcher only the end of its program.
-        if name == "a.byte" || name.ends_with("runtime-launch-info") {
+        if name.ends_with(".byte") || name.ends_with("runtime-launch-info") {
             continue;
         }
         let first = memchr::memmem::find(&bytes, store.store_path.as_bytes()).unwrap();
@@ -695,7 +729,7 @@ fn renaming_the_store_changes_compiled_ocaml_files() {
         binary::rewrite(&mut bytes, &paths, &mut report).unwrap();
         assert!(bytes == expected, "{name}");
         // Files without a leading magic are changed uncounted.
-        let counted = name != "a.byte" && !name.ends_with("runtime-launch-info");
+        let counted = !name.ends_with(".byte") && !name.ends_with("runtime-launch-info");
         assert_eq!(report.ocaml_files_changed, usize::from(counted), "{name}");
     }
 }
@@ -703,7 +737,7 @@ fn renaming_the_store_changes_compiled_ocaml_files() {
 proptest! {
     #[test]
     fn fuzz_damaged_compiled_ocaml_files_never_panic_or_resize(
-        file in 0..10usize,
+        file in 0..11usize,
         damage in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
     ) {
         let (store, paths) = fixture();

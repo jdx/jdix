@@ -1,9 +1,12 @@
 #[cfg(any(target_os = "macos", feature = "fuzzing", test))]
 pub(crate) mod adhoc;
 mod archive;
+mod beam;
 mod jimage;
 mod ocaml;
+pub(crate) mod phar;
 pub(crate) mod python;
+mod split;
 pub(crate) mod zsh;
 
 use crate::{
@@ -177,8 +180,18 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         report.ocaml_files_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }
+    if beam::is_module(bytes) {
+        let changed = beam::rewrite(bytes, |string| paths.rewrite(string))?;
+        report.beam_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
+    if let Some(changed) = phar::rewrite(bytes, paths)? {
+        report.phar_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
     let text = !bytes.starts_with(b"\x7fELF") && !is_macho(bytes) && is_relocatable_text(bytes);
-    if !paths.rewrite(bytes)? {
+    let split = bytes.starts_with(b"\x7fELF") && split::rewrite(bytes, paths);
+    if !paths.rewrite(bytes)? && !split {
         return Ok(Rewritten::UNCHANGED);
     }
     if bytes.starts_with(b"\x7fELF") {
@@ -327,7 +340,7 @@ fn tar_header(header: &[u8; 512]) -> bool {
 /// A store directory as long as `/nix/store` changes only those bytes, so
 /// every offset, length and string width stays valid in any format, as
 /// with Nix's own hash rewriting. Mach-O signatures and the checksums of
-/// ZIP and tar archives cover the bytes.
+/// ZIP, tar and PHP archives cover the bytes.
 ///
 /// A shell script may also match store paths by the directory alone, so words
 /// that name just the directory are renamed too. In any other file they stay:
@@ -360,6 +373,13 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         && let Some(rewritten) = wordcode(bytes, paths, report)?
     {
         return Ok(rewritten);
+    }
+    // A PHP archive's checksums cover the bytes a rename changes.
+    if paths::next_reference(bytes, 0).is_some()
+        && let Some(changed) = phar::rewrite(bytes, paths)?
+    {
+        report.phar_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
     }
     let (renamed, words) = rename_text(bytes, paths)?;
     if !renamed && !walked {
@@ -474,6 +494,8 @@ pub(crate) fn count_renamed(
         } else {
             report.ocaml_files_changed += 1;
         }
+    } else if beam::is_module(head) {
+        report.beam_files_changed += 1;
     } else if text() {
         report.text_files_changed += 1;
     }
