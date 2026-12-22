@@ -115,7 +115,8 @@ impl fmt::Display for Printed {
             Self::Lambda { name, position } => {
                 f.write_str("«lambda")?;
                 if let Some(name) = name {
-                    write!(f, " {name}")?;
+                    f.write_char(' ')?;
+                    write_name(f, name)?;
                 }
                 if let Some(position) = position {
                     write!(f, " @ {position}")?;
