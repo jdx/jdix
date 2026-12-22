@@ -39,24 +39,26 @@ edited() {
     ! { "${git[@]}" -C "$1" "${diff[@]}" &&
         "${git[@]}" -C "$1" submodule --quiet foreach --recursive "git ${diff[*]}"; }
 }
-# Check out the submodules of a flake that asks for them and record their
-# files. Does nothing if they are already there.
+# Check out the submodules of a flake that asks for them, if they are not there
+# yet, and record its files as Git stores them.
 checkout_submodules() {
     local dir=$1 slug=$2 commit=$3 modified=$4
-    # No gitlink is listed if every submodule is checked out.
-    if ! grep -qzE '^160000 ' "$dir.tracked" ||
-        [[ $("$binary" requests-submodules "$dir" "$dir.tracked" "$commit" "$modified") != true ]]; then
+    if [[ $("$binary" requests-submodules "$dir" "$dir.tracked" "$commit" "$modified") != true ]]; then
         return
     fi
-    # A relative URL is resolved against the origin of the repository that
-    # declares it, so set the root's origin in the root only.
-    "${git[@]}" -C "$dir" config remote.origin.url "https://github.com/$slug"
-    # The commits that the project pins, over HTTPS only.
-    "${git[@]}" -c protocol.allow=never -c protocol.https.allow=always \
-        -C "$dir" submodule --quiet update --init --recursive --depth=1
+    # No gitlink is listed if every submodule is checked out.
+    if grep -qzE '^160000 ' "$dir.tracked"; then
+        # A relative URL is resolved against the origin of the repository that
+        # declares it, so set the root's origin in the root only.
+        "${git[@]}" -C "$dir" config remote.origin.url "https://github.com/$slug"
+        # The commits that the project pins, over HTTPS only.
+        "${git[@]}" -c protocol.allow=never -c protocol.https.allow=always \
+            -C "$dir" submodule --quiet update --init --recursive --depth=1
+    fi
     # With this option Nix reads every file as Git stores it, but without it
     # the converted file in the working tree. So turn off the conversions that
-    # .gitattributes asks for, and write the files again.
+    # .gitattributes asks for, and write the files again. Do so on every run,
+    # also without submodules: nothing tells how an older checkout was made.
     # shellcheck disable=SC2016 # The shell that Git starts expands these.
     local store='!attributes=$(git rev-parse --git-path info/attributes) &&
         mkdir -p "$(dirname "$attributes")" &&
