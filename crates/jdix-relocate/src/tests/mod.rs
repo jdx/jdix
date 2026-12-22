@@ -23,6 +23,7 @@ mod sealed;
 mod shell;
 #[cfg(target_os = "macos")]
 mod sign;
+mod split;
 mod stale;
 mod store;
 mod support;
