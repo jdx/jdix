@@ -419,6 +419,20 @@ fn github_names_match_exactly_without_changing_the_pin() {
         "2.6.0",
         // NixOS/nix maintenance branches.
         "2.36-maintenance",
+        // Dated snapshots.
+        "2026-09-23",
+        "refs/tags/v0.5.0.0",
+        "refs/tags/2026-09-23",
+        "refs/heads/main",
+        // Branches and tags with slashes.
+        "nicolas/flake",
+        "jl/sre-11.2.0",
+        "release/uniond/v1.0.0",
+        "24.05/branch",
+        "Team/Fix_1",
+        "deadbeef/fix",
+        "refs/heads/feat/build",
+        "refs/tags/a/b",
     ] {
         let mut named = lock();
         named["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
@@ -437,6 +451,17 @@ fn github_names_match_exactly_without_changing_the_pin() {
             "?rev=24.05",
             "?ref=other",
             "?rev=nixos-unstable",
+            "/2026-09-24",
+            "/refs/tags/v0.5.0.1",
+            "/v0.5.0.0",
+            "?ref=main",
+            "/nicolas",
+            "/flake",
+            "/nicolas/flakes",
+            "/nicolas/flake/other",
+            "/refs/heads/nicolas/flake",
+            "?ref=nicolas%2Fflake",
+            "/feat/build",
         ] {
             let source = ROOT.replace("helpers", &format!("helpers{wrong}"));
             assert_eq!(
@@ -445,6 +470,118 @@ fn github_names_match_exactly_without_changing_the_pin() {
             );
         }
     }
+}
+
+// Nix 2.36.0 stores `?ref=FULL_REV` as `original.ref`, and `/FULL_REV` and
+// `?rev=FULL_REV` as `original.rev`. It relocks when the two differ.
+#[test]
+fn a_github_ref_that_spells_the_locked_revision_stays_distinct_from_a_revision() {
+    let graph = resolve(&lock().to_string()).unwrap();
+    let fields = |key: &str, value: &str| {
+        ROOT.replace(
+            r#"inputs.lib.url = "github:tools/helpers";"#,
+            &format!(
+                r#"inputs.lib = {{ type = "github"; owner = "tools"; repo = "helpers"; {key} = "{value}"; }};"#
+            ),
+        )
+    };
+    let url = |suffix: String| ROOT.replace("helpers", &format!("helpers{suffix}"));
+    let as_ref = [url(format!("?ref={REV}")), fields("ref", REV)];
+    let as_rev = [
+        url(format!("/{REV}")),
+        url(format!("?rev={REV}")),
+        fields("rev", REV),
+    ];
+    let pinned = |key: &str, value: &str| {
+        let mut lock = lock();
+        lock["nodes"]["helpers_2"]["original"][key] = json!(value);
+        lock
+    };
+    for (key, right, wrong) in [
+        ("ref", &as_ref[..], &as_rev[..]),
+        ("rev", &as_rev[..], &as_ref[..]),
+    ] {
+        let raw = pinned(key, REV).to_string();
+        for source in right {
+            assert_eq!(reconcile(source, &raw).unwrap(), graph, "{source}");
+        }
+        for source in wrong.iter().chain([
+            &ROOT.to_string(),
+            &url(format!("?ref={}", &REV[..12])),
+            &url(format!("?ref={REV}&dir=sub")),
+            &url(format!("?ref=refs/heads/{REV}")),
+        ]) {
+            assert_eq!(
+                reconcile(source, &raw),
+                Err(Error::DeclarationMismatch("lib".into())),
+                "{source}"
+            );
+        }
+    }
+
+    // A directory is separate from the ref, in either order.
+    let sub = |key: &str| {
+        let mut lock = pinned(key, REV);
+        for kind in ["original", "locked"] {
+            lock["nodes"]["helpers_2"][kind]["dir"] = json!("sub");
+        }
+        lock.to_string()
+    };
+    let with_dir = |source: &str| source.replace(" };", r#" dir = "sub"; };"#);
+    let as_ref_dir = [
+        url(format!("?ref={REV}&dir=sub")),
+        url(format!("?dir=sub&ref={REV}")),
+        with_dir(&as_ref[1]),
+    ];
+    let as_rev_dir = [url(format!("/{REV}?dir=sub")), with_dir(&as_rev[2])];
+    for (key, right, wrong) in [
+        ("ref", &as_ref_dir[..], &as_rev_dir[..]),
+        ("rev", &as_rev_dir[..], &as_ref_dir[..]),
+    ] {
+        let raw = sub(key);
+        for source in right {
+            assert_eq!(
+                reconcile(source, &raw).unwrap(),
+                resolve(&raw).unwrap(),
+                "{source}"
+            );
+            assert!(reconcile(source, &pinned(key, REV).to_string()).is_err());
+        }
+        for source in wrong.iter().chain(&as_ref).chain(&as_rev).chain([
+            &url("?dir=sub".into()),
+            &url(format!("?ref={REV}&dir=other")),
+            &url(format!("?dir=other&ref={REV}")),
+            &url(format!("?dir=sub&ref={}", &REV[..12])),
+            &url(format!("?dir=sub&ref={REV}&dir=sub")),
+            &url(format!("?dir=sub&ref={REV}&ref={REV}")),
+            &url(format!("?dir=sub&dir=sub&ref={REV}")),
+        ]) {
+            assert_eq!(
+                reconcile(source, &raw),
+                Err(Error::DeclarationMismatch("lib".into())),
+                "{source}"
+            );
+        }
+    }
+
+    // The ref must be the very commit that the lock pins.
+    let other = REV.chars().rev().collect::<String>();
+    assert_ne!(other, REV);
+    for name in [&other, &REV.to_uppercase(), &format!("{REV}0")] {
+        assert!(
+            reconcile(
+                &url(format!("?ref={name}")),
+                &pinned("ref", name).to_string()
+            )
+            .is_err()
+        );
+    }
+    let mut both = pinned("ref", REV);
+    both["nodes"]["helpers_2"]["original"]["rev"] = json!(REV);
+    assert!(reconcile(&as_ref[0], &both.to_string()).is_err());
+    let mut null = pinned("ref", &"0".repeat(40));
+    null["nodes"]["helpers_2"]["locked"]["rev"] = json!("0".repeat(40));
+    assert!(reconcile(&url(format!("?ref={}", "0".repeat(40))), &null.to_string()).is_err());
 }
 
 #[test]
@@ -474,6 +611,75 @@ fn github_ref_query_requires_one_matching_name_and_repository() {
     }
     // The repository name cannot double as a ref when original.ref is absent.
     assert!(reconcile(&source("github:tools?ref=helpers"), &lock().to_string()).is_err());
+}
+
+#[test]
+fn a_github_ref_with_slashes_never_stands_for_another_source_part() {
+    let source = |url: &str| ROOT.replace("github:tools/helpers", url);
+    let named = |name: &str, dir: Option<&str>| {
+        let mut lock = lock();
+        lock["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
+        for kind in ["original", "locked"] {
+            if let Some(dir) = dir {
+                lock["nodes"]["helpers_2"][kind]["dir"] = json!(dir);
+            }
+        }
+        lock.to_string()
+    };
+    let mismatch = Err(Error::DeclarationMismatch("lib".into()));
+
+    // The directory is separate from a name that contains slashes.
+    let lock = named("user/topic", Some("sub"));
+    let right = "github:tools/helpers/user/topic?dir=sub";
+    assert_eq!(
+        reconcile(&source(right), &lock).unwrap(),
+        resolve(&lock).unwrap()
+    );
+    assert_eq!(
+        reconcile(&source(right), &named("user/topic", None)),
+        mismatch
+    );
+    for wrong in [
+        "github:tools/helpers/user/topic",
+        "github:tools/helpers/user/topic?dir=other",
+        "github:tools/helpers/user/topic/sub",
+        "github:tools/helpers/user?dir=topic/sub",
+        "github:tools/helpers?dir=sub",
+    ] {
+        assert_eq!(reconcile(&source(wrong), &lock), mismatch, "{wrong}");
+    }
+
+    // A name can look like another repository's pin. It stays a name.
+    let name = format!("other/repo/{REV}");
+    let lock = named(&name, None);
+    for right in [
+        format!("github:tools/helpers/{name}"),
+        format!("github:tools/helpers?ref={name}"),
+    ] {
+        assert_eq!(
+            reconcile(&source(&right), &lock).unwrap(),
+            resolve(&lock).unwrap()
+        );
+    }
+    let mut pinned = self::lock();
+    pinned["nodes"]["helpers_2"]["original"]["rev"] = json!(REV);
+    for wrong in [
+        format!("github:{name}"),
+        format!("github:tools/helpers/{REV}"),
+        format!("github:tools/helpers?rev={REV}"),
+        format!("github:tools/helpers?rev={name}"),
+        format!("github:tools/helpers/repo/{REV}"),
+        "github:tools/helpers".into(),
+    ] {
+        assert_eq!(reconcile(&source(&wrong), &lock), mismatch, "{wrong}");
+    }
+    assert_eq!(
+        reconcile(
+            &source(&format!("github:tools/helpers/{name}")),
+            &pinned.to_string()
+        ),
+        mismatch
+    );
 }
 
 #[test]
@@ -547,19 +753,55 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
         "",
         "HEAD",
         "deadbeef",
-        REV,
         ".hidden",
         "1234567",
         "1deadbeef-cafe",
+        "2026--23",
+        "2026-09-",
+        "refs/tags/",
+        "refs/tags/HEAD",
+        "refs/tags/../main",
+        "refs/tags/a//b",
+        "refs/tags/v1.lock",
+        "refs/tags/refs/tags/v1",
+        "refs/pull/0/head",
+        "refs/pull/01/head",
+        "refs/pull/1/other",
+        "refs/pull/1",
+        "refs/refs/pull/1/head",
+        "refs/heads/refs/pull/1/head",
+        "refs/notes/main",
+        &format!("refs/tags/{REV}"),
+        &format!("refs/heads/{}", &REV[..12]),
+        &format!("refs/tags/{}", "x".repeat(246)),
         ".24",
         "24.",
         "24..05",
-        "24.05/branch",
         "-flag",
         "a..b",
         "a.",
         "a.lock",
-        "a/b",
+        "/a",
+        "a//b",
+        "a/.b",
+        "a/../b",
+        "a/b..c",
+        "a/b.",
+        "a.lock/b",
+        "a/b.lock",
+        "-a/b",
+        "a/b c",
+        "a/b?dir=sub",
+        "a/b@{0}",
+        "refs/a",
+        "refs/heads/pull/1/head",
+        "pull/1",
+        "pull/1/other",
+        "pull/01/head",
+        "pull/fix/head",
+        "a/b/",
+        "a/\u{1}b",
+        "a/\u{7f}b",
         "a%2Fb",
         "a?dir=sub",
         "a#b",
@@ -1043,7 +1285,15 @@ fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
 
 #[test]
 fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
-    for name in ["pull/41/head", "pull/41/merge", &REV[..12], &REV[..39]] {
+    for name in [
+        "pull/41/head",
+        "pull/41/merge",
+        "refs/pull/41/head",
+        "refs/pull/41/merge",
+        &REV[..7],
+        &REV[..12],
+        &REV[..39],
+    ] {
         let mut graph = lock();
         graph["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
         let source = ROOT.replace("helpers", &format!("helpers/{name}"));
@@ -1062,6 +1312,23 @@ fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
             assert!(reconcile(&source, &graph.to_string()).is_err());
         }
     }
+    // Nix keeps the full and the short name of a pull request apart.
+    for (locked, declared) in [
+        ("refs/pull/41/head", "pull/41/head"),
+        ("pull/41/head", "refs/pull/41/head"),
+        ("refs/pull/41/head", "refs/pull/41/merge"),
+    ] {
+        let mut graph = lock();
+        graph["nodes"]["helpers_2"]["original"]["ref"] = json!(locked);
+        for form in ["/", "?ref="] {
+            let source = ROOT.replace("helpers", &format!("helpers{form}{declared}"));
+            assert_eq!(
+                reconcile(&source, &graph.to_string()),
+                Err(Error::DeclarationMismatch("lib".into())),
+                "{form}{declared}"
+            );
+        }
+    }
     for name in [
         "pull/0/merge",
         "pull/01/head",
@@ -1073,7 +1340,11 @@ fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
         "pull/2/junk",
         "pull/1/%2f",
         "pull/18446744073709551616/head",
-        &REV[..11],
+        &REV[..6],
+        &REV[1..9],
+        &REV[..7].to_uppercase(),
+        "deadbee",
+        "1234567",
         "abcdef012345",
     ] {
         let mut graph = lock();
@@ -1174,7 +1445,7 @@ fn dotted_input_names_and_release_branches_are_literal() {
     for name in [
         "release/..",
         "release/8.x.lock",
-        "release/8/other",
+        "release/8//other",
         "release/8.x.",
         "release/9?dir=x",
     ] {

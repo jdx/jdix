@@ -2173,8 +2173,36 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
         "/nix/store/1shk7s64x1f8bn0hdihss3cmvj1i6j1l-plain-pkgs"
     );
 
+    // The child may have renamed or dropped the input the parent overrides.
+    let renamed = root.replace("nixpkgs.follows", "pkgs.follows");
+    assert_eq!(run(&renamed, child).unwrap().drv_path, result.drv_path);
+    // A Boolean flake flag beside follows has no effect, as on a live override.
+    for flag in ["false", "true"] {
+        let flagged = renamed.replace(
+            "outputs = { self, nixpkgs, crane }",
+            &format!(
+                "inputs.crane.inputs.pkgs.flake = {flag}; outputs = {{ self, nixpkgs, crane }}"
+            ),
+        );
+        assert_eq!(run(&flagged, child).unwrap().drv_path, result.drv_path);
+        for bad in ["0", "\"false\"", "null"] {
+            let bad = flagged.replace(&format!("flake = {flag}"), &format!("flake = {bad}"));
+            assert!(run(&bad, child).is_err(), "{bad}");
+        }
+    }
+    let undeclared = child.replace("nixpkgs", "pkgs");
+    assert_eq!(
+        run(&renamed, &undeclared).unwrap().drv_path,
+        result.drv_path
+    );
     for bad in [
-        root.replace("nixpkgs.follows", "unknown.follows"),
+        root.replace("nixpkgs.follows", "\"1bad\".follows"),
+        // Nix 2.36: 'self' input attribute not allowed
+        root.replace("nixpkgs.follows", "self.follows"),
+        root.replace("nixpkgs.follows", "self.inputs.x.follows"),
+        root.replace("follows = \"nixpkgs\"", "follows = \"missing\""),
+        root.replace("follows = \"nixpkgs\"", "follows = \"\""),
+        root.replace("follows = \"nixpkgs\"", "follows = \"nixpkgs/x\""),
         root.replace("follows = \"nixpkgs\"", "follows = \"crane\""),
         root.replace("follows = \"nixpkgs\"", "follows = throw \"ignored\""),
         root.replace("nixpkgs.follows", "nixpkgs.url"),
@@ -2186,6 +2214,103 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
         r#"inputs.nixpkgs.url = "github:example/pkgs"; outputs ="#,
     );
     assert!(run(root, &missing).is_err());
+    // A child that does declare or require the input still needs an edge.
+    let renamed_missing = missing.replace("inputs.nixpkgs.url", "inputs.pkgs.url");
+    assert!(run(&renamed, &renamed_missing).is_err());
+    let required = child.replace("{ self, ... }@inputs", "{ self, pkgs, ... }@inputs");
+    assert!(run(&renamed, &required).is_err());
+}
+
+// Checked against Nix 2.36.0: a stale override is ignored even if the sibling
+// it names is itself a follows, in the root or because the root replaced it.
+#[test]
+fn stale_follows_can_name_a_sibling_that_follows_another_input() {
+    let pkgs = archive(&[(
+        "flake.nix",
+        r#"{ outputs = { self }: { label = "pkgs"; }; }"#,
+    )]);
+    let shell = archive(&[(
+        "flake.nix",
+        r#"{ outputs = { self, ... }@inputs: {
+            label = if inputs ? utils then "injected-" else "plain-";
+        }; }"#,
+    )]);
+    let middle = archive(&[(
+        "flake.nix",
+        r#"{
+          inputs.nixpkgs.url = "github:example/pkgs";
+          inputs.shell.url = "github:example/shell";
+          inputs.shell.inputs.utils.follows = "nixpkgs";
+          outputs = { self, nixpkgs, shell }: { label = shell.label + nixpkgs.label; };
+        }"#,
+    )]);
+    let body = |inputs: &str, arguments: &str, name: &str| {
+        format!(
+            r#"{{
+              inputs = {{ middle.url = "github:example/middle"; {inputs} }};
+              outputs = {{ self, middle, {arguments} }}: {{
+                packages.x86_64-linux.default = derivation {{
+                  name = {name}; builder = "/never"; system = "x86_64-linux";
+                }};
+              }};
+            }}"#
+        )
+    };
+    let nodes = |middle_pkgs| {
+        json!({
+            "pkgs": github("pkgs", &pkgs.hash),
+            "shell": github("shell", &shell.hash),
+            "middle": {
+                "inputs": {"nixpkgs": middle_pkgs, "shell": "shell"},
+                "locked": github("middle", &middle.hash)["locked"],
+                "original": github("middle", &middle.hash)["original"],
+            },
+        })
+    };
+    let sources = [("pkgs", &pkgs), ("shell", &shell), ("middle", &middle)];
+    let replaced = |target: &str| {
+        let root = body(
+            r#"nixpkgs.url = "github:example/pkgs"; middle.inputs.nixpkgs.follows = "nixpkgs";"#,
+            "nixpkgs",
+            "middle.label",
+        );
+        let lock = lock(
+            nodes(json!([target])),
+            json!({"nixpkgs": "pkgs", "middle": "middle"}),
+        );
+        closure(&root, &lock, &sources, "default")
+    };
+    let result = replaced("nixpkgs").unwrap();
+    assert!(result.drv_path.ends_with("-plain-pkgs.drv"));
+    assert!(replaced("middle").is_err());
+
+    let mut nodes = nodes(json!("pkgs"));
+    nodes["shell_2"] = github("shell", &shell.hash);
+    let lock = lock(
+        nodes,
+        json!({"nixpkgs": ["middle", "nixpkgs"], "middle": "middle", "shell": "shell_2"}),
+    );
+    let sources = [
+        ("pkgs", &pkgs),
+        ("shell", &shell),
+        ("shell_2", &shell),
+        ("middle", &middle),
+    ];
+    let own = |target: &str| {
+        let root = body(
+            &format!(
+                r#"nixpkgs.follows = "middle/nixpkgs"; shell.url = "github:example/shell";
+                shell.inputs.utils.follows = "{target}";"#
+            ),
+            "nixpkgs, shell",
+            "shell.label + nixpkgs.label",
+        );
+        closure(&root, &lock, &sources, "default")
+    };
+    assert_eq!(own("nixpkgs").unwrap().drv_path, result.drv_path);
+    for target in ["missing", "shell", "", "middle/nixpkgs"] {
+        assert!(own(target).is_err(), "{target}");
+    }
 }
 
 #[test]
@@ -2232,15 +2357,32 @@ fn stale_nested_sibling_follows_adds_no_child_input() {
         result.drv_path
     );
 
+    let renamed = root.replace("systems.follows", "unknown.follows");
+    assert_eq!(run(&renamed).unwrap().drv_path, result.drv_path);
+    for name in ["flake-utils", "flake-utils.inputs.systems"] {
+        let flagged = |flag: &str| {
+            root.replace(
+                "outputs = { self, systems",
+                &format!(
+                    "inputs.devshell.inputs.{name}.flake = {flag}; outputs = {{ self, systems"
+                ),
+            )
+        };
+        assert_eq!(run(&flagged("false")).unwrap().drv_path, result.drv_path);
+        assert_eq!(run(&flagged("true")).unwrap().drv_path, result.drv_path);
+        assert!(run(&flagged("0")).is_err(), "{name}");
+    }
     for bad in [
         root.replace(r#"follows = "systems""#, r#"follows = throw "ignored""#),
-        root.replace("systems.follows", "unknown.follows"),
+        root.replace(r#"follows = "systems""#, r#"follows = "missing""#),
         root.replace(r#"follows = "systems""#, r#"follows = "devshell""#),
         root.replace(
             r#"systems.follows = "systems""#,
             r#"devshell.follows = "devshell""#,
         ),
         root.replace("flake-utils", r#""1bad""#),
+        root.replace("flake-utils", "self"),
+        root.replace("systems.follows", "self.follows"),
         root.replace(r#"inputs.systems.follows = "systems";"#, "inputs = { };"),
         root.replace(
             r#"systems.follows = "systems""#,
