@@ -82,7 +82,8 @@ pub(super) fn unsign(archive: &[u8]) -> io::Result<Vec<u8>> {
     // An entry ends where the next one in the file starts.
     let mut offsets: Vec<_> = entries.iter().map(|entry| entry.offset).collect();
     offsets.sort_unstable();
-    if offsets[0] != 0 {
+    // Entries that share their data would each get a copy of it.
+    if offsets[0] != 0 || offsets.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(bad());
     }
     offsets.push(start);
