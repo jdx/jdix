@@ -171,6 +171,7 @@ impl Client {
         let (compression, suffix) = match field("Compression")? {
             "zstd" => (Compression::Zstd, ".nar.zst"),
             "xz" => (Compression::Xz, ".nar.xz"),
+            "bzip2" => (Compression::Bzip2, ".nar.bz2"),
             "none" => (Compression::None, ".nar"),
             _ => return Err("unsupported compression"),
         };

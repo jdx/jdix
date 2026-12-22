@@ -140,10 +140,19 @@ impl SourceOptions<'_> {
         {
             return Err(Error::Limit);
         }
+        // Requests match GitHub names without regard to ASCII case, so two
+        // spellings of one repository are the same pin here too.
+        fn key(pin: &Source) -> (String, String, &str) {
+            (
+                pin.owner.to_ascii_lowercase(),
+                pin.repo.to_ascii_lowercase(),
+                &pin.rev,
+            )
+        }
         let mut keys = BTreeSet::new();
         for pin in graph.nodes.values().filter_map(|node| node.source.as_ref()) {
             if pin.forge == Forge::Github {
-                keys.insert((&pin.owner, &pin.repo, &pin.rev));
+                keys.insert(key(pin));
             }
         }
         // Locked Git sources currently only support github.com, which
@@ -152,7 +161,7 @@ impl SourceOptions<'_> {
         for tree in self.fetch_trees {
             match tree.pin {
                 TreePin::GitHub(pin) => {
-                    if !keys.insert((&pin.owner, &pin.repo, &pin.rev)) {
+                    if !keys.insert(key(pin)) {
                         return Err(Error::InvalidPackage("duplicate GitHub fetchTree pin"));
                     }
                 }
