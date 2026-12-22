@@ -4,6 +4,7 @@ mod archive;
 mod jimage;
 mod ocaml;
 pub(crate) mod python;
+mod zipapp;
 pub(crate) mod zsh;
 
 use crate::{
@@ -34,7 +35,8 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// A ZIP or tar archive's checksums cover the bytes a rewrite changes, so a
 /// file that is also one is refused if anything changed, whatever its
 /// leading bytes made of it. The kind comes from the original bytes, which
-/// a rewrite could make look like an archive.
+/// a rewrite could make look like an archive. Only a script before a ZIP is
+/// outside its checksums ([zipapp::script]).
 pub(crate) fn rewrite_file(
     bytes: &mut [u8],
     paths: &Paths,
@@ -42,6 +44,14 @@ pub(crate) fn rewrite_file(
     python_source: impl FnOnce() -> io::Result<Option<Vec<u8>>>,
 ) -> io::Result<Rewritten> {
     let archive = archive_in(bytes)?;
+    if archive == Some("ZIP")
+        && paths::next_reference(bytes, 0).is_some()
+        && let Some(end) = zipapp::script(bytes)
+    {
+        let changed = paths.rewrite(&mut bytes[..end])?;
+        report.text_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
     let mut rewritten = if paths.renames_store() {
         rename_store(bytes, paths, report)?
     } else {

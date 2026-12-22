@@ -1,0 +1,284 @@
+//! A script before a ZIP archive is outside the archive's checksums, so it is
+//! rewritten if nothing in the archive names a store path.
+
+use super::{input, jq, private, relocate};
+use crate::{Report, binary, paths::Paths};
+use flate2::{Compression, Crc, write::DeflateEncoder};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+/// A ZIP, with the parts a test may damage.
+#[derive(Default)]
+struct Zip {
+    script: Vec<u8>,
+    members: Vec<Member>,
+    comment: Vec<u8>,
+    /// Count offsets from the start of the archive, as Erlang does, not of
+    /// the file, as Python's zipapp does.
+    own_offsets: bool,
+}
+
+struct Member {
+    name: Vec<u8>,
+    contents: Vec<u8>,
+    deflated: bool,
+    /// Extra fields of the local header.
+    extra: Vec<u8>,
+}
+
+fn member(name: &str, contents: impl Into<Vec<u8>>, deflated: bool) -> Member {
+    Member {
+        name: name.into(),
+        contents: contents.into(),
+        deflated,
+        extra: Vec::new(),
+    }
+}
+
+impl Zip {
+    fn new(script: String) -> Self {
+        Self {
+            script: script.into_bytes(),
+            members: vec![
+                member("app/ebin/app.beam", vec![7; 3000], true),
+                member("app/README", "stored text", false),
+                member("app/empty", "", false),
+            ],
+            comment: b"a comment".to_vec(),
+            own_offsets: true,
+        }
+    }
+
+    fn build(&self) -> Vec<u8> {
+        let mut zip = self.script.clone();
+        let base = if self.own_offsets { zip.len() } else { 0 };
+        let mut central = Vec::new();
+        for member in &self.members {
+            let mut crc = Crc::new();
+            crc.update(&member.contents);
+            let data = if member.deflated {
+                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(&member.contents).unwrap();
+                encoder.finish().unwrap()
+            } else {
+                member.contents.clone()
+            };
+            let mut shared = vec![20, 0, 0, 0, if member.deflated { 8 } else { 0 }, 0];
+            shared.extend([1, 2, 3, 4]); // Time and date.
+            shared.extend(crc.sum().to_le_bytes());
+            shared.extend((data.len() as u32).to_le_bytes());
+            shared.extend((member.contents.len() as u32).to_le_bytes());
+            shared.extend((member.name.len() as u16).to_le_bytes());
+            central.extend(b"PK\x01\x02\x14\x03");
+            central.extend(&shared);
+            central.extend([0; 12]);
+            central.extend(((zip.len() - base) as u32).to_le_bytes());
+            central.extend(&member.name);
+            zip.extend(b"PK\x03\x04");
+            zip.extend(&shared);
+            zip.extend((member.extra.len() as u16).to_le_bytes());
+            zip.extend(&member.name);
+            zip.extend(&member.extra);
+            zip.extend(data);
+        }
+        let start = zip.len() - base;
+        zip.extend(&central);
+        zip.extend(b"PK\x05\x06\0\0\0\0");
+        zip.extend((self.members.len() as u16).to_le_bytes());
+        zip.extend((self.members.len() as u16).to_le_bytes());
+        zip.extend((central.len() as u32).to_le_bytes());
+        zip.extend((start as u32).to_le_bytes());
+        zip.extend((self.comment.len() as u16).to_le_bytes());
+        zip.extend(&self.comment);
+        zip
+    }
+}
+
+fn script(path: &str) -> String {
+    format!("#!{path}/bin/escript\n%% \n%%! -escript main app\n")
+}
+
+/// Relocating into a prefix and renaming the store directory.
+fn both() -> [Paths; 2] {
+    [
+        Paths::new(Path::new("/home/user/.p"), &jq()).unwrap(),
+        Paths::store(Path::new("/tmp/abcde"), &jq()).unwrap(),
+    ]
+}
+
+fn refused(what: &str, file: &[u8]) {
+    for paths in both() {
+        let error =
+            binary::rewrite(&mut file.to_vec(), &paths, &mut Report::default()).expect_err(what);
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+    }
+}
+
+#[test]
+fn a_script_before_a_zip_is_rewritten() {
+    let path = &jq()[0].store_path;
+    for own_offsets in [true, false] {
+        let zip = Zip {
+            own_offsets,
+            ..Zip::new(script(path))
+        };
+        let file = zip.build();
+        for paths in both() {
+            let mut expected = zip.script.clone();
+            assert!(paths.rewrite(&mut expected).unwrap());
+            assert_eq!(expected.len(), zip.script.len());
+            expected.extend(&file[zip.script.len()..]);
+            let mut data = file.clone();
+            let mut report = Report::default();
+            assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
+            assert_eq!(data, expected);
+            assert_eq!(report.text_files_changed, 1);
+        }
+    }
+}
+
+#[test]
+fn a_relocated_script_before_a_zip_stays_executable() {
+    let objects = jq();
+    let (source, output) = (private(), private());
+    for object in &objects {
+        fs::create_dir(input(source.path(), object)).unwrap();
+    }
+    let zip = Zip::new(script(&objects[0].store_path));
+    let file = input(source.path(), &objects[5]).join("app");
+    fs::write(&file, zip.build()).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    let report = relocate(source.path(), output.path(), output.path(), &objects).unwrap();
+    let app = report.objects[5].path.join("app");
+    let mode = fs::metadata(&app).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o555);
+    let interpreter = report.objects[0].path.to_str().unwrap();
+    let mut expected = script(interpreter).into_bytes();
+    assert_eq!(expected.len(), zip.script.len());
+    expected.extend(&zip.build()[zip.script.len()..]);
+    assert_eq!(fs::read(app).unwrap(), expected);
+}
+
+#[test]
+fn a_reference_in_the_zip_is_refused() {
+    let path = &jq()[0].store_path;
+    let zip = || Zip::new(script(path));
+    for deflated in [false, true] {
+        // Also where the inflated contents are read in two pieces.
+        for before in [0, 10, 65_500, 65_536, 131_050] {
+            let mut contents = vec![b' '; before];
+            contents.extend(path.as_bytes());
+            // Twice, so that deflating does not leave it as it is.
+            contents.extend(path.as_bytes());
+            let mut zip = zip();
+            zip.members.push(member("app/data", contents, deflated));
+            let file = zip.build();
+            let visible = crate::paths::next_reference(&file[zip.script.len()..], 0);
+            assert_eq!(visible.is_none(), deflated, "{before}");
+            refused(&format!("member {deflated} {before}"), &file);
+        }
+    }
+    let mut comment = zip();
+    comment.comment = path.clone().into_bytes();
+    refused("comment", &comment.build());
+    let mut name = zip();
+    name.members.push(member(&path[1..], "", false));
+    name.members.push(member(path, "", false));
+    refused("name", &name.build());
+    let mut extra = zip();
+    extra.members[1].extra = path.clone().into_bytes();
+    refused("extra field", &extra.build());
+}
+
+/// Each change leaves a file that still has the script's reference, and that
+/// some ZIP readers would accept. Renaming the store directory does not take
+/// all of them for a ZIP, and accepts any other format.
+#[test]
+fn a_damaged_zip_after_a_script_is_refused() {
+    let refused = |what: &str, file: &[u8]| {
+        let error = binary::rewrite(&mut file.to_vec(), &both()[0], &mut Report::default())
+            .expect_err(what);
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+    };
+    let zip = Zip::new(script(&jq()[0].store_path));
+    let file = zip.build();
+    let script = zip.script.len();
+    let find = |signature: &[u8]| memchr::memmem::rfind(&file, signature).unwrap();
+    let end = find(b"PK\x05\x06");
+    let central = memchr::memmem::find(&file, b"PK\x01\x02").unwrap();
+
+    refused("trailing byte", &[&file[..], b"x"].concat());
+    refused("missing byte", &file[..file.len() - 1]);
+    let gap = |at: usize| [&file[..at], b"x", &file[at..]].concat();
+    refused("before the first member", &gap(script));
+    refused("before the directory", &gap(central));
+    refused("before the end record", &gap(end));
+
+    // Every byte of the directory and end record that is not free to vary:
+    // the maker's version, attributes and the comment's text.
+    for at in central..end + 22 {
+        let record = zip.members.iter().scan(central, |start, member| {
+            let this = *start;
+            *start += 46 + member.name.len();
+            Some(this)
+        });
+        let field = at - record.filter(|&start| start <= at).last().unwrap();
+        if at < end && matches!(field, 4 | 5 | 36..=41) {
+            continue;
+        }
+        let mut damaged = file.clone();
+        damaged[at] ^= 0x11;
+        refused(&format!("directory byte {at}"), &damaged);
+    }
+    // A local header's fields, its member's data and its extra length.
+    for at in (script..script + 60).chain(central - 60..central) {
+        let mut damaged = file.clone();
+        damaged[at] ^= 0x11;
+        refused(&format!("member byte {at}"), &damaged);
+    }
+
+    let mut hidden = Zip::new(String::from_utf8(zip.script.clone()).unwrap());
+    hidden.comment = file[end..].to_vec();
+    refused("end record in a comment", &hidden.build());
+    let mut empty = Zip::new(String::from_utf8(zip.script.clone()).unwrap());
+    empty.members.clear();
+    refused("no member", &empty.build());
+}
+
+#[test]
+fn only_a_text_script_that_ends_its_line_may_come_before_a_zip() {
+    let path = &jq()[0].store_path;
+    for before in [
+        format!("#!{path}/bin/escript"),
+        format!("#!{path}/bin/escript\n\0\n"),
+        format!("{path}/bin/escript\n"),
+    ] {
+        refused(&before.clone(), &Zip::new(before).build());
+    }
+    let mut zip = Zip::new(script(path));
+    zip.script.extend(b"\xff\n");
+    refused("not UTF-8", &zip.build());
+}
+
+/// Members too large to read in bounded time are refused.
+#[test]
+fn a_zip_that_inflates_past_the_limit_is_refused() {
+    let zip = Zip::new(script(&jq()[0].store_path)).build();
+    crate::tree::with_input_limit(3000, || refused("limit", &zip));
+}
+
+/// Without a reference in the script, the file is copied as it is.
+#[test]
+fn a_zip_whose_script_names_no_store_path_is_unchanged() {
+    let mut zip = Zip::new("#!/usr/bin/env escript\n".to_owned());
+    let path = &jq()[0].store_path;
+    zip.members.push(member("data", path.repeat(20), true));
+    for paths in both() {
+        let file = zip.build();
+        let mut data = file.clone();
+        assert!(!binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap());
+        assert_eq!(data, file);
+    }
+}

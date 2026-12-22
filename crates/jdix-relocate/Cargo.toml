@@ -12,6 +12,7 @@ fuzzing = []
 
 [dependencies]
 data-encoding = "2"
+flate2 = "1"
 memchr = "2"
 jdix-core.workspace = true
 object = { version = "0.41", default-features = false, features = ["read_core", "unaligned", "elf", "macho"] }
