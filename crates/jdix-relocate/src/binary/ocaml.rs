@@ -96,12 +96,13 @@ pub(super) fn rewrite(
     };
     let mut offset = 0;
     while let Some(reference) = paths::next_reference(bytes, offset) {
-        // A string's last name can run on into the bytes after it.
+        // A string's last name can run on into the bytes after it, but only
+        // once the string has completed a reference.
         let next = strings.partition_point(|string| string.end <= reference.start);
-        if !strings
-            .get(next)
-            .is_some_and(|string| string.start <= reference.start)
-        {
+        if !strings.get(next).is_some_and(|string| {
+            string.start <= reference.start
+                && reference.start + paths::SHORTEST_REFERENCE <= string.end
+        }) {
             return Err(invalid("store reference outside a compiled OCaml string"));
         }
         offset = reference.end;

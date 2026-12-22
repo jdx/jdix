@@ -311,6 +311,11 @@ fn leaves_compiled_ocaml_files_without_references_unchanged() {
     }
 }
 
+/// Long enough for a reference, with only the start of one at its end.
+fn split_store_path() -> String {
+    format!("xx/nix/store/{}", "a".repeat(32))
+}
+
 #[test]
 fn refuses_references_outside_strings() {
     let (store, _) = fixture();
@@ -340,6 +345,12 @@ fn refuses_references_outside_strings() {
         ),
         // Not the single digest that ends a `.cmx`.
         object(b'Y', &[plain(), digest]),
+        // The length of the next string, `-`, completes a reference that no
+        // string holds.
+        object(
+            b'T',
+            &[Block(vec![s(split_store_path()), s("x".repeat(13))]).marshal()],
+        ),
     ] {
         let kind = refused(&bytes).kind();
         assert!(matches!(
