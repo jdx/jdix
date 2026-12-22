@@ -420,17 +420,9 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         return Ok(url.len() <= 4096
             && (archive_locator(locator) || super::archives::flakehub_range(locator)));
     }
-    if !url.contains(':') {
-        // A registry name such as `nixpkgs/nixos-23.11`. It is never looked up.
-        let (id, reference) = url
-            .split_once('/')
-            .map_or((url, None), |(id, reference)| (id, Some(reference)));
-        return Ok(id.starts_with(|c: char| c.is_ascii_alphabetic())
-            && id.len() <= 255
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            && reference.is_none_or(|name| revision(name) || github_ref(name)));
+    let registry = url.strip_prefix("flake:").unwrap_or(url);
+    if !registry.contains(':') {
+        return Ok(registry_name(registry));
     }
     let Some((forge @ ("github" | "gitlab" | "sourcehut"), locator)) = url.split_once(':') else {
         return Ok(false);
@@ -862,6 +854,28 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         url.push_str(dir);
     }
     Ok(url)
+}
+
+// A registry name, `ID`, `ID/REF`, `ID/REV` or `ID/REF/REV`. Only a replaced
+// input uses this. The name is never looked up and pins nothing, so any plain
+// branch name will do here, unlike in `github_ref`.
+fn registry_name(name: &str) -> bool {
+    let mut parts = name.splitn(3, '/');
+    let id = parts.next().unwrap_or_default();
+    id.starts_with(|c: char| c.is_ascii_alphabetic())
+        && id.len() <= 255
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && parts.next().is_none_or(|reference| {
+            reference.len() <= 255
+                && reference.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && component(reference)
+                && !reference.contains("..")
+                && !reference.ends_with('.')
+                && !reference.ends_with(".lock")
+        })
+        && parts.next().is_none_or(revision)
 }
 
 // Dotted numbers are literal refs, never compared as versions, and so are
