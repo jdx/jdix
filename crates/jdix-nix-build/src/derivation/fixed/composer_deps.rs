@@ -321,12 +321,18 @@ pub(super) fn realize(
         )));
     }
 
+    let mut unpacker = Unpacker::new(out_path, MAX_UNPACKED, MAX_ENTRIES);
+    unpacker
+        .reserve(packages.iter().map(|package| match package.archive {
+            Some(_) => format!("{}/{}", package.name, package.version),
+            None => package.name.clone(),
+        }))
+        .map_err(|err| failed(err.to_string()))?;
     fs::create_dir(out_path)?;
     write_file(&out_path.join(COMPOSER_LOCK), &lock)?;
     // Beside the output. The caller removes both on failure.
     let scratch = out_path.with_file_name(".composer-deps");
     let mut downloads = MAX_DOWNLOADS;
-    let mut unpacker = Unpacker::new(MAX_UNPACKED, MAX_ENTRIES);
     for package in &packages {
         let path = out_path.join(&package.name);
         let Some(archive) = &package.archive else {
@@ -406,10 +412,13 @@ use super::unzip::Unpacker;
 struct Unpacker;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Unpacker {
-    fn new(_: u64, _: usize) -> Self {
+    fn new(_: &Path, _: u64, _: usize) -> Self {
         Self
     }
     fn unpack(&mut self, _: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn reserve(&mut self, _: impl IntoIterator<Item = String>) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
     fn finish(self) -> io::Result<()> {
