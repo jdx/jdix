@@ -346,6 +346,9 @@ fn composer_file(
     Ok(text)
 }
 
+/// What Composer writes for any number in the version of a branch.
+const ANY: &str = "9999999";
+
 /// The project itself, from its `composer.json`.
 #[derive(Debug)]
 struct Root {
@@ -358,6 +361,14 @@ struct Root {
     /// Whether the binaries of packages are in `vendor/bin`. They are not in the
     /// output otherwise.
     bin_dir: bool,
+}
+
+/// Another version of a package, which only `installed.php` has.
+#[derive(Debug)]
+struct Alias {
+    pretty_version: String,
+    /// The package's links with this version filled in.
+    links: Links,
 }
 
 /// The packages that a package replaces and provides, with their versions.
@@ -476,6 +487,8 @@ struct Entry {
     dev: bool,
     binaries: Vec<String>,
     links: Links,
+    /// The version that a branch is also known as.
+    alias: Option<Alias>,
     /// The names that it requires, in the lockfile's order.
     requires: Vec<String>,
     /// A plugin that Composer installs before all other plugins.
@@ -629,6 +642,14 @@ impl Installed {
         let flag = |value: bool| if value { "true" } else { "false" };
         let root_path = "__DIR__ . '/../../'";
 
+        let list = |key: &str, items: &[&str]| {
+            let mut php = format!("            '{key}' => array(\n");
+            for (index, item) in items.iter().enumerate() {
+                php += &format!("                {index} => {},\n", export_string(item));
+            }
+            php + "            ),\n"
+        };
+
         let mut versions = BTreeMap::<&str, Version>::new();
         for entry in &self.packages {
             let path = if entry.has_files {
@@ -644,7 +665,10 @@ impl Installed {
                 line(3, "reference", &nullable(entry.reference.as_deref())),
                 line(3, "type", &string(&entry.kind)),
                 line(3, "install_path", &path),
-                line(3, "aliases", "array()"),
+                match &entry.alias {
+                    Some(alias) => list("aliases", &[&alias.pretty_version]),
+                    None => line(3, "aliases", "array()"),
+                },
             ]
             .concat();
             versions.insert(
@@ -672,7 +696,13 @@ impl Installed {
                 ..Version::default()
             },
         );
-        let links = self.packages.iter().map(|entry| (&entry.links, entry.dev));
+        let links = self.packages.iter().flat_map(|entry| {
+            let alias = entry.alias.as_ref().map(|alias| &alias.links);
+            [&entry.links]
+                .into_iter()
+                .chain(alias)
+                .map(|links| (links, entry.dev))
+        });
         for (links, dev) in links.chain([(&root.links, false)]) {
             for (links, replaced) in [(&links.replace, true), (&links.provide, false)] {
                 for (target, version) in links.iter().filter(|(target, _)| !is_platform(target)) {
@@ -705,20 +735,16 @@ impl Installed {
             php += &format!("        {} => array(\n", export_string(name));
             php += &version.package;
             php += &line(3, "dev_requirement", flag(version.dev.unwrap_or_default()));
-            for (key, list) in [
-                ("replaced", version.replaced),
-                ("provided", version.provided),
+            for (key, items) in [
+                ("replaced", &version.replaced),
+                ("provided", &version.provided),
             ] {
-                if list.is_empty() {
+                if items.is_empty() {
                     continue;
                 }
-                let mut list: Vec<_> = list.into_iter().collect();
-                list.sort_by(|a, b| natural_order(a, b));
-                php += &format!("            '{key}' => array(\n");
-                for (index, item) in list.iter().enumerate() {
-                    php += &format!("                {index} => {},\n", export_string(item));
-                }
-                php += "            ),\n";
+                let mut items: Vec<_> = items.iter().map(String::as_str).collect();
+                items.sort_by(|a, b| natural_order(a, b));
+                php += &list(key, &items);
             }
             php += "        ),\n";
         }
@@ -759,7 +785,7 @@ impl Entry {
         let invalid = |what: &str| BadLock(format!("{}: {what}", package.name));
         let name = package.name.to_lowercase();
         let pretty_version = &package.version;
-        let version = normalize(pretty_version).ok_or_else(|| {
+        let version = normalize_package(pretty_version).ok_or_else(|| {
             UnsupportedLock(format!(
                 "has version {pretty_version:?} of {}",
                 package.name
@@ -940,7 +966,12 @@ impl Entry {
                 .and_then(Value::as_object)
                 .and_then(|extra| extra.get("plugin-modifies-downloads"))
                 == Some(&Value::Bool(true));
+        let alias = branch_alias(entry, pretty_version).map(|pretty_version| Alias {
+            links: Links::of(entry, &name, &pretty_version),
+            pretty_version,
+        });
         Ok(Self {
+            alias,
             links: Links::of(entry, &name, pretty_version),
             requires,
             modifies_downloads,
@@ -1078,6 +1109,108 @@ fn normalize(version: &str) -> Option<String> {
     Some(normalized)
 }
 
+/// `VersionParser::normalize` for a package, whose version can also be a branch.
+fn normalize_package(version: &str) -> Option<String> {
+    let version = version.trim();
+    let prefix = version.get(..4).unwrap_or_default();
+    if prefix.eq_ignore_ascii_case("dev-") {
+        return Some(format!("dev-{}", &version[4..]));
+    }
+    let lower = version.to_ascii_lowercase();
+    // Build metadata hides what follows it.
+    let Some(branch) = lower.strip_suffix("dev").filter(|_| !lower.contains('+')) else {
+        return normalize(version);
+    };
+    let branch = branch.strip_suffix(['.', '-']).unwrap_or(branch);
+    let version = match normalize(branch) {
+        // So does `stable`.
+        Some(_) if branch.contains("stable") => return None,
+        Some(version) => version,
+        None => numeric_branch(branch)?.join("."),
+    };
+    Some(version + "-dev")
+}
+
+/// The parts of the version for a branch like `1.2.x`, as `VersionParser::normalizeBranch`
+/// finds them. Nothing for a branch with a name.
+fn numeric_branch(branch: &str) -> Option<[&str; 4]> {
+    let branch = branch.trim();
+    let mut version = [ANY; 4];
+    let mut parts = branch.strip_prefix(['v', 'V']).unwrap_or(branch).split('.');
+    for (index, part) in parts.by_ref().take(4).enumerate() {
+        match part {
+            "x" | "X" | "*" if index > 0 => {}
+            _ if is_number(part) => version[index] = part,
+            _ => return None,
+        }
+    }
+    parts.next().is_none().then_some(version)
+}
+
+fn is_number(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The version that a package's branch is also known as, from
+/// `ArrayLoader::getBranchAlias`, in the form for users.
+fn branch_alias(package: &Object, version: &str) -> Option<String> {
+    /// The numbers of a branch like `1.2.x-dev`.
+    fn numbers(branch: &str) -> Option<Vec<&str>> {
+        let branch = branch.strip_suffix("-dev")?;
+        let numbers: Vec<_> = branch
+            .strip_suffix(".x")
+            .unwrap_or(branch)
+            .split('.')
+            .collect();
+        numbers
+            .iter()
+            .all(|part| is_number(part))
+            .then_some(numbers)
+    }
+    if !version.starts_with("dev-") && !version.ends_with("-dev") {
+        return None;
+    }
+    let default = || format!("{ANY}-dev");
+    let aliases = package
+        .get("extra")
+        .and_then(Value::as_object)
+        .and_then(|extra| extra.get("branch-alias"))
+        .and_then(Value::as_object);
+    for (branch, alias) in aliases.into_iter().flat_map(Object::iter) {
+        let Some(alias) = alias
+            .as_str()
+            .filter(|_| version.eq_ignore_ascii_case(branch))
+        else {
+            continue;
+        };
+        if alias == default() {
+            return Some(default());
+        }
+        let Some(parts) = alias.strip_suffix("-dev").and_then(numeric_branch) else {
+            continue;
+        };
+        // A branch with numbers can only be a version of its own.
+        let branch = branch.to_ascii_lowercase();
+        if let (Some(branch), Some(alias)) = (numbers(&branch), numbers(alias))
+            && !alias.starts_with(&branch)
+        {
+            continue;
+        }
+        let mut pretty = parts[0].to_owned();
+        for pair in parts.windows(2) {
+            match pair[1] {
+                ANY if pair[0] == ANY => {}
+                ANY => pretty += ".x",
+                part => pretty = pretty + "." + part,
+            }
+        }
+        return Some(pretty + "-dev");
+    }
+    let is_default = package.get("default-branch") == Some(&Value::Bool(true));
+    let branch = version.strip_prefix('v').unwrap_or(version);
+    (is_default && numbers(branch).is_none()).then(default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1144,6 +1277,65 @@ mod tests {
         ] {
             assert_eq!(normalize(version), None, "{version}");
         }
+    }
+
+    #[test]
+    fn normalizes_branches() {
+        for (version, normalized) in [
+            ("1.2.3", "1.2.3.0"),
+            ("dev-main", "dev-main"),
+            ("DEV-Feature/a+b", "dev-Feature/a+b"),
+            ("5.2.x-dev", "5.2.9999999.9999999-dev"),
+            ("v3.X-dev", "3.9999999.9999999.9999999-dev"),
+            ("2.*-dev", "2.9999999.9999999.9999999-dev"),
+            ("1.0.0-dev", "1.0.0.0-dev"),
+            ("5-dev", "5.0.0.0-dev"),
+            ("1.0.0-beta2-dev", "1.0.0.0-beta2-dev"),
+            ("1.0+build-dev", "1.0.0.0"),
+        ] {
+            let found = normalize_package(version);
+            assert_eq!(found.as_deref(), Some(normalized), "{version}");
+        }
+        for version in [
+            "",
+            "dev",
+            "main-dev",
+            "x.1-dev",
+            "1.2.3.4.x-dev",
+            "1.0-stable-dev",
+        ] {
+            assert_eq!(normalize_package(version), None, "{version}");
+        }
+    }
+
+    #[test]
+    fn finds_the_alias_of_a_branch() {
+        let alias = |version: &str, more: serde_json::Value| {
+            let package: Value = serde_json::from_value(more).expect("a package");
+            branch_alias(package.as_object().expect("an object"), version)
+        };
+        let extra = |branch: &str, alias: &str| {
+            let aliases = Map::from_iter([(branch.to_owned(), alias.into())]);
+            serde_json::json!({"extra": {"branch-alias": aliases}, "default-branch": true})
+        };
+        for (version, branch, target, expected) in [
+            ("dev-main", "dev-main", "2.1.x-dev", Some("2.1.x-dev")),
+            ("dev-main", "dev-MAIN", "2.1-dev", Some("2.1.x-dev")),
+            ("dev-main", "dev-main", "3.x-dev", Some("3.x-dev")),
+            ("dev-main", "dev-main", "9999999-dev", Some("9999999-dev")),
+            // Not an alias of this branch, or no version of a branch.
+            ("dev-main", "dev-other", "2.1.x-dev", Some("9999999-dev")),
+            ("dev-main", "dev-main", "2.1.x", Some("9999999-dev")),
+            ("dev-main", "dev-main", "next-dev", Some("9999999-dev")),
+            ("2.x-dev", "2.x-dev", "2.3.x-dev", Some("2.3.x-dev")),
+            ("2.x-dev", "2.x-dev", "3.0.x-dev", None),
+            ("2.x-dev", "2.x-dev", "20.x-dev", None),
+            ("1.0.0", "1.0.0", "1.0.x-dev", None),
+        ] {
+            let found = alias(version, extra(branch, target));
+            assert_eq!(found.as_deref(), expected, "{version} {branch} {target}");
+        }
+        assert_eq!(alias("dev-main", serde_json::json!({})), None);
     }
 
     #[test]

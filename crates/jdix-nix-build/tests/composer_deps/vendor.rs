@@ -327,12 +327,17 @@ fn vendor_get(url: &str) -> io::Result<Cursor<Vec<u8>>> {
 }
 
 fn vendor_hash(dev: bool) -> FixedHash {
-    use Node::{Dir, Executable, File, Text};
     let (json, php) = if dev {
         with_dev(INSTALLED_JSON, INSTALLED_PHP)
     } else {
         (INSTALLED_JSON.into(), INSTALLED_PHP.into())
     };
+    vendor_output(VENDOR_LOCK, json, php, dev)
+}
+
+/// The hash of the output with these records of the packages.
+fn vendor_output(lock: &str, json: String, php: String, dev: bool) -> FixedHash {
+    use Node::{Dir, Executable, File, Text};
     let one = Dir(vec![
         ("bin", Dir(vec![("run", Executable("run"))])),
         ("one.php", File("1")),
@@ -350,7 +355,7 @@ fn vendor_hash(dev: bool) -> FixedHash {
     }
     hash(&Dir(vec![
         ("composer.json", File(PROJECT)),
-        ("composer.lock", File(VENDOR_LOCK)),
+        ("composer.lock", Text(lock.into())),
         ("vendor", Dir(vendor)),
     ]))
 }
@@ -413,6 +418,74 @@ fn realizes_a_vendor_directory() {
         // The output hash covers every path and mode. Nothing else stays.
         assert_eq!(fs::read_dir(out.path.parent().unwrap()).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn records_branches_and_their_aliases() {
+    let edit = |text: &str, edits: &[(&str, &str)]| {
+        edits.iter().fold(text.to_owned(), |text, (from, to)| {
+            assert_eq!(text.matches(from).count(), 1, "{from}");
+            text.replace(from, to)
+        })
+    };
+    // The URL of the archive has the commit, so it doesn't matter where the branch is now.
+    let lock = edit(
+        VENDOR_LOCK,
+        &[
+            (r#""version": "v1.2.0""#, r#""version": "dev-main""#),
+            (
+                r#"{ "weight": 2.50, "size": 1e2 }"#,
+                r#"{ "branch-alias": { "dev-main": "2.1.x-dev" } }"#,
+            ),
+            ("1.0.0-beta.2", "5.2.x-dev"),
+        ],
+    );
+    let json = edit(
+        INSTALLED_JSON,
+        &[
+            (r#""version": "v1.2.0""#, r#""version": "dev-main""#),
+            ("1.2.0.0", "dev-main"),
+            (r#""a/a": "v1.2.0""#, r#""a/a": "dev-main""#),
+            (
+                r#""weight": 2.5,
+                "size": 100
+"#,
+                r#""branch-alias": {
+                    "dev-main": "2.1.x-dev"
+                }
+"#,
+            ),
+            ("1.0.0-beta.2", "5.2.x-dev"),
+            ("1.0.0.0-beta2", "5.2.9999999.9999999-dev"),
+        ],
+    );
+    let php = edit(
+        INSTALLED_PHP,
+        &[
+            (
+                "                0 => 'v1.2.0',\n",
+                "                0 => '2.1.x-dev',\n                1 => 'dev-main',\n",
+            ),
+            ("=> 'v1.2.0'", "=> 'dev-main'"),
+            ("1.2.0.0", "dev-main"),
+            (
+                "__DIR__ . '/../acme/One',\n            'aliases' => array(),\n",
+                "__DIR__ . '/../acme/One',
+            'aliases' => array(
+                0 => '2.1.x-dev',
+            ),\n",
+            ),
+            ("1.0.0-beta.2", "5.2.x-dev"),
+            ("1.0.0.0-beta2", "5.2.9999999.9999999-dev"),
+        ],
+    );
+    let drv = vendor(vendor_output(&lock, json, php, false));
+    let dirs = Dirs::new();
+    let inputs = dirs.source(
+        &[("composer.json", PROJECT), ("composer.lock", &lock)],
+        None,
+    );
+    dirs.realize(&drv, &inputs, vendor_get).unwrap();
 }
 
 /// A project and packages with each kind of autoload rule and binary.
@@ -599,8 +672,8 @@ fn fails_closed_on_projects_that_composer_installs_otherwise() {
         (
             &drv,
             "1.0.0-beta.2",
-            "dev-main",
-            "has version \"dev-main\" of acme/meta",
+            "main-dev",
+            "has version \"main-dev\" of acme/meta",
         ),
         (
             &drv,
