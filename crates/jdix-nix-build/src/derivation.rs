@@ -18,10 +18,12 @@ pub use develop::{
 mod fixed;
 mod graph;
 mod native;
+mod output_checks;
 mod references;
 mod relocated;
 pub(crate) mod store;
 mod structured;
+
 pub(crate) use fixed::downloadable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fixed::{
@@ -35,6 +37,7 @@ pub use graph::{BuildCache, BuildGraph};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
+use output_checks::OutputChecks;
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
@@ -136,22 +139,26 @@ impl Derivation {
     }
 
     fn validate_store_build(&self, name: &str) -> Result<(), BuildError> {
-        self.validate_build(name, Purpose::StoreBuild)
+        self.validate_build(name, Purpose::StoreBuild)?;
+        store::check_names(self, true)
     }
 
     /// A development shell's root, whose environment a command runs in but
     /// whose outputs are never built.
     fn validate_dev_root(&self, name: &str) -> Result<(), BuildError> {
-        self.validate_build(name, Purpose::DevRoot)
+        self.validate_build(name, Purpose::DevRoot)?;
+        store::check_names(self, false)
     }
 
+    /// The checks each output must pass, by output name. `outputs` maps every
+    /// output to its store base name. An output without checks may be absent.
     fn output_checks(
         &self,
         outputs: &BTreeMap<&str, &str>,
-    ) -> Result<BTreeMap<String, structured::OutputChecks>, BuildError> {
+    ) -> Result<BTreeMap<String, OutputChecks>, BuildError> {
         match &self.structured_attrs {
-            Some(attrs) => structured::OutputChecks::parse(attrs, outputs),
-            None => structured::OutputChecks::parse_legacy(&self.env, outputs),
+            Some(attrs) => OutputChecks::parse(attrs, outputs),
+            None => OutputChecks::parse_legacy(&self.env, outputs),
         }
     }
 
@@ -224,14 +231,6 @@ impl Derivation {
                 | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
-                // Store-path builds audit these below, where an empty
-                // allowlist permits no reference. They only constrain
-                // outputs, which a shell never builds.
-                "allowedReferences"
-                | "allowedRequisites"
-                | "disallowedReferences"
-                | "disallowedRequisites"
-                    if purpose != Purpose::Build => {}
                 // Development shells ignore a derivation's HOME and always run
                 // stdenv/setup with HOME=/homeless-shelter.
                 "HOME" if purpose == Purpose::DevRoot => {}
@@ -250,6 +249,13 @@ impl Derivation {
                 references::ATTRIBUTE if value.is_empty() || purpose != Purpose::Build => {
                     references::parse(value)?;
                 }
+                // Store-path builds parse these below and check the outputs.
+                // A development shell's root has no outputs to check.
+                "allowedReferences"
+                | "allowedRequisites"
+                | "disallowedReferences"
+                | "disallowedRequisites"
+                    if purpose != Purpose::Build => {}
                 "requiredSystemFeatures"
                 | references::ATTRIBUTE
                 | "allowedReferences"
@@ -284,9 +290,23 @@ impl Derivation {
             }
         }
         if purpose == Purpose::StoreBuild {
+            // Fail before building anything if a check is malformed.
             self.output_checks(&outputs)?;
         }
         Ok(())
+    }
+
+    /// The names in `passAsFile`, as written. With structured attributes it is
+    /// an attribute like any other and lists nothing.
+    fn pass_as_file(&self) -> BTreeSet<&str> {
+        let list = match &self.structured_attrs {
+            Some(_) => "",
+            None => self.env.get("passAsFile").map_or("", String::as_str),
+        };
+        // Any other blank, such as a form feed, belongs to a name.
+        list.split([' ', '\t', '\n', '\r'])
+            .filter(|name| !name.is_empty())
+            .collect()
     }
 
     /// Output names and store base names of an input-addressed derivation.
@@ -474,14 +494,34 @@ fn rewrite(mut value: &str, paths: &BTreeMap<&str, &str>) -> Result<String, Buil
     Ok(result)
 }
 
-/// Nix replaces `builtins.placeholder "out"` with the output's store path when
-/// the build starts. The relocation then maps that path like any other
-/// reference, so the builder sees the private output it writes to.
+/// An argument or variable as a relocated builder sees it: the placeholder of
+/// `out` resolved, and every store path mapped.
 fn relocate(value: &str, out: &str, paths: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
-    rewrite(
-        &value.replace(&store::placeholder("out"), &format!("{STORE}{out}")),
-        paths,
-    )
+    let logical = value.replace(&store::placeholder("out"), &format!("{STORE}{out}"));
+    rewrite(&logical, paths)
+}
+
+/// The environment of a relocated builder. Nix resolves placeholders in names
+/// too, which can make two names equal. It then passes both, which a map
+/// cannot hold.
+fn relocate_env(
+    env: &BTreeMap<String, String>,
+    out: &str,
+    paths: &BTreeMap<&str, &str>,
+) -> Result<BTreeMap<String, String>, BuildError> {
+    let mut relocated = BTreeMap::new();
+    for (name, value) in env {
+        let key = relocate(name, out, paths)?;
+        if relocated
+            .insert(key, relocate(value, out, paths)?)
+            .is_some()
+        {
+            return Err(Unsupported(format!(
+                "variable {name:?} has the same name as another one"
+            )));
+        }
+    }
+    Ok(relocated)
 }
 
 struct Bindings<'a> {
@@ -605,11 +645,11 @@ impl BuildPlan {
         let mut hash = Sha256::new();
         hash.update(serde_json::to_vec(&(
             if !isolated {
-                "mise-pkg-nix-build-v3"
+                "mise-pkg-nix-build-v4"
             } else if cfg!(target_os = "macos") {
-                "mise-pkg-nix-build-seatbelt-v2"
+                "mise-pkg-nix-build-seatbelt-v3"
             } else {
-                "mise-pkg-nix-build-bwrap-v3"
+                "mise-pkg-nix-build-bwrap-v4"
             },
             prefix,
             staged,
@@ -628,11 +668,7 @@ impl BuildPlan {
             .iter()
             .map(|arg| relocate(arg, out, &paths))
             .collect::<Result<_, _>>()?;
-        let env = drv
-            .env
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), relocate(v, out, &paths)?)))
-            .collect::<Result<_, BuildError>>()?;
+        let env = relocate_env(&drv.env, out, &paths)?;
         Ok(Self {
             id,
             isolated,

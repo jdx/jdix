@@ -20,6 +20,12 @@ pub fn placeholder(name: &str) -> String {
     token
 }
 
+/// The 32-character hash part of `path`, if `path` is a well-formed store
+/// path directly in `/nix/store`. Paths below a store object have none.
+pub fn hash_part(path: &str) -> Option<&str> {
+    path_hash(path)
+}
+
 // Nix treats the digest as a little-endian integer, most significant digit first.
 pub(crate) fn append_nix32(result: &mut String, bytes: &[u8]) {
     for bit in (0..bytes.len() * 8).step_by(5).rev() {
