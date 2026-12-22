@@ -297,6 +297,15 @@ fn github_names_match_exactly_without_changing_the_pin() {
         "refs/tags/v0.5.0.0",
         "refs/tags/2026-09-23",
         "refs/heads/main",
+        // Branches and tags with slashes.
+        "nicolas/flake",
+        "jl/sre-11.2.0",
+        "release/uniond/v1.0.0",
+        "24.05/branch",
+        "Team/Fix_1",
+        "deadbeef/fix",
+        "refs/heads/feat/build",
+        "refs/tags/a/b",
     ] {
         let mut named = lock();
         named["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
@@ -319,6 +328,13 @@ fn github_names_match_exactly_without_changing_the_pin() {
             "/refs/tags/v0.5.0.1",
             "/v0.5.0.0",
             "?ref=main",
+            "/nicolas",
+            "/flake",
+            "/nicolas/flakes",
+            "/nicolas/flake/other",
+            "/refs/heads/nicolas/flake",
+            "?ref=nicolas%2Fflake",
+            "/feat/build",
         ] {
             let source = ROOT.replace("helpers", &format!("helpers{wrong}"));
             assert_eq!(
@@ -426,6 +442,75 @@ fn github_ref_query_requires_one_matching_name_and_repository() {
 }
 
 #[test]
+fn a_github_ref_with_slashes_never_stands_for_another_source_part() {
+    let source = |url: &str| ROOT.replace("github:tools/helpers", url);
+    let named = |name: &str, dir: Option<&str>| {
+        let mut lock = lock();
+        lock["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
+        for kind in ["original", "locked"] {
+            if let Some(dir) = dir {
+                lock["nodes"]["helpers_2"][kind]["dir"] = json!(dir);
+            }
+        }
+        lock.to_string()
+    };
+    let mismatch = Err(Error::DeclarationMismatch("lib".into()));
+
+    // The directory is separate from a name that contains slashes.
+    let lock = named("user/topic", Some("sub"));
+    let right = "github:tools/helpers/user/topic?dir=sub";
+    assert_eq!(
+        reconcile(&source(right), &lock).unwrap(),
+        resolve(&lock).unwrap()
+    );
+    assert_eq!(
+        reconcile(&source(right), &named("user/topic", None)),
+        mismatch
+    );
+    for wrong in [
+        "github:tools/helpers/user/topic",
+        "github:tools/helpers/user/topic?dir=other",
+        "github:tools/helpers/user/topic/sub",
+        "github:tools/helpers/user?dir=topic/sub",
+        "github:tools/helpers?dir=sub",
+    ] {
+        assert_eq!(reconcile(&source(wrong), &lock), mismatch, "{wrong}");
+    }
+
+    // A name can look like another repository's pin. It stays a name.
+    let name = format!("other/repo/{REV}");
+    let lock = named(&name, None);
+    for right in [
+        format!("github:tools/helpers/{name}"),
+        format!("github:tools/helpers?ref={name}"),
+    ] {
+        assert_eq!(
+            reconcile(&source(&right), &lock).unwrap(),
+            resolve(&lock).unwrap()
+        );
+    }
+    let mut pinned = self::lock();
+    pinned["nodes"]["helpers_2"]["original"]["rev"] = json!(REV);
+    for wrong in [
+        format!("github:{name}"),
+        format!("github:tools/helpers/{REV}"),
+        format!("github:tools/helpers?rev={REV}"),
+        format!("github:tools/helpers?rev={name}"),
+        format!("github:tools/helpers/repo/{REV}"),
+        "github:tools/helpers".into(),
+    ] {
+        assert_eq!(reconcile(&source(&wrong), &lock), mismatch, "{wrong}");
+    }
+    assert_eq!(
+        reconcile(
+            &source(&format!("github:tools/helpers/{name}")),
+            &pinned.to_string()
+        ),
+        mismatch
+    );
+}
+
+#[test]
 fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
     for name in [
         "",
@@ -439,7 +524,7 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
         "refs/tags/",
         "refs/tags/HEAD",
         "refs/tags/../main",
-        "refs/tags/a/b",
+        "refs/tags/a//b",
         "refs/tags/v1.lock",
         "refs/tags/refs/tags/v1",
         "refs/pull/1/head",
@@ -450,12 +535,31 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
         ".24",
         "24.",
         "24..05",
-        "24.05/branch",
         "-flag",
         "a..b",
         "a.",
         "a.lock",
-        "a/b",
+        "/a",
+        "a//b",
+        "a/.b",
+        "a/../b",
+        "a/b..c",
+        "a/b.",
+        "a.lock/b",
+        "a/b.lock",
+        "-a/b",
+        "a/b c",
+        "a/b?dir=sub",
+        "a/b@{0}",
+        "refs/a",
+        "refs/heads/pull/1/head",
+        "pull/1",
+        "pull/1/other",
+        "pull/01/head",
+        "pull/fix/head",
+        "a/b/",
+        "a/\u{1}b",
+        "a/\u{7f}b",
         "a%2Fb",
         "a?dir=sub",
         "a#b",
@@ -918,7 +1022,7 @@ fn dotted_input_names_and_release_branches_are_literal() {
     for name in [
         "release/..",
         "release/8.x.lock",
-        "release/8/other",
+        "release/8//other",
         "release/8.x.",
         "release/9?dir=x",
     ] {

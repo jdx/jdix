@@ -41,9 +41,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// GitHub raw JSON files require `flake = false`, an identical original and
 /// locked URL with a 7–40 digit lowercase hex locator, and a SHA-256 NAR hash.
 /// The declaration URL may include the explicit `file+` prefix.
-/// GitHub original refs also accept `release/NAME` where NAME starts with a
-/// digit, `pull/N/head`, `pull/N/merge`, `refs/heads/NAME` or `refs/tags/NAME`
-/// with one of the names above, or
+/// GitHub original refs also accept names with slashes such as `release/1.0` or
+/// `user/topic`, `pull/N/head`, `pull/N/merge`, `refs/heads/NAME` or
+/// `refs/tags/NAME` with one of the names above, or
 /// a 12–39 digit hex prefix matching the full locked commit. The full locked
 /// commit is accepted only as `?ref=FULL_REV` or a structured `ref`, which Nix
 /// keeps apart from a revision.
@@ -723,21 +723,13 @@ pub(super) fn direct_urls<'a>(
 // Direct archive declarations must match the full pin. A replaced
 // child has no pin, and a query is checked against the validated URL.
 fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
-    if let Some(tail) = name.strip_prefix("release/") {
-        return name.len() <= 255
-            && tail.starts_with(|c: char| c.is_ascii_digit())
-            && component(tail)
-            && !tail.contains("..")
-            && !tail.ends_with('.')
-            && !tail.ends_with(".lock");
-    }
     // A qualified name stays distinct from its short form, and neither can
     // spell a commit.
     let short = name
         .strip_prefix("refs/heads/")
         .or_else(|| name.strip_prefix("refs/tags/"))
         .unwrap_or(name);
-    if name.len() <= 255 && github_ref(short) {
+    if name.len() <= 255 && (github_ref(short) || slashed_ref(short)) {
         return true;
     }
     if (12..40).contains(&name.len())
@@ -754,6 +746,20 @@ fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
         && !number.starts_with('0')
         && number.bytes().all(|b| b.is_ascii_digit())
         && number.parse::<u64>().is_ok()
+}
+
+// A branch or tag such as `release/1.0` or `user/topic`. The slash keeps it
+// from spelling a commit. `refs/` and `pull/` names have their own grammar.
+fn slashed_ref(name: &str) -> bool {
+    name.contains('/')
+        && !name.starts_with("refs/")
+        && !name.starts_with("pull/")
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && name
+            .split('/')
+            .all(|part| component(part) && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result<&'a str, Error> {
