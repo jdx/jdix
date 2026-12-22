@@ -420,7 +420,8 @@ Mapping, all inside `jdix-flake` (jdix only formats the result):
 1. Flake reference → snapshot: `LocalFlake::snapshot_at_with_gitlinks`, then
    `with_git_revision` or `with_dirty_git_revision`, with revision metadata read through
    gix as mise does.
-2. Inputs: `LocalFlake::fetch_with(cache, transport)`, with jdix's `SourceCache`.
+2. Inputs: `LocalFlake::substitute_paths` for locked nixpkgs store paths, then
+   `LocalFlake::fetch_with(cache, transport)`, both with jdix's `SourceCache`.
 3. Evaluation: `LocalFlake::resolve_installable_with_fetches(.., Installable::Package, ..)`,
    returning a `FlakeClosure`.
 4. Substitution: `ClosurePlan::substitute_recorded` against the configured substituters.

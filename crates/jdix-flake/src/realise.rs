@@ -155,6 +155,11 @@ impl Session {
                 .snapshot
                 .set_lock_override(outcome.lock().to_owned(), overridden_inputs);
         }
+        flake
+            .snapshot
+            .substitute_paths(&self.cache, &self.client.borrow(), |key| {
+                self.substitute(key)
+            })?;
         let inputs = flake
             .snapshot
             .fetch_with(&self.cache, |request| send(request))?;

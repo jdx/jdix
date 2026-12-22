@@ -40,6 +40,7 @@ mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod lock;
 mod locked;
+mod substitute;
 pub use cache::SourceCache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use git::demand::GitDemands;
@@ -120,8 +121,9 @@ impl FetchedSources {
     /// restrict redirects to trusted origins. Supports `github`, `gitlab` and
     /// `sourcehut` nodes (on any host), `tarball` nodes and pinned GitHub raw JSON files.
     /// Files have a 64 MiB NAR limit and are never unpacked. Use
-    /// [Self::fetch_with] for Git or [Self::fetch_cached] for cache-only
-    /// nixpkgs store paths. Unsupported input types fail before transfer. The first
+    /// [Self::fetch_with] for Git. A nixpkgs store path is only read from a
+    /// cache: use [Self::substitute_paths], then [Self::fetch_cached] or
+    /// [Self::fetch_with]. Unsupported input types fail before transfer. The first
     /// transport, unpacking or hash failure stops the whole set.
     ///
     /// Each archive is limited to `LargeSource::MAX_NAR` (1 GiB on 64-bit,
@@ -206,24 +208,7 @@ impl FetchedSources {
         mut files: usize,
         mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        if lock.len() > 256 * 1024 {
-            return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
-        }
-        if Sha256::digest(lock)[..] != lock_sha256 {
-            return Err(BuildError::Invalid("flake lock digest mismatch".into()));
-        }
-        let pins = locked_inputs::fetch_pins(lock).map_err(|err| match err {
-            locked_inputs::Error::AtNode { ref error, .. }
-                if matches!(**error, locked_inputs::Error::UnsupportedType(_)) =>
-            {
-                BuildError::Unsupported(format!("flake lock: {err}"))
-            }
-            locked_inputs::Error::UnsupportedSource(_)
-            | locked_inputs::Error::UnsupportedFeature { .. } => {
-                BuildError::Unsupported(format!("flake lock: {err}"))
-            }
-            _ => BuildError::Invalid(format!("flake lock: {err}")),
-        })?;
+        let pins = authenticated_pins(lock, lock_sha256)?;
         // Group labels by the exact download and expected hash.
         // Cache-only keys sort ahead of downloads. A miss or invalid
         // cache entry must fail before any transport call can populate it.
@@ -481,6 +466,31 @@ impl FetchedSources {
         }
         Ok(sources)
     }
+}
+
+// Check the lock's digest, then list the pin of every non-root node.
+fn authenticated_pins(
+    lock: &str,
+    lock_sha256: [u8; 32],
+) -> Result<BTreeMap<String, FetchPin>, BuildError> {
+    if lock.len() > 256 * 1024 {
+        return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
+    }
+    if Sha256::digest(lock)[..] != lock_sha256 {
+        return Err(BuildError::Invalid("flake lock digest mismatch".into()));
+    }
+    locked_inputs::fetch_pins(lock).map_err(|err| match err {
+        locked_inputs::Error::AtNode { ref error, .. }
+            if matches!(**error, locked_inputs::Error::UnsupportedType(_)) =>
+        {
+            BuildError::Unsupported(format!("flake lock: {err}"))
+        }
+        locked_inputs::Error::UnsupportedSource(_)
+        | locked_inputs::Error::UnsupportedFeature { .. } => {
+            BuildError::Unsupported(format!("flake lock: {err}"))
+        }
+        _ => BuildError::Invalid(format!("flake lock: {err}")),
+    })
 }
 
 // Cap each input to the store's per-archive bounds (LargeSource::MAX_NAR,

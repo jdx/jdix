@@ -33,6 +33,7 @@ pub mod identity;
 mod metadata;
 mod nar;
 pub mod source;
+mod source_nar;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod store;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

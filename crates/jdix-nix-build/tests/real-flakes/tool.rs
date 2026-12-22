@@ -173,8 +173,12 @@ pub(crate) fn proxy_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// HTTPS only, no credentials, redirects only to HTTPS.
 fn curl(request: &Request<'_>) -> io::Result<Response> {
+    curl_url(request.url, request.headers, request.body)
+}
+
+/// HTTPS only, no credentials, redirects only to HTTPS.
+fn curl_url(url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> io::Result<Response> {
     let mut cmd = Command::new("curl");
     cmd.args([
         // First, so no .curlrc is read.
@@ -195,20 +199,20 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
         // Decode any Content-Encoding while streaming, as the contract asks.
         "--compressed",
     ]);
-    for (name, value) in request.headers {
+    for (name, value) in headers {
         cmd.arg("-H").arg(format!("{name}: {value}"));
     }
-    if request.body.is_some() {
+    if body.is_some() {
         cmd.args(["--data-binary", "@-"]);
     }
-    cmd.arg("--").arg(request.url);
+    cmd.arg("--").arg(url);
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .envs(proxy_env());
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("piped");
-    if let Some(body) = request.body {
+    if let Some(body) = body {
         stdin.write_all(body)?;
     }
     drop(stdin);
@@ -216,7 +220,7 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
     Ok(Box::new(Curl {
         child,
         stdout,
-        url: request.url.to_owned(),
+        url: url.to_owned(),
     }))
 }
 
@@ -643,6 +647,13 @@ fn fetch(args: &[String]) -> Value {
         Ok(root) => root,
         Err(err) => return error_json("snapshot", &err),
     };
+    // As the CLI does with its default substituter and key.
+    let substituted = root.substitute_paths(&cache, &jdix_store::Client::default(), |key| {
+        curl_url(&format!("{}{key}", realize::CACHE), &[], None)
+    });
+    if let Err(err) = substituted {
+        return error_json("fetch", &err);
+    }
     match root.fetch_with(&cache, curl) {
         Ok(inputs) => json!({
             "status": "ok",
