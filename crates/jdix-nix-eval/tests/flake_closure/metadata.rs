@@ -342,6 +342,138 @@ fn locked_generic_git_inputs_evaluate_with_source_info() {
 }
 
 #[test]
+fn locked_git_submodules_and_multi_option_queries() {
+    let dep = archive(&[(
+        "flake.nix",
+        "{ outputs = { self }: { label = \"sub-dep\"; }; }\n",
+    )]);
+    let url = "https://github.com/example/firmware.git";
+
+    // Multi-option git query with submodules=1 in both parameter orders.
+    let sub_lock = lock(
+        json!({"dep":{
+            "original":{"type":"git","url":url,"ref":"main","submodules":true},
+            "locked":{"type":"git","url":url,"ref":"main","submodules":true,
+                      "rev":super::REV,"narHash":dep.hash,
+                      "lastModified":1700000000,"revCount":5}
+        }}),
+        json!({"dep":"dep"}),
+    );
+    for declared_url in [
+        format!("git+{url}?ref=main&submodules=1"),
+        format!("git+{url}?submodules=1&ref=main"),
+    ] {
+        let root = format!(
+            r#"{{
+  inputs.dep.url = "{declared_url}";
+  outputs = {{ self, dep }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = "${{dep.label}}-${{if dep.submodules && dep.sourceInfo.submodules then "yes" else "no"}}";
+      system = "x86_64-linux";
+      builder = "/never";
+    }};
+  }};
+}}"#
+        );
+        let result = closure(&root, &sub_lock, &[("dep", &dep)], "default").unwrap();
+        let name = result.derivations[&result.drv_path].json["env"]["name"]
+            .as_str()
+            .unwrap();
+        assert_eq!(name, "sub-dep-yes", "{declared_url}");
+    }
+
+    // Multi-option git query with ref + shallow=1 in both parameter orders.
+    let shallow_lock = lock(
+        json!({"dep":{
+            "original":{"type":"git","url":url,"ref":"nixos-unstable","shallow":true},
+            "locked":{"type":"git","url":url,"ref":"nixos-unstable","shallow":true,
+                      "rev":super::REV,"narHash":dep.hash,
+                      "lastModified":1700000000}
+        }}),
+        json!({"dep":"dep"}),
+    );
+    for declared_url in [
+        format!("git+{url}?ref=nixos-unstable&shallow=1"),
+        format!("git+{url}?shallow=1&ref=nixos-unstable"),
+    ] {
+        let root = format!(
+            r#"{{
+  inputs.dep.url = "{declared_url}";
+  outputs = {{ self, dep }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = "${{dep.label}}-${{if dep.submodules || dep.sourceInfo.submodules then "yes" else "no"}}";
+      system = "x86_64-linux";
+      builder = "/never";
+    }};
+  }};
+}}"#
+        );
+        let result = closure(&root, &shallow_lock, &[("dep", &dep)], "default").unwrap();
+        let name = result.derivations[&result.drv_path].json["env"]["name"]
+            .as_str()
+            .unwrap();
+        assert_eq!(name, "sub-dep-no", "{declared_url}");
+    }
+
+    // Declaration mismatch when flake.nix omits submodules=1 while flake.lock sets submodules: true.
+    let undeclared_sub_root = format!(
+        r#"{{
+  inputs.dep.url = "git+{url}?ref=main";
+  outputs = {{ self, dep }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = dep.label;
+      system = "x86_64-linux";
+      builder = "/never";
+    }};
+  }};
+}}"#
+    );
+    assert!(closure(&undeclared_sub_root, &sub_lock, &[("dep", &dep)], "default").is_err());
+
+    // Original omits submodules while locked sets submodules: true -> fail closed.
+    let mismatched_lock = lock(
+        json!({"dep":{
+            "original":{"type":"git","url":url,"ref":"main"},
+            "locked":{"type":"git","url":url,"ref":"main","submodules":true,
+                      "rev":super::REV,"narHash":dep.hash,
+                      "lastModified":1700000000,"revCount":5}
+        }}),
+        json!({"dep":"dep"}),
+    );
+    assert!(
+        closure(
+            &undeclared_sub_root,
+            &mismatched_lock,
+            &[("dep", &dep)],
+            "default"
+        )
+        .is_err()
+    );
+
+    // git+file:// with submodules=true fails closed.
+    let file_sub_lock = lock(
+        json!({"dep":{
+            "original":{"type":"git","url":"file:///work/dep","submodules":true},
+            "locked":{"type":"git","url":"file:///work/dep","submodules":true,
+                      "rev":super::REV,"narHash":dep.hash,
+                      "lastModified":1700000000,"revCount":5}
+        }}),
+        json!({"dep":"dep"}),
+    );
+    let file_sub_root = r#"{
+  inputs.dep.url = "git+file:///work/dep?submodules=1";
+  outputs = { self, dep }: {
+    packages.x86_64-linux.default = derivation {
+      name = dep.label;
+      system = "x86_64-linux";
+      builder = "/never";
+    };
+  };
+}"#;
+    assert!(closure(file_sub_root, &file_sub_lock, &[("dep", &dep)], "default").is_err());
+}
+
+#[test]
 fn locked_sourcehut_input_evaluates_with_source_info() {
     let dep = archive(&[(
         "flake.nix",

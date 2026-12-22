@@ -33,6 +33,7 @@ fn unsupported(reason: &'static str) -> io::Error {
 pub(super) struct Pin<'a> {
     pub url: &'a str,
     pub rev: &'a str,
+    pub submodules: bool,
     pub last_modified: Option<u64>,
     pub rev_count: Option<u64>,
 }
@@ -99,24 +100,57 @@ pub(super) fn download<R: Read>(
 
     // A compressed pack can exceed the NAR through headers and
     // incompressible content, as for tarballs.
-    let tree_fetch = Fetch::snapshot(
-        remote.caps.shallow,
-        limits,
-        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20),
-    );
+    let mut budget = FetchBudget::new(limits, pin.submodules);
+    let tree_fetch = Fetch {
+        deepen: remote.caps.shallow,
+        filter_trees: false,
+        max_transfer: budget.transfer,
+        limits: budget.pack,
+    };
     let response = remote.upload(send, rev, tree_fetch)?;
+    let response_len = response.len();
     let objects = packfile(&response)
         .and_then(|pack| pack::parse(&pack, tree_fetch.limits))
         .map_err(fail)?;
     drop(response);
-    let (archive, entries, _) = verify_tree(
-        &objects,
-        rev,
-        pin.last_modified,
-        Some(nar_hash),
-        limits,
-        label,
-    )?;
+    budget.charge(response_len, &objects);
+    let (archive, entries, _) = if pin.submodules {
+        let commit = match objects.get(&rev) {
+            Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
+            Some(_) => return Err(fail(invalid("git rev is not a commit"))),
+            None => return Err(fail(invalid("git pack does not contain the locked rev"))),
+        };
+        if pin.last_modified.is_some_and(|time| time != commit.time) {
+            return Err(BuildError::Invalid(format!(
+                "source node {label:?}: lastModified mismatch: locked {}, commit has {}",
+                pin.last_modified.unwrap_or_default(),
+                commit.time
+            )));
+        }
+        let mut ctx = SubmoduleContext {
+            url: pin.url,
+            limits,
+            budget: &mut budget,
+            apply_gitattributes: false,
+            honor_update_none: false,
+        };
+        let (nar, entries) =
+            serialize_tree_with_submodules(send, &objects, &commit.tree, &mut ctx, &fail)?;
+        let archive = limits.verify_nar(nar, nar_hash).map_err(|err| {
+            BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
+        })?;
+        let entries = archive.entries().max(entries);
+        (archive, entries, commit.time)
+    } else {
+        verify_tree(
+            &objects,
+            rev,
+            pin.last_modified,
+            Some(nar_hash),
+            limits,
+            label,
+        )?
+    };
     // Without shallow support, the tree fetch already holds the history.
     let counted = (pin.rev_count.is_some() && !tree_fetch.deepen)
         .then(|| rev_count(&objects, rev))
@@ -390,10 +424,121 @@ fn valid_ref(name: &str) -> bool {
             .all(|b| (0x21..=0x7e).contains(&b) && !b"~^:?*[\\".contains(&b))
 }
 
-/// Maximum recursive submodule nesting depth for `fetchgit`.
+/// Maximum recursive submodule nesting depth.
 const MAX_SUBMODULE_DEPTH: usize = 16;
-/// Maximum total submodule checkouts for one `fetchgit` fixed output.
+/// Maximum total submodule checkouts for one git checkout.
 const MAX_SUBMODULES: usize = 256;
+
+struct FetchBudget {
+    transfer: usize,
+    pack: pack::Limits,
+}
+
+impl FetchBudget {
+    fn new(limits: TarballLimits, submodules: bool) -> Self {
+        let transfer = limits
+            .nar_bytes
+            .saturating_add(limits.nar_bytes / 4)
+            .saturating_add(1 << 20);
+        let mut pack = Fetch::snapshot(false, limits, transfer).limits;
+        if submodules {
+            // Each submodule adds its own commit, root tree, and optional
+            // annotated tag chain (up to 8 tags) on top of the NAR entries.
+            pack.objects = pack.objects.saturating_add(MAX_SUBMODULES * 10);
+        }
+        Self { transfer, pack }
+    }
+
+    fn charge(&mut self, transfer_bytes: usize, objects: &Objects) {
+        self.transfer = self.transfer.saturating_sub(transfer_bytes);
+        self.pack.objects = self.pack.objects.saturating_sub(objects.len());
+        self.pack.inflated = self.pack.inflated.saturating_sub(objects.inflated_bytes());
+    }
+}
+
+struct SubmoduleContext<'a> {
+    url: &'a str,
+    limits: TarballLimits,
+    budget: &'a mut FetchBudget,
+    apply_gitattributes: bool,
+    honor_update_none: bool,
+}
+
+fn serialize_tree_with_submodules<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    objects: &Objects,
+    root_tree: &Oid,
+    ctx: &mut SubmoduleContext<'_>,
+    fail: &impl Fn(io::Error) -> BuildError,
+) -> Result<(Vec<u8>, usize), BuildError> {
+    let tree_limits = tree::Limits {
+        bytes: ctx.limits.nar_bytes,
+        entries: ctx.limits.entries,
+    };
+    let mut gitmodules_cache: BTreeMap<Oid, BTreeMap<String, submodules::Submodule>> =
+        BTreeMap::new();
+    let mut fetched_submodules = 0usize;
+    tree::nar_with_submodules(
+        objects,
+        root_tree,
+        ctx.url,
+        tree_limits,
+        ctx.apply_gitattributes,
+        fail,
+        |req| {
+            let mut rel_path = String::new();
+            for (index, part) in req.path.iter().enumerate() {
+                if index > 0 {
+                    rel_path.push('/');
+                }
+                let part = std::str::from_utf8(part)
+                    .map_err(|_| fail(invalid("submodule path is not valid UTF-8")))?;
+                rel_path.push_str(part);
+            }
+            let map = match gitmodules_cache.entry(*req.repo_tree) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let parsed = match tree::root_blob(
+                        req.repo_objects,
+                        req.repo_tree,
+                        b".gitmodules",
+                        ctx.limits.entries,
+                    )
+                    .map_err(fail)?
+                    {
+                        Some(blob) => submodules::parse_gitmodules(blob).map_err(fail)?,
+                        None => BTreeMap::new(),
+                    };
+                    slot.insert(parsed)
+                }
+            };
+            let Some(entry) = map.get(&rel_path) else {
+                return Err(fail(unsupported(
+                    "git submodules: missing .gitmodules entry",
+                )));
+            };
+            if ctx.honor_update_none && entry.update_none {
+                return Ok(tree::SubmoduleCheckout::Empty);
+            }
+            if req.sub_depth >= MAX_SUBMODULE_DEPTH {
+                return Err(fail(invalid("git submodule nesting exceeds limit")));
+            }
+            if fetched_submodules >= MAX_SUBMODULES {
+                return Err(fail(invalid("git submodule count exceeds limit")));
+            }
+            let sub_url = submodules::resolve_url(req.repo_url, &entry.url).map_err(fail)?;
+            fetched_submodules += 1;
+            let sub_rev = hex::encode(req.oid);
+            let (sub_objects, sub_tree) =
+                fetch_commit_tree(send, &sub_url, &sub_rev, ctx.budget, fail)?;
+            Ok(tree::SubmoduleCheckout::Tree {
+                objects: sub_objects,
+                tree: sub_tree,
+                url: sub_url,
+            })
+        },
+    )
+}
 
 /// Fetch one `fetchgit` fixed-output checkout (`rev` as a 40-digit SHA-1
 /// commit/tag ID, `refs/...`, or tag name resolved as `refs/tags/<rev>`),
@@ -412,83 +557,27 @@ pub(crate) fn fetch_fixed<R: Read>(
 ) -> Result<PinnedArchive, BuildError> {
     let fail = |err| fixed_failure(drv, err);
     check_fetchgit_rev(rev).map_err(|reason| fail(invalid(reason)))?;
-    let mut remaining_transfer = limits
-        .nar_bytes
-        .saturating_add(limits.nar_bytes / 4)
-        .saturating_add(1 << 20);
-    let (objects, root_tree) =
-        fetch_commit_tree(send, url, rev, limits, &mut remaining_transfer, drv)?;
+    let mut budget = FetchBudget::new(limits, fetch_submodules);
+    budget.pack.objects = budget.pack.objects.saturating_add(8);
+    let (objects, root_tree) = fetch_commit_tree(send, url, rev, &mut budget, &fail)?;
 
-    let tree_limits = tree::Limits {
-        bytes: limits.nar_bytes,
-        entries: limits.entries,
-    };
     let (nar, _) = if !fetch_submodules {
+        let tree_limits = tree::Limits {
+            bytes: limits.nar_bytes,
+            entries: limits.entries,
+        };
         tree::nar_with_submodules(&objects, &root_tree, url, tree_limits, true, fail, |_| {
             Ok(tree::SubmoduleCheckout::Empty)
         })?
     } else {
-        let mut gitmodules_cache: BTreeMap<Oid, BTreeMap<String, submodules::Submodule>> =
-            BTreeMap::new();
-        let mut fetched_submodules = 0usize;
-        tree::nar_with_submodules(&objects, &root_tree, url, tree_limits, true, fail, |req| {
-            let mut rel_path = String::new();
-            for (index, part) in req.path.iter().enumerate() {
-                if index > 0 {
-                    rel_path.push('/');
-                }
-                let part = std::str::from_utf8(part)
-                    .map_err(|_| fail(invalid("submodule path is not valid UTF-8")))?;
-                rel_path.push_str(part);
-            }
-            let map = match gitmodules_cache.entry(*req.repo_tree) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    let parsed = match tree::root_blob(
-                        req.repo_objects,
-                        req.repo_tree,
-                        b".gitmodules",
-                        limits.entries,
-                    )
-                    .map_err(fail)?
-                    {
-                        Some(blob) => submodules::parse_gitmodules(blob).map_err(fail)?,
-                        None => BTreeMap::new(),
-                    };
-                    slot.insert(parsed)
-                }
-            };
-            let Some(entry) = map.get(&rel_path) else {
-                return Err(fail(unsupported(
-                    "fetchgit submodules: missing .gitmodules entry",
-                )));
-            };
-            if entry.update_none {
-                return Ok(tree::SubmoduleCheckout::Empty);
-            }
-            if req.sub_depth >= MAX_SUBMODULE_DEPTH {
-                return Err(fail(invalid("fetchgit submodule nesting exceeds limit")));
-            }
-            if fetched_submodules >= MAX_SUBMODULES {
-                return Err(fail(invalid("fetchgit submodule count exceeds limit")));
-            }
-            let sub_url = submodules::resolve_url(req.repo_url, &entry.url).map_err(fail)?;
-            fetched_submodules += 1;
-            let sub_rev = hex::encode(req.oid);
-            let (sub_objects, sub_tree) = fetch_commit_tree(
-                send,
-                &sub_url,
-                &sub_rev,
-                limits,
-                &mut remaining_transfer,
-                drv,
-            )?;
-            Ok(tree::SubmoduleCheckout::Tree {
-                objects: sub_objects,
-                tree: sub_tree,
-                url: sub_url,
-            })
-        })?
+        let mut ctx = SubmoduleContext {
+            url,
+            limits,
+            budget: &mut budget,
+            apply_gitattributes: true,
+            honor_update_none: true,
+        };
+        serialize_tree_with_submodules(send, &objects, &root_tree, &mut ctx, &fail)?
     };
     drop(objects);
     limits.verify_nar(nar, nar_hash).map_err(fail)
@@ -498,11 +587,9 @@ fn fetch_commit_tree<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
-    limits: TarballLimits,
-    remaining_transfer: &mut usize,
-    drv: &str,
+    budget: &mut FetchBudget,
+    fail: &impl Fn(io::Error) -> BuildError,
 ) -> Result<(Objects, Oid), BuildError> {
-    let fail = |err| fixed_failure(drv, err);
     let base = url.trim_end_matches('/');
     let refs_url = format!("{base}/info/refs?service=git-upload-pack");
     let advertisement = transfer_raw(
@@ -559,8 +646,12 @@ fn fetch_commit_tree<R: Read>(
         tree::hex_id(hex.as_bytes()).ok_or_else(|| fail(invalid("invalid git ref listing")))?
     };
 
-    let mut tree_fetch = Fetch::snapshot(caps.shallow, limits, *remaining_transfer);
-    tree_fetch.limits.objects = tree_fetch.limits.objects.saturating_add(8);
+    let tree_fetch = Fetch {
+        deepen: caps.shallow,
+        filter_trees: false,
+        max_transfer: budget.transfer,
+        limits: budget.pack,
+    };
     let body = request(&caps, &want, tree_fetch);
     let response = transfer_raw(
         send,
@@ -572,11 +663,12 @@ fn fetch_commit_tree<R: Read>(
         tree_fetch.max_transfer,
     )?
     .map_err(fail)?;
-    *remaining_transfer = remaining_transfer.saturating_sub(response.len());
+    let response_len = response.len();
     let objects = packfile(&response)
         .and_then(|pack| pack::parse(&pack, tree_fetch.limits))
         .map_err(fail)?;
     drop(response);
+    budget.charge(response_len, &objects);
 
     let mut current = want;
     let mut commit = None;

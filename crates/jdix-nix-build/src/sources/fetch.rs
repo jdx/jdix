@@ -80,6 +80,7 @@ pub struct GitSourceInfo {
     /// The full commit ID.
     pub rev: String,
     pub shallow: bool,
+    pub submodules: bool,
     /// Committer time of `rev`.
     pub last_modified: Option<u64>,
     /// Commits reachable from `rev`, including itself.
@@ -168,7 +169,9 @@ impl FetchedSources {
     /// `rev` and, when the server supports it, only that commit
     /// (`deepen 1`). The tree is serialized as Nix 2.36's git fetcher does: no
     /// `.git` directory, executable bits and symlinks kept, submodules as
-    /// empty directories. The result must match `narHash`. A `dir` selects
+    /// empty directories unless `submodules = true` in the lock (in which case
+    /// gitlinks are resolved recursively through `.gitmodules` over HTTPS).
+    /// The result must match `narHash`. A `dir` selects
     /// only an entrypoint and does not change the archive. A locked
     /// `lastModified` must equal the commit's committer time. A locked
     /// `revCount` is checked against the commit history, fetched with
@@ -230,6 +233,7 @@ impl FetchedSources {
             if let Location::Git {
                 rev,
                 shallow,
+                submodules,
                 last_modified,
                 rev_count,
                 ..
@@ -245,6 +249,7 @@ impl FetchedSources {
                     GitSourceInfo {
                         rev: rev.clone(),
                         shallow: *shallow,
+                        submodules: *submodules,
                         last_modified: *last_modified,
                         rev_count: *rev_count,
                     },
@@ -300,11 +305,18 @@ impl FetchedSources {
                     Location::Git {
                         url,
                         rev,
+                        submodules,
                         last_modified,
                         rev_count,
                         ..
                     } => {
                         if let Some(path) = url.strip_prefix("file://") {
+                            if *submodules {
+                                return Err(BuildError::Unsupported(format!(
+                                    "source node {:?}: git+file submodules are unsupported",
+                                    shared[0]
+                                )));
+                            }
                             read_local_git(
                                 path,
                                 rev,
@@ -321,6 +333,7 @@ impl FetchedSources {
                                 &git::Pin {
                                     url,
                                     rev,
+                                    submodules: *submodules,
                                     last_modified: *last_modified,
                                     rev_count: *rev_count,
                                 },
@@ -676,10 +689,11 @@ fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildErro
             url,
             rev,
             shallow,
+            submodules,
             last_modified,
             rev_count,
         } => format!(
-            "git+{url}?rev={rev}&shallow={shallow}&lastModified={last_modified:?}&revCount={rev_count:?}"
+            "git+{url}?rev={rev}&shallow={shallow}&submodules={submodules}&lastModified={last_modified:?}&revCount={rev_count:?}"
         ),
         // Forge and Location are non-exhaustive.
         _ => {

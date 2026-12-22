@@ -37,6 +37,7 @@ fn grant(url: &str) -> FetchPin {
             url: url.into(),
             rev: hex::encode(f.rev),
             shallow: true,
+            submodules: false,
             last_modified: Some(f.time),
             rev_count: None,
         },

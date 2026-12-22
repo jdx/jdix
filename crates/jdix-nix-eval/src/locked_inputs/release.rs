@@ -112,6 +112,7 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         last_modified: Some(modified),
         rev_count: None,
         dir: None,
+        submodules: false,
     })
 }
 

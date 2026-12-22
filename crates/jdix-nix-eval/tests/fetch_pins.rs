@@ -179,6 +179,7 @@ fn lists_git_pins() {
                 url: "https://git.example.com/r.git".into(),
                 rev: REV.into(),
                 shallow: false,
+                submodules: false,
                 last_modified: Some(7),
                 rev_count: Some(3),
             },
@@ -206,11 +207,43 @@ fn lists_git_pins() {
         Location::Git {
             url,
             shallow: false,
+            submodules: false,
             last_modified: Some(7),
             rev_count: Some(3),
             ..
         } if url == "file:///srv/r.git"
     ));
+    let sub = edit(git(), "submodules", json!(true)).unwrap();
+    assert!(matches!(
+        sub.location,
+        Location::Git {
+            shallow: false,
+            submodules: true,
+            last_modified: Some(7),
+            rev_count: Some(3),
+            ..
+        }
+    ));
+    let shallow_sub = pin(json!({
+        "type": "git",
+        "url": "https://github.com/example/r.git",
+        "rev": REV,
+        "narHash": NAR_HASH,
+        "shallow": true,
+        "submodules": true,
+        "lastModified": 7,
+    }))
+    .unwrap();
+    assert!(matches!(
+        shallow_sub.location,
+        Location::Git {
+            shallow: true,
+            submodules: true,
+            ..
+        }
+    ));
+    #[cfg(feature = "verified-sources")]
+    assert!(shallow_sub.shallow_git_tree().is_none());
 }
 
 #[test]
@@ -324,7 +357,6 @@ fn rejects_unsupported_git_pins() {
         Err(Error::InvalidSource(_))
     ));
     for (key, value, feature) in [
-        ("submodules", json!(true), "git submodules"),
         ("lfs", json!(true), "git LFS"),
         ("exportIgnore", json!(true), "git export-ignore filtering"),
         (
@@ -367,5 +399,13 @@ fn rejects_unsupported_git_pins() {
     assert!(matches!(
         edit(git(), "unknown", json!(1)),
         Err(Error::UnsupportedSource(_))
+    ));
+    let mut local_sub = git();
+    local_sub["url"] = json!("file:///srv/r.git");
+    local_sub["submodules"] = json!(true);
+    assert!(matches!(
+        pin(local_sub),
+        Err(Error::UnsupportedFeature { node, feature })
+            if node == "dep" && feature == "git+file submodules"
     ));
 }

@@ -33,6 +33,8 @@ pub enum Location {
         /// Whether the lock was made from a shallow clone. Nix then records
         /// no `revCount`.
         shallow: bool,
+        /// Whether the lock includes recursive git submodules.
+        submodules: bool,
         /// The commit's committer time, if locked. Check it against the
         /// fetched commit.
         last_modified: Option<u64>,
@@ -61,6 +63,7 @@ impl FetchPin {
             url,
             rev,
             shallow: true,
+            submodules: false,
             last_modified: Some(time),
             rev_count: None,
         } = &self.location
@@ -104,8 +107,9 @@ impl FetchPin {
 ///
 /// The same size and label limits apply as for [super::resolve]. Fetcher
 /// attributes that could change the unpacked tree are rejected. A `git` node
-/// needs a full `rev`. Its `ref` and `allRefs` are descriptive. Enabled
-/// `submodules`, `lfs` or `exportIgnore`, commit signature checks and
+/// needs a full `rev`. Its `ref` and `allRefs` are descriptive. `submodules`
+/// is supported for HTTPS URLs and rejected for `file://` URLs. Enabled
+/// `lfs` or `exportIgnore`, commit signature checks and
 /// non-HTTPS or credential-bearing URLs fail with
 /// [Error::UnsupportedFeature].
 ///
@@ -270,6 +274,7 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
     let rev = text("rev")?;
     let nar_hash = text("narHash")?;
     let shallow = flag("shallow")?;
+    let submodules = flag("submodules")?;
     let last_modified = number("lastModified")?;
     let rev_count = number("revCount")?;
     flag("allRefs")?;
@@ -284,9 +289,6 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
     {
         return Err(invalid());
     }
-    if flag("submodules")? {
-        return Err(unsupported("git submodules"));
-    }
     if flag("lfs")? {
         return Err(unsupported("git LFS"));
     }
@@ -298,11 +300,15 @@ pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error
             "git URL must be HTTPS or absolute file:// without credentials, query or fragment",
         ));
     }
+    if submodules && file_url(url) {
+        return Err(unsupported("git+file submodules"));
+    }
     Ok(FetchPin {
         location: Location::Git {
             url: url.into(),
             rev: rev.into(),
             shallow,
+            submodules,
             last_modified,
             rev_count,
         },

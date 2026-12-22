@@ -1340,7 +1340,16 @@ fn fetch_locked_source<R: Read>(
         "git" => {
             let url = text(locked, "url", label)?;
             let rev = text(locked, "rev", label)?;
+            let submodules = locked
+                .get("submodules")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if let Some(path) = url.strip_prefix("file://") {
+                if submodules {
+                    return Err(BuildError::Unsupported(format!(
+                        "source node {label:?}: git+file submodules are unsupported"
+                    )));
+                }
                 // The lock already records revCount.
                 let commit = git::local::read(
                     Path::new(path),
@@ -1357,6 +1366,7 @@ fn fetch_locked_source<R: Read>(
                     &git::Pin {
                         url,
                         rev,
+                        submodules,
                         last_modified: locked.get("lastModified").and_then(Value::as_u64),
                         rev_count: locked.get("revCount").and_then(Value::as_u64),
                     },
