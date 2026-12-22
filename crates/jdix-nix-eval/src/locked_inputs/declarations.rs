@@ -82,7 +82,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
 /// must reproduce the exact root-relative input path in the lock.
-/// At the root, an empty follows string names the root itself. When a
+/// Empty components of that path are ignored, so at the root both `""` and
+/// `"/"` name the root itself. When a
 /// parent replaces an input, the target determines its flake status even
 /// if the child declared a different literal `flake` flag.
 ///
@@ -356,6 +357,8 @@ fn stale_nested_overrides(
     Ok(true)
 }
 
+// Nix ignores empty path components, so `""` and `"/"` both name the declaring
+// flake itself. Every other component must equal the locked path's.
 // The followed input decides whether it is a flake. Nix still requires a
 // Boolean `flake` here, but its value has no effect.
 fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
@@ -367,14 +370,11 @@ fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<boo
     if declaration.len() != 1 + usize::from(flag) || !declaration.contains_key("follows") {
         return Ok(false);
     }
+    let components = literal(declaration, "follows")?
+        .split('/')
+        .filter(|component| !component.is_empty());
     let path = path.iter().map(String::as_str);
-    let prefix = prefix.iter().copied();
-    let value = literal(declaration, "follows")?;
-    Ok(if value.is_empty() {
-        prefix.eq(path)
-    } else {
-        prefix.chain(value.split('/')).eq(path)
-    })
+    Ok(prefix.iter().copied().chain(components).eq(path))
 }
 
 // An input overridden via `--override-input` may originally have been declared
@@ -514,8 +514,8 @@ fn sourcehut_replaced_query(query: &str) -> Option<bool> {
 }
 
 // The overrides of a replaced input: a non-empty set of
-// `NAME = { follows = "PATH"; }` where PATH is empty or slash-separated
-// input names.
+// `NAME = { follows = "PATH"; }` where PATH is slash-separated input
+// names, possibly with empty components.
 fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
     let overrides = nested_fields(inputs)?;
     if overrides.is_empty() {
@@ -527,7 +527,11 @@ fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
             return Ok(false);
         }
         let path = literal(fields, "follows")?;
-        if !path.is_empty() && !path.split('/').all(input_name) {
+        if !path
+            .split('/')
+            .filter(|name| !name.is_empty())
+            .all(input_name)
+        {
             return Ok(false);
         }
     }

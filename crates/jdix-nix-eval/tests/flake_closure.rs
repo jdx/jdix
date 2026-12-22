@@ -1459,11 +1459,21 @@ fn empty_follows_uses_the_root_and_rejects_demanded_recursion() {
 
     let error = closure(flake, &lock, &inputs, "loop").unwrap_err();
     assert!(error.to_string().contains("infinite recursion"), "{error}");
-    let mismatch = flake.replace("follows = \"\"", "follows = \"/\"");
-    assert!(matches!(
-        closure(&mismatch, &lock, &inputs, "default"),
-        Err(Error::Inputs(_))
-    ));
+    // As in Nix 2.36, a path of slashes alone has no component to select.
+    for path in ["/", "//"] {
+        let slashes = flake.replace("follows = \"\"", &format!("follows = \"{path}\""));
+        assert_eq!(
+            closure(&slashes, &lock, &inputs, "default").unwrap(),
+            result
+        );
+    }
+    for path in ["child", "/child", ".", "/."] {
+        let mismatch = flake.replace("follows = \"\"", &format!("follows = \"{path}\""));
+        assert!(matches!(
+            closure(&mismatch, &lock, &inputs, "default"),
+            Err(Error::Inputs(_))
+        ));
+    }
 }
 
 #[test]

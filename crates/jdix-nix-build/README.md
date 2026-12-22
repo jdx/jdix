@@ -466,7 +466,7 @@ cargo test --locked -p jdix-nix-build --test fetch -- --ignored
 
 ### Check declarations before evaluation
 
-Call `sources.check_declarations(&root, root_sha256)?` to authenticate the separate root bundle and check every flake's declarations against the original lock edges, including unused children and exact follows paths. An input with `follows` can also set `flake` to `true` or `false`, which has no effect, as in Nix. Obtain `root_sha256` independently using `LockedFlakeBundle::digest` on trusted sources. This step parses the entrypoints without evaluating outputs or resolving imports.
+Call `sources.check_declarations(&root, root_sha256)?` to authenticate the separate root bundle and check every flake's declarations against the original lock edges, including unused children and exact follows paths. Like Nix, it ignores empty components in a follows path, so `"/"` names the declaring flake just as `""` does. An input with `follows` can also set `flake` to `true` or `false`, which has no effect, as in Nix. Obtain `root_sha256` independently using `LockedFlakeBundle::digest` on trusted sources. This step parses the entrypoints without evaluating outputs or resolving imports.
 
 If a parent replaces a child's input with `follows`, only the spelling of the URL in the child is checked. That URL can be a registry name: `ID`, `ID/REF`, `ID/FULL_REV` or `ID/REF/FULL_REV`, such as `nixpkgs/some-branch`, optionally after `flake:`. The name is never looked up. Nix reads a misspelled name such as `nixpkgs//some-branch` as a relative path and accepts it here, but this check refuses it. It also refuses a query, a fragment, a percent-escape or an authority in a registry name. An input that is not replaced must still match its lock entry.
 
