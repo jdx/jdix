@@ -111,7 +111,12 @@ run = "bash scripts/check-usage-specs.sh"
 description = "Run the Rust and Bats suites"
 # Cargo tests build both executables. Finish that build before Bats reads them.
 depends = ["test:cargo"]
-run = ["bats test", "python3 -B -m unittest catalog.test_refresh catalog.test_r2 catalog.test_select"]
+run = ["bats test", "python3 -B -m unittest catalog.test_refresh catalog.test_r2 catalog.test_select tools.test_source_policy"]
+
+[tasks."policy:scan"]
+description = "Check this branch's local agent transcripts against the source policy"
+raw_args = true
+run = "python3 -B tools/source_policy.py scan"
 
 [tasks."test:bats"]
 description = "Exercise the local CLI from Bash"

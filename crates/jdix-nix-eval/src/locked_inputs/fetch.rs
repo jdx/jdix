@@ -12,6 +12,9 @@ pub enum Location {
     CachedPath,
     /// Fetch literal bytes and authenticate a regular-file NAR.
     File { url: String },
+    /// The null device: one empty regular file. Never open a host path or
+    /// try a download. [FetchPin::nar_hash] is always that of an empty file.
+    EmptyFile,
     /// A full commit on a forge. `host` is `None` for github.com, gitlab.com or git.sr.ht.
     Forge {
         forge: Forge,
@@ -100,6 +103,8 @@ impl FetchPin {
 /// and have no independent fetch pin. Unlike [super::resolve], this accepts `github`, `gitlab` and
 /// `sourcehut` nodes on any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
 /// or absolute `file://` URL. Raw GitHub JSON files need an identical original URL and `flake = false`.
+/// So does the null device, `file:///dev/null` or `file:/dev/null`, which returns
+/// [Location::EmptyFile]. No other local file is accepted.
 /// With `verified-sources`, an indirect nixpkgs lock pointing to the
 /// exact content-addressed store path can return [Location::CachedPath].
 /// This never grants filesystem access. Other input types
@@ -151,8 +156,12 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
         {
             let source = super::file::source(id, node)?;
             return Ok(FetchPin {
-                location: Location::File {
-                    url: text("url")?.into(),
+                location: if source.forge == Forge::EmptyFile {
+                    Location::EmptyFile
+                } else {
+                    Location::File {
+                        url: text("url")?.into(),
+                    }
                 },
                 nar_hash: source.nar_hash,
             });

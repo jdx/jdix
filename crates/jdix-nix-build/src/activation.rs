@@ -4,7 +4,7 @@
 //! every path of the snapshot it looked up, listed or copied, whether it
 //! exposed the identity of the whole snapshot (its store path or
 //! `narHash`), which depends on every tracked file, and whether it forced
-//! Git metadata. [ActivationCache::store] saves that trace with the result
+//! Git metadata or the tree's modification time. [ActivationCache::store] saves that trace with the result
 //! and a stat fingerprint and SHA-256 for each file it read.
 //! [ActivationCache::lookup] compares the host tree with the trace without
 //! taking a snapshot, fetching inputs or starting the evaluator. It
@@ -14,10 +14,12 @@
 //! `currentTime` and `currentSystem` are absent and unlocked fetches fail.
 //! So the result depends only on the snapshot, its lock (and through it the
 //! locked inputs), the selection, the system, the closure profile, the
-//! Git metadata and the evaluator build, which the cache compares.
-//! Evaluations that read derivation outputs (import from derivation) or
-//! fetched sources at evaluation time are not cached. Any mismatch, unreadable entry or error is a miss, so the
-//! caller evaluates again; a lookup never returns a stale result.
+//! Git metadata or modification time and the evaluator build, which the
+//! cache compares. Evaluations that read derivation outputs (import from
+//! derivation) or fetched sources at evaluation time are not cached, nor
+//! are those with a lock override, which the files on the host do not show.
+//! Any mismatch, unreadable entry or error is a miss, so the caller
+//! evaluates again; a lookup never returns a stale result.
 use crate::{
     BuildError, ClosureProfile, Installable, LocalFlake, ResolvedInstallable, TracedResolution,
 };
@@ -38,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAGIC: &[u8; 16] = b"mise-pkg-activ\x00\x01";
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 // A file changed less than this long before it was fingerprinted could
 // change again without a visible stat change, so it is always rehashed.
 const RACY: Duration = Duration::from_secs(2);
@@ -105,6 +107,9 @@ pub struct ActivationSource<'a> {
     pub gitlinks: &'a BTreeSet<PathBuf>,
     /// The Git metadata the caller would attach now.
     pub git: Option<&'a LocalGitRevision>,
+    /// The time the caller would attach now with
+    /// [LocalFlake::with_last_modified]. Ignored when `git` is set.
+    pub last_modified: Option<u64>,
 }
 
 /// A saved evaluation whose inputs are unchanged. A lookup reads only the
@@ -185,6 +190,9 @@ pub enum Miss {
     Evaluator,
     /// The Git metadata differs in a way the evaluation could see.
     Git,
+    /// The modification time of a tree without Git metadata differs in a
+    /// way the evaluation could see.
+    LastModified,
     /// A source path the evaluation read changed. Holds the archive path.
     Changed(String),
     /// A host error while checking. Holds its description.
@@ -200,6 +208,9 @@ pub enum Skipped {
     /// Evaluated code fetched a source, whose metadata comes from the
     /// fetcher rather than the snapshot.
     Fetches,
+    /// The flake or the evaluation used a lock other than the lock file,
+    /// from [LocalFlake::set_lock_override].
+    Overrides,
     /// The snapshot includes expanded Git submodules.
     Submodules,
     /// The key or the evaluation does not describe this snapshot.
@@ -260,7 +271,8 @@ impl ActivationCache {
     /// reads only the paths the evaluation read, never runs package code or
     /// shell hooks and needs no snapshot. Authorize the source as for a
     /// fresh evaluation first: a hit grants nothing a fresh evaluation of
-    /// the same tree would not.
+    /// the same tree would not. Entries describe the lock file, so evaluate
+    /// without a lookup when inputs are overridden.
     pub fn lookup(&self, key: &ActivationKey<'_>, source: ActivationSource<'_>) -> Lookup {
         let name = entry_name(key);
         let (file, mut stored, result) = match read_header(self.fd.as_fd(), &name) {
@@ -277,6 +289,13 @@ impl ActivationCache {
         }
         if !git_matches(&stored.git, source.git, stored.metadata) {
             return Lookup::Miss(Miss::Git);
+        }
+        // As for Git metadata, whether the field exists is always visible.
+        let last_modified = source.last_modified.filter(|_| source.git.is_none());
+        if stored.last_modified.is_some() != last_modified.is_some()
+            || (stored.metadata && stored.last_modified != last_modified)
+        {
+            return Lookup::Miss(Miss::LastModified);
         }
         let mut host = match Host::new(key.root, source.include, source.gitlinks) {
             Ok(host) => host,
@@ -328,6 +347,9 @@ impl ActivationCache {
         if traced.fetched() {
             return Ok(Err(Skipped::Fetches));
         }
+        if flake.has_overrides() || traced.overridden() {
+            return Ok(Err(Skipped::Overrides));
+        }
         if flake.git().is_some_and(LocalGitRevision::has_submodules) {
             return Ok(Err(Skipped::Submodules));
         }
@@ -340,13 +362,14 @@ impl ActivationCache {
             return Ok(Err(Skipped::Evaluator));
         };
         // The key, the flake and the evaluation must all describe the same
-        // snapshot, selection and Git metadata.
+        // snapshot, selection and metadata.
         let source = flake.source()?;
         let context = crate::local::TracedContext {
             snapshot: source.nar_hash().to_owned(),
             flake_dir: flake.flake_dir().to_owned(),
             profile: flake.profile(),
             git: flake.git().cloned(),
+            last_modified: flake.last_modified(),
             system: key.system.to_owned(),
             installable: format!("{:?}", key.installable),
         };
@@ -365,6 +388,7 @@ impl ActivationCache {
             evaluator,
             lock: hex(&Sha256::digest(flake.lock())),
             git: flake.git().map(StoredGit::from),
+            last_modified: flake.last_modified(),
             identity: reads.identity,
             metadata: reads.metadata,
             facts,
@@ -1385,6 +1409,7 @@ struct Header {
     // Recorded for diagnostics. The lock file is also a traced node.
     lock: String,
     git: Option<StoredGit>,
+    last_modified: Option<u64>,
     // Recorded for diagnostics. The facts already cover every node.
     identity: bool,
     metadata: bool,

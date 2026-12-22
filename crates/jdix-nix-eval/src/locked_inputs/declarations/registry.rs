@@ -38,7 +38,8 @@ fn bare_form(url: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"@+._/-".contains(&b))
 }
 
-fn flake_id(id: &str) -> bool {
+// Unlike an input name, a registry ID has no dots.
+pub(super) fn flake_id(id: &str) -> bool {
     id.starts_with(|c: char| c.is_ascii_alphabetic())
         && id
             .bytes()

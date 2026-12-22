@@ -331,12 +331,7 @@ impl<'a> Eval<'a> {
                 // filtered copy at <hash>-<name>. Copying either root keeps
                 // that complete basename, unlike the first import of a
                 // standalone archive named "source".
-                let flake_root = path.is_empty()
-                    && (self.identities.records.is_some()
-                        || self
-                            .imports
-                            .as_ref()
-                            .is_some_and(|i| i.bundle.filtered_copy(tree).is_some()));
+                let flake_root = path.is_empty() && self.copy_keeps_root_name(tree);
                 let source_error = |err: std::io::Error| match err.kind() {
                     ErrorKind::QuotaExceeded => Error::Limit,
                     ErrorKind::NotFound => Error::MissingSource(path.clone()),
@@ -469,8 +464,8 @@ impl<'a> Eval<'a> {
             "context-free algorithm for hashFile",
             "hashFile algorithm",
         )?;
-        let (_, bytes) = self.source_bytes(value, depth, "hashFile requires a source path")?;
-        Ok(Head::String(digest(bytes).into()))
+        let bytes = self.source_bytes(value, depth, "hashFile requires a source path")?;
+        Ok(Head::String(digest(&bytes).into()))
     }
 
     #[cfg(feature = "verified-sources")]
