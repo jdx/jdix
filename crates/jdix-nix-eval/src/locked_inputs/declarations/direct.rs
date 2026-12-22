@@ -20,6 +20,9 @@ pub(super) fn direct_matches(
         return Ok(false);
     }
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
+    if original.contains_key("host") && declaration.contains_key("url") {
+        return hosted_url_matches(declaration, original);
+    }
     if declaration.contains_key("url") {
         if declaration
             .keys()
@@ -57,7 +60,7 @@ fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bo
     for (key, binding) in declaration {
         match key.as_str() {
             "flake" | "inputs" => continue,
-            "type" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
+            "type" | "host" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
             _ => return Err(unsupported("unsupported direct input option")),
         }
         let Expr::String(text) = value(binding)? else {
@@ -96,6 +99,60 @@ fn forge_pin_query(declared: &str, canonical: &str) -> bool {
             .strip_prefix(base)
             .and_then(|tail| tail.strip_prefix('/'))
             == Some(pin)
+}
+
+// Compare each field of a GitLab URL with a `host` option with the original,
+// which direct_urls validated.
+fn hosted_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
+    if declaration
+        .keys()
+        .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
+    {
+        return Err(unsupported("unsupported direct input option"));
+    }
+    let Some(fields) = hosted_fields(literal(declaration, "url")?) else {
+        return Ok(false);
+    };
+    Ok(fields.len() == original.len()
+        && fields
+            .iter()
+            .all(|(key, text)| original.get(*key).and_then(|v| v.as_str()) == Some(*text)))
+}
+
+// Split a GitLab URL with a `host` option into its fields. Nix accepts the
+// options in any order. Escapes, repeated options and a second pin are not
+// accepted. The caller validates each value.
+pub(super) fn hosted_fields(url: &str) -> Option<Vec<(&str, &str)>> {
+    let (path, query) = url.strip_prefix("gitlab:")?.split_once('?')?;
+    let mut parts = path.split('/');
+    let mut fields = vec![
+        ("type", "gitlab"),
+        ("owner", parts.next()?),
+        ("repo", parts.next()?),
+    ];
+    if let Some(pin) = parts.next() {
+        fields.push((if revision(pin) { "rev" } else { "ref" }, pin));
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    for option in query.split('&') {
+        let (key, text) = option.split_once('=')?;
+        let conflicts: &[&str] = match key {
+            "host" => &["host"],
+            "dir" => &["dir"],
+            "ref" | "rev" => &["ref", "rev"],
+            _ => return None,
+        };
+        if fields.iter().any(|(known, _)| conflicts.contains(known)) {
+            return None;
+        }
+        fields.push((key, text));
+    }
+    fields
+        .iter()
+        .any(|(key, _)| *key == "host")
+        .then_some(fields)
 }
 
 // The one query option that can pin a GitHub or GitLab URL. A URL that a parent

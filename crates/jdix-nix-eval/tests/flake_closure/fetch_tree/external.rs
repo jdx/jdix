@@ -8,6 +8,7 @@ use jdix_nix_eval::verified::{
 fn pin() -> Source {
     Source {
         forge: Forge::Github,
+        host: None,
         owner: "example".into(),
         repo: "grammars".into(),
         rev: REV.into(),
