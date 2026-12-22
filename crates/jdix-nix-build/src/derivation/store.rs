@@ -91,7 +91,7 @@ pub struct StorePlan {
     /// the build directory and rewrites only these.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) build_paths: BTreeSet<String>,
-    /// `outputChecks` of structured attributes, by output name.
+    /// The checks each output must pass, by output name.
     pub(crate) checks: BTreeMap<String, OutputChecks>,
     /// Mounted objects by base name, closed under references.
     pub(crate) closure: BTreeMap<String, LocalObject>,

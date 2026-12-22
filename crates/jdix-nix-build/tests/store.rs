@@ -285,6 +285,63 @@ fn builds_at_store_paths_detects_references_and_relocates() {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn reference_lists_of_ordinary_derivations_are_enforced() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let plan = |lists: &[(&str, &str)]| {
+        let mut doc = document(None);
+        for (list, items) in lists {
+            doc["derivations"][DRV]["env"][*list] = json!(items);
+        }
+        BuildGraph::from_json(&serde_json::to_vec(&doc).unwrap(), DRV, &builds, &inputs)
+    };
+    let build = |lists: &[(&str, &str)]| {
+        plan(lists)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+    };
+
+    // The output refers to itself, which counts as a reference but not as a
+    // requisite.
+    let inputs_only = format!("{BUSYBOX} {DATA}");
+    build(&[
+        ("allowedReferences", &format!("{inputs_only}\n out ")),
+        ("allowedRequisites", &inputs_only),
+        ("disallowedReferences", BUILDER),
+        ("disallowedRequisites", "out"),
+    ])
+    .unwrap();
+    for (list, items, expected) in [
+        ("allowedReferences", "", &[BUSYBOX, DATA, OUT][..]),
+        ("allowedReferences", &inputs_only, &[OUT]),
+        ("allowedRequisites", BUSYBOX, &[DATA]),
+        ("disallowedReferences", "out", &[OUT]),
+        ("disallowedRequisites", DATA, &[DATA]),
+    ] {
+        match build(&[(list, items)]) {
+            Err(BuildError::Disallowed { output, paths }) => {
+                assert_eq!(output, OUT);
+                assert_eq!(paths, expected, "{list}");
+            }
+            other => panic!("{list}: {other:?}"),
+        }
+    }
+    // A name that can never match fails before anything is built.
+    assert!(matches!(
+        plan(&[("disallowedReferences", "dev")]),
+        Err(BuildError::Invalid(message)) if message.contains("disallowedReferences")
+    ));
+}
+
+#[test]
 fn runtime_plans_do_not_depend_on_private_locations() {
     let plan = |shell: &[u8], extra: Option<&str>| {
         let tmp = tempfile::tempdir().unwrap();

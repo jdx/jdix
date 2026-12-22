@@ -186,3 +186,65 @@ fn builds_with_structured_attributes_like_nix() {
     let references: Vec<_> = output.object.references.iter().collect();
     assert_eq!(references, [BUSYBOX, DATA, OUT]);
 }
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn output_checks_are_enforced_like_nix() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let run = |checks: Value| build(&builds, &inputs, checks);
+
+    // Unlike in an ordinary derivation, the output is its own requisite.
+    run(json!({
+        "allowedRequisites": [BUSYBOX, DATA, "out"],
+        "disallowedReferences": [],
+        "maxSize": 1_000_000,
+    }))
+    .unwrap();
+    for (checks, expected) in [
+        (json!({"allowedReferences": ["out", BUSYBOX]}), [DATA]),
+        (json!({"allowedRequisites": [BUSYBOX, DATA]}), [OUT]),
+        (json!({"disallowedReferences": ["out"]}), [OUT]),
+        (json!({"disallowedRequisites": [DATA]}), [DATA]),
+    ] {
+        match run(checks.clone()) {
+            Err(BuildError::Disallowed { output, paths }) => {
+                assert_eq!(output, OUT);
+                assert_eq!(paths, expected, "{checks}");
+            }
+            other => panic!("{checks}: {other:?}"),
+        }
+    }
+    match run(json!({"maxSize": 1})) {
+        Err(BuildError::TooLarge {
+            output,
+            size,
+            limit,
+        }) => {
+            assert_eq!((output.as_str(), limit), (OUT, 1));
+            assert!(size > limit);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // These fail while planning, before the builder runs.
+    let plan = |checks: Value| {
+        let json = serde_json::to_vec(&document(checks)).unwrap();
+        BuildGraph::from_json(&json, DRV, &builds, &inputs)
+    };
+    assert!(matches!(
+        plan(json!({"maxSize": "1"})),
+        Err(BuildError::Invalid(message)) if message.contains("outputChecks.out.maxSize")
+    ));
+    assert!(matches!(
+        plan(json!({"maxClosureSize": 1})),
+        Err(BuildError::Unsupported(key)) if key == "outputChecks.out.maxClosureSize"
+    ));
+}

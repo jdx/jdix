@@ -147,12 +147,16 @@ impl Derivation {
         self.validate_build(name, Purpose::DevRoot)
     }
 
+    /// The checks each output must pass, by output name. `outputs` maps every
+    /// output to its store base name. An output without checks may be absent.
     fn output_checks(
         &self,
         outputs: &BTreeMap<&str, &str>,
     ) -> Result<BTreeMap<String, OutputChecks>, BuildError> {
-        let _ = outputs;
-        todo!()
+        match &self.structured_attrs {
+            Some(attrs) => OutputChecks::parse(attrs, outputs),
+            None => OutputChecks::parse_legacy(&self.env, outputs),
+        }
     }
 
     fn validate_build(&self, name: &str, purpose: Purpose) -> Result<(), BuildError> {
@@ -239,6 +243,13 @@ impl Derivation {
                     if purpose == Purpose::StoreBuild
                         && self.system.ends_with("-darwin")
                         && configd_profile(value) => {}
+                // Store-path builds parse these below and check the outputs.
+                // A development shell's root has no outputs to check.
+                "allowedReferences"
+                | "allowedRequisites"
+                | "disallowedReferences"
+                | "disallowedRequisites"
+                    if purpose != Purpose::Build => {}
                 "requiredSystemFeatures"
                 | "exportReferencesGraph"
                 | "allowedReferences"
@@ -271,6 +282,10 @@ impl Derivation {
             if self.env.get(*name).and_then(|p| p.strip_prefix(STORE)) != Some(path) {
                 return Err(Invalid(format!("{name} does not match its output path")));
             }
+        }
+        if purpose == Purpose::StoreBuild {
+            // Fail before building anything if a check is malformed.
+            self.output_checks(&outputs)?;
         }
         Ok(())
     }
