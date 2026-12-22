@@ -33,6 +33,10 @@ pub(in crate::eval) struct Identities {
     pub(in crate::eval) generated_texts: BTreeMap<String, crate::verified::GeneratedText>,
     #[cfg(feature = "verified-sources")]
     pub(in crate::eval) persistent_copies: BTreeSet<String>,
+    /// Units for the persistent copies recorded before the first imported
+    /// output. Only an evaluation that reads one pays them.
+    #[cfg(feature = "verified-sources")]
+    pub(in crate::eval) uncharged_copies: usize,
     #[cfg(feature = "verified-sources")]
     pub(in crate::eval) copied_subpaths: BTreeMap<String, (crate::bundle::TreeId, String)>,
     /// Copied paths that some tree other than a locked input recorded. Only
@@ -75,6 +79,7 @@ impl Identities {
 
 /// Defer constructing JSON objects for the environment, outputs and input
 /// edges until closure traversal, after the evaluator heap has been released.
+#[derive(Clone)]
 pub(in crate::eval) struct Recorded {
     name: String,
     system: String,
@@ -94,6 +99,11 @@ fn bare(path: &str) -> &str {
 }
 
 impl Recorded {
+    /// The size of its ATerm, which holds every other field.
+    pub(in crate::eval) fn size(&self) -> usize {
+        self.aterm.len()
+    }
+
     pub(in crate::eval) fn finish(
         self,
         pending: &mut Vec<String>,

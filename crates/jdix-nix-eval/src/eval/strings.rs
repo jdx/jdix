@@ -387,8 +387,13 @@ impl<'a> Eval<'a> {
                     // An identical copy may come from the project or a locked
                     // input as well as from a temporary generated archive.
                     // Track both independently of which was forced first.
-                    if !imported && bundle.has_imports() {
-                        self.charge(128 + copied.len())?;
+                    if !imported && (bundle.has_imports() || bundle.realizes()) {
+                        let units = 128 + copied.len();
+                        if bundle.has_imports() {
+                            self.charge(units)?;
+                        } else {
+                            self.identities.uncharged_copies += units;
+                        }
                         self.identities.persistent_copies.insert(copied.clone());
                     }
                     // A filtered view of a locked input is neither, but the

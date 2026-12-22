@@ -24,13 +24,16 @@ pub(super) struct Archives<'a> {
     // Plain path lookup must never reveal extra fetchTree inputs or their copies.
     visible_sources: usize,
     first_import: usize,
+    // Outputs realized during evaluation take the IDs up to `first_fetched`.
+    next_import: Cell<usize>,
+    realizes: bool,
     // Trees fetched during evaluation take source IDs from here on.
     first_fetched: usize,
     next_fetched: Cell<usize>,
-    imports: BTreeMap<(&'a str, &'a str), TreeId>,
-    // Those of each imported output, in tree order from `first_import`.
-    references: Vec<Arc<References>>,
+    imports: RefCell<BTreeMap<(&'a str, &'a str), TreeId>>,
     read_outputs: RefCell<BTreeMap<String, String>>,
+    // The work of copying `read_outputs`.
+    read_outputs_size: Cell<usize>,
     // The outputs read through their own context. Two outputs can share a
     // logical path, so this is kept apart from `read_outputs`.
     read_imports: RefCell<BTreeSet<TreeId>>,
@@ -118,6 +121,8 @@ struct Archive<'a> {
     filtered: Option<Rc<crate::eval::FilteredCopy>>,
     // The verified runtime closure of an imported derivation output.
     closure: Option<&'a ClosureFiles>,
+    // The references of an imported output. A copy of one has none here.
+    references: Option<Arc<References>>,
     // Cache link traversal too. A directory has no file slot.
     paths: RefCell<BTreeMap<String, Option<usize>>>,
 }
@@ -166,8 +171,16 @@ impl<'a> Bundle<'a> {
         })
     }
 
+    /// Whether evaluation holds an imported output.
     pub(crate) fn has_imports(&self) -> bool {
-        self.archive.as_ref().is_some_and(|a| !a.imports.is_empty())
+        self.archive
+            .as_ref()
+            .is_some_and(|a| !a.imports.borrow().is_empty())
+    }
+
+    /// Whether evaluation can get imported outputs as it goes.
+    pub(crate) fn realizes(&self) -> bool {
+        self.archive.as_ref().is_some_and(|a| a.realizes)
     }
 
     // A generated output is available only during evaluation. Its copies
@@ -187,9 +200,8 @@ impl<'a> Bundle<'a> {
     /// The references of the imported output that is `tree` itself. A copy of
     /// an output is a store object of its own and has none here.
     pub(crate) fn import_references(&self, tree: TreeId) -> Option<&References> {
-        let archives = self.archive.as_ref()?;
-        let index = tree.0.checked_sub(archives.first_import)?;
-        archives.references.get(index).map(Arc::as_ref)
+        let archive = self.archive.as_ref()?.trees.get(tree.0)?.get()?;
+        archive.references.as_deref()
     }
 
     /// The verified source and logical store path of an archive tree.
@@ -207,6 +219,7 @@ impl<'a> Bundle<'a> {
         };
         archives
             .imports
+            .borrow()
             .get(&(drv, name))
             .is_some_and(|tree| archives.read_imports.borrow().contains(tree))
     }
@@ -220,7 +233,7 @@ impl<'a> Bundle<'a> {
         text: &'t str,
     ) -> Result<Option<(TreeId, &'t str)>> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
-        let Some(&tree) = archives.imports.get(&(drv, name)) else {
+        let Some(tree) = archives.imports.borrow().get(&(drv, name)).copied() else {
             return Ok(None);
         };
         let archive = archives.tree(tree)?;
@@ -253,6 +266,9 @@ impl<'a> Bundle<'a> {
             Some(_) => Ok(()),
             None => {
                 read.insert(path.into(), nar_hash.into());
+                let size = archives.read_outputs_size.get();
+                let entry = 64 + path.len() + nar_hash.len();
+                archives.read_outputs_size.set(size.saturating_add(entry));
                 Ok(())
             }
         }
@@ -317,6 +333,18 @@ impl<'a> Bundle<'a> {
         Ok(())
     }
 
+    /// The work of one call of [Self::read_outputs], to charge before it.
+    pub(crate) fn read_outputs_size(&self) -> Result<usize> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        Ok(archives.read_outputs_size.get())
+    }
+
+    /// What [Self::take_read_outputs] would return at this point.
+    pub(crate) fn read_outputs(&self) -> Result<BTreeMap<String, String>> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        Ok(archives.read_outputs.borrow().clone())
+    }
+
     /// Each imported output path read during evaluation, and each object of
     /// its closure that was consulted, mapped to the verified
     /// `sha256:<base32>` NAR digest.
@@ -365,7 +393,14 @@ impl<'a> Bundle<'a> {
         sources: &[&'a LargeSource<'a>],
         limits: &crate::archive::Limits,
     ) -> Result<(Self, parse::Expr)> {
-        Self::from_archives_with_extras(expression, sources, std::iter::empty(), &[], limits, false)
+        Self::from_archives_with_extras(
+            expression,
+            sources,
+            std::iter::empty(),
+            &[],
+            limits,
+            (false, 0),
+        )
     }
 
     pub(crate) fn from_archives_with_extras(
@@ -374,7 +409,7 @@ impl<'a> Bundle<'a> {
         extras: impl Iterator<Item = &'a LargeSource<'a>>,
         outputs: &[crate::verified::ImportedOutput<'a>],
         limits: &crate::archive::Limits,
-        fetches: bool,
+        (fetches, realizable): (bool, usize),
     ) -> Result<(Self, parse::Expr)> {
         let bytes = limits
             .bytes
@@ -389,6 +424,7 @@ impl<'a> Bundle<'a> {
                 copied: Cell::new(false),
                 filtered: None,
                 closure: None,
+                references: None,
                 source: trees.len(),
                 storage: Storage::Input(source),
                 root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
@@ -397,7 +433,6 @@ impl<'a> Bundle<'a> {
         }
         let first_import = trees.len();
         let mut imports = BTreeMap::new();
-        let mut references = Vec::with_capacity(outputs.len());
         for output in outputs {
             let index = trees.len();
             if imports
@@ -412,18 +447,19 @@ impl<'a> Bundle<'a> {
                 copied: Cell::new(false),
                 filtered: None,
                 closure: output.closure,
+                references: Some(Arc::clone(&output.references)),
                 source: index,
                 storage: Storage::Input(output.archive),
                 root: output.path.to_owned(),
                 paths: RefCell::default(),
             }));
-            references.push(Arc::clone(&output.references));
         }
         // One bounded arena for additional lexical roots. Each alias
         // shares its source bytes and spends the same import budgets.
         // Additional file slots do not increase the number of copied
         // roots or distinct lookups that an evaluation can request.
-        let first_fetched = trees.len();
+        let next_import = trees.len();
+        let first_fetched = next_import + realizable;
         let roots = limits.files.min(1024);
         // Each fetched tree needs a mount, and usually a root copy.
         let fetched = if fetches {
@@ -431,7 +467,7 @@ impl<'a> Bundle<'a> {
         } else {
             0
         };
-        trees.resize_with(trees.len() + roots + fetched, OnceCell::new);
+        trees.resize_with(first_fetched + roots + fetched, OnceCell::new);
         Ok((
             Self {
                 trees: Vec::new(),
@@ -446,11 +482,13 @@ impl<'a> Bundle<'a> {
                     trees,
                     visible_sources: sources.len(),
                     first_import,
+                    next_import: Cell::new(next_import),
+                    realizes: realizable > 0,
                     first_fetched,
                     next_fetched: Cell::new(first_fetched),
-                    imports,
-                    references,
+                    imports: RefCell::new(imports),
                     read_outputs: RefCell::default(),
+                    read_outputs_size: Cell::new(0),
                     read_imports: RefCell::default(),
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
@@ -492,6 +530,36 @@ impl Bundle<'_> {
 }
 
 impl<'a> Bundle<'a> {
+    /// Mount an output realized during evaluation, as if the caller had
+    /// supplied it from the start.
+    pub(crate) fn mount_import(&self, output: crate::verified::ImportedOutput<'a>) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let source = archives.next_import.get();
+        if source >= archives.first_fetched {
+            return Err(Error::Limit);
+        }
+        let index = archives.trees.partition_point(|slot| slot.get().is_some());
+        let mut imports = archives.imports.borrow_mut();
+        let btree_map::Entry::Vacant(entry) = imports.entry((output.drv, output.name)) else {
+            return Err(Error::InvalidPackage(
+                "duplicate import from derivation output",
+            ));
+        };
+        archives.fill(Archive {
+            source,
+            storage: Storage::Input(output.archive),
+            root: output.path.to_owned(),
+            copied: Cell::new(false),
+            filtered: None,
+            closure: output.closure,
+            references: Some(output.references),
+            paths: RefCell::default(),
+        })?;
+        entry.insert(TreeId::archive(index));
+        archives.next_import.set(source + 1);
+        Ok(())
+    }
+
     /// Mount a tree fetched during evaluation under the store path `name`
     /// gives it, normally `source`. Like an extra fetchTree input, only its
     /// context can reach it. The caller checks the name. Mounts of one

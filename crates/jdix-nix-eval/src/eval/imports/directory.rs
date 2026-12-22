@@ -126,9 +126,12 @@ impl<'a> Eval<'a> {
                 .as_ref()
                 .ok_or(Error::InvalidSourcePath)?
                 .bundle;
-            if let Some((tree, rest)) =
-                bundle.imported_output(reference.drv, reference.output, &path)?
-            {
+            let (drv, output) = (reference.drv, reference.output);
+            let mut found = bundle.imported_output(drv, output, &path)?;
+            if found.is_none() && self.realize_output(drv, output)? {
+                found = bundle.imported_output(drv, output, &path)?;
+            }
+            if let Some((tree, rest)) = found {
                 self.charge(512 + rest.len())?;
                 return Ok(Some((
                     Rc::new(SourcePath::archive_entry(tree, rest)?),

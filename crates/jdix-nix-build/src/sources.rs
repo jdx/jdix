@@ -13,7 +13,7 @@ pub(crate) use fetch::{Checkout, check_fetchgit_rev, fetch_git_fixed};
 #[cfg(test)]
 pub(crate) use retry::MAX_IMPORTED_OUTPUTS;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use retry::retry;
+pub(crate) use retry::{Narrow, Sources, retry};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{

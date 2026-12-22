@@ -180,19 +180,25 @@ impl<'a> Archives<'a> {
         root: &str,
         filtered: Option<Rc<crate::eval::FilteredCopy>>,
     ) -> Result<()> {
+        self.fill(Archive {
+            source,
+            storage,
+            root: root.into(),
+            copied: Cell::new(false),
+            filtered,
+            closure: None,
+            references: None,
+            paths: RefCell::default(),
+        })
+    }
+
+    // Put a tree in the next free slot of the arena.
+    pub(super) fn fill(&self, archive: Archive<'a>) -> Result<()> {
         let index = self.trees.partition_point(|slot| slot.get().is_some());
         self.trees
             .get(index)
             .ok_or(Error::Capacity)?
-            .set(Archive {
-                source,
-                storage,
-                root: root.into(),
-                copied: Cell::new(false),
-                filtered,
-                closure: None,
-                paths: RefCell::default(),
-            })
+            .set(archive)
             .map_err(|_| Error::Capacity)
     }
 }
