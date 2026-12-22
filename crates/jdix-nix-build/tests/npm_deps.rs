@@ -819,3 +819,51 @@ fn the_binary_cache_does_not_need_the_src() {
         assert_eq!(outputs["out"].object.store_path, out);
     }
 }
+
+/// The source is staged as another derivation's input, but not as the
+/// fetcher's own `src`, so its lockfile must not name any download.
+#[test]
+fn does_not_read_a_src_staged_for_another_derivation() {
+    let files = expected();
+    let source = format!("{STORE}{SRC}");
+    let producer = "99999999999999999999999999999999-app.drv";
+    let user = "11111111111111111111111111111111-user.drv";
+    let out = format!("{STORE}11111111111111111111111111111111-user");
+    let doc = serde_json::to_vec(&json!({
+        "version": 4,
+        "derivations": {
+            user: {
+                "version": 4,
+                "name": "user",
+                "system": "x86_64-linux",
+                "builder": format!("{source}/builder"),
+                "args": ["-c", ":"],
+                "env": { "out": out, "src": source, "deps": output(&files) },
+                "inputs": {
+                    "srcs": [],
+                    "drvs": { DEPS_DRV: { "outputs": ["out"], "dynamicOutputs": {} }, producer: { "outputs": ["out"], "dynamicOutputs": {} } },
+                },
+                "outputs": { "out": { "path": &out[STORE.len()..] } },
+            },
+            DEPS_DRV: deps(&files, &source, json!({})),
+        },
+    }))
+    .unwrap();
+    let dirs = Dirs::new();
+    let mut inputs = dirs.source(&[("package-lock.json", &lock())]);
+    let output = Input::Output {
+        drv: producer.into(),
+        output: "out".into(),
+    };
+    inputs.bindings = BTreeMap::from([(output, source.clone())]);
+    let graph = BuildGraph::from_json(&doc, user, &dirs.builds, &inputs).unwrap();
+    let error = graph
+        .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut Fetcher::new(no_download))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("missing npm-deps src {source}")),
+        "{error}"
+    );
+}
