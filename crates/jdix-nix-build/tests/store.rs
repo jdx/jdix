@@ -317,7 +317,7 @@ fn runtime_plans_do_not_depend_on_private_locations() {
 }
 
 #[test]
-fn validates_legacy_denylists_before_planning_the_build() {
+fn validates_legacy_reference_lists_before_planning_the_build() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let inputs = inputs(&root.join("objects"), b"not executed");
@@ -327,6 +327,8 @@ fn validates_legacy_denylists_before_planning_the_build() {
     for (attr, value) in [
         ("disallowedReferences", "missing-output"),
         ("disallowedRequisites", "/tmp/elsewhere"),
+        ("allowedReferences", "missing-output"),
+        ("allowedRequisites", "/tmp/elsewhere"),
     ] {
         job["derivations"][DRV]["env"][attr] = json!(value);
         let error =
@@ -337,13 +339,21 @@ fn validates_legacy_denylists_before_planning_the_build() {
             .unwrap()
             .remove(attr);
     }
-    job["derivations"][DRV]["env"]["disallowedReferences"] = json!(format!("{DATA}\t out"));
-    BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs).unwrap();
+    for (attr, value) in [
+        ("disallowedReferences", format!("{DATA}\t out")),
+        ("allowedReferences", format!("{DATA}\t out")),
+        ("allowedReferences", String::new()),
+        ("allowedRequisites", String::new()),
+    ] {
+        let mut job = job.clone();
+        job["derivations"][DRV]["env"][attr] = json!(value);
+        BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs).unwrap();
+    }
 }
 
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
-fn audits_legacy_direct_and_transitive_denylists() {
+fn audits_legacy_direct_and_transitive_reference_lists() {
     const INDIRECT: &str = "/nix/store/88888888888888888888888888888888-indirect";
     let tmp = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
@@ -363,16 +373,35 @@ fn audits_legacy_direct_and_transitive_denylists() {
         .insert(INDIRECT.into());
     inputs.objects.push(object(INDIRECT, indirect, &[]));
 
+    // The output refers to itself, `DATA` and `BUSYBOX`.
+    let direct = format!("{BUSYBOX} {DATA} out");
+    let closure = format!("{BUSYBOX} {DATA} {INDIRECT}");
     for (name, attr, value, rejected) in [
-        ("direct", "disallowedReferences", DATA, Some(DATA)),
-        ("self", "disallowedReferences", "out", Some(OUT)),
-        ("indirect-only", "disallowedReferences", INDIRECT, None),
+        ("direct", "disallowedReferences", DATA, vec![DATA]),
+        ("self", "disallowedReferences", "out", vec![OUT]),
+        ("indirect-only", "disallowedReferences", INDIRECT, vec![]),
         (
             "transitive",
             "disallowedRequisites",
             INDIRECT,
-            Some(INDIRECT),
+            vec![INDIRECT],
         ),
+        ("none", "allowedReferences", "", vec![BUSYBOX, DATA, OUT]),
+        ("one", "allowedReferences", DATA, vec![BUSYBOX, OUT]),
+        ("all", "allowedReferences", &direct, vec![]),
+        (
+            "no-closure",
+            "allowedRequisites",
+            "",
+            vec![BUSYBOX, DATA, INDIRECT],
+        ),
+        (
+            "direct-closure",
+            "allowedRequisites",
+            &direct,
+            vec![INDIRECT],
+        ),
+        ("closure", "allowedRequisites", &closure, vec![]),
     ] {
         let builds = root.join(name);
         fs::create_dir(&builds).unwrap();
@@ -381,10 +410,10 @@ fn audits_legacy_direct_and_transitive_denylists() {
         let plan = BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs)
             .unwrap();
         let result = plan.execute_trusted(&mut BuildCache::default());
-        if let Some(rejected) = rejected {
+        if !rejected.is_empty() {
             assert!(
-                matches!(&result, Err(BuildError::Disallowed { output, paths }) if output == OUT && paths == &[rejected]),
-                "{:?}",
+                matches!(&result, Err(BuildError::Disallowed { output, paths }) if output == OUT && *paths == rejected),
+                "{name}: {:?}",
                 result.err()
             );
             assert_eq!(builds.read_dir().unwrap().count(), 0);
