@@ -107,7 +107,7 @@ jdix eval --expr '1 + 2' --json
 - `tarball` URLs and FlakeHub releases
 - `path:` and local relative inputs
 - Evaluation-time fetches (`builtins.fetchTarball`, `builtins.fetchTree`, `builtins.fetchGit`) and import-from-derivation (IFD)
-- `builtins.getFlake "github:OWNER/REPO/REV"` with a full commit, optionally with `dir=` and `narHash=`. A flake that has inputs needs a `flake.lock` that pins them to GitHub commits or HTTPS files. Other references are refused
+- `builtins.getFlake "github:OWNER/REPO/REV"` with a full commit, optionally with `dir=` and `narHash=`. A flake that has inputs needs a `flake.lock` that pins them to GitHub commits, or to HTTPS tarballs and files that are also supported as inputs of your own flake. Other references are refused
 
 ## Offline & checkout guarantees
 

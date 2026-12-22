@@ -106,6 +106,11 @@ impl<'a> Eval<'a> {
         if pins.len() + 1 != graph.nodes.len() {
             return Err(INPUT);
         }
+        // Refuse the whole lock before any input is fetched.
+        let mut requests = BTreeMap::new();
+        for (label, pin) in &pins {
+            requests.insert(label, input_request(pin)?);
+        }
         let mut root = Some(info);
         let mut trees = BTreeMap::new();
         let mut nodes = BTreeMap::new();
@@ -113,7 +118,7 @@ impl<'a> Eval<'a> {
             let (tree, dir, info) = match &node.source {
                 None => (tree, dir, root.take().ok_or(INPUT)?),
                 Some(pin) => (
-                    self.locked_source(&pins[label])?,
+                    self.locked_source(requests.remove(label).ok_or(INPUT)?)?,
                     pin.dir.as_deref().unwrap_or(""),
                     crate::verified::source_info(pin),
                 ),
@@ -159,31 +164,18 @@ impl<'a> Eval<'a> {
     }
 
     // The tree of one input that the fetched flake's lock pins by hash.
-    // Only requests that fetchTree also accepts are made.
-    fn locked_source(&mut self, pin: &locked_inputs::FetchPin) -> Result<TreeId> {
-        let nar_hash = pin.nar_hash.clone();
-        let request = match &pin.location {
-            Location::Forge {
-                forge: Forge::Github,
-                host: None,
+    fn locked_source(&mut self, request: LockedFetch) -> Result<TreeId> {
+        match request {
+            LockedFetch::GitHub {
                 owner,
                 repo,
                 rev,
-            } if valid_name(owner) && valid_name(repo) && full_rev(rev) => {
-                let (tree, ..) = self.github_source(owner, repo, rev, Some(nar_hash), MISMATCH)?;
-                return Ok(tree);
-            }
-            Location::Tarball { url } => LockedFetch::Tarball {
-                url: https(url.clone())?,
                 nar_hash,
-            },
-            Location::File { url } => LockedFetch::File {
-                url: https(url.clone())?,
-                nar_hash,
-            },
-            _ => return Err(INPUT),
-        };
-        self.locked_fetch(request, "source").map(|(tree, _)| tree)
+            } => self
+                .github_source(&owner, &repo, &rev, nar_hash, MISMATCH)
+                .map(|(tree, ..)| tree),
+            request => self.locked_fetch(request, "source").map(|(tree, _)| tree),
+        }
     }
 
     // A GitHub tree with its sourceInfo fields. A tree from the root lock
@@ -222,6 +214,35 @@ impl<'a> Eval<'a> {
         info.extend(crate::verified::modified_fields(modified));
         Ok((tree, info, None))
     }
+}
+
+// The request for one locked input. Only requests that fetchTree also
+// accepts are made.
+fn input_request(pin: &locked_inputs::FetchPin) -> Result<LockedFetch> {
+    let nar_hash = pin.nar_hash.clone();
+    Ok(match &pin.location {
+        Location::Forge {
+            forge: Forge::Github,
+            host: None,
+            owner,
+            repo,
+            rev,
+        } if valid_name(owner) && valid_name(repo) && full_rev(rev) => LockedFetch::GitHub {
+            owner: owner.clone(),
+            repo: repo.clone(),
+            rev: rev.clone(),
+            nar_hash: Some(nar_hash),
+        },
+        Location::Tarball { url } => LockedFetch::Tarball {
+            url: https(url.clone())?,
+            nar_hash,
+        },
+        Location::File { url } => LockedFetch::File {
+            url: https(url.clone())?,
+            nar_hash,
+        },
+        _ => return Err(INPUT),
+    })
 }
 
 impl Reference {

@@ -382,7 +382,19 @@ fn unpinned_or_unsupported_inputs_are_refused() {
 
     let mut node = pinned("leaf", &leaf);
     node["locked"]["type"] = json!("gitlab");
-    let text = lock(json!({ "leaf": node }), json!({ "leaf": "leaf" }));
+    let text = lock(json!({ "leaf": &node }), json!({ "leaf": "leaf" }));
+    assert_eq!(
+        run(&[("flake.nix", declared), ("flake.lock", &text)]),
+        Error::Unsupported(
+            "builtins.getFlake of a flake with locked inputs other than GitHub commits and HTTPS files"
+        )
+    );
+
+    // One unsupported input refuses the lock before its other inputs load.
+    let text = lock(
+        json!({ "a": pinned("leaf", &leaf), "z": node }),
+        json!({ "leaf": "a", "other": "z" }),
+    );
     assert_eq!(
         run(&[("flake.nix", declared), ("flake.lock", &text)]),
         Error::Unsupported(
