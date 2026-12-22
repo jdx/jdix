@@ -312,10 +312,6 @@ fn raw_githubusercontent_json_files_require_strict_pins() {
     );
 
     for bad_url in [
-        raw_url.replace(REV, "abcdef1"),
-        raw_url.replace(REV, &REV.to_uppercase()),
-        raw_url.replace(REV, &"0".repeat(40)),
-        raw_url.replace(REV, "main"),
         raw_url.replace("demo", "../demo"),
         raw_url.replace(
             "raw.githubusercontent.com",
@@ -354,6 +350,27 @@ fn raw_githubusercontent_json_files_require_strict_pins() {
         );
         let result = reconcile(&flake, &file_lock(url).to_string());
         assert_eq!(result.is_ok(), accepted, "{prefix}{url}");
+    }
+
+    // Anything but a full commit here is no commit to jdix.
+    for other in [
+        "abcdef1",
+        &REV.to_uppercase(),
+        &"0".repeat(40),
+        "main",
+        "refs/heads/main",
+    ] {
+        let url = raw_url.replace(REV, other);
+        let flake = format!(
+            r#"{{ inputs.data = {{ url = "{url}"; flake = false; }}; outputs = {{ self, data }}: {{}}; }}"#
+        );
+        let graph = reconcile(&flake, &file_lock(&url).to_string()).unwrap();
+        let pin = graph.nodes["src"].source.as_ref().unwrap();
+        assert_eq!((pin.forge, pin.repo.as_str()), (Forge::File, url.as_str()));
+        assert_eq!((pin.owner.as_str(), pin.rev.as_str()), ("", ""));
+        // The declared branch must be the locked one.
+        let moved = file_lock(&url.replace(other, "next")).to_string();
+        assert!(reconcile(&flake, &moved).is_err(), "{url}");
     }
 
     // Mismatched original vs locked URL or flake = true must fail.
@@ -403,6 +420,18 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
         ("https://example.org/v1.2/data.json", "", true),
         // Nix 2.36.0 locks these characters unchanged.
         ("https://example.org/~user/a~b/c:d/e@f", "", true),
+        // The hash pins a file on a branch too, though the branch can move.
+        (
+            "https://raw.githubusercontent.com/demo/repo/refs/heads/main/hosts/list.txt",
+            "",
+            true,
+        ),
+        (
+            "https://raw.githubusercontent.com/demo/repo/main/data.json",
+            "file+",
+            true,
+        ),
+        ("https://github.com/demo/repo/raw/main/data.json", "", true),
         // Nix records an archive URL as a tarball unless it has a prefix.
         (archive, "file+", true),
         (archive, "", false),
@@ -441,9 +470,6 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
         "https://www.example.org/releases/active#top",
         "file:///releases/active",
         "/releases/active",
-        // GitHub names a commit or a movable ref here.
-        "https://github.com/demo/repo/raw/main/data.json",
-        "https://raw.githubusercontent.com/demo/repo/main/data.json",
     ] {
         let text = lock(url).to_string();
         assert!(

@@ -64,6 +64,8 @@ fn reads_a_pinned_file_without_turning_it_into_a_directory() {
 fn reads_a_pinned_file_from_other_hosts() {
     let raw = format!("https://raw.githubusercontent.com/demo/repo/{REV}/macosx-amd64/list.json");
     read_pinned(&raw, &["", "file+"]);
+    let branch = raw.replace(REV, "refs/heads/main");
+    read_pinned(&branch, &["", "file+"]);
     read_pinned("https://example.org/releases/active", &["", "file+"]);
     // Without `file+`, Nix unpacks this one.
     read_pinned("https://example.org/data.tar.gz", &["file+"]);
@@ -146,8 +148,6 @@ fn reject_untrusted_or_mismatched_file_pins_before_transport() {
     for url in [
         URL.replace("demo/", "../"),
         URL.replace("github.com", "github.com@other.org"),
-        URL.replace("abcdef1", "0000000"),
-        URL.replace("abcdef1", "branch"),
         URL.replace("macosx-amd64", "."),
         URL.replace("macosx-amd64", "%2e%2e"),
         URL.replace("list.json", "a+b.json"),

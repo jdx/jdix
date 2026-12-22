@@ -1,5 +1,5 @@
-//! A non-flake file input. The URL, with any short object name in it, is only
-//! a locator. The full SHA-256 pin authenticates the file NAR.
+//! A non-flake file input. The URL, with any branch or commit in it, is only a
+//! locator. The full SHA-256 pin authenticates the file NAR.
 use super::fetch::hostname;
 use super::source::{component, github_owner, revision, sha256_sri};
 use super::{Error, Forge, Source, wire};
@@ -26,47 +26,12 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
             .ok_or_else(unsupported)
     };
     let url = text("url")?;
-    let (forge, owner, repo_path) = if let Some(rest) = url.strip_prefix(GITHUB_PREFIX) {
-        let mut parts = rest.splitn(5, '/');
-        let owner = parts.next().ok_or_else(unsupported)?;
-        let repo = parts.next().ok_or_else(unsupported)?;
-        let raw = parts.next().ok_or_else(unsupported)?;
-        let rev = parts.next().ok_or_else(unsupported)?;
-        let path = parts.next().ok_or_else(unsupported)?;
-        if !github_owner(owner)
-            || repo.len() > 100
-            || !component(repo)
-            || raw != "raw"
-            || !(7..=40).contains(&rev.len())
-            || !rev
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || rev.bytes().all(|b| b == b'0')
-            || !valid_path(path)
-        {
-            return Err(unsupported());
-        }
-        (Forge::GithubFile, owner, format!("{repo}/raw/{rev}/{path}"))
-    } else if let Some(rest) = url.strip_prefix(RAW_GITHUB_PREFIX) {
-        let mut parts = rest.splitn(4, '/');
-        let owner = parts.next().ok_or_else(unsupported)?;
-        let repo = parts.next().ok_or_else(unsupported)?;
-        let rev = parts.next().ok_or_else(unsupported)?;
-        let path = parts.next().ok_or_else(unsupported)?;
-        if !github_owner(owner)
-            || repo.len() > 100
-            || !component(repo)
-            || !revision(rev)
-            || rev.bytes().all(|b| b == b'0')
-            || !valid_path(path)
-        {
-            return Err(unsupported());
-        }
-        (Forge::GithubFile, owner, format!("{repo}/{rev}/{path}"))
-    } else if plain(url) {
-        (Forge::File, "", url.into())
-    } else {
+    if !valid_url(url) {
         return Err(unsupported());
+    }
+    let (forge, owner, repo_path) = match github_commit(url) {
+        Some((owner, path)) => (Forge::GithubFile, owner, path),
+        None => (Forge::File, "", url),
     };
     let hash = text("narHash")?;
     if !sha256_sri(hash) {
@@ -75,7 +40,7 @@ pub(super) fn source(id: &str, node: &wire::Node) -> Result<Source, Error> {
     Ok(Source {
         forge,
         owner: owner.into(),
-        repo: repo_path,
+        repo: repo_path.into(),
         rev: String::new(),
         nar_hash: hash.into(),
         last_modified: None,
@@ -113,19 +78,45 @@ pub(super) fn declaration(
     Ok(expected)
 }
 
-// Any other host, with no port, credentials, query or fragment. Nix reads some
-// query options itself, such as `narHash`, instead of sending them.
-fn plain(url: &str) -> bool {
+// The owner and the rest of a GitHub URL that names a commit. Any other one,
+// such as one with a branch, is only a location whose contents can change.
+fn github_commit(url: &str) -> Option<(&str, &str)> {
+    let (rest, raw) = match url.strip_prefix(RAW_GITHUB_PREFIX) {
+        Some(rest) => (rest, true),
+        None => (url.strip_prefix(GITHUB_PREFIX)?, false),
+    };
+    let (owner, path) = rest.split_once('/')?;
+    let (repo, file) = path.split_once('/')?;
+    let file = if raw {
+        file
+    } else {
+        file.strip_prefix("raw/")?
+    };
+    let (rev, _) = file.split_once('/')?;
+    let commit = if raw {
+        revision(rev)
+    } else {
+        (7..=40).contains(&rev.len())
+            && rev
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    (github_owner(owner)
+        && repo.len() <= 100
+        && component(repo)
+        && commit
+        && !rev.bytes().all(|b| b == b'0'))
+    .then_some((owner, path))
+}
+
+// HTTPS with no port, credentials, query or fragment. Nix reads some query
+// options itself, such as `narHash`, instead of sending them.
+fn valid_url(url: &str) -> bool {
     url.len() <= 4096
         && url
             .strip_prefix("https://")
             .and_then(|locator| locator.split_once('/'))
-            .is_some_and(|(host, path)| {
-                hostname(host)
-                    && host != "github.com"
-                    && host != "raw.githubusercontent.com"
-                    && valid_path(path)
-            })
+            .is_some_and(|(host, path)| hostname(host) && valid_path(path))
 }
 
 // The characters Nix locks unchanged. It rewrites the others, such as `+` to
