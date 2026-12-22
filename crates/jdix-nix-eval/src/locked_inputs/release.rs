@@ -120,6 +120,7 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
     }
     Ok(Source {
         forge: Forge::NixosReleases,
+        host: None,
         owner: release.channel.into(),
         repo: release.path.into(),
         rev: rev.into(),
