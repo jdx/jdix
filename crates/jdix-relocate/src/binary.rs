@@ -809,6 +809,16 @@ fn check_ghc_pkg_db(bytes: &[u8]) -> io::Result<usize> {
 // these tables, including the loader's own compiled-in library directories.
 // Read only the tables, never a whole segment.
 fn check_elf(file: &(impl Source + ?Sized)) -> io::Result<()> {
+    match file.get(0..file.size().min(6)).as_deref() {
+        Some(b"\x7fELF\x02\x01") => check_segments::<elf::FileHeader64<LittleEndian>>(file),
+        Some(b"\x7fELF\x01\x01") => check_segments::<elf::FileHeader32<LittleEndian>>(file),
+        _ => Err(unsupported("expected a little-endian ELF")),
+    }
+}
+
+fn check_segments<Elf: FileHeader<Endian = LittleEndian>>(
+    file: &(impl Source + ?Sized),
+) -> io::Result<()> {
     let malformed = |e: object::Error| invalid(e.to_string());
     let range = |offset: u64, size: u64| {
         let start = usize::try_from(offset).ok()?;
@@ -819,41 +829,44 @@ fn check_elf(file: &(impl Source + ?Sized)) -> io::Result<()> {
         0 => Some(Cow::Borrowed(&[][..])),
         _ => file.get(range(offset, size)?),
     };
-    let ident = file.get(0..file.size().min(6));
-    if ident.as_deref() != Some(b"\x7fELF\x02\x01") {
-        return Err(unsupported("expected a little-endian 64-bit ELF"));
-    }
     let endian = LittleEndian;
-    let header = read(0, size_of::<elf::FileHeader64<LittleEndian>>() as u64)
-        .ok_or_else(|| invalid("invalid ELF header size"))?;
-    let header = elf::FileHeader64::<LittleEndian>::parse(&*header).map_err(malformed)?;
+    let header =
+        read(0, size_of::<Elf>() as u64).ok_or_else(|| invalid("invalid ELF header size"))?;
+    let header = Elf::parse(&*header).map_err(malformed)?;
+    // 32-bit x86 programs and libraries, as in nixpkgs' pkgsi686Linux.
+    if !header.is_class_64() && header.e_machine(endian) != elf::EM_386 {
+        return Err(unsupported("32-bit ELF for a machine other than x86"));
+    }
     let count = match header.e_phnum(endian) {
         // Section header zero holds a count this field cannot.
         elf::PN_XNUM => {
-            let size = size_of::<elf::SectionHeader64<LittleEndian>>();
-            let section = (header.e_shoff(endian) != 0
+            let size = size_of::<Elf::SectionHeader>();
+            let section = (header.e_shoff(endian).into() != 0
                 && usize::from(header.e_shentsize(endian)) == size)
-                .then(|| read(header.e_shoff(endian), size as u64))
+                .then(|| read(header.e_shoff(endian).into(), size as u64))
                 .flatten()
                 .ok_or_else(|| invalid("invalid ELF section header"))?;
-            let (section, _) = pod::from_bytes::<elf::SectionHeader64<LittleEndian>>(&section)
+            let (section, _) = pod::from_bytes::<Elf::SectionHeader>(&section)
                 .map_err(|()| invalid("invalid ELF section header"))?;
             section.sh_info(endian)
         }
         count => count.into(),
     };
-    let count = if header.e_phoff(endian) == 0 {
+    let count = if header.e_phoff(endian).into() == 0 {
         0
     } else {
         count
     };
-    let size = size_of::<elf::ProgramHeader64<LittleEndian>>();
+    let size = size_of::<Elf::ProgramHeader>();
     if count != 0 && usize::from(header.e_phentsize(endian)) != size {
         return Err(invalid("invalid ELF program header entry size"));
     }
-    let table = read(header.e_phoff(endian), u64::from(count) * size as u64)
-        .ok_or_else(|| invalid("invalid ELF program header range"))?;
-    let segments = pod::slice_from_all_bytes::<elf::ProgramHeader64<LittleEndian>>(&table)
+    let table = read(
+        header.e_phoff(endian).into(),
+        u64::from(count) * size as u64,
+    )
+    .ok_or_else(|| invalid("invalid ELF program header range"))?;
+    let segments = pod::slice_from_all_bytes::<Elf::ProgramHeader>(&table)
         .map_err(|()| invalid("invalid ELF program header range"))?;
     if !segments.iter().any(|p| p.p_type(endian) == elf::PT_LOAD) {
         return Err(unsupported("ELF has no loadable segments"));
@@ -875,7 +888,7 @@ fn check_elf(file: &(impl Source + ?Sized)) -> io::Result<()> {
             }
             continue;
         }
-        let dynamic = pod::slice_from_all_bytes::<elf::Dyn64<LittleEndian>>(&data)
+        let dynamic = pod::slice_from_all_bytes::<Elf::Dyn>(&data)
             .map_err(|()| invalid("invalid ELF dynamic table"))?;
         let end = dynamic
             .iter()
@@ -899,7 +912,7 @@ fn check_elf(file: &(impl Source + ?Sized)) -> io::Result<()> {
             .filter(|p| p.p_type(endian) == elf::PT_LOAD)
             .find_map(|p| {
                 let (offset, len) = p.file_range(endian);
-                let skip = addr.checked_sub(p.p_vaddr(endian))?;
+                let skip = addr.checked_sub(p.p_vaddr(endian).into())?;
                 (skip.checked_add(size)? <= len).then_some(())?;
                 Some((offset.checked_add(skip)?, size))
             })
