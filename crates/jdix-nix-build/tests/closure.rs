@@ -51,6 +51,9 @@ mod replay;
 #[cfg(target_os = "linux")]
 #[path = "closure/shallow.rs"]
 mod shallow;
+#[cfg(target_os = "linux")]
+#[path = "closure/yarn_classic.rs"]
+mod yarn_classic;
 
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
