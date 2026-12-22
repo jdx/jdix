@@ -432,7 +432,7 @@ pub(crate) fn count_renamed(
     Ok(())
 }
 
-// CPython 3.11 to 3.15 bytecode (PEP 552): the 16-bit magic number of a
+// CPython 3.10 to 3.15 bytecode (PEP 552): the 16-bit magic number of a
 // final release and "\r\n", a flags word using its two low bits, the
 // source's mtime and size or its hash, then a marshalled code object. Nothing
 // covers the marshalled bytes, and their strings carry their own lengths, so
@@ -442,7 +442,7 @@ pub(crate) fn python_bytecode(bytes: &[u8]) -> bool {
     bytes.len() > 16
         && matches!(
             u16::from_le_bytes([bytes[0], bytes[1]]),
-            3495 | 3531 | 3571 | 3627 | 3666
+            python::PY310 | 3495 | 3531 | 3571 | 3627 | 3666
         )
         && bytes[2..4] == *b"\r\n"
         && word(bytes, 4) <= 3
