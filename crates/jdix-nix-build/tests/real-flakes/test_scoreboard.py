@@ -179,6 +179,7 @@ class ErrorTailTest(unittest.TestCase):
                              "\n"
                              "       error: undefined variable 'b' | c\n")
             self.assertEqual(scoreboard.h.error_tail(log, 4), "| c\n")
+            self.assertEqual(scoreboard.log_tail(log), text.rstrip("\n"))
             log.write_text("123|build step failed\n  4| retry\n"
                            "  at «string»:1:2:\n   1| secret")
             self.assertEqual(scoreboard.h.error_tail(log, 2000),

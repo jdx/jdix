@@ -396,7 +396,8 @@ def sanitize_log_text(text):
 
 
 def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):
-    """Return the sanitized last `max_lines` lines / `max_bytes` UTF-8 bytes of `path`."""
+    """Return the sanitized last `max_lines` lines / `max_bytes` UTF-8 bytes of
+    `path`, without the source lines that Nix quotes."""
     prev_byte = b"\n"
     try:
         with open(path, "rb") as fh:
@@ -417,7 +418,8 @@ def log_tail(path, max_bytes=LOG_TAIL_BYTES, max_lines=LOG_TAIL_LINES):
         lines.pop()
     if drop_first and len(lines) > 1:
         lines.pop(0)
-    if not lines:
+    lines = h.NUMBERED.sub(h.drop_excerpt, "\n".join(lines)).rstrip("\n").split("\n")
+    if lines == [""]:
         return ""
     text = "\n".join(lines[-max_lines:])
     encoded = text.encode("utf-8")
