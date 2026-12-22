@@ -1274,6 +1274,83 @@ fn git_declarations_bind_the_transport_and_explicit_options() {
 }
 
 #[test]
+fn git_declarations_select_a_locked_directory() {
+    let base = "https://github.com/tools/helpers/";
+    let root = |query: &str| {
+        ROOT.replace("github:tools/helpers", &format!("git+{base}{query}"))
+            .to_string()
+    };
+    // `named` is the option that older Nix releases leave in both URLs.
+    let locked = |named: &str, original: Value, locked: Value| {
+        let mut graph = git_lock(&format!("{base}{named}"));
+        for (record, dir) in [("original", original), ("locked", locked)] {
+            let record = &mut graph["nodes"]["helpers_2"][record];
+            record["submodules"] = json!(true);
+            if !dir.is_null() {
+                record["dir"] = dir;
+            }
+        }
+        graph.to_string()
+    };
+    let dir = json!("packaging/nix");
+    for named in ["", "?dir=packaging/nix"] {
+        let graph = locked(named, dir.clone(), dir.clone());
+        for query in [
+            "?dir=packaging/nix&submodules=1",
+            "?submodules=1&dir=packaging/nix",
+            // Nix strings drop the backslash of an unknown escape.
+            "?dir=packaging\\/nix&submodules=1",
+        ] {
+            let plan = reconcile(&root(query), &graph).unwrap();
+            let source = plan.nodes["helpers_2"].source.as_ref().unwrap();
+            assert_eq!(source.dir.as_deref(), Some("packaging/nix"));
+            assert_eq!(source.repo, base);
+            assert!(source.submodules);
+        }
+        for query in [
+            "?submodules=1",
+            "?dir=packaging/nix",
+            "?dir=packaging&submodules=1",
+            "?dir=packaging/nix/&submodules=1",
+            "?dir=packaging%2Fnix&submodules=1",
+            "?dir=packaging/nix&dir=packaging/nix&submodules=1",
+            "?dir=packaging/nix&submodules=1&x=1",
+        ] {
+            assert!(reconcile(&root(query), &graph).is_err(), "{query}");
+        }
+    }
+    // Every record has to name the one directory.
+    let declared = root("?dir=packaging/nix&submodules=1");
+    let other = json!("other");
+    for (named, original, pinned) in [
+        ("?dir=other", &dir, &dir),
+        ("?dir=packaging/nix", &other, &other),
+        ("?dir=packaging/nix", &dir, &other),
+        ("?dir=packaging/nix", &other, &dir),
+        ("?dir=packaging/nix", &dir, &Value::Null),
+        ("?dir=packaging/nix", &Value::Null, &dir),
+        ("?dir=packaging/nix", &Value::Null, &Value::Null),
+        ("", &dir, &other),
+        ("", &dir, &Value::Null),
+        ("", &Value::Null, &dir),
+        ("?dir=packaging/nix&x=1", &dir, &dir),
+        ("?x=1&dir=packaging/nix", &dir, &dir),
+        ("?x=1", &dir, &dir),
+    ] {
+        let graph = locked(named, original.clone(), pinned.clone());
+        assert!(
+            reconcile(&declared, &graph).is_err(),
+            "{named} {original} {pinned}"
+        );
+    }
+    for bad in ["", "..", "../x", "a/../b", "/a", "a/", "a//b", "a b"] {
+        let graph = locked("", json!(bad), json!(bad));
+        let declared = root(&format!("?dir={bad}&submodules=1"));
+        assert!(reconcile(&declared, &graph).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
     for path in [
         "user@github.com/tools/helpers",

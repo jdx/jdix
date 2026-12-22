@@ -51,6 +51,19 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
     fs::create_dir_all(tool.join("bin")).unwrap();
     fs::write(tool.join("bin/sh"), crate::sandbox::test_shell()).unwrap();
     fs::set_permissions(tool.join("bin/sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    // Like nixpkgs' `remove-references-to`, the script knows the store by its
+    // directory alone.
+    fs::write(
+        tool.join("bin/check"),
+        format!(
+            "#!{TOOL}/bin/sh\nfor store in /nix/store; do\n  \
+             case \"$1\" in\n    \
+             \"$store\"/*-*) echo \"$store\" ;;\n    \
+             *) exit 4 ;;\n  esac\ndone\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(tool.join("bin/check"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(tool.join("data"), "tool\n").unwrap();
 
     let probe = dir.join("objects/probe");
@@ -138,6 +151,7 @@ test "$TMPDIR" = "$NIX_BUILD_TOP" && test "$PWD" = "$NIX_BUILD_TOP"
 test "$HOME" = /homeless-shelter
 test "$out" = "$NIX_STORE/77777777777777777777777777777777-multi"
 test "$tool" = "$NIX_STORE/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool"
+test "$("$tool/bin/check" "$tool")" = "$NIX_STORE"
 read -r line < "$tool/data"
 test "$line" = tool
 read -r line < "$NIX_BUILD_TOP/.attr-$ATTR"

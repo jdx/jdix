@@ -321,8 +321,8 @@ impl LocalFlake {
     /// Verify every complete input under the [Self::fetch_with] archive limits,
     /// charging each label. Only regular flake.nix files enter the parser, up
     /// to 128 files and 1 MiB total, regardless of [Self::with_closure_profile].
-    /// Every input needs an independent pin. Linked input manifests, ancestor
-    /// aliases and expanded Git snapshots are unsupported. Declarations
+    /// Every input needs an independent pin. Linked input manifests, relative
+    /// path inputs and expanded Git snapshots are unsupported. Declarations
     /// requesting submodules also fail.
     /// A missing entry is an error. No downloads, writes or output evaluation.
     /// This grants no permissions. Fetch and verify again before evaluation.
