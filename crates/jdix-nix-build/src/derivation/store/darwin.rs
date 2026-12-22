@@ -495,7 +495,23 @@ impl StorePlan {
         let done = physical.join(DONE);
         fs::DirBuilder::new().mode(0o700).create(&done)?;
         for name in &outputs {
-            match fs::rename(physical.join(name), done.join(name)) {
+            let built = physical.join(name);
+            // Moving a directory needs write access to it, which `cp -r` of
+            // a store path does not leave. Such a process may still replace
+            // the output with a link, so never follow one.
+            if let Ok(meta) = built.symlink_metadata()
+                && meta.is_dir()
+                && meta.permissions().mode() & 0o700 != 0o700
+            {
+                rustix::fs::chmodat(
+                    rustix::fs::CWD,
+                    &built,
+                    rustix::fs::Mode::from_raw_mode((meta.mode() | 0o700) as u16 & 0o777),
+                    rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .map_err(io::Error::from)?;
+            }
+            match fs::rename(built, done.join(name)) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 result => result?,
             }
@@ -547,6 +563,7 @@ impl StorePlan {
             if !(meta.is_dir() || meta.is_file() || meta.is_symlink()) {
                 return Err(BuildError::Output(target));
             }
+            output::open_up(&built, 0)?;
             jdix_relocate::restore_store(&built, &target, store, &objects).map_err(|error| {
                 BuildError::Invalid(format!("restoring {STORE}{name}: {error}"))
             })?;
