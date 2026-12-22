@@ -6,6 +6,38 @@ const HUB: &str = "https://api.flakehub.com/f/pinned/";
 // FlakeHub's own nixpkgs channel, which a bare `nixpkgs` may name.
 const WEEKLY: (&str, &str) = ("DeterminateSystems", "nixpkgs-weekly");
 
+// These hosts have release formats of their own, which record what a plain
+// archive cannot: the channel, the version and the revision.
+const RELEASES: [&str; 5] = [
+    "api.flakehub.com",
+    "channels.nixos.org",
+    "flakehub.com",
+    "nixos.org",
+    "releases.nixos.org",
+];
+
+/// An archive URL that says nothing about its contents. A repository archive
+/// on GitHub names a commit or a movable ref, so only release assets count.
+fn plain(url: &str) -> bool {
+    let Some(locator) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((host, path)) = locator.split_once('/') else {
+        return false;
+    };
+    url.len() <= 4096
+        && !url.contains('?')
+        && super::declarations::archive_locator(locator)
+        && !RELEASES.contains(&host)
+        && (host != "github.com" || release_asset(path))
+}
+
+fn release_asset(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    matches!(parts[..], [owner, repo, "releases", "download", _, _]
+        if github_owner(owner) && repo.len() <= 100)
+}
+
 fn github(path: &str) -> Option<(&str, &str, &str)> {
     let (owner, path) = path.split_once('/')?;
     let (repo, tail) = path.split_once("/archive/")?;
@@ -80,6 +112,30 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
             .ok_or_else(unsupported)
     };
     let url = text("url")?;
+    if plain(url) {
+        let hash = text("narHash")?;
+        let last_modified = match attrs.get("lastModified") {
+            Some(_) => Some(number("lastModified")?),
+            None => None,
+        };
+        if attrs.len() != 3 + usize::from(last_modified.is_some()) {
+            return Err(unsupported());
+        }
+        if !sha256_sri(hash) {
+            return Err(invalid());
+        }
+        return Ok(Source {
+            forge: Forge::Tarball,
+            owner: String::new(),
+            repo: url.into(),
+            rev: String::new(),
+            nar_hash: hash.into(),
+            last_modified,
+            rev_count: None,
+            dir: None,
+            submodules: false,
+        });
+    }
     let (forge, owner, repo, rev, last_modified, rev_count) =
         if let Some(path) = url.strip_prefix(GH) {
             let (owner, repo, rev) = github(path).ok_or_else(unsupported)?;
@@ -150,6 +206,11 @@ pub(super) fn declaration(
                 if text("url") == Some(expected.as_str()) {
                     return Ok(expected);
                 }
+            }
+            // Nix lets the server name another immutable URL for the lock.
+            // Nothing would tie that one to the declaration.
+            (Forge::Tarball, Some("tarball")) if text("url") == Some(source.repo.as_str()) => {
+                return Ok(source.repo.clone());
             }
             (Forge::FlakeHub, Some("indirect"))
                 if text("id") == Some("nixpkgs")

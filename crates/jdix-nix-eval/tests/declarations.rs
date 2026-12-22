@@ -1,7 +1,7 @@
 #[path = "declarations/structured.rs"]
 mod structured;
 
-use jdix_nix_eval::locked_inputs::{Error, reconcile, resolve};
+use jdix_nix_eval::locked_inputs::{Error, Forge, reconcile, resolve};
 use jdix_nix_eval::{Error as EvalError, plan_locked_package, plan_locked_package_bundle};
 use serde_json::{Value, json};
 
@@ -202,25 +202,103 @@ fn a_url_and_a_follows_declaration_are_not_interchangeable() {
     }
 }
 
+// The hash is the only pin of an archive at an arbitrary URL, so the
+// declaration, original and lock must all name the same one.
 #[test]
-fn an_https_archive_still_requires_a_parent_follows_override() {
-    let lock = lock();
-    let url = "https://example.org/helpers.tar.zst";
-    let source = flake(&format!(r#"lib.url = "{url}";"#));
+fn a_plain_https_archive_is_pinned_by_its_hash() {
+    let asset = "https://github.com/tools/data/releases/download/v1.4.0/general.tar.gz";
+    let pin = |original: &str, locked: &str, extra: Value| {
+        let mut lock = lock();
+        let node = &mut lock["nodes"]["helpers_2"];
+        let hash = node["locked"]["narHash"].clone();
+        node["original"] = json!({"type": "tarball", "url": original});
+        node["locked"] = json!({"type": "tarball", "url": locked, "narHash": hash});
+        for (key, value) in extra.as_object().unwrap() {
+            node["locked"][key] = value.clone();
+        }
+        lock.to_string()
+    };
+    let check = |url: &str, lock: &str| {
+        reconcile(&flake(&format!(r#"lib.url = "{url}";"#)), lock)
+            .map(|graph| graph.nodes["helpers_2"].source.clone().unwrap())
+    };
+    for url in [
+        asset,
+        "https://example.org/helpers.tar.zst",
+        "https://git.example.org/a/b/-/archive/v1.0/b-v1.0.tar.gz",
+        "https://example.org/a/b.zip",
+    ] {
+        for (extra, time) in [(json!({}), None), (json!({"lastModified": 5}), Some(5))] {
+            let source = check(url, &pin(url, url, extra)).unwrap();
+            assert_eq!(source.forge, Forge::Tarball, "{url}");
+            assert_eq!(source.repo, url);
+            assert_eq!((source.owner.as_str(), source.rev.as_str()), ("", ""));
+            assert_eq!(source.last_modified, time);
+        }
+    }
+
+    let other = "https://example.org/other.tar.gz";
+    let plain = pin(asset, asset, json!({}));
     assert_eq!(
-        reconcile(&source, &lock.to_string()),
+        check(other, &plain),
         Err(Error::DeclarationMismatch("lib".into()))
     );
-
-    let mut tarball_lock = lock;
-    let pin = &mut tarball_lock["nodes"]["helpers_2"];
-    let hash = pin["locked"]["narHash"].clone();
-    pin["original"] = json!({"type": "tarball", "url": url});
-    pin["locked"] = json!({"type": "tarball", "url": url, "narHash": hash});
     assert_eq!(
-        reconcile(&source, &tarball_lock.to_string()),
-        Err(Error::UnsupportedSource("helpers_2".into()))
+        check("github:tools/data", &plain),
+        Err(Error::DeclarationMismatch("lib".into()))
     );
+    // A plain archive cannot stand in for a forge input.
+    let source = flake(&format!(r#"lib.url = "{asset}";"#));
+    assert_eq!(
+        reconcile(&source, &lock().to_string()),
+        Err(Error::DeclarationMismatch("lib".into()))
+    );
+    for (original, locked) in [(asset, other), (other, asset)] {
+        for url in [asset, other] {
+            assert_eq!(
+                check(url, &pin(original, locked, json!({}))),
+                Err(Error::InvalidSource("helpers_2".into())),
+                "{url}"
+            );
+        }
+    }
+    for extra in [
+        json!({"rev": "0123456789abcdef0123456789abcdef01234567"}),
+        json!({"revCount": 5}),
+        json!({"dir": "sub"}),
+        json!({"lastModified": -1}),
+        json!({"lastModified": null}),
+        json!({"narHash": null}),
+        json!({"narHash": "sha256-bad"}),
+    ] {
+        assert!(
+            check(asset, &pin(asset, asset, extra.clone())).is_err(),
+            "{extra}"
+        );
+    }
+    for url in [
+        "http://example.org/a.tar.gz",
+        "file:///a.tar.gz",
+        "https://example.org/a.json",
+        "https://example.org/a",
+        "https://example.org/a.tar.gz?dir=sub",
+        "https://example.org/a.tar.gz?token=1",
+        "https://example.org/a.tar.gz#x",
+        "https://example.org/../a.tar.gz",
+        "https://example.org/%2e%2e/a.tar.gz",
+        "https://user@example.org/a.tar.gz",
+        "https://example.org:8443/a.tar.gz",
+        // A movable ref, and hosts whose archives record a revision.
+        "https://github.com/tools/data/archive/main.tar.gz",
+        "https://github.com/tools/data/archive/refs/tags/v1.tar.gz",
+        "https://github.com/tools/data/releases/latest/download/a.tar.gz",
+        "https://nixos.org/channels/nixos-unstable/nixexprs.tar.xz",
+        "https://releases.nixos.org/other.tar.gz",
+        "https://api.flakehub.com/f/pinned/a/b/1.0.0/source.tar.gz",
+        "https://flakehub.com/f/tools/data/1.tar.gz",
+    ] {
+        assert!(check(url, &pin(url, url, json!({}))).is_err(), "{url}");
+    }
 }
 
 #[test]

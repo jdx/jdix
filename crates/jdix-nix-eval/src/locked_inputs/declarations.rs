@@ -523,7 +523,7 @@ fn input_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
-fn archive_locator(locator: &str) -> bool {
+pub(super) fn archive_locator(locator: &str) -> bool {
     let address = match locator.split_once('?') {
         Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => path,
         Some(_) => return false,
@@ -782,7 +782,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::NixosReleases => return super::release::declaration(id, source, original),
         Forge::GithubFile => return super::file::declaration(id, source, original),
         Forge::CachedPath => return Ok("nixpkgs".into()),
-        Forge::GithubTarball | Forge::FlakeHub => {
+        Forge::GithubTarball | Forge::Tarball | Forge::FlakeHub => {
             return super::archives::declaration(id, source, original);
         }
     };
