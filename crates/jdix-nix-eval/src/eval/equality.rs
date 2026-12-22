@@ -144,6 +144,8 @@ impl<'a> Eval<'a> {
                 Ok(if relative.is_empty() {
                     root.into()
                 } else {
+                    // A local directory may be the root directory itself.
+                    let root = root.strip_suffix('/').unwrap_or(root);
                     format!("{root}/{relative}").into()
                 })
             }
@@ -240,6 +242,7 @@ impl<'a> Eval<'a> {
                 Ok(if relative.is_empty() {
                     name.as_ref() == root
                 } else {
+                    let root = root.strip_suffix('/').unwrap_or(root);
                     name.strip_prefix(root).and_then(|s| s.strip_prefix('/'))
                         == Some(relative.as_ref())
                 })
