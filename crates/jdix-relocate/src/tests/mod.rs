@@ -18,6 +18,7 @@ mod large;
 #[cfg(target_os = "linux")]
 mod link;
 mod nixpkgs;
+mod nul_list;
 mod ocaml;
 mod sealed;
 mod shell;
