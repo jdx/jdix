@@ -111,10 +111,23 @@ proptest! {
     fn fuzz_binary_rewrites_never_panic_or_resize(
         header in prop::sample::select(MAGIC),
         pieces in vec(piece(), 0..24),
+        framed in any::<bool>(),
     ) {
         let (_prefix, paths, closure) = fixture();
         let mut bytes = header.to_vec();
-        bytes.extend(assemble(&pieces, &closure));
+        let contents = assemble(&pieces, &closure);
+        if framed && header.starts_with(b"FOR1") {
+            // One chunk that holds a binary term, so that its string is read.
+            let len = u32::try_from(contents.len()).unwrap();
+            bytes.extend(b"Attr");
+            bytes.extend((len + 6).to_be_bytes());
+            bytes.extend([131, 109]);
+            bytes.extend(len.to_be_bytes());
+            bytes.extend(contents);
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+        } else {
+            bytes.extend(contents);
+        }
         // A module that states another length is refused before its chunks.
         if header.starts_with(b"FOR1") {
             let rest = u32::try_from(bytes.len() - 8).unwrap();
