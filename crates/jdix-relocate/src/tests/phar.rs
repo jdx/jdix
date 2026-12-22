@@ -119,6 +119,26 @@ fn php_archives_are_signed_again() {
     }
 }
 
+/// A reference can end with its file when another file's bytes follow, which
+/// a rewrite does not change up to the next reference.
+#[test]
+fn references_at_the_end_of_a_file_inside_php_archives_are_rewritten() {
+    let (path, local, paths) = paths();
+    let archive = |path: &str| {
+        let next = format!("{path}\n");
+        let files: &[File<'_>] = &[
+            ("a", path.as_bytes(), 0),
+            ("b", b"\n", 0),
+            ("c", path.as_bytes(), 0),
+            ("d", next.as_bytes(), 0),
+        ];
+        phar(3, "", "", files)
+    };
+    let mut data = archive(&path);
+    binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap();
+    assert!(data == archive(&local));
+}
+
 /// nixpkgs' `patchShebangs` rewrites a stub without signing the archive
 /// again. PHP refuses that archive, and must still refuse the relocated one.
 #[test]
@@ -164,7 +184,7 @@ fn php_archives_that_cannot_be_checked_again_are_refused() {
     for files in [
         &[("a", head, 0), ("b", tail, 0)][..],
         &[("a", short, 0), ("b", rest, 0)],
-        &[("a", short, 0), ("b", b"\n", 0)],
+        &[("a", short, 0), ("b", b"", 0)],
         &[("b", b"\n", 0), ("a", short, 0)],
     ] {
         refused(phar(2, "", "", files), "outside its stub and files");

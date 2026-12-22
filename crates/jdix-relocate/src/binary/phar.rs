@@ -274,12 +274,13 @@ fn outside() -> io::Error {
 
 impl Phar {
     /// Whether a reference lies whole in the stub or one uncompressed file.
-    /// One that ends with its file could go on in the bytes that follow, to
-    /// anything that reads the archive as a plain file.
+    /// One that ends with the last file could go on in the signature, which
+    /// changes, to anything that reads the archive as a plain file.
     fn holds(&self, found: &Range<usize>, len: usize) -> bool {
         if found.end <= self.stub {
             return true;
         }
+        let end = self.files.last().map_or(0, |file| file.contents.end);
         let file = self
             .files
             .partition_point(|file| file.contents.end <= found.start);
@@ -287,7 +288,8 @@ impl Phar {
             let contents = &file.contents;
             file.compressed == 0
                 && contents.start <= found.start
-                && (found.end < contents.end || found.end == len)
+                && found.end <= contents.end
+                && (found.end < end || found.end == len)
         })
     }
 
