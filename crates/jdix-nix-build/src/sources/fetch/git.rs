@@ -540,6 +540,24 @@ fn serialize_tree_with_submodules<R: Read>(
     )
 }
 
+/// How [`fetch_fixed`] checks out a commit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Checkout {
+    pub(crate) submodules: bool,
+    /// Apply `.gitattributes`. Otherwise every file is as committed.
+    pub(crate) attributes: bool,
+}
+
+/// An ordinary checkout, with or without submodules.
+impl From<bool> for Checkout {
+    fn from(submodules: bool) -> Self {
+        Self {
+            submodules,
+            attributes: true,
+        }
+    }
+}
+
 /// Fetch one `fetchgit` fixed-output checkout (`rev` as a 40-digit SHA-1
 /// commit/tag ID, `refs/...`, or tag name resolved as `refs/tags/<rev>`),
 /// serialize its tree as a NAR without `.git`, and verify it against
@@ -550,11 +568,15 @@ pub(crate) fn fetch_fixed<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     rev: &str,
-    fetch_submodules: bool,
+    checkout: impl Into<Checkout>,
     nar_hash: &str,
     limits: TarballLimits,
     drv: &str,
 ) -> Result<PinnedArchive, BuildError> {
+    let Checkout {
+        submodules: fetch_submodules,
+        attributes,
+    } = checkout.into();
     let fail = |err| fixed_failure(drv, err);
     check_fetchgit_rev(rev).map_err(|reason| fail(invalid(reason)))?;
     let mut budget = FetchBudget::new(limits, fetch_submodules);
@@ -566,15 +588,21 @@ pub(crate) fn fetch_fixed<R: Read>(
             bytes: limits.nar_bytes,
             entries: limits.entries,
         };
-        tree::nar_with_submodules(&objects, &root_tree, url, tree_limits, true, fail, |_| {
-            Ok(tree::SubmoduleCheckout::Empty)
-        })?
+        tree::nar_with_submodules(
+            &objects,
+            &root_tree,
+            url,
+            tree_limits,
+            attributes,
+            fail,
+            |_| Ok(tree::SubmoduleCheckout::Empty),
+        )?
     } else {
         let mut ctx = SubmoduleContext {
             url,
             limits,
             budget: &mut budget,
-            apply_gitattributes: true,
+            apply_gitattributes: attributes,
             honor_update_none: true,
         };
         serialize_tree_with_submodules(send, &objects, &root_tree, &mut ctx, &fail)?

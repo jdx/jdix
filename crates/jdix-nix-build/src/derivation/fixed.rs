@@ -176,7 +176,7 @@ impl Hash {
 
 struct GitCheckout {
     rev: String,
-    fetch_submodules: bool,
+    checkout: crate::sources::Checkout,
 }
 
 /// What the fetcher's builder would do with the download.
@@ -1144,7 +1144,7 @@ impl Fixed {
             &mut |request| send(request),
             url,
             &git.rev,
-            git.fetch_submodules,
+            git.checkout,
             &sri,
             limits,
             &self.drv,
@@ -1716,6 +1716,12 @@ fn recipe(
     })
 }
 
+/// The `preFetch` of zon2nix. Git then reads attributes from its built-in empty
+/// tree instead of any `.gitattributes`, which leaves every file as committed.
+const FETCHGIT_WITHOUT_ATTRIBUTES: &str = "\
+export GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false";
+
 /// Reviewed `pkgs/build-support/fetchgit/builder.sh` scripts of nixpkgs, by
 /// their store base names, which fix their contents.
 const FETCHGIT_BUILDERS: &[&str] = &[
@@ -1829,9 +1835,11 @@ fn fetchgit_recipe(
     if !string("branchName")?.is_empty() || !string("NIX_PREFETCH_GIT_BRANCH_NAME")?.is_empty() {
         return Err("branchName is unsupported".into());
     }
-    if !string("preFetch")?.is_empty() {
-        return Err("preFetch is unsupported".into());
-    }
+    let attributes = match string("preFetch")? {
+        "" => true,
+        script if !fetch_submodules && script.trim() == FETCHGIT_WITHOUT_ATTRIBUTES => false,
+        _ => return Err("preFetch is unsupported".into()),
+    };
     if !string("postFetch")?.is_empty() {
         return Err("postFetch is unsupported".into());
     }
@@ -1868,7 +1876,10 @@ fn fetchgit_recipe(
         mirrors: None,
         kind: Kind::Git(GitCheckout {
             rev: rev.to_owned(),
-            fetch_submodules,
+            checkout: crate::sources::Checkout {
+                submodules: fetch_submodules,
+                attributes,
+            },
         }),
         fallback: false,
     })
