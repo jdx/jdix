@@ -5,8 +5,8 @@ pub use inspection::SourceIndex;
 pub use trace::{SourceReads, SourceTrace};
 
 use super::{
-    Entry, HEADER, Limited, MAX_PATH, Raw, RawKind, VerifiedSource, Window, invalid, io, too_large,
-    validate_path,
+    Entry, HEADER, Limited, MAX_PATH, Node, Raw, RawKind, VerifiedSource, Window, invalid, io,
+    too_large, validate_path,
 };
 use crate::nar;
 use sha2::{Digest, Sha256};
@@ -189,16 +189,15 @@ impl<'a> LargeSource<'a> {
         &self,
         path: &str,
         name: &str,
-        mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+        include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
     ) -> io::Result<(String, Vec<u8>)> {
         let mut out = Limited {
             bytes: Vec::new(),
-            max: self.nar_size(),
+            max: Self::MAX_NAR,
         };
-        self.write_filtered(path, &mut out, &mut include)?;
-        let path = crate::identity::nar(name, Sha256::digest(&out.bytes).into(), &[])
-            .map_err(|_| invalid("invalid copied source name"))?;
-        Ok((path, out.bytes))
+        self.write_filtered(path, &mut out, include)?;
+        let digest = Sha256::digest(&out.bytes).into();
+        Ok((copy_identity(name, digest)?, out.bytes))
     }
 
     /// Like [Self::filtered_path], but hash the canonical NAR as it is
@@ -209,78 +208,72 @@ impl<'a> LargeSource<'a> {
         &self,
         path: &str,
         name: &str,
-        mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+        include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
     ) -> io::Result<(String, [u8; 32], usize)> {
         let mut out = Digesting {
             hash: Sha256::new(),
             len: 0,
-            max: self.nar_size(),
+            max: Self::MAX_NAR,
         };
-        self.write_filtered(path, &mut out, &mut include)?;
+        self.write_filtered(path, &mut out, include)?;
         let digest = out.hash.finalize().into();
-        let path = crate::identity::nar(name, digest, &[])
-            .map_err(|_| invalid("invalid copied source name"))?;
-        Ok((path, digest, out.len))
+        Ok((copy_identity(name, digest)?, digest, out.len))
     }
 
+    // Encode the node at `path` without the entries `include` rejects. Each
+    // accepted entry is written before `include` sees the next one, and an
+    // accepted directory is entered before its next sibling.
     fn write_filtered(
         &self,
         path: &str,
         out: &mut impl Write,
-        include: &mut impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+        mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
     ) -> io::Result<()> {
-        let (resolved, entry) = self.resolve(path)?;
+        let (resolved, _) = self.resolve(path)?;
+        let root = *self.indexed(&resolved)?;
+        let mut window = Window::new(self.0.backing, root.start + root.len);
         nar::write_string(out, nar::MAGIC)?;
-        let node = self.indexed(&resolved)?;
-        if !matches!(entry, Entry::Directory) {
-            return self.write_node(node, out);
+        if !matches!(root.kind, RawKind::Directory) {
+            return window.each(root.start, root.len, |bytes| out.write_all(bytes));
         }
-        // Children follow their directory in archive order. Read ahead to
-        // the end of its node, or as far as needed when a filtered view
-        // kept no node for it.
-        let limit = match node.len {
-            0 => u32::MAX,
-            len => node.start + len,
-        };
-        let mut window = Window::new(self.0.backing, limit);
-        self.write_filtered_dir(resolved.as_bytes(), out, include, &mut window)
-    }
-
-    fn write_filtered_dir(
-        &self,
-        dir: &[u8],
-        out: &mut impl Write,
-        include: &mut impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
-        window: &mut Window<'a>,
-    ) -> io::Result<()> {
-        for token in [b"(".as_slice(), b"type", b"directory"] {
-            nar::write_string(out, token)?;
-        }
-        let mut child_path = dir.to_vec();
-        if !dir.is_empty() {
-            child_path.push(b'/');
-        }
-        let prefix = child_path.len();
-        for (name, child) in self.children(dir) {
-            child_path.truncate(prefix);
-            child_path.extend_from_slice(name);
-            let is_dir = matches!(child.kind, RawKind::Directory);
-            let leaf_bytes = if is_dir { 0 } else { child.len as usize };
-            if !include(&child_path, &child.entry(self.0.backing), leaf_bytes)? {
+        write_tokens(out, &[b"(", b"type", b"directory"])?;
+        let mut path = resolved.into_bytes();
+        // Keep the open directories here rather than on the call stack,
+        // since `include` can evaluate deeply nested code.
+        let mut open = vec![(path.len(), self.children(&path))];
+        while let Some((parent, children)) = open.last_mut() {
+            path.truncate(*parent);
+            let Some((name, node)) = children.next() else {
+                open.pop();
+                nar::write_string(out, b")")?;
+                // A nested directory also ends its entry in the parent.
+                if !open.is_empty() {
+                    nar::write_string(out, b")")?;
+                }
+                continue;
+            };
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(name);
+            let directory = matches!(node.kind, RawKind::Directory);
+            let size = if directory { 0 } else { node.len as usize };
+            if !include(&path, &node.entry(self.0.backing), size)? {
                 continue;
             }
-            for token in [b"entry".as_slice(), b"(", b"name", name, b"node"] {
-                nar::write_string(out, token)?;
-            }
-            if is_dir {
-                self.write_filtered_dir(&child_path, out, include, window)?;
+            write_tokens(out, &[b"entry", b"(", b"name", name, b"node"])?;
+            if directory {
+                write_tokens(out, &[b"(", b"type", b"directory"])?;
+                open.push((path.len(), self.children(&path)));
             } else {
-                self.trace(|trace| trace.entry(&child_path));
-                window.each(child.start, child.len, |bytes| out.write_all(bytes))?;
+                // The parent's listing covers the name and type of every
+                // entry. Only an accepted leaf exposes its contents.
+                self.trace(|trace| trace.entry(&path));
+                window.each(node.start, node.len, |bytes| out.write_all(bytes))?;
+                nar::write_string(out, b")")?;
             }
-            nar::write_string(out, b")")?;
         }
-        nar::write_string(out, b")")
+        Ok(())
     }
 
     fn copy_node(
@@ -292,7 +285,7 @@ impl<'a> LargeSource<'a> {
     ) -> io::Result<String> {
         let (resolved, _) = self.resolve_metered(path, follow_final, &mut charge)?;
         let (digest, _) = self.node_digest(&resolved, charge)?;
-        crate::identity::nar(name, digest, &[]).map_err(|_| invalid("invalid copied source name"))
+        copy_identity(name, digest)
     }
 
     fn node_digest(
@@ -406,32 +399,55 @@ impl<'a> LargeSource<'a> {
             .map(move |(name, node)| (name, node.entry(backing))))
     }
 
+    // Children share a prefix and no name contains a slash, so the index
+    // already holds them in name order. The descendants of `foo` start at
+    // `foo/`, after a sibling such as `foo-bar`. Jump over each such run.
     fn children(&self, dir: &[u8]) -> impl Iterator<Item = (&[u8], &Raw)> + use<'_, 'a> {
         self.trace(|trace| trace.listing(dir));
         let mut prefix = dir.to_vec();
-        if !dir.is_empty() {
+        if !prefix.is_empty() {
             prefix.push(b'/');
         }
-        let mut range = self.0.entries_from(&prefix);
+        let mut rest = self.0.entries_from(&prefix).as_slice();
         std::iter::from_fn(move || {
             loop {
-                let (key, entry) = range.next()?;
+                let ((key, node), tail) = rest.split_first()?;
                 let name = key.strip_prefix(prefix.as_slice())?;
-                if name.is_empty() {
-                    continue; // archive root
+                if let Some(slash) = name.iter().position(|b| *b == b'/') {
+                    rest = skip_prefix(rest, &key[..=prefix.len() + slash]);
+                    continue;
                 }
-                let Some(slash) = name.iter().position(|&byte| byte == b'/') else {
-                    return Some((name, entry));
-                };
-                // Seek only after encountering a descendant. Siblings such
-                // as foo-file and foo.z sort between foo and foo/sub. The
-                // first possible key after foo/… is foo0 (inclusive).
-                let mut next = key[..prefix.len() + slash].to_vec();
-                next.push(b'/' + 1);
-                range = self.0.entries_from(&next);
+                rest = tail;
+                // The archive root sorts before its own children.
+                if !name.is_empty() {
+                    return Some((name, node));
+                }
             }
         })
     }
+}
+
+// Drop the leading nodes below `prefix`, which the first node is. Double the
+// step before searching, so a short run costs no search of the whole index.
+fn skip_prefix<'n>(nodes: &'n [Node], prefix: &[u8]) -> &'n [Node] {
+    let below = |(key, _): &Node| key.starts_with(prefix);
+    let mut end = 1;
+    while nodes.get(end).is_some_and(below) {
+        end *= 2;
+    }
+    let start = end / 2;
+    let run = &nodes[start..end.min(nodes.len())];
+    &nodes[start + run.partition_point(below)..]
+}
+
+fn copy_identity(name: &str, digest: [u8; 32]) -> io::Result<String> {
+    crate::identity::nar(name, digest, &[]).map_err(|_| invalid("invalid copied source name"))
+}
+
+fn write_tokens(out: &mut impl Write, tokens: &[&[u8]]) -> io::Result<()> {
+    tokens
+        .iter()
+        .try_for_each(|token| nar::write_string(out, token))
 }
 
 enum Kind<'a> {

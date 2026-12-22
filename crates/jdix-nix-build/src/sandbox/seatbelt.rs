@@ -5,15 +5,17 @@
 //! dynamically linked macOS program needs to start, the staged inputs
 //! (read and execute), the private build directory (read, write and execute)
 //! and a few virtual devices. Unlike Linux, macOS has no supported static
-//! executables, so dyld and its shared cache stay readable. So do the two
-//! files that report the macOS version, which compilers such as Zig read to
-//! pick their target. Nix's Darwin sandbox allows the same two. Nothing else
-//! from the host is, including the libraries that Darwin derivations list
-//! in `__impureHostDeps`. The one exception is the host `/bin/sh` (and the
+//! executables, so dyld and its shared cache stay readable. So does
+//! `SystemVersion.plist`, from which Foundation, `sw_vers` and programs that
+//! do not ask the kernel learn the macOS version. Nothing else from the host is
+//! readable, including the libraries that Darwin derivations list in
+//! `__impureHostDeps`. The exceptions are the host `/bin/sh` (and the
 //! Bash or Dash it starts), which store-path builds allow only when the
 //! derivation maps `/bin/sh` among its sandbox paths, as Darwin stdenv does,
 //! and the system configuration service for a store-path build whose
 //! derivation asks for exactly that, as nixpkgs' Python packages do.
+//!
+//! A build may signal the processes in its own sandbox and no others.
 
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan};
@@ -34,11 +36,19 @@ const ENV: &str = "/usr/bin/env";
 
 /// Rules shared by every build and by [probe]. Later rules take precedence,
 /// so the process table stays hidden even though other sysctls are readable.
+/// Some of those give the macOS version too, but Foundation reads it only from
+/// `SystemVersion.plist`. Without that file it reports version -1.0.0.
+///
+/// Builds stop their own jobs, including orphans and processes in other
+/// groups or sessions, which `(target children)` and `(target pgrp)` miss.
+/// The process group can also include the launcher. Each launch is a sandbox
+/// of its own, even when the profiles are identical. Signalling any other
+/// process fails with `EPERM`, which still tells it from a missing one.
 const BASE: &str = r#"(version 1)
 (deny default)
 (allow process-fork)
-(allow signal (target same-sandbox))
 (allow process-info* (target self))
+(allow signal (target same-sandbox))
 (allow sysctl-read)
 (deny sysctl-read (sysctl-name-prefix "kern.proc"))
 (allow file-read*
@@ -46,15 +56,13 @@ const BASE: &str = r#"(version 1)
   (literal "/usr/lib/dyld")
   (subpath "/System/Library/dyld")
   (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
+  (literal "/System/Library/CoreServices/SystemVersion.plist")
   (literal "/dev/random")
   (literal "/dev/urandom"))
 (allow file-read* file-write-data
   (literal "/dev/null")
   (literal "/dev/zero")
   (subpath "/dev/fd"))
-(allow file-read*
-  (literal "/System/Library/CoreServices/SystemVersion.plist")
-  (literal "/System/Library/CoreServices/SystemVersionCompat.plist"))
 "#;
 
 /// `sandbox-exec` prefixes its own diagnostics with its name. A failed
@@ -243,6 +251,7 @@ pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
 
     /// A copy of the host's `dash`, which needs only libSystem. macOS kills a
     /// copied platform binary at exec unless it is signed again, and an ad
@@ -395,7 +404,8 @@ pub(crate) mod tests {
     }
 
     /// The same guarantees as Bubblewrap: staged inputs are read-only, only
-    /// the build directory is writable, nothing else on the host is visible,
+    /// the build directory is writable, nothing else on the host is visible
+    /// except what [BASE] lists,
     /// the environment is exactly the derivation's, and loader variables
     /// reach the builder.
     #[test]
@@ -403,6 +413,9 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store: PathBuf = tmp.path().canonicalize().unwrap();
         fs::write(store.join("secret"), "unstaged\n").unwrap();
+        // The build must fail to read this because of the profile, not
+        // because this macOS version lacks it.
+        assert!(Path::new("/System/Library/CoreServices/iOSSystemVersion.plist").exists());
         let plan = staged(
             &store,
             r#"
@@ -419,9 +432,15 @@ pub(crate) mod tests {
             ! (read -r line < "$store/secret") 2>/dev/null || exit 1
             ! (printf x > "$store/escape") 2>/dev/null || exit 1
             ! (read -r line < /etc/hosts) 2>/dev/null || exit 1
-            read -r line < /System/Library/CoreServices/SystemVersion.plist
-            test "$line" = '<?xml version="1.0" encoding="UTF-8"?>'
-            ! (read -r line < /System/Library/CoreServices/iOSSystemVersion.plist) 2>/dev/null || exit 1
+            # The macOS version is readable, but not the files next to it.
+            services=/System/Library/CoreServices
+            test -f "$services/SystemVersion.plist"
+            version=
+            while read -r line; do
+                case "$line" in "<key>ProductVersion</key>") read -r version ;; esac
+            done < "$services/SystemVersion.plist"
+            case "$version" in "<string>"[0-9]*"</string>") ;; *) exit 1 ;; esac
+            ! (read -r line < "$services/iOSSystemVersion.plist") 2>/dev/null || exit 1
             ! test -e /bin/sh || exit 1
             # Only the environment trampoline, /usr/bin/env, of the host's tools.
             ! test -e /usr/bin/uname || exit 1
@@ -439,6 +458,44 @@ pub(crate) mod tests {
             "staged\n"
         );
         assert!(!store.join("tool/new").exists() && !store.join("escape").exists());
+    }
+
+    #[test]
+    fn builds_signal_only_their_own_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: PathBuf = tmp.path().canonicalize().unwrap();
+        let mut plan = staged(
+            &store,
+            r#"
+            # Runs until `run` is empty, or gone with the work directory, which
+            # is removed whether or not the build succeeds.
+            busy='while test -s run; do :; done'
+            echo > run
+            "$tool/bin/sh" -c "$busy" &
+            child=$!
+            kill -0 "$child"
+            kill "$child"
+            # If the signal had no effect, `wait` must still return.
+            : > run
+            status=0
+            wait "$child" || status=$?
+            test "$status" -eq 143
+            # The subshell that started this one has exited.
+            echo > run
+            orphan=$("$tool/bin/sh" -c "$busy" >/dev/null & echo "$!")
+            kill "$orphan"
+            ! kill -0 "$outside" 2>/dev/null || exit 1
+            ! kill "$outside" 2>/dev/null || exit 1
+            printf done > "$out"
+            "#,
+        );
+        let mut outside = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        plan.env.insert("outside".into(), outside.id().to_string());
+        let built = plan.execute_trusted();
+        // Only this SIGKILL ends it, not the build's SIGTERM.
+        outside.kill().unwrap();
+        assert_eq!(outside.wait().unwrap().signal(), Some(9));
+        built.unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 ---
 title: How jdix works
-description: End-to-end architecture of jdix's clean-room Nix evaluator, derivation planner, sandboxed builder, private store, binary relocator, and Rust workspace.
+description: End-to-end architecture of jdix's Nix evaluator, derivation planner, sandboxed builder, private store, binary relocator, and Rust workspace.
 ---
 
 # How `jdix` works

@@ -1,0 +1,11 @@
+# Reviewed public Go modules that a cohort project's build needs but its root
+# go.sum does not list (see README.md). Each row extends only the go-sums.tsv
+# approval with the same id, project and commit. Rows are written and reviewed
+# by hand. Never fill this table from a checkout.
+# 57: its flake input a-h/version at 913277d49bdedfcfb02abff1481155ec50000d4b
+# vendors the modules of its own go.sum.
+# id	project	commit	module	version
+57	a-h/templ	9a0eb3c1ff5183003340005fd4d78fb34d465bfe	github.com/alecthomas/assert/v2	v2.11.0
+57	a-h/templ	9a0eb3c1ff5183003340005fd4d78fb34d465bfe	github.com/alecthomas/kong	v1.8.0
+57	a-h/templ	9a0eb3c1ff5183003340005fd4d78fb34d465bfe	github.com/alecthomas/repr	v0.4.0
+57	a-h/templ	9a0eb3c1ff5183003340005fd4d78fb34d465bfe	github.com/hexops/gotextdiff	v1.0.3

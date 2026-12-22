@@ -56,12 +56,12 @@
 //! fixed and content-addressed outputs and custom sandbox requests.
 //! Store-path builds support input-addressed derivations with several
 //! outputs, and structured attributes as Nix 2.36 does: the builder gets
-//! `.attrs.json` and `.attrs.sh` instead of environment variables. They
-//! enforce each `outputChecks.<output>`, or the reference constraints of
-//! ordinary derivations such as `allowedReferences`. Pre-relocated builds
-//! support only a single output `out` and reject structured attributes and
-//! reference constraints. Outputs must be a regular file or directory. The byte
-//! scans cannot discover computed runtime references.
+//! `.attrs.json` and `.attrs.sh` instead of environment variables. They enforce
+//! `outputChecks`, except `maxClosureSize`, which is unsupported, and the
+//! reference constraints of ordinary derivations, such as `allowedReferences`.
+//! Pre-relocated builds support only a single output `out` and reject structured
+//! attributes and reference constraints. Outputs must be a regular file or
+//! directory. The byte scans cannot discover computed runtime references.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod activation;

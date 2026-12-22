@@ -35,6 +35,10 @@ impl LocalFlake {
     /// logical path and authenticated, unrelocated snapshot. Authenticate
     /// the path and digest together, or use a trusted sandboxed build.
     /// The flake can read and execute Nix code from each supplied output.
+    /// Snapshots from [crate::ClosurePlan::execute_source_trusted] and receipt
+    /// replays know the output's references. Attach them to any other with
+    /// [SourceSnapshot::with_references], or `builtins.readFile` fails on a
+    /// file that names a store path.
     ///
     /// This opt-in does not enable shell hooks, builders, or network access
     /// on its own. Review all producers before realizing them. Errors from
@@ -160,9 +164,14 @@ impl LocalFlake {
     /// Evaluate like Nix, which realizes a derivation output before
     /// evaluation reads it (import from derivation). `imports` realizes,
     /// replays or refuses each output, as [DerivationImports] describes.
-    /// Evaluation only realizes the outputs that a read forces. A
-    /// realized output never changes the selected graph: the result is the
-    /// closure Nix evaluates with the same output.
+    /// Evaluation only realizes the outputs that a read forces. The result
+    /// is the closure Nix evaluates with the same outputs: a derivation that
+    /// uses text from `builtins.readFile` gets the output's references that
+    /// the file mentions as input sources, and nothing else is added. To
+    /// plan such a derivation, the binary cache must have those sources.
+    /// If evaluation first copies a path value from the output, as
+    /// `"${./sub}/file"` does, the copy has no references, so text read from
+    /// it adds none.
     pub fn resolve_with_derivation_imports(
         &self,
         inputs: &FetchedSources,
