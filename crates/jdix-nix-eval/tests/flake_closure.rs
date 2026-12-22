@@ -1216,6 +1216,85 @@ fn follows_and_source_only_inputs() {
     assert_eq!(names(&result), ["combined", "hello"]);
 }
 
+// Nix 2.36.0 produced both derivations from each of these declarations:
+// the flag in the lock decides whether flake.nix is evaluated.
+#[test]
+fn the_locked_flake_flag_matches_nix_2_36() {
+    const FLAKE: &str = r#"{
+      inputs.d = { url = "github:example/src"; };
+      outputs = { self, d }: {
+        packages.x86_64-linux.default = derivation {
+          name = "flag";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          attrs = builtins.attrNames d;
+          value = d.v or "none";
+          src = d.outPath;
+        };
+      };
+    }"#;
+    let build = |repo: &str, declared: &str, lock: &str, inputs: &[(&str, &Archive)]| {
+        let flake = FLAKE.replace("src\"; }", &format!("{repo}\"; {declared} }}"));
+        closure(&flake, lock, inputs, "default").map(|c| c.drv_path)
+    };
+    let src = archive(&[
+        ("flake.nix", "{ outputs = { self }: { v = \"flake\"; }; }\n"),
+        ("file", "hello\n"),
+    ]);
+    for (locked, drv) in [
+        (true, "cgr3q694a6xdhnys9jm43qmszc5y2gvw"),
+        (false, "lym0cfc3pfrw6c4pq5vw224yls41f2wg"),
+    ] {
+        let mut node = github("src", &src.hash);
+        if !locked {
+            node["flake"] = json!(false);
+        }
+        let lock = lock(json!({ "d": node }), json!({ "d": "d" }));
+        for declared in ["", "flake = false;"] {
+            assert_eq!(
+                build("src", declared, &lock, &[("d", &src)]).unwrap(),
+                format!("/nix/store/{drv}-flag.drv")
+            );
+        }
+        // The flag never excuses a declaration of another source.
+        assert!(build("other", "flake = false;", &lock, &[("d", &src)]).is_err());
+    }
+
+    // An input evaluated as a flake needs its own inputs in the lock.
+    let dep = archive(&[(
+        "flake.nix",
+        "{\n  inputs.o.url = \"github:example/other\";\n  outputs = { self, o }: { v = \"flake ${o.v}\"; };\n}\n",
+    )]);
+    let other = archive(&[("flake.nix", "{ outputs = { self }: { v = \"other\"; }; }\n")]);
+    let mut nodes = json!({ "d": github("dep", &dep.hash), "o": github("other", &other.hash) });
+    nodes["o"]["locked"]["rev"] = json!("1".repeat(40));
+    nodes["d"]["inputs"] = json!({ "o": "o" });
+    let complete = lock(nodes, json!({ "d": "d" }));
+    assert_eq!(
+        build(
+            "dep",
+            "flake = false;",
+            &complete,
+            &[("d", &dep), ("o", &other)]
+        )
+        .unwrap(),
+        "/nix/store/n0vqlzzya150amx2349n09qw37yb0q43-flag.drv"
+    );
+    let missing = lock(
+        json!({ "d": github("dep", &dep.hash) }),
+        json!({ "d": "d" }),
+    );
+    assert!(build("dep", "flake = false;", &missing, &[("d", &dep)]).is_err());
+
+    // Nor can a tree without flake.nix be one.
+    let plain = archive(&[("x", "x\n")]);
+    let lock = lock(
+        json!({ "d": github("src", &plain.hash) }),
+        json!({ "d": "d" }),
+    );
+    assert!(build("src", "flake = false;", &lock, &[("d", &plain)]).is_err());
+}
+
 #[test]
 fn empty_follows_uses_the_root_and_rejects_demanded_recursion() {
     let child = archive(&[(

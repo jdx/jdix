@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 ///
 /// Accepts static `inputs.NAME.url` strings of the form `github:OWNER/REPO`,
 /// `gitlab:OWNER/REPO` or `sourcehut:~OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
-/// and an optional boolean `flake`. These pins must match their original
+/// and an optional boolean `flake`. As in Nix, a lock keeps its own flag if
+/// `flake` later changes, and the resulting graph has the locked one.
+/// These pins must match their original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
 /// owners and registry lookups are unsupported. A GitHub root can instead
 /// spell a full revision as `?rev=FULL_REV` or a named ref as `?ref=REF`
@@ -528,13 +530,7 @@ fn archive_locator(locator: &str) -> bool {
     let Some((host, path)) = address.split_once('/') else {
         return false;
     };
-    super::fetch::hostname(host)
-        && subdirectory(path)
-        && [
-            ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
-        ]
-        .iter()
-        .any(|extension| path.ends_with(extension))
+    super::fetch::hostname(host) && subdirectory(path) && direct::names_archive(path)
 }
 
 fn cache_hint(expr: &Expr) -> bool {

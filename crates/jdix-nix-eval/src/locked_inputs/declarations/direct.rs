@@ -11,14 +11,14 @@ pub(super) fn direct_matches(
     if declaration.contains_key("follows") {
         return Ok(false);
     }
+    // Nix keeps a node locked under the other flag, and the lock's flag then
+    // decides how the input is evaluated. The declared flag only matters
+    // where it selects the source type of a plain URL, below.
     let declared_flake = match declaration.get("flake").map(value).transpose()? {
         None => true,
         Some(Expr::Var(v, _)) if v == "true" || v == "false" => v == "true",
         _ => return Err(unsupported("non-boolean input flake flag")),
     };
-    if declared_flake != node.flake {
-        return Ok(false);
-    }
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
     if declaration.contains_key("url") {
         // GitLab refs are compared as separate fields only. A canonical
@@ -36,7 +36,11 @@ pub(super) fn direct_matches(
         }
         let declared = literal(declaration, "url")?;
         if original.get("type").and_then(|v| v.as_str()) == Some("file") {
-            return Ok(declared == url || declared.strip_prefix("file+") == Some(url));
+            return Ok(declared.strip_prefix("file+") == Some(url)
+                || (declared == url && !declared_flake && !names_archive(url)));
+        }
+        if original.get("type").and_then(|v| v.as_str()) == Some("tarball") {
+            return Ok(declared == url && (declared_flake || names_archive(url)));
         }
         if original.get("type").and_then(|v| v.as_str()) == Some("git") {
             return Ok(super::super::git::url_matches(declared, url));
@@ -126,4 +130,59 @@ fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
             .strip_prefix(base)
             .and_then(|tail| tail.strip_prefix('/'))
             == Some(pin)
+}
+
+// Nix reads a plain URL as a tarball if its path names an archive. The
+// declared flag decides for any other path: a tarball for a flake, else a file.
+// A query or fragment is not part of the path. These are all the extensions Nix
+// 2.36 knows, in lower case only. It also decodes escapes such as `.tar%2Egz`,
+// but no supported original has an escaped extension.
+pub(super) fn names_archive(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    [
+        ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
+    ]
+    .iter()
+    .any(|extension| path.ends_with(extension))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_archive;
+
+    #[test]
+    fn only_the_url_path_names_an_archive() {
+        for name in [
+            "x.zip",
+            "x.tar",
+            "x.tgz",
+            "x.tar.gz",
+            "x.tar.xz",
+            "x.tar.bz2",
+            "x.tar.zst",
+        ] {
+            for suffix in ["", "?dir=sub", "?a=b.json", "#part"] {
+                let url = format!("https://example.org/{name}{suffix}");
+                assert!(names_archive(&url), "{url}");
+            }
+        }
+        for name in [
+            "",
+            "x",
+            "x.json",
+            "x.gz",
+            "x.txz",
+            "x.tbz2",
+            "x.tar.lz4",
+            "x.TAR.GZ",
+            "tar.gz",
+            "x.tar.gz/",
+            "x.tar.gz/file",
+        ] {
+            for suffix in ["", "?dir=a.zip", "?a=b.tar.gz", "#part.tar.gz"] {
+                let url = format!("https://example.org/{name}{suffix}");
+                assert!(!names_archive(&url), "{url}");
+            }
+        }
+    }
 }
