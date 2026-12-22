@@ -56,35 +56,39 @@ pub(super) fn direct_matches(
 // The caller checked that this flake is the one recorded as the parent.
 fn relative_matches(declaration: &Fields, node: &wire::Node) -> Result<bool, Error> {
     let path = node.relative().ok_or(Error::InvalidLock)?;
-    let kind = if declaration.contains_key("url") {
-        "url"
-    } else {
-        "path"
-    };
-    for key in declaration.keys() {
-        if !(key == kind
-            || key == "type" && kind == "path"
-            || matches!(key.as_str(), "flake" | "inputs"))
-        {
-            return Err(unsupported("unsupported direct input option"));
+    Ok(declared_path(declaration)?.is_some_and(|declared| declared == path))
+}
+
+// The path of an input inside its declaring flake's source tree, spelled as
+// Nix locks it. Any other kind of input has none.
+pub(super) fn declared_path(declaration: &Fields) -> Result<Option<String>, Error> {
+    let url = declaration.get("url").map(value).transpose()?;
+    let kind = declaration.get("type").map(value).transpose()?;
+    let (path, fields) = match (url, kind) {
+        (Some(Expr::Path(literal)), None) => (literal.relative_to_importer(), 1),
+        (Some(Expr::String(url)), None) => {
+            // Without a scheme, any other first component is a registry name.
+            let bare = matches!(url.split('/').next(), Some("." | ".."));
+            let Some(declared) = url.strip_prefix("path:").or(bare.then_some(url)) else {
+                return Ok(None);
+            };
+            // Nix locks a run of slashes in a URL as one, but keeps it in `path`.
+            let mut path = declared.to_owned();
+            while path.contains("//") {
+                path = path.replace("//", "/");
+            }
+            (path, 1)
         }
-    }
-    if kind == "path" {
-        return Ok(literal(declaration, "type")? == "path" && literal(declaration, "path")? == path);
-    }
-    if let Some(Expr::Path(literal)) = declaration.get("url").map(value).transpose()? {
-        return Ok(literal.relative_to_importer() == path);
-    }
-    let url = literal(declaration, "url")?;
-    // Without a scheme, any other first component is a registry name.
-    let bare = matches!(path.split('/').next(), Some("." | ".."));
-    let Some(declared) = url.strip_prefix("path:").or(bare.then_some(url)) else {
-        return Ok(false);
+        (None, Some(Expr::String(kind))) if &**kind == "path" => {
+            (literal(declaration, "path")?.to_owned(), 2)
+        }
+        _ => return Ok(None),
     };
-    // Nix locks a run of slashes in a URL as one, but keeps it in `path`.
-    let mut bytes = declared.as_bytes().to_vec();
-    bytes.dedup_by(|next, last| (*next, *last) == (b'/', b'/'));
-    Ok(bytes == path.as_bytes())
+    let common = ["flake", "inputs"].map(|key| usize::from(declaration.contains_key(key)));
+    if declaration.len() != fields + common[0] + common[1] {
+        return Err(unsupported("unsupported direct input option"));
+    }
+    Ok(Some(path))
 }
 
 // direct_urls already validated the original against the resolved source.

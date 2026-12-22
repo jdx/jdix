@@ -58,14 +58,17 @@ impl Node {
             return None;
         }
         let path = attrs.get("path")?.as_str()?;
-        (!path.is_empty()
-            && path.len() <= crate::bundle::MAX_PATH
-            && !path.starts_with('/')
-            && path
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+-._/".contains(&b)))
-        .then_some(path)
+        relative_path(path).then_some(path)
     }
+}
+
+pub(super) fn relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= crate::bundle::MAX_PATH
+        && !path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-._/".contains(&b))
 }
 
 fn is_flake() -> bool {

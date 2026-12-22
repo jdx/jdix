@@ -486,6 +486,8 @@ As in Nix, the lock node has no hash. Its original and locked records must both 
 
 The evaluator resolves the path only inside the already verified NAR of the declaring flake, whether that is the root or a pinned input. It never opens a host path. Absolute paths and paths leaving the tree fail, as does a flake directory reached through a symlink. The input has no separate pin, download or cache entry. It shares the NAR hash, store path and source metadata of the containing tree, and its `outPath` keeps the literal spelling below that store path. APIs taking independent file maps reject these inputs. So does an `--override-input` that names one.
 
+An input whose URL a parent flake overrides can use the same forms. Its path is only checked for syntax: it is never read and need not exist.
+
 ### Bind a nested flake or a Git root with submodules
 
 `LocalFlake::snapshot_at(root, "benches/pg18_io", include)` captures the complete selected source tree. A direct root input named `nucleus` can declare `inputs.nucleus.url = "path:../.."`, a [relative input](#relative-path-inputs) that leads back to the top of the snapshot. Other spellings of that directory, such as `path:../../.` or `path:../../benches/..`, work the same way. The evaluator reads that tree's `flake.nix` and shares its Git metadata. No parent directory on the host is opened.

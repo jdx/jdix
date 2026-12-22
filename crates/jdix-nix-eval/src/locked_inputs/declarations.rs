@@ -426,6 +426,10 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         Some(inputs) if replaced_overrides(inputs)? => true,
         Some(_) => return Ok(false),
     };
+    // The path names nothing in this lock either, and is never read.
+    if let Some(path) = direct::declared_path(declaration)? {
+        return Ok(wire::relative_path(&path));
+    }
     if declaration.len() != 1 + usize::from(original_flag) + usize::from(overrides) {
         return Ok(false);
     }
