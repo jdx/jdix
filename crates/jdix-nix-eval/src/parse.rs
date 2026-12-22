@@ -881,6 +881,13 @@ impl<'a> Parser<'a> {
             text if number::starts(text.as_bytes()) => number::literal(self.take())?,
             _ => return Err(self.syntax("expression")),
         };
+        // Without an attribute path, a following `or` is no fallback but an
+        // argument, the variable of that name. It binds tighter than other
+        // arguments: `f g or x` is `f (g or) x`.
+        if self.eat("or") {
+            let or = Expr::Var("or".to_owned(), Cell::default());
+            return Ok(Expr::Call(Box::new(value), vec![or]));
+        }
         if !self.eat(".") {
             return Ok(value);
         }
