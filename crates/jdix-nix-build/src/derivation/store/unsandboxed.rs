@@ -98,6 +98,9 @@ impl StorePlan {
         self,
         open: &dyn Fn() -> io::Result<SystemStore>,
     ) -> Result<Built, BuildError> {
+        if self.linux32 {
+            crate::sandbox::check_linux32()?;
+        }
         let system = open()?;
         if !self.kept.is_empty() {
             return Err(Unsupported(
@@ -331,7 +334,7 @@ impl StorePlan {
             .to_str()
             .ok_or_else(|| Invalid("non-UTF-8 build directory".into()))?;
         let mut command = if self.linux32 {
-            crate::sandbox::linux32(&self.builder)?
+            crate::sandbox::linux32(&self.builder)
         } else {
             Command::new(&self.builder)
         };

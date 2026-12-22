@@ -150,6 +150,25 @@ fn shell_roots_may_restrict_the_outputs_they_never_build() {
     }
 }
 
+/// A shell runs with the host's own personality, so even x86_64-linux, which
+/// builds for i686-linux, refuses that shell before it plans any input.
+#[test]
+fn shell_roots_must_be_for_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    let root = closure.drv_path.clone();
+    for system in ["i686-linux", "armv7l-linux"] {
+        let json = &mut closure.derivations.get_mut(&root).unwrap().json;
+        json["system"] = json!(system);
+        json["env"]["system"] = json!(system);
+        let expected = format!("development shell for system {system} on ");
+        assert!(
+            matches!(DevShellPlan::new(&closure, &objects), Err(BuildError::Unsupported(m)) if m.starts_with(&expected)),
+            "{system}"
+        );
+    }
+}
+
 #[path = "develop/environment.rs"]
 mod environment;
 

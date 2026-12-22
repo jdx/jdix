@@ -114,6 +114,24 @@ impl Fixture {
     }
 }
 
+/// Only the program that starts the builder differs for i686-linux.
+#[test]
+fn an_i686_plan_sets_the_personality_before_its_builder() {
+    let fixture = Fixture::new();
+    let mut plan = fixture.plan("two words");
+    let native = plan.host_command(&fixture.builds, &[]).unwrap();
+    plan.linux32 = true;
+    let wrapped = plan.host_command(&fixture.builds, &[]).unwrap();
+    assert_eq!(native.get_program(), "/bin/sh");
+    assert_eq!(wrapped.get_program(), crate::sandbox::SETARCH);
+    let mut args = wrapped.get_args();
+    assert_eq!(args.next().unwrap(), "i686");
+    assert_eq!(args.next().unwrap(), "/bin/sh");
+    assert!(args.eq(native.get_args()));
+    assert!(wrapped.get_envs().eq(native.get_envs()));
+}
+
+/// Without util-linux the build stops before it takes anything.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn an_i686_builder_sees_an_i686_machine() {
@@ -121,7 +139,14 @@ fn an_i686_builder_sees_an_i686_machine() {
         let fixture = Fixture::new();
         let mut plan = fixture.plan(r#"uname -m > "$out""#);
         plan.linux32 = linux32;
-        let built = plan.execute_unsandboxed_in(&|| fixture.open()).unwrap();
+        let built = plan.execute_unsandboxed_in(&|| fixture.open());
+        if linux32 && !Path::new(crate::sandbox::SETARCH).exists() {
+            let error = built.err().unwrap().to_string();
+            assert!(error.contains(crate::sandbox::SETARCH), "{error}");
+            assert!(!fixture.builds.join("fixture").exists());
+            continue;
+        }
+        let built = built.unwrap();
         let text = fs::read_to_string(&built.outputs["out"].object.path).unwrap();
         assert_eq!(text, machine);
     }

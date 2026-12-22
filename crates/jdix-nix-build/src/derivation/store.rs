@@ -769,6 +769,10 @@ impl StorePlan {
 
     pub(crate) fn execute_built(self) -> Result<Built, BuildError> {
         check_sandbox()?;
+        #[cfg(target_os = "linux")]
+        if self.linux32 {
+            crate::sandbox::check_linux32()?;
+        }
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(BuildError::Occupied(self.directory));

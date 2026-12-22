@@ -178,12 +178,19 @@ impl Derivation {
         if !valid_builder {
             return Err(Unsupported(format!("builder {}", self.builder)));
         }
-        // A relocated build runs with the host's own personality, so it only
-        // builds for the host's system.
+        // A relocated build and a shell run with the host's own personality,
+        // so they are only for the host's system.
         let host = host_system();
         let buildable = match purpose {
             Purpose::Build => self.system == host,
-            Purpose::StoreBuild | Purpose::DevRoot => builds_on(&host, &self.system),
+            Purpose::StoreBuild => builds_on(&host, &self.system),
+            Purpose::DevRoot if self.system != host => {
+                return Err(Unsupported(format!(
+                    "development shell for system {} on {host}",
+                    self.system
+                )));
+            }
+            Purpose::DevRoot => true,
         };
         if !buildable || !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Unsupported(format!("system {}", self.system)));
