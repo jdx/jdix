@@ -28,6 +28,10 @@ trap 'rm -rf -- "$home"' EXIT
 git=(env -i "PATH=$PATH" "HOME=$home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
      GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c protocol.version=2
      -c advice.detachedHead=false -c credential.helper= -c init.defaultBranch=main)
+# Lists a submodule's files if it is checked out, and else its commit.
+list_tracked() {
+    "${git[@]}" -C "$1" ls-files -s -z --recurse-submodules
+}
 while IFS=$'\t' read -r id slug commit _ || [[ -n ${id:-} ]]; do
     if (($#)) && [[ " $* " != *" $id "* ]]; then
         continue
@@ -44,12 +48,21 @@ while IFS=$'\t' read -r id slug commit _ || [[ -n ${id:-} ]]; do
         "${git[@]}" -C "$dir" fetch -q --depth=1 "https://github.com/$slug" "$commit"
         "${git[@]}" -C "$dir" checkout -q FETCH_HEAD
         test "$("${git[@]}" -C "$dir" rev-parse HEAD)" = "$commit"
-        "${git[@]}" -C "$dir" ls-files -s -z > "$dir.tracked"
-        echo "$commit $("${git[@]}" -C "$dir" log -1 --format=%ct)" > "$dir.meta"
+        modified=$("${git[@]}" -C "$dir" log -1 --format=%ct)
+        list_tracked "$dir" > "$dir.tracked"
+        if [[ $("$binary" requests-submodules "$dir" "$dir.tracked" "$commit" "$modified") == true ]]; then
+            # The commits that the project pins, over HTTPS only. A relative
+            # submodule URL needs the origin.
+            "${git[@]}" -c protocol.allow=never -c protocol.https.allow=always \
+                -c "remote.origin.url=https://github.com/$slug" \
+                -C "$dir" submodule --quiet update --init --recursive --depth=1
+            list_tracked "$dir" > "$dir.tracked"
+        fi
+        echo "$commit $modified" > "$dir.meta"
     elif [[ $(cut -d' ' -f1 "$dir.meta") != "$commit" ]] ||
         [[ $("${git[@]}" -C "$dir" rev-parse HEAD) != "$commit" ]] ||
         ! "${git[@]}" -C "$dir" diff --quiet HEAD -- ||
-        ! cmp -s <("${git[@]}" -C "$dir" ls-files -s -z) "$dir.tracked"; then
+        ! cmp -s <(list_tracked "$dir") "$dir.tracked"; then
         # Never refresh HEAD: a stale or edited checkout needs a fresh fetch.
         echo "$id: $dir is not the unchanged commit $commit; remove $dir.meta to fetch it again" >&2
         exit 1

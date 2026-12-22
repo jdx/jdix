@@ -160,10 +160,11 @@ Files:
   scoreboard; see below.
 
 `prepare.sh` writes `git/<id>` (a shallow clone of exactly the recorded
-commit, checked against it), `git/<id>.tracked` (`git ls-files -s -z`),
+commit, checked against it), `git/<id>.tracked` (`git ls-files -s -z --recurse-submodules`),
 `git/<id>.meta` (commit and committer time) and `nars/` (every locked
 input, verified against its `narHash`). It installs no Git hooks, sends no
-credentials and makes HTTPS requests only. `run.py --only 05 20` limits a run
+credentials and makes HTTPS requests only. It checks out submodules only for
+a flake that sets `inputs.self.submodules = true`. `run.py --only 05 20` limits a run
 to some projects. `report.py RESULTS BASELINE` marks the rows whose verdict
 changed.
 

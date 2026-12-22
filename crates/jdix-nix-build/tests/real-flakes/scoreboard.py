@@ -1849,7 +1849,7 @@ def check_project(ctx, pid):
     commit = ctx.cohort[pid][2]
     outputs = []
     for args in (["rev-parse", "HEAD"], ["status", "--porcelain", "--ignored", "--untracked-files=all"],
-                 ["ls-files", "-s", "-z"]):
+                 ["ls-files", "-s", "-z", "--recurse-submodules"]):
         done = subprocess.run([*git, *args], capture_output=True, env=git_env())
         if done.returncode != 0:
             # An inspection that failed shows nothing, which is not "unchanged".

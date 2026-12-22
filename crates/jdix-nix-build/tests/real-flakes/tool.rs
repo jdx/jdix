@@ -229,7 +229,8 @@ pub(crate) fn offline(request: &Request<'_>) -> io::Result<Response> {
 
 /// Snapshot a clean shallow Git checkout as Nix's `git+file` fetcher sees it:
 /// tracked files only, gitlinks as empty directories, no `.git`. `tracked`
-/// is `git ls-files -s -z` output. A shallow clone has no `revCount`.
+/// is `git ls-files -s -z --recurse-submodules` output. A shallow clone has no
+/// `revCount`.
 fn snapshot(
     project: &Path,
     tracked: &Path,
@@ -240,13 +241,24 @@ fn snapshot(
     let root =
         LocalFlake::snapshot_at_with_gitlinks(project, "", |p| include.contains(p), &gitlinks)?;
     let last_modified = last_modified.parse().expect("lastModified");
-    Ok(root
-        .with_git_revision(rev, last_modified, None)?
-        .with_closure_profile(ClosureProfile::Nixpkgs))
+    let root = root.with_closure_profile(ClosureProfile::Nixpkgs);
+    if gitlinks.is_empty() && root.requests_submodules().unwrap_or(false) {
+        // Git checked out the pinned commits and run.py compares this hash
+        // with the one that Nix finds for the same project.
+        let hash = root.nar_hash().to_owned();
+        return root.with_git_submodules(rev, last_modified, None, &hash);
+    }
+    root.with_git_revision(rev, last_modified, None)
+}
+
+/// Whether prepare.sh has to check out the project's submodules. An option
+/// that jdix does not support is reported by the steps that evaluate.
+fn requests_submodules(args: &[String]) -> Value {
+    json!(git_snapshot(args).is_ok_and(|root| root.requests_submodules().unwrap_or(false)))
 }
 
 /// The tracked paths with their parents, and the gitlinks, from
-/// `git ls-files -s -z` output.
+/// `git ls-files -s -z --recurse-submodules` output.
 fn selection(tracked: &Path) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     let listing = fs::read(tracked)?;
     let mut include = BTreeSet::new();
@@ -677,6 +689,7 @@ fn main() {
         "eval" => eval(rest),
         "activate" => activate(rest),
         "root-nar" => root_nar(rest),
+        "requests-submodules" => requests_submodules(rest),
         "realize" => realize::realize(rest),
         "develop" => develop::develop(rest),
         "develop-local" => develop_local::develop(rest),
