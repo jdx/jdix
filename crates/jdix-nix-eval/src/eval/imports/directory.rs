@@ -313,19 +313,6 @@ impl<'a> Eval<'a> {
                         }
                         return self.unissued_path(op, &text);
                     }
-                    // opam-nix looks for `"${dirOf opamFile}/url"` beside a
-                    // `toFile` result.
-                    Head::ContextString(text, context)
-                        if matches!(op, Primitive::PathExists) && text.starts_with('/') =>
-                    {
-                        self.charge(32 * context.len())?;
-                        if !context.names_only_paths() {
-                            return Err(Error::Unsupported(
-                                "pathExists on a string that depends on a derivation",
-                            ));
-                        }
-                        return self.absent_outside_store(&text);
-                    }
                     _ => return Err(Error::Unsupported("expected an archive path")),
                 },
             },
