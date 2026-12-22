@@ -64,6 +64,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "https://flakehub.com/f/ipetkov/crane/*",
         "https://flakehub.com/f/ipetkov/crane/%2A?dir=x",
         "https://example.org/releases/active",
+        "https://Example.org/lib.tar.gz",
+        "https://[::1]/lib.tar.gz",
         "https://example.org/data.json?version=1&raw=true",
         "file+https://example.org/data.tar.gz",
         "tarball+https://example.org/releases/active",

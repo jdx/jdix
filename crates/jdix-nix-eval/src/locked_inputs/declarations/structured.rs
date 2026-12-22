@@ -1,5 +1,7 @@
 //! The attribute form of an input that a parent flake replaces.
 
+use std::net::Ipv6Addr;
+
 use super::super::source::{component, revision, sha256_sri, subdirectory};
 use super::super::{Error, fetch, git};
 use super::registry::flake_id;
@@ -51,7 +53,7 @@ fn attribute(kind: &str, key: &str, text: &str) -> bool {
         ("git", "url") => {
             let path = text.strip_prefix("https://").and_then(|rest| {
                 let (host, path) = rest.split_once('/')?;
-                fetch::hostname(host).then_some(path)
+                url_host(host).then_some(path)
             });
             let path = path.or_else(|| text.strip_prefix("file:///"));
             text.len() <= 4096 && path.is_some_and(|path| !path.contains('?') && uri_text(path))
@@ -76,7 +78,19 @@ pub(super) fn downloadable(url: &str) -> bool {
     let host = address
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next());
-    fetch::https_url(url) && host.is_some_and(fetch::hostname) && uri_text(query)
+    fetch::https_url(url) && host.is_some_and(url_host) && uri_text(query)
+}
+
+// The host of a URL that is never fetched: an IPv6 address in brackets or a URI
+// name in either case, without credentials or a port. A source that is fetched
+// needs the stricter `fetch::hostname`.
+fn url_host(host: &str) -> bool {
+    match host.strip_prefix('[') {
+        Some(rest) => rest
+            .strip_suffix(']')
+            .is_some_and(|address| address.parse::<Ipv6Addr>().is_ok()),
+        None => !host.is_empty() && !host.contains([':', '@', '/', '?']) && uri_text(host),
+    }
 }
 
 // The characters of a URI path or query, with complete percent-encoding.
@@ -99,7 +113,7 @@ mod tests {
     // Nix 2.36.0 accepts the first list. In the second it refuses the fragment
     // and the invalid queries. The other refusals are stricter than Nix.
     #[test]
-    fn downloads_need_a_plain_host_and_a_valid_query() {
+    fn downloads_need_a_host_alone_and_a_valid_query() {
         for url in [
             "https://example.org",
             "https://example.org/releases/active",
@@ -107,6 +121,13 @@ mod tests {
             "https://example.org/a.json?x=1&y=%20b",
             "https://example.org/a.tar.gz?dir=lib",
             "https://flakehub.com/f/sample/crane/%2A",
+            "https://Example.ORG/a.tar.gz",
+            "https://foo_bar.example/a",
+            "https://ex%61mple.org/a",
+            "https://192.0.2.1/a",
+            "https://[::1]/a.tar.gz",
+            "https://[2001:DB8::1]",
+            "https://[::ffff:192.0.2.1]/a?x=1",
             "file:///dev/null",
             "file:/dev/null",
         ] {
@@ -126,6 +147,16 @@ mod tests {
             "https://user:secret@example.org/a",
             "https://example.org:8443/a",
             "https://exa mple.org/a",
+            "https://ex%zzmple.org/a",
+            "https://exa|mple.org/a",
+            "https://[::1]:8443/a",
+            "https://user@[::1]/a",
+            "https://[::1/a",
+            "https://::1/a",
+            "https://[]/a",
+            "https://[::1]x/a",
+            "https://[::g]/a",
+            "https://[example.org]/a",
             "https://example.org/a#fragment",
             "https://example.org/a b",
             "https://example.org/a?x=%zz",
@@ -139,7 +170,12 @@ mod tests {
 
     #[test]
     fn git_urls_are_parsed_in_full() {
-        for url in ["https://example.org/a.git", "file:///work/a%20b"] {
+        for url in [
+            "https://example.org/a.git",
+            "https://Example.org/a.git",
+            "https://[::1]/a.git",
+            "file:///work/a%20b",
+        ] {
             assert!(attribute("git", "url", url), "{url}");
         }
         for url in [
@@ -148,6 +184,8 @@ mod tests {
             "https://example.org/a.git?ref=main",
             "https://user@example.org/a.git",
             "https://example.org:x/a",
+            "https://[::1/a",
+            "https://[::1]:x/a",
             "git+https://example.org/a.git",
             "file://host/a",
             "/work/a",
