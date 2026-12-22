@@ -92,6 +92,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         ("x'y", true),
         ("x`y", true),
         ("x<y", true),
+        // An escaped backslash, so the ref has just one.
+        (r"x\\y", true),
         ("x.locks", true),
         ("x-", true),
         (long.as_str(), true),
@@ -147,6 +149,11 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             ("nixpkgs?ref=main", false),
             ("nixpkgs/x%5fy", false),
             ("nixpkgs/x y", false),
+            ("nixpkgs/x%5Cy", false),
+            ("nixpkgs/x^y", false),
+            ("nixpkgs/x[y", false),
+            ("nixpkgs/x{y}", false),
+            ("nixpkgs/x|y", false),
         ]
         .map(|(name, ok)| (name.replace("REV", rev).replace("UPPER", &upper), ok)),
     );

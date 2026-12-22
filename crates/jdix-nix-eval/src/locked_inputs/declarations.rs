@@ -874,8 +874,9 @@ fn registry_name(name: &str) -> bool {
         && parts.next().is_none()
 }
 
-// A branch, a tag or a commit without a slash, as Nix 2.36 takes them. Nix
-// also takes `^`, `[`, spaces and percent-encoding, which no real name needs.
+// A branch, a tag or a commit without a slash. Nix 2.36 takes all of these in a
+// registry URL, even a backslash, which it refuses as `%5C`. It also takes
+// `^ [ ] { } | >`, spaces and percent-encoding, which no real name needs.
 fn registry_ref(name: &str) -> bool {
     !name.starts_with(['-', '.'])
         && !name.ends_with('.')
