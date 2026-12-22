@@ -45,20 +45,16 @@ struct LargeImports {
     modules: [LargeImport; parse::large::MAX_MODULES],
 }
 
+/// A file whose text the ordinary byte budget doesn't pay for.
 #[derive(Default)]
 struct LargeImport {
-    slot: OnceCell<usize>,
+    slot: Cell<Option<usize>>,
     charged_as_text: Cell<bool>,
 }
 
 impl LargeImports {
     fn find(&self, slot: usize) -> Option<&LargeImport> {
-        self.modules.iter().find(|m| m.slot.get() == Some(&slot))
-    }
-
-    fn unused(&self) -> Result<&LargeImport> {
-        let mut modules = self.modules.iter();
-        modules.find(|m| m.slot.get().is_none()).ok_or(Error::Limit)
+        self.modules.iter().find(|m| m.slot.get() == Some(slot))
     }
 }
 
@@ -524,28 +520,80 @@ impl<'a> Archives<'a> {
         if let Some(large) = &self.large
             && file.bytes.len() > large.module_bytes
         {
-            let module = large.find(i);
             if import {
-                if module.is_none() {
+                if file.large.get().is_none() {
                     // A readFile already charged this file as ordinary text.
-                    let module = large.unused()?;
-                    module.slot.set(i).map_err(|_| Error::Limit)?;
-                    module.charged_as_text.set(true);
+                    let module = self.claim(large, i, file.bytes, true)?;
+                    file.large.set(module).map_err(|_| Error::Limit)?;
                 }
-            } else if let Some(module) = module
-                && !module.charged_as_text.get()
-            {
+            } else if let Some(module) = large.find(i) {
                 // Importing first must not raise the ordinary readFile budget.
-                self.bytes.set(
-                    self.bytes
-                        .get()
-                        .checked_sub(file.bytes.len())
-                        .ok_or(Error::Limit)?,
-                );
-                module.charged_as_text.set(true);
+                self.charge_text(module, file.bytes)?;
             }
         }
         Ok(Some((name.as_ref(), file)))
+    }
+
+    fn spend(&self, bytes: usize) -> Result<()> {
+        let left = self.bytes.get().checked_sub(bytes).ok_or(Error::Limit)?;
+        self.bytes.set(left);
+        Ok(())
+    }
+
+    fn charge_text(&self, module: &LargeImport, bytes: &[u8]) -> Result<()> {
+        if !module.charged_as_text.get() {
+            self.spend(bytes.len())?;
+            module.charged_as_text.set(true);
+        }
+        Ok(())
+    }
+
+    /// Find room for file `i`, a large import, and the fields it shares with
+    /// every other import of the same bytes. Those fields are parsed once, so
+    /// a copy needs no allowance of its own when none is left. It pays for its
+    /// text like an ordinary module, which bounds what it keeps for itself.
+    fn claim(
+        &self,
+        large: &LargeImports,
+        i: usize,
+        bytes: &[u8],
+        charged: bool,
+    ) -> Result<Rc<OnceCell<parse::large::Module>>> {
+        let holder = |module: &LargeImport| self.slots.get(module.slot.get()?)?.get();
+        let mut modules = large.modules.iter();
+        let shared = modules
+            .find_map(|m| holder(m).filter(|(_, file)| file.bytes == bytes))
+            .and_then(|(_, file)| file.large.get());
+        let free = large.modules.iter().find(|m| m.slot.get().is_none());
+        // Two files that share their fields hold two allowances only while
+        // nothing else needs one, so import order makes no difference.
+        let duplicate = || {
+            large.modules.iter().enumerate().find_map(|(n, module)| {
+                let (_, file) = holder(module)?;
+                large.modules[..n]
+                    .iter()
+                    .filter_map(holder)
+                    .any(|(_, other)| match (file.large.get(), other.large.get()) {
+                        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                        _ => false,
+                    })
+                    .then_some((module, file.bytes))
+            })
+        };
+        if let Some(module) = free {
+            module.slot.set(Some(i));
+            module.charged_as_text.set(charged);
+        } else if shared.is_some() {
+            if !charged {
+                self.spend(bytes.len())?;
+            }
+        } else {
+            let (module, text) = duplicate().ok_or(Error::Limit)?;
+            self.charge_text(module, text)?;
+            module.slot.set(Some(i));
+            module.charged_as_text.set(charged);
+        }
+        Ok(shared.cloned().unwrap_or_default())
     }
 
     fn admit(
@@ -572,9 +620,7 @@ impl<'a> Archives<'a> {
         let overflow = self
             .large
             .as_ref()
-            .filter(|large| import && contents.len() > large.module_bytes)
-            .map(LargeImports::unused)
-            .transpose()?;
+            .filter(|large| import && contents.len() > large.module_bytes);
         let debit = if overflow.is_some() {
             if contents.len() > parse::large::MAX_BYTES {
                 return Err(Error::Limit);
@@ -594,11 +640,12 @@ impl<'a> Archives<'a> {
         // A catalog still spends a path and a file slot. If the data
         // doesn't qualify, readFile retains its ordinary byte limit.
         if !candidate || !std::str::from_utf8(contents).is_ok_and(index_catalog) {
-            self.bytes
-                .set(self.bytes.get().checked_sub(debit).ok_or(Error::Limit)?);
+            self.spend(debit)?;
         }
-        if let Some(module) = overflow {
-            module.slot.set(i).map_err(|_| Error::Limit)?;
+        let large = OnceCell::new();
+        if let Some(imports) = overflow {
+            let module = self.claim(imports, i, contents, false)?;
+            large.set(module).map_err(|_| Error::Limit)?;
         }
         slot.get_or_init(|| {
             (
@@ -606,6 +653,7 @@ impl<'a> Archives<'a> {
                 Source {
                     bytes: contents,
                     expr: OnceCell::new(),
+                    large,
                 },
             )
         });

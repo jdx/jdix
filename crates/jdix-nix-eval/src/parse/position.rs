@@ -37,6 +37,11 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    #[cfg(feature = "verified-sources")]
+    pub(super) fn file(&self) -> Rc<str> {
+        self.position.file.clone()
+    }
+
     pub(super) fn at(&mut self, offset: usize) -> Position {
         for index in self.offset..offset {
             match self.source[index] {

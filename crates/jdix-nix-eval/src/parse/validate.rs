@@ -25,7 +25,7 @@ fn visit<'a>(
     match expr {
         #[cfg(feature = "verified-sources")]
         Expr::Compact(part) => {
-            for name in &part.free {
+            for name in part.free() {
                 if !scopes.iter().rev().any(|s| s.contains(name.as_str())) {
                     free(name)?;
                 }

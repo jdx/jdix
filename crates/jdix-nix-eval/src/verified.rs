@@ -369,8 +369,11 @@ impl FlakeClosure {
 /// `makeScope scope (self: { ... })`. Each has a separate allowance of 16 MiB and
 /// 2,097,152 tokens. Up to 32,768 fields, 8,192 tokens per field or wrapper,
 /// 131,072 additional identifiers, 131,072 free variable references and
-/// 131,072 tokens across all forced fields are supported. Reading a file
-/// as text still spends the ordinary aggregate byte budget.
+/// 131,072 tokens across all forced fields are supported. Files with the same
+/// bytes, as in two inputs that lock one nixpkgs revision, share all of these
+/// and count as one module. When the allowances run out, each further copy
+/// spends the ordinary aggregate byte budget, and so does reading a file as
+/// text.
 ///
 /// A verified `readFile` can index one catalog larger than 3 MiB and up to
 /// three subsequent catalogs of 64 KiB to 3 MiB each, up to 8 MiB combined

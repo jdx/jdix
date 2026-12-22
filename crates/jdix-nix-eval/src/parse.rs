@@ -12,6 +12,8 @@ pub(crate) use strings::canonical_absolute;
 use self::lexer::{Token, identifier, tokenize};
 use crate::bundle::{Origin, SourcePath};
 use crate::{Error, Result};
+#[cfg(feature = "verified-sources")]
+use std::cell::OnceCell;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -365,7 +367,7 @@ pub(crate) fn parse_module(
         if state.large_set
             && let (Some(origin), Some(file)) = (origin, file)
         {
-            return large::parse(source, origin, file, &state.order);
+            return large::parse(source, origin, file, &state.order, &OnceCell::new());
         }
         return Err(Error::Limit);
     }
@@ -394,9 +396,9 @@ pub(crate) fn parse_module(
 }
 
 struct Parser<'a> {
-    // Opening brace and original source of the one compact set, if present.
+    // The one compact set, if present and not parsed yet.
     #[cfg(feature = "verified-sources")]
-    compact: Option<(usize, &'a str)>,
+    compact: Option<large::Compact<'a>>,
     // Large-set headers and fields each have a token window. Ordinary
     // parsing keeps zero tokens in reserve.
     stop: usize,
@@ -777,11 +779,11 @@ impl<'a> Parser<'a> {
             #[cfg(feature = "verified-sources")]
             "{" if self
                 .compact
-                .is_some_and(|(offset, _)| offset == self.tokens[0].offset) =>
+                .is_some_and(|set| set.opening == self.tokens[0].offset) =>
             {
                 self.take();
-                let (_, source) = self.compact.take().expect("matched compact set");
-                large::set(self, source, depth)?
+                let compact = self.compact.take().expect("matched compact set");
+                large::set(self, compact, depth)?
             }
             "{" | "rec" => {
                 let recursive = self.eat("rec");
