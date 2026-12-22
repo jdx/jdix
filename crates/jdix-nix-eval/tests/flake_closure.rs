@@ -1281,6 +1281,75 @@ fn empty_follows_uses_the_root_and_rejects_demanded_recursion() {
     ));
 }
 
+/// Inputs that follow each other or themselves evaluate until their outputs
+/// demand each other.
+#[test]
+fn inputs_that_follow_each_other_are_lazy() {
+    let flake = |other: &str| {
+        archive(&[(
+            "flake.nix",
+            &format!(
+                r#"{{
+                  inputs.{other}.url = "github:example/{other}";
+                  inputs.own.url = "github:example/elsewhere";
+                  outputs = {{ self, own, {other} }}: {{
+                    name = "not {other}";
+                    others = {other}.name + ", " + own.name;
+                    loop = {other}.loop;
+                  }};
+                }}"#
+            ),
+        )])
+    };
+    let (devenv, cachix) = (flake("cachix"), flake("devenv"));
+    let node = |name: &str, other: &str, archive: &Archive| {
+        let mut node = github(name, &archive.hash);
+        node["inputs"] = json!({ "own": [name], other: [other] });
+        node
+    };
+    let lock = lock(
+        json!({
+            "devenv": node("devenv", "cachix", &devenv),
+            "cachix": node("cachix", "devenv", &cachix),
+        }),
+        json!({ "devenv": "devenv", "cachix": "cachix" }),
+    );
+    let root = r#"{
+      inputs.devenv = {
+        url = "github:example/devenv";
+        inputs = { cachix.follows = "cachix"; own.follows = "devenv"; };
+      };
+      inputs.cachix = {
+        url = "github:example/cachix";
+        inputs = { devenv.follows = "devenv"; own.follows = "cachix"; };
+      };
+      outputs = { self, devenv, cachix }:
+        let
+          named = arg: derivation {
+            name = "follows";
+            system = "x86_64-linux";
+            builder = "/ignore";
+            args = arg;
+          };
+        in {
+          packages.x86_64-linux.default = named [ devenv.others cachix.others ];
+          packages.x86_64-linux.loop = named [ devenv.loop ];
+        };
+    }"#;
+    let inputs = [("devenv", &devenv), ("cachix", &cachix)];
+    let result = closure(root, &lock, &inputs, "default").unwrap();
+    assert_eq!(
+        result.derivations[&result.drv_path].json["args"],
+        json!(["not devenv, not cachix", "not cachix, not devenv"])
+    );
+    let error = closure(root, &lock, &inputs, "loop").unwrap_err();
+    assert!(error.to_string().contains("infinite recursion"), "{error}");
+    // The declarations are still compared with the lock.
+    let stale = root.replace(r#"cachix.follows = "cachix"; "#, "");
+    let error = closure(&stale, &lock, &inputs, "default").unwrap_err();
+    assert!(matches!(error, Error::Inputs(_)), "{error:?}");
+}
+
 #[test]
 fn rejects_mismatched_archives_locks_and_declarations() {
     let pkgs = nixpkgs();
