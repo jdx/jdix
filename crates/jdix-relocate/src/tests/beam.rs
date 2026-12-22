@@ -108,7 +108,7 @@ fn full(path: &str) -> Vec<u8> {
             b"LitT",
             literals(&[versioned(&term(path)), versioned(&[106])]),
         ),
-        (b"Meta", versioned(&[106])),
+        (b"Meta", versioned(&term(path))),
         (b"Attr", versioned(&term(path))),
         (b"CInf", versioned(&term(path))),
         (b"Dbgi", versioned(&term(path))),
@@ -209,7 +209,12 @@ fn refuses_references_outside_erlang_strings() {
         ("number", (b"Attr", atom(&[110, len, 0]))),
         ("large number", (b"Attr", atom(&[111, 0, 0, 0, len, 0]))),
     ] {
-        assert_eq!(refused(&beside(chunk)), ErrorKind::InvalidData, "{name}");
+        // Also right before a string that is accepted.
+        let strings = (b"Attr", versioned(&string(&store.store_path)));
+        let before = module(&[chunk.clone(), strings]);
+        for original in [beside(chunk), before] {
+            assert_eq!(refused(&original), ErrorKind::InvalidData, "{name}");
+        }
     }
 }
 
@@ -227,6 +232,10 @@ fn refuses_chunks_of_another_layout() {
     };
     for (name, chunk) in [
         ("term without a version", (b"Attr", term(path))),
+        (
+            "term of another version",
+            (b"Attr", [&[130], term(path).as_slice()].concat()),
+        ),
         ("data after a term", (b"Attr", with(&[0]))),
         ("two terms", (b"Attr", with(&good()))),
         ("compressed term", (b"Dbgi", tagged(&[80, 0, 0, 0, 1]))),
@@ -259,11 +268,14 @@ fn refuses_chunks_of_another_layout() {
         ("fewer names", (b"Line", words(4, 0))),
         (
             "line item of another kind",
-            (b"Line", lines(1, &[0x10, 0x11], &[path])),
+            (b"Line", lines(1, &[0x10], &[path])),
         ),
         (
             "long line number",
-            (b"Line", lines(1, &[0xf9, 0x11], &[path])),
+            (
+                b"Line",
+                lines(1, &[0xf9, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[path]),
+            ),
         ),
         (
             "line items past the end",
