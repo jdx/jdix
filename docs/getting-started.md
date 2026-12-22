@@ -10,23 +10,21 @@ description: Clone an existing Nix flake and run its dev shell, packages, and ap
 ## 1. Install `jdix`
 
 ::: tabs
-== mise
+== mise (recommended)
 ```sh
 mise use -g jdix
-```
-== Shell
-```sh
-curl -fsSL https://jdix.jdx.dev/install.sh | sh
 ```
 == Cargo
 ```sh
 cargo install jdix
 ```
-== Homebrew
-```sh
-brew install jdx/tap/jdix
-```
+== Release binary
+Download the archive for your platform and `SHA256SUMS` from the
+[latest release](https://github.com/jdx/jdix/releases/latest), check it, and put
+`jdix` on your `PATH`.
 :::
+
+`mise use -g jdix` needs mise 2026.12.15 or later.
 
 Check your environment (sandbox, store, prefix length, caches):
 
