@@ -606,7 +606,7 @@ def enumerate_project(ctx, pid):
                          out / f"{category}.json", out / f"{category}.err")
         if rc:
             result[category] = None
-            result["errors"][category] = tail(out / f"{category}.err", 2000)
+            result["errors"][category] = h.error_tail(out / f"{category}.err", 2000)
         else:
             result[category] = json.loads((out / f"{category}.json").read_text())
     needs_build = [c for c, e in result["errors"].items() if BUILD_NEEDED.search(e)]
@@ -630,7 +630,7 @@ def enumerate_project(ctx, pid):
                 result["errors"].pop(category)
                 result.setdefault("imports_built", {})[category] = len(imports)
             else:
-                result["errors"][category] = tail(out / f"{category}.err", 2000)
+                result["errors"][category] = h.error_tail(out / f"{category}.err", 2000)
     for category, expr in metadata_expressions(ctx.system).items():
         if not result.get(category):
             continue
@@ -853,7 +853,7 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None, de
             summary["deps_exit"] = rc
             summary["deps_limit"] = 600
             summary["error"] = ("listing fixed-output prerequisites offline failed: "
-                                + tail(out / f"{label}.fdry.err", 1500))
+                                + h.error_tail(out / f"{label}.fdry.err", 1500))
             summary["fod_outputs"] = sorted(fod_outputs)
             return summary
         deps, _ = dry_run(tail(out / f"{label}.fdry.err", 10 ** 7))
@@ -871,7 +871,7 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None, de
                 # project code with the network.
                 summary["deps_exit"] = rc
                 summary["error"] = ("building fixed-output prerequisites offline failed: "
-                                    + tail(out / f"{label}.deps.err", 1500))
+                                    + h.error_tail(out / f"{label}.deps.err", 1500))
                 summary["fod_outputs"] = sorted(fod_outputs)
                 return summary
         limit = remaining()
@@ -883,7 +883,7 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None, de
                              out / f"{label}.fetch.out", out / f"{label}.fetch.err", limit)
         summary["fetch_exit"] = rc
         if rc:
-            summary["fetch_error"] = tail(out / f"{label}.fetch.err", 1500)
+            summary["fetch_error"] = h.error_tail(out / f"{label}.fetch.err", 1500)
     if build and set(will_build) - fods:
         limit = remaining()
         if limit <= 0:
@@ -1238,7 +1238,7 @@ def native_selection(ctx, selection, row, work_root):
             value = json.loads((out / f"{mode}.out").read_text().splitlines()[-1])
         except (IndexError, ValueError):
             value = {"status": "error", "stage": "timeout" if rc == 124 else "crash",
-                     "error": f"exit {rc}: {tail(out / f'{mode}.err', 1500)}"}
+                     "error": f"exit {rc}: {h.error_tail(out / f'{mode}.err', 1500)}"}
         if value.get("status") != "ok" and "log_tail" not in value:
             err_tail = log_tail(out / f"{mode}.err")
             if err_tail:
@@ -1551,7 +1551,7 @@ def cold_cache(ctx, pid, prime_dirs, out):
         if rc:
             # A timeout keeps its exit status, so the report lists it.
             summary["exit"] = rc
-            raise RuntimeError(f"{label}: {tail(out / f'cache.{label}.err', 1500)}")
+            raise RuntimeError(f"{label}: {h.error_tail(out / f'cache.{label}.err', 1500)}")
 
     result = None
     try:
@@ -1709,7 +1709,7 @@ def nix_selection(ctx, selection, row, prime_dirs, prime, out, cache=None):
     if instantiate(fetcher, dirs, project, row, out, "setup") and \
             not BUILD_NEEDED.search(tail(out / "setup.err", 4000)):
         # An import that needs a build is left for the timed run.
-        result["cold"] = {"status": "error", "stage": "setup", "error": tail(out / "setup.err", 2000)}
+        result["cold"] = {"status": "error", "stage": "setup", "error": h.error_tail(out / "setup.err", 2000)}
         h.clear(base)
         return result
     targets = realize_targets(fetcher, dirs, project, selection, row, out, "setup.env")
@@ -1739,7 +1739,7 @@ def nix_selection(ctx, selection, row, prime_dirs, prime, out, cache=None):
         value = {"status": "ok" if rc == 0 else "error", "exit": rc, "seconds": seconds, "peak_rss_mib": peak}
         if rc:
             value["stage"] = "timeout" if rc == 124 else phase
-            value["error"] = tail(out / f"{phase}.err", 2000)
+            value["error"] = h.error_tail(out / f"{phase}.err", 2000)
         result[phase] = value
         if rc:
             break

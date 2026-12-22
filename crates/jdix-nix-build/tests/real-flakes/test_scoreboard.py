@@ -158,6 +158,30 @@ class LogTailTest(unittest.TestCase):
             self.assertEqual(tail, "keep1\nkeep2")
 
 
+class ErrorTailTest(unittest.TestCase):
+    def test_quoted_source_is_dropped_and_positions_stay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "names.err"
+            log.write_text(
+                "error:\n"
+                "       … while calling the 'example' builtin\n"
+                "         at /nix/store/x/a.nix:9:3:\n"
+                "            8| let\n"
+                "            9|   secret = 1;\n"
+                "             |   ^\n"
+                "           10|\n"
+                "\n"
+                "       error: undefined variable 'b' | c\n")
+            text = scoreboard.h.error_tail(log, 2000)
+            self.assertEqual(text, "error:\n"
+                             "       … while calling the 'example' builtin\n"
+                             "         at /nix/store/x/a.nix:9:3:\n"
+                             "\n"
+                             "       error: undefined variable 'b' | c\n")
+            self.assertEqual(scoreboard.h.error_tail(log, 4), "| c\n")
+            self.assertEqual(scoreboard.h.error_tail(log.with_name("none"), 4), "")
+
+
 class ScoreboardFixesTest(unittest.TestCase):
     def test_enumerate_project_inits_ifd_cache_and_keeps_seed_error(self):
         with tempfile.TemporaryDirectory() as tmp:

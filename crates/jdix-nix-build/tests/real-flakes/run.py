@@ -79,6 +79,20 @@ CATEGORY = {"package": "packages", "shell": "devShells", "app": "apps"}
 FLAKE = "git+file:///project?shallow=1"
 
 
+# A source line, or the caret below one, that Nix quotes in an evaluation error.
+EXCERPT = re.compile(r"^[ \t]*(?:\d+\|.*|\|[ \t]*\^[ \t]*)(?:\n|$)", re.M)
+
+
+def error_tail(path, limit):
+    """The last `limit` characters of an error log, without the source lines
+    that Nix quotes. Some come from expressions built into Nix, whose source
+    this project does not read. The position above each one stays."""
+    try:
+        return EXCERPT.sub("", Path(path).read_text(errors="replace"))[-limit:]
+    except OSError:
+        return ""
+
+
 def enumerate_expressions(system):
     """One evaluation per category, so a category that fails to evaluate (for
     example a flake-parts partition that fetches a second lock) is unknown,
@@ -918,7 +932,7 @@ def compare_project(data, results, binary, nix, pid, slug, kinds, system):
                          out / f"names.{category}.json", out / f"names.{category}.err")
         if rc:
             names[category] = None
-            enumerate_errors[category] = (out / f"names.{category}.err").read_text()[-2000:]
+            enumerate_errors[category] = error_tail(out / f"names.{category}.err", 2000)
         else:
             names[category] = json.loads((out / f"names.{category}.json").read_text())
     enumerate_error = enumerate_errors or None
@@ -990,7 +1004,7 @@ def official(nix, dirs, project, out, kind, attribute, row):
                                 out / f"{kind}.nix.app.json", out / f"{kind}.nix.err")
         timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
         if rc:
-            nix_row = {"status": "error", "exit": rc, "error": (out / f"{kind}.nix.err").read_text()[-3000:]}
+            nix_row = {"status": "error", "exit": rc, "error": error_tail(out / f"{kind}.nix.err", 3000)}
         else:
             app = json.loads((out / f"{kind}.nix.app.json").read_text())
             nix_row["program"] = app["program"]
@@ -1005,7 +1019,7 @@ def official(nix, dirs, project, out, kind, attribute, row):
                                 out / f"{kind}.nix.json", out / f"{kind}.nix.err")
         timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
         if rc:
-            nix_row.update(status="error", exit=rc, error=(out / f"{kind}.nix.err").read_text()[-3000:])
+            nix_row.update(status="error", exit=rc, error=error_tail(out / f"{kind}.nix.err", 3000))
         else:
             document = json.loads((out / f"{kind}.nix.json").read_text())
             derivations, roots = graph(document)
