@@ -1,7 +1,7 @@
 //! Read the reviewed Go approvals in `go-sums.tsv` and `go-modules.tsv`.
 //!
-//! Both are lists a person wrote and reviewed. Nothing here reads a checkout,
-//! so a project cannot approve its own modules.
+//! Merging a row into either table is the approval. Nothing here reads a
+//! checkout, so a project cannot approve its own modules.
 use std::collections::BTreeSet;
 
 pub(crate) const GO_SUMS: &str = include_str!("go-sums.tsv");
