@@ -2467,6 +2467,155 @@ fi
     );
 }
 
+/// A ZIP archive of stored entries with extra fields, data descriptors and entry
+/// comments. The checksums are made up.
+fn stored_zip(entries: &[(&str, &[u8])], comment: &[u8]) -> Vec<u8> {
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for (name, body) in entries {
+        let offset = out.len() as u32;
+        let len = (body.len() as u32).to_le_bytes();
+        let mut fields = vec![20, 0, 8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        fields.extend(len);
+        fields.extend(len);
+        fields.extend((name.len() as u16).to_le_bytes());
+        out.extend(b"PK\x03\x04");
+        out.extend(&fields);
+        out.extend([4, 0]);
+        out.extend(name.as_bytes());
+        out.extend(b"\xfe\xca\0\0");
+        out.extend(*body);
+        out.extend(b"PK\x07\x08\x05\x06\x07\x08");
+        out.extend(len);
+        out.extend(len);
+        central.extend(b"PK\x01\x02\x2d\x03");
+        central.extend(&fields);
+        // No extra field, a comment, and the external attributes.
+        central.extend([0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xa4, 0x81]);
+        central.extend(offset.to_le_bytes());
+        central.extend(name.as_bytes());
+        central.extend(b"!");
+    }
+    let count = (entries.len() as u16).to_le_bytes();
+    let start = out.len() as u32;
+    let size = central.len() as u32;
+    out.extend(central);
+    out.extend(b"PK\x05\x06\0\0\0\0");
+    out.extend(count);
+    out.extend(count);
+    out.extend(size.to_le_bytes());
+    out.extend(start.to_le_bytes());
+    out.extend((comment.len() as u16).to_le_bytes());
+    out.extend(comment);
+    out
+}
+
+#[test]
+fn fetch_nupkg_removes_only_the_signature() {
+    const URL: &str = "https://nuget.invalid/api/v2/package/Demo/1.0.0";
+    const SCRIPT: &str = "mv $downloadedFile file.zip\n/nix/store/11111111111111111111111111111111-zip-3.0/bin/zip -d file.zip \".signature.p7s\"\nmv file.zip $out\n";
+    let sign: (&str, &[u8]) = (".signature.p7s", b"signature");
+    let one: (&str, &[u8]) = ("Demo.nuspec", b"<package/>");
+    let two: (&str, &[u8]) = ("lib/Demo.dll", b"PK\x03\x04 is not a header here");
+    let unsigned = stored_zip(&[one, two], b"");
+    let fetch = |body: &[u8], script: &str, hash: FixedHash, temp: bool| {
+        let (mut doc, path) = hello(&[URL], hash);
+        let attrs = &mut doc["derivations"][HELLO_DRV]["structuredAttrs"];
+        attrs["postFetch"] = json!(script);
+        attrs["downloadToTemp"] = json!(temp);
+        attrs["outputHashMode"] = json!(match hash {
+            FixedHash::Flat(_) => "flat",
+            _ => "recursive",
+        });
+        let s = scratch();
+        let server = Server::new(&[(URL, body)]);
+        let result = plan(&doc, HELLO_DRV, &s, &StoreInputs::default()).and_then(|graph| {
+            graph.execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+        });
+        match result {
+            Ok(mut outputs) => {
+                let output = outputs.remove("out").unwrap();
+                assert_eq!(output.object.store_path, path);
+                assert_eq!(mode(&output.object.path), 0o444);
+                Ok(fs::read(&output.object.path).unwrap())
+            }
+            Err(error) => {
+                assert_eq!(fs::read_dir(&s.builds).unwrap().count(), 0);
+                Err(error)
+            }
+        }
+    };
+    let hash = FixedHash::Flat(sha256(&unsigned));
+
+    // The position of the signature does not matter.
+    for entries in [[one, two, sign], [sign, one, two], [one, sign, two]] {
+        let signed = stored_zip(&entries, b"");
+        assert_eq!(fetch(&signed, SCRIPT, hash, true).unwrap(), unsigned);
+    }
+
+    // `zip -d` fails when it has nothing to remove. Archives that it could
+    // rewrite in another way, and damaged ones, fail before the hash check.
+    let signed = stored_zip(&[one, two, sign], b"");
+    let mut wrong_count = signed.clone();
+    let at = wrong_count.len() - 14;
+    wrong_count[at] = 2;
+    wrong_count[at + 2] = 2;
+    let mut wrong_offset = signed.clone();
+    let at = wrong_offset.len() - 22 - (47 + sign.0.len()) + 42;
+    wrong_offset[at] ^= 1;
+    let mut wrong_name = signed.clone();
+    wrong_name[30] ^= 1;
+    for (body, reason) in [
+        (unsigned.clone(), "no signature"),
+        (stored_zip(&[sign], b""), "unsupported NuGet package"),
+        (
+            stored_zip(&[sign, one, sign], b""),
+            "unsupported NuGet package",
+        ),
+        (
+            stored_zip(&[one, sign], b"note"),
+            "unsupported NuGet package",
+        ),
+        (
+            signed[..signed.len() - 1].to_vec(),
+            "unsupported NuGet package",
+        ),
+        (
+            [b"x", signed.as_slice()].concat(),
+            "unsupported NuGet package",
+        ),
+        (wrong_count, "unsupported NuGet package"),
+        (wrong_offset, "unsupported NuGet package"),
+        (wrong_name, "unsupported NuGet package"),
+        (b"PK".to_vec(), "unsupported NuGet package"),
+        (stored_zip(&[one, sign], b""), "hash mismatch"),
+    ] {
+        let error = fetch(&body, SCRIPT, hash, true).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Fixed { reason: found, .. } if found.contains(reason)),
+            "{reason}: {error}"
+        );
+    }
+
+    // Any other script, and nixpkgs' script in another setting, is rejected.
+    let recursive = FixedHash::Nar(sha256(&file_nar(&unsigned, false)));
+    for (script, hash, temp) in [
+        (format!("{SCRIPT}rm $out\n"), hash, true),
+        (SCRIPT.replace(".signature.p7s", "lib/*"), hash, true),
+        (SCRIPT.replace("/nix/store/", "/tmp/"), hash, true),
+        (SCRIPT.into(), hash, false),
+        (SCRIPT.into(), recursive, true),
+    ] {
+        let error = fetch(&signed, &script, hash, temp).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("postFetch is unsupported")),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn legacy_sha1_and_md5_substitute_from_cache_but_refuse_local_download() {
     let data = b"payload";

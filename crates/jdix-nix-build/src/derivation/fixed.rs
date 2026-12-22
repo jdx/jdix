@@ -25,6 +25,7 @@ mod composer_deps;
 mod fetchpatch;
 mod go_proxy;
 mod npm_deps;
+mod nupkg;
 mod pnpm_deps;
 mod pypi;
 mod tar;
@@ -47,6 +48,9 @@ use yarn_deps::YarnDeps;
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
 /// Largest flat or single-file download.
 const MAX_FILE: u64 = 1 << 30;
+/// Largest NuGet package, which is rewritten in memory. nuget.org accepts
+/// packages of up to 250 MB.
+const MAX_NUPKG: u64 = 256 << 20;
 /// Largest mirrors list read from a bound object.
 pub(crate) const MAX_MIRRORS: u64 = 1 << 20;
 
@@ -197,6 +201,8 @@ enum Kind {
     File { executable: bool },
     /// fetchzip: unpack a tarball and strip its lone top-level directory.
     Unpack,
+    /// fetchNupkg: remove the signature from a NuGet package.
+    Unsign,
     /// fetchpatch: normalize and filter a unified diff.
     Patch(FetchPatch),
     /// fetchgit: fetch one commit or tag over smart HTTP v2.
@@ -1136,6 +1142,22 @@ impl Fixed {
                 crate::output::canonicalize(&path, 0)?;
                 self.verify(&path)?;
             }
+            Kind::Unsign => {
+                let mut signed = Vec::new();
+                body.take(MAX_NUPKG + 1).read_to_end(&mut signed)?;
+                if signed.len() as u64 > MAX_NUPKG {
+                    return Err(self.failed("NuGet package exceeds 256 MiB"));
+                }
+                let mut file = fs::File::create_new(&path)?;
+                file.write_all(
+                    &nupkg::unsign(&signed).map_err(|err| self.failed(&err.to_string()))?,
+                )?;
+                file.sync_all()?;
+                drop(file);
+                set_mode(&path, 0o444)?;
+                crate::output::canonicalize(&path, 0)?;
+                self.verify(&path)?;
+            }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
             Kind::CargoVendorStaging(_)
@@ -1747,6 +1769,8 @@ fn recipe(
         && let Some(patch) = FetchPatch::parse(post_fetch)
     {
         Kind::Patch(patch)
+    } else if to_temp && !executable && method == Method::Flat && nupkg::is_unsign(post_fetch) {
+        Kind::Unsign
     } else {
         return Err("postFetch is unsupported".into());
     };
