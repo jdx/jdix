@@ -469,42 +469,52 @@ impl OutputChecks {
         })
     }
 
+    /// The checks of a derivation without structured attributes, whose four
+    /// reference lists are whitespace-separated variables. A denylist that is
+    /// empty has no effect, but an allowlist that is present and empty, as
+    /// Nix writes `[ ]`, `null` and `false`, permits nothing.
     pub(super) fn parse_legacy(
         env: &BTreeMap<String, String>,
         outputs: &BTreeMap<&str, &str>,
     ) -> Result<BTreeMap<String, Self>, BuildError> {
-        let paths = |key| -> Result<BTreeSet<_>, BuildError> {
+        let paths = |key: &str| -> Result<Option<BTreeSet<String>>, BuildError> {
             env.get(key)
-                .into_iter()
-                .flat_map(|value| value.split([' ', '\t', '\n', '\r']))
-                .filter(|path| !path.is_empty())
-                .map(|path| {
-                    checked_reference(path, outputs)
-                        .ok_or_else(|| Invalid(format!("invalid {key} path or output {path:?}")))
+                .map(|value| {
+                    value
+                        .split([' ', '\t', '\n', '\r'])
+                        .filter(|path| !path.is_empty())
+                        .map(|path| {
+                            checked_reference(path, outputs).ok_or_else(|| {
+                                Invalid(format!("invalid {key} path or output {path:?}"))
+                            })
+                        })
+                        .collect()
                 })
-                .collect()
+                .transpose()
         };
-        let disallowed_references = paths("disallowedReferences")?;
-        let disallowed_requisites = paths("disallowedRequisites")?;
-        if disallowed_references.is_empty() && disallowed_requisites.is_empty() {
+        let every = Self {
+            allowed_references: paths("allowedReferences")?,
+            allowed_requisites: paths("allowedRequisites")?,
+            disallowed_references: paths("disallowedReferences")?.unwrap_or_default(),
+            disallowed_requisites: paths("disallowedRequisites")?.unwrap_or_default(),
+            max_size: None,
+        };
+        if every == Self::default() {
             return Ok(BTreeMap::new());
         }
-        // Like Nix, apply the same lists to every output. Its legacy checks
-        // ignore self references, so each output's recursive check excludes
-        // that output itself, but not its siblings.
+        // Like Nix, apply the same lists to every output. Its legacy
+        // recursive checks ignore the output itself, but not its siblings.
+        // A direct self-reference is checked like any other.
         Ok(outputs
             .iter()
             .map(|(name, path)| {
-                let mut disallowed_requisites = disallowed_requisites.clone();
-                disallowed_requisites.remove(&format!("{STORE}{path}"));
-                (
-                    (*name).to_owned(),
-                    Self {
-                        disallowed_references: disallowed_references.clone(),
-                        disallowed_requisites,
-                        ..Self::default()
-                    },
-                )
+                let own = format!("{STORE}{path}");
+                let mut checks = every.clone();
+                checks.disallowed_requisites.remove(&own);
+                if let Some(allowed) = &mut checks.allowed_requisites {
+                    allowed.insert(own);
+                }
+                ((*name).to_owned(), checks)
             })
             .collect())
     }

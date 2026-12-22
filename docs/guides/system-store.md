@@ -14,7 +14,7 @@ description: How jdix relocates binaries into a private store under $HOME by def
 
 Nix binaries embed `/nix/store/<32-char-hash>-<name>` paths in ELF `RPATH`/interpreters, Mach-O load commands, scripts, bytecode, and libraries. To run them from `$HOME` without `/nix`, `jdix` rewrites store paths into fixed-width aliases of the exact same byte length under your private prefix:
 
-- **Supported formats:** UTF-8 scripts/text, ELF binaries, Mach-O binaries (single-arch and universal), GNU/BSD `ar` static archives, hash-based CPython `.pyc` bytecode (updating source hashes automatically, also where a Python environment links to the caches of another object), zsh wordcode dumps, and terminfo databases.
+- **Supported formats:** UTF-8 scripts/text, ELF binaries, Mach-O binaries (single-arch and universal), GNU/BSD `ar` static archives, hash-based CPython 3.10 to 3.15 `.pyc` bytecode (updating source hashes automatically, also where a Python environment links to the caches of another object), zsh wordcode dumps, and terminfo databases.
 - **In-place Mach-O ad-hoc signing (macOS):** Rewritten Mach-O images are re-signed in-process in Rust and verified with Apple's strict `codesign --verify --strict --all-architectures` before publication.
 - **Deduplication:** Unchanged files are cloned with reflinks (`FICLONE` / `clonefile`) or hard-linked from the private store, minimizing disk usage across projects.
 - **Safety:** Checksummed archives (ZIP, JAR, tar) whose checksums would be invalidated by byte rewriting are detected and refused rather than silently corrupted.
