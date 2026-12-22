@@ -606,12 +606,19 @@ fn fails_closed_on_projects_that_composer_installs_otherwise() {
     let mut scripts = drv.clone();
     scripts["env"]["composerNoScripts"] = json!("");
     let kind = r#""type": "metapackage""#;
+    let long = format!(r#""version": "1.0+{}""#, "b".repeat(252));
     for (drv, from, to, reason) in [
         (
             &drv,
             r#""type": "project""#,
             r#""config": {"vendor-dir": "lib"}"#,
             "another vendor-dir",
+        ),
+        (
+            &drv,
+            r#""type": "project""#,
+            &long,
+            "has a version with more than 255 bytes",
         ),
         (
             &drv,

@@ -709,7 +709,7 @@ fn bounds_the_directories_of_packages() {
     };
     for (count, depth, reason) in [
         (4_000, 100, "too many files and directories"),
-        (1, 255, "more than 256 deep in the output"),
+        (1, 127, "a version of acme/p0 with more than 255 bytes"),
     ] {
         let dirs = Dirs::new();
         let inputs = dirs.inputs(&packages(count, depth), None);
