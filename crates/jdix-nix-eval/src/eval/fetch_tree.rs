@@ -408,6 +408,7 @@ impl<'a> Eval<'a> {
         {
             return Err(REQUEST);
         }
+        let url = git::repository_url(url);
         self.charge((128 + url.len() + rev.len()).saturating_mul(self.git_trees.len()))?;
         // SourceOptions rejects duplicate URL/revision pairs before evaluation.
         let Some(tree) = self.git_trees.iter().find(|p| p.url == url && p.rev == rev) else {

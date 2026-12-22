@@ -56,6 +56,9 @@ fn full_revisions_fetch_the_tree_of_a_pinned_git_fetch_tree() {
             false,
             Some(HASH),
         ),
+        // Nix gives the URL of a repository page the same source.
+        (format!(r#"url = "{URL}/"; rev = "{REV}";"#), false, None),
+        (format!(r#"url = "{URL}//"; rev = "{REV}";"#), false, None),
     ] {
         let fetcher = Fetcher::new();
         let found = evaluate(Some(&fetcher), &expect(&args, submodules)).unwrap();
@@ -129,6 +132,9 @@ fn requests_nix_would_answer_differently_fail_closed_without_fetching() {
         format!("{base} revCount = 1;"),
         format!(r#"{base} narHash = "wrong";"#),
         base.replace("github.com", "example.com"),
+        base.replace(URL, "https://example.com/example/grammars/"),
+        base.replace(URL, "https://github.com/example/"),
+        base.replace(URL, &format!("{URL}/tree/")),
         base.replace("https://", "http://"),
         base.replace("https://", "https://user@"),
         base.replace(REV, &REV[..7]),
