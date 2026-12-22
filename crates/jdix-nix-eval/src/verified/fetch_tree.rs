@@ -104,6 +104,11 @@ pub struct SourceOptions<'a> {
     pub profile: super::ClosureProfile,
     /// Caller-authenticated Git metadata for the local root.
     pub git: Option<&'a LocalGitRevision>,
+    /// The root is an archive, such as a GitHub tarball, or a plain directory
+    /// and not a Git tree. As in Nix, `inputs.self.submodules` and
+    /// `inputs.self.lfs` then have no effect and `self` has no `submodules`
+    /// attribute. The default requires a Git tree to satisfy both options.
+    pub archive: bool,
     /// Modification timestamp for a non-Git root (such as a fetched tarball).
     /// Ignored when `git` is set.
     pub last_modified: Option<u64>,

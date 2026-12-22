@@ -128,10 +128,13 @@ impl LocalGitRevision {
         self.expanded_hash.is_some()
     }
 
-    fn source_fields(&self) -> Vec<(&'static str, Meta)> {
+    // Nix describes submodules only for a tree that it fetched with Git.
+    fn source_fields(&self, archive: bool) -> Vec<(&'static str, Meta)> {
         let short = &self.revision[..7];
         let mut info = Vec::from(modified_fields(self.last_modified));
-        info.push(("submodules", Meta::Bool(self.has_submodules())));
+        if !archive {
+            info.push(("submodules", Meta::Bool(self.has_submodules())));
+        }
         if self.dirty {
             info.push(("dirtyRev", Meta::Text(format!("{}-dirty", self.revision))));
             info.push(("dirtyShortRev", Meta::Text(format!("{short}-dirty"))));
@@ -377,8 +380,11 @@ impl FlakeClosure {
 /// Each module has a separate allowance of 16 MiB and 2,097,152 tokens. Up to
 /// 32,768 fields, 8,192 tokens per field or wrapper, 131,072 additional
 /// identifiers, 131,072 free variable references and 131,072 tokens across all
-/// forced fields are supported, shared by all flat sets of a module. Reading a
-/// file as text still spends the ordinary aggregate byte budget.
+/// forced fields are supported, shared by all flat sets of a module.
+/// Files with the same bytes, as in two inputs that lock one nixpkgs revision,
+/// share all of these and count as one module. When the allowances run out,
+/// each further copy spends the ordinary aggregate byte budget, and so does
+/// reading a file as text.
 ///
 /// A verified `readFile` can index one catalog larger than 3 MiB and up to
 /// three subsequent catalogs of 64 KiB to 3 MiB each, up to 8 MiB combined
@@ -607,6 +613,9 @@ fn run_locked(
     };
     let invalid = |err| Error::Inputs(Box::new(err));
     let expanded = options.git.and_then(|git| git.expanded_hash.as_deref());
+    if options.archive && expanded.is_some() {
+        return Err(Error::InvalidPackage("an archive has no Git submodules"));
+    }
     if expanded.is_some_and(|hash| hash != root.nar_hash()) {
         return Err(Error::InvalidPackage("expanded Git source hash mismatch"));
     }
@@ -674,7 +683,13 @@ fn run_locked(
             lock,
             &bundle,
             &trees,
-            expanded.is_some(),
+            if options.archive {
+                locked_inputs::RootTree::Archive
+            } else {
+                locked_inputs::RootTree::Git {
+                    submodules: expanded.is_some(),
+                }
+            },
             options.overridden_inputs,
         )
         .map_err(invalid)?;
@@ -689,7 +704,7 @@ fn run_locked(
                 None => {
                     let mut info = vec![("narHash", Meta::Text(root.nar_hash().to_owned()))];
                     if let Some(git) = options.git {
-                        info.extend(git.source_fields());
+                        info.extend(git.source_fields(options.archive));
                     } else if let Some(time) = options.last_modified {
                         info.extend(modified_fields(time));
                     }
