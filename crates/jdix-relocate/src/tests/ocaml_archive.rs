@@ -85,6 +85,43 @@ fn unit(path: &str) -> Data {
     data
 }
 
+/// An object with one unit of `count` strings, the first of them `path`.
+pub(super) fn strings(path: &str, count: usize) -> Vec<u8> {
+    let mut data = Data::default();
+    data.mark("camlConfig.data_begin");
+    data.string(path);
+    for _ in 1..count {
+        data.string("");
+    }
+    data.mark("camlConfig.data_end");
+    object(&data, 62)
+}
+
+/// An object with one unit of a table of `count` addresses and `path`.
+pub(super) fn addresses(path: &str, count: usize) -> Vec<u8> {
+    let mut data = Data::default();
+    data.mark("camlConfig.data_begin");
+    data.mark("camlConfig.gc_roots");
+    for _ in 0..count {
+        data.address();
+    }
+    data.word(0);
+    data.string(path);
+    data.mark("camlConfig.data_end");
+    object(&data, 62)
+}
+
+/// An object with `count` units, the first of them with `path`.
+pub(super) fn units(path: &str, count: usize) -> Vec<u8> {
+    let mut data = Data::default();
+    for unit in 0..count {
+        data.mark(&format!("camlU{unit}.data_begin"));
+        data.string(if unit == 0 { path } else { "" });
+        data.mark(&format!("camlU{unit}.data_end"));
+    }
+    object(&data, 62)
+}
+
 /// Offset of a field in a section header of an object from [object].
 fn sh(object: &[u8], index: usize, field: usize) -> usize {
     let table = u64::from_le_bytes(object[40..48].try_into().unwrap()) as usize;

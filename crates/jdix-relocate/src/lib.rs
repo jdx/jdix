@@ -8,6 +8,7 @@ mod binary;
 mod fingerprint;
 mod paths;
 mod restore;
+mod source;
 mod terminfo;
 #[cfg(test)]
 mod tests;
@@ -306,8 +307,16 @@ impl Report {
 /// never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
 /// bytecode compiles them in.
-/// Inputs are limited to 512 MiB per file. Signed Mach-O images may grow
-/// to 528 MiB. Verification streams the final bytes with the same upper bound.
+/// A file up to 512 MiB is read whole. A larger one, up to 4 GiB, is streamed
+/// if it is an ELF image, a static archive with no member over 512 MiB or
+/// UTF-8 text, or in any format but CPython bytecode if it has no store
+/// reference. Any other is refused, including a Mach-O image that needs
+/// signing again. So is a checked CPython file of any size whose source is over
+/// 512 MiB, because its source hash needs the whole source; renaming the store
+/// directory instead keeps the hash. A streamed archive may have up to
+/// 1,048,576 members, and an ELF member with references as many sections. A
+/// signed Mach-O image may grow to 528 MiB. Verification streams files of up to
+/// 4 GiB.
 /// Unrecognized binaries without store references are copied unchanged.
 /// Symlinks inside an object that target `/etc`, `/run` or `/dev/null`
 /// (either directly or by climbing out of `/nix/store/<object>/…` with
