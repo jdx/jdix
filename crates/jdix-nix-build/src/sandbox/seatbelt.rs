@@ -467,16 +467,21 @@ pub(crate) mod tests {
         let mut plan = staged(
             &store,
             r#"
-            # Long enough to be signalled, but ends by itself if that fails.
-            busy='i=0; while [ "$i" -lt 5000000 ]; do i=$((i + 1)); done'
+            # Runs until `run` is empty, or gone with the work directory, which
+            # is removed whether or not the build succeeds.
+            busy='while test -s run; do :; done'
+            echo > run
             "$tool/bin/sh" -c "$busy" &
             child=$!
             kill -0 "$child"
             kill "$child"
+            # If the signal had no effect, `wait` must still return.
+            : > run
             status=0
             wait "$child" || status=$?
             test "$status" -eq 143
             # The subshell that started this one has exited.
+            echo > run
             orphan=$("$tool/bin/sh" -c "$busy" >/dev/null & echo "$!")
             kill "$orphan"
             ! kill -0 "$outside" 2>/dev/null || exit 1
