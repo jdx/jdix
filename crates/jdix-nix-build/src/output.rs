@@ -475,6 +475,46 @@ fn normalize_mtime(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether there is anything at `path`. A link is not followed.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn exists(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => result.map(|_| true),
+    }
+}
+
+/// Give this user access to everything in the tree at `path`: search, read
+/// and write on directories, read on files. A builder may leave neither, as
+/// `cp -r` of a store path does, but moving a directory needs write access to
+/// it, and the audit reads every file. Links are never followed. Nothing else
+/// may change the tree meanwhile: its builder must be gone or locked out.
+#[cfg(unix)]
+pub(crate) fn open_up(path: &Path, depth: usize) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if depth > 256 {
+        return Err(std::io::Error::other("output nested too deeply to open up"));
+    }
+    let meta = path.symlink_metadata()?;
+    let mode = meta.permissions().mode();
+    if meta.is_dir() {
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o700) & 0o7777))?;
+        }
+        // Close each listing before descending, so a deep tree doesn't hold
+        // a descriptor per level.
+        let paths = fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for path in paths {
+            open_up(&path, depth + 1)?;
+        }
+    } else if meta.is_file() && mode & 0o400 == 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o400) & 0o7777))?;
+    }
+    Ok(())
+}
+
 /// Make regular files read-only, executable for everyone exactly when the
 /// owner could execute them, and reset modification times of files,
 /// directories and symlinks to one second after the Unix epoch, as Nix does
@@ -741,6 +781,53 @@ mod tests {
         canonicalize(&tmp.path().join("out"), 0).unwrap();
         let mode = fs::metadata(dir.join("tool")).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o555);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_missing_output_does_not_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        assert!(!exists(&file).unwrap());
+        fs::write(&file, "").unwrap();
+        assert!(exists(&file).unwrap());
+        let link = tmp.path().join("link");
+        symlink("missing", &link).unwrap();
+        assert!(exists(&link).unwrap());
+        // It can't be looked up, which does not say that it is missing.
+        exists(&file.join("out")).unwrap_err();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_up_outputs_can_be_moved_and_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, "").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let chmod = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let root = tmp.path().join("store/out");
+        fs::create_dir_all(root.join("closed")).unwrap();
+        fs::write(root.join("closed/tool"), "x").unwrap();
+        fs::write(root.join("data"), "x").unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        chmod(&outside, 0o000);
+        chmod(&root.join("closed/tool"), 0o111);
+        chmod(&root.join("data"), 0o444);
+        chmod(&root.join("closed"), 0o000);
+        chmod(&root, 0o555);
+
+        open_up(&root, 0).unwrap();
+        let moved = tmp.path().join("out");
+        fs::rename(&root, &moved).unwrap();
+        assert_eq!(mode(&moved), 0o755);
+        assert_eq!(mode(&moved.join("closed")), 0o700);
+        // Still executable, and nothing else changes.
+        assert_eq!(mode(&moved.join("closed/tool")), 0o511);
+        assert_eq!(mode(&moved.join("data")), 0o444);
+        assert_eq!(mode(&outside), 0o000);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

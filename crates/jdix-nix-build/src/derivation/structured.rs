@@ -8,7 +8,7 @@
 //! environment variable. The exact rendering below was matched against the
 //! official 2.36 binary with probe derivations.
 
-use super::{STORE, darwin_host_dep, references};
+use super::{NIXPKGS_ATTRS, STORE, darwin_host_dep, references};
 use crate::BuildError;
 use crate::derivation::store::Placeholders;
 use BuildError::{Invalid, Unsupported};
@@ -112,6 +112,7 @@ pub(super) fn validate(
             references::ATTRIBUTE => {
                 references::parse_structured(attrs)?;
             }
+            key if NIXPKGS_ATTRS.contains(&key) => (),
             key if (UNSUPPORTED.contains(&key) || key.starts_with("__")) && !empty(value) => {
                 return Err(Unsupported(key.to_owned()));
             }

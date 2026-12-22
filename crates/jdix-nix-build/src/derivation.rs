@@ -43,6 +43,12 @@ pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
 const STORE: &str = "/nix/store/";
 
+/// Attributes that start with `__` but that only nixpkgs' own builder scripts
+/// read, here TeX Live's `build-tex-env.sh`. Nix gives them no meaning and
+/// passes them on like any other. Nix's special attributes start the same
+/// way, so every other such name stays refused.
+const NIXPKGS_ATTRS: [&str; 2] = ["__combine", "__formatsOf"];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -231,9 +237,12 @@ impl Derivation {
                 | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
-                // Development shells ignore a derivation's HOME and always run
-                // stdenv/setup with HOME=/homeless-shelter.
-                "HOME" if purpose == Purpose::DevRoot => {}
+                // As in Nix, a derivation's HOME replaces /homeless-shelter for
+                // its builder. The sandbox grants nothing for it. Development
+                // shells ignore it and always run stdenv/setup with
+                // HOME=/homeless-shelter, and a build with relocated inputs
+                // sets its own.
+                "HOME" if purpose != Purpose::Build => {}
                 // Ordinary Darwin stdenv declares these system files even for
                 // a pure build. No additional host paths or profiles.
                 "__impureHostDeps"
@@ -280,6 +289,7 @@ impl Derivation {
                 | "TMP"
                 | "TEMP"
                 | "TEMPDIR" => return Err(Unsupported(key.clone())),
+                key if NIXPKGS_ATTRS.contains(&key) => (),
                 _ if key.starts_with("__") => return Err(Unsupported(key.clone())),
                 _ => (),
             }

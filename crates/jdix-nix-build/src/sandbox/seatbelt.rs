@@ -14,6 +14,8 @@
 //! derivation maps `/bin/sh` among its sandbox paths, as Darwin stdenv does,
 //! and the system configuration service for a store-path build whose
 //! derivation asks for exactly that, as nixpkgs' Python packages do.
+//!
+//! A build may signal the processes in its own sandbox and no others.
 
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan};
@@ -36,11 +38,17 @@ const ENV: &str = "/usr/bin/env";
 /// so the process table stays hidden even though other sysctls are readable.
 /// Some of those give the macOS version too, but Foundation reads it only from
 /// `SystemVersion.plist`. Without that file it reports version -1.0.0.
+///
+/// Builds stop their own jobs, including orphans and processes in other
+/// groups or sessions, which `(target children)` and `(target pgrp)` miss.
+/// The process group can also include the launcher. Each launch is a sandbox
+/// of its own, even when the profiles are identical. Signalling any other
+/// process fails with `EPERM`, which still tells it from a missing one.
 const BASE: &str = r#"(version 1)
 (deny default)
 (allow process-fork)
-(allow signal (target same-sandbox))
 (allow process-info* (target self))
+(allow signal (target same-sandbox))
 (allow sysctl-read)
 (deny sysctl-read (sysctl-name-prefix "kern.proc"))
 (allow file-read*
@@ -243,6 +251,7 @@ pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
 
     /// A copy of the host's `dash`, which needs only libSystem. macOS kills a
     /// copied platform binary at exec unless it is signed again, and an ad
@@ -449,6 +458,44 @@ pub(crate) mod tests {
             "staged\n"
         );
         assert!(!store.join("tool/new").exists() && !store.join("escape").exists());
+    }
+
+    #[test]
+    fn builds_signal_only_their_own_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: PathBuf = tmp.path().canonicalize().unwrap();
+        let mut plan = staged(
+            &store,
+            r#"
+            # Runs until `run` is empty, or gone with the work directory, which
+            # is removed whether or not the build succeeds.
+            busy='while test -s run; do :; done'
+            echo > run
+            "$tool/bin/sh" -c "$busy" &
+            child=$!
+            kill -0 "$child"
+            kill "$child"
+            # If the signal had no effect, `wait` must still return.
+            : > run
+            status=0
+            wait "$child" || status=$?
+            test "$status" -eq 143
+            # The subshell that started this one has exited.
+            echo > run
+            orphan=$("$tool/bin/sh" -c "$busy" >/dev/null & echo "$!")
+            kill "$orphan"
+            ! kill -0 "$outside" 2>/dev/null || exit 1
+            ! kill "$outside" 2>/dev/null || exit 1
+            printf done > "$out"
+            "#,
+        );
+        let mut outside = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        plan.env.insert("outside".into(), outside.id().to_string());
+        let built = plan.execute_trusted();
+        // Only this SIGKILL ends it, not the build's SIGTERM.
+        outside.kill().unwrap();
+        assert_eq!(outside.wait().unwrap().signal(), Some(9));
+        built.unwrap();
     }
 
     #[test]
