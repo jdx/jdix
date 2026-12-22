@@ -882,6 +882,34 @@ fn same_entry(dir: &File, name: &CStr, made: &rustix::fs::Stat) -> bool {
         .is_ok_and(|now| (now.st_dev, now.st_ino) == (made.st_dev, made.st_ino))
 }
 
+/// Rename the copy `made` from `from` to `to` in `parent`, never over
+/// anything. Linux and macOS 26 rename a sealed directory within one parent.
+/// macOS 15 needs write access to it there too.
+fn rename_copy(parent: &File, from: &CStr, to: &CStr, made: &rustix::fs::Stat) -> io::Result<()> {
+    let renamed = rustix::fs::renameat_with(parent, from, parent, to, RenameFlags::NOREPLACE);
+    if cfg!(target_os = "macos") && renamed == Err(rustix::io::Errno::ACCESS) {
+        return rename_opened(parent, from, to, made);
+    }
+    renamed.map_err(errno)
+}
+
+/// Open up the sealed copy `made` for its rename, and seal it again where
+/// it ends up. Nothing but that copy ever changes mode.
+fn rename_opened(parent: &File, from: &CStr, to: &CStr, made: &rustix::fs::Stat) -> io::Result<()> {
+    let stat = rustix::fs::statat(parent, from, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+    let mode = mode_of(&stat);
+    if (stat.st_dev, stat.st_ino) != (made.st_dev, made.st_ino)
+        || FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+        || mode.contains(Mode::WUSR)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    set_mode(parent, from, &stat, mode | Mode::RWXU)?;
+    let renamed = rustix::fs::renameat_with(parent, from, parent, to, RenameFlags::NOREPLACE);
+    let _ = set_mode(parent, if renamed.is_ok() { to } else { from }, &stat, mode);
+    renamed.map_err(errno)
+}
+
 /// Give each entry in `loosened`, which [copy_tree_at] opened up in the
 /// tree at `name` in `from`, its mode from before again, innermost first,
 /// so that a later copy sees the modes the build left. Returns the first
@@ -1265,16 +1293,14 @@ impl Claim {
         }
         #[cfg(test)]
         BEFORE_RENAME.get()(parent, &copy);
-        if let Err(error) =
-            rustix::fs::renameat_with(parent, &copy, parent, name, RenameFlags::NOREPLACE)
-        {
+        let to_c = c_name(name.as_bytes())?;
+        if let Err(error) = rename_copy(parent, &copy, &to_c, &made) {
             if same_entry(parent, &copy, &made) {
                 let _ = remove_tree_at(parent, &copy);
             }
             self.reseal(store_lock, c, &loosened);
-            return Err(context(errno(error)));
+            return Err(context(error));
         }
-        let to_c = c_name(name.as_bytes())?;
         if !same_entry(parent, &to_c, &made) {
             // Replaced after the check: what was renamed is not the copy,
             // so it goes back out of the destination.
@@ -1430,5 +1456,36 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    // The macOS 15 fallback by itself, on any platform.
+    #[test]
+    fn only_a_sealed_copy_is_opened_up_for_its_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = File::open(temp.path()).unwrap();
+        let mode = |name: &str| {
+            let meta = temp.path().join(name).symlink_metadata().unwrap();
+            meta.permissions().mode() & 0o7777
+        };
+        for (name, sealed) in [("copy", 0o555), ("other", 0o555), ("open", 0o755)] {
+            fs::create_dir(temp.path().join(name)).unwrap();
+            fs::set_permissions(temp.path().join(name), fs::Permissions::from_mode(sealed))
+                .unwrap();
+        }
+        let [copy, other, open, out] = [c"copy", c"other", c"open", c"out"];
+        let made = stat_at(&parent, copy);
+        for (from, made) in [(other, made), (open, stat_at(&parent, open))] {
+            let error = rename_opened(&parent, from, out, &made).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        let error = rename_opened(&parent, copy, other, &made).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            (mode("copy"), mode("other"), mode("open")),
+            (0o555, 0o555, 0o755)
+        );
+        rename_opened(&parent, copy, out, &made).unwrap();
+        assert_eq!(mode("out"), 0o555);
+        assert!(!same_entry(&parent, copy, &made));
     }
 }
