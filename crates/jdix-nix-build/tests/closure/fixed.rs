@@ -1,5 +1,6 @@
 //! Fixed-output substitution, fetch selection and shared output identities.
 use super::*;
+use jdix_nix_build::LocalFlake;
 
 #[test]
 fn uncached_fixed_outputs_are_fetched_instead_of_built() {
@@ -951,6 +952,50 @@ fn inline_shell_fixed_output_plans_and_realizes_without_network() {
         fs::read(&report.relocation.objects[0].path).unwrap(),
         b"cli128\n"
     );
+}
+
+/// An empty `outputHash` evaluates, as in Nix, but no output can satisfy it.
+#[test]
+fn an_empty_output_hash_evaluates_but_never_realizes() {
+    let input = tempfile::tempdir().unwrap();
+    fs::write(
+        input.path().join("flake.nix"),
+        r#"{ outputs = { self }: {
+            packages.x86_64-linux.default = derivation {
+                name = "unfilled"; system = "x86_64-linux"; builder = "/bin/sh";
+                args = [ "-c" "echo contents > $out" ];
+                outputHash = ""; outputHashAlgo = "sha256"; outputHashMode = "flat";
+            };
+        }; }"#,
+    )
+    .unwrap();
+    let snapshot = LocalFlake::snapshot(input.path(), |_| true).unwrap();
+    let inputs = snapshot
+        .fetch::<io::Empty>(|_| panic!("unexpected input fetch"))
+        .unwrap();
+    let closure = snapshot
+        .closure(&inputs, "x86_64-linux", "default")
+        .unwrap();
+    let json = &closure.derivations[&closure.drv_path].json;
+    assert_eq!(json["env"]["outputHash"], "");
+    assert_eq!(
+        json["outputs"]["out"]["hash"],
+        "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    );
+
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &FakeCache::new()).unwrap();
+    assert_eq!(plan.fetches(), [closure.drv_path.as_str()]);
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url: &str| -> io::Result<&'static [u8]> { panic!("unexpected upstream fetch {url}") },
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("mismatch"), "{error}");
 }
 
 #[test]

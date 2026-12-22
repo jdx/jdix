@@ -209,24 +209,7 @@ impl Fixture {
         key: &SigningKey,
         key_name: &str,
     ) {
-        let store_path = self.out_path(name);
-        let mut nar = Vec::new();
-        string(&mut nar, b"nix-archive-1");
-        encode(&mut nar, tree);
-        let nar_hash = format!("sha256:{}", nix32(&Sha256::digest(&nar)));
-        let fingerprint = format!("1;{store_path};{nar_hash};{};", nar.len());
-        let signature = base64(&key.sign(fingerprint.as_bytes()).to_bytes());
-        let url = format!("nar/{}.nar", &nar_hash["sha256:".len()..]);
-        let narinfo = format!(
-            "StorePath: {store_path}\nURL: {url}\nCompression: none\n\
-             FileHash: {nar_hash}\nFileSize: {size}\nNarHash: {nar_hash}\n\
-             NarSize: {size}\nReferences: \nSig: {key_name}:{signature}\n",
-            size = nar.len(),
-        );
-        let hash = &store_path["/nix/store/".len().."/nix/store/".len() + 32];
-        fs::create_dir_all(cache.join("nar")).unwrap();
-        fs::write(cache.join(url), nar).unwrap();
-        fs::write(cache.join(format!("{hash}.narinfo")), narinfo).unwrap();
+        publish_path(cache, &self.out_path(name), tree, key, key_name);
     }
 
     /// The kept prefixes under the root: two-character directories.
@@ -246,6 +229,33 @@ impl Fixture {
     pub fn canonical_root(&self) -> PathBuf {
         self.root.canonicalize().unwrap()
     }
+}
+
+/// Put `tree` in `cache` as `store_path`, signed by `key`.
+pub fn publish_path(cache: &Path, store_path: &str, tree: &Node, key: &SigningKey, key_name: &str) {
+    let nar = nar(tree);
+    let nar_hash = format!("sha256:{}", nix32(&Sha256::digest(&nar)));
+    let fingerprint = format!("1;{store_path};{nar_hash};{};", nar.len());
+    let signature = base64(&key.sign(fingerprint.as_bytes()).to_bytes());
+    let url = format!("nar/{}.nar", &nar_hash["sha256:".len()..]);
+    let narinfo = format!(
+        "StorePath: {store_path}\nURL: {url}\nCompression: none\n\
+         FileHash: {nar_hash}\nFileSize: {size}\nNarHash: {nar_hash}\n\
+         NarSize: {size}\nReferences: \nSig: {key_name}:{signature}\n",
+        size = nar.len(),
+    );
+    let hash = &store_path["/nix/store/".len().."/nix/store/".len() + 32];
+    fs::create_dir_all(cache.join("nar")).unwrap();
+    fs::write(cache.join(url), nar).unwrap();
+    fs::write(cache.join(format!("{hash}.narinfo")), narinfo).unwrap();
+}
+
+/// The archive of a file tree.
+pub fn nar(tree: &Node) -> Vec<u8> {
+    let mut nar = Vec::new();
+    string(&mut nar, b"nix-archive-1");
+    encode(&mut nar, tree);
+    nar
 }
 
 /// A store object's file tree.

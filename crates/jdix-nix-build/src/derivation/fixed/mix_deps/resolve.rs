@@ -1,10 +1,10 @@
 //! Which dependencies `mix deps.get --only <env>` fetches with a complete
 //! `mix.lock`.
 
-use super::project::{Dep, From, HexLock, Locked, MIX_LOCK, Project};
+use super::project::{Dep, From, HexLock, Locked, MIX_LOCK, Names, Project};
 use super::{Context, MIX_EXS};
 use crate::BuildError;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Dependencies of dependencies.
 const MAX_DEPTH: usize = 256;
@@ -39,6 +39,7 @@ pub(super) fn resolve(
         env,
         projects,
         known: BTreeMap::new(),
+        discarded: Vec::new(),
         paths: 0,
         packages: BTreeMap::new(),
     };
@@ -54,7 +55,11 @@ pub(super) fn resolve(
                 deps.push(Node {
                     from: From::Path(format!("{apps_path}/{directory}")),
                     app: directory,
+                    only: None,
+                    targets: Some(None),
                     skipped: false,
+                    optional: false,
+                    discarded: false,
                     overrides: false,
                     umbrella: true,
                     env: String::new(),
@@ -63,16 +68,23 @@ pub(super) fn resolve(
         }
     }
     deps.extend(resolver.nodes(&root.deps, "", None)?);
-    resolver.level(deps, &BTreeMap::new(), 0)?;
+    resolver.level(deps, &BTreeSet::new(), 0)?;
     Ok(resolver.packages)
 }
 
 /// A dependency whose path is relative to the source.
+#[derive(Clone)]
 struct Node {
     app: String,
     from: From,
+    /// These are its parent's if it has none itself.
+    only: Names,
+    targets: Option<Names>,
     /// `only` excludes it.
     skipped: bool,
+    optional: bool,
+    /// It only counts if something else requires it.
+    discarded: bool,
     /// Even for the dependencies that require it.
     overrides: bool,
     /// Mix treats a project of the umbrella like the root.
@@ -80,13 +92,19 @@ struct Node {
     env: String,
 }
 
+fn two_sources(app: &str) -> String {
+    format!("has two sources of the dependency {app}")
+}
+
 struct Resolver<'a> {
     context: &'a Context<'a>,
     lock: &'a BTreeMap<String, Locked>,
     env: Option<&'a str>,
     projects: &'a mut dyn Projects,
-    /// The dependencies so far, and whether they are skipped.
-    known: BTreeMap<String, (From, bool)>,
+    /// The dependencies so far.
+    known: BTreeMap<String, Node>,
+    /// The optional ones that nothing has required so far.
+    discarded: Vec<Node>,
     paths: usize,
     packages: BTreeMap<String, HexLock>,
 }
@@ -112,18 +130,18 @@ impl Resolver<'_> {
     }
 
     /// The dependencies that the project in `directory` declares. Those of the
-    /// root and of an umbrella's projects have no `env`. Others only count if
-    /// they are for that environment.
+    /// root and of an umbrella's projects have no `parent`. Others only count if
+    /// they are for its environment.
     fn nodes(
         &self,
         deps: &[Dep],
         directory: &str,
-        env: Option<&str>,
+        parent: Option<(&Node, &str)>,
     ) -> Result<Vec<Node>, BuildError> {
         let mut nodes = Vec::new();
         for dep in deps {
             let excluded = |env: &str| dep.only.as_ref().is_some_and(|only| !only.contains(env));
-            if env.is_some_and(|env| dep.optional || excluded(env)) {
+            if parent.is_some_and(|(_, env)| excluded(env)) {
                 continue;
             }
             nodes.push(Node {
@@ -132,7 +150,17 @@ impl Resolver<'_> {
                     From::Path(path) => From::Path(self.join(directory, path)?),
                     from => from.clone(),
                 },
+                only: match (&dep.only, parent) {
+                    (None, Some((parent, _))) => parent.only.clone(),
+                    (only, _) => only.clone(),
+                },
+                targets: match (&dep.targets, parent) {
+                    (Some(None), Some((parent, _))) => parent.targets.clone(),
+                    (targets, _) => targets.clone(),
+                },
                 skipped: self.env.is_some_and(excluded),
+                optional: dep.optional,
+                discarded: dep.optional && parent.is_some(),
                 overrides: dep.overrides,
                 umbrella: false,
                 env: dep.env.clone(),
@@ -141,14 +169,13 @@ impl Resolver<'_> {
         Ok(nodes)
     }
 
-    /// Visit `nodes`, which have the same parent, and then what they depend on.
-    /// An ancestor or a sibling of one overrides any dependency below. `upper` has
-    /// their names, and whether Mix fails if a dependency below requires one of
-    /// them because `only` excludes it here.
+    /// Visit `nodes`, which have the same parent, and then what they depend on, in
+    /// the order of Mix. `upper` has the names of their ancestors, and of the
+    /// siblings of those.
     fn level(
         &mut self,
         nodes: Vec<Node>,
-        upper: &BTreeMap<String, bool>,
+        upper: &BTreeSet<String>,
         depth: usize,
     ) -> Result<(), BuildError> {
         if depth > MAX_DEPTH {
@@ -157,43 +184,95 @@ impl Resolver<'_> {
                 .unsupported("dependencies are nested too deeply"));
         }
         let mut names = upper.clone();
-        for node in &nodes {
-            let excluded = node.skipped && !node.overrides;
-            names.entry(node.app.clone()).or_insert(excluded);
-        }
         let mut visited = Vec::new();
         for node in nodes {
-            if let Some(excluded) = upper.get(&node.app) {
-                if *excluded && !node.skipped {
-                    let app = &node.app;
-                    let reason =
-                        format!("has {app} excluded by only, but another dependency requires it");
-                    return Err(self.context.unsupported(&reason));
+            if node.discarded && self.known.get(&node.app).is_none_or(|known| known.skipped) {
+                self.discarded.push(node);
+                continue;
+            }
+            names.insert(node.app.clone());
+            if let Some(known) = self.known.get(&node.app) {
+                let merged = self.converge(known, &node, upper.contains(&node.app))?;
+                let visit = known.skipped && !merged.skipped;
+                self.known.insert(node.app.clone(), merged.clone());
+                if visit {
+                    visited.push(merged);
                 }
                 continue;
             }
-            if let Some((from, skipped)) = self.known.get(&node.app)
-                && (node.skipped || !skipped)
-            {
-                if !node.skipped && *from != node.from {
-                    let reason = format!("has two sources of the dependency {}", node.app);
-                    return Err(self.context.unsupported(&reason));
-                }
-                continue;
-            }
-            let state = (node.from.clone(), node.skipped);
-            self.known.insert(node.app.clone(), state);
+            self.known.insert(node.app.clone(), node.clone());
             if !node.skipped {
                 visited.push(node);
             }
         }
-        for node in visited {
-            let children = self.children(&node)?;
+        for node in &visited {
+            for other in self.discarded.extract_if(.., |other| other.app == node.app) {
+                if other.from != node.from {
+                    return Err(self.context.unsupported(&two_sources(&node.app)));
+                }
+            }
+        }
+        for node in visited.iter().rev() {
+            let children = self.children(node)?;
             if !children.is_empty() {
                 self.level(children, &names, depth + 1)?;
             }
         }
         Ok(())
+    }
+
+    /// What two declarations of a dependency amount to. Mix says that they have
+    /// diverged if they have different sources, or if the first is `in_upper`, so
+    /// that it decides, and is for fewer environments or targets than the second.
+    fn converge(&self, known: &Node, node: &Node, in_upper: bool) -> Result<Node, BuildError> {
+        if in_upper && known.overrides {
+            return Ok(known.clone());
+        }
+        let app = &node.app;
+        if known.from != node.from && !(known.skipped && node.skipped) {
+            return Err(self.context.unsupported(&two_sources(app)));
+        }
+        if node.optional {
+            return Ok(known.clone());
+        }
+        if in_upper {
+            let covers = |known: &Names, node: &Names| {
+                known
+                    .as_ref()
+                    .is_none_or(|known| node.as_ref().is_some_and(|node| node.is_subset(known)))
+            };
+            let targets = match (&known.targets, &node.targets) {
+                (Some(known), Some(node)) => covers(known, node),
+                (known, _) => *known == Some(None),
+            };
+            for (option, covered) in [
+                ("only", covers(&known.only, &node.only)),
+                ("targets", targets),
+            ] {
+                if !covered {
+                    let reason = format!(
+                        "has {option} for {app}, but another dependency requires it for more"
+                    );
+                    return Err(self.context.unsupported(&reason));
+                }
+            }
+            return Ok(known.clone());
+        }
+        // Mix takes the first that is not skipped.
+        let mut merged = if known.skipped && !node.skipped {
+            node
+        } else {
+            known
+        }
+        .clone();
+        let union = |one: &Names, two: &Names| Some(one.as_ref()? | two.as_ref()?);
+        merged.only = union(&known.only, &node.only);
+        merged.targets = match (&known.targets, &node.targets) {
+            (Some(known), Some(node)) => Some(union(known, node)),
+            (Some(None), None) | (None, Some(None)) => Some(None),
+            _ => None,
+        };
+        Ok(merged)
     }
 
     /// Fetch a dependency, or record it as a package to download, and return its
@@ -210,8 +289,8 @@ impl Resolver<'_> {
             if project.apps_path.is_some() {
                 return Err(refused(format!("dependency {app} is an umbrella project")));
             }
-            let env = (!node.umbrella).then_some(node.env.as_str());
-            return self.nodes(&project.deps, directory, env);
+            let parent = (!node.umbrella).then_some((node, node.env.as_str()));
+            return self.nodes(&project.deps, directory, parent);
         }
         let locked = self
             .lock
@@ -220,8 +299,8 @@ impl Resolver<'_> {
         match (&node.from, locked) {
             (_, Locked::Unsupported(reason)) => Err(refused(format!("{MIX_LOCK} {reason}"))),
             (From::Hex(package), Locked::Hex(locked)) if *package == locked.package => {
-                let children = self.nodes(&locked.deps, "", Some("prod"))?;
-                if !children.is_empty() && !locked.managed {
+                let children = self.nodes(&locked.deps, "", Some((node, "prod")))?;
+                if children.iter().any(|child| !child.discarded) && !locked.managed {
                     return Err(refused(format!(
                         "{MIX_LOCK} has no known build tool for {app}"
                     )));
@@ -237,7 +316,7 @@ impl Resolver<'_> {
                 if project.apps_path.is_some() || project.deps.iter().any(path) {
                     return Err(refused(format!("dependency {app} has several projects")));
                 }
-                self.nodes(&project.deps, "", Some(&node.env))
+                self.nodes(&project.deps, "", Some((node, &node.env)))
             }
             _ => Err(refused(format!(
                 "{MIX_LOCK} has another source of {app} than {MIX_EXS}"
@@ -395,7 +474,7 @@ mod tests {
     #[test]
     fn a_dependency_that_is_excluded_and_required_is_refused() {
         // Mix says that the dependencies have diverged.
-        let reason = "has x excluded by only, but another dependency requires it";
+        let reason = "has only for x, but another dependency requires it for more";
         let git = "{:git, git: \"https://example.invalid/g\"}";
         let list =
             |deps: &str| -> &'static str { format!("def project, do: [deps: [{deps}]]").leak() };
@@ -425,10 +504,10 @@ mod tests {
                 &["a>x", "x"],
             ),
         ] {
-            let error = fetched(&texts, packages, Some("prod")).unwrap_err();
-            assert!(error.contains(reason), "{error}");
-            for env in [Some("test"), None] {
-                assert!(fetched(&texts, packages, env).is_ok());
+            // Whether or not this environment has it.
+            for env in [Some("prod"), Some("test"), None] {
+                let error = fetched(&texts, packages, env).unwrap_err();
+                assert!(error.contains(reason), "{error}");
             }
         }
         // Not required, or only by another project of the umbrella.
@@ -447,6 +526,125 @@ mod tests {
                 fetched(&texts, &["a>x", "x"], Some("prod")),
                 Ok("a x".into())
             );
+        }
+    }
+
+    /// Mix 1.18.4 did the same for these, except that it can compare computed
+    /// targets. It had plug and mime, or ecto and jason for the optional ones,
+    /// instead of `a` and `x` or `git`.
+    #[test]
+    fn declarations_converge_as_in_mix() {
+        let git = r#"git: "https://example.invalid/g""#;
+        let only = "has only for x, but another dependency requires it for more";
+        let targets = "has targets for x, but another dependency requires it for more";
+        let two = "has two sources of the dependency git";
+        for (deps, env, expected) in [
+            (r#"{:a, "1"}, {:x, "1"}"#.into(), "prod", Ok("a x")),
+            // The dependencies of `a` are for the environments of `a`.
+            (
+                r#"{:a, "1", only: :test}, {:x, "1", only: :test}"#.into(),
+                "test",
+                Ok("a x"),
+            ),
+            (
+                r#"{:a, "1", only: :test}, {:x, "1", only: [:dev, :test]}"#.into(),
+                "test",
+                Ok("a x"),
+            ),
+            (
+                r#"{:a, "1", only: [:test, :dev]}, {:x, "1", only: :test}"#.into(),
+                "test",
+                Err(only),
+            ),
+            (
+                r#"{:a, "1"}, {:x, "1", only: :test, override: true}"#.into(),
+                "test",
+                Ok("a x"),
+            ),
+            (
+                r#"{:a, "1"}, {:x, "1", targets: :rpi}"#.into(),
+                "prod",
+                Err(targets),
+            ),
+            (
+                r#"{:a, "1", targets: :rpi}, {:x, "1", targets: [:rpi, :host]}"#.into(),
+                "prod",
+                Ok("a x"),
+            ),
+            // Computed ones cannot be compared.
+            (
+                r#"{:a, "1", targets: @t}, {:x, "1", targets: @t}"#.into(),
+                "prod",
+                Err(targets),
+            ),
+            (
+                r#"{:a, "1", targets: @t}, {:x, "1"}"#.into(),
+                "prod",
+                Ok("a x"),
+            ),
+            (format!(r#"{{:b, "1"}}, {{:git, {git}}}"#), "prod", Err(two)),
+            (
+                format!(r#"{{:b, "1"}}, {{:git, {git}, only: :test}}"#),
+                "test",
+                Err(two),
+            ),
+            (
+                format!(r#"{{:b, "1"}}, {{:git, {git}, override: true}}"#),
+                "prod",
+                Ok("git b"),
+            ),
+            // Optional ones only have to be the same package.
+            (
+                r#"{:o, "1"}, {:x, "1", only: :test}"#.into(),
+                "test",
+                Ok("o x"),
+            ),
+            (r#"{:o, "1"}"#.into(), "test", Ok("o")),
+            (format!(r#"{{:p, "1"}}, {{:git, {git}}}"#), "prod", Err(two)),
+            (
+                format!(r#"{{:p, "1"}}, {{:git, {git}, override: true}}"#),
+                "prod",
+                Ok("git p"),
+            ),
+        ] {
+            let root = format!("def project, do: [deps: [{deps}]]").leak();
+            let packages = ["a>x", "b>git", "o>x?", "p>git?", "x"];
+            let found = fetched(&[("", root)], &packages, Some(env));
+            match expected {
+                Ok(expected) => assert_eq!(found, Ok(expected.into()), "{deps}"),
+                Err(reason) => {
+                    let error = found.unwrap_err();
+                    assert!(error.contains(reason), "{deps}: {error}");
+                }
+            }
+        }
+    }
+
+    /// Something that is visited later can require what was only optional.
+    #[test]
+    fn an_optional_dependency_can_be_required_later() {
+        let list =
+            |deps: &str| -> &'static str { format!("def project, do: [deps: [{deps}]]").leak() };
+        let umbrella = "def project, do: [apps_path: \"apps\"]";
+        let texts = |one: &str, two: &str| {
+            [
+                ("", umbrella),
+                ("apps/one", list(one)),
+                ("apps/two", list(two)),
+            ]
+        };
+        let git = "{:git, git: \"https://example.invalid/g\", override: true}";
+        for (one, two) in [("{:p, \"1\"}", git), (git, "{:p, \"1\"}")] {
+            let error = fetched(&texts(one, two), &["p>git?"], None).unwrap_err();
+            let reason = "has two sources of the dependency git";
+            assert!(error.contains(reason), "{error}");
+        }
+        for (one, two) in [
+            ("{:o, \"1\"}", "{:a, \"1\"}"),
+            ("{:a, \"1\"}", "{:o, \"1\"}"),
+        ] {
+            let found = fetched(&texts(one, two), &["o>x?", "a>x", "x"], None);
+            assert_eq!(found, Ok("a o x".into()));
         }
     }
 

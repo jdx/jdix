@@ -127,7 +127,11 @@ pub(super) fn parse(
             return Err(format!("unsupported {hook} {key}"));
         }
     }
-    // Its shebangs would depend on the PHP among the build inputs.
+    // nixpkgs leaves the rest of the fixup on, which only changes ELF files and the
+    // files of a vendor with a name like `lib` or `share`. The output hash refuses
+    // those. `composerNoPlugins` and `composerNoScripts` are not checked, because the
+    // hook only uses them to write a lockfile where there is none, and then fails.
+    // The shebangs would depend on the PHP among the build inputs.
     if !attrs.flag("dontPatchShebangs")? {
         return Err(format!("{hook} requires dontPatchShebangs"));
     }
@@ -257,7 +261,8 @@ fn preferred_install(project: &[u8]) -> Result<Value, serde_json::Error> {
 }
 
 /// Whether Composer could install a package from its Git repository. It uses the
-/// first pattern that matches the name, but here all of them must agree. `dev`
+/// first pattern that matches the name. The order is lost here, so all of them must
+/// agree: a mixed answer is refused, and never read as the wrong one. `dev`
 /// tells whether it is a development version.
 fn prefers_source(preferred: &Value, name: &str, dev: bool) -> bool {
     let source = |preference: &Value| match preference.as_str() {
@@ -335,9 +340,11 @@ pub(super) fn packages(
             } else {
                 let source = entry.source.is_some_and(|source| !source.is_null());
                 // Composer takes the stability from the normalized version, if the
-                // lockfile has one.
+                // lockfile has one. It normalizes the version again if that is the
+                // `9999999-dev` with which Composer 1 marked a default branch.
                 let normalized = entry.version_normalized.as_ref().and_then(Value::as_str);
-                let dev = is_dev(&version) || normalized.is_some_and(is_dev);
+                let normalized = normalized.filter(|version| *version != "9999999-dev");
+                let dev = is_dev(normalized.unwrap_or(&version));
                 if source && prefers_source(preferred, &name, dev) {
                     return Err(UnsupportedLock(format!(
                         "has {name}, whose source {COMPOSER_JSON} prefers to its dist"

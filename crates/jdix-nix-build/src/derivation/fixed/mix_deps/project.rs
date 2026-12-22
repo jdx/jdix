@@ -15,7 +15,6 @@ const IGNORED: &[&str] = &[
     "depth",
     "runtime",
     "system_env",
-    "targets",
     "warn_if_outdated",
 ];
 
@@ -38,13 +37,18 @@ pub(super) enum From {
     Path(String),
 }
 
+/// Those that an option lists, or all without the option.
+pub(super) type Names = Option<BTreeSet<String>>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Dep {
     /// Also the name of its directory.
     pub(super) app: String,
     pub(super) from: From,
-    /// The environments that need it, or all.
-    pub(super) only: Option<BTreeSet<String>>,
+    /// The environments that need it.
+    pub(super) only: Names,
+    /// The targets that need it. Nothing if the file computes them.
+    pub(super) targets: Option<Names>,
     /// Its parent works without it.
     pub(super) optional: bool,
     /// It counts instead of what others declare.
@@ -171,6 +175,7 @@ impl Dep {
                 "path",
                 "repo",
                 "submodules",
+                "targets",
             ];
             if ![IGNORED, GIT_OPTIONS, &known].concat().contains(key) {
                 return Err(format!("has the unsupported option {key} for {app}"));
@@ -212,21 +217,17 @@ impl Dep {
         {
             return Err(format!("has another build tool than Mix for {app}"));
         }
-        let only = match get("only") {
-            None => None,
-            Some(only) => {
-                let one = std::slice::from_ref(only);
-                let names = only.list().unwrap_or(one).iter();
-                let names = names.map(|name| match name.atom() {
-                    None | Some("nil" | "true" | "false") => None,
-                    Some(name) => Some(name.to_owned()),
-                });
-                Some(
-                    names
-                        .collect::<Option<_>>()
-                        .ok_or_else(|| computed("only"))?,
-                )
-            }
+        let names = |key: &str| -> Option<Names> {
+            let Some(value) = get(key) else {
+                return Some(None);
+            };
+            let one = std::slice::from_ref(value);
+            let names = value.list().unwrap_or(one).iter();
+            let names = names.map(|name| match name.atom() {
+                None | Some("nil" | "true" | "false") => None,
+                Some(name) => Some(name.to_owned()),
+            });
+            names.collect::<Option<_>>().map(Some)
         };
         let env = match get("env") {
             None => "prod",
@@ -234,7 +235,8 @@ impl Dep {
         };
         Ok(Self {
             from,
-            only,
+            only: names("only").ok_or_else(|| computed("only"))?,
+            targets: names("targets"),
             optional: flag("optional")?,
             overrides: flag("override")?,
             env: env.to_owned(),
@@ -365,6 +367,7 @@ mod tests {
             app: app.into(),
             from: From::Hex(app.into()),
             only: None,
+            targets: Some(None),
             optional: false,
             overrides: false,
             env: "prod".into(),
@@ -410,6 +413,20 @@ mod tests {
                 r#"{:a, "1.0", only: :dev}"#,
                 Dep {
                     only: only(&["dev"]),
+                    ..hex("a")
+                },
+            ),
+            (
+                r#"{:a, "1.0", targets: [:rpi]}"#,
+                Dep {
+                    targets: Some(only(&["rpi"])),
+                    ..hex("a")
+                },
+            ),
+            (
+                r#"{:a, "1.0", targets: @targets}"#,
+                Dep {
+                    targets: None,
                     ..hex("a")
                 },
             ),

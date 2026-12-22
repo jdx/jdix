@@ -11,6 +11,7 @@ use super::{MAX_ENTRIES, MAX_NAR_BYTES, Request, git};
 use crate::BuildError;
 use declare::Declaration;
 use graph::{Edge, Flat, Graph, Node, ROOT};
+use jdix_nix_eval::locked_inputs::flake_directory;
 use jdix_store::source::{
     LargeSource, PinnedArchive, TarballLimits, nar_from_directory, nar_from_tarball,
     nar_from_unpinned_tarball,
@@ -54,7 +55,8 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// with Git's protocol version 2 `ls-refs`, then the archive of that commit
 /// is downloaded), `git+https:`/`git+http:` (smart HTTP protocol version 2),
 /// `git+file:` (read with gix; selecting `HEAD` requires a clean worktree),
-/// absolute `path:` and `tarball`/`file` URLs. Registry references such as
+/// absolute `path:` and `tarball`/`file` URLs. `file:///dev/null` and
+/// `file:/dev/null` lock as an empty file that is never opened. Registry references such as
 /// a bare `nixpkgs` are unsupported: jdix never fetches the global registry.
 /// A reused lock entry is never fetched, whatever its type.
 ///
@@ -232,6 +234,8 @@ impl FlakeLocker {
             if let btree_map::Entry::Vacant(entry) = resolver.overrides.entry(path) {
                 entry.insert(Override {
                     reference: Some(reference::parse(reference)?),
+                    // Evaluation compares no declaration with this one.
+                    unread_options: false,
                     follows: None,
                     flake: None,
                 });
@@ -434,6 +438,7 @@ struct OldLock {
 #[derive(Debug, Clone, Default)]
 struct Override {
     reference: Option<Attrs>,
+    unread_options: bool,
     follows: Option<Vec<String>>,
     flake: Option<bool>,
 }
@@ -450,11 +455,23 @@ impl Override {
         if let Some(original) = &self.reference {
             return Want::Input {
                 original: original.clone(),
+                unread_options: self.unread_options,
                 flake: self.flake.unwrap_or(declared),
             };
         }
         match (self.flake, want) {
-            (Some(flake), Want::Input { original, .. }) => Want::Input { original, flake },
+            (
+                Some(flake),
+                Want::Input {
+                    original,
+                    unread_options,
+                    ..
+                },
+            ) => Want::Input {
+                original,
+                unread_options,
+                flake,
+            },
             (_, want) => want,
         }
     }
@@ -463,6 +480,7 @@ impl Override {
     fn merge(&mut self, other: Override) {
         if self.reference.is_none() && self.follows.is_none() {
             self.reference = other.reference;
+            self.unread_options = other.unread_options;
             self.follows = other.follows;
         }
         self.flake = self.flake.or(other.flake);
@@ -473,7 +491,12 @@ impl Override {
 #[derive(Debug, Clone, PartialEq)]
 enum Want {
     Follows(Vec<String>),
-    Input { original: Attrs, flake: bool },
+    Input {
+        original: Attrs,
+        // See [Declaration::unread_options].
+        unread_options: bool,
+        flake: bool,
+    },
 }
 
 /// A resolved source and the files of it the resolver reads.
@@ -515,6 +538,7 @@ where
                 Some(follows) => Want::Follows([prefix, &follows].concat()),
                 None => Want::Input {
                     original: declaration.reference.unwrap_or_else(|| indirect(&name)),
+                    unread_options: declaration.unread_options,
                     flake: declaration.flake.unwrap_or(true),
                 },
             };
@@ -533,6 +557,7 @@ where
             let path = [path, std::slice::from_ref(name)].concat();
             let incoming = Override {
                 reference: declaration.reference.clone(),
+                unread_options: declaration.unread_options,
                 follows: declaration
                     .follows
                     .as_ref()
@@ -573,13 +598,26 @@ where
             };
             let edge = match want {
                 Want::Follows(target) => Edge::Follows(target),
-                Want::Input { original, flake } => {
+                Want::Input {
+                    original,
+                    unread_options,
+                    flake,
+                } => {
                     let previous = old.iter().find_map(|&(lock, node)| {
                         match self.olds[lock].graph.nodes[node].inputs.get(&name) {
                             Some(Edge::Node(child)) => Some((lock, *child)),
                             _ => None,
                         }
                     });
+                    // An old entry with the same meaning would lock, but
+                    // evaluation still refuses this declaration.
+                    if unread_options {
+                        return Err(BuildError::Invalid(format!(
+                            "input '{}': evaluation reads Git URL options only as 'ref', 'rev', \
+                             'dir' and 'shallow=1' without percent-encoding or empty options",
+                            path.join("/")
+                        )));
+                    }
                     Edge::Node(self.input(&path, original, flake, previous, real)?)
                 }
             };
@@ -596,15 +634,29 @@ where
         previous: Option<(usize, usize)>,
         parent_real: bool,
     ) -> Result<usize, BuildError> {
+        if optional(&original, "type") == Some("git") {
+            check_git_directory(&original, &path.join("/"))?;
+        }
         if let Some((lock, node)) = previous
             && !self.update.contains(path)
         {
             let old = &self.olds[lock].graph.nodes[node];
-            if old.original == original && old.flake == flake {
+            if same_declaration(&old.original, &original) && old.flake == flake {
                 return self.reuse(path, lock, node, parent_real);
             }
         }
         let fetched = self.fetch(path, &original, flake)?;
+        // Nix locks a Git input with the contents that its own flake asks for.
+        if fetched.locked.get("type").and_then(Value::as_str) == Some("git")
+            && let Some(flake_nix) = &fetched.flake_nix
+            && let Some(option) =
+                declare::self_request(flake_nix).map_err(|err| in_input(path, err))?
+        {
+            return Err(BuildError::Unsupported(format!(
+                "input '{}': its flake sets inputs.self.{option} = true",
+                path.join("/")
+            )));
+        }
         let id = self.graph.add(Node {
             locked: fetched.locked.clone(),
             original,
@@ -653,6 +705,7 @@ where
                     let child = &self.olds[lock].graph.nodes[*child];
                     Want::Input {
                         original: child.original.clone(),
+                        unread_options: false,
                         flake: child.flake,
                     }
                 }
@@ -781,6 +834,51 @@ fn in_input(path: &[String], err: BuildError) -> BuildError {
     }
 }
 
+// The evaluator reads no other directory of a Git input, so do not record or
+// keep one.
+fn check_git_directory(original: &Attrs, label: &str) -> Result<(), BuildError> {
+    match original.get("dir") {
+        Some(dir)
+            if !dir
+                .as_str()
+                .is_some_and(|dir| flake_directory(dir).is_some()) =>
+        {
+            Err(BuildError::Invalid(format!(
+                "input '{label}': invalid 'dir' {dir}"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+// Older Nix releases repeat the directory of a Git input in its URL, as in
+// `"dir": "sub", "url": "https://example.org/r?dir=sub"`. Return the URL without
+// it, or `None` if the URL names a directory that the attribute does not.
+fn without_directory(attrs: &Attrs) -> Option<&str> {
+    let url = optional(attrs, "url")?;
+    match url.split_once("?dir=") {
+        None => Some(url),
+        Some((base, named)) => (Some(named) == optional(attrs, "dir")).then_some(base),
+    }
+}
+
+// Whether a lock entry records this declaration. Nix 2.36.0 keeps an entry whose
+// URL repeats the directory, in its old spelling, when it locks again.
+fn same_declaration(recorded: &Attrs, declared: &Attrs) -> bool {
+    if recorded == declared {
+        return true;
+    }
+    if optional(recorded, "type") != Some("git") {
+        return false;
+    }
+    let Some(url) = without_directory(recorded) else {
+        return false;
+    };
+    let mut recorded = recorded.clone();
+    recorded.insert("url".into(), url.into());
+    recorded == *declared
+}
+
 fn indirect(id: &str) -> Attrs {
     let mut attrs = Attrs::new();
     attrs.insert("id".into(), id.into());
@@ -851,6 +949,9 @@ pub fn fetch_flake<R: Read>(
         flake = flake.with_git_revision(rev, last_modified.unwrap_or(0), rev_count)?;
     } else if let Some(time) = last_modified {
         flake = flake.with_last_modified(time);
+    }
+    if source.locked.get("type").and_then(Value::as_str) != Some("git") {
+        flake = flake.with_archive_source();
     }
     Ok(FetchedFlake {
         flake,
@@ -929,11 +1030,13 @@ fn read_flake(source: &Source, flake: bool, label: &str) -> Result<FlakeFiles, B
         .get("dir")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    // The evaluator refuses every other spelling.
+    let dir = flake_directory(dir).unwrap_or_else(|| dir.to_owned());
     let path = |name: &str| {
         if dir.is_empty() {
             name.to_owned()
         } else {
-            format!("{}/{name}", dir.trim_end_matches('/'))
+            format!("{dir}/{name}")
         }
     };
     let read = |name: &str, max: usize| -> Result<Option<String>, BuildError> {
@@ -1038,7 +1141,11 @@ fn resolve_source<R: Read>(
         "file" => {
             only(original, &["type", "url", "narHash"], label)?;
             let url = text(original, "url", label)?;
-            let bytes = download(send, url, limits, true, label)?;
+            let bytes = if reference::is_null_device(url) {
+                Vec::new()
+            } else {
+                download(send, url, limits, true, label)?
+            };
             let nar_hash = jdix_store::source::nar_hash(&file_nar(&bytes));
             check_pin(original, &nar_hash, label)?;
             let archive = limits
@@ -1187,6 +1294,7 @@ fn git_source<R: Read>(
             "input '{label}': Git submodules"
         )));
     }
+    check_git_directory(original, label)?;
     let url = text(original, "url", label)?;
     let shallow = flag(original, "shallow");
     let named = optional(original, "ref");
@@ -1338,7 +1446,12 @@ fn fetch_locked_source<R: Read>(
             unpack(&bytes, Some(nar_hash), limits, label)?.0
         }
         "git" => {
-            let url = text(locked, "url", label)?;
+            text(locked, "url", label)?;
+            let url = without_directory(locked).ok_or_else(|| {
+                BuildError::Invalid(format!(
+                    "input '{label}': the locked URL names a directory other than 'dir'"
+                ))
+            })?;
             let rev = text(locked, "rev", label)?;
             let submodules = locked
                 .get("submodules")
