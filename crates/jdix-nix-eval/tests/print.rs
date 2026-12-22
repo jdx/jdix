@@ -198,6 +198,21 @@ fn describe_functions_by_binding_name_and_position() {
         show("let\n  id =\n    v: v;\nin id"),
         "«lambda id @ «string»:3:5»"
     );
+    // A function that a named function directly returns has the same name.
+    assert_eq!(
+        show(
+            "let s = { f = x: (y: { a }: x); g = x: { h = y: x; }; }; in [ (s.f 1) (s.f 1 2) (s.g 1) ]"
+        ),
+        "[ «lambda f @ «string»:1:19» «lambda f @ «string»:1:22» { h = «lambda h @ «string»:1:46»; } ]"
+    );
+    assert_eq!(
+        show("{ f = let z = 1; in x: z; g = (x: y: x) 1; }"),
+        "{ f = «lambda @ «string»:1:21»; g = «lambda @ «string»:1:35»; }"
+    );
+    assert_eq!(
+        show(r#"{ "a b" = x: x; "if" = x: x; or = x: x; }"#),
+        r#"{ "a b" = «lambda "a b" @ «string»:1:11»; "if" = «lambda "if" @ «string»:1:24»; or = «lambda or @ «string»:1:35»; }"#
+    );
     // A function in a list or returned by a call keeps its own name, if any.
     assert_eq!(
         show("[ (a: a) ((f: f) (b: b)) ]"),
@@ -696,4 +711,20 @@ fn print_failing_members_inline_in_display_mode() {
     let err = Printed::Error("unused".into());
     assert_eq!(err.to_json().unwrap_err().to_string(), "unused");
     assert_eq!(err.to_raw().unwrap_err().to_string(), "unused");
+}
+
+#[test]
+fn paths_below_the_root_directory_compare_by_their_text() {
+    for source in [
+        "!(./b < /a) && /a < ./b && ./b < /c",
+        "./b == /b && /b == ./b && ./b != /c && !(./b < /b)",
+        "./. == /. && ./. < /b && !(./b < /.)",
+    ] {
+        let mut expression = Expression::new(source);
+        expression.root_dir = Some(std::path::Path::new("/"));
+        let printed = CompatibilityTarget::Nix2_36
+            .evaluate_printed(&expression)
+            .unwrap();
+        assert_eq!(printed.to_string(), "true", "{source}");
+    }
 }
