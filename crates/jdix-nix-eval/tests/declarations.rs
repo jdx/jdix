@@ -413,13 +413,9 @@ fn github_names_never_replace_lock_pins() {
         assert!(reconcile(&source, &invalid.to_string()).is_err());
     }
     let raw = named.to_string();
-    assert!(
-        reconcile(
-            &source.replace("github", "gitlab"),
-            &raw.replace("github", "gitlab")
-        )
-        .is_err()
-    );
+    // The declaration and the lock must name the same forge.
+    assert!(reconcile(&source.replace("github", "gitlab"), &raw).is_err());
+    assert!(reconcile(&source, &raw.replace("github", "gitlab")).is_err());
     assert!(
         reconcile(
             &source,
@@ -586,13 +582,10 @@ fn github_revision_query_requires_the_exact_original_pin() {
     for key in ["locked", "original"] {
         pin["nodes"]["helpers_2"][key]["type"] = json!("gitlab");
     }
-    assert!(
-        reconcile(
-            &source(&query.replace("github:", "gitlab:")),
-            &pin.to_string()
-        )
-        .is_err()
-    );
+    let gitlab = query.replace("github:", "gitlab:");
+    assert!(reconcile(&source(&gitlab), &pin.to_string()).is_ok());
+    assert!(reconcile(&source(&gitlab), &locked).is_err());
+    assert!(reconcile(&source(&query), &pin.to_string()).is_err());
 }
 
 #[test]
