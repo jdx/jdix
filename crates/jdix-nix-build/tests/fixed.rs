@@ -2720,6 +2720,67 @@ fn fetch_nupkg_rejects_zip64_sizes_in_local_headers() {
 }
 
 #[test]
+fn fetch_nupkg_takes_the_utf8_flag_from_the_central_header() {
+    let (local, central) = (7, 9);
+    let signed = stored_zip(&[ONE, TWO, SIGN], Sums::Local, &[0, 1, 2], b"");
+    let unsigned = stored_zip(&[ONE, TWO], Sums::Local, &[0, 1], b"");
+    let start = |zip: &[u8]| zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    // Only the local header of the first entry has another flag.
+    let mut other = signed.clone();
+    other[local] = 0;
+    assert_eq!(
+        fetch_nupkg(
+            &other,
+            NUPKG_SCRIPT,
+            FixedHash::Flat(sha256(&unsigned)),
+            true
+        )
+        .unwrap(),
+        unsigned
+    );
+    // Only its central header has. The local one keeps its other flags.
+    let (mut other, mut expected) = (signed, unsigned);
+    other[local] |= 0x10;
+    let at = start(&other) + central;
+    other[at] = 0;
+    expected[local] = 0x10;
+    let at = start(&expected) + central;
+    expected[at] = 0;
+    assert_eq!(
+        fetch_nupkg(
+            &other,
+            NUPKG_SCRIPT,
+            FixedHash::Flat(sha256(&expected)),
+            true
+        )
+        .unwrap(),
+        expected
+    );
+}
+
+/// `zip -d` copies nothing of the entry that it removes, and accepts these.
+#[test]
+fn fetch_nupkg_accepts_an_encrypted_or_zip64_signature() {
+    let signed = stored_zip(&[ONE, SIGN], Sums::Local, &[0, 1], b"");
+    let unsigned = stored_zip(&[ONE], Sums::Local, &[0], b"");
+    let header = |magic| signed.windows(4).rposition(|w| w == magic).unwrap();
+    let (local, central) = (header(b"PK\x03\x04"), header(b"PK\x01\x02"));
+    let mut encrypted = signed.clone();
+    encrypted[local + 6] |= 1;
+    encrypted[central + 8] |= 1;
+    let mut zip64 = signed.clone();
+    zip64[local + 18..local + 26].fill(0xff);
+    zip64[central + 20..central + 28].fill(0xff);
+    for body in [encrypted, zip64] {
+        let hash = FixedHash::Flat(sha256(&unsigned));
+        assert_eq!(
+            fetch_nupkg(&body, NUPKG_SCRIPT, hash, true).unwrap(),
+            unsigned
+        );
+    }
+}
+
+#[test]
 fn legacy_sha1_and_md5_substitute_from_cache_but_refuse_local_download() {
     let data = b"payload";
     let sha1 = [

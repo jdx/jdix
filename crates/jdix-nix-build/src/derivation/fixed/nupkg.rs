@@ -14,6 +14,8 @@ const END: usize = 22;
 /// Bits in the first byte of an entry's flags.
 const ENCRYPTED: u8 = 1;
 const DESCRIPTOR: u8 = 1 << 3;
+/// The bit in the second byte for UTF-8 names.
+const UTF8: u8 = 1 << 3;
 
 /// Whether `script` is exactly nixpkgs' script with some `zip` 3.0.
 pub(super) fn is_unsign(script: &str) -> bool {
@@ -35,10 +37,11 @@ struct Entry<'a> {
 
 /// `archive` without its signature, the way `zip -d` writes it: the other
 /// entries follow in the order of their central headers, which get the new
-/// offsets. Each local header gets the checksum and sizes of its central
-/// header, and a data descriptor is dropped with its flag. Like `zip`, fail if
-/// there is no signature. ZIP64 sizes, encrypted entries, an archive comment and
-/// data before the first entry are not supported.
+/// offsets. Each local header gets the checksum, sizes and UTF-8 flag of its
+/// central header, and a data descriptor is dropped with its flag. Like `zip`,
+/// fail if there is no signature. An archive comment, data before the first
+/// entry, and ZIP64 sizes or encryption of an entry that stays are not supported.
+/// Nothing of the signature is copied, so like `zip` accept any kind of it.
 pub(super) fn unsign(archive: &[u8]) -> io::Result<Vec<u8>> {
     let bad = || invalid("unsupported NuGet package layout");
     let word =
@@ -125,7 +128,8 @@ pub(super) fn unsign(archive: &[u8]) -> io::Result<Vec<u8>> {
         central.extend_from_slice(&entry.header[CENTRAL..]);
         out.extend_from_slice(&local[..6]);
         out.push(local[6] & !DESCRIPTOR);
-        out.extend_from_slice(&local[7..14]);
+        out.push(local[7] & !UTF8 | entry.header[9] & UTF8);
+        out.extend_from_slice(&local[8..14]);
         out.extend_from_slice(sums);
         out.extend_from_slice(&local[26..LOCAL]);
         out.extend_from_slice(content);

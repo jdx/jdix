@@ -55,7 +55,17 @@ const REFUSED_SETTINGS: &[&str] = &[
     "workspacedir",
 ];
 /// Settings that do so unless they are false.
-const FALSE_SETTINGS: &[&str] = &["dev", "lockfileonly", "offline", "prod", "production"];
+const FALSE_SETTINGS: &[&str] = &[
+    "dev",
+    "enableglobalvirtualstore",
+    "gitbranchlockfile",
+    "ignoreworkspace",
+    "lockfileonly",
+    "offline",
+    "prod",
+    "production",
+    "usegitbranchlockfile",
+];
 /// Settings that do so unless they are true.
 const TRUE_SETTINGS: &[&str] = &[
     "lockfile",
@@ -361,7 +371,7 @@ fn parse(
             pnpm,
             filters,
             whole: before(version, 9, 5),
-            workspace_settings: pnpm == Pnpm::V10 && !before(version, 10, 5),
+            workspace_settings: pnpm == Pnpm::V10 && !before(version, 10, 6),
         }),
         fallback: false,
     })
@@ -623,14 +633,15 @@ enum Failure {
     Build(BuildError),
 }
 
-/// Realize a `fetchPnpmDeps` directory at `out_path`.
+/// Realize a `fetchPnpmDeps` directory at `out_path`. Returns what in `src` pnpm
+/// would have run, which is why the store can be another one than is pinned.
 pub(super) fn realize(
     drv: &str,
     deps: &PnpmDeps,
     pool: &Pool,
     out_path: &Path,
     upstream: &mut super::Upstream<'_>,
-) -> Result<(), BuildError> {
+) -> Result<Option<String>, BuildError> {
     let failed = |reason: String| BuildError::Fixed {
         drv: drv.to_owned(),
         reason,
@@ -759,14 +770,17 @@ pub(super) fn realize(
         archive.finish()?.finish()?.sync_all()?;
     }
     fs::remove_dir_all(&scratch)?;
-    Ok(())
+    let hooks = PNPMFILES.map(|file| src.join(file).exists().then_some(file));
+    let hooks: Vec<_> = hooks.into_iter().flatten().collect();
+    Ok((!hooks.is_empty()).then(|| format!("{} in src did not run", hooks.join(" and "))))
 }
 
 /// Refuse project settings that change which packages are in the store, or that
 /// take them from a registry which the lockfile does not name. Returns whether
 /// pnpm installs the whole workspace whatever its filters are.
 fn check_settings(src: &Path, workspace_settings: bool) -> Result<bool, Failure> {
-    let mut whole = false;
+    // What each file says about `nodeLinker=hoisted`.
+    let mut hoisted = [None; 2];
     let mut check = |file: &str, key: &str, value: &str| {
         // The files spell a setting `node-linker` and `nodeLinker`.
         let name = key.replace('-', "").to_ascii_lowercase();
@@ -775,20 +789,26 @@ fn check_settings(src: &Path, workspace_settings: bool) -> Result<bool, Failure>
             Some(name) => (name, true),
             None => (name.as_str(), false),
         };
+        let text = match file {
+            NPMRC => value,
+            _ => unquoted(value),
+        };
         let supported = match name {
             _ if REFUSED_SETTINGS.contains(&name) => false,
             _ if FALSE_SETTINGS.contains(&name) => value == "false",
             _ if TRUE_SETTINGS.contains(&name) => value == "true",
             "nodelinker" => {
                 // Other spellings change nothing.
-                let known = match file {
-                    NPMRC => key == "node-linker",
-                    _ => key == "nodeLinker" && workspace_settings,
+                let (known, linker) = match file {
+                    NPMRC => (key == "node-linker", &mut hoisted[1]),
+                    _ => (key == "nodeLinker" && workspace_settings, &mut hoisted[0]),
                 };
-                whole |= known && unquoted(value) == "hoisted";
-                matches!(unquoted(value), "hoisted" | "isolated")
+                if known {
+                    *linker = Some(text == "hoisted");
+                }
+                matches!(text, "hoisted" | "isolated")
             }
-            _ if name.ends_with("registry") => is_registry(unquoted(value)),
+            _ if name.ends_with("registry") => is_registry(text),
             // The environment decides which setting it is, except for the
             // credentials of a registry.
             _ if name.contains("${") && !name.starts_with("//") => false,
@@ -812,7 +832,7 @@ fn check_settings(src: &Path, workspace_settings: bool) -> Result<bool, Failure>
             )))
         })?;
         for (key, value) in settings {
-            check(file, key, value)?;
+            check(file, key, &value)?;
         }
     }
     // Of the settings in the project's manifest only this one matters.
@@ -828,14 +848,17 @@ fn check_settings(src: &Path, workspace_settings: bool) -> Result<bool, Failure>
     }
     for file in PNPMFILES {
         let text = read_text(&src.join(file))?.unwrap_or_default();
-        // It can change any setting.
+        // It can change any setting. This only finds the plain spelling: any
+        // other code that does so gives a store with another hash.
         if text.contains("updateConfig") {
             return Err(Failure::Lock(UnsupportedLock(format!(
                 "updateConfig in {file} is unsupported"
             ))));
         }
     }
-    Ok(whole)
+    // The workspace's own setting comes first.
+    let [workspace, npmrc] = hoisted;
+    Ok(workspace.or(npmrc).unwrap_or(false))
 }
 
 /// `text` without one pair of quotes around it.
@@ -847,7 +870,7 @@ fn unquoted(text: &str) -> &str {
 }
 
 /// The settings of a file, or the number of a line that could hide one.
-type Settings<'a> = Result<Vec<(&'a str, &'a str)>, usize>;
+type Settings<'a> = Result<Vec<(&'a str, String)>, usize>;
 
 /// The keys of a `pnpm-workspace.yaml` with the text after them on their line.
 /// Only a plain block mapping is known, whose keys are not indented.
@@ -882,7 +905,7 @@ fn workspace_file(text: &str) -> Settings<'_> {
         }
         // A quoted boolean is text, so the quotes stay.
         let value = value.split(" #").next().unwrap_or_default();
-        settings.push((name, value.trim_matches(' ')));
+        settings.push((name, value.trim_matches(' ').to_owned()));
     }
     Ok(settings)
 }
@@ -897,7 +920,7 @@ fn npmrc_file(text: &str) -> Settings<'_> {
         }
         let (key, value) = line.split_once('=').unwrap_or((line, "true"));
         // The parser removes the space around quotes and keeps that in them.
-        let (key, value) = (key.trim(), value.trim());
+        let key = key.trim();
         let name = unquoted(key);
         // Credentials of a registry begin with two slashes. Others can be a
         // section, or a key with escapes or a comment.
@@ -909,9 +932,35 @@ fn npmrc_file(text: &str) -> Settings<'_> {
         {
             return Err(number);
         }
-        settings.push((name, unquoted(value)));
+        settings.push((name, npmrc_value(value.trim())));
     }
     Ok(settings)
+}
+
+/// The text of a value in an `.npmrc`. In quotes it is JSON, and otherwise it
+/// ends at a comment, whose characters a backslash escapes.
+fn npmrc_value(value: &str) -> String {
+    // Everything else that is JSON is spelled as it is there.
+    let json = |text: String| serde_json::from_str(&text).unwrap_or(text);
+    let quoted = |quote| value.starts_with(quote) && value.ends_with(quote);
+    let text = if quoted('\'') {
+        json(value.get(1..value.len() - 1).unwrap_or_default().into())
+    } else if quoted('"') {
+        json(value.into())
+    } else {
+        let mut text = String::new();
+        let mut chars = value.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                ';' | '#' => break,
+                '\\' => text.push(chars.next_if(|c| "\\;#".contains(*c)).unwrap_or(c)),
+                _ => text.push(c),
+            }
+        }
+        text.trim().into()
+    };
+    // pnpm looks for JSON in double quotes once more.
+    json(text)
 }
 
 /// The name in the `package.json` of the project at `importer`, a path that the

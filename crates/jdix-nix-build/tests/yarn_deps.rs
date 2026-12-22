@@ -80,11 +80,9 @@ fn x_tarball() -> Vec<u8> {
         ("package/package.json", 0o644, b'0', "", X_JSON),
         ("package/lib/é.js", 0o644, b'0', "", "one"),
         ("package/dir", 0o755, b'5', "", ""),
-        ("package/a.js", 0o755, b'0', "", "first"),
+        ("package/a.js", 0o644, b'0', "", "second"),
         ("package/link", 0o777, b'2', "a.js", ""),
         ("package/hard", 0o644, b'1', "package/a.js", ""),
-        // It replaces the one before, and loses its mode.
-        ("package/a.js", 0o644, b'0', "", "second"),
         ("package/empty", 0o644, b'0', "", ""),
         // Not in the package.
         ("top", 0o644, b'0', "", "no root"),
@@ -94,7 +92,11 @@ fn x_tarball() -> Vec<u8> {
 }
 
 fn y_tarball() -> Vec<u8> {
-    tarball(&[("y/bin/run", 0o755, b'0', "", "#!/bin/sh\n")])
+    tarball(&[
+        ("y/bin/run", 0o755, b'0', "", "#!/bin/sh\n"),
+        // nixpkgs' fetcher keeps the entry before it. Yarn itself would not.
+        ("y/bin/run", 0o644, b'0', "", "second"),
+    ])
 }
 
 /// Yarn's archive of files with a name, Unix mode and contents, all stored.
