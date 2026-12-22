@@ -104,8 +104,9 @@ pub struct Settings {
     pub cores: Option<u32>,
     /// `host[:port]=token` entries from `access-tokens`. A token is sent as
     /// `Authorization: Bearer <token>` only on HTTPS requests whose host (and
-    /// port, when given) matches exactly. Never logged, forwarded on a
-    /// redirect, or written to a lock or cache.
+    /// port, when given) matches exactly. That includes requests for a URL
+    /// that a project's lockfile chose. Never logged, forwarded on a redirect,
+    /// or written to a lock or cache.
     pub access_tokens: Vec<String>,
     /// Policy for opportunistic automatic garbage collection of unrooted prefixes.
     pub auto_gc: store::AutoGcPolicy,

@@ -514,13 +514,13 @@ impl ClosurePlan {
             fetchable.retry();
             for (&out_path, siblings) in &by_out {
                 // A fallback recipe only if no other sibling works, and prefer
-                // direct fetchers over siblings that read a lockfile from an extra
-                // `src` input.
+                // direct fetchers over siblings that read a lockfile from
+                // extra inputs.
                 let mut siblings = siblings.clone();
                 siblings.sort_by_key(|drv| {
                     (
                         matches!(&fixed[drv], Ok(d) if d.fallback()),
-                        matches!(&fixed[drv], Ok(d) if d.src().is_some()),
+                        matches!(&fixed[drv], Ok(d) if d.sources().next().is_some()),
                     )
                 });
                 let mut reason = None;
@@ -608,9 +608,10 @@ impl ClosurePlan {
             .iter()
             .filter(|(drv, _)| preferred.contains(base(drv)))
             .filter_map(|(_, res)| res.as_ref().ok())
-            .filter_map(|download| match download.src() {
-                Some((Input::Source(src), _)) => Some(src.as_str()),
-                _ => None,
+            .flat_map(|download| download.sources())
+            .filter_map(|input| match input {
+                Input::Source(src) => Some(src.as_str()),
+                Input::Output { .. } => None,
             })
             .collect();
         let SourceTexts {
@@ -735,35 +736,36 @@ impl ClosurePlan {
             if let Some(res) = fixed.get(drv) {
                 if preferred.contains(base(drv))
                     && let Ok(download) = res
-                    && let Some((src_input, _)) = download.src()
                 {
-                    match src_input {
-                        Input::Source(src) => {
-                            let path = format!("{STORE}{src}");
-                            if !closure.derivations.contains_key(&path)
-                                && !closure.generated_texts.contains_key(&path)
-                                && !supplied.contains_key(path.as_str())
-                            {
-                                cache.source(
-                                    &path,
-                                    drv,
-                                    sources,
-                                    &mut required_sources,
-                                    &mut cached_sources,
-                                )?;
+                    for src_input in download.sources() {
+                        match src_input {
+                            Input::Source(src) => {
+                                let path = format!("{STORE}{src}");
+                                if !closure.derivations.contains_key(&path)
+                                    && !closure.generated_texts.contains_key(&path)
+                                    && !supplied.contains_key(path.as_str())
+                                {
+                                    cache.source(
+                                        &path,
+                                        drv,
+                                        sources,
+                                        &mut required_sources,
+                                        &mut cached_sources,
+                                    )?;
+                                }
+                                bindings.insert(Input::Source(src.clone()), path);
                             }
-                            bindings.insert(Input::Source(src.clone()), path);
-                        }
-                        Input::Output {
-                            drv: src_drv,
-                            output: src_out,
-                        } => {
-                            let full_src_drv = format!("{STORE}{src_drv}");
-                            if !building.contains(full_src_drv.as_str()) {
-                                bindings.insert(
-                                    src_input.clone(),
-                                    derivations.output(&full_src_drv, src_out)?.to_owned(),
-                                );
+                            Input::Output {
+                                drv: src_drv,
+                                output: src_out,
+                            } => {
+                                let full_src_drv = format!("{STORE}{src_drv}");
+                                if !building.contains(full_src_drv.as_str()) {
+                                    bindings.insert(
+                                        src_input.clone(),
+                                        derivations.output(&full_src_drv, src_out)?.to_owned(),
+                                    );
+                                }
                             }
                         }
                     }

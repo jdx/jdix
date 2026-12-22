@@ -20,6 +20,7 @@ mod jimage;
 mod large;
 #[cfg(target_os = "linux")]
 mod link;
+mod loose_object;
 mod nixpkgs;
 mod nul_list;
 mod ocaml;

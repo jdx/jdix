@@ -8,7 +8,7 @@
 use super::closure::Meta;
 use super::{Eval, FieldName, Fields, Head, Id};
 use crate::bundle::TreeId;
-use crate::locked_inputs::FetchPin;
+use crate::locked_inputs::{FetchPin, Source};
 use crate::verified::{LockedFetch, LockedFetcher, TreePin};
 use crate::{Error, Result};
 use jdix_store::source::LargeSource;
@@ -47,6 +47,8 @@ pub(super) struct Fetched<'a> {
     archives: Vec<(LockedFetch, Rc<LargeSource<'a>>, u64)>,
     // A tree per archive and store name.
     trees: Vec<(usize, String, TreeId)>,
+    // One value per reference passed to getFlake.
+    pub(super) flakes: Vec<(super::get_flake::Reference, Id)>,
 }
 
 impl<'a> Fetched<'a> {
@@ -55,9 +57,13 @@ impl<'a> Fetched<'a> {
             fetcher,
             archives: Vec::new(),
             trees: Vec::new(),
+            flakes: Vec::new(),
         }
     }
 }
+
+// A tree the root lock can serve, with its sourceInfo.
+type Served = (TreeId, Id);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UrlKind {
@@ -79,7 +85,7 @@ impl<'a> Eval<'a> {
                         + pin.repo.len()
                         + pin.dir.as_ref().map_or(0, String::len),
                 )?;
-                self.github_trees.push((pin.clone(), source_info));
+                self.github_trees.push((pin.clone(), tree, source_info));
             }
             TreePin::ShallowGit {
                 url,
@@ -250,35 +256,11 @@ impl<'a> Eval<'a> {
         if reference.is_some() || !valid_name(&owner) || !valid_name(&repo) || !full_rev(&rev) {
             return Err(REQUEST);
         }
-        // A tree from the root lock keeps its identity and lock metadata.
-        // Only a missing tree may be fetched. Ambiguous pins and exhausted
-        // budgets stay errors.
-        // A pin the lock has but cannot serve still fixes the content.
-        let (pinned, tree) = match self.github_tree(&owner, &repo, &rev)? {
-            Some((expected, tree)) => {
-                if hash.as_deref().is_some_and(|given| given != expected) {
-                    return Err(Error::Unsupported("builtins.fetchTree narHash mismatch"));
-                }
-                (Some(expected.to_owned()), tree)
-            }
-            None => (None, None),
-        };
-        let id = match tree {
+        let mismatch = Error::Unsupported("builtins.fetchTree narHash mismatch");
+        let (tree, info, known) = self.github_source(&owner, &repo, &rev, hash, mismatch)?;
+        let id = match known {
             Some(id) => id,
-            // Without a fetcher this reports the request it would make.
-            None => {
-                let request = LockedFetch::GitHub {
-                    owner,
-                    repo,
-                    rev: rev.clone(),
-                    nar_hash: hash.or(pinned),
-                };
-                let (tree, modified) = self.locked_fetch(request, "source")?;
-                let source = self.archive_source(tree)?;
-                let mut info = crate::verified::revision_fields(&rev, source.nar_hash());
-                info.extend(crate::verified::modified_fields(modified));
-                self.source_info(tree, &info)?
-            }
+            None => self.source_info(tree, &info)?,
         };
         self.force(id, depth)
     }
@@ -512,7 +494,11 @@ impl<'a> Eval<'a> {
     /// Fetch through the caller, check the NAR against the pinned hash and
     /// mount it as a new tree named `name`. A request is fetched once and
     /// mounted once per name.
-    fn locked_fetch(&mut self, request: LockedFetch, name: &str) -> Result<(TreeId, u64)> {
+    pub(super) fn locked_fetch(
+        &mut self,
+        request: LockedFetch,
+        name: &str,
+    ) -> Result<(TreeId, u64)> {
         let cost = 1024 + request.url().len() + name.len();
         self.charge(cost.saturating_mul(1 + self.fetched.trees.len()))?;
         let found = self
@@ -638,29 +624,29 @@ impl<'a> Eval<'a> {
         }
     }
 
-    // The locked NAR hash of a matching pin, with its tree when the pin's
-    // metadata lets the lock serve it. None when the lock has no such pin.
+    // A matching pin, with its tree and sourceInfo when the pin's metadata
+    // lets the lock serve it. None when the lock has no such pin.
     // GitHub ignores ASCII case in names, and a lock may spell one repository
     // in several ways.
-    fn github_tree(
+    pub(super) fn github_tree(
         &mut self,
         owner: &str,
         repo: &str,
         rev: &str,
-    ) -> Result<Option<(&str, Option<Id>)>> {
+    ) -> Result<Option<(&Source, Option<Served>)>> {
         // The graph has at most 512 nodes. Charge for all comparisons even
         // when the first candidate matches. Never select by label order.
         let cost = 128 + owner.len() + repo.len() + rev.len();
         self.charge(cost.saturating_mul(self.github_trees.len()))?;
-        let mut matching = self.github_trees.iter().filter(|(pin, _)| {
+        let mut matching = self.github_trees.iter().filter(|(pin, ..)| {
             pin.owner.eq_ignore_ascii_case(owner)
                 && pin.repo.eq_ignore_ascii_case(repo)
                 && pin.rev == rev
         });
-        let Some((pin, id)) = matching.next() else {
+        let Some((pin, tree, id)) = matching.next() else {
             return Ok(None);
         };
-        if matching.any(|(other, _)| {
+        if matching.any(|(other, ..)| {
             other.nar_hash != pin.nar_hash
                 || other.last_modified != pin.last_modified
                 || other.rev_count != pin.rev_count
@@ -673,9 +659,9 @@ impl<'a> Eval<'a> {
                 .is_none_or(|time| i64::try_from(time).is_err())
             || pin.rev_count.is_some()
         {
-            return Ok(Some((&pin.nar_hash, None)));
+            return Ok(Some((pin, None)));
         }
-        Ok(Some((&pin.nar_hash, Some(*id))))
+        Ok(Some((pin, Some((*tree, *id)))))
     }
 }
 
@@ -694,7 +680,7 @@ fn pinned_hash(hash: &str, what: &'static str) -> Result<String> {
 }
 
 /// A SHA-256 in base16, nix32, base64 or SRI form, as SRI.
-fn sri(hash: &str, what: &'static str) -> Result<String> {
+pub(super) fn sri(hash: &str, what: &'static str) -> Result<String> {
     use jdix_store::derivation::FixedHash;
     let invalid = Error::Unsupported(what);
     if hash.len() > 128 {
@@ -705,7 +691,7 @@ fn sri(hash: &str, what: &'static str) -> Result<String> {
 }
 
 // Only a literal HTTPS URL without credentials, whitespace or a fragment.
-fn https(url: String) -> Result<String> {
+pub(super) fn https(url: String) -> Result<String> {
     https_with(url, TARBALL)
 }
 
@@ -744,7 +730,7 @@ fn valid_store_name(name: &str) -> bool {
 }
 
 // GitHub owner and repository names. Never `.` or `..`.
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     (1..=100).contains(&name.len())
         && name
             .bytes()
@@ -753,6 +739,6 @@ fn valid_name(name: &str) -> bool {
         && name != ".."
 }
 
-fn full_rev(rev: &str) -> bool {
+pub(super) fn full_rev(rev: &str) -> bool {
     rev.len() == 40 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

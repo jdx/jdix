@@ -126,7 +126,7 @@ impl FetchPin {
 /// label. Relative `path` inputs share the NAR of the flake declaring them
 /// and have no independent fetch pin. Unlike [super::resolve], this accepts `github`, `gitlab` and
 /// `sourcehut` nodes on any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
-/// or absolute `file://` URL. Raw GitHub JSON files need an identical original URL and `flake = false`.
+/// or absolute `file://` URL. `file` nodes need an identical original HTTPS URL and `flake = false`.
 /// So does the null device, `file:///dev/null` or `file:/dev/null`, which returns
 /// [Location::EmptyFile]. No other local file is accepted.
 /// With `verified-sources`, an indirect nixpkgs lock pointing to the

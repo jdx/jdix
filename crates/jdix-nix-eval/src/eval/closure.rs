@@ -27,6 +27,8 @@ pub(crate) enum Meta {
     Bool(bool),
     Int(i64),
     Text(String),
+    /// A field jdix cannot establish. Reading it fails.
+    Unknown(&'static str),
 }
 
 /// One lock node bound to an archive tree.
@@ -195,6 +197,16 @@ impl<'a> Eval<'a> {
         nodes: &BTreeMap<String, LockedNode<'_>>,
         root: &str,
     ) -> Result<Head<'a>> {
+        let id = self.locked_graph(nodes, root)?;
+        self.force(id, 0)
+    }
+
+    /// Link a lock graph's nodes and return its root flake, unevaluated.
+    pub(super) fn locked_graph(
+        &mut self,
+        nodes: &BTreeMap<String, LockedNode<'_>>,
+        root: &str,
+    ) -> Result<Id> {
         // Reserve one thunk per label before linking any edges, so an
         // input shared through follows is a single value.
         let mut ids = BTreeMap::new();
@@ -206,7 +218,7 @@ impl<'a> Eval<'a> {
             let thunk = self.locked_node(node, &ids)?;
             self.heap[ids[label.as_str()]] = thunk;
         }
-        self.force(ids[root], 0)
+        Ok(ids[root])
     }
 
     // Select as `nix eval` does, then print the value or the result of
@@ -320,6 +332,12 @@ impl<'a> Eval<'a> {
         let mut info = BTreeMap::from([(FieldName::from("outPath"), source_path)]);
         for (key, value) in metadata {
             let value = match value {
+                Meta::Unknown(feature) => {
+                    self.optional_fields |= *feature == super::MAYBE_ABSENT;
+                    let id = self.push(Thunk::Unsupported(feature));
+                    info.insert(FieldName::from(*key), id);
+                    continue;
+                }
                 Meta::Bool(b) => Head::Bool(*b),
                 Meta::Int(n) => Head::Int(*n),
                 Meta::Text(text) => {

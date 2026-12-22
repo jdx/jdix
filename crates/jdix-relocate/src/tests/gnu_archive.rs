@@ -234,7 +234,7 @@ fn gnu_archive_accepts_aarch64_and_sym64_and_ignores_unreferenced_archives() {
 }
 
 // An i386 ET_REL with the same sections as [elf].
-fn elf32(path: &str) -> Vec<u8> {
+pub(super) fn elf32(path: &str) -> Vec<u8> {
     let literals = format!("before\0{path}/lib\0{path}\0");
     let strings = 52 + 8;
     let names = strings + literals.len();

@@ -6,6 +6,8 @@
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
 //! boolean operators (`!`, `&&`, `||`, `->`), arithmetic, string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
+//! An `or` that directly follows a simple expression without an attribute
+//! path is an argument, the variable of that name: `f g or x` is `f (g or) x`.
 //! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings, paths and lists.
 //! `builtins.lessThan` is the curried form of `<`.
 //! Paths compare by the bytes of their absolute text, and never with strings.
@@ -84,7 +86,11 @@
 //! empty string, or null when skipped throughout.
 //! The 1024-byte pattern limit counts each additional copy of an atom in
 //! a bounded repetition. Matching charges the shared work budget for the
-//! entire table before allocating it.
+//! record of its visits before allocating it, then for every attempt to visit
+//! a pattern step at a subject offset. Each pair is expanded at most once; a
+//! repeated attempt is charged and goes no further. Whatever the budget, the
+//! record takes at most 64 MiB, and a match holds at most 16,777,216 untried
+//! edges and capture positions at once.
 //!
 //! `builtins.hashString` and `__hashString` accept context-free algorithm
 //! names `md5`, `sha1`, `sha256` and `sha512` and a string. They return

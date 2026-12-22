@@ -316,7 +316,7 @@ impl<'a, 's> Siblings<'a, 's> {
             outputs: Vec::new(),
             needs: Vec::new(),
         };
-        if let Some((input, _)) = download.src() {
+        for input in download.sources() {
             match input {
                 Input::Source(src) => {
                     if let Err(reason) = self.source(src, drv, state, sources, cache)? {

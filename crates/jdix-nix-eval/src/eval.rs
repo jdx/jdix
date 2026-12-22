@@ -21,6 +21,8 @@ mod fetch_url;
 mod field_name;
 mod fields;
 mod flakes;
+#[cfg(feature = "verified-sources")]
+mod get_flake;
 mod globals;
 mod imports;
 mod inspect;
@@ -63,6 +65,12 @@ type Id = usize;
 const MAX_DATA_DEPTH: usize = 64;
 pub(crate) const DEFAULT_TOML_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
+// The value of a field that Nix has only if a tarball's server named a
+// commit, which fetchers do not report. Even its presence is unknown. See
+// `sets::optional` for the rules that every operation on sets follows.
+const MAYBE_ABSENT: &str = "rev or revCount of a builtins.getFlake tarball";
+/// The only names that such a field can have, in any set.
+const MAYBE_ABSENT_FIELDS: [&str; 3] = ["rev", "revCount", "shortRev"];
 type Env<'a> = Rc<Scope<'a>>;
 
 struct Scope<'a> {
@@ -195,6 +203,7 @@ enum Head<'a> {
 
 struct Eval<'a> {
     names: field_name::Names<'a>,
+    patterns: matching::Patterns,
     empty_list: Rc<[Id]>,
     heap: Vec<Thunk<'a>>,
     positions: position::Positions<'a>,
@@ -208,7 +217,7 @@ struct Eval<'a> {
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
     #[cfg(feature = "verified-sources")]
-    github_trees: Vec<(crate::locked_inputs::Source, Id)>,
+    github_trees: Vec<(crate::locked_inputs::Source, crate::bundle::TreeId, Id)>,
     #[cfg(feature = "verified-sources")]
     git_trees: Vec<fetch_tree::GitTree>,
     #[cfg(feature = "verified-sources")]
@@ -227,6 +236,9 @@ struct Eval<'a> {
     // them. Pure evaluation never consults the process environment.
     environment: Option<&'a BTreeMap<String, String>>,
     imports: Option<Imports<'a>>,
+    // Whether any set has a field that Nix might omit. Most evaluations
+    // have none, and then skip every check for one.
+    optional_fields: bool,
     // Open builtins.tryEval calls. While any is open, the undo log holds
     // the previous contents of each thunk marked Busy.
     catching: usize,
@@ -366,6 +378,7 @@ impl<'a> Eval<'a> {
         let mut eval = Self {
             heap: Vec::new(),
             names: Default::default(),
+            patterns: Default::default(),
             empty_list: Rc::default(),
             positions: position::Positions::default(),
             order,
@@ -393,6 +406,7 @@ impl<'a> Eval<'a> {
             target: None,
             environment: None,
             imports: None,
+            optional_fields: false,
             catching: 0,
             unwind: Vec::new(),
             error_at: None,

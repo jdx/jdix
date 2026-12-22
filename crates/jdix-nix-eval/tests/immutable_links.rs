@@ -69,6 +69,68 @@ fn an_immutable_link_can_lock_a_movable_archive() {
     check(BRANCH, BRANCH, bare).unwrap();
 }
 
+// Nix 2.36.0 writes `+`, `/` and `=` in a path as upper-case escapes and sends
+// them as they are. An escaped slash is checked like a plain one.
+#[test]
+fn an_archive_path_can_escape_the_characters_of_a_hash() {
+    let latest = "https://example.org/pkgs/latest.tar.zst";
+    for path in [
+        "pkgs/snapshots/sha256-WL03%2Bz%2FTU%3D.tar.zst",
+        "pkgs%2Fstable%2Fa.tar.zst",
+        "a%3D.tar.gz",
+    ] {
+        let url = format!("https://example.org/{path}");
+        check(latest, latest, locked(&url)).unwrap_or_else(|err| panic!("{url}: {err}"));
+        check(&url, &url, locked(&url)).unwrap_or_else(|err| panic!("{url}: {err}"));
+        // The URL to fetch keeps its escapes.
+        let text = lock(json!({"type":"tarball","url":latest}), locked(&url));
+        assert_eq!(
+            fetch_pins(&text).unwrap()["src"].location,
+            Location::Tarball { url }
+        );
+    }
+    for path in [
+        "pkgs/..%2Fa.tar.gz",
+        "x%2F..%2Fa.tar.gz",
+        "x%2F.%2Fa.tar.gz",
+        "x%2F%2Fa.tar.gz",
+        "%2Fa.tar.gz",
+        "x%2F",
+        "%2E%2E/a.tar.gz",
+        "a%3Fx.tar.gz",
+        "a%23.tar.gz",
+        "a%40.tar.gz",
+        "a%5C.tar.gz",
+        "a%00.tar.gz",
+        "a%252F.tar.gz",
+        "a%%2F2F.tar.gz",
+        "a%3.tar.gz",
+        "a%zz.tar.gz",
+        // Nix writes upper-case escapes, and none of the characters bare.
+        "a%3d.tar.gz",
+        "a%2f.tar.gz",
+        "a=.tar.gz",
+        "a+.tar.gz",
+    ] {
+        let url = format!("https://example.org/{path}");
+        assert!(check(latest, latest, locked(&url)).is_err(), "{url}");
+        assert!(check(&url, &url, locked(&url)).is_err(), "{url}");
+    }
+    // Escapes hide neither a host nor a host's own rules.
+    for url in [
+        "https://example.org%2Fx/a.tar.gz".to_owned(),
+        "https://user%40example.org/a.tar.gz".into(),
+        "https://api.flakehub.com/f%2Fpinned/a.tar.gz".into(),
+        "https://releases.nixos.org/nixos%2Funstable/nixexprs.tar.xz".into(),
+        format!("https://github.com/demo/lib/archive%2F{REV}.tar.gz"),
+        "https://github.com/demo/lib/archive/refs%2Ftags%2Fv1.tar.gz".into(),
+    ] {
+        let pin = json!({"type":"tarball","url":url,"narHash":HASH});
+        assert!(check(latest, latest, pin.clone()).is_err(), "{url}");
+        assert!(check(&url, &url, pin).is_err(), "{url}");
+    }
+}
+
 #[test]
 fn the_link_query_only_repeats_the_lock() {
     let other = "1".repeat(40);
