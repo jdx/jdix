@@ -54,7 +54,8 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// with Git's protocol version 2 `ls-refs`, then the archive of that commit
 /// is downloaded), `git+https:`/`git+http:` (smart HTTP protocol version 2),
 /// `git+file:` (read with gix; selecting `HEAD` requires a clean worktree),
-/// absolute `path:` and `tarball`/`file` URLs. Registry references such as
+/// absolute `path:` and `tarball`/`file` URLs. `file:///dev/null` and
+/// `file:/dev/null` lock as an empty file that is never opened. Registry references such as
 /// a bare `nixpkgs` are unsupported: jdix never fetches the global registry.
 /// A reused lock entry is never fetched, whatever its type.
 ///
@@ -1076,7 +1077,11 @@ fn resolve_source<R: Read>(
         "file" => {
             only(original, &["type", "url", "narHash"], label)?;
             let url = text(original, "url", label)?;
-            let bytes = download(send, url, limits, true, label)?;
+            let bytes = if reference::is_null_device(url) {
+                Vec::new()
+            } else {
+                download(send, url, limits, true, label)?
+            };
             let nar_hash = jdix_store::source::nar_hash(&file_nar(&bytes));
             check_pin(original, &nar_hash, label)?;
             let archive = limits
