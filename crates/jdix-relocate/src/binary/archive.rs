@@ -5,11 +5,13 @@
 //! offsets and each object's own offsets and relocation records stay valid.
 //! Validate the entire archive against the original bytes before mapping a
 //! single path.
-use crate::paths::{Paths, next_reference};
+use crate::paths::{Paths, SHORTEST_REFERENCE, next_reference};
+use crate::source::Source;
 use crate::unsupported;
 use object::read::elf::{FileHeader, SectionHeader};
 use object::read::macho::MachHeader;
 use object::{LittleEndian as LE, SectionIndex, elf, macho, pod};
+use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
 
@@ -17,10 +19,17 @@ pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
     let Some(first) = next_reference(bytes, 0) else {
         return Ok(false);
     };
-    check(bytes, first).ok_or_else(|| {
-        unsupported("unsupported static archive or store reference outside object strings")
-    })?;
+    validate(&*bytes, first.start)?;
     paths.rewrite(bytes)
+}
+
+/// Check an archive whose first store reference starts at `first`. This
+/// holds at most one member's bytes at a time, with a record of each of its
+/// sections, and a record of each member.
+pub(super) fn validate(archive: &(impl Source + ?Sized), first: usize) -> io::Result<()> {
+    check(archive, first).ok_or_else(|| {
+        unsupported("unsupported static archive or store reference outside object strings")
+    })
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -73,14 +82,15 @@ fn object_name(name: &[u8]) -> Option<()> {
 
 // Accept only regular members with names and alignment as their own style
 // writes them. Never follow thin members or a name outside the `//` member.
-fn members(bytes: &[u8]) -> Option<(Style, Vec<Member>)> {
-    bytes.starts_with(b"!<arch>\n").then_some(())?;
+fn members<S: Source + ?Sized>(archive: &S) -> Option<(Style, Vec<Member>)> {
+    (*archive.get(0..8)? == *b"!<arch>\n").then_some(())?;
     let mut at = 8;
     let mut style = None;
-    let mut names: Option<&[u8]> = None;
+    let mut names: Option<Cow<'_, [u8]>> = None;
     let mut members: Vec<Member> = Vec::new();
-    while at < bytes.len() {
-        let header = bytes.get(at..at + 60)?;
+    while at < archive.size() {
+        (members.len() < S::MEMBERS).then_some(())?;
+        let header = archive.get(at..at.checked_add(60)?)?;
         (header[58..] == *b"`\n").then_some(())?;
         // GNU ar writes a timestamp before the epoch as a negative number.
         let (negative, mtime) = match header[16..28].strip_prefix(b"-") {
@@ -94,11 +104,22 @@ fn members(bytes: &[u8]) -> Option<(Style, Vec<Member>)> {
         blank_or(&header[40..48], |b| (b'0'..=b'7').contains(b))?;
         let start = at + 60;
         let end = start.checked_add(decimal(&header[48..58])?)?;
-        let member = bytes.get(start..end)?;
+        (end <= archive.size()).then_some(())?;
+        // Before reading a name: a GNU `//` member is still held, so a BSD name
+        // after it would be a second one.
+        let bsd_name = header[..16].strip_prefix(b"#1/");
+        let this = if bsd_name.is_some() {
+            Style::Bsd
+        } else {
+            Style::Gnu
+        };
+        (*style.get_or_insert(this) == this).then_some(())?;
         let first = members.is_empty();
         let no_objects = members.iter().all(|m| m.kind != Kind::Object);
-        let (this, kind, data) = if let Some(len) = header[..16].strip_prefix(b"#1/") {
-            let (name, _) = member.split_at_checked(decimal(len)?)?;
+        let (kind, data) = if let Some(len) = bsd_name {
+            let name_end = start.checked_add(decimal(len)?)?;
+            (name_end <= end).then_some(())?;
+            let name = archive.get(start..name_end)?;
             let (name, padding) =
                 name.split_at(name.iter().position(|&b| b == 0).unwrap_or(name.len()));
             let base = start + name.len() + padding.len();
@@ -112,19 +133,19 @@ fn members(bytes: &[u8]) -> Option<(Style, Vec<Member>)> {
                 object_name(name)?;
                 Kind::Object
             };
-            (Style::Bsd, kind, base..end)
+            (kind, base..end)
         } else {
             let field = header[..16].trim_ascii_end();
             let kind = match field {
                 b"/" if first => Kind::Symbols,
                 b"/SYM64/" if first => Kind::Symbols64,
                 b"//" if names.is_none() && no_objects => {
-                    names = Some(member);
+                    names = Some(archive.get(start..end)?);
                     Kind::Names
                 }
                 _ => {
                     let name = if let Some(offset) = field.strip_prefix(b"/") {
-                        let (names, offset) = (names?, decimal(offset)?);
+                        let (names, offset) = (names.as_deref()?, decimal(offset)?);
                         (offset == 0 || names.get(offset - 1) == Some(&b'\n')).then_some(())?;
                         let entry = names.get(offset..)?;
                         let line = &entry[..memchr::memchr(b'\n', entry)?];
@@ -136,12 +157,11 @@ fn members(bytes: &[u8]) -> Option<(Style, Vec<Member>)> {
                     Kind::Object
                 }
             };
-            (Style::Gnu, kind, start..end)
+            (kind, start..end)
         };
-        (*style.get_or_insert(this) == this).then_some(())?;
         let mut next = end;
         if !next.is_multiple_of(2) {
-            (bytes.get(next) == Some(&b'\n')).then_some(())?;
+            (*archive.get(next..next.checked_add(1)?)? == *b"\n").then_some(())?;
             next += 1;
         }
         members.push(Member {
@@ -155,15 +175,22 @@ fn members(bytes: &[u8]) -> Option<(Style, Vec<Member>)> {
     Some((style?, members))
 }
 
-fn check(bytes: &[u8], mut reference: Range<usize>) -> Option<()> {
-    let (style, members) = members(bytes)?;
+fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<()> {
+    let (style, members) = members(archive)?;
     let objects: Vec<usize> = members
         .iter()
         .filter(|m| m.kind == Kind::Object)
         .map(|m| m.header)
         .collect();
     for member in &members {
-        let data = &bytes[member.data.clone()];
+        // The member with enough of the next one to decide a reference that
+        // starts in this one, as in the whole archive.
+        let end = member.next.checked_add(SHORTEST_REFERENCE - 1)?;
+        // With a BSD name, which is part of the member.
+        let len = member.data.end - member.header - 60;
+        let bytes = archive.get_framed(member.header..end.min(archive.size()), len)?;
+        let base = member.data.start - member.header;
+        let data = &bytes[base..member.data.end - member.header];
         match (member.kind, style) {
             (Kind::Symbols, _) => symbols::<4>(data, &objects)?,
             (Kind::Symbols64, _) => symbols::<8>(data, &objects)?,
@@ -172,24 +199,30 @@ fn check(bytes: &[u8], mut reference: Range<usize>) -> Option<()> {
             (Kind::Object, Style::Gnu) => elf_object(data).map(drop)?,
             (Kind::Object, Style::Bsd) => macho_object(data).map(drop)?,
         }
-        if reference.start >= member.next {
+        if first >= member.next {
+            continue;
+        }
+        let inside = member.next - member.header;
+        let mut found = next_reference(&bytes, first.saturating_sub(member.header))
+            .filter(|reference| reference.start < inside);
+        if found.is_none() {
             continue;
         }
         if member.kind != Kind::Object {
             return None;
         }
         let strings = match style {
-            Style::Gnu => elf_strings(data)?,
+            Style::Gnu => elf_strings(data, S::SECTIONS)?,
             Style::Bsd => vec![cstrings(macho_object(data)?, data)?],
         };
         // The ranges are disjoint and sorted by start, so only the last one
         // starting at or before a reference can contain it.
-        let base = member.data.start;
-        while reference.start < member.next {
+        while let Some(reference) = found {
             let after = strings.partition_point(|s| base + s.start <= reference.start);
             let range = &strings[after.checked_sub(1)?];
             (reference.end <= base + range.end).then_some(())?;
-            reference = next_reference(bytes, reference.end).unwrap_or(bytes.len()..bytes.len());
+            found =
+                next_reference(&bytes, reference.end).filter(|reference| reference.start < inside);
         }
     }
     Some(())
@@ -242,10 +275,12 @@ fn elf_object(data: &[u8]) -> Option<&elf::FileHeader64<LE>> {
 // Uncompressed, read-only, non-executable string sections that no
 // relocation writes to and that share no bytes with another section or the
 // ELF headers. Compressed sections, such as GCC's LTO bytecode, are not
-// inspected and keep their original bytes.
-fn elf_strings(data: &[u8]) -> Option<Vec<Range<usize>>> {
+// inspected and keep their original bytes. An object with more than `most`
+// sections is refused.
+fn elf_strings(data: &[u8], most: usize) -> Option<Vec<Range<usize>>> {
     let header = elf_object(data)?;
     let sections = header.sections(LE, data).ok()?;
+    (sections.len() <= most).then_some(())?;
     // Section names are never rewritten.
     let names = sections.section(SectionIndex(header.shstrndx(LE, data).ok()? as usize));
     (names.ok()?.sh_type(LE) == elf::SHT_STRTAB).then_some(())?;
