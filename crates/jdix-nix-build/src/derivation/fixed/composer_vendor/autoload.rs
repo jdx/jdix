@@ -5,7 +5,7 @@ use super::super::composer_deps::Context;
 use super::classes::Syntax;
 use super::platform::{self, Check};
 use super::templates::{self, fill};
-use super::{Links, LockError, Object, Value, export_string};
+use super::{Links, LockError, Object, Value, export_string, natural_order};
 use crate::BuildError;
 use LockError::Unsupported;
 use md5::{Digest, Md5};
@@ -747,46 +747,14 @@ fn sort<'a, 'b>(mut packages: Vec<&'b Package<'a>>) -> Vec<&'b Package<'a>> {
         let weight = |package: &Package<'_>| weights.get(package.name).copied().unwrap_or(0);
         weight(a)
             .cmp(&weight(b))
-            .then_with(|| natural_order(a.name, b.name))
+            .then_with(|| natural_case_order(a.name, b.name))
     });
     packages
 }
 
 /// `strnatcasecmp` of two package names.
-fn natural_order(left: &str, right: &str) -> Ordering {
-    let digits = |text: &[u8]| text.iter().take_while(|b| b.is_ascii_digit()).count();
-    let trim = |text: &str| {
-        let text = text.as_bytes();
-        let zeros = text.iter().take_while(|b| **b == b'0').count();
-        // The last digit stays.
-        let zeros = zeros.min(digits(text).saturating_sub(1));
-        text[zeros..].to_ascii_uppercase()
-    };
-    let (left, right) = (trim(left), trim(right));
-    let (mut left, mut right) = (&left[..], &right[..]);
-    while let (Some(a), Some(b)) = (left.first(), right.first()) {
-        let run_a = &left[..digits(left)];
-        let run_b = &right[..digits(right)];
-        let order = if run_a.is_empty() || run_b.is_empty() {
-            left = &left[1..];
-            right = &right[1..];
-            a.cmp(b)
-        } else {
-            left = &left[run_a.len()..];
-            right = &right[run_b.len()..];
-            // Digits after a zero are like a fraction.
-            let length = if *a == b'0' || *b == b'0' {
-                Ordering::Equal
-            } else {
-                run_a.len().cmp(&run_b.len())
-            };
-            length.then_with(|| run_a.cmp(run_b))
-        };
-        if order.is_ne() {
-            return order;
-        }
-    }
-    left.len().cmp(&right.len())
+fn natural_case_order(left: &str, right: &str) -> Ordering {
+    natural_order(&left.to_ascii_uppercase(), &right.to_ascii_uppercase())
 }
 
 /// The project's files, with its packages in `vendor`. Nothing outside of both
@@ -1212,7 +1180,7 @@ mod tests {
             "a/x", "a2/x", "A10/x", "b/x-1", "b/x-01", "b/x-2", "b/x-10", "b/y",
         ];
         let mut sorted = names;
-        sorted.sort_by(|a, b| natural_order(a, b));
+        sorted.sort_by(|a, b| natural_case_order(a, b));
         // `01` is less than `1`.
         let expected = [
             "a/x", "a2/x", "A10/x", "b/x-01", "b/x-1", "b/x-2", "b/x-10", "b/y",
