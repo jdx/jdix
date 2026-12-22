@@ -371,6 +371,13 @@ struct Alias {
     links: Links,
 }
 
+impl Alias {
+    /// Whether it is the one of a default branch without another alias.
+    fn is_default(&self) -> bool {
+        self.pretty_version.strip_suffix("-dev") == Some(ANY)
+    }
+}
+
 /// The packages that a package replaces and provides, with their versions.
 #[derive(Debug, Default)]
 struct Links {
@@ -1080,15 +1087,20 @@ fn is_date(numbers: &str) -> bool {
     year >= 4 && rest(&numbers[4..], 0, 0)
 }
 
+/// The version without its build metadata. Nothing if that is empty.
+fn without_build(version: &str) -> Option<&str> {
+    let Some((version, build)) = version.split_once('+') else {
+        return Some(version);
+    };
+    let is_space = |c: char| c.is_ascii_whitespace() || c == '\x0b';
+    let is_valid = !build.is_empty() && !version.ends_with(is_space) && !build.contains(is_space);
+    is_valid.then_some(version)
+}
+
 /// `VersionParser::normalize` for a release or prerelease. Nothing for the
 /// version of a branch.
 fn normalize(version: &str) -> Option<String> {
-    let version = version.trim();
-    // Build metadata.
-    let version = version
-        .split_once('+')
-        .map_or(version, |(version, _)| version);
-    let version = version.to_ascii_lowercase();
+    let version = without_build(version.trim())?.to_ascii_lowercase();
     let version = version.strip_prefix('v').unwrap_or(&version);
     let end = version
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -1154,14 +1166,13 @@ fn normalize_package(version: &str) -> Option<String> {
     if prefix.eq_ignore_ascii_case("dev-") {
         return Some(format!("dev-{}", &version[4..]));
     }
-    let lower = version.to_ascii_lowercase();
-    // Build metadata hides what follows it.
-    let Some(branch) = lower.strip_suffix("dev").filter(|_| !lower.contains('+')) else {
-        return normalize(version);
+    let version = without_build(version)?.to_ascii_lowercase();
+    let Some(branch) = version.strip_suffix("dev") else {
+        return normalize(&version);
     };
     let branch = branch.strip_suffix(['.', '-']).unwrap_or(branch);
     let version = match normalize(branch) {
-        // So does `stable`.
+        // Composer ignores what follows `stable`.
         Some(_) if branch.contains("stable") => return None,
         Some(version) => version,
         None => numeric_branch(branch)?.join("."),
@@ -1290,18 +1301,15 @@ mod tests {
     /// The lists that Composer 2.7.9 and 2.8.12 write for these packages.
     #[test]
     fn orders_the_versions_that_packages_provide() {
-        let provided = |composer: [u32; 3], versions: &[&str]| {
-            let packages: Vec<_> = (10..)
-                .zip(versions)
-                .map(|(n, version)| {
-                    serde_json::json!({
-                        "name": format!("z/p{n}"),
-                        "version": version,
-                        "type": "metapackage",
-                        "provide": { "y/y": "self.version" },
-                    })
-                })
-                .collect();
+        let metapackage = |name: &str, version: &str| {
+            serde_json::json!({
+                "name": name,
+                "version": version,
+                "type": "metapackage",
+                "provide": { "y/y": "self.version" },
+            })
+        };
+        let provided = |composer: [u32; 3], packages: &[serde_json::Value]| {
             let lock = serde_json::json!({ "packages": packages }).to_string();
             let packages = super::super::composer_deps::packages(lock.as_bytes(), true, &().into());
             let packages = packages.expect("packages of the lock");
@@ -1320,16 +1328,49 @@ mod tests {
             "1.010", "1.9", "1.09", "1.10", "1.01", "1.1", "0.9.0", "0.10.0", "1.2.03", "1.2.3",
             "01.2", "1.9",
         ];
+        let packages: Vec<_> = (10..)
+            .zip(&installed)
+            .map(|(n, version)| metapackage(&format!("z/p{n}"), version))
+            .collect();
         for composer in [[2, 7, 9], [2, 8, 3]] {
-            assert_eq!(provided(composer, &installed), installed[..11]);
+            assert_eq!(provided(composer, &packages), installed[..11]);
         }
         let sorted = [
             "0.9.0", "0.10.0", "1.01", "1.010", "1.09", "1.1", "01.2", "1.2.03", "1.2.3", "1.9",
             "1.10",
         ];
         for composer in [[2, 8, 4], [2, 8, 12]] {
-            assert_eq!(provided(composer, &installed), sorted);
+            assert_eq!(provided(composer, &packages), sorted);
         }
+
+        // The alias of a default branch also provides the branch itself, so that
+        // comes before a metapackage, which needs no unpacking.
+        let default_branch = |more: serde_json::Value| {
+            let mut package = serde_json::json!({
+                "name": "a/a",
+                "version": "dev-main",
+                "type": "library",
+                "default-branch": true,
+                "dist": {
+                    "type": "zip", "url": "https://example.invalid/a.zip", "shasum": "",
+                },
+                "provide": { "y/y": "self.version" },
+            });
+            package["extra"] = more;
+            [package, metapackage("b/b", "2.0")]
+        };
+        let packages = default_branch(serde_json::json!({}));
+        let installed = ["9999999-dev", "dev-main", "2.0"];
+        assert_eq!(provided([2, 7, 9], &packages), installed);
+        assert_eq!(provided([2, 8, 3], &packages), installed);
+        let sorted = ["2.0", "9999999-dev", "dev-main"];
+        assert_eq!(provided([2, 8, 4], &packages), sorted);
+        assert_eq!(provided([2, 9, 2], &packages), sorted);
+        let packages = default_branch(serde_json::json!({
+            "branch-alias": { "dev-main": "2.1.x-dev" },
+        }));
+        let installed = ["2.1.x-dev", "2.0", "dev-main"];
+        assert_eq!(provided([2, 7, 9], &packages), installed);
     }
 
     /// As Composer 2.7.9 to 2.11.4 do. Without development packages they leave
@@ -1472,6 +1513,13 @@ mod tests {
             ("5-dev", "5.0.0.0-dev"),
             ("1.0.0-beta2-dev", "1.0.0.0-beta2-dev"),
             ("1.0+build-dev", "1.0.0.0"),
+            ("1.0+b-dev+c", "1.0.0.0"),
+            ("dev-main+build", "dev-main+build"),
+            ("1.x-dev+build", "1.9999999.9999999.9999999-dev"),
+            ("v2.X-DEV+B.1", "2.9999999.9999999.9999999-dev"),
+            ("1.x-dev+a+b-dev", "1.9999999.9999999.9999999-dev"),
+            ("1.0-dev+build", "1.0.0.0-dev"),
+            ("1.0-beta2-dev+b", "1.0.0.0-beta2-dev"),
         ] {
             let found = normalize_package(version);
             assert_eq!(found.as_deref(), Some(normalized), "{version}");
@@ -1483,6 +1531,17 @@ mod tests {
             "x.1-dev",
             "1.2.3.4.x-dev",
             "1.0-stable-dev",
+            "1.0+",
+            "1.0-dev+",
+            "1.x-dev+",
+            "1.x-dev+a b",
+            "1.x-dev +b",
+            "1.x+build",
+            "1.x+build-dev",
+            "main-dev+b",
+            "1.0-dev-+b",
+            "dev+b",
+            "+b",
         ] {
             assert_eq!(normalize_package(version), None, "{version}");
         }

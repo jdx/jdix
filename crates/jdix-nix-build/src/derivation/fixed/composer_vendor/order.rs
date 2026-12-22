@@ -87,7 +87,13 @@ pub(super) fn installed(packages: &[Entry]) -> Option<Order<'_>> {
         if !entry.has_files && last.contains(&entry.name) {
             recorded.push((&entry.links, *entry));
         }
-        recorded.extend(entry.alias.iter().map(|alias| (&alias.links, *entry)));
+        if let Some(alias) = &entry.alias {
+            recorded.push((&alias.links, *entry));
+            // This one also has the links of the branch, with its version.
+            if alias.is_default() {
+                recorded.push((&entry.links, *entry));
+            }
+        }
     }
     let unpacked = others.iter().filter(|entry| entry.has_files);
     recorded.extend(unpacked.map(|entry| (&entry.links, *entry)));
