@@ -982,7 +982,7 @@ fn stage_bash_with_cc(dir: &Path, boot: &LocalObject) -> bool {
 }
 
 #[test]
-fn dev_shell_ignores_home_and_keeps_build_and_pass_as_file_rejected() {
+fn dev_shell_ignores_home_and_keeps_relocated_build_and_pass_as_file_rejected() {
     use jdix_nix_build::BuildPlan;
 
     let temp = tempfile::tempdir().unwrap();
@@ -1002,7 +1002,7 @@ fn dev_shell_ignores_home_and_keeps_build_and_pass_as_file_rejected() {
         Err(BuildError::Unsupported(m)) if m == "passAsFile for HOME"
     ));
 
-    // Package builds (Purpose::Build and Purpose::StoreBuild) with HOME must remain rejected.
+    // A build with relocated inputs sets HOME itself and still refuses one.
     let drv_name = drv_path.strip_prefix("/nix/store/").unwrap();
     let pkg_json = json!({
         "version": 4,
@@ -1013,15 +1013,6 @@ fn dev_shell_ignores_home_and_keeps_build_and_pass_as_file_rejected() {
     let pkg_bytes = serde_json::to_vec(&pkg_json).unwrap();
     assert!(matches!(
         BuildPlan::from_json(&pkg_bytes, temp.path(), &[]),
-        Err(BuildError::Unsupported(m)) if m == "HOME"
-    ));
-    assert!(matches!(
-        jdix_nix_build::BuildGraph::from_json(
-            &pkg_bytes,
-            drv_name,
-            temp.path(),
-            &jdix_nix_build::StoreInputs::default(),
-        ),
         Err(BuildError::Unsupported(m)) if m == "HOME"
     ));
 

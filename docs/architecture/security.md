@@ -71,6 +71,7 @@ Every local build runs under `/usr/bin/bwrap` with:
 Every local build runs under `/usr/bin/sandbox-exec` with:
 
 - Default-deny profile blocking network access, IPC, Mach services (except narrowly scoped derivations requesting `configd`), host files, and process-table sysctls (`kern.proc`)
+- Signals allowed only to processes in the same sandbox, not to your other processes, the launcher or another build (a build can still find out whether a process ID is in use)
 - All filesystem paths supplied strictly as `-D` parameters rather than interpolated into profile text
 - `/usr/bin/env` trampoline to pass derivation variables safely across SIP
 - Outputs moved into a write-protected `.done` staging directory immediately upon exit before auditing and publication

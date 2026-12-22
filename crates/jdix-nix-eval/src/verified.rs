@@ -368,11 +368,15 @@ impl FlakeClosure {
 /// Each `fromJSON` document and ordinary imported module may use up to
 /// 3 MiB. Up to two larger modules may end in a flat set of static bindings,
 /// including inside a let expression or a function argument such as
-/// `makeScope scope (self: { ... })`. Each has a separate allowance of 16 MiB and
-/// 2,097,152 tokens. Up to 32,768 fields, 8,192 tokens per field or wrapper,
-/// 131,072 additional identifiers, 131,072 free variable references and
-/// 131,072 tokens across all forced fields are supported. Reading a file
-/// as text still spends the ordinary aggregate byte budget.
+/// `makeScope scope (self: { ... })`. A let around it may bind further large
+/// flat sets, as node2nix does for shared sources. They don't count as wrapper.
+/// One of these sets has to be flat, and any other set must fit in the wrapper.
+/// A dotted binding may extend a field of a flat set, which forces that field.
+/// Each module has a separate allowance of 16 MiB and 2,097,152 tokens. Up to
+/// 32,768 fields, 8,192 tokens per field or wrapper, 131,072 additional
+/// identifiers, 131,072 free variable references and 131,072 tokens across all
+/// forced fields are supported, shared by all flat sets of a module. Reading a
+/// file as text still spends the ordinary aggregate byte budget.
 ///
 /// A verified `readFile` can index one catalog larger than 3 MiB and up to
 /// three subsequent catalogs of 64 KiB to 3 MiB each, up to 8 MiB combined
