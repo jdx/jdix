@@ -267,6 +267,64 @@ fn an_escaping_path_literal_matches_no_lock() {
     }
 }
 
+// The lock and `outPath` keep the spelling, but only the directory decides
+// whether a flake is above the root and so can repeat its self options.
+#[test]
+fn a_flake_above_the_root_can_set_self_options_through_any_spelling() {
+    const PLAIN: &str = "outputs = { self }: { v = \"a\"; };";
+    let check = |path: &str, target: &str, option: &str| {
+        let root = format!(
+            r#"{{
+              inputs.d.url = "path:{path}";
+              outputs = {{ self, d }}: {{
+                packages.x86_64-linux.default = derivation {{
+                  name = "above"; system = "x86_64-linux"; builder = "/bin/sh";
+                  value = assert d.outPath == "${{self.sourceInfo}}/a/sub/{path}"; d.v;
+                }};
+              }};
+            }}"#
+        );
+        let mut files = Files::from([
+            ("a/sub/flake.nix", root),
+            (
+                "a/sub/flake.lock",
+                lock(json!({"d": node(path, json!([]))}), json!({"d": "d"})),
+            ),
+            ("a/b/value", "b".into()),
+        ]);
+        files.insert(target, format!("{{ {option} {PLAIN} }}"));
+        evaluate(&files, "a/sub", &[])
+    };
+    let no = "inputs.self.submodules = false;";
+    for (path, target) in [
+        ("..", "a/flake.nix"),
+        ("../../a", "a/flake.nix"),
+        ("./../../a/.", "a/flake.nix"),
+        ("../b/..", "a/flake.nix"),
+        ("../../a/b/..", "a/flake.nix"),
+        ("../..", "flake.nix"),
+        ("../../a/..", "flake.nix"),
+    ] {
+        for option in ["", no] {
+            let result = check(path, target, option);
+            assert!(result.is_ok(), "{path} {option}: {:?}", result.err());
+        }
+        // The root's tree was collected without submodules.
+        let err = check(path, target, "inputs.self.submodules = true;").unwrap_err();
+        assert!(mismatched(&err), "{path}: {err}");
+    }
+    // A flake beside or below the root is not above it.
+    for (path, target) in [
+        ("../b", "a/b/flake.nix"),
+        ("../../a/su", "a/su/flake.nix"),
+        ("./s", "a/sub/s/flake.nix"),
+    ] {
+        check(path, target, "").unwrap();
+        let err = check(path, target, no).unwrap_err();
+        assert!(mismatched(&err), "{path}: {err}");
+    }
+}
+
 const PINNED: &str = r#"{
   inputs.lib.url = "github:example/lib";
   outputs = { self, lib }: { inherit (lib) packages; };

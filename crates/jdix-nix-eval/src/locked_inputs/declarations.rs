@@ -105,8 +105,11 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         &expr,
         &raw,
         &urls,
-        &raw.root,
-        &[],
+        Declaring {
+            id: &raw.root,
+            prefix: &[],
+            self_options: true,
+        },
         &BTreeMap::new(),
         &mut BTreeSet::new(),
     )?;
@@ -136,6 +139,16 @@ fn submodule_flag(inputs: &Fields) -> Result<Option<bool>, Error> {
     Err(unsupported("local flake self option"))
 }
 
+/// The flake whose input declarations are checked.
+pub(super) struct Declaring<'a> {
+    pub id: &'a str,
+    /// Input names leading here from the root.
+    pub prefix: &'a [&'a str],
+    /// Whether `inputs.self` can set options, as in the root flake and the
+    /// flakes above it in the same tree.
+    pub self_options: bool,
+}
+
 pub(super) struct CheckedInputs {
     pub overrides: BTreeMap<String, BTreeSet<String>>,
     pub submodules: Option<bool>,
@@ -144,11 +157,11 @@ pub(super) fn check_inputs(
     expr: &Expr,
     raw: &Lock,
     urls: &BTreeMap<&str, String>,
-    id: &str,
-    prefix: &[&str],
+    flake: Declaring<'_>,
     overridden_by_node: &BTreeMap<String, BTreeSet<String>>,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<CheckedInputs, Error> {
+    let Declaring { id, prefix, .. } = flake;
     let node = &raw.nodes[id];
     let empty_overridden = BTreeSet::new();
     let overridden = overridden_by_node.get(id).unwrap_or(&empty_overridden);
@@ -157,7 +170,7 @@ pub(super) fn check_inputs(
     let empty = Fields::default();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
-    let submodules = if prefix.is_empty() || node.ancestor() {
+    let submodules = if flake.self_options {
         submodule_flag(inputs)?
     } else {
         None

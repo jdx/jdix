@@ -488,7 +488,7 @@ The evaluator resolves the path only inside the already verified NAR of the decl
 
 ### Bind a nested flake or a Git root with submodules
 
-`LocalFlake::snapshot_at(root, "benches/pg18_io", include)` captures the complete selected source tree. A direct root input named `nucleus` can declare `inputs.nucleus.url = "path:../.."`, a [relative input](#relative-path-inputs) that leads back to the top of the snapshot. Other spellings of that directory, such as `path:../../.`, work the same way. The evaluator reads that tree's `flake.nix` and shares its Git metadata. No parent directory on the host is opened.
+`LocalFlake::snapshot_at(root, "benches/pg18_io", include)` captures the complete selected source tree. A direct root input named `nucleus` can declare `inputs.nucleus.url = "path:../.."`, a [relative input](#relative-path-inputs) that leads back to the top of the snapshot. Other spellings of that directory, such as `path:../../.` or `path:../../benches/..`, work the same way. The evaluator reads that tree's `flake.nix` and shares its Git metadata. No parent directory on the host is opened.
 
 Call `snapshot.requests_submodules()?` on the initial selection before deciding whether to collect submodules. It reads only the selected snapshot's `flake.nix` using the selected closure profile’s parser limits. Missing or literal false returns false. Malformed and unsupported self options fail. This query never evaluates outputs or authorizes fetching. Recheck the selected declaration after collecting the expanded tree.
 
