@@ -508,7 +508,8 @@ fn checks_out_files_as_committed_with_the_prefetch_of_zon2nix() {
     };
     realize(WITHOUT_ATTRIBUTES).unwrap();
     // An ordinary checkout of the same commit has other contents.
-    assert!(realize("").is_err());
+    let error = realize("").unwrap_err().to_string();
+    assert!(error.contains("source NAR SHA-256 mismatch"), "{error}");
 }
 
 #[test]
