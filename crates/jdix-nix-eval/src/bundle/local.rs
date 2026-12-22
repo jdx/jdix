@@ -83,7 +83,7 @@ impl LocalDir {
         &self,
         relative: &str,
         state: &parse::ParseState,
-    ) -> Result<(&str, &parse::Expr)> {
+    ) -> Result<(&str, &parse::Expr, usize)> {
         if !relative.is_empty() && !store_name(relative) {
             return Err(Error::InvalidSourcePath);
         }
@@ -101,7 +101,7 @@ impl LocalDir {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        Ok((name, expr))
+        Ok((name, expr, entry.bytes.len()))
     }
 
     fn resolve_slot(&self, relative: &str, allow_dir: bool) -> Result<usize> {
