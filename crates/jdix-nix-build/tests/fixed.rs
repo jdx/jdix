@@ -2531,7 +2531,7 @@ fn stored_zip(entries: &[(&str, &[u8])], sums: Sums, order: &[usize], comment: &
         headers.push(header);
     }
     let central: Vec<u8> = order.iter().flat_map(|&i| headers[i].clone()).collect();
-    let count = (entries.len() as u16).to_le_bytes();
+    let count = (order.len() as u16).to_le_bytes();
     let start = out.len() as u32;
     let size = central.len() as u32;
     out.extend(central);
@@ -2693,6 +2693,19 @@ fn fetch_nupkg_writes_entries_in_central_directory_order() {
             unsigned
         );
     }
+}
+
+#[test]
+fn fetch_nupkg_rejects_entries_that_share_their_data() {
+    // Each one alone is valid, but the output would have the data twice.
+    let unsigned = stored_zip(&[ONE, ONE], Sums::Local, &[0, 1], b"");
+    let hash = FixedHash::Flat(sha256(&unsigned));
+    let signed = stored_zip(&[ONE, SIGN], Sums::Local, &[0, 0, 1], b"");
+    let error = fetch_nupkg(&signed, NUPKG_SCRIPT, hash, true).unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("unsupported NuGet package")),
+        "{error}"
+    );
 }
 
 #[test]

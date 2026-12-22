@@ -13,7 +13,8 @@
 //! `InstalledVersions.php`. The caller checks it.
 
 use super::composer_deps::{
-    Archives, COMPOSER_LOCK, ComposerDeps, Context, LockError, Package, bind, has_hook, parse,
+    Archives, COMPOSER_JSON, COMPOSER_LOCK, ComposerDeps, Context, LockError, Package, bind,
+    has_hook, parse,
 };
 use super::npm_deps::{Attributes, read_file, write_file};
 use super::php::{self, Object, Value, export_string, natural_order};
@@ -29,7 +30,6 @@ use std::io::{self, Read};
 use std::path::Path;
 
 const HOOK: &str = "composerVendorHook";
-const COMPOSER_JSON: &str = "composer.json";
 /// `InstalledVersions.php` has about 17 KiB.
 const MAX_INSTALLED_VERSIONS: u64 = 1 << 20;
 

@@ -495,6 +495,12 @@ fn fails_closed_on_unsupported_derivations() {
         ("src", "", "requires src"),
         ("src", &other, "requires src among the inputs"),
         ("composerLock", &other, "requires composerLock among"),
+        ("COMPOSER", "other.json", "COMPOSER is unsupported"),
+        (
+            "COMPOSER_HOME",
+            "/build/home",
+            "COMPOSER_HOME is unsupported",
+        ),
     ] {
         let mut drv = drv.clone();
         drv["env"][key] = json!(value);
@@ -526,6 +532,45 @@ fn fails_closed_on_unsupported_lockfiles() {
             .realize(&deps(repository(false)), &inputs, no_download)
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{reason}: {error}");
+    }
+}
+
+#[test]
+fn refuses_packages_that_composer_takes_from_their_repositories() {
+    let realize = |preferred: Value, get: fn(&str) -> io::Result<Cursor<Vec<u8>>>| {
+        let project = json!({ "config": { "preferred-install": preferred } }).to_string();
+        let dirs = Dirs::new();
+        let inputs = dirs.source(
+            &[("composer.json", &project), ("composer.lock", &lock())],
+            None,
+        );
+        dirs.realize(&deps(repository(false)), &inputs, get)
+            .map(|_| ())
+    };
+    // `acme/two` has a development version.
+    for (preferred, package) in [
+        (json!("source"), "acme/one"),
+        (json!("auto"), "acme/two"),
+        (json!({}), "acme/two"),
+        (json!({ "acme/one": "dist" }), "acme/two"),
+        (json!({ "*": "dist", "ACME/t*o": "source" }), "acme/two"),
+        // The order of the patterns does not matter here.
+        (json!({ "acme/*": "dist", "*/*e": "source" }), "acme/one"),
+    ] {
+        let error = realize(preferred.clone(), no_download).unwrap_err();
+        let reason = format!("has {package}, whose source composer.json prefers");
+        assert!(
+            matches!(&error, BuildError::Unsupported(text) if text.contains(&reason)),
+            "{preferred}: {error}"
+        );
+    }
+    for preferred in [
+        json!(null),
+        json!("dist"),
+        json!({ "*": "dist" }),
+        json!({ "acme/two": "dist", "other/*": "source" }),
+    ] {
+        realize(preferred, get).unwrap();
     }
 }
 
