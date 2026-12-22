@@ -37,17 +37,33 @@ pub(super) struct Archives<'a> {
     canonical: RefCell<BTreeMap<(TreeId, Rc<str>), usize>>,
     bytes: Cell<usize>,
     // Only a verified closure can spend this allowance. The ordinary file
-    // and path counters apply even to this one oversized import.
-    large: Option<LargeImport>,
+    // and path counters apply even to these few oversized imports.
+    large: Option<LargeImports>,
     // Lookup paths cached across all trees, including directories.
     cached: Cell<usize>,
     path_limit: usize,
 }
 
-struct LargeImport {
+struct LargeImports {
     module_bytes: usize,
+    modules: [LargeImport; parse::large::MAX_MODULES],
+}
+
+#[derive(Default)]
+struct LargeImport {
     slot: OnceCell<usize>,
     charged_as_text: Cell<bool>,
+}
+
+impl LargeImports {
+    fn find(&self, slot: usize) -> Option<&LargeImport> {
+        self.modules.iter().find(|m| m.slot.get() == Some(&slot))
+    }
+
+    fn unused(&self) -> Result<&LargeImport> {
+        let mut modules = self.modules.iter();
+        modules.find(|m| m.slot.get().is_none()).ok_or(Error::Limit)
+    }
 }
 
 #[derive(Clone)]
@@ -345,10 +361,9 @@ impl<'a> Bundle<'a> {
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),
-                    large: limits.large_set.then(|| LargeImport {
+                    large: limits.large_set.then(|| LargeImports {
                         module_bytes: limits.module_bytes,
-                        slot: OnceCell::new(),
-                        charged_as_text: Cell::new(false),
+                        modules: Default::default(),
                     }),
                     cached: Cell::new(0),
                     path_limit: limits.paths,
@@ -499,16 +514,17 @@ impl<'a> Archives<'a> {
         if let Some(large) = &self.large
             && file.bytes.len() > large.module_bytes
         {
+            let module = large.find(i);
             if import {
-                // A readFile may already have charged this file as ordinary text.
-                if *large.slot.get_or_init(|| {
-                    large.charged_as_text.set(true);
-                    i
-                }) != i
-                {
-                    return Err(Error::Limit);
+                if module.is_none() {
+                    // A readFile already charged this file as ordinary text.
+                    let module = large.unused()?;
+                    module.slot.set(i).map_err(|_| Error::Limit)?;
+                    module.charged_as_text.set(true);
                 }
-            } else if large.slot.get() == Some(&i) && !large.charged_as_text.get() {
+            } else if let Some(module) = module
+                && !module.charged_as_text.get()
+            {
                 // Importing first must not raise the ordinary readFile budget.
                 self.bytes.set(
                     self.bytes
@@ -516,7 +532,7 @@ impl<'a> Archives<'a> {
                         .checked_sub(file.bytes.len())
                         .ok_or(Error::Limit)?,
                 );
-                large.charged_as_text.set(true);
+                module.charged_as_text.set(true);
             }
         }
         Ok(Some((name.as_ref(), file)))
@@ -546,9 +562,11 @@ impl<'a> Archives<'a> {
         let overflow = self
             .large
             .as_ref()
-            .filter(|large| import && contents.len() > large.module_bytes);
-        let debit = if let Some(large) = overflow {
-            if contents.len() > parse::large::MAX_BYTES || large.slot.get().is_some() {
+            .filter(|large| import && contents.len() > large.module_bytes)
+            .map(LargeImports::unused)
+            .transpose()?;
+        let debit = if overflow.is_some() {
+            if contents.len() > parse::large::MAX_BYTES {
                 return Err(Error::Limit);
             }
             0
@@ -569,8 +587,8 @@ impl<'a> Archives<'a> {
             self.bytes
                 .set(self.bytes.get().checked_sub(debit).ok_or(Error::Limit)?);
         }
-        if let Some(large) = overflow {
-            large.slot.set(i).map_err(|_| Error::Limit)?;
+        if let Some(module) = overflow {
+            module.slot.set(i).map_err(|_| Error::Limit)?;
         }
         slot.get_or_init(|| {
             (
