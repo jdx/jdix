@@ -1,8 +1,10 @@
 mod archive;
+mod beam;
 mod clone;
 mod compact;
 mod dangling;
 mod deep;
+mod elf32;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod existing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -19,9 +21,12 @@ mod link;
 mod nixpkgs;
 mod ocaml;
 mod ocaml_archive;
+mod phar;
 mod sealed;
+mod shell;
 #[cfg(target_os = "macos")]
 mod sign;
+mod split;
 mod stale;
 mod store;
 mod support;

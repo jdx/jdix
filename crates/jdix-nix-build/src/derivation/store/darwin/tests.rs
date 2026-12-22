@@ -51,6 +51,19 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
     fs::create_dir_all(tool.join("bin")).unwrap();
     fs::write(tool.join("bin/sh"), crate::sandbox::test_shell()).unwrap();
     fs::set_permissions(tool.join("bin/sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    // Like nixpkgs' `remove-references-to`, the script knows the store by its
+    // directory alone.
+    fs::write(
+        tool.join("bin/check"),
+        format!(
+            "#!{TOOL}/bin/sh\nfor store in /nix/store; do\n  \
+             case \"$1\" in\n    \
+             \"$store\"/*-*) echo \"$store\" ;;\n    \
+             *) exit 4 ;;\n  esac\ndone\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(tool.join("bin/check"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(tool.join("data"), "tool\n").unwrap();
 
     let probe = dir.join("objects/probe");
@@ -83,6 +96,9 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  return !getcwd(cwd, sizeof cwd) || puts(cwd) < 0;\n\
                }}\n\
                if (argc == 4 && !strcmp(argv[1], \"-ln\")) return symlink(argv[2], argv[3]) != 0;\n\
+               if (argc == 3 && !strcmp(argv[1], \"-mkdir\")) return mkdir(argv[2], 0755) != 0;\n\
+               if (argc == 4 && !strcmp(argv[1], \"-chmod\"))\n\
+                 return chmod(argv[3], strtol(argv[2], NULL, 8)) != 0;\n\
                if (argc == 2)\n\
                  return fstat(1, &out) || fstat(2, &err) || !S_ISFIFO(out.st_mode) || !S_ISFIFO(err.st_mode);\n\
                if (argc == 3) {{\n\
@@ -135,6 +151,7 @@ test "$TMPDIR" = "$NIX_BUILD_TOP" && test "$PWD" = "$NIX_BUILD_TOP"
 test "$HOME" = /homeless-shelter
 test "$out" = "$NIX_STORE/77777777777777777777777777777777-multi"
 test "$tool" = "$NIX_STORE/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool"
+test "$("$tool/bin/check" "$tool")" = "$NIX_STORE"
 read -r line < "$tool/data"
 test "$line" = tool
 read -r line < "$NIX_BUILD_TOP/.attr-$ATTR"
@@ -286,6 +303,52 @@ fn builds_in_a_relocated_store_and_restores_original_paths() {
     let text = fs::read_to_string(&attrs.path).unwrap();
     assert!(text.contains(&format!("\"multi\":\"{OUT}\"")), "{text}");
     assert!(attrs.references.contains(OUT));
+}
+
+/// The builder sees the private paths, and the graph it saves names the store
+/// objects again, with the hashes of their original contents.
+#[test]
+fn saved_reference_graphs_describe_the_store_objects() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let nar_hash = |path: &Path| nix32(&crate::output::nar_digest::<Sha256>(path).unwrap().into());
+    for object in &mut inputs.objects {
+        object.nar_hash = nar_hash(&object.path);
+    }
+    let tool = inputs.objects[0].path.clone();
+    let mut doc = document("plain");
+    let attrs = &mut doc["derivations"][ATTRS];
+    attrs["structuredAttrs"]["exportReferencesGraph"] = json!({ "graph": [OUT] });
+    attrs["args"][2] = json!(format!(
+        "{ATTRS_SCRIPT}\ncase \"$json\" in *\"\\\"path\\\":\\\"$NIX_STORE/{}\\\"\"*) ;; *) exit 4 ;; esac",
+        &OUT[11..]
+    ));
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, ATTRS, &builds, &inputs)
+        .unwrap()
+        .with_input_addressed([TOOL[11..].to_owned()]);
+    let nodes = graph
+        .execute_each_trusted(&mut BuildCache::default(), None)
+        .unwrap();
+    let [(_, multi, _), (_, attrs, _)] = &nodes[..] else {
+        panic!("expected two nodes")
+    };
+    let text = fs::read(&attrs["out"].object.path).unwrap();
+    let saved: Value = serde_json::from_slice(&text).unwrap();
+    let hashes: Vec<_> = saved["graph"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["path"].as_str().unwrap(), o["narHash"].as_str().unwrap()))
+        .collect();
+    let expected = [
+        (OUT, nar_hash(&multi["out"].object.path)),
+        (DEV, nar_hash(&multi["dev"].object.path)),
+        (TOOL, nar_hash(&tool)),
+    ];
+    assert_eq!(hashes, expected.each_ref().map(|(p, h)| (*p, h.as_str())));
 }
 
 /// Planning binds a reference by its longest prefix that names an input, as
@@ -1298,6 +1361,42 @@ fn builder_output_is_reported_line_by_line() {
         })
         .collect();
     assert_eq!(lines, ["one", "two", "three"]);
+}
+
+/// `cp -r` of a store path leaves an output its owner can't write to, and
+/// moving a directory needs write access to it. Nix accepts any mode.
+#[test]
+fn outputs_may_be_unwritable_or_unreadable() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let mut doc = document("");
+    doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+    doc["derivations"][MULTI]["args"][2] = json!(
+        r#"
+        run="$probe/bin/probe"
+        "$run" -mkdir "$out"
+        "$run" -mkdir "$out/closed"
+        echo data > "$out/closed/data"
+        "$run" -chmod 000 "$out/closed/data"
+        "$run" -chmod 000 "$out/closed"
+        "$run" -chmod 555 "$out"
+        "$run" -mkdir "$dev"
+        "$run" -chmod 000 "$dev"
+        "#
+    );
+    let json = serde_json::to_vec(&doc).unwrap();
+    let outputs = BuildGraph::from_json(&json, MULTI, &builds, &inputs)
+        .unwrap()
+        .execute_trusted(&mut BuildCache::default())
+        .unwrap();
+    let out = &outputs["out"].object.path;
+    assert_eq!(
+        fs::read_to_string(out.join("closed/data")).unwrap(),
+        "data\n"
+    );
+    assert_eq!(outputs["dev"].object.path.read_dir().unwrap().count(), 0);
 }
 
 #[test]

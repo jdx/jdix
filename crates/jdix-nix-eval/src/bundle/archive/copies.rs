@@ -190,6 +190,7 @@ impl<'a> Archives<'a> {
                 root: root.into(),
                 copied: Cell::new(false),
                 filtered,
+                closure: None,
                 paths: RefCell::default(),
             })
             .map_err(|_| Error::Capacity)

@@ -111,6 +111,153 @@ fn replay_checks_every_recipe_and_output_in_dependency_order() {
     assert!(graph.replay(&records, &[]).is_err());
 }
 
+fn plan_seed(
+    root: &Path,
+    pool: &Pool,
+    inputs: &StoreInputs,
+    edit: impl FnOnce(&mut Value),
+) -> Result<StorePlan, BuildError> {
+    let mut doc = document();
+    let drv = &mut doc["derivations"][SEED];
+    edit(drv);
+    let drv: Derivation = serde_json::from_value(drv.take()).unwrap();
+    drv.validate_store_build(SEED)?;
+    let context = Context {
+        builds: root,
+        pool,
+        sandbox_paths: &inputs.sandbox_paths,
+        sandboxed: true,
+        cores: None,
+    };
+    StorePlan::prepare(&drv, b"fixture", &context, &inputs.bindings)
+}
+
+#[test]
+fn reference_graphs_are_files_in_the_build_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    // Only the sandbox uses this object.
+    let shell = "/nix/store/cccccccccccccccccccccccccccccccc-shell";
+    inputs.objects.push(LocalObject {
+        store_path: shell.into(),
+        ..inputs.objects[0].clone()
+    });
+    inputs.sandbox_paths = BTreeMap::from([("/bin/sh".into(), format!("{shell}/bin/sh"))]);
+    let pool = Pool::new(&inputs.objects).unwrap();
+    let plan = |value: &str, pass_as_file: &str| {
+        plan_seed(&builds, &pool, &inputs, |drv| {
+            drv["env"]["exportReferencesGraph"] = json!(value);
+            drv["env"]["passAsFile"] = json!(pass_as_file);
+        })
+    };
+    let value = format!("graph {TOOL}/bin env-vars {TOOL}");
+    let graph = format!("{TOOL}\n\n0\n");
+    let expected = [
+        ("env-vars".to_owned(), graph.clone()),
+        ("graph".to_owned(), graph),
+    ];
+    let planned = plan(&value, "").unwrap();
+    assert_eq!(planned.env["exportReferencesGraph"], value);
+    assert_eq!(planned.build_files, expected);
+    // The variable can itself become a file. The graphs stay.
+    let planned = plan(&value, "exportReferencesGraph").unwrap();
+    assert!(!planned.env.contains_key("exportReferencesGraph"));
+    assert_eq!(planned.build_files[..2], expected);
+    assert!(planned.build_files[2].0.starts_with(".attr-"));
+    assert_eq!(planned.build_files[2].1, value);
+    assert!(plan(" ", "").unwrap().build_files.is_empty());
+
+    for (value, reason) in [
+        (format!("graph {shell}"), "not in the input closure"),
+        (format!("graph {TOOL}-other"), "not in the input closure"),
+        (format!(".attrs.json {TOOL}"), "file name"),
+        (format!("graph {TOOL} graph"), "odd number"),
+    ] {
+        let error = plan(&value, "").unwrap_err().to_string();
+        assert!(error.contains(reason), "{value}: {error}");
+    }
+}
+
+#[test]
+fn structured_reference_graphs_are_rendered_before_the_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let tool = &mut inputs.objects[0];
+    let digest = crate::output::nar_digest::<Sha256>(&tool.path).unwrap();
+    tool.nar_hash = nix32(&digest.into());
+    let (nar_hash, path) = (tool.nar_hash.clone(), tool.path.clone());
+    let size = crate::output::nar_size(&path).unwrap();
+    let mut pool = Pool::new(&inputs.objects).unwrap();
+    let plan = |pool: &Pool, graphs: Value| {
+        plan_seed(&builds, pool, &inputs, |drv| {
+            let mut attrs = drv["env"].take();
+            attrs.as_object_mut().unwrap().remove("out");
+            attrs["outputs"] = json!(["out"]);
+            attrs["prefix"] = json!(placeholder("out"));
+            attrs["exportReferencesGraph"] = graphs;
+            drv["structuredAttrs"] = attrs;
+            drv["env"] = json!({"out": "/nix/store/55555555555555555555555555555555-seed"});
+        })
+    };
+    let entry = json!({
+        "closureSize": size,
+        "narHash": nar_hash,
+        "narSize": size,
+        "path": TOOL,
+        "references": [],
+        "valid": true,
+    });
+
+    // Nothing says whether the tool is content-addressed.
+    let graphs = json!({"graph": [TOOL, [TOOL]], "name": TOOL, "outputs": [], ".attrs.json": []});
+    let mut undecided = plan(&pool, graphs.clone()).unwrap();
+    let error = undecided.render_graphs().unwrap_err().to_string();
+    assert!(error.contains("content-addressed"), "{error}");
+
+    pool.add_input_addressed([TOOL[STORE.len()..].to_owned()]);
+    let mut planned = plan(&pool, graphs.clone()).unwrap();
+    // Planning reads no object, so a reused build does not either.
+    assert!(planned.build_files.is_empty());
+    planned.render_graphs().unwrap();
+    let files: BTreeMap<_, _> = planned.build_files.iter().cloned().collect();
+    // A graph called like a file of the build directory is only a key.
+    assert_eq!(
+        files.keys().collect::<Vec<_>>(),
+        [".attrs.json", ".attrs.sh"]
+    );
+    let json: Value = serde_json::from_str(&files[".attrs.json"]).unwrap();
+    assert_eq!(json["graph"], json!([entry]));
+    assert_eq!(json["name"], json!([entry]));
+    assert_eq!(json["outputs"], json!([]));
+    assert_eq!(json[".attrs.json"], json!([]));
+    assert_eq!(json["exportReferencesGraph"], graphs);
+    assert_eq!(
+        json["prefix"],
+        "/nix/store/55555555555555555555555555555555-seed"
+    );
+    let sh = &files[".attrs.sh"];
+    assert!(sh.contains("declare -a outputs=()\n"), "{sh}");
+    assert!(!sh.contains("graph=") && !sh.contains("name="), "{sh}");
+
+    // The object changed after planning.
+    let mut planned = plan(&pool, graphs).unwrap();
+    fs::write(path.join("bin/sh"), "NOT executed").unwrap();
+    let error = planned.render_graphs().unwrap_err().to_string();
+    assert!(error.contains("does not have its NAR hash"), "{error}");
+    assert!(planned.build_files.is_empty());
+
+    for (graphs, reason) in [
+        (
+            json!({"graph": format!("{TOOL}-other")}),
+            "not in the input closure",
+        ),
+        (json!({"graph": null}), "not a path"),
+    ] {
+        let error = plan(&pool, graphs).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
 #[test]
 fn text_right_after_a_bound_store_path_is_not_part_of_its_name() {
     let tmp = tempfile::tempdir().unwrap();
@@ -347,6 +494,68 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
 }
 
 // CI can exercise scheduling, receipts and tree audits without user namespaces.
+/// Nix finds references by hash part alone. An input's hash under another name
+/// keeps that input in the closure, although the path itself names no object.
+/// The sandbox test in tests/store.rs runs a builder that does the same.
+#[test]
+fn an_input_hash_under_another_name_references_the_input() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (builds, mut inputs) = fixture(&root, b"never executed");
+    let tool = &mut inputs.objects[0];
+    crate::output::canonicalize(&tool.path, 0).unwrap();
+    tool.nar_hash = nix32(
+        &crate::output::nar_digest::<Sha256>(&tool.path)
+            .unwrap()
+            .into(),
+    );
+    let renamed = format!("{}-other", &TOOL[..43]);
+    let doc = serde_json::to_vec(&document()).unwrap();
+    let output = BuildGraph::from_json(&doc, ROOT, &builds, &inputs)
+        .unwrap()
+        .run(&mut BuildCache::default(), None, |plan| {
+            fs::create_dir(&plan.directory)?;
+            let path = plan.output_paths()["out"].clone();
+            fs::write(&path, format!("{renamed}\n"))?;
+            crate::output::canonicalize(&path, 0)?;
+            plan.audit()
+        })
+        .unwrap()["out"]
+        .clone();
+    assert_eq!(output.object.references, BTreeSet::from([TOOL.to_owned()]));
+    assert_eq!(output.dangling, BTreeSet::from([renamed.clone()]));
+    let closure: Vec<_> = output
+        .runtime_closure
+        .iter()
+        .map(|o| o.store_path.as_str())
+        .collect();
+    assert_eq!(closure, [output.object.store_path.as_str(), TOOL]);
+
+    // The relocated directories are read-only, so the temporary directory
+    // cannot remove them, also when an assertion fails.
+    struct Prefix(PathBuf);
+    impl Drop for Prefix {
+        fn drop(&mut self) {
+            let _ = jdix_relocate::remove_tree(&self.0);
+        }
+    }
+    let prefix = Prefix(root.join("p"));
+    fs::create_dir(&prefix.0).unwrap();
+    fs::set_permissions(&prefix.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = output.relocate(&prefix.0, &prefix.0).unwrap();
+    assert_eq!(report.dangling, BTreeSet::from([renamed.clone()]));
+    let text = fs::read_to_string(&report.objects[0].path).unwrap();
+    let missing = Path::new(text.trim_end());
+    assert_eq!(missing.as_os_str().len(), renamed.len());
+    assert!(missing.starts_with(&prefix.0) && missing.symlink_metadata().is_err());
+    // The name says that the reference dangles.
+    let name = missing.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with('_'), "{name}");
+}
+
 // Only the opt-in sandbox test above launches a builder.
 #[test]
 fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
@@ -420,6 +629,51 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
         graph.run(&mut cache, None, |_| panic!("cache miss")),
         Err(BuildError::Output(path)) if path == calls[0].1
     ));
+}
+
+#[test]
+fn a_derivation_sets_the_home_of_its_store_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let pool = Pool::new(&inputs.objects).unwrap();
+    let context = Context {
+        builds: &builds,
+        pool: &pool,
+        sandbox_paths: &inputs.sandbox_paths,
+        sandboxed: true,
+        cores: None,
+    };
+    let drv = |extra: &[(&str, &str)]| -> Derivation {
+        let mut doc = document();
+        for (key, value) in extra {
+            doc["derivations"][SEED]["env"][*key] = json!(value);
+        }
+        serde_json::from_value(doc["derivations"][SEED].clone()).unwrap()
+    };
+    let plan = |drv: &Derivation| {
+        drv.validate_store_build(SEED).unwrap();
+        StorePlan::prepare(drv, b"fixture", &context, &inputs.bindings).unwrap()
+    };
+    assert_eq!(plan(&drv(&[])).env["HOME"], "/homeless-shelter");
+    // The value reaches the builder as written, even one that looks like the
+    // build directory or a variable.
+    for home in ["/tmp/x", ".", "", "/build", "$TMPDIR", "/root"] {
+        let drv = drv(&[("HOME", home)]);
+        assert_eq!(plan(&drv).env["HOME"], home);
+        // A build with relocated inputs sets HOME itself.
+        assert!(matches!(drv.validate(SEED), Err(Unsupported(s)) if s == "HOME"));
+    }
+    // A HOME passed as a file leaves the variable alone.
+    let file = plan(&drv(&[("HOME", "/tmp/x"), ("passAsFile", "HOME")]));
+    assert_eq!(file.env["HOME"], "/homeless-shelter");
+    assert!(file.env["HOMEPath"].starts_with("/build/.attr-"));
+    // The other variables a build sets stay reserved.
+    for key in ["PATH", "NIX_STORE", "NIX_BUILD_TOP", "TMPDIR", "PWD"] {
+        assert!(matches!(
+            drv(&[(key, "/tmp/x")]).validate_store_build(SEED),
+            Err(Unsupported(s)) if s == key
+        ));
+    }
 }
 
 #[test]

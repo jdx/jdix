@@ -144,8 +144,27 @@ fn shell_roots_may_restrict_the_outputs_they_never_build() {
         changed.insert(key.into(), json!(value));
         closure.derivations.get_mut(&root).unwrap().json["env"] = json!(changed);
         assert!(
-            matches!(DevShellPlan::new(&closure, &objects), Err(BuildError::Unsupported(m)) if m == key),
+            matches!(DevShellPlan::new(&closure, &objects), Err(BuildError::Unsupported(m)) if m.starts_with(key)),
             "{key}"
+        );
+    }
+}
+
+/// A shell runs with the host's own personality, so even x86_64-linux, which
+/// builds for i686-linux, refuses that shell before it plans any input.
+#[test]
+fn shell_roots_must_be_for_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    let root = closure.drv_path.clone();
+    for system in ["i686-linux", "armv7l-linux"] {
+        let json = &mut closure.derivations.get_mut(&root).unwrap().json;
+        json["system"] = json!(system);
+        json["env"]["system"] = json!(system);
+        let expected = format!("development shell for system {system} on ");
+        assert!(
+            matches!(DevShellPlan::new(&closure, &objects), Err(BuildError::Unsupported(m)) if m.starts_with(&expected)),
+            "{system}"
         );
     }
 }
@@ -963,7 +982,7 @@ fn stage_bash_with_cc(dir: &Path, boot: &LocalObject) -> bool {
 }
 
 #[test]
-fn dev_shell_ignores_home_and_keeps_build_and_pass_as_file_rejected() {
+fn dev_shell_ignores_home_and_keeps_relocated_build_and_pass_as_file_rejected() {
     use jdix_nix_build::BuildPlan;
 
     let temp = tempfile::tempdir().unwrap();
@@ -983,7 +1002,7 @@ fn dev_shell_ignores_home_and_keeps_build_and_pass_as_file_rejected() {
         Err(BuildError::Unsupported(m)) if m == "passAsFile for HOME"
     ));
 
-    // Package builds (Purpose::Build and Purpose::StoreBuild) with HOME must remain rejected.
+    // A build with relocated inputs sets HOME itself and still refuses one.
     let drv_name = drv_path.strip_prefix("/nix/store/").unwrap();
     let pkg_json = json!({
         "version": 4,
@@ -994,15 +1013,6 @@ fn dev_shell_ignores_home_and_keeps_build_and_pass_as_file_rejected() {
     let pkg_bytes = serde_json::to_vec(&pkg_json).unwrap();
     assert!(matches!(
         BuildPlan::from_json(&pkg_bytes, temp.path(), &[]),
-        Err(BuildError::Unsupported(m)) if m == "HOME"
-    ));
-    assert!(matches!(
-        jdix_nix_build::BuildGraph::from_json(
-            &pkg_bytes,
-            drv_name,
-            temp.path(),
-            &jdix_nix_build::StoreInputs::default(),
-        ),
         Err(BuildError::Unsupported(m)) if m == "HOME"
     ));
 

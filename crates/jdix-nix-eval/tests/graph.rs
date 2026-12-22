@@ -87,12 +87,20 @@ fn validates_unused_children_and_rejects_overrides_before_any_evaluation() {
     let app = root(&APP.replace("inputs.direct.value", r#"throw "never""#));
     let mut inputs = trees(&graph);
     assert_eq!(reconcile_all(&app, &lock, &inputs).unwrap(), graph);
+    // Nix 2.36.0 ignores a stale override through any input of the same flake,
+    // even through one that follows the overridden child.
+    let stale = HELPERS.replace(
+        "outputs =",
+        r#"inputs.shared.inputs.dep.follows = "copy"; outputs ="#,
+    );
+    inputs.get_mut("node_1").unwrap().files = root(&stale);
+    assert_eq!(reconcile_all(&app, &lock, &inputs).unwrap(), graph);
     for wrong in [
         HELPERS.replace("sample/library", "sample/unpinned"),
         HELPERS.replace("shared\";", "missing\";"),
         HELPERS.replace(
             "outputs =",
-            r#"inputs.shared.inputs.dep.follows = "copy"; outputs ="#,
+            r#"inputs.shared.inputs.dep.follows = "absent"; outputs ="#,
         ),
         HELPERS.replace("shared, copy", "shared, copy, implicit"),
     ] {
@@ -107,6 +115,44 @@ fn validates_unused_children_and_rejects_overrides_before_any_evaluation() {
     inputs.get_mut("node_2").unwrap().files.clear();
     assert!(matches!(reconcile_all(&app, &lock, &inputs),
         Err(Error::AtNode { node, .. }) if node == "node_2"));
+}
+
+#[test]
+fn only_a_locked_input_may_have_other_top_level_attributes() {
+    let lock = lock().to_string();
+    let graph = resolve(&lock).unwrap();
+    for extra in [
+        "edition = 201909;",
+        "epoch = 201909;",
+        r#"name = "helpers";"#,
+        "description = 1;",
+        r#"unused = throw "never";"#,
+    ] {
+        let with = |text: &str| root(&text.replacen('{', &format!("{{ {extra}"), 1));
+        let mut inputs = trees(&graph);
+        for (label, text) in [("node_1", HELPERS), ("node_2", LEAF)] {
+            inputs.get_mut(label).unwrap().files = with(text);
+        }
+        assert_eq!(
+            reconcile_all(&root(APP), &lock, &inputs).expect(extra),
+            graph
+        );
+        assert!(
+            matches!(
+                reconcile_all(&with(APP), &lock, &trees(&graph)),
+                Err(Error::AtNode { node, .. }) if node == "top"
+            ),
+            "{extra}"
+        );
+        // The input's own declarations must still match the lock.
+        let wrong = HELPERS.replace("sample/library", "sample/unpinned");
+        inputs.get_mut("node_1").unwrap().files = with(&wrong);
+        assert!(reconcile_all(&root(APP), &lock, &inputs).is_err());
+        let missing = LEAF.replace("outputs", "other");
+        inputs.get_mut("node_1").unwrap().files = root(HELPERS);
+        inputs.get_mut("node_2").unwrap().files = with(&missing);
+        assert!(reconcile_all(&root(APP), &lock, &inputs).is_err());
+    }
 }
 
 #[test]

@@ -95,15 +95,19 @@ impl StorePlan {
     /// [Self::execute_unsandboxed] in the store `open` returns, opened again
     /// to check it after the build.
     pub(super) fn execute_unsandboxed_in(
-        self,
+        mut self,
         open: &dyn Fn() -> io::Result<SystemStore>,
     ) -> Result<Built, BuildError> {
+        if self.linux32 {
+            crate::sandbox::check_linux32()?;
+        }
         let system = open()?;
         if !self.kept.is_empty() {
             return Err(Unsupported(
                 "an unsandboxed build cannot recreate an output that is already valid".into(),
             ));
         }
+        self.render_graphs()?;
         warn(&self);
         // The build directory comes first: another build of this plan in the
         // same builds directory stops here, before it can claim anything.
@@ -330,7 +334,11 @@ impl StorePlan {
         let top = build
             .to_str()
             .ok_or_else(|| Invalid("non-UTF-8 build directory".into()))?;
-        let mut command = Command::new(&self.builder);
+        let mut command = if self.linux32 {
+            crate::sandbox::linux32(&self.builder)
+        } else {
+            Command::new(&self.builder)
+        };
         command.env_clear().args(&self.args).current_dir(build);
         for (key, value) in &self.env {
             match value.strip_prefix("/build") {
@@ -371,32 +379,7 @@ fn take_output(claim: &mut Claim, target: &Path) -> io::Result<()> {
     // its owner can't read. Canonicalization lists every directory and the
     // audit reads every file, so open them up; canonicalization resets the
     // file modes anyway.
-    open_up_tree(target, 0)
-}
-
-/// Give this user access to everything in the tree at `path`: search, read
-/// and write on directories, read on files. Links are never followed. The
-/// tree is in the private build directory, its claim finished and its
-/// builder gone, so nothing else changes it meanwhile.
-fn open_up_tree(path: &Path, depth: usize) -> io::Result<()> {
-    if depth > 256 {
-        return Err(io::Error::other("output nested too deeply to open up"));
-    }
-    let meta = path.symlink_metadata()?;
-    let mode = meta.permissions().mode();
-    if meta.is_dir() {
-        if mode & 0o700 != 0o700 {
-            fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o700) & 0o7777))?;
-        }
-        // Close each listing before descending, so a deep tree doesn't hold
-        // a descriptor per level.
-        for name in names(path)? {
-            open_up_tree(&path.join(name), depth + 1)?;
-        }
-    } else if meta.is_file() && mode & 0o400 == 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o400) & 0o7777))?;
-    }
-    Ok(())
+    crate::output::open_up(target, 0)
 }
 
 /// The system store's GC registry, if it has one.

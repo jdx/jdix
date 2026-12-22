@@ -157,8 +157,11 @@ impl<'a> Eval<'a> {
             Fields::Flat(_) => 1,
             Fields::Spans { parts } => parts.len(),
         };
-        // Each incoming field can add itself and split at most one range.
-        let mut parts = Vec::with_capacity(existing + small.len() * 2);
+        // Each incoming field can add itself and split at most one range. The
+        // large set's own fields stay where they are, so they cost nothing.
+        let most = existing + small.len() * 2;
+        self.charge(most * size_of::<Part>())?;
+        let mut parts = Vec::with_capacity(most);
         let mut start = 0;
         for (i, (key, _)) in small.iter().enumerate() {
             let (index, found) = large.index_from(self, start, key)?;
@@ -171,12 +174,13 @@ impl<'a> Eval<'a> {
         }
         large.append(start..large.len(), &mut parts);
         // Once metadata exceeds a quarter of the equivalent flat vector,
-        // compact it. The merge already charged for the entire vector.
+        // compact it, which copies every field.
         let compact = parts.len() > large.len() / 8;
         let fields = Fields::Spans {
             parts: parts.into_boxed_slice(),
         };
         if compact {
+            self.charge(fields.len() * size_of::<Pair>())?;
             let mut result = Vec::with_capacity(fields.len());
             result.extend(fields.iter().cloned());
             return Ok(Rc::new(Fields::Flat(result)));
@@ -211,7 +215,10 @@ mod tests {
             let contiguous = eval
                 .small_update(left.underlying(), right.underlying())
                 .unwrap();
-            assert_eq!(start - mid, mid - eval.budget);
+            // The same comparisons, plus a flat set's one range and two for
+            // each of the eight incoming fields.
+            let ranges = (1 + 2 * 8) * size_of::<Part>();
+            assert_eq!(start - mid, mid - eval.budget + ranges);
             assert!(result.iter().eq(contiguous.iter()));
             let expected: std::collections::BTreeMap<_, _> =
                 left.iter().chain(right.iter()).cloned().collect();
@@ -237,11 +244,17 @@ mod tests {
         let mut set = fields(0..4096, 0);
         let mut flattened = false;
         for i in 0..300 {
+            let start = eval.budget;
             set = eval.sparse_update(set, fields([2 * i], 5000)).unwrap();
+            let paid = start - eval.budget;
             match set.as_ref() {
-                Fields::Flat(_) => flattened = true,
+                Fields::Flat(v) => {
+                    assert!(paid >= size_of_val(v.as_slice()));
+                    flattened = true;
+                }
                 Fields::Spans { parts } => {
                     assert!(parts.len() <= set.len() / 8);
+                    assert!(paid >= size_of_val(parts.as_ref()));
                     assert!(
                         parts
                             .iter()
