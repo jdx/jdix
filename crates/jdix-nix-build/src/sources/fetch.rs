@@ -4,6 +4,7 @@ use jdix_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits, nar_from_tarball};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
@@ -195,17 +196,19 @@ impl FetchedSources {
     }
 
     /// Like [Self::fetch_with], but keep going past an input that cannot be
-    /// had: its type or URL is unsupported, its transfer fails, or it is over
-    /// a size limit. [Self::unavailable] lists each with the reason, and
-    /// evaluating these sources fails with that reason once it needs one of
-    /// them. `builtins.tryEval` does not catch the failure. An input that
-    /// evaluation never reads can thus be missing, as in Nix, which fetches
-    /// an input only when something reads it.
+    /// had: its type or URL is unsupported, its transfer fails, a Git server
+    /// refuses it, or it is over a size limit. [Self::unavailable] lists each
+    /// with the reason, and evaluating these sources fails with that reason
+    /// once it needs one of them. `builtins.tryEval` does not catch the
+    /// failure. An input that evaluation never reads can thus be missing, as
+    /// in Nix, which fetches an input only when something reads it.
     ///
     /// Nothing unverified is accepted. A malformed lock, an archive that does
     /// not match its `narHash`, a malformed archive and a cache failure still
-    /// stop the whole set. An input over its limit spends that much of the
-    /// aggregate budget, which bounds the bytes such inputs can transfer.
+    /// stop the whole set, whether or not evaluation would use the input. An
+    /// input over its limit spends that much of the aggregate budget, and any
+    /// other one spends the bytes received before it failed. This bounds the
+    /// bytes such inputs can transfer.
     ///
     /// The `flake.nix` of an unavailable flake cannot be compared with the
     /// lock, so evaluation also refuses any input locked below it. Every input
@@ -306,7 +309,7 @@ impl FetchedSources {
                 .1
                 .push(label);
         }
-        let mut nar_bytes = MAX_NAR_BYTES;
+        let mut nar_bytes = accept.nar_bytes;
         let mut entries = MAX_ENTRIES;
         let mut downloads = 0;
         let mut nars = Vec::with_capacity(unique.len());
@@ -326,6 +329,14 @@ impl FetchedSources {
             let absent = claims && cache::open(cache, key.1, key.2, false)?.is_none();
             groups.push((key, pin, shared, absent));
         }
+        // Bytes of the current group's responses.
+        let received = Cell::new(0);
+        let mut send = |request: &Request<'_>| {
+            send(request).map(|inner| Received {
+                inner,
+                bytes: &received,
+            })
+        };
         let task = Task::counted("fetching flake inputs", groups.len() as u64);
         for ((url, nar_hash, file), pin, shared, absent) in groups {
             task.message(shared[0]);
@@ -339,10 +350,12 @@ impl FetchedSources {
                     cache::open(cache, nar_hash, file, files > 0)
                 })?
             };
-            let (archive, count) = if let Some(cached) = cached {
-                cache::verify(cached, nar_hash, limits, shared[0], file)?
+            let hit = cached.is_some();
+            received.set(0);
+            let found = if let Some(cached) = cached {
+                cache::verify(cached, nar_hash, limits, shared[0], file)
             } else {
-                let fetched = match &pin.location {
+                match &pin.location {
                     Location::Git {
                         url,
                         rev,
@@ -395,31 +408,37 @@ impl FetchedSources {
                             shared[0]
                         ))),
                     },
-                };
-                let input = match fetched {
-                    Ok(input) => input,
-                    Err(err) => {
-                        let reason = match &err {
-                            BuildError::Fetch { .. } => err.to_string(),
-                            BuildError::Unsupported(reason) | BuildError::SourceLimit(reason) => {
-                                reason.clone()
-                            }
-                            _ => return Err(err),
-                        };
-                        if !accept.unavailable {
-                            return Err(err);
+                }
+            };
+            let input = match found {
+                Ok(input) => input,
+                Err(err) => {
+                    let reason = match &err {
+                        BuildError::Fetch { .. } => err.to_string(),
+                        BuildError::Unsupported(reason) | BuildError::SourceLimit(reason) => {
+                            reason.clone()
                         }
-                        if matches!(err, BuildError::SourceLimit(_)) {
-                            nar_bytes -= transfer_nar(limits, file);
-                        }
-                        for label in shared {
-                            infos.remove(label);
-                            unavailable.insert(label.to_owned(), reason.clone());
-                        }
-                        task.advance(1);
-                        continue;
+                        _ => return Err(err),
+                    };
+                    if !accept.unavailable {
+                        return Err(err);
                     }
-                };
+                    let mut spent = received.get();
+                    if matches!(err, BuildError::SourceLimit(_)) {
+                        spent = spent.max(transfer_nar(limits, file));
+                    }
+                    nar_bytes = nar_bytes.saturating_sub(spent);
+                    for label in shared {
+                        infos.remove(label);
+                        unavailable.insert(label.to_owned(), reason.clone());
+                    }
+                    task.advance(1);
+                    continue;
+                }
+            };
+            let (archive, count) = if hit {
+                input
+            } else {
                 let nar = input.0.nar()?;
                 with_room(&mut nars, &mut files, |_| cache.store(nar_hash, &nar))?;
                 drop(nar);
@@ -504,6 +523,22 @@ impl FetchedSources {
         self.downloads
     }
 
+    // The archive of each label that evaluation may use. An input locked
+    // below an unavailable one is left out: no declaration that leads to it
+    // was compared with the lock.
+    fn usable(&self) -> Result<BTreeMap<&str, usize>, BuildError> {
+        let withheld = if self.unavailable.is_empty() {
+            BTreeMap::new()
+        } else {
+            locked_inputs::withheld(&self.lock, &self.unavailable).map_err(lock_error)?
+        };
+        let labels = self.labels.iter();
+        Ok(labels
+            .filter(|(label, _)| !withheld.contains_key(*label))
+            .map(|(label, index)| (label.as_str(), *index))
+            .collect())
+    }
+
     /// The NARs of fetched flake input trees that `closure` uses directly as
     /// derivation sources (excluding entries already exported in
     /// `closure.generated_sources`), keyed by original store path.
@@ -516,9 +551,9 @@ impl FetchedSources {
         }
         let mut unique = Vec::with_capacity(self.nars.len());
         let mut seen = vec![false; self.nars.len()];
-        for (label, &index) in &self.labels {
+        for (label, index) in self.usable()? {
             if !std::mem::replace(&mut seen[index], true) {
-                unique.push((label.as_str(), index, self.source(label)?));
+                unique.push((label, index, self.source(label)?));
             }
         }
         let mut loaded: Vec<Option<Cow<'_, [u8]>>> = (0..self.nars.len()).map(|_| None).collect();
@@ -555,6 +590,20 @@ impl FetchedSources {
     }
 }
 
+// A response that adds the bytes read from it to `bytes`.
+struct Received<'a, R> {
+    inner: R,
+    bytes: &'a Cell<usize>,
+}
+
+impl<R: Read> Read for Received<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.bytes.set(self.bytes.get().saturating_add(read));
+        Ok(read)
+    }
+}
+
 // What a fetch accepts besides archives it can download and verify.
 #[derive(Clone, Copy)]
 struct Accept {
@@ -562,20 +611,25 @@ struct Accept {
     git: bool,
     /// Record an input that cannot be had instead of failing the set.
     unavailable: bool,
+    /// The NAR bytes of all inputs together.
+    nar_bytes: usize,
 }
 
 impl Accept {
     const ARCHIVES: Self = Self {
         git: false,
         unavailable: false,
+        nar_bytes: MAX_NAR_BYTES,
     };
     const GIT: Self = Self {
         git: true,
         unavailable: false,
+        nar_bytes: MAX_NAR_BYTES,
     };
     const AVAILABLE: Self = Self {
         git: true,
         unavailable: true,
+        nar_bytes: MAX_NAR_BYTES,
     };
 }
 
@@ -757,7 +811,7 @@ fn download<R: Read>(
     if file {
         let pinned = limits
             .pin_file(&archive, nar_hash)
-            .map_err(|err| BuildError::Invalid(format!("source node {label:?}: {err}")))?;
+            .map_err(|err| archive_error(err.kind(), format!("source node {label:?}: {err}")))?;
         return Ok((pinned, 1));
     }
     let unpacked = nar_from_tarball(&archive, nar_hash, limits)

@@ -777,6 +777,75 @@ fn fails_closed_on_server_problems() {
 }
 
 #[test]
+fn a_server_refusal_is_a_failed_fetch_and_not_malformed_data() {
+    let lock = lock(shallow(&fixture()));
+    let cache = super::super::cache::Disabled;
+    let upload = format!("{URL}/git-upload-pack");
+    let refuse_at = |refused: &'static str| {
+        let server = Server::new(fixture().repo);
+        move |request: &Request<'_>| {
+            if request.url.ends_with(refused) {
+                let mut response = Vec::new();
+                pkt::write_line(&mut response, "ERR access denied");
+                return Ok(io::Cursor::new(response));
+            }
+            server.respond(request)
+        }
+    };
+    let side_band = {
+        let mut server = Server::new(fixture().repo);
+        server.mode = Mode::SideBandError;
+        move |request: &Request<'_>| server.respond(request)
+    };
+    type Send<'a> = &'a dyn Fn(&Request<'_>) -> io::Result<io::Cursor<Vec<u8>>>;
+    for (send, reason) in [
+        (
+            &refuse_at("/info/refs?service=git-upload-pack") as Send<'_>,
+            "access denied",
+        ),
+        (&refuse_at("/git-upload-pack"), "access denied"),
+        (&side_band, "not our ref"),
+    ] {
+        let err = FetchedSources::fetch_with(&lock, digest(&lock), &cache, send)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, BuildError::Fetch { url, .. } if url == URL),
+            "{err}"
+        );
+        let inputs = FetchedSources::fetch_available(&lock, digest(&lock), &cache, send).unwrap();
+        let found = &inputs.unavailable()["src"];
+        assert!(found.contains(URL) && found.contains(reason), "{found}");
+    }
+
+    // What the server did send is still checked, whether used or not.
+    let malformed = |request: &Request<'_>| {
+        if request.url == upload {
+            return Ok(io::Cursor::new(b"0010short".to_vec()));
+        }
+        Server::new(fixture().repo).respond(request)
+    };
+    let corrupt = |mode| {
+        let mut server = Server::new(fixture().repo);
+        server.mode = mode;
+        move |request: &Request<'_>| server.respond(request)
+    };
+    for (send, reason) in [
+        (&malformed as Send<'_>, "truncated git pkt-line"),
+        (&corrupt(Mode::CorruptPack), "checksum mismatch"),
+        (&corrupt(Mode::OmitRev), "does not contain the locked rev"),
+    ] {
+        let err = FetchedSources::fetch_available(&lock, digest(&lock), &cache, send)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, BuildError::Invalid(message) if message.contains(reason)),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn checks_every_label_sharing_a_commit() {
     let fixture = fixture();
     let base = deep(&fixture);

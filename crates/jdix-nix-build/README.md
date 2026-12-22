@@ -417,13 +417,13 @@ Labels with identical pins share one download, and `archives()` still returns on
 Nix fetches an input when evaluation first reads it, so a lock can hold inputs that no longer exist or that jdix does not support and still evaluate. `FetchedSources::fetch_available` and `LocalFlake::fetch_available` allow for that. They try every input as `fetch_with` does, but leave out those they cannot have and report each label with its reason in `unavailable()`:
 
 - a locked type, URL or attribute that is not supported
-- a failed transfer
-- a source over the size or entry limits
+- a failed transfer, or a Git server that refuses the request
+- a source over the size or entry limits, whether downloaded, read from the cache or read from a local Git repository
 - a node that locks a `rev` but no `narHash`. Nothing could verify its source, so it is never requested, never read from the cache, and cannot be supplied.
 
 Evaluation goes on without these inputs. If it needs one, it fails with an error that names the input and gives the reason, and `builtins.tryEval` does not catch that error. Everything else still stops the whole set: bytes that do not match their `narHash`, a malformed archive, a malformed lock or a failing cache.
 
-The declarations in every available `flake.nix` are compared with the lock as usual. An unavailable flake's `flake.nix` cannot be read, so the inputs locked below it are unavailable too, even when they were fetched or something else follows them. An unavailable input is tried again on each call, and one that is too large still counts against the limits across all downloads.
+The declarations in every available `flake.nix` are compared with the lock as usual. An unavailable flake's `flake.nix` cannot be read, so the inputs locked below it are unavailable too, even when they were fetched or something else follows them. Their archives are not indexed, and evaluation cannot read them by store path either. An unavailable input is tried again on each call. One that is too large spends its whole limit from the limits across all downloads, and any other one spends the bytes received before it failed.
 
 On Linux and macOS a `SourceCache` may implement `open_file` to return an entry as a file. A directory input is then read once to check its `narHash`, index it and take a SHA-256 digest of every 16 KiB block. The index, link targets and block digests stay in memory, and so does each file body once evaluation has read it. Bodies are read on demand and each block is checked against its digest, so a body first read after its entry changed fails instead of returning other bytes. A body already read keeps serving the bytes it was checked against and is not read again. Keep entries unchanged until the `FetchedSources` is dropped. At most 64 files stay open, and no more than a quarter of the soft `RLIMIT_NOFILE`: further inputs are read into memory and their files closed. A failing `open_file` falls back to `open`. If a cache open or store still runs out of descriptors, a retained input is read into memory, checked again and its file closed, and the operation is retried. An entry streamed this way is read from its start, whatever the file's cursor. Without `open_file`, every input is read into memory.
 

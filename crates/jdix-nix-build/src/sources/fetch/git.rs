@@ -97,7 +97,7 @@ pub(super) fn download<R: Read>(
     limits: TarballLimits,
     label: &str,
 ) -> Result<(PinnedArchive, usize), BuildError> {
-    let fail = |e| failure(label, e);
+    let fail = |e| remote_failure(label, pin.url, e);
     let rev = tree::hex_id(pin.rev.as_bytes())
         .ok_or_else(|| BuildError::Invalid(format!("source node {label:?}: invalid git rev")))?;
     let remote = Remote::connect(send, pin.url, label)?;
@@ -141,7 +141,10 @@ pub(super) fn download<R: Read>(
         let (nar, entries) =
             serialize_tree_with_submodules(send, &objects, &commit.tree, &mut ctx, &fail)?;
         let archive = limits.verify_nar(nar, nar_hash).map_err(|err| {
-            BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
+            super::archive_error(
+                err.kind(),
+                format!("source node {label:?} locked to {nar_hash}: {err}"),
+            )
         })?;
         let entries = archive.entries().max(entries);
         (archive, entries, commit.time)
@@ -183,7 +186,7 @@ fn history_count<R: Read>(
     remote: &Remote<'_>,
     rev: Oid,
 ) -> Result<u64, BuildError> {
-    let fail = |e| failure(remote.label, e);
+    let fail = |e| remote_failure(remote.label, remote.url, e);
     let mut upload = |fetch: Fetch| -> Result<io::Result<Objects>, BuildError> {
         let response = remote.upload(send, rev, fetch)?;
         Ok(packfile(&response).and_then(|pack| pack::parse(&pack, fetch.limits)))
@@ -229,7 +232,7 @@ pub(super) fn resolve<R: Read>(
     limits: TarballLimits,
     label: &str,
 ) -> Result<Resolved, BuildError> {
-    let fail = |e| failure(label, e);
+    let fail = |e| remote_failure(label, url, e);
     let rev = tree::hex_id(rev.as_bytes())
         .ok_or_else(|| BuildError::Invalid(format!("{label}: invalid git rev")))?;
     let remote = Remote::connect(send, url, label)?;
@@ -284,7 +287,7 @@ pub(super) fn ls_refs<R: Read>(
     prefixes: &[String],
     label: &str,
 ) -> Result<Vec<RemoteRef>, BuildError> {
-    let fail = |e| failure(label, e);
+    let fail = |e| remote_failure(label, url, e);
     let remote = Remote::connect(send, url, label)?;
     if !remote.caps.ls_refs {
         return Err(fail(unsupported(
@@ -359,6 +362,19 @@ fn parse_ref_listing(response: &[u8]) -> io::Result<Vec<RemoteRef>> {
 
 fn failure(label: &str, err: io::Error) -> BuildError {
     super::archive_error(err.kind(), format!("source node {label:?}: {err}"))
+}
+
+// As [failure], for data from a Git server. A server that refuses the
+// request has sent nothing to verify, so that is a failed fetch.
+fn remote_failure(label: &str, url: &str, err: io::Error) -> BuildError {
+    if pkt::is_server_error(&err) {
+        BuildError::Fetch {
+            url: super::lock::reference::redact_url(url),
+            source: err,
+        }
+    } else {
+        failure(label, err)
+    }
 }
 
 fn fixed_failure(drv: &str, err: io::Error) -> BuildError {
@@ -521,16 +537,19 @@ fn serialize_tree_with_submodules<R: Read>(
                 return Ok(tree::SubmoduleCheckout::Empty);
             }
             if req.sub_depth >= MAX_SUBMODULE_DEPTH {
-                return Err(fail(invalid("git submodule nesting exceeds limit")));
+                return Err(fail(too_large("git submodule nesting exceeds limit")));
             }
             if fetched_submodules >= MAX_SUBMODULES {
-                return Err(fail(invalid("git submodule count exceeds limit")));
+                return Err(fail(too_large("git submodule count exceeds limit")));
             }
             let sub_url = submodules::resolve_url(req.repo_url, &entry.url).map_err(fail)?;
             fetched_submodules += 1;
             let sub_rev = hex::encode(req.oid);
             let (sub_objects, sub_tree) =
-                fetch_commit_tree(send, &sub_url, &sub_rev, ctx.budget, fail)?;
+                fetch_commit_tree(send, &sub_url, &sub_rev, ctx.budget, &|err| {
+                    let url = super::lock::reference::redact_url(&sub_url);
+                    fail(pkt::in_submodule(err, &url))
+                })?;
             Ok(tree::SubmoduleCheckout::Tree {
                 objects: sub_objects,
                 tree: sub_tree,
@@ -693,6 +712,7 @@ fn fetch_commit_tree<R: Read>(
 
 struct Remote<'a> {
     label: &'a str,
+    url: &'a str,
     caps: Capabilities,
     upload_url: String,
 }
@@ -700,7 +720,7 @@ struct Remote<'a> {
 impl<'a> Remote<'a> {
     fn connect<R: Read>(
         send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
-        url: &str,
+        url: &'a str,
         label: &'a str,
     ) -> Result<Self, BuildError> {
         let base = url.trim_end_matches('/');
@@ -715,10 +735,11 @@ impl<'a> Remote<'a> {
             MAX_ADVERTISEMENT,
             label,
         )?;
-        let caps = capabilities(&advertisement).map_err(|e| failure(label, e))?;
+        let caps = capabilities(&advertisement).map_err(|e| remote_failure(label, url, e))?;
         let upload_url = format!("{base}/git-upload-pack");
         Ok(Self {
             label,
+            url,
             caps,
             upload_url,
         })
@@ -774,7 +795,7 @@ pub(super) fn snapshot<R: Read>(
     let response = remote.upload(send, rev, fetch)?;
     let objects = packfile(&response)
         .and_then(|pack| pack::parse(&pack, fetch.limits))
-        .map_err(|e| failure(label, e))?;
+        .map_err(|e| remote_failure(label, url, e))?;
     let (archive, _, time) = verify_tree(&objects, rev, None, nar_hash, limits, label)?;
     let hash = match nar_hash {
         Some(hash) => hash.to_owned(),
@@ -823,7 +844,10 @@ fn verify_tree(
         }
     };
     let archive = limits.verify_nar(nar, nar_hash).map_err(|err| {
-        BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
+        super::archive_error(
+            err.kind(),
+            format!("source node {label:?} locked to {nar_hash}: {err}"),
+        )
     })?;
     let entries = archive.entries().max(entries);
     Ok((archive, entries, commit.time))

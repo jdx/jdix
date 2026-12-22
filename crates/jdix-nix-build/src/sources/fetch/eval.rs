@@ -3,7 +3,7 @@ use super::FetchedSources;
 use crate::{BuildError, Installable, ResolvedInstallable};
 use jdix_nix_eval::verified::{self, FlakeClosure, SourceOptions};
 use jdix_store::source::LargeSource;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 impl FetchedSources {
     /// Evaluate `packages.<system>.<package>` of the root flake, or
@@ -27,7 +27,8 @@ impl FetchedSources {
     /// archive is indexed here as a [jdix_store::source::LargeSource],
     /// whose limits can reject an archive that [Self::fetch] accepted: in
     /// particular, symlink targets across the whole archive may total at
-    /// most 8 MiB, even outside the selected `dir`. Evaluation supports GitHub and GitLab
+    /// most 8 MiB, even outside the selected `dir`. An archive that only
+    /// inputs below an unavailable one use is not indexed. Evaluation supports GitHub and GitLab
     /// inputs on their default hosts and pinned official stable and unstable
     /// nixexprs archives. A supported pin still needs a verified NAR or a
     /// supported archive decoder. See [verified::flake_closure] for
@@ -128,18 +129,21 @@ impl FetchedSources {
         &self,
         f: impl FnOnce(&BTreeMap<String, &LargeSource<'_>>) -> Result<T, BuildError>,
     ) -> Result<T, BuildError> {
-        let mut sources = BTreeMap::new();
-        let mut verified = Vec::with_capacity(self.nars.len());
-        for archive in &self.nars {
-            verified.push(
-                archive
-                    .index()
-                    .map_err(|err| BuildError::Invalid(format!("source: {err}")))?,
-            );
+        let usable = self.usable()?;
+        let mut verified = BTreeMap::new();
+        for &index in usable.values() {
+            if let Entry::Vacant(slot) = verified.entry(index) {
+                slot.insert(
+                    self.nars[index]
+                        .index()
+                        .map_err(|err| BuildError::Invalid(format!("source: {err}")))?,
+                );
+            }
         }
-        for (label, &index) in &self.labels {
-            sources.insert(label.clone(), &verified[index]);
-        }
+        let sources = usable
+            .iter()
+            .map(|(label, index)| ((*label).to_owned(), &verified[index]))
+            .collect();
         f(&sources)
     }
 }

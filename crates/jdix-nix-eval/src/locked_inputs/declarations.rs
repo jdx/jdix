@@ -387,6 +387,9 @@ fn direct_declaration(
             ("follows", _) => return Ok(false),
             ("flake", Expr::Var(flag, _)) if *flag == node.flake.to_string() => {}
             ("flake", _) => return Ok(false),
+            ("url" | "type", _) => {
+                literal(declaration, key)?;
+            }
             (_, expr) if literal_scalar(expr) => {}
             _ => return Ok(false),
         }

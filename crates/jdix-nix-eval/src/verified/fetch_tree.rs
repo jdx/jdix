@@ -131,7 +131,9 @@ pub struct SourceOptions<'a> {
     /// `builtins.tryEval` cannot catch. Listing input names does not need
     /// them. Declarations inside an unavailable flake cannot be compared with
     /// the lock, so inputs locked below it are unavailable too, even when
-    /// another flake follows one of them and its archive is in `inputs`.
+    /// another flake follows one of them. Their archives may be left out of
+    /// `inputs`. One that is supplied must match its pin, but evaluation
+    /// cannot read it, not even by its store path.
     pub unavailable: Option<&'a BTreeMap<String, String>>,
 }
 

@@ -126,7 +126,7 @@ pub(super) fn source_error(label: &str, err: ReadNarError) -> BuildError {
     match err {
         ReadNarError::Read(err) => BuildError::Io(err),
         ReadNarError::Invalid(err) => {
-            BuildError::Invalid(format!("cached source node {label:?}: {err}"))
+            super::archive_error(err.kind(), format!("cached source node {label:?}: {err}"))
         }
     }
 }

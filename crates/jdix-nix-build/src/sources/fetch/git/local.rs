@@ -5,7 +5,7 @@
 
 use super::pack::{Kind, Objects, Oid, object_id};
 use super::tree::{self, Node};
-use super::{MAX_HISTORY_OBJECTS, failure, invalid, unsupported};
+use super::{MAX_HISTORY_OBJECTS, failure, invalid, too_large, unsupported};
 use crate::BuildError;
 use jdix_store::source::{PinnedArchive, TarballLimits};
 use std::collections::{BTreeMap, HashSet};
@@ -170,7 +170,7 @@ pub(in crate::sources::fetch) fn read(
     let nar_hash = jdix_store::source::nar_hash(&nar);
     let archive = limits
         .verify_nar(nar, &nar_hash)
-        .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?;
+        .map_err(|err| super::super::archive_error(err.kind(), format!("{label}: {err}")))?;
     Ok(LocalCommit {
         archive,
         entries,
@@ -210,7 +210,7 @@ fn load_tree(
         used.objects += 1;
         used.bytes = used.bytes.saturating_add(data.len());
         if used.objects > budget.objects || used.bytes > budget.bytes {
-            return Err(fail(invalid("source archive exceeds size limit")));
+            return Err(fail(too_large("source archive exceeds size limit")));
         }
         Ok(())
     };

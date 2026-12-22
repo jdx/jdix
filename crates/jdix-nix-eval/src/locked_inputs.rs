@@ -38,9 +38,11 @@ pub use release::nixos_release_path;
 pub(crate) use source::sha256_sri as valid_nar_hash;
 pub use source::{Forge, Source};
 pub(crate) use trees::Prepared;
-pub use trees::{FlakeInput, reconcile_all, reconcile_all_with_overrides};
 #[cfg(feature = "verified-sources")]
-pub(crate) use trees::{check_archives, withheld};
+pub(crate) use trees::check_archives;
+#[cfg(feature = "verified-sources")]
+pub use trees::withheld;
+pub use trees::{FlakeInput, reconcile_all, reconcile_all_with_overrides};
 
 /// Labels are local to this lock. Two edges to one label share a single node.
 #[derive(Debug, Clone, PartialEq, Eq)]

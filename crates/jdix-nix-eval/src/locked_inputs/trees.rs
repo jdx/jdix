@@ -152,15 +152,21 @@ pub(crate) fn check_archives(
 
 /// The labels evaluation must not use, each with the reason: the
 /// `unavailable` ones, and every node locked below one, as no declaration
-/// that leads to it could be compared with the lock.
+/// that leads to it could be compared with the lock. A label that is not in
+/// the lock is an error.
 #[cfg(feature = "verified-sources")]
-pub(crate) fn withheld(lock: &str, unavailable: &Unavailable) -> Result<Unavailable, Error> {
+pub fn withheld(
+    lock: &str,
+    unavailable: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, Error> {
     let raw = wire::parse(lock)?;
     let mut found = unavailable.clone();
     for (top, reason) in unavailable {
         let mut pending = vec![top];
         while let Some(label) = pending.pop() {
-            for edge in raw.nodes[label].inputs.values() {
+            let node = raw.nodes.get(label);
+            let node = node.ok_or_else(|| Error::MissingNode(label.clone()))?;
+            for edge in node.inputs.values() {
                 if let wire::Input::Direct(child) = edge
                     && !found.contains_key(child)
                 {

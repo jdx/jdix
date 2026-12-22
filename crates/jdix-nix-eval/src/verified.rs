@@ -601,8 +601,18 @@ fn run_locked(
     let unavailable = options.unavailable.unwrap_or(&none);
     let (graph, alias) =
         locked_inputs::in_snapshot(lock, root_dir, unavailable).map_err(invalid)?;
-    let archives = graph.nodes.len() - 1 - usize::from(alias.is_some()) - unavailable.len();
-    if inputs.len() != archives || inputs.keys().any(|label| unavailable.contains_key(label)) {
+    let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
+    let locks = |label: &String| graph.nodes.get(label).is_some_and(|n| n.source.is_some());
+    // An archive below an unavailable input may be left out, no other.
+    let missing = |label: &String| !inputs.contains_key(label) && !withheld.contains_key(label);
+    if inputs
+        .keys()
+        .any(|label| !locks(label) || unavailable.contains_key(label))
+        || graph
+            .nodes
+            .keys()
+            .any(|label| locks(label) && missing(label))
+    {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     if options.overridden_inputs.is_empty() {
@@ -626,15 +636,16 @@ fn run_locked(
         if unavailable.contains_key(label) {
             continue;
         }
+        let unused = withheld.contains_key(label);
         let Some(pin) = &node.source else {
             if label != &graph.root {
                 trees.insert(label.clone(), (TreeId::archive(0), "flake.nix".into()));
             }
             continue;
         };
-        let archive = inputs
-            .get(label)
-            .ok_or_else(|| invalid(locked_inputs::Error::SourceSet))?;
+        let Some(archive) = inputs.get(label) else {
+            continue;
+        };
         let file = pin.forge == locked_inputs::Forge::GithubFile;
         if archive.nar_hash() != pin.nar_hash
             || !matches!(
@@ -649,6 +660,11 @@ fn run_locked(
             )
         {
             return Err(invalid(locked_inputs::Error::InvalidSource(label.clone())));
+        }
+        // Mounting a tree lets any expression reach it by its store path,
+        // so one whose pin was never compared with a declaration stays out.
+        if unused {
+            continue;
         }
         let path = match &pin.dir {
             Some(dir) => format!("{dir}/flake.nix"),
@@ -678,7 +694,6 @@ fn run_locked(
             unavailable,
         )
         .map_err(invalid)?;
-        let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             if withheld.contains_key(label) {

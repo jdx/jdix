@@ -1,6 +1,6 @@
 //! Parse `.gitmodules` files and resolve submodule URLs for native `fetchgit`.
 
-use super::{invalid, unsupported};
+use super::{invalid, too_large, unsupported};
 use std::collections::BTreeMap;
 use std::io;
 
@@ -25,7 +25,7 @@ struct RawSubmodule {
 /// normalized repository-relative submodule path.
 pub(super) fn parse_gitmodules(data: &[u8]) -> io::Result<BTreeMap<String, Submodule>> {
     if data.len() > MAX_GITMODULES_BYTES {
-        return Err(invalid(".gitmodules exceeds size limit"));
+        return Err(too_large(".gitmodules exceeds size limit"));
     }
     let text = std::str::from_utf8(data).map_err(|_| invalid(".gitmodules is not valid UTF-8"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);

@@ -163,6 +163,76 @@ fn an_input_below_a_missing_flake_is_not_used_unchecked() {
 }
 
 #[test]
+fn an_input_below_a_missing_flake_has_no_store_path_either() {
+    let data = Fixture::new();
+    let lock = data.lock(json!({ "lib": "lib", "parent": "parent" }));
+    let child = LargeSource::verify(&data.child.nar, &data.child.hash).unwrap();
+    let path = child.source_path().unwrap();
+    let with_src = |src: &str| {
+        let src = format!("src = {src};\n          builder =");
+        root("", r#""uses-path""#).replace("builder =", &src)
+    };
+    let file = format!(r#"builtins.path {{ path = "{path}/flake.nix"; name = "x"; }}"#);
+    let all = [
+        ("lib", &data.lib),
+        ("child", &data.child),
+        ("parent", &data.parent),
+    ];
+    for src in [
+        file.clone(),
+        format!(r#"builtins.appendContext "{path}" {{ "{path}" = {{ path = true; }}; }}"#),
+        format!(r#"builtins.readFile "{path}/flake.nix""#),
+    ] {
+        let flake = with_src(&src);
+        // Reading a file of a plain string is refused either way.
+        let complete = data.run(&flake, &lock, &all, &[]);
+        assert_eq!(complete.is_ok(), !src.contains("readFile"), "{src}");
+        let without = data
+            .run(&flake, &lock, &all[..2], &["parent"])
+            .err()
+            .unwrap_or_else(|| panic!("{src}"));
+        // Supplying the archive makes no difference to evaluation.
+        let alone = data
+            .run(&flake, &lock, &all[..1], &["parent"])
+            .err()
+            .unwrap_or_else(|| panic!("{src}"));
+        assert_eq!(without.to_string(), alone.to_string(), "{src}");
+    }
+    // The same tree stays readable through a label that was checked.
+    let mut parent = github("parent", &data.parent.hash);
+    parent["inputs"] = json!({ "child": "child" });
+    let nodes = json!({
+        "lib": github("lib", &data.child.hash),
+        "parent": parent,
+        "child": github("child", &data.child.hash),
+    });
+    let lock = super::lock(nodes, json!({ "lib": "lib", "parent": "parent" }));
+    let inputs = [("lib", &data.child), ("child", &data.child)];
+    data.run(&with_src(&file), &lock, &inputs, &["parent"])
+        .unwrap();
+}
+
+#[test]
+fn an_archive_below_a_missing_flake_is_optional_but_still_checked() {
+    let data = Fixture::new();
+    let lock = data.lock(json!({ "lib": "lib", "parent": "parent" }));
+    let flake = root("", "inputs.lib.name");
+    let given = [("lib", &data.lib), ("child", &data.child)];
+    let with = data.run(&flake, &lock, &given, &["parent"]).unwrap();
+    let without = data.run(&flake, &lock, &given[..1], &["parent"]).unwrap();
+    assert_eq!(with.drv_path, without.drv_path);
+    for given in [
+        // Not the locked bytes.
+        &[("lib", &data.lib), ("child", &data.parent)][..],
+        // The checked input is still required.
+        &given[1..],
+    ] {
+        let err = data.run(&flake, &lock, given, &["parent"]).unwrap_err();
+        assert!(matches!(err.root(), Error::Inputs(_)), "{err}");
+    }
+}
+
+#[test]
 fn a_missing_input_leaves_every_other_declaration_checked() {
     let mut data = Fixture::new();
     let inputs = json!({ "lib": "lib", "parent": "parent" });
@@ -209,7 +279,8 @@ fn missing_labels_must_be_lock_nodes_without_an_archive() {
         (&all[..], "unknown"),
         (&all[..2], "unknown"),
         (&all[..], "root"),
-        (&all[..1], "parent"),
+        (&all[1..], "child"),
+        (&all[2..], "parent"),
     ] {
         let err = data.run(&flake, &lock, given, &[missing]).unwrap_err();
         assert!(matches!(err.root(), Error::Inputs(_)), "{missing}: {err}");
@@ -248,6 +319,42 @@ fn an_input_of_an_unsupported_kind_can_be_missing() {
         let run = |name| data.run(&flake(url, name), &lock, &inputs, &["parent"]);
         assert_eq!(names(&run("inputs.lib.name").unwrap()), ["lib"]);
         unavailable(run("inputs.parent.name").unwrap_err(), "parent");
+    }
+}
+
+#[test]
+fn a_missing_input_is_declared_with_a_literal_reference() {
+    let data = Fixture::new();
+    let url = "https://example.com/repo";
+    let nodes = json!({
+        "lib": github("lib", &data.lib.hash),
+        "parent": {
+            "locked": { "type": "hg", "url": url, "rev": REV, "narHash": data.parent.hash },
+            "original": { "type": "hg", "url": url },
+        },
+    });
+    let lock = lock(nodes, json!({ "lib": "lib", "parent": "parent" }));
+    let run = |declared: &str| {
+        let flake = root("", "inputs.lib.name")
+            .replace(r#"inputs.parent.url = "github:example/parent";"#, declared);
+        data.run(&flake, &lock, &[("lib", &data.lib)], &["parent"])
+    };
+    for declared in [
+        r#"inputs.parent.url = "hg+https://example.com/repo";"#,
+        r#"inputs.parent = { type = "hg"; url = "https://example.com/repo"; };"#,
+        r#"inputs.parent = { type = "hg"; url = "https://example.com/repo"; revCount = 1; };"#,
+    ] {
+        assert_eq!(names(&run(declared).unwrap()), ["lib"], "{declared}");
+    }
+    for declared in [
+        "inputs.parent.url = 1;",
+        "inputs.parent.url = true;",
+        "inputs.parent.type = 1;",
+        r#"inputs.parent = { type = true; url = "https://example.com/repo"; };"#,
+        r#"inputs.parent = { type = "hg"; url = 1; };"#,
+    ] {
+        let err = run(declared).unwrap_err();
+        assert!(matches!(err.root(), Error::Inputs(_)), "{declared}: {err}");
     }
 }
 

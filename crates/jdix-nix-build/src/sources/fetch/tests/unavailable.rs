@@ -1,7 +1,8 @@
 //! Inputs that cannot be had, and evaluation that does or does not need them.
 use super::{FetchedSources, MemoryCache, REV, Request, digest, flake_tarball, github, sri};
 use crate::BuildError;
-use jdix_store::source::{nar_from_files, nar_hash};
+use crate::sources::fetch::{Accept, MAX_NAR_BYTES, SourceCache};
+use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
 use std::io::{self, Read};
 
@@ -230,7 +231,9 @@ fn oversized_inputs_spend_the_aggregate_budget() {
     header.set_size(2 << 30);
     header.set_cksum();
     let large = header.as_bytes().to_vec();
-    for (count, fits) in [(3, true), (4, false)] {
+    // How many inputs of the largest size fit, which depends on the platform.
+    let room = MAX_NAR_BYTES / LargeSource::MAX_NAR;
+    for (count, fits) in [(room - 1, true), (room, false)] {
         // Downloads run in URL order, so "lib" from GitHub comes last.
         let mut nodes = json!({
             "root": {"inputs": {"lib": "lib"}},
@@ -293,4 +296,190 @@ fn a_node_without_a_hash_is_never_requested() {
             assert!(err.contains("\"gone\"") && err.contains("narHash"), "{err}");
         }
     }
+}
+
+// A lock whose "gone" input is a plain file.
+fn gone_file(hash: &str) -> (String, &'static str) {
+    let url = "https://github.com/demo/repo/raw/abcdef1/list.json";
+    let node = json!({
+        "flake": false,
+        "locked": {"type": "file", "url": url, "narHash": hash},
+        "original": {"type": "file", "url": url},
+    });
+    (
+        lock_with(node),
+        r#"url = "file+https://github.com/demo/repo/raw/abcdef1/list.json"; flake = false;"#,
+    )
+}
+
+fn over_limit(err: Option<BuildError>) -> String {
+    match err {
+        Some(BuildError::SourceLimit(reason)) => reason,
+        Some(err) => panic!("not a limit: {err}"),
+        None => panic!("the limit was ignored"),
+    }
+}
+
+#[test]
+fn a_file_that_only_its_archive_takes_over_the_limit_is_unavailable() {
+    // The 64 MiB limit covers the archive, which adds a header to the file.
+    let (lock, declared) = gone_file(&sri(b"never compared"));
+    let send = serve(|| Ok(Box::new(io::repeat(b'x').take(64 << 20))));
+    let cache = MemoryCache::default();
+    over_limit(FetchedSources::fetch_with(&lock, digest(&lock), &cache, &send).err());
+    let cache = MemoryCache::default();
+    let inputs = FetchedSources::fetch_available(&lock, digest(&lock), &cache, &send).unwrap();
+    assert!(inputs.unavailable()["gone"].contains("size limit"));
+    evaluate(&inputs, declared, "inputs.lib.name").unwrap();
+}
+
+#[test]
+fn a_cached_input_over_the_limit_is_unavailable() {
+    struct Endless(MemoryCache, String);
+    impl SourceCache for Endless {
+        fn open(&self, hash: &str) -> io::Result<Option<Box<dyn Read + '_>>> {
+            if hash == self.1 {
+                return Ok(Some(Box::new(io::repeat(0))));
+            }
+            self.0.open(hash)
+        }
+
+        fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+            self.0.store(hash, nar)
+        }
+    }
+    let hash = sri(b"never compared");
+    let (lock, declared) = gone_file(&hash);
+    let send = serve(|| panic!("the entry is cached"));
+    let cache = Endless(MemoryCache::default(), hash);
+    let reason = over_limit(FetchedSources::fetch_with(&lock, digest(&lock), &cache, &send).err());
+    let cache = Endless(MemoryCache::default(), cache.1);
+    let inputs = FetchedSources::fetch_available(&lock, digest(&lock), &cache, &send).unwrap();
+    assert_eq!(inputs.unavailable()["gone"], reason);
+    evaluate(&inputs, declared, "inputs.lib.name").unwrap();
+    let err = evaluate(&inputs, declared, "builtins.readFile inputs.gone").unwrap_err();
+    assert!(err.to_string().contains(&reason), "{err}");
+}
+
+#[test]
+fn failed_transfers_spend_the_aggregate_budget() {
+    // Sends some bytes, then fails.
+    struct Broken(io::Take<io::Repeat>);
+    impl Read for Broken {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(io::ErrorKind::ConnectionReset.into()),
+                read => Ok(read),
+            }
+        }
+    }
+    // Downloads run in URL order, so "gone" comes before "lib".
+    let url = "https://a.example/gone.tar";
+    let lock = lock_with(json!({
+        "flake": false,
+        "locked": {"type": "tarball", "url": url, "narHash": sri(b"gone")},
+        "original": {"type": "tarball", "url": url},
+    }));
+    let lib = nar_from_files([("flake.nix", LIB_FLAKE, false)])
+        .unwrap()
+        .len();
+    let broken: fn(u64) -> Response = |sent| Ok(Box::new(Broken(io::repeat(0).take(sent))));
+    // A complete transfer of a kind this crate cannot unpack counts as well.
+    let zip: fn(u64) -> Response =
+        |sent| Ok(Box::new(b"PK\x03\x04".chain(io::repeat(0).take(sent - 4))));
+    for gone in [broken, zip] {
+        for (sent, fits) in [(1000, true), (1001, false), (100_000, false)] {
+            let accept = Accept {
+                nar_bytes: lib + 1000,
+                ..Accept::AVAILABLE
+            };
+            let cache = MemoryCache::default();
+            let send = serve(|| gone(sent));
+            let inputs =
+                FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 0, send).unwrap();
+            let found = inputs.unavailable();
+            assert!(found.contains_key("gone"), "{found:?}");
+            assert_eq!(!found.contains_key("lib"), fits, "{sent}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn an_archive_below_an_unavailable_flake_is_not_indexed() {
+    // Evaluation accepts at most 8 MiB of link targets in one archive.
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(LIB_FLAKE.len() as u64);
+    tar.append_data(&mut header, "deep/flake.nix", LIB_FLAKE)
+        .unwrap();
+    for index in 0..2100 {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_mode(0o777);
+        header.set_size(0);
+        tar.append_link(&mut header, format!("deep/{index:04}"), "a".repeat(4000))
+            .unwrap();
+    }
+    let deep = tar.into_inner().unwrap();
+    let limits = jdix_store::source::TarballLimits::default();
+    let (_, hash) = jdix_store::source::nar_from_unpinned_tarball(&deep, limits).unwrap();
+
+    let node = |repo: &str, hash: &str| {
+        json!({
+            "locked": {"type": "github", "owner": "demo", "repo": repo, "rev": REV, "narHash": hash},
+            "original": {"type": "github", "owner": "demo", "repo": repo},
+        })
+    };
+    let fetch = |shared: bool| {
+        let mut gone = gone_node();
+        gone["inputs"] = json!({"deep": "deep"});
+        let mut lock: Value = serde_json::from_str(&lock_with(gone)).unwrap();
+        lock["nodes"]["deep"] = node("deep", &hash);
+        if shared {
+            lock["nodes"]["root"]["inputs"]["again"] = json!("again");
+            lock["nodes"]["again"] = node("deep", &hash);
+        }
+        let lock = lock.to_string();
+        let send = |request: &Request<'_>| -> Response {
+            if request.url.starts_with("https://github.com/demo/deep/") {
+                return Ok(Box::new(io::Cursor::new(deep.clone())));
+            }
+            serve(refused)(request)
+        };
+        FetchedSources::fetch_available(&lock, digest(&lock), &MemoryCache::default(), send)
+            .unwrap()
+    };
+    let inputs = fetch(false);
+    assert_eq!(inputs.unavailable().len(), 1);
+    assert!(inputs.labels().any(|label| label == "deep"));
+    let root = nar_from_files([
+        ("flake.lock", inputs.lock().as_bytes(), false),
+        (
+            "flake.nix",
+            br#"{
+              inputs.lib.url = "github:demo/lib";
+              inputs.gone.url = "gitlab:demo/gone";
+              outputs = inputs: {
+                packages.x86_64-linux.default = derivation {
+                  name = "demo"; system = "x86_64-linux"; builder = "/never"; src = inputs.lib;
+                };
+              };
+            }"#
+            .as_slice(),
+            false,
+        ),
+    ])
+    .unwrap();
+    let closure = inputs
+        .closure(&root, &nar_hash(&root), "x86_64-linux", "default")
+        .unwrap();
+    let planned = inputs.plan_sources(&closure).unwrap();
+    assert_eq!(planned.len(), 1);
+
+    // The same archive is indexed for a label that evaluation can use.
+    let err = fetch(true)
+        .closure(&root, &nar_hash(&root), "x86_64-linux", "default")
+        .unwrap_err();
+    assert!(err.to_string().contains("link targets exceed"), "{err}");
 }

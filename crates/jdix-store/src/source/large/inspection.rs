@@ -1,6 +1,6 @@
 //! Authenticate a complete directory NAR without retaining unselected bodies.
 use super::{Kind, LargeSource, MAX_LINK_BYTES, ReadNarError, resolve_path};
-use crate::nar::{self, Root, Sink, invalid};
+use crate::nar::{self, Root, Sink, invalid, too_large};
 use crate::source::{MAX_PATH, MAX_PATH_BYTES, TarballLimits, VerifiedSource, validate_path};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufReader, Read};
@@ -146,7 +146,7 @@ impl TarballLimits {
         })?;
         let bytes = max + 1 - stream.inner.limit() as usize;
         if bytes > max {
-            return Err(ReadNarError::Invalid(invalid(
+            return Err(ReadNarError::Invalid(too_large(
                 "source NAR exceeds size limit",
             )));
         }

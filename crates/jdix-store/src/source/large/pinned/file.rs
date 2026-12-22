@@ -3,7 +3,7 @@
 //! each fixed-size block. Later reads check every block they touch against
 //! those digests, so a file changed after verification fails closed.
 use super::{Data, PinnedArchive, ReadNarError};
-use crate::nar::invalid;
+use crate::nar::{invalid, too_large};
 use crate::source::{LargeSource, Positioned, RootPolicy, Scan, TarballLimits, VerifiedSource};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -185,7 +185,7 @@ impl TarballLimits {
             let scan = match scan {
                 Ok(scan) => scan,
                 Err(_) if input.oversized => {
-                    return Err(ReadNarError::Invalid(invalid(
+                    return Err(ReadNarError::Invalid(too_large(
                         "exceeds the remaining byte budget",
                     )));
                 }
@@ -257,7 +257,7 @@ impl Chunks<'_, '_> {
         buf.truncate(len);
         if self.read + len as u64 > self.max {
             self.oversized = true;
-            return Err(invalid("source NAR exceeds size limit"));
+            return Err(too_large("source NAR exceeds size limit"));
         }
         // An empty refill at the end keeps the consumed position, so a NAR
         // that ends on a chunk boundary still reports its own size.

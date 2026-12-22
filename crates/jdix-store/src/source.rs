@@ -338,7 +338,7 @@ impl<'a> VerifiedSource<'a> {
 
     fn check_digest(nar: &[u8], nar_hash: &str, max_nar: usize) -> io::Result<[u8; 32]> {
         if nar.len() > max_nar {
-            return Err(invalid("source NAR exceeds size limit"));
+            return Err(too_large("source NAR exceeds size limit"));
         }
         Self::check_pin(Sha256::digest(nar).into(), nar_hash)
     }

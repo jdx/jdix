@@ -13,7 +13,8 @@ pub enum ReadNarError {
     /// The reader failed before the end of the archive.
     #[error(transparent)]
     Read(#[from] io::Error),
-    /// The bytes failed a size, pin, format or entry check.
+    /// The bytes failed a size, pin, format or entry check. The kind is
+    /// [io::ErrorKind::FileTooLarge] for a size or entry limit.
     #[error(transparent)]
     Invalid(io::Error),
 }
@@ -64,7 +65,7 @@ impl TarballLimits {
         // Probe separately so a single excess byte cannot double the allocation.
         if reader.limit() == 0 && io::copy(&mut reader.into_inner().take(1), &mut io::sink())? != 0
         {
-            return Err(ReadNarError::Invalid(nar::invalid(
+            return Err(ReadNarError::Invalid(nar::too_large(
                 "exceeds the remaining byte budget",
             )));
         }

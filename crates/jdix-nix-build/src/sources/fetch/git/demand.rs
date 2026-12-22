@@ -1,5 +1,5 @@
 //! Demand-driven shallow Git fetchTree resolution outside the evaluator.
-use super::{Fetch, Remote, failure, pack, packfile, tree, verify_tree};
+use super::{Fetch, Remote, pack, packfile, remote_failure, tree, verify_tree};
 use crate::{
     BuildError, EvaluationStep, FetchTree, FetchedSources, Installable, Request,
     ResolvedInstallable, ShallowGitSources,
@@ -286,7 +286,7 @@ fn load<R: Read>(
         time,
     } = *grant;
     let fetch = Fetch::snapshot(true, *limits, *packs);
-    let fail = |e| failure(LABEL, e);
+    let fail = |e| remote_failure(LABEL, url, e);
     let (bytes, downloaded, consumed) = match cache.open(pin)? {
         Some(reader) => {
             let mut bytes = Vec::new();
