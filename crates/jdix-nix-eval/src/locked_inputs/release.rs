@@ -182,6 +182,20 @@ pub(super) fn declaration(
         {
             Ok(format!("nixpkgs/{channel}"))
         }
+        // A registry entry named after its channel. The public registry has
+        // none, so a user registry decided what the name meant. The locked URL
+        // shows that it was this channel. An ID has no dots, so it cannot be
+        // the name of a stable channel.
+        Some("indirect")
+            if original.len() == 2
+                && text("id") == Some(channel)
+                && matches!(
+                    channel,
+                    "nixpkgs-unstable" | "nixos-unstable" | "nixos-unstable-small"
+                ) =>
+        {
+            Ok(channel.into())
+        }
         _ => Err(Error::UnsupportedSource(id.into())),
     }
 }
