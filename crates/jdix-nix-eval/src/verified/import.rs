@@ -1,8 +1,8 @@
 //! Read authority for a single, independently realised derivation output.
-use super::FlakeClosure;
+use super::{FlakeClosure, References};
 use crate::{Error, Result};
 use jdix_store::source::LargeSource;
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// A file or directory output a caller has independently authenticated for evaluation.
 /// A bare store path, or even an identical output from a different derivation,
@@ -12,7 +12,7 @@ pub struct ImportedOutput<'a> {
     pub(crate) name: &'a str,
     pub(crate) path: &'a str,
     pub(crate) archive: &'a LargeSource<'a>,
-    pub(crate) references: Option<&'a BTreeSet<String>>,
+    pub(crate) references: Arc<References>,
 }
 
 impl<'a> ImportedOutput<'a> {
@@ -23,7 +23,8 @@ impl<'a> ImportedOutput<'a> {
     /// A digest of untrusted downloaded bytes alone is insufficient.
     ///
     /// Evaluation can read all files in the supplied output, including Nix
-    /// code. Pass the original, unrelocated bytes.
+    /// code. Pass the original, unrelocated bytes, and the output's
+    /// references with [Self::with_references].
     pub fn from_trusted_output(
         producer: &'a FlakeClosure,
         path: &'a str,
@@ -35,24 +36,26 @@ impl<'a> ImportedOutput<'a> {
             name,
             path,
             archive,
-            references: None,
+            references: Arc::default(),
         })
     }
 
-    /// Attach the authenticated store-path references of this realized output.
-    /// When `builtins.readFile` reads a file from this output, any store path
-    /// in `references` whose hash appears in the file contents is attached as
-    /// plain (`Opaque`) string context, matching Nix's `prim_readFile`.
-    /// Each entry must be a valid `/nix/store/<hash>-<name>` store path.
-    pub fn with_references(mut self, references: &'a BTreeSet<String>) -> Result<Self> {
-        for reference in references {
-            if store_path_hash(reference).is_none() {
-                return Err(Error::InvalidPackage(
-                    "invalid import from derivation reference",
-                ));
-            }
-        }
-        self.references = Some(references);
+    /// Supply every store path the output references, including itself if it
+    /// does. `builtins.readFile` adds those that a file mentions to the
+    /// context of its text, so a derivation that uses the text gets them as
+    /// input sources. Pass an empty list for an output without references.
+    ///
+    /// Take the references from the same authenticated record as the NAR
+    /// hash, never from the text of a file. Anything but a well-formed path
+    /// directly in `/nix/store` is [Error::InvalidPackage]. Without this
+    /// call, reading a file that contains a store path is
+    /// [Error::Unsupported], since its context would be incomplete. A bare
+    /// hash is not detected then.
+    pub fn with_references<R: AsRef<str>>(
+        mut self,
+        references: impl IntoIterator<Item = R>,
+    ) -> Result<Self> {
+        self.references = Arc::new(References::new(references)?);
         Ok(self)
     }
 }
@@ -63,6 +66,7 @@ pub struct ImportRequest {
     drv: String,
     name: String,
     path: String,
+    references: Arc<References>,
 }
 
 impl ImportRequest {
@@ -74,7 +78,19 @@ impl ImportRequest {
             drv: drv.into(),
             name: name.into(),
             path: path.into(),
+            references: Arc::default(),
         })
+    }
+
+    /// Supply the output's references to every later [Self::bind_trusted],
+    /// under the conditions of [ImportedOutput::with_references]. They are
+    /// checked only once.
+    pub fn with_references<R: AsRef<str>>(
+        mut self,
+        references: impl IntoIterator<Item = R>,
+    ) -> Result<Self> {
+        self.references = Arc::new(References::new(references)?);
+        Ok(self)
     }
 
     /// Supply the authenticated original output for this request. The
@@ -85,30 +101,9 @@ impl ImportRequest {
             name: &self.name,
             path: &self.path,
             archive,
-            references: None,
+            references: Arc::clone(&self.references),
         }
     }
-}
-
-pub(crate) fn is_nix32_byte(byte: u8) -> bool {
-    matches!(byte, b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z')
-}
-
-pub(crate) fn store_path_hash(path: &str) -> Option<[u8; 32]> {
-    let base = path.strip_prefix("/nix/store/")?;
-    let (hash, name) = base.split_once('-')?;
-    if hash.len() != 32
-        || !hash.bytes().all(is_nix32_byte)
-        || name.is_empty()
-        || name.len() > 211
-        || matches!(name, "." | "..")
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
-    {
-        return None;
-    }
-    hash.as_bytes().try_into().ok()
 }
 
 fn check_output<'a>(producer: &'a FlakeClosure, path: &str) -> Result<(&'a str, &'a str)> {
