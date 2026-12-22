@@ -421,7 +421,6 @@ impl<'a> Bundle<'a> {
                 remaining_files: 0,
                 remaining_bytes: 0,
                 state,
-                ancestor_alias: None,
                 local: None,
                 archive: Some(Archives {
                     // Bound all on-demand subdirectory indices independently
