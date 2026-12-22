@@ -514,6 +514,8 @@ For a local snapshot on Linux or macOS, use `flake.check_cached_declarations(&ca
 
 This checks input declarations without evaluating outputs, validating imports, or certifying every file as a bundle member. Fetch and verify again for evaluation. Skip this separate pass when already planning the full closure.
 
+As in Nix, a child's own URL or `follows` path for an input that its parent replaces is never resolved: only its syntax is checked, while the parent's replacement must match the lock edge. Empty components in such a `follows` path, as in `"a//b"` or `"nixpkgs/"`, are ignored.
+
 ### Evaluate a package's derivation closure
 
 ```rust

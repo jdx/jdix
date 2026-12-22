@@ -76,6 +76,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A replaced URL can also be a registry name: `ID`, `ID/REF`, `ID/FULL_REV` or
 /// `ID/REF/FULL_REV`, optionally after `flake:`. Only its spelling is checked.
 /// Relative paths, queries, fragments, percent-escapes and authorities are refused.
+/// A replaced literal `follows` path only needs valid input names, as Nix
+/// never resolves it.
 /// As in Nix, the child's literal follows overrides of that replaced input's
 /// own dependencies are inert, however deep `inputs` nests them.
 /// A checked parent override may supply a required child output parameter
@@ -461,6 +463,11 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     if attributes != 1 {
         return Ok(false);
     }
+    // Nix 2.36 never resolves the replaced path either, even when it names
+    // nothing, so it is as inert as a replaced URL.
+    if declaration.contains_key("follows") {
+        return Ok(follows_path(literal(declaration, "follows")?));
+    }
     let url = literal(declaration, "url")?;
     if let Some(locator) = url.strip_prefix("git+") {
         return Ok(super::git::replaced_url(locator));
@@ -613,16 +620,18 @@ fn replaced_overrides(inputs: &Expr, depth: usize) -> Result<bool, Error> {
         if !fields.contains_key("follows") {
             return Ok(false);
         }
-        let path = literal(fields, "follows")?;
-        if !path
-            .split('/')
-            .filter(|name| !name.is_empty())
-            .all(input_name)
-        {
+        if !follows_path(literal(fields, "follows")?) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// A follows path is empty, for the root, or slash-separated input names.
+// Nix ignores empty components, so "a//b" is "a/b" and "/" is the root.
+fn follows_path(path: &str) -> bool {
+    path.split('/')
+        .all(|name| name.is_empty() || input_name(name))
 }
 
 /// `self` names the flake itself. Nix refuses it as an input at any depth, but
