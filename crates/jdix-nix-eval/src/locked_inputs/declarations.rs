@@ -517,9 +517,11 @@ fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
 }
 
 /// The documented input names: dots only singly and inside the name.
+/// `self` names the flake itself; Nix refuses it as an input at any depth.
 fn input_name(name: &str) -> bool {
     let mut bytes = name.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+    name != "self"
+        && bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         && !name.ends_with('.')
         && !name.contains("..")

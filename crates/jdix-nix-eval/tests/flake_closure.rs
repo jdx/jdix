@@ -1777,6 +1777,9 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
     );
     for bad in [
         root.replace("nixpkgs.follows", "\"1bad\".follows"),
+        // Nix 2.36: 'self' input attribute not allowed
+        root.replace("nixpkgs.follows", "self.follows"),
+        root.replace("nixpkgs.follows", "self.inputs.x.follows"),
         root.replace("follows = \"nixpkgs\"", "follows = \"missing\""),
         root.replace("follows = \"nixpkgs\"", "follows = \"\""),
         root.replace("follows = \"nixpkgs\"", "follows = \"nixpkgs/x\""),
@@ -1853,6 +1856,8 @@ fn stale_nested_sibling_follows_adds_no_child_input() {
             r#"devshell.follows = "devshell""#,
         ),
         root.replace("flake-utils", r#""1bad""#),
+        root.replace("flake-utils", "self"),
+        root.replace("systems.follows", "self.follows"),
         root.replace(r#"inputs.systems.follows = "systems";"#, "inputs = { };"),
         root.replace(
             r#"systems.follows = "systems""#,
