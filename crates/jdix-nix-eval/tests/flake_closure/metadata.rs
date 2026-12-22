@@ -342,6 +342,71 @@ fn locked_generic_git_inputs_evaluate_with_source_info() {
 }
 
 #[test]
+fn a_locked_git_directory_selects_the_flake_and_keeps_the_whole_tree() {
+    let flake = |label: &str| {
+        format!(
+            "{{ outputs = {{ self }}: {{ label = \"{label}\"; shared = import ../shared.nix; }}; }}\n"
+        )
+    };
+    let dep = archive(&[
+        ("flake.nix", &flake("root")),
+        ("shared.nix", "\"shared\"\n"),
+        ("sub/flake.nix", &flake("sub")),
+    ]);
+    let url = "https://example.org/team/dep/";
+    let root = format!(
+        r#"{{
+  inputs.dep.url = "git+{url}?dir=sub";
+  outputs = {{ self, dep }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = "${{dep.label}}-${{dep.shared}}-${{
+        if dep.outPath == dep.sourceInfo.outPath + "/sub" then "yes" else "no"}}";
+      system = "x86_64-linux";
+      builder = "/never";
+    }};
+  }};
+}}"#
+    );
+    let recorded = |original: &str, locked: &str| {
+        lock(
+            json!({"dep":{
+                "original":{"type":"git","url":original,"dir":"sub"},
+                "locked":{"type":"git","url":locked,"dir":"sub","ref":"refs/heads/main",
+                          "rev":super::REV,"narHash":dep.hash,
+                          "lastModified":1700000000,"revCount":5}
+            }}),
+            json!({"dep":"dep"}),
+        )
+    };
+    // Either record can repeat the directory in its URL.
+    let repeated = format!("{url}?dir=sub");
+    for original in [url, &repeated] {
+        for locked in [url, &repeated] {
+            let lock = recorded(original, locked);
+            let result = closure(&root, &lock, &[("dep", &dep)], "default").unwrap();
+            let name = result.derivations[&result.drv_path].json["env"]["name"]
+                .as_str()
+                .unwrap();
+            assert_eq!(name, "sub-shared-yes", "{original} {locked}");
+        }
+    }
+    // Another repository or directory in either record is not the same input.
+    for other in [
+        "https://example.org/team/other/".to_owned(),
+        "https://example.org/team/other/?dir=sub".to_owned(),
+        format!("{url}?dir=other"),
+    ] {
+        for (original, locked) in [(url, other.as_str()), (other.as_str(), url)] {
+            let lock = recorded(original, locked);
+            assert!(
+                closure(&root, &lock, &[("dep", &dep)], "default").is_err(),
+                "{original} {locked}"
+            );
+        }
+    }
+}
+
+#[test]
 fn locked_git_submodules_and_multi_option_queries() {
     let dep = archive(&[(
         "flake.nix",
@@ -471,6 +536,59 @@ fn locked_git_submodules_and_multi_option_queries() {
   };
 }"#;
     assert!(closure(file_sub_root, &file_sub_lock, &[("dep", &dep)], "default").is_err());
+}
+
+// Recorded from Nix 2.36.0. An input whose own flake sets
+// `inputs.self.submodules = true` is locked with `submodules` although its URL
+// does not ask for them. A lock without the attribute stays valid: Nix reads
+// the input as locked and ignores the option.
+#[test]
+fn an_inputs_own_submodule_request_explains_its_lock() {
+    let url = "https://github.com/example/firmware.git";
+    let root = format!(
+        r#"{{
+  inputs.dep.url = "git+{url}?ref=main";
+  outputs = {{ self, dep }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = "dep-${{if dep.submodules then "yes" else "no"}}";
+      system = "x86_64-linux";
+      builder = "/never";
+    }};
+  }};
+}}"#
+    );
+    let name = |options: &str, locked_submodules: Option<bool>| {
+        let dep = archive(&[(
+            "flake.nix",
+            &format!("{{ inputs.self = {{ {options} }}; outputs = {{ self }}: {{ }}; }}\n"),
+        )]);
+        let mut node = json!({
+            "original":{"type":"git","url":url,"ref":"main"},
+            "locked":{"type":"git","url":url,"ref":"main",
+                      "rev":super::REV,"narHash":dep.hash,
+                      "lastModified":1700000000,"revCount":5}
+        });
+        if let Some(flag) = locked_submodules {
+            node["locked"]["submodules"] = json!(flag);
+        }
+        let lock = lock(json!({ "dep": node }), json!({"dep":"dep"}));
+        let result = closure(&root, &lock, &[("dep", &dep)], "default").ok()?;
+        let name = &result.derivations[&result.drv_path].json["env"]["name"];
+        Some(name.as_str().unwrap().to_owned())
+    };
+    let yes = Some("dep-yes".to_owned());
+    let no = Some("dep-no".to_owned());
+    assert_eq!(name("submodules = true;", Some(true)), yes);
+    assert_eq!(name("submodules = true; lfs = false;", Some(true)), yes);
+    assert_eq!(name("submodules = true;", None), no);
+    assert_eq!(name("submodules = false;", None), no);
+    assert_eq!(name("lfs = true;", None), no);
+    // Nothing else explains submodules that the URL does not ask for.
+    assert_eq!(name("", Some(true)), None);
+    assert_eq!(name("submodules = false;", Some(true)), None);
+    assert_eq!(name("lfs = false;", Some(true)), None);
+    assert_eq!(name("submodules = true;", Some(false)), None);
+    assert_eq!(name("other = true;", None), None);
 }
 
 #[test]

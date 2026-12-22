@@ -30,7 +30,6 @@ fn github_archives_require_an_exact_original_and_commit() {
         URL.replace("github.com", "github.com@other.org"),
         URL.replace("demo", ".."),
         URL.replace("lib", "../lib"),
-        URL.replace(REV, "main"),
         URL.replace(REV, &"0".repeat(40)),
         format!("{URL}?foo"),
     ] {

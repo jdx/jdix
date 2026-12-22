@@ -8,12 +8,12 @@ mod retry;
 mod shallow;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fetch::GitDemands;
-pub(crate) use fetch::{check_fetchgit_rev, fetch_git_fixed};
+pub(crate) use fetch::{Checkout, check_fetchgit_rev, fetch_git_fixed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg(test)]
 pub(crate) use retry::MAX_IMPORTED_OUTPUTS;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use retry::retry;
+pub(crate) use retry::{Narrow, Sources, retry};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{
@@ -71,7 +71,7 @@ impl<'a> FlakeSources<'a> {
         // public fields and may no longer describe the pinned lock.
         let graph = locked_inputs::resolve(lock)
             .map_err(|err| BuildError::Invalid(format!("flake lock: {err}")))?;
-        if archives.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
+        if archives.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
             return Err(BuildError::Invalid(
                 "expected one NAR per non-root node".into(),
             ));
@@ -159,11 +159,11 @@ impl<'a> BoundSource<'a> {
         } else {
             VerifiedSource::verify(nar, &pin.nar_hash)?
         };
-        let dir = pin.dir.as_deref().unwrap_or_default();
-        budget.check(&tree, dir, file)?;
+        let dir = pin.directory();
+        budget.check(&tree, &dir, file)?;
         let mut source = BoundSource {
             tree,
-            dir: dir.into(),
+            dir,
             flake: None,
         };
         if flake {

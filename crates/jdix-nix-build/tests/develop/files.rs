@@ -54,3 +54,65 @@ printf '%s' changed > "$MESSAGEPath"
         assert_eq!(result.stdout, b"changed");
     }
 }
+
+#[test]
+fn development_commands_plan_reference_graphs_and_reject_names_a_shell_uses() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, mut objects) = fixture(temp.path());
+    let root = closure.drv_path.clone();
+    let tool = objects[2].store_path.clone();
+    let mut set = |json: serde_json::Value| {
+        closure.derivations.get_mut(&root).unwrap().json = json;
+        closure.clone()
+    };
+    let (original, _) = fixture(temp.path());
+    let original = original.derivations[&root].json.clone();
+
+    let mut json = original.clone();
+    json["env"]["exportReferencesGraph"] = json!(format!("graph {tool}"));
+    DevShellPlan::new(&set(json.clone()), &objects).unwrap();
+    // The shell creates its output there.
+    json["env"]["exportReferencesGraph"] = json!(format!("out {tool}"));
+    assert!(matches!(
+        DevShellPlan::new(&set(json), &objects),
+        Err(BuildError::Unsupported(reason)) if reason == "exportReferencesGraph named out"
+    ));
+
+    let structured = |graphs: serde_json::Value| {
+        let mut json = original.clone();
+        let mut attrs = json["env"].take();
+        let out = attrs.as_object_mut().unwrap().remove("out").unwrap();
+        attrs["outputs"] = json!(["out"]);
+        attrs["exportReferencesGraph"] = graphs;
+        json["structuredAttrs"] = attrs;
+        json["env"] = json!({ "out": out });
+        json
+    };
+    for name in ["shellHook", "HOME", "env", "stdenv", "outputs"] {
+        let expected = format!("exportReferencesGraph named {name}");
+        assert!(matches!(
+            DevShellPlan::new(&set(structured(json!({ name: tool }))), &objects),
+            Err(BuildError::Unsupported(reason)) if reason == expected
+        ));
+    }
+    for (name, expected) in [
+        ("PATH", "PATH"),
+        ("BASH_ENV", "shell startup variable BASH_ENV"),
+    ] {
+        assert!(matches!(
+            DevShellPlan::new(&set(structured(json!({ name: tool }))), &objects),
+            Err(BuildError::Unsupported(reason)) if reason == expected
+        ));
+    }
+    // The exported object must be the verified one.
+    let closure = set(structured(json!({ "graph": tool })));
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects),
+        Err(error) if error.to_string().contains("does not have its NAR hash")
+    ));
+    fs::remove_dir_all(&objects[2].path).unwrap();
+    fs::write(&objects[2].path, "hi\n").unwrap();
+    objects[2].nar_hash = "sha256:1xmr8jicvzszfzpz46g37mlpvbzjl2wpwvl2b05psipssyp1sm8h".into();
+    // Its derivation is part of the closure and input-addressed.
+    DevShellPlan::new(&closure, &objects).unwrap();
+}
