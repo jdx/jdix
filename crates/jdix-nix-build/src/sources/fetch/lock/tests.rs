@@ -808,14 +808,16 @@ impl GitRepo {
         let repo = gix::open_opts(self.dir.path(), gix::open::Options::isolated()).unwrap();
         let mut entries = Vec::new();
         for (name, contents) in files {
+            let path = self.dir.path().join(name);
+            let mut names = name.rsplit('/');
             let mut entry = gix::objs::tree::Entry {
                 mode: gix::objs::tree::EntryKind::Blob.into(),
-                filename: name.rsplit('/').next().unwrap().into(),
+                filename: names.next().unwrap().into(),
                 oid: repo.write_blob(contents).unwrap().detach(),
             };
-            // Each named directory holds a single file.
-            if let Some((directory, _)) = name.split_once('/') {
-                std::fs::create_dir_all(self.dir.path().join(directory)).unwrap();
+            // Each named directory holds a single entry.
+            for directory in names {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 let tree = gix::objs::Tree {
                     entries: vec![entry],
                 };
@@ -826,7 +828,7 @@ impl GitRepo {
                 };
             }
             entries.push(entry);
-            std::fs::write(self.dir.path().join(name), contents).unwrap();
+            std::fs::write(path, contents).unwrap();
         }
         entries.sort();
         let tree = repo
@@ -1459,20 +1461,82 @@ fn keeps_a_git_pin_whose_url_repeats_the_directory() {
     assert_ne!(old, new);
 }
 
+// The evaluator compares a declaration with its lock entry as written, so an
+// input that locks must also be one that it reads.
 #[test]
-fn refuses_to_lock_a_git_directory_the_evaluator_cannot_read() {
+fn locks_only_git_options_that_the_evaluator_reads() {
+    use crate::FlakeSources;
+    use crate::sources::fetch::{FetchedSources, cache::Disabled};
     let repo = GitRepo::new();
-    repo.commit(&[("sub/flake.nix", b"{ outputs = _: { }; }")], 1);
+    let rev = repo.commit(
+        &[
+            ("sub/flake.nix", LEAF),
+            ("top/deep/flake.nix", LEAF),
+            ("flake.nix", LEAF),
+        ],
+        1,
+    );
+    let head = repo.head_ref();
+    let encoded = head.replace('/', "%2F");
     let url = format!("git+file://{}", repo.path().display());
-    let lock = |dir: &str| {
-        let flake = format!(r#"{{ inputs.d.url = "{url}?dir={dir}"; outputs = _: {{ }}; }}"#);
-        FlakeLocker::new(&flake, None).resolve(offline)
+    let flake = |query: &str| {
+        format!(r#"{{ inputs.d.url = "{url}?{query}"; outputs = {{ self, d }}: {{ }}; }}"#)
     };
-    assert!(lock("sub").is_ok());
-    for dir in ["./sub", "sub/", "sub//deep", "../sub", "sub%2Fdeep", "a b"] {
-        let error = lock(dir).unwrap_err();
-        assert!(matches!(error, BuildError::Invalid(_)), "{dir}: {error}");
+    let lock = |query: &str| FlakeLocker::new(&flake(query), None).resolve(offline);
+    let check = |query: &str| {
+        let locked = lock(query)?;
+        let text = locked.lock();
+        let digest: [u8; 32] = Sha256::digest(text).into();
+        let fetched = FetchedSources::fetch_with(text, digest, &Disabled, offline)?;
+        let archives = fetched.archives()?;
+        let archives = archives.iter().map(|(k, v)| (k.clone(), &**v)).collect();
+        let root = [("flake.nix".to_owned(), flake(query))].into();
+        let root_digest = crate::LockedFlakeBundle::digest(&root)?;
+        FlakeSources::verify(text, digest, &archives)?.check_declarations(&root, root_digest)
+    };
+    for query in [
+        "dir=sub",
+        "dir=top/deep",
+        &format!("ref={head}&dir=sub"),
+        &format!("dir=top/deep&rev={rev}"),
+        "shallow=1&dir=sub",
+    ] {
+        check(query).unwrap_or_else(|err| panic!("{query}: {err}"));
     }
+    for query in [
+        "dir=./sub",
+        "dir=sub/",
+        "dir=top//deep",
+        "dir=../sub",
+        "dir=a b",
+        // Decoded, these name directories that exist.
+        "dir=top%2Fdeep",
+        "dir=s%75b",
+        "d%69r=sub",
+        &format!("dir=sub&ref={encoded}"),
+        &format!("ref={encoded}"),
+        "dir=sub&",
+        "dir=sub&&shallow=1",
+        "dir=sub&shallow=true",
+        "dir=sub&shallow=0",
+        "",
+        "dir=sub&narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    ] {
+        match lock(query) {
+            Err(BuildError::Invalid(_)) => {}
+            Err(err) => panic!("{query}: {err}"),
+            Ok(_) => panic!("{query} locks, then: {:?}", check(query)),
+        }
+    }
+    // Evaluation does not compare a declaration that an override replaces, nor
+    // the override itself.
+    let encoded = flake("dir=top%2Fdeep");
+    let overridden = FlakeLocker::new(&encoded, None)
+        .override_input("d", &format!("{url}?dir=s%75b"))
+        .resolve(offline)
+        .unwrap();
+    let lock: Value = serde_json::from_str(overridden.lock()).unwrap();
+    assert_eq!(lock["nodes"]["d"]["original"]["dir"], "sub");
 }
 
 #[test]

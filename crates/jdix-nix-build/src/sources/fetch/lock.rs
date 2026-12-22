@@ -233,6 +233,8 @@ impl FlakeLocker {
             if let btree_map::Entry::Vacant(entry) = resolver.overrides.entry(path) {
                 entry.insert(Override {
                     reference: Some(reference::parse(reference)?),
+                    // Evaluation compares no declaration with this one.
+                    unread_options: false,
                     follows: None,
                     flake: None,
                 });
@@ -435,6 +437,7 @@ struct OldLock {
 #[derive(Debug, Clone, Default)]
 struct Override {
     reference: Option<Attrs>,
+    unread_options: bool,
     follows: Option<Vec<String>>,
     flake: Option<bool>,
 }
@@ -451,11 +454,23 @@ impl Override {
         if let Some(original) = &self.reference {
             return Want::Input {
                 original: original.clone(),
+                unread_options: self.unread_options,
                 flake: self.flake.unwrap_or(declared),
             };
         }
         match (self.flake, want) {
-            (Some(flake), Want::Input { original, .. }) => Want::Input { original, flake },
+            (
+                Some(flake),
+                Want::Input {
+                    original,
+                    unread_options,
+                    ..
+                },
+            ) => Want::Input {
+                original,
+                unread_options,
+                flake,
+            },
             (_, want) => want,
         }
     }
@@ -464,6 +479,7 @@ impl Override {
     fn merge(&mut self, other: Override) {
         if self.reference.is_none() && self.follows.is_none() {
             self.reference = other.reference;
+            self.unread_options = other.unread_options;
             self.follows = other.follows;
         }
         self.flake = self.flake.or(other.flake);
@@ -474,7 +490,12 @@ impl Override {
 #[derive(Debug, Clone, PartialEq)]
 enum Want {
     Follows(Vec<String>),
-    Input { original: Attrs, flake: bool },
+    Input {
+        original: Attrs,
+        // See [Declaration::unread_options].
+        unread_options: bool,
+        flake: bool,
+    },
 }
 
 /// A resolved source and the files of it the resolver reads.
@@ -516,6 +537,7 @@ where
                 Some(follows) => Want::Follows([prefix, &follows].concat()),
                 None => Want::Input {
                     original: declaration.reference.unwrap_or_else(|| indirect(&name)),
+                    unread_options: declaration.unread_options,
                     flake: declaration.flake.unwrap_or(true),
                 },
             };
@@ -534,6 +556,7 @@ where
             let path = [path, std::slice::from_ref(name)].concat();
             let incoming = Override {
                 reference: declaration.reference.clone(),
+                unread_options: declaration.unread_options,
                 follows: declaration
                     .follows
                     .as_ref()
@@ -574,19 +597,46 @@ where
             };
             let edge = match want {
                 Want::Follows(target) => Edge::Follows(target),
-                Want::Input { original, flake } => {
+                Want::Input {
+                    original,
+                    unread_options,
+                    flake,
+                } => {
                     let previous = old.iter().find_map(|&(lock, node)| {
                         match self.olds[lock].graph.nodes[node].inputs.get(&name) {
                             Some(Edge::Node(child)) => Some((lock, *child)),
                             _ => None,
                         }
                     });
+                    if unread_options && !self.keeps(&path, &original, flake, previous) {
+                        return Err(BuildError::Invalid(format!(
+                            "input '{}': evaluation reads Git URL options only as 'ref', 'rev', \
+                             'dir' and 'shallow=1' without percent-encoding or empty options",
+                            path.join("/")
+                        )));
+                    }
                     Edge::Node(self.input(&path, original, flake, previous, real)?)
                 }
             };
             self.graph.nodes[id].inputs.insert(name, edge);
         }
         Ok(())
+    }
+
+    // Whether the old node of an input still records its declaration.
+    fn keeps(
+        &self,
+        path: &[String],
+        original: &Attrs,
+        flake: bool,
+        previous: Option<(usize, usize)>,
+    ) -> bool {
+        previous.is_some_and(|(lock, node)| {
+            let old = &self.olds[lock].graph.nodes[node];
+            !self.update.contains(path)
+                && same_declaration(&old.original, original)
+                && old.flake == flake
+        })
     }
 
     fn input(
@@ -598,12 +648,9 @@ where
         parent_real: bool,
     ) -> Result<usize, BuildError> {
         if let Some((lock, node)) = previous
-            && !self.update.contains(path)
+            && self.keeps(path, &original, flake, previous)
         {
-            let old = &self.olds[lock].graph.nodes[node];
-            if same_declaration(&old.original, &original) && old.flake == flake {
-                return self.reuse(path, lock, node, parent_real);
-            }
+            return self.reuse(path, lock, node, parent_real);
         }
         let fetched = self.fetch(path, &original, flake)?;
         let id = self.graph.add(Node {
@@ -654,6 +701,7 @@ where
                     let child = &self.olds[lock].graph.nodes[*child];
                     Want::Input {
                         original: child.original.clone(),
+                        unread_options: false,
                         flake: child.flake,
                     }
                 }

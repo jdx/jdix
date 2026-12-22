@@ -374,6 +374,21 @@ fn is_archive(url: &str) -> bool {
     ARCHIVE_EXTENSIONS.iter().any(|ext| url.ends_with(ext))
 }
 
+/// Whether the evaluator can read the options of a declared Git URL. It compares
+/// them with the lock entry as written, while [parse] decodes them. True for
+/// other references, and for options that locking refuses by name.
+pub(super) fn plain_git_options(reference: &str) -> bool {
+    let Some((base, query)) = reference.split_once('?') else {
+        return true;
+    };
+    !base.starts_with("git+")
+        || query.split('&').all(|option| match option.split_once('=') {
+            None | Some(("narHash", _)) => false,
+            Some(("shallow" | "submodules", value)) => value == "1",
+            Some(_) => !option.contains('%'),
+        })
+}
+
 fn params(reference: &str, query: &str) -> Result<Vec<(String, String)>, BuildError> {
     query
         .split('&')
