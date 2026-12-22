@@ -21,9 +21,7 @@ fn literal_split_interleaves_fields_and_capture_lists() {
 #[test]
 fn split_checks_pattern_before_text_and_charges_per_match() {
     // Nix 2.36 rejects the first two. It accepts the rest, which we refuse.
-    for re in [
-        r"\\-", r"\\d", "a++", "[a]+?", "a|", "(|a)", "(a*)*", "a**", "()*",
-    ] {
+    for re in [r"\\-", r"\\d", "a|", "(|a)", "(a*)*", "()*"] {
         assert!(
             matches!(
                 evaluate(&format!(r#"builtins.split "{re}" (throw "unused")"#)),
@@ -187,15 +185,14 @@ fn repeated_literals_split_like_single_byte_runs() {
     ] {
         assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
     }
-    // Nix 2.36 reads a doubled quantifier. We refuse it.
-    for pattern in ["a++", "a*+"] {
-        assert!(
-            matches!(
-                evaluate(&format!(r#"builtins.split "{pattern}" (throw "unused")"#)),
-                Err(Error::Unsupported(_))
-            ),
-            "{pattern}"
-        );
+    // Nix 2.36 reads a doubled quantifier as one.
+    for source in [
+        r#"builtins.split "a++" "baac" == ["b" [] "c"]"#,
+        r#"builtins.split "a*+" "aab" == ["" [] "" [] "b" [] ""]"#,
+        r#"builtins.split "[a]+?" "aab" == ["" [] "" [] "b" [] ""]"#,
+        r#"builtins.split "(a)??" "aa" == ["" ["a"] "" ["a"] "" [null] ""]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
     }
     assert_eq!(
         evaluate(&format!(
@@ -208,10 +205,9 @@ fn repeated_literals_split_like_single_byte_runs() {
 
 #[test]
 fn bracket_splits_reject_unsupported_forms_and_meter_every_run() {
-    // Nix 2.36 accepts the lazy quantifier but no other. Bracket sets here
-    // hold only ASCII bytes, a restriction of this evaluator, so `[λ]+` is
-    // refused whatever Nix does with it.
-    for pattern in ["[a]+?", "[z-a]+", "[λ]+", "[[:bad:]]+"] {
+    // Bracket sets here hold only ASCII bytes, a restriction of this
+    // evaluator, so `[λ]+` is refused whatever Nix does with it.
+    for pattern in ["[z-a]+", "[λ]+", "[[:bad:]]+"] {
         assert!(
             matches!(
                 evaluate(&format!(r#"builtins.split "{pattern}" (throw "unused")"#)),
@@ -250,15 +246,9 @@ fn version_and_identifier_runs_match_nix_2_36() {
 
 #[test]
 fn run_alternatives_reject_nullable_or_partial_character_matches() {
-    // Nix 2.36 accepts both. We refuse an empty branch and a doubled
-    // quantifier.
-    for pattern in ["[x][y]*|", "x|[a]**"] {
-        let expr = format!(r#"builtins.split "{pattern}" (throw "unused")"#);
-        assert!(
-            matches!(evaluate(&expr), Err(Error::Unsupported(_))),
-            "{expr}"
-        );
-    }
+    // Nix 2.36 accepts an empty branch. We refuse it.
+    let expr = r#"builtins.split "[x][y]*|" (throw "unused")"#;
+    assert!(matches!(evaluate(expr), Err(Error::Unsupported(_))));
     let input = "0".repeat(30_000);
     assert_eq!(
         evaluate(&format!(
