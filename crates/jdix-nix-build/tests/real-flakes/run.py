@@ -1224,7 +1224,7 @@ def darwin_smoke_profile(prefix, home, program):
     host files."""
     rules = [
         "(version 1)", "(deny default)", "(allow process-fork)",
-        "(allow signal (target same-sandbox))", "(allow process-info* (target self))",
+        "(allow process-info* (target self))",
         "(allow sysctl-read)", '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
         '(allow file-read* (literal "/") (literal "/usr/lib/dyld") (subpath "/System/Library/dyld")'
         ' (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")'

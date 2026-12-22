@@ -37,7 +37,6 @@ const ENV: &str = "/usr/bin/env";
 const BASE: &str = r#"(version 1)
 (deny default)
 (allow process-fork)
-(allow signal (target same-sandbox))
 (allow process-info* (target self))
 (allow sysctl-read)
 (deny sysctl-read (sysctl-name-prefix "kern.proc"))
