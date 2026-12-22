@@ -130,7 +130,7 @@ pub(crate) enum RootTree {
 
 /// Check each flake's declarations against a lock whose nodes are bound to
 /// archive trees. `trees` maps every lock label to its tree and the path
-/// of its `flake.nix` inside that tree. Report each ignored setting once.
+/// of its `flake.nix` inside that tree.
 #[cfg(feature = "verified-sources")]
 pub(crate) fn check_archives(
     lock: &str,
@@ -138,7 +138,7 @@ pub(crate) fn check_archives(
     trees: &BTreeMap<String, (TreeId, String)>,
     tree: RootTree,
     overridden_inputs: &[String],
-) -> Result<Vec<&'static str>, Error> {
+) -> Result<Checked, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
     let urls = direct_urls(&raw, &graph)?;
@@ -153,6 +153,74 @@ pub(crate) fn check_archives(
             bundle.load(*tree, path).map(|(_, expr)| expr)
         },
     )
+}
+
+/// What the declarations of all flakes say beyond the lock.
+#[derive(Default)]
+pub(crate) struct Checked {
+    /// The names of the ignored settings, each once.
+    #[cfg(feature = "verified-sources")]
+    pub ignored: Vec<&'static str>,
+    /// How the `outPath` of each lock label spells its directory.
+    #[cfg(feature = "verified-sources")]
+    pub spellings: BTreeMap<String, Spelling>,
+}
+
+/// How Nix 2.36 spells the directory of an input in its `outPath`. No manual
+/// describes this. The rules are the results of black-box runs, each with an
+/// empty cache:
+///
+/// - An input keeps the text of the lock.
+/// - It gets a normalized directory if its own `flake.nix` has an input with
+///   `follows` that no other flake or option replaces, and if every flake on
+///   the way there from the root has one too. The root needs none.
+/// - A flake from `--override-input` is normalized, as are the relative
+///   inputs inside its tree. For its other inputs it matters whether they
+///   come from its own lock file, which the caller's lock does not say.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spelling {
+    Locked,
+    Normalized,
+    /// Refuse an input whose directory has more than one spelling.
+    Unsettled,
+}
+
+#[derive(Clone, Copy)]
+struct Spelled {
+    spelling: Spelling,
+    /// Every flake from the root to here has its own `follows`.
+    follows: bool,
+    /// At or below an input from the command line.
+    overridden: bool,
+}
+
+impl Spelled {
+    const ROOT: Self = Self {
+        spelling: Spelling::Normalized,
+        follows: true,
+        overridden: false,
+    };
+
+    fn input(self, node: &wire::Node, overridden: bool, follows: bool) -> Self {
+        let follows = self.follows && follows;
+        let relative = node.parent.is_some();
+        let spelling = if overridden && node.flake {
+            Spelling::Normalized
+        } else if self.overridden && relative {
+            self.spelling
+        } else if (overridden || self.overridden) && !(node.flake && follows) {
+            Spelling::Unsettled
+        } else if follows {
+            Spelling::Normalized
+        } else {
+            Spelling::Locked
+        };
+        Self {
+            spelling,
+            follows,
+            overridden: overridden || self.overridden,
+        }
+    }
 }
 
 // A command-line override has no declaring flake, and Nix makes its path
@@ -181,7 +249,7 @@ fn check_declarations<'e>(
     tree: RootTree,
     overridden_inputs: &[String],
     mut load: impl FnMut(&str) -> crate::Result<&'e crate::parse::Expr>,
-) -> Result<Vec<&'static str>, Error> {
+) -> Result<Checked, Error> {
     // direct_urls rejected repeated direct targets. Visit each label
     // along its unique declaration path, never along an alias. Carry
     // input names, not labels, to compare root-relative lock paths.
@@ -195,11 +263,26 @@ fn check_declarations<'e>(
     if !root_overridden.is_empty() {
         overridden_by_node.insert(raw.root.clone(), root_overridden);
     }
-    let mut pending = vec![(&raw.root, Vec::new())];
+    let mut pending = vec![(&raw.root, Vec::new(), Spelled::ROOT)];
+    let mut spellings = BTreeMap::new();
     let mut visited = 0;
     let mut ignored = BTreeSet::new();
-    while let Some((id, prefix)) = pending.pop() {
+    while let Some((id, prefix, parent)) = pending.pop() {
         visited += 1;
+        let spelled = if id == &raw.root {
+            parent
+        } else {
+            let replaced = overridden_by_node.get(id);
+            let follows = raw.nodes[id].inputs.iter().any(|(name, edge)| {
+                matches!(edge, wire::Input::Follows(_))
+                    && !replaced.is_some_and(|names| names.contains(name))
+            });
+            let overridden = overridden_inputs
+                .iter()
+                .any(|spec| spec.split('/').eq(prefix.iter().copied()));
+            parent.input(&raw.nodes[id], overridden, follows)
+        };
+        spellings.insert(id.clone(), spelled.spelling);
         // The wire parser requires source-only nodes to be leaves.
         if !raw.nodes[id].flake {
             continue;
@@ -254,12 +337,19 @@ fn check_declarations<'e>(
                             .insert(rest.to_owned());
                     }
                 }
-                pending.push((child, path));
+                pending.push((child, path, spelled));
             }
         }
     }
     if visited != nodes {
         return Err(Error::Unreachable);
     }
-    Ok(ignored.into_iter().collect())
+    #[cfg(not(feature = "verified-sources"))]
+    drop((ignored, spellings));
+    Ok(Checked {
+        #[cfg(feature = "verified-sources")]
+        ignored: ignored.into_iter().collect(),
+        #[cfg(feature = "verified-sources")]
+        spellings,
+    })
 }

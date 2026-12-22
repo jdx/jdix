@@ -88,6 +88,8 @@ pub struct Source {
     /// Canonical SHA-256 SRI of the entire expected NAR, including when
     /// `dir` selects a flake below the repository root.
     pub nar_hash: String,
+    /// The directory of the flake below the source, exactly as the lock spells
+    /// it. Nix keeps that spelling in `outPath`. See [Source::directory].
     pub dir: Option<String>,
     pub last_modified: Option<u64>,
     pub rev_count: Option<u64>,
@@ -107,6 +109,13 @@ impl Source {
             && self.last_modified.is_some_and(|t| i64::try_from(t).is_ok())
             && self.dir.is_none()
             && self.rev_count.is_none()
+    }
+
+    /// The normalized path of the flake below the source, empty for its root.
+    pub fn directory(&self) -> String {
+        // A source without a valid directory cannot be parsed from a lock.
+        let dir = self.dir.as_deref().unwrap_or_default();
+        flake_directory(dir).unwrap_or_else(|| dir.into())
     }
 
     pub(super) fn parse(id: &str, node: &wire::Node) -> Result<Self, Error> {
@@ -201,8 +210,28 @@ pub(super) fn revision(rev: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// Normalize the directory in a flake reference, as in `?dir=/flakes/tool`.
+///
+/// Nix 2.36 reads it below the source even with a leading slash, and ignores
+/// empty and `.` components. This refuses every `..`, also one that would stay
+/// inside the source, and the empty string.
+pub fn flake_directory(dir: &str) -> Option<String> {
+    if dir.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in dir.split('/') {
+        match part {
+            "" | "." => {}
+            part if component(part) => parts.push(part),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
 pub(super) fn subdirectory(path: &str) -> bool {
-    path.split('/').all(component)
+    flake_directory(path).is_some()
 }
 
 pub(crate) fn sha256_sri(hash: &str) -> bool {
