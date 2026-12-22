@@ -578,7 +578,10 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         consumer.replace("github:sample/original", "github:sample/original//main"),
         consumer.replace("github:sample/original", "github:sample/original/../"),
         consumer.replace("github:sample/original", "github:sample/original/?dir=../"),
-        consumer.replace("github:sample/original", "github:sample/original/?dir=lib/"),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original/?dir=lib/..",
+        ),
         consumer.replace(
             "github:sample/original",
             "github:sample/original?rev=0123456789abcdef0123456789abcdef01234567&dir=../sub",

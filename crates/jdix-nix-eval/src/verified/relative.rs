@@ -1,7 +1,7 @@
 //! Bind relative `path` inputs to the verified archive of the flake that
 //! declared them. Nothing outside that archive is reachable.
 use crate::bundle::{MAX_PATH, TreeId, lexical_join};
-use crate::locked_inputs::{Error, Graph};
+use crate::locked_inputs::{Error, Graph, Spelling};
 use jdix_store::source::LargeSource;
 use std::collections::BTreeMap;
 
@@ -11,8 +11,6 @@ pub(super) struct Place {
     pub source: String,
     /// The normalized path inside the archive, or empty.
     pub dir: String,
-    /// The path as Nix spells it in `outPath`, which is not normalized.
-    pub display: String,
 }
 
 /// Locate every relative input and add its tree and `flake.nix` to `trees`,
@@ -41,25 +39,17 @@ pub(super) fn bind(
         for (label, relative) in pending.into_iter().rev() {
             let invalid = || Error::InvalidSource(label.clone());
             let parent = &graph.nodes[&relative.parent];
-            let (source, dir, display) = match places.get(&relative.parent) {
-                Some(place) => (&place.source, place.dir.as_str(), place.display.as_str()),
+            let (source, dir) = match places.get(&relative.parent) {
+                Some(place) => (&place.source, place.dir.clone()),
                 None => {
                     let dir = match &parent.source {
-                        Some(pin) => pin.dir.as_deref().unwrap_or(""),
-                        None => root_dir,
+                        Some(pin) => pin.directory(),
+                        None => root_dir.to_owned(),
                     };
-                    (&relative.parent, dir, dir)
+                    (&relative.parent, dir)
                 }
             };
-            let display = if display.is_empty() {
-                relative.path.clone()
-            } else {
-                format!("{display}/{}", relative.path)
-            };
-            if display.len() > MAX_PATH {
-                return Err(Error::Limit);
-            }
-            let dir = lexical_join(dir.into(), &relative.path).ok_or_else(invalid)?;
+            let dir = lexical_join(dir, &relative.path).ok_or_else(invalid)?;
             let (tree, _) = trees[source];
             if graph.nodes[label].flake
                 && !sources[tree.index()]
@@ -76,11 +66,58 @@ pub(super) fn bind(
             let place = Place {
                 source: source.clone(),
                 dir,
-                display,
             };
             trees.insert(label.clone(), (tree, flake));
             places.insert(label.clone(), place);
         }
     }
     Ok(places)
+}
+
+/// The directory of an input as Nix spells it in `outPath`. See [Spelling].
+pub(super) fn display(
+    graph: &Graph,
+    label: &str,
+    places: &BTreeMap<String, Place>,
+    root_dir: &str,
+    spellings: &BTreeMap<String, Spelling>,
+) -> Result<String, Error> {
+    let normalized = |label: &str| match (places.get(label), &graph.nodes[label].source) {
+        (Some(place), _) => place.dir.clone(),
+        (None, Some(pin)) => pin.directory(),
+        (None, None) => root_dir.to_owned(),
+    };
+    // Every relative path is appended to the text of its parent.
+    let mut parts = Vec::new();
+    let mut at = label;
+    let base = loop {
+        let node = &graph.nodes[at];
+        if spellings[at] == Spelling::Normalized {
+            break normalized(at);
+        }
+        let Some(relative) = &node.relative else {
+            break node
+                .source
+                .as_ref()
+                .and_then(|pin| pin.dir.clone())
+                .unwrap_or_default();
+        };
+        parts.push(relative.path.as_str());
+        at = &relative.parent;
+    };
+    if !base.is_empty() {
+        parts.push(&base);
+    }
+    parts.reverse();
+    if parts.iter().map(|part| part.len() + 1).sum::<usize>() > MAX_PATH + 1 {
+        return Err(Error::Limit);
+    }
+    let display = parts.join("/");
+    // Nix can also leave out the directory of a source without a flake.
+    if spellings[label] == Spelling::Unsettled
+        && (display != normalized(label) || !graph.nodes[label].flake && !display.is_empty())
+    {
+        return Err(Error::UnsettledDirectory(label.to_owned()));
+    }
+    Ok(display)
 }

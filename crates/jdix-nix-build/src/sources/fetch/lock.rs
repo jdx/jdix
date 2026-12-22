@@ -11,6 +11,7 @@ use super::{MAX_ENTRIES, MAX_NAR_BYTES, Request, git};
 use crate::BuildError;
 use declare::Declaration;
 use graph::{Edge, Flat, Graph, Node, ROOT};
+use jdix_nix_eval::locked_inputs::flake_directory;
 use jdix_store::source::{
     LargeSource, PinnedArchive, TarballLimits, nar_from_directory, nar_from_tarball,
     nar_from_unpinned_tarball,
@@ -837,21 +838,17 @@ fn in_input(path: &[String], err: BuildError) -> BuildError {
 // keep one.
 fn check_git_directory(original: &Attrs, label: &str) -> Result<(), BuildError> {
     match original.get("dir") {
-        Some(dir) if !dir.as_str().is_some_and(plain_directory) => Err(BuildError::Invalid(
-            format!("input '{label}': invalid 'dir' {dir}"),
-        )),
+        Some(dir)
+            if !dir
+                .as_str()
+                .is_some_and(|dir| flake_directory(dir).is_some()) =>
+        {
+            Err(BuildError::Invalid(format!(
+                "input '{label}': invalid 'dir' {dir}"
+            )))
+        }
         _ => Ok(()),
     }
-}
-
-// The spelling of a flake directory that the evaluator accepts.
-fn plain_directory(dir: &str) -> bool {
-    dir.split('/').all(|part| {
-        !matches!(part, "" | "." | "..")
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-    })
 }
 
 // Older Nix releases repeat the directory of a Git input in its URL, as in
@@ -1033,11 +1030,13 @@ fn read_flake(source: &Source, flake: bool, label: &str) -> Result<FlakeFiles, B
         .get("dir")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    // The evaluator refuses every other spelling.
+    let dir = flake_directory(dir).unwrap_or_else(|| dir.to_owned());
     let path = |name: &str| {
         if dir.is_empty() {
             name.to_owned()
         } else {
-            format!("{}/{name}", dir.trim_end_matches('/'))
+            format!("{dir}/{name}")
         }
     };
     let read = |name: &str, max: usize| -> Result<Option<String>, BuildError> {
