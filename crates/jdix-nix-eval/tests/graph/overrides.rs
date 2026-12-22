@@ -93,6 +93,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         r#"url = "/srv/sub";"#,
         r#"url = "path:";"#,
         r#"url = "path:./sub?dir=lib";"#,
+        // Unlike a string, a path literal may never leave the source tree.
         "url = ../../sub;",
         r#"type = "path"; path = ./sub;"#,
         r#"type = "path"; path = "/srv/sub";"#,

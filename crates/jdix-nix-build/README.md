@@ -486,7 +486,7 @@ As in Nix, the lock node has no hash. Its original and locked records must both 
 
 The evaluator resolves the path only inside the already verified NAR of the declaring flake, whether that is the root or a pinned input. It never opens a host path. Absolute paths and paths leaving the tree fail, as does a flake directory reached through a symlink. The input has no separate pin, download or cache entry. It shares the NAR hash, store path and source metadata of the containing tree, and its `outPath` keeps the literal spelling below that store path. As in Nix, that includes a component that a later `..` drops, even if it is a link or does not exist, so a builder may not be able to open such a path. `FlakeSources::verify` and the APIs taking independent file maps reject these inputs. So does an `--override-input` that names one. `FetchedSources` still fetches the other inputs of such a lock, for verified evaluation. Check `Graph::has_relative_inputs` first if you only want `FlakeSources`.
 
-An input whose URL a parent flake overrides can use the same forms. Its path is only checked for syntax: it is never read and need not exist.
+An input whose URL a parent flake overrides can use the same forms. Its path is only checked for syntax: it is never read and need not exist. A path literal that leaves the source tree of its file, such as `../../sub`, is still refused: jdix never accepts a literal outside that tree. The string `"path:../../sub"` is accepted.
 
 ### Bind a nested flake or a Git root with submodules
 
