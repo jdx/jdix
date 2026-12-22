@@ -35,8 +35,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// exact ID and named ref or matching full revision, locked to GitHub's `NixOS/nixpkgs` root.
 /// Every forge URL accepts a named component in place of FULL_REV.
 /// Both forges accept a literal structured `ref` matching `original.ref`.
-/// Names can be dotted numbers such as `24.05`, or start with a lowercase
-/// ASCII letter followed by ASCII letters, digits, dots, underscores or hyphens.
+/// Names can be dotted numbers such as `24.05`, or start with an ASCII letter
+/// followed by ASCII letters, digits, dots, underscores or hyphens. A name of
+/// only capitals, underscores and hyphens, such as `HEAD`, is not accepted.
 /// GitHub raw JSON files require `flake = false`, an identical original and
 /// locked URL with a 7–40 digit lowercase hex locator, and a SHA-256 NAR hash.
 /// The declaration URL may include the explicit `file+` prefix.
@@ -858,10 +859,11 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
 
 // Dotted numbers are literal refs, never compared as versions, and so are
 // maintenance branches such as `2.36-maintenance`. Keep symbolic names
-// like HEAD and even abbreviated hexadecimal IDs out.
+// like HEAD and FETCH_HEAD, which have no small letter or digit, and even
+// abbreviated hexadecimal IDs out.
 pub(super) fn github_ref(name: &str) -> bool {
     name.len() <= 255
-        && (name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && (name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
             || name
                 .split('.')
                 .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
@@ -870,6 +872,9 @@ pub(super) fn github_ref(name: &str) -> bool {
                     .bytes()
                     .any(|b| b.is_ascii_lowercase() && !b.is_ascii_hexdigit()))
         && component(name)
+        && !name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || matches!(b, b'-' | b'_'))
         && !name.contains("..")
         && !name.ends_with('.')
         && !name.ends_with(".lock")

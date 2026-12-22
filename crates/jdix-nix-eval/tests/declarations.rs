@@ -308,6 +308,11 @@ fn github_names_match_exactly_without_changing_the_pin() {
         "2.6.0",
         // NixOS/nix maintenance branches.
         "2.36-maintenance",
+        // Tags and branches that start with a capital.
+        "V3.0",
+        "V3",
+        "Release-24.05",
+        "Main",
     ] {
         let mut named = lock();
         named["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
@@ -370,7 +375,10 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
     for name in [
         "",
         "HEAD",
+        "FETCH_HEAD",
         "deadbeef",
+        "DEADBEEF",
+        "Deadbeef12",
         REV,
         ".hidden",
         "1234567",
