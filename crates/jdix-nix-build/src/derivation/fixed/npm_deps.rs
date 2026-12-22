@@ -173,28 +173,50 @@ impl Attributes<'_> {
         })
     }
 
-    /// An exported variable, or nothing if it is unset.
-    fn exported(&self, key: &str) -> Result<String, String> {
-        match self.structured {
-            None => Ok(self.env.get(key).cloned().unwrap_or_default()),
-            Some(attrs) => match attrs.get("env") {
-                None | Some(Value::Null) => Ok(String::new()),
-                Some(Value::Object(env)) => Self::text(key, env.get(key)),
-                Some(_) => Err("env is not an object".into()),
-            },
+    /// The nested `env` of structured attributes, or nothing without one.
+    fn nested(&self) -> Result<Option<&Map<String, Value>>, String> {
+        match self.structured.and_then(|attrs| attrs.get("env")) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Object(env)) => Ok(Some(env)),
+            Some(_) => Err("env is not an object".into()),
         }
     }
 
-    /// A shell variable of the builder, exported or not. nixpkgs' setup script
-    /// exports the nested `env` over structured attributes of the same name.
-    fn get(&self, key: &str) -> Result<String, String> {
-        let nested = self.structured.and_then(|attrs| attrs.get("env"));
-        if nested.is_some_and(|env| env.get(key).is_some()) {
-            return self.exported(key);
+    /// An exported variable, or nothing if it is unset.
+    fn exported(&self, key: &str) -> Result<String, String> {
+        let Some(attrs) = self.structured else {
+            return Ok(self.env.get(key).cloned().unwrap_or_default());
+        };
+        let value = self.nested()?.and_then(|env| env.get(key));
+        // Bash does not export an array, whatever is assigned to it.
+        if value.is_some() && matches!(attrs.get(key), Some(Value::Array(_) | Value::Object(_))) {
+            return Err(format!("{key} is both a list and in env"));
         }
-        match self.structured.and_then(|attrs| attrs.get(key)) {
-            Some(value) => Self::text(key, Some(value)),
-            None => self.exported(key),
+        Self::text(key, value)
+    }
+
+    /// A shell variable of the builder, exported or not. nixpkgs' setup script
+    /// exports the nested `env` over structured attributes of the same name. For
+    /// a list, which is a Bash array, that replaces only the first element.
+    fn get(&self, key: &str) -> Result<String, String> {
+        let attribute = self.structured.and_then(|attrs| attrs.get(key));
+        let Some(value) = self.nested()?.and_then(|env| env.get(key)) else {
+            return match attribute {
+                Some(value) => Self::text(key, Some(value)),
+                None => self.exported(key),
+            };
+        };
+        let first = Self::text(key, Some(value))?;
+        match attribute {
+            Some(Value::Array(items)) if items.len() > 1 => {
+                let mut items = items.clone();
+                items[0] = Value::String(first);
+                Self::text(key, Some(&Value::Array(items)))
+            }
+            Some(Value::Object(fields)) if !fields.is_empty() => {
+                Err(format!("{key} is both a set and in env"))
+            }
+            _ => Ok(first),
         }
     }
 
