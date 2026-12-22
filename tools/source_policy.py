@@ -40,8 +40,9 @@ CODE_SEARCH = re.compile(r"\bgh\s+search\s+code\b|\bsearch/code\b|\bgrep\.app\b|
 CODE_SEARCH_TOOL = re.compile(r"search_?code|code_?search", re.I)
 # The flags of gh take lists, such as --repo a/b,c/d.
 SCOPES = re.compile(r"""(?:\b(?:repo|user|org):|--(?:repo|owner)[= ]|(?<!\S)-R[= ]?)["']?((?:,[\s"']*|[^\s"'`,;|&+)])+)""", re.I)
-# Release files are binaries, but --archive downloads the source.
-RELEASE = re.compile(r"\bgh\s+release\s+(?:download|view|list)\b(?![^;|&\n]*\s(?:--archive|-[a-z]*A))(?:(?!\$\()[^;|&\n`])*")
+# Release files are binaries, but --archive downloads the source. A command
+# inside this one, as in $(...) or <(...), is not part of the match.
+RELEASE = re.compile(r"""\bgh\s+release\s+(?:download|view|list)\b(?!.*[\s"'](?:--archive|-[a-z]*A))(?:(?!\n)[^;|&`$<>()])*""", re.S)
 # A command that only names a repository, such as a search in this tree, is fine.
 FETCH = re.compile(
     r"""(?:^|[\s;|&(`"'/])(?:
@@ -91,6 +92,9 @@ def refusal(tool, tool_input):
         # Results quote pages that nobody has chosen to open.
         return "Web searches about Nix can quote source." if TOPIC.search(text) else None
     shell = tool == "Bash"
+    if shell:
+        # The shell joins such lines before it reads the command.
+        text = text.replace("\\\n", "")
     if not shell and tool != "WebFetch" and not tool.startswith("mcp__"):
         return None
     if CODE_SEARCH.search(text) and searches_code(text):
