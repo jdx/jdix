@@ -195,10 +195,20 @@ fn a_parent_join_can_return_to_its_own_archive_only() {
     assert!(result.drv_path.ends_with("-long.drv"));
     for expr in [
         format!(r#"import (./. + "/../{name}-other/dev/name.nix")"#),
-        r#"builtins.seq nested.name (import (./. + "/../${baseNameOf copy}/name.nix"))"#.into(),
+        r#"builtins.seq nested.name (import (./. + "/../${baseNameOf (builtins.unsafeDiscardStringContext copy)}/name.nix"))"#.into(),
         format!(r#"import (./. + "/../{name}/../../../etc/passwd")"#),
     ] {
-        assert!(test(&expr).is_err(), "{expr}");
+        let err = test(&expr).expect_err("forged path was readable");
+        assert!(
+            matches!(
+                err.root(),
+                Error::InvalidSourcePath
+                    | Error::Unsupported(
+                        "expected an archive path" | "import requires a relative path value"
+                    )
+            ),
+            "{expr} gave {err:?}"
+        );
     }
 }
 
