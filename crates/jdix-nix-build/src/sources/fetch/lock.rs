@@ -1423,6 +1423,7 @@ fn download<R: Read>(
         url,
         headers: &[],
         body: None,
+        final_url: None,
     })
     .and_then(|response| response.take(max as u64 + 1).read_to_end(&mut bytes))
     .map_err(|source| BuildError::Fetch {

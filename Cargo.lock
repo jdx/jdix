@@ -2108,6 +2108,7 @@ dependencies = [
  "jdix-nix-runtime",
  "jdix-relocate",
  "jdix-store",
+ "md-5",
  "memchr",
  "rustix",
  "serde",
@@ -2169,6 +2170,7 @@ name = "jdix-store"
 version = "1.1.0"
 dependencies = [
  "base64",
+ "bzip2",
  "ed25519-dalek",
  "exacl",
  "flate2",

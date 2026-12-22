@@ -19,13 +19,17 @@ fn xz(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn xz_cache(signed: &[u8], archive: Vec<u8>) -> Cache {
+    compressed_cache(signed, archive, "xz", "xz")
+}
+
+fn compressed_cache(signed: &[u8], archive: Vec<u8>, name: &str, extension: &str) -> Cache {
     let mut cache = Cache::new(signed, signed);
     let old_hash = nix_hash(&Sha256::digest(&cache.file).into());
     let new_hash = nix_hash(&Sha256::digest(&archive).into());
     cache.info = cache
         .info
-        .replace("Compression: zstd", "Compression: xz")
-        .replace(".nar.zst", ".nar.xz")
+        .replace("Compression: zstd", &format!("Compression: {name}"))
+        .replace(".nar.zst", &format!(".nar.{extension}"))
         .replace(
             &format!("FileSize: {}\n", cache.file.len()),
             &format!("FileSize: {}\n", archive.len()),
@@ -98,6 +102,78 @@ fn xz_does_not_request_the_body_before_verifying_the_signature() {
         })
     ));
     assert!(!store.exists());
+}
+
+fn bzip2(bytes: &[u8]) -> Vec<u8> {
+    let mut writer = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
+    writer.write_all(bytes).unwrap();
+    writer.finish().unwrap()
+}
+
+fn bzip2_cache(signed: &[u8], archive: Vec<u8>) -> Cache {
+    compressed_cache(signed, archive, "bzip2", "bz2")
+}
+
+#[test]
+fn installs_signed_bzip2_archives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nar = tree("bin", "bin");
+    let (head, tail) = nar.split_at(nar.len() / 2);
+    // One stream, and several as from a parallel compressor.
+    let streams = [bzip2(head), bzip2(b""), bzip2(tail)].concat();
+    for (name, archive) in [("one", bzip2(&nar)), ("several", streams)] {
+        let cache = bzip2_cache(&nar, archive);
+        let installed = cache.install(&tmp.path().join(name)).unwrap();
+        assert_eq!(installed[0].object.compression, Compression::Bzip2);
+        assert_eq!(fs::read(installed[0].path.join("bin")).unwrap(), b"data");
+    }
+}
+
+#[test]
+fn damaged_or_extended_bzip2_is_rejected_even_when_transfer_fields_match() {
+    let nar = tree("bin", "bin");
+    let whole = bzip2(&nar);
+    let flip = |at: usize| {
+        let mut archive = whole.clone();
+        archive[at] ^= 0x10;
+        archive
+    };
+    let mut longer = nar.clone();
+    longer.push(0);
+    for (case, archive) in [
+        ("cut", whole[..whole.len() - 1].to_vec()),
+        ("half", whole[..whole.len() / 2].to_vec()),
+        ("block checksum", flip(10)),
+        ("stream checksum", flip(whole.len() - 3)),
+        ("junk", [&whole[..], b"junk"].concat()),
+        ("padding", [&whole[..], &[0; 512]].concat()),
+        ("started stream", [&whole[..], b"BZ"].concat()),
+        ("another stream", [&whole[..], &bzip2(b"x")].concat()),
+        ("longer", bzip2(&longer)),
+        ("shorter", bzip2(&nar[..nar.len() - 1])),
+        ("other format", xz(&nar)),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let result = bzip2_cache(&nar, archive).install(&store);
+        assert!(matches!(result, Err(Error::Store { .. })), "{case}");
+        assert!(!store.join(NAME).exists(), "{case}");
+    }
+}
+
+#[test]
+fn compression_and_url_suffix_must_agree() {
+    let nar = tree("bin", "bin");
+    let mut cache = bzip2_cache(&nar, bzip2(&nar));
+    cache.info = cache.info.replace(".nar.bz2", ".nar.xz");
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        cache.install(&tmp.path().join("store")),
+        Err(Error::Metadata {
+            reason: "invalid archive URL",
+            ..
+        })
+    ));
 }
 
 #[test]

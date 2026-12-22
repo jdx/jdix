@@ -87,12 +87,20 @@ fn validates_unused_children_and_rejects_overrides_before_any_evaluation() {
     let app = root(&APP.replace("inputs.direct.value", r#"throw "never""#));
     let mut inputs = trees(&graph);
     assert_eq!(reconcile_all(&app, &lock, &inputs).unwrap(), graph);
+    // Nix 2.36.0 ignores a stale override through any input of the same flake,
+    // even through one that follows the overridden child.
+    let stale = HELPERS.replace(
+        "outputs =",
+        r#"inputs.shared.inputs.dep.follows = "copy"; outputs ="#,
+    );
+    inputs.get_mut("node_1").unwrap().files = root(&stale);
+    assert_eq!(reconcile_all(&app, &lock, &inputs).unwrap(), graph);
     for wrong in [
         HELPERS.replace("sample/library", "sample/unpinned"),
         HELPERS.replace("shared\";", "missing\";"),
         HELPERS.replace(
             "outputs =",
-            r#"inputs.shared.inputs.dep.follows = "copy"; outputs ="#,
+            r#"inputs.shared.inputs.dep.follows = "absent"; outputs ="#,
         ),
         HELPERS.replace("shared, copy", "shared, copy, implicit"),
     ] {
