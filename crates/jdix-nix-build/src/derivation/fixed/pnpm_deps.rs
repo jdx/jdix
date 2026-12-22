@@ -217,11 +217,23 @@ enum Pnpm {
     V10,
 }
 
+/// How a pnpm reads the names in a package's tar archive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TarNames {
+    /// Whether it takes backslashes for slashes in a name with `./` or `.\`,
+    /// since pnpm 10.28.1.
+    backslashes: bool,
+    /// Whether a file whose name ends with a slash is a directory, and whether
+    /// directories have no contents, since pnpm 10.34.10.
+    directories: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct PnpmDeps {
     pub(super) src: SourceInput,
     fetcher_version: u8,
     pnpm: Pnpm,
+    tar_names: TarNames,
     /// The names of the projects to install, or `.` for the root one. All
     /// projects if empty.
     filters: BTreeSet<String>,
@@ -325,8 +337,7 @@ fn parse(
         return Err(format!("fetchPnpmDeps {key} is unsupported"));
     }
     // pnpm 9 leaves out the development dependencies then.
-    if attrs.exported_keys().any(|key| key == "NODE_ENV") && attrs.get("NODE_ENV")? == "production"
-    {
+    if attrs.exported("NODE_ENV")? == "production" {
         return Err("fetchPnpmDeps with NODE_ENV production".into());
     }
     // The archive has this time in its headers.
@@ -362,7 +373,7 @@ fn parse(
         return Err("unsupported fetchPnpmDeps fixupPhase".into());
     }
     // Since pnpm 10.27 the store links to the projects that use it.
-    if pnpm == Pnpm::V10 && !fixup.contains("/projects") && !before(version, 10, 27) {
+    if pnpm == Pnpm::V10 && !fixup.contains("/projects") && !before(version, [10, 27, 0]) {
         return Err(format!(
             "fetchPnpmDeps with pnpm {version} keeps links to its projects"
         ));
@@ -376,9 +387,13 @@ fn parse(
             src,
             fetcher_version,
             pnpm,
+            tar_names: TarNames {
+                backslashes: pnpm == Pnpm::V10 && !before(version, [10, 28, 1]),
+                directories: pnpm == Pnpm::V10 && !before(version, [10, 34, 10]),
+            },
             filters,
-            whole: before(version, 9, 5),
-            workspace_settings: pnpm == Pnpm::V10 && !before(version, 10, 6),
+            whole: before(version, [9, 5, 0]),
+            workspace_settings: pnpm == Pnpm::V10 && !before(version, [10, 6, 0]),
         }),
         fallback: false,
     })
@@ -397,10 +412,12 @@ fn lines(script: &str) -> impl Iterator<Item = &str> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
 }
 
-/// Whether a version is older than `major.minor` in that major version.
-fn before(version: &str, major: u32, minor: u32) -> bool {
+/// Whether a version is older than another one with the same major version.
+fn before(version: &str, than: [u32; 3]) -> bool {
     let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
-    parts.next().flatten() == Some(major) && parts.next().flatten().is_some_and(|part| part < minor)
+    let mut part = || parts.next().flatten();
+    part() == Some(than[0])
+        && part().is_some_and(|minor| (minor, part().unwrap_or(0)) < (than[1], than[2]))
 }
 
 /// The project names in a line of `--filter=<name>` words, or nothing if it is
@@ -720,7 +737,7 @@ pub(super) fn realize(
         1 | 2 => out_path.to_owned(),
         _ => scratch.join("store"),
     };
-    let mut store = Store::create(&root, &scratch, deps.pnpm)?;
+    let mut store = Store::create(&root, &scratch, deps.pnpm, deps.tar_names)?;
     let mut downloaded = 0;
     let mut unpacked = 0;
     for package in &packages {
@@ -1026,6 +1043,7 @@ fn invalid(reason: impl Into<String>) -> io::Error {
 /// A pnpm store that holds nothing but packages.
 struct Store<'a> {
     pnpm: Pnpm,
+    tar_names: TarNames,
     /// The directory of the store's own version.
     root: PathBuf,
     scratch: &'a Path,
@@ -1053,7 +1071,7 @@ struct IndexFile {
 }
 
 impl<'a> Store<'a> {
-    fn create(root: &Path, scratch: &'a Path, pnpm: Pnpm) -> io::Result<Self> {
+    fn create(root: &Path, scratch: &'a Path, pnpm: Pnpm, tar_names: TarNames) -> io::Result<Self> {
         let root = root.join(match pnpm {
             Pnpm::V9 => "v3",
             Pnpm::V10 => "v10",
@@ -1069,6 +1087,7 @@ impl<'a> Store<'a> {
         }
         Ok(Self {
             pnpm,
+            tar_names,
             root,
             scratch,
             files_left: MAX_ALL_FILES,
@@ -1081,7 +1100,7 @@ impl<'a> Store<'a> {
         let path = self.scratch.join("tar");
         let size = decompress(tarball, &path, limit.min(MAX_TAR))?;
         let mut tar = fs::File::open(&path)?;
-        let entries = tar_entries(&mut tar, size)?;
+        let entries = tar_entries(&mut tar, size, self.tar_names)?;
         // With pnpm 9 packages with the same tarball share their index, which
         // depends on nothing else.
         let index_path = self.index_path(package)?;
@@ -1249,9 +1268,13 @@ struct TarEntry {
 /// The files of an npm package's tar archive of `len` bytes, by the names pnpm
 /// gives them. Links and directories are not files, except hard links, which
 /// pnpm takes for files. Of files with the same name the last one counts.
-fn tar_entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, TarEntry>> {
+fn tar_entries(
+    tar: &mut fs::File,
+    len: u64,
+    names: TarNames,
+) -> io::Result<BTreeMap<String, TarEntry>> {
     let mut files = BTreeMap::new();
-    let mut names = 0;
+    let mut names_len = 0;
     let mut long_name: Option<String> = None;
     let mut pax_name: Option<String> = None;
     let mut pax_size = None;
@@ -1275,10 +1298,23 @@ fn tar_entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, TarE
         if octal(&header[148..156])? != sum {
             return Err(invalid("invalid tar header checksum"));
         }
-        let size = match pax_size.take() {
+        let mut size = match pax_size.take() {
             Some(size) => size,
             None => octal(&header[124..136])?,
         };
+        let (name, slash) = match long_name.take().or_else(|| pax_name.take()) {
+            Some(name) => (strip_root(&name).to_owned(), name.ends_with('/')),
+            None => header_name(&header)?,
+        };
+        let mut kind = header[156];
+        if names.directories {
+            if matches!(kind, 0 | b'0') && slash {
+                kind = b'5';
+            }
+            if kind == b'5' {
+                size = 0;
+            }
+        }
         let offset = at + 512;
         if size > len - offset.min(len) {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -1288,10 +1324,6 @@ fn tar_entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, TarE
         if count > MAX_FILES {
             return Err(invalid(format!("more than {MAX_FILES} tar entries")));
         }
-        let name = match long_name.take().or_else(|| pax_name.take()) {
-            Some(name) => name,
-            None => header_name(&header)?,
-        };
         let mut extension = || {
             if size > MAX_TEXT {
                 return Err(invalid("tar extension exceeds 16 MiB"));
@@ -1300,13 +1332,13 @@ fn tar_entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, TarE
             tar.take(size).read_to_string(&mut text)?;
             Ok(text)
         };
-        match header[156] {
+        match kind {
             0 | b'0' | b'1' => {
                 let mode = u32::try_from(octal(&header[100..108])?)
                     .map_err(|_| invalid("invalid tar mode"))?;
-                let name = file_name(name)?;
-                names += name.len();
-                if names > MAX_NAMES {
+                let name = file_name(name, names)?;
+                names_len += name.len();
+                if names_len > MAX_NAMES {
                     return Err(invalid("tar entry names exceed 32 MiB"));
                 }
                 files.insert(name, TarEntry { offset, size, mode });
@@ -1315,7 +1347,7 @@ fn tar_entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, TarE
             b'x' => {
                 for (key, value) in pax_records(&extension()?)? {
                     match key.as_str() {
-                        "path" => pax_name = Some(strip_root(&value).to_owned()),
+                        "path" => pax_name = Some(value),
                         "size" => {
                             let size = value.parse();
                             pax_size = Some(size.map_err(|_| invalid("invalid pax size"))?);
@@ -1335,24 +1367,36 @@ fn tar_entries(tar: &mut fs::File, len: u64) -> io::Result<BTreeMap<String, TarE
             b'L' => {
                 let text = extension()?;
                 let text = text.split('\0').next().unwrap_or_default();
-                long_name = Some(strip_root(text).to_owned());
+                long_name = Some(text.to_owned());
             }
             kind => return Err(invalid(format!("unsupported tar entry type {kind}"))),
         }
-        // pnpm ignores an empty name from an extension.
-        long_name = long_name.filter(|name| !name.is_empty());
-        pax_name = pax_name.filter(|name| !name.is_empty());
+        // pnpm ignores an empty name from an extension. Before `directories` it
+        // looks at what is left without the first directory.
+        let used = |name: &String| {
+            let name = name.as_str();
+            !(if names.directories {
+                name
+            } else {
+                strip_root(name)
+            })
+            .is_empty()
+        };
+        long_name = long_name.filter(used);
+        pax_name = pax_name.filter(used);
     }
     Ok(files)
 }
 
-/// The path after the first directory.
+/// The path of a tar extension after the first directory, which no pnpm ends at
+/// a backslash.
 fn strip_root(path: &str) -> &str {
     path.split_once('/').map_or(path, |(_, rest)| rest)
 }
 
-/// The name in a tar header, without the first directory.
-fn header_name(header: &[u8; 512]) -> io::Result<String> {
+/// The name in a tar header without the first directory, which a backslash can
+/// also end, and whether its name field ends with a slash.
+fn header_name(header: &[u8; 512]) -> io::Result<(String, bool)> {
     let field = |bytes: &[u8]| {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         std::str::from_utf8(&bytes[..end])
@@ -1360,22 +1404,25 @@ fn header_name(header: &[u8; 512]) -> io::Result<String> {
             .map_err(|_| invalid("tar entry name is not UTF-8"))
     };
     let name = field(&header[..100])?;
+    let slash = name.ends_with('/');
     let prefix = field(&header[345..500])?;
-    if prefix.is_empty() {
-        return Ok(name
-            .split_once(['/', '\\'])
-            .map_or(name.clone(), |(_, rest)| rest.to_owned()));
-    }
-    Ok(match prefix.split_once(['/', '\\']) {
+    let name = match prefix.split_once(['/', '\\']) {
         Some((_, rest)) if !rest.is_empty() => format!("{rest}/{name}"),
+        None if prefix.is_empty() => name
+            .split_once(['/', '\\'])
+            .map_or(name.clone(), |(_, rest)| rest.to_owned()),
         _ => name,
-    })
+    };
+    Ok((name, slash))
 }
 
 /// The name pnpm records for a file.
-fn file_name(name: String) -> io::Result<String> {
-    let mut name = name;
-    if name.contains("./") {
+fn file_name(mut name: String, names: TarNames) -> io::Result<String> {
+    if names.backslashes && (name.contains("./") || name.contains(".\\")) {
+        name = name.replace('\\', "/");
+    }
+    // The part after a last slash stays empty.
+    if name.contains("./") && !name.ends_with('/') {
         let mut parts = Vec::new();
         for part in name.split('/') {
             match part {
@@ -1599,11 +1646,102 @@ mod tests {
         let read = |entries: &[(&str, u8, &[u8])]| {
             fs::write(&path, tar(entries)).unwrap();
             let len = fs::metadata(&path).unwrap().len();
-            tar_entries(&mut fs::File::open(&path).unwrap(), len)
+            tar_entries(
+                &mut fs::File::open(&path).unwrap(),
+                len,
+                TarNames::default(),
+            )
         };
         assert_eq!(read(&entries[..4]).unwrap().len(), 2);
         let error = read(&entries).unwrap_err();
         assert_eq!(error.to_string(), "tar entry names exceed 32 MiB");
+    }
+
+    /// The expected names are those in the store of each of these pnpm releases
+    /// after it added such a tarball.
+    #[test]
+    fn names_files_as_each_pnpm_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tar");
+        let [sort, archive] = NEEDED;
+        let fixup = [r"rm -rf $storePath/{v3,v10}/projects", sort, archive];
+        let names = |version: &str, entries: &[(&str, u8, &[u8])]| {
+            let Kind::PnpmDeps(deps) = parse_fixup(version, &fixup).unwrap().kind else {
+                panic!("not a pnpm store");
+            };
+            fs::write(&path, tar(entries)).unwrap();
+            let len = fs::metadata(&path).unwrap().len();
+            let entries = tar_entries(&mut fs::File::open(&path).unwrap(), len, deps.tar_names);
+            entries
+                .map(|files| files.into_keys().collect::<Vec<_>>())
+                .map_err(|error| error.to_string())
+        };
+        let ok = |names: &[&str]| Ok(names.iter().map(|&name| name.to_owned()).collect());
+        let refused = |name: &str| Err(format!("unsupported tar entry name {name:?}"));
+
+        let header: &[(&str, u8, &[u8])] = &[
+            (r"package/dir\.\c", b'0', b"c"),
+            (r"package/e\..\f", b'0', b"f"),
+            (r"package/g\h", b'0', b"h"),
+            (r"package/i\j/./k", b'0', b"k"),
+            (r"package\m", b'0', b"m"),
+            ("package/hard", b'1', b""),
+        ];
+        let long: &[(&str, u8, &[u8])] = &[
+            ("././@LongLink", b'L', br"package\sub/n"),
+            ("package/x", b'0', b"n"),
+            ("././@LongLink", b'L', br"package\o"),
+            ("package/x", b'0', b"o"),
+            ("././@LongLink", b'L', br"package/p\.\q"),
+            ("package/x", b'0', b"q"),
+            ("package/pax", b'x', b"22 path=package\\sub/r\n"),
+            ("package/x", b'0', b"r"),
+        ];
+        let slash: &[(&str, u8, &[u8])] = &[("package/dir/", b'0', b""), ("package/z", b'0', b"z")];
+        let dot: &[(&str, u8, &[u8])] = &[("package/dir/./", b'0', b""), ("package/z", b'0', b"z")];
+        for version in ["9.0.6", "9.15.9", "10.0.0", "10.28.0"] {
+            assert_eq!(
+                names(version, header),
+                ok(&[r"dir\.\c", r"e\..\f", r"g\h", "hard", r"i\j/k", "m"])
+            );
+            assert_eq!(
+                names(version, long),
+                ok(&["n", r"p\.\q", r"package\o", "r"])
+            );
+        }
+        for version in ["10.28.1", "10.34.9", "10.34.10"] {
+            assert_eq!(
+                names(version, header),
+                ok(&["dir/c", "f", r"g\h", "hard", "i/j/k", "m"])
+            );
+            assert_eq!(names(version, long), ok(&["n", "p/q", r"package\o", "r"]));
+        }
+        // Until 10.34.9 the store has files with these names.
+        for version in ["9.15.9", "10.34.9"] {
+            assert_eq!(names(version, slash), refused("dir/"));
+            assert_eq!(names(version, dot), refused("dir/./"));
+        }
+        assert_eq!(names("10.34.10", slash), ok(&["z"]));
+        assert_eq!(names("10.34.10", dot), ok(&["z"]));
+
+        // Only 10.34.10 ignores the size of a directory.
+        let mut sized = Archive::new(Vec::new());
+        sized.block("package/dir/", 0o755, b'5', 512).unwrap();
+        sized.block("package/z", 0o644, b'0', 0).unwrap();
+        fs::write(&path, sized.finish().unwrap()).unwrap();
+        let len = fs::metadata(&path).unwrap().len();
+        for (directories, count) in [(false, 0), (true, 1)] {
+            let names = TarNames {
+                directories,
+                ..TarNames::default()
+            };
+            let files = tar_entries(&mut fs::File::open(&path).unwrap(), len, names);
+            assert_eq!(files.unwrap().len(), count);
+        }
+
+        // No name leaves the package.
+        let outside: &[(&str, u8, &[u8])] = &[(r"package/..\..\.\a", b'0', b"")];
+        assert_eq!(names("10.28.1", outside), ok(&["a"]));
     }
 
     #[test]
@@ -1611,7 +1749,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
         fs::create_dir(&root).unwrap();
-        let mut store = Store::create(&root, dir.path(), Pnpm::V10).unwrap();
+        let mut store = Store::create(&root, dir.path(), Pnpm::V10, TarNames::default()).unwrap();
         let tarball = dir.path().join("tarball");
         let bytes = tar(&[
             ("package/package.json", b'0', b"{}"),
@@ -1650,7 +1788,8 @@ mod tests {
     #[test]
     fn bounds_the_files_of_all_packages() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::create(dir.path(), dir.path(), Pnpm::V9).unwrap();
+        let mut store =
+            Store::create(dir.path(), dir.path(), Pnpm::V9, TarNames::default()).unwrap();
         assert_eq!(store.files_left, MAX_ALL_FILES);
         // The package has two files and an index.
         store.files_left = 5;
