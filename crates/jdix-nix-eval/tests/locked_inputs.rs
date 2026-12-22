@@ -243,8 +243,14 @@ fn rejects_unimplemented_fetchers_options_and_malformed_pins() {
         ("narHash", "sha256-AAAA"),
         ("narHash", &NAR_HASH.replace("A=", "B=")),
         ("narHash", &NAR_HASH.replace('A', "-")),
-        ("dir", "/tmp"),
+        ("dir", ""),
+        ("dir", ".."),
+        ("dir", "/.."),
         ("dir", "../source"),
+        ("dir", "/../source"),
+        ("dir", "a/../b"),
+        ("dir", "a/.."),
+        ("dir", "/a b"),
     ] {
         let mut node = pinned(json!({}));
         node["locked"][key] = json!(value);

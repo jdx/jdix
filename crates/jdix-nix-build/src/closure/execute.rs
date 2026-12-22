@@ -130,8 +130,8 @@ impl ClosurePlan {
     /// relocation, hook activation or import occurs.
     ///
     /// This is for generated sources. Even a valid store output can exceed
-    /// the evaluator's source limits (256 MiB NAR, 4096-byte paths and
-    /// separate 8 MiB budgets for paths and link targets). Use
+    /// the evaluator's source limits (1 GiB of NAR on 64-bit hosts, which
+    /// includes link targets, and 4096-byte paths, 32 MiB in total). Use
     /// [Self::execute_trusted] for installing packages without these bounds.
     /// Keep the private store and build roots stable throughout capture.
     pub fn execute_source_trusted<R: Read>(

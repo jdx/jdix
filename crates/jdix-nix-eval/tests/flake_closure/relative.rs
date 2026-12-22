@@ -10,7 +10,7 @@ use jdix_nix_eval::verified::{
     FetchTree, SourceOptions, resolve_installable_at, resolve_installable_at_with_sources,
 };
 
-type Files<'a> = BTreeMap<&'a str, String>;
+pub(super) type Files<'a> = BTreeMap<&'a str, String>;
 
 const LOCK: &str = include_str!("../fixtures/flake-closure/relative/flake.lock");
 
@@ -32,13 +32,13 @@ fn files() -> Files<'static> {
     ])
 }
 
-fn packed(files: &Files<'_>) -> Archive {
+pub(super) fn packed(files: &Files<'_>) -> Archive {
     let files: Vec<_> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
     archive(&files)
 }
 
 /// Evaluate the root flake at `dir`, with its lock file in the same tree.
-fn evaluate(
+pub(super) fn evaluate(
     files: &Files<'_>,
     dir: &str,
     inputs: &[(&str, &Archive)],
@@ -60,7 +60,7 @@ fn evaluate(
     Ok(resolve_installable_at(lock, &root, dir, &map, SYSTEM, package)?.closure)
 }
 
-fn node(path: &str, parent: Value) -> Value {
+pub(super) fn node(path: &str, parent: Value) -> Value {
     let pin = json!({"type": "path", "path": path});
     json!({"locked": pin, "original": pin, "parent": parent})
 }
@@ -368,7 +368,7 @@ const OVERRIDE: &str = r#"{
 }
 "#;
 
-const SUBDIR: &str = r#"{
+pub(super) const SUBDIR: &str = r#"{
   inputs.lib.url = "github:example/lib?dir=f/sub";
   outputs = { self, lib }: {
     packages.x86_64-linux.default = derivation {
@@ -383,7 +383,7 @@ const SUBDIR: &str = r#"{
 }
 "#;
 
-fn library() -> Archive {
+pub(super) fn library() -> Archive {
     let mut library = files();
     library.remove("flake.lock");
     packed(&library)
@@ -403,7 +403,7 @@ fn library_nodes(lib: &Archive) -> Value {
     nodes
 }
 
-fn subdir_nodes(lib: &Archive) -> Value {
+pub(super) fn subdir_nodes(lib: &Archive) -> Value {
     let mut nodes = json!({
         "inner": node("./inner", json!(["lib"])),
         "lib": github("lib", &lib.hash),
@@ -416,7 +416,7 @@ fn subdir_nodes(lib: &Archive) -> Value {
     nodes
 }
 
-fn pinned(flake: &str, nodes: Value, lib: &Archive) -> Result<FlakeClosure, Error> {
+pub(super) fn pinned(flake: &str, nodes: Value, lib: &Archive) -> Result<FlakeClosure, Error> {
     let files = BTreeMap::from([
         ("flake.nix", flake.into()),
         ("flake.lock", lock(nodes, json!({"lib": "lib"}))),

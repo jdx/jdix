@@ -159,11 +159,11 @@ impl<'a> BoundSource<'a> {
         } else {
             VerifiedSource::verify(nar, &pin.nar_hash)?
         };
-        let dir = pin.dir.as_deref().unwrap_or_default();
-        budget.check(&tree, dir, file)?;
+        let dir = pin.directory();
+        budget.check(&tree, &dir, file)?;
         let mut source = BoundSource {
             tree,
-            dir: dir.into(),
+            dir,
             flake: None,
         };
         if flake {
