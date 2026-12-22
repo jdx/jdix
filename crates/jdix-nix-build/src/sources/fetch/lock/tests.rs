@@ -1605,6 +1605,11 @@ fn locks_only_git_options_that_the_evaluator_reads() {
         &format!("ref={head}&dir=sub"),
         &format!("dir=top/deep&rev={rev}"),
         "shallow=1&dir=sub",
+        // Nix 2.36 locks these as written.
+        "dir=./sub",
+        "dir=/sub",
+        "dir=sub/",
+        "dir=//top//deep/.",
     ] {
         check(query).unwrap_or_else(|err| panic!("{query}: {err}"));
     }
@@ -1639,10 +1644,9 @@ fn locks_only_git_options_that_the_evaluator_reads() {
         );
     };
     for query in [
-        "dir=./sub",
-        "dir=sub/",
-        "dir=top//deep",
         "dir=../sub",
+        "dir=/../sub",
+        "dir=top/../sub",
         "dir=a b",
         // Decoded, these name directories that exist.
         "dir=top%2Fdeep",
@@ -1667,7 +1671,7 @@ fn locks_only_git_options_that_the_evaluator_reads() {
         }
     }
     // Nor does an old entry with the same malformed directory.
-    for dir in ["./sub", "sub/", ""] {
+    for dir in ["../sub", "top/../sub", ""] {
         let mut old = json(&olds[1]);
         for record in ["original", "locked"] {
             old["nodes"]["d"][record]["dir"] = dir.into();
@@ -1679,6 +1683,18 @@ fn locks_only_git_options_that_the_evaluator_reads() {
             &old.to_string(),
         );
     }
+    // The lock keeps each spelling, and another one is another declaration.
+    let rooted = lock("dir=/sub").unwrap();
+    for record in ["original", "locked"] {
+        assert_eq!(json(rooted.lock())["nodes"]["d"][record]["dir"], "/sub");
+    }
+    let again = FlakeLocker::new(&flake("dir=/sub"), Some(&olds[1]));
+    assert_eq!(
+        json(again.resolve(offline).unwrap().lock()),
+        json(rooted.lock())
+    );
+    assert!(evaluate(&flake("dir=/sub"), &olds[1]).is_err());
+    assert!(evaluate(&flake("dir=sub"), rooted.lock()).is_err());
     // Evaluation does not compare a declaration that an override replaces, nor
     // the override itself.
     let encoded = flake("dir=top%2Fdeep");

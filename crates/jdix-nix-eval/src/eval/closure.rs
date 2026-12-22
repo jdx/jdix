@@ -35,10 +35,10 @@ pub(crate) struct LockedNode<'s> {
     pub pin: Option<&'s crate::locked_inputs::Source>,
     pub flake: bool,
     /// The flake's subdirectory inside its archive, or empty.
-    pub dir: &'s str,
-    /// The `outPath` below the store path. A relative input keeps the
-    /// spelling of its declaration, so this can differ from `dir`.
-    pub display: &'s str,
+    pub dir: String,
+    /// The `outPath` below the store path. It keeps the spelling of the lock,
+    /// so this can differ from `dir`.
+    pub display: String,
     /// Input name to lock label, with follows resolved.
     pub inputs: &'s BTreeMap<String, String>,
     /// `sourceInfo` fields other than `outPath`, such as `narHash` and `rev`.
@@ -341,7 +341,7 @@ impl<'a> Eval<'a> {
     ) -> Result<Thunk<'a>> {
         let mut overlay = self.source_overlay(
             node.tree,
-            node.display,
+            &node.display,
             node.pin
                 .filter(|p| p.forge == crate::locked_inputs::Forge::Github)
                 .map(TreePin::GitHub),

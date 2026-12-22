@@ -26,8 +26,8 @@ pub use closure::{
 pub use large::SourceSnapshot;
 pub use large::{LargeSource, PinnedArchive, ReadNarError, SourceIndex, SourceReads, SourceTrace};
 pub use tarball::{
-    TarballLimits, TarballNar, nar_from_files, nar_from_tarball, nar_from_unpinned_tarball,
-    nar_from_zip,
+    Fetchzip, TarballLimits, TarballNar, nar_from_files, nar_from_tarball,
+    nar_from_unpinned_tarball, nar_from_zip,
 };
 
 use crate::nar::{self, Root, Sink, invalid};

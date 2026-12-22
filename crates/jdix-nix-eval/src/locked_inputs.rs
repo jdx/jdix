@@ -34,11 +34,11 @@ pub use fetch::{FetchPin, Location, fetch_pins};
 pub use release::nixos_release_path;
 #[cfg(feature = "verified-sources")]
 pub(crate) use source::sha256_sri as valid_nar_hash;
-pub use source::{Forge, Source};
+pub use source::{Forge, Source, flake_directory};
 pub(crate) use trees::Prepared;
 pub use trees::{FlakeInput, reconcile_all, reconcile_all_with_overrides};
 #[cfg(feature = "verified-sources")]
-pub(crate) use trees::{RootTree, check_archives};
+pub(crate) use trees::{RootTree, Spelling, check_archives};
 
 /// Labels are local to this lock. Two edges to one label share a single node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +102,9 @@ pub enum Error {
     /// A node type that cannot be fetched, such as `path` or `mercurial`.
     UnsupportedType(String),
     InvalidSource(String),
+    /// An input below one from `--override-input` whose `outPath` Nix spells
+    /// in more than one way, such as with `dir=/sub` or a relative path.
+    UnsettledDirectory(String),
     Cycle,
     Unreachable,
     Limit,
@@ -128,6 +131,10 @@ impl fmt::Display for Error {
             Self::AtNode { node, error } => write!(f, "flake node {node:?}: {error}"),
             Self::SharedNode(id) => write!(f, "multiple direct inputs share node {id:?}"),
             Self::InvalidLock => f.write_str("invalid flake lock structure"),
+            Self::UnsettledDirectory(id) => write!(
+                f,
+                "unsupported directory on node {id:?}: below an overridden input, Nix does not always spell it as the lock does"
+            ),
             Self::UnsupportedVersion(v) => write!(f, "unsupported flake lock version {v}"),
             Self::MissingNode(id) => write!(f, "missing flake lock node {id:?}"),
             Self::MissingInput { node, input } => {
