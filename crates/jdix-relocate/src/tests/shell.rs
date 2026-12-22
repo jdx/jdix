@@ -110,6 +110,9 @@ fn anchored_patterns_name_the_renamed_store() {
             // The shell drops an escaped newline, but the file has it.
             "sed \"s|^/n\\\nix/store/||\" \"s|^/nix/store\\\n/||\"",
             "sed \"s|^/nix/stor\\\ne/||\" \"s|\\\n^/nix/store/||\"",
+            // It can come after the string, and the word ends there or not.
+            "sed \"s|^@/||\"\\\n x 's|^@/||'\\\n",
+            "sed 's|^/nix/store/||'\\\nx",
             // Another delimiter or command.
             "sed 's/^/nix/store/' 's:^/nix/store/::' 'y|^/nix/store/||'",
             // Not just the directory.
@@ -118,6 +121,34 @@ fn anchored_patterns_name_the_renamed_store() {
             "sed s,^/nix/store/x,, x's|^/nix/store/||' 's|^/nix/store/||'x",
             "sed 's|^/nix/store/|'\"$x|\" ''\"s|^/nix/store/||\"",
             "# sed 's|^/nix/store/||'",
+        ],
+    );
+}
+
+/// The same string can be data, such as an operand of a test, that something
+/// outside the script has to match.
+#[test]
+fn patterns_that_no_program_runs_stay() {
+    check(
+        HEAD,
+        &[
+            "[ \"$1\" = 's|^/nix/store/||' ] && [[ 's|^/nix/store/||' == $1 ]]",
+            "case $1 in 's|^/nix/store/||') ;; esac",
+            "echo 's|^/nix/store/||' | sed 's|^@/||'",
+            "x=('s|^/nix/store/||')",
+            // Another command, or a program with another name.
+            "sed p; echo 's|^/nix/store/||'",
+            "sed p\necho 's|^/nix/store/||'",
+            "sed p | tee 's|^/nix/store/||'",
+            "echo $(sed p) 's|^/nix/store/||'",
+            "used 's|^/nix/store/||' sed/x 's|^/nix/store/||'",
+            "se$d 's|^/nix/store/||'",
+            // Wherever the program comes from.
+            "/bin/sed -e 's|^@/||' -e 's,^@/,,' <x >y",
+            "$out/bin/gsed 's|^@/||'",
+            "find . -exec perl -pi -e 's|^@/||' {} +",
+            "if ! LC_ALL=C 'sed' \\\n 's|^@/||'; then :; fi",
+            "sed $(echo x) 's|^@/||'",
         ],
     );
 }
@@ -297,6 +328,56 @@ fn renamed_words_leave_a_checked_cache_stale() {
         assert_eq!(pyc == checked_pyc(&relocated), *valid, "{name}");
         // A stale cache keeps the hash that an output needs back.
         assert!(*valid || pyc == checked_pyc(text.as_bytes()), "{name}");
+    }
+}
+
+/// CPython loads an unchecked cache whatever its source holds, so one that
+/// would keep the old constant of a renamed source is refused.
+#[test]
+fn renamed_words_refuse_an_unchecked_cache_with_the_directory() {
+    let head = "#!/bin/sh\n\"\"\":\"\nexec python3 \"$0\" \"$@\"\n\":\"\"\"\n";
+    let word = format!("{head}X = '/nix/store'\n");
+    let path = format!("{head}Y = '/nix/store/'\n");
+    let relocate = |text: &str, constant: &str, flags: u8| {
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        let py = trees[1].1.join("lib/py");
+        fs::create_dir_all(py.join("__pycache__")).unwrap();
+        let file = py.join("x.py");
+        fs::write(&file, text).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        let opened = fs::File::options().write(true).open(&file).unwrap();
+        opened.set_modified(old).unwrap();
+        let mut pyc = checked_pyc(text.as_bytes());
+        pyc[4] = flags;
+        // The first constant, `n`.
+        let at = pyc.windows(3).position(|w| w == b"z\x01n").unwrap();
+        let string = [&[b'z', constant.len() as u8], constant.as_bytes()].concat();
+        pyc.splice(at..at + 3, string);
+        fs::write(py.join("__pycache__/x.cpython-312.pyc"), &pyc).unwrap();
+        let store = store_dir();
+        let report = relocate_store(&trees, store.path())?;
+        let copied = report.objects[1].path.join("lib/py");
+        let cache = fs::read(copied.join("__pycache__/x.cpython-312.pyc")).unwrap();
+        assert_eq!(cache, pyc);
+        // A cache that records its source's time is stale once the source
+        // is written anew.
+        if text == word {
+            let time = copied.join("x.py").metadata().unwrap().modified().unwrap();
+            assert!(time.duration_since(old).unwrap().as_secs() > 1 << 20);
+        }
+        std::io::Result::Ok(())
+    };
+    let error = relocate(&word, "/nix/store", 1).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(error.to_string().contains("x.cpython-312.pyc"), "{error}");
+    for (text, constant, flags) in [
+        (&word, "n", 1),
+        (&path, "/nix/store/", 1),
+        (&word, "/nix/store", 0),
+        (&word, "/nix/store", 3),
+    ] {
+        relocate(text, constant, flags).unwrap();
     }
 }
 

@@ -7,7 +7,7 @@
 //! keeps every word, as a missed word does less harm than changing part of
 //! another path.
 
-const DIRECTORY: &[u8] = b"/nix/store";
+pub(crate) const DIRECTORY: &[u8] = b"/nix/store";
 
 /// The longest interpreter line and the deepest nesting that the scan reads.
 const MAX_LINE: usize = 1024;
@@ -15,8 +15,8 @@ const MAX_DEPTH: usize = 32;
 
 /// Rename the store directory in the shell script `bytes` where it is a whole
 /// word, the whole default in `${name:-…}` or `${name:+…}`, or what a quoted
-/// pattern such as `s|^/nix/store/…` is anchored to. Returns whether anything
-/// changed.
+/// pattern such as `s|^/nix/store/…` is anchored to, after `sed` or `perl` in
+/// the same command. Returns whether anything changed.
 pub(crate) fn rename(bytes: &mut [u8], store: &[u8]) -> bool {
     debug_assert_eq!(store.len(), DIRECTORY.len());
     // An error can come after any word, so read the whole script first.
@@ -118,6 +118,9 @@ struct Word {
     len: usize,
     /// Whether the last byte is an unquoted `=`, which an array can follow.
     assigns: bool,
+    /// The first bytes after the last `/`, to recognize a program.
+    name: [u8; 4],
+    name_len: usize,
 }
 
 impl Word {
@@ -128,7 +131,15 @@ impl Word {
         head: [0; 4],
         len: 0,
         assigns: false,
+        name: [0; 4],
+        name_len: 0,
     };
+
+    /// Whether the word names a program that runs patterns.
+    fn edits(&self) -> bool {
+        let name = self.name.get(..self.name_len);
+        matches!(name, Some(b"sed" | b"gsed" | b"perl"))
+    }
 
     fn is(&self, text: &[u8]) -> bool {
         self.len == text.len() && self.head[..text.len()] == *text
@@ -163,6 +174,14 @@ impl Word {
             *slot = byte;
         }
         self.len += 1;
+        if byte == b'/' {
+            self.name_len = 0;
+        } else {
+            if let Some(slot) = self.name.get_mut(self.name_len) {
+                *slot = byte;
+            }
+            self.name_len += 1;
+        }
         self.started = true;
         self.assigns = byte == b'=' && !quoted;
     }
@@ -172,6 +191,8 @@ impl Word {
         self.path = Path::Other;
         self.close_pattern();
         self.len += 1;
+        // No name until the next `/`.
+        self.name_len = self.name.len() + 1;
         self.started = true;
         self.assigns = false;
     }
@@ -227,9 +248,11 @@ struct Scanner {
     line: Option<Vec<u8>>,
     /// The script itself and what is open in it.
     stack: Vec<Context>,
-    /// The words that hold the open substitutions.
-    outer: Vec<Word>,
+    /// The words that hold the open substitutions, with `edits`.
+    outer: Vec<(Word, bool)>,
     word: Word,
+    /// Whether a word before this one in the command is `sed` or `perl`.
+    edits: bool,
     pending: Pending,
 }
 
@@ -241,6 +264,7 @@ impl Scanner {
             stack: vec![Context::Commands(0)],
             outer: Vec::new(),
             word: Word::NEW,
+            edits: false,
             pending: Pending::None,
         }
     }
@@ -271,7 +295,9 @@ impl Scanner {
             // The shell drops an escaped newline, but the file has it, so a
             // pattern that it splits has no one place to rename.
             Pending::Escape if byte == b'\n' => {
-                self.word.close_pattern();
+                if matches!(self.word.pattern, Pattern::Part(_)) {
+                    self.word.pattern = Pattern::None;
+                }
                 return Ok(None);
             }
             Pending::Escape => {
@@ -384,7 +410,12 @@ impl Scanner {
     fn command(&mut self, byte: u8, at: usize, open: usize) -> Found {
         let nested = self.stack.len() > 1;
         match byte {
-            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' => return self.end_word(),
+            b' ' | b'\t' => return self.end_word(),
+            b'\n' | b';' | b'&' | b'|' => {
+                let found = self.end_word();
+                self.edits = false;
+                return found;
+            }
             b'<' => {
                 self.pending = Pending::Input;
                 return self.end_word();
@@ -398,13 +429,15 @@ impl Scanner {
             }
             b'(' => {
                 self.word = Word::NEW;
+                self.edits = false;
                 self.replace(Context::Commands(open + 1));
             }
             b')' => {
                 let found = self.end_word()?;
+                self.edits = false;
                 if nested && open == 0 {
                     self.leave();
-                    self.word = self.outer.pop().ok_or(Unsure)?;
+                    (self.word, self.edits) = self.outer.pop().ok_or(Unsure)?;
                 } else {
                     // The script's own can also end a pattern of `case`.
                     self.replace(Context::Commands(open.saturating_sub(1)));
@@ -461,9 +494,12 @@ impl Scanner {
         if word.is(b"=~") || word.is(b"case") && self.stack.len() > 1 {
             return Err(Unsure);
         }
+        // Elsewhere the same string is data, such as an operand of a test.
+        let edits = self.edits;
+        self.edits |= word.edits();
         Ok(match (word.path, word.pattern) {
             (Path::Part { start, len }, _) if len == DIRECTORY.len() => Some(start),
-            (_, Pattern::Closed(start)) => Some(start),
+            (_, Pattern::Closed(start)) if edits => Some(start),
             _ => None,
         })
     }
@@ -489,8 +525,9 @@ impl Scanner {
 
     /// Read the commands of a substitution, which is part of the word.
     fn substitution(&mut self) -> Result<(), Unsure> {
-        self.outer.push(self.word);
+        self.outer.push((self.word, self.edits));
         self.word = Word::NEW;
+        self.edits = false;
         self.enter(Context::Commands(0))
     }
 

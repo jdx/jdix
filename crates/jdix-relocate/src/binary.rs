@@ -10,6 +10,7 @@ use crate::{
     paths::{self, Paths},
     unsupported,
 };
+use memchr::memmem;
 use object::read::elf::{Dyn, FileHeader, ProgramHeader};
 use object::read::macho::{FatArch, LoadCommandVariant, MachHeader, MachOFatFile};
 use object::{LittleEndian, elf, macho};
@@ -34,7 +35,7 @@ pub(crate) fn rewrite_file(
     bytes: &mut [u8],
     paths: &Paths,
     report: &mut Report,
-    python_source: impl FnOnce() -> io::Result<Option<Vec<u8>>>,
+    python_source: impl Fn() -> io::Result<Option<Vec<u8>>>,
 ) -> io::Result<bool> {
     let archive = archive_in(bytes)?;
     let Rewritten { mut changed, sign } = if paths.renames_store() {
@@ -48,6 +49,19 @@ pub(crate) fn rewrite_file(
     {
         report.python_source_hashes_changed += 1;
         changed = true;
+    } else if paths.renames_store()
+        && unchecked_python_bytecode(bytes)
+        && memmem::find(bytes, crate::shell::DIRECTORY).is_some()
+        && let Some(mut source) = python_source()?
+        && is_script(&source)
+        && paths.rename_words(&mut source)
+    {
+        // CPython would load the old constant next to the renamed source.
+        // A cache that records its source's time needs no such check: the
+        // renamed source is a new file, so the cache is stale.
+        return Err(unsupported(
+            "unchecked CPython bytecode of a shell script that names the store directory",
+        ));
     }
     if let (true, Some(kind)) = (changed, archive) {
         return Err(stale_archive(kind));
@@ -469,6 +483,12 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 /// Whether `bytes` is CPython bytecode that checks its source's hash.
 pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
     python_bytecode(bytes) && word(bytes, 4) == 3
+}
+
+/// Whether `bytes` is hash-based CPython bytecode that is loaded without
+/// reading its source.
+fn unchecked_python_bytecode(bytes: &[u8]) -> bool {
+    python_bytecode(bytes) && word(bytes, 4) == 1
 }
 
 /// A checked hash-based file records its source's hash, and CPython
