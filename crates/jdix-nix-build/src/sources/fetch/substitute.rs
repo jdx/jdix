@@ -66,6 +66,10 @@ impl FetchedSources {
                     ))
                 })?;
             let archive = limits.read_nar(nar, nar_hash).map_err(|err| match err {
+                // The archive has the wrong length or cannot be decompressed.
+                ReadNarError::Read(source) if source.kind() == io::ErrorKind::InvalidData => {
+                    invalid(&source)
+                }
                 ReadNarError::Read(source) => BuildError::Fetch {
                     url: format!("source node {label:?}"),
                     source,

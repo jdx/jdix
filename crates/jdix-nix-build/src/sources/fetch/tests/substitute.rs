@@ -43,9 +43,13 @@ struct Remote {
 
 impl Remote {
     fn new(nar: &[u8], file: &[u8], seed: [u8; 32]) -> Self {
+        Self::sized(nar, file, seed, nar.len())
+    }
+
+    /// Sign `size` as the length of `nar`.
+    fn sized(nar: &[u8], file: &[u8], seed: [u8; 32], size: usize) -> Self {
         let path = store_path(nar);
         let hash = nix32(&Sha256::digest(nar));
-        let size = nar.len();
         let signature = SigningKey::from_bytes(&seed)
             .sign(format!("1;{path};sha256:{hash};{size};").as_bytes());
         let info = format!(
@@ -152,6 +156,16 @@ fn nothing_unverified_is_stored() {
     // The archive is another tree, or not a NAR.
     for file in [expected_nar(), b"not a nar".to_vec(), Vec::new()] {
         let err = refused(&Remote::new(&nar, &file, KEY), &good);
+        assert!(err.contains("substituted source node \"src\""), "{err}");
+    }
+
+    // The archive is the tree, but its signed length is another.
+    for (size, reason) in [
+        (nar.len() + 8, "NAR is shorter than its signed size"),
+        (nar.len() - 8, "NAR exceeds its signed size"),
+    ] {
+        let err = refused(&Remote::sized(&nar, &nar, KEY, size), &good);
+        assert!(err.contains(reason), "{err}");
         assert!(err.contains("substituted source node \"src\""), "{err}");
     }
 

@@ -13,8 +13,9 @@ impl Client {
     /// The narinfo must be signed by a trusted key, name that path and
     /// digest and list no references, and the NAR may not exceed `max_nar`.
     /// The digest of the returned bytes is not checked yet: read them with
-    /// [crate::source::TarballLimits::read_nar] before using any. The reader ends
-    /// at most one byte after the signed size.
+    /// [crate::source::TarballLimits::read_nar] before using any. The reader
+    /// fails with [io::ErrorKind::InvalidData] unless the NAR ends at exactly
+    /// the signed size, and decodes at most one byte more to find out.
     ///
     /// Return [io::ErrorKind::NotFound] from `fetch` for a definite miss.
     /// Only a missing narinfo gives `None`; every other failure is an error.
@@ -82,7 +83,37 @@ impl Client {
             )),
             Compression::None => Box::new(transfer),
         };
-        Ok(Some(Box::new(nar.take(object.nar_size + 1))))
+        Ok(Some(Box::new(SignedSize {
+            inner: nar.take(object.nar_size + 1),
+            size: object.nar_size,
+            read: 0,
+        })))
+    }
+}
+
+// Reports the end of a NAR only at its signed size. The inner reader may
+// give one byte more, which is never followed by a successful read.
+struct SignedSize<R> {
+    inner: R,
+    size: u64,
+    read: u64,
+}
+
+impl<R: Read> Read for SignedSize<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let invalid = |reason: &str| Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let count = self.inner.read(buf)?;
+        self.read += count as u64;
+        if self.read > self.size {
+            return invalid("NAR exceeds its signed size");
+        }
+        if count == 0 && self.read < self.size {
+            return invalid("NAR is shorter than its signed size");
+        }
+        Ok(count)
     }
 }
 

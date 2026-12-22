@@ -81,8 +81,8 @@ impl Cache {
         )
     }
 
-    fn open(&self, nar: &[u8], max: u64) -> Result<Option<Vec<u8>>, Error> {
-        let reader = client().open_source_nar(sha256(nar), max, |key| {
+    fn reader(&self, nar: &[u8], max: u64) -> Result<Option<Box<dyn Read>>, Error> {
+        client().open_source_nar(sha256(nar), max, |key| {
             self.requests.borrow_mut().push(key.to_owned());
             let hash = path_hash(&self.path).unwrap();
             if key == format!("{hash}.narinfo") {
@@ -92,8 +92,11 @@ impl Cache {
             } else {
                 Err(io::ErrorKind::NotFound.into())
             }
-        })?;
-        Ok(reader.map(|mut reader| {
+        })
+    }
+
+    fn open(&self, nar: &[u8], max: u64) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.reader(nar, max)?.map(|mut reader| {
             let mut out = Vec::new();
             reader.read_to_end(&mut out).unwrap();
             out
@@ -212,9 +215,79 @@ fn an_archive_that_is_not_the_tree_fails_the_callers_check() {
 
     // Trailing data is neither dropped nor read without bound.
     cache.file = [&nar[..], &[0; 4096]].concat();
-    assert_eq!(read(&cache).len(), nar.len() + 1);
-    assert!(limits.read_nar(&read(&cache)[..], &nar_hash(&nar)).is_err());
+    assert_eq!(length_error(&cache, &nar), "NAR exceeds its signed size");
 
     cache.file.truncate(nar.len() - 8);
-    assert!(limits.read_nar(&read(&cache)[..], &nar_hash(&nar)).is_err());
+    assert_eq!(
+        length_error(&cache, &nar),
+        "NAR is shorter than its signed size"
+    );
+}
+
+/// The error at the end of an archive whose length is not the signed one.
+fn length_error(cache: &Cache, nar: &[u8]) -> String {
+    let mut reader = cache.reader(nar, u64::MAX).unwrap().unwrap();
+    let mut out = Vec::new();
+    let err = reader.read_to_end(&mut out).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(out.len() <= cache.size);
+    err.to_string()
+}
+
+#[test]
+fn refuses_the_right_tree_under_a_wrong_signed_size() {
+    let nar = tree();
+    let limits = TarballLimits::default();
+    let options = lzma_rust2::XzOptions::with_preset(1);
+    let mut xz = lzma_rust2::XzWriter::new(Vec::new(), options).unwrap();
+    xz.write_all(&nar).unwrap();
+    let mut files = vec![("none", nar.clone()), ("xz", xz.finish().unwrap())];
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    files.push(("zstd", zstd::encode_all(&nar[..], 1).unwrap()));
+
+    for (compression, file) in files {
+        for (size, expected) in [
+            (nar.len(), None),
+            (nar.len() + 8, Some("NAR is shorter than its signed size")),
+            (nar.len() + 1, Some("NAR is shorter than its signed size")),
+            (nar.len() - 1, Some("NAR exceeds its signed size")),
+            (nar.len() - 8, Some("NAR exceeds its signed size")),
+        ] {
+            let mut cache = Cache::new(&nar);
+            cache.compression = compression;
+            cache.file = file.clone();
+            cache.size = size;
+            // The contents have the locked hash, so only the length is wrong.
+            let reader = cache.reader(&nar, u64::MAX).unwrap().unwrap();
+            let read = limits.read_nar(reader, &nar_hash(&nar));
+            assert_eq!(
+                read.err().map(|e| e.to_string()).as_deref(),
+                expected,
+                "{compression} {size}"
+            );
+            if let Some(expected) = expected {
+                assert_eq!(length_error(&cache, &nar), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn checks_the_length_when_the_tree_fills_the_callers_limit() {
+    let nar = tree();
+    let limits = TarballLimits {
+        nar_bytes: nar.len(),
+        ..TarballLimits::default()
+    };
+    let mut cache = Cache::new(&nar);
+    let read = |cache: &Cache| {
+        let reader = cache.reader(&nar, u64::MAX).unwrap().unwrap();
+        limits.read_nar(reader, &nar_hash(&nar))
+    };
+    assert!(read(&cache).is_ok());
+    cache.size = nar.len() + 8;
+    assert_eq!(
+        read(&cache).err().unwrap().to_string(),
+        "NAR is shorter than its signed size"
+    );
 }
