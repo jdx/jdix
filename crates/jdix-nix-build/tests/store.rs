@@ -17,6 +17,8 @@ mod multi;
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
 const DATA: &str = "/nix/store/33333333333333333333333333333333-data";
+/// `builtins.placeholder "out"` in official Nix 2.36.
+const OUT_PLACEHOLDER: &str = "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9";
 const DRV: &str = "44444444444444444444444444444444-answer.drv";
 const OUT: &str = "/nix/store/55555555555555555555555555555555-answer";
 const BUSYBOX_DRV: &str = "66666666666666666666666666666666-busybox.drv";
@@ -40,8 +42,8 @@ $bin/ln -s "$data" "$out/share/data"
 printf '#!%s/sh\necho hello\n' "$bin" > "$out/bin/hello"
 $bin/chmod +x "$out/bin/hello"
 printf '%s\n' "$out" > "$out/share/self"
+printf '%s\n' "$flags" > "$out/share/flags"
 printf '%s\n' "$NIX_STORE/${suffix-}" > "$out/share/extra"
-printf '%s\n' "$prefix" > "$out/share/prefix"
 {
   printf '%s\n' "$HOME" "$NIX_BUILD_TOP" "$TMPDIR" "$NIX_STORE" "$PWD" "$PATH"
   $bin/id -un
@@ -49,6 +51,7 @@ printf '%s\n' "$prefix" > "$out/share/prefix"
   $bin/id -g
   $bin/hostname
   /bin/sh -c 'echo sandbox-sh'
+  if test -e "$HOME"; then echo home; else echo no-home; fi
 } > "$out/share/env"
 "#;
 
@@ -109,8 +112,7 @@ fn document(extra: Option<&str>) -> Value {
         "outputs": "out",
         "out": OUT,
         "data": DATA,
-        // `builtins.placeholder "out"`, resolved when the build starts.
-        "prefix": "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9/bin",
+        "flags": format!("-L{OUT_PLACEHOLDER}/lib:{OUT_PLACEHOLDER}"),
     });
     if let Some(suffix) = extra {
         env["suffix"] = json!(suffix);
@@ -191,11 +193,11 @@ fn builds_at_store_paths_detects_references_and_relocates() {
     assert_eq!(read("share/ref"), format!("{DATA}/value\n"));
     assert_eq!(read("share/value"), "42\n");
     assert_eq!(read("share/self"), format!("{OUT}\n"));
-    assert_eq!(read("share/prefix"), format!("{OUT}/bin\n"));
+    assert_eq!(read("share/flags"), format!("-L{OUT}/lib:{OUT}\n"));
     assert_eq!(
         read("share/env"),
         "/homeless-shelter\n/build\n/build\n/nix/store\n/build\n/path-not-set\n\
-         nixbld\n1000\n100\nlocalhost\nsandbox-sh\n"
+         nixbld\n1000\n100\nlocalhost\nsandbox-sh\nno-home\n"
     );
     assert_eq!(
         fs::read_link(tree.join("share/data")).unwrap(),
@@ -282,6 +284,69 @@ fn builds_at_store_paths_detects_references_and_relocates() {
         other => panic!("expected a reference error, got {other:?}"),
     }
     assert_eq!(builds.read_dir().unwrap().count(), before);
+}
+
+/// `cp -r` of a store path leaves an output its owner can't write to, and
+/// moving a directory needs write access to it. Nix accepts any mode.
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn outputs_may_be_unwritable_or_unreadable() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let build = |script: &str| {
+        let mut job = document(None);
+        let drv = &mut job["derivations"][DRV];
+        drv["builder"] = json!(format!("{BUSYBOX}/bin/sh"));
+        drv["env"]["builder"] = drv["builder"].clone();
+        drv["args"] = json!(["-euc", format!("PATH={BUSYBOX}/bin\n{script}")]);
+        BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+    };
+    let outputs = build(
+        "mkdir -p $out/closed; echo data > $out/closed/data\n\
+         chmod 000 $out/closed/data; chmod 000 $out/closed; chmod 555 $out",
+    )
+    .unwrap();
+    let data = outputs["out"].object.path.join("closed/data");
+    assert_eq!(fs::read_to_string(data).unwrap(), "data\n");
+
+    // A missing output is still reported as one.
+    let error = build("exit 0").unwrap_err();
+    assert!(matches!(error, BuildError::Output(_)), "{error:?}");
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_derivation_home_reaches_the_builder_without_access_to_it() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let (builds, home) = (root.join("builds"), root.join("home"));
+    fs::create_dir(&builds).unwrap();
+    // It exists on the host, but not in the sandbox.
+    fs::create_dir(&home).unwrap();
+    let mut job = document(None);
+    job["derivations"][DRV]["env"]["HOME"] = json!(home);
+    let json = serde_json::to_vec(&job).unwrap();
+    let outputs = BuildGraph::from_json(&json, DRV, &builds, &inputs)
+        .unwrap()
+        .execute_trusted(&mut BuildCache::default())
+        .unwrap();
+    let env = fs::read_to_string(outputs["out"].object.path.join("share/env")).unwrap();
+    assert_eq!(env.lines().next(), home.to_str());
+    assert_eq!(env.lines().last(), Some("no-home"));
 }
 
 #[test]
