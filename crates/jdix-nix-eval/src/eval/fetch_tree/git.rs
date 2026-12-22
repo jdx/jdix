@@ -18,6 +18,9 @@ use jdix_store::source::Entry;
 use std::rc::Rc;
 
 const GIT: Error = Error::Unsupported("builtins.fetchGit expects an HTTPS URL and a full revision");
+const HOST: Error = Error::Unsupported(
+    "builtins.fetchGit from a host other than github.com, gitlab.com, codeberg.org or git.sr.ht",
+);
 const EXPORT_IGNORE: Error =
     Error::Unsupported("builtins.fetchGit of a tree with export-ignore attributes");
 const SUBMODULES: Error =
@@ -85,7 +88,13 @@ impl<'a> Eval<'a> {
         }
         let url = repository_url(url);
         // Keep arbitrary locations out of typed requests and diagnostics.
-        FetchPin::shallow_request(&url, &rev, request.nar_hash.as_deref()).ok_or(GIT)?;
+        FetchPin::shallow_request(&url, &rev, request.nar_hash.as_deref()).ok_or_else(|| {
+            if FetchPin::unsupported_git_host(&url) {
+                HOST
+            } else {
+                GIT
+            }
+        })?;
         self.charge((128 + url.len() + rev.len()).saturating_mul(self.git_trees.len()))?;
         let mut granted = self
             .git_trees

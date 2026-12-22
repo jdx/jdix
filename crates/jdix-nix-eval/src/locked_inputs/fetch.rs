@@ -97,6 +97,21 @@ impl FetchPin {
             && !rev.bytes().all(|b| b == b'0'))
         .then_some(())
     }
+
+    /// Whether [Self::shallow_request] refuses an HTTPS URL for its host,
+    /// whatever its path and revision. Only selects an error message.
+    pub(crate) fn unsupported_git_host(url: &str) -> bool {
+        url.strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(|host| {
+                !host.is_empty()
+                    && !host.contains('@')
+                    && !matches!(
+                        host,
+                        "github.com" | "gitlab.com" | "codeberg.org" | "git.sr.ht"
+                    )
+            })
+    }
 }
 
 /// List the independently pinned sources of a v7 lock, keyed by node

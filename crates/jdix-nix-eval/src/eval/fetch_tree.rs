@@ -19,6 +19,9 @@ mod git;
 
 const REQUEST: Error =
     Error::Unsupported("builtins.fetchTree expects a pinned GitHub or shallow Git request");
+const GIT_HOST: Error = Error::Unsupported(
+    "builtins.fetchTree of Git from a host other than github.com, gitlab.com, codeberg.org or git.sr.ht",
+);
 const TARBALL: Error = Error::Unsupported("builtins.fetchTarball expects an HTTPS URL");
 const FETCHURL: Error = Error::Unsupported("builtins.fetchurl expects an HTTPS URL");
 // Nix reads an empty hash as SHA-256 zero, fetches and then reports the
@@ -413,7 +416,13 @@ impl<'a> Eval<'a> {
         // SourceOptions rejects duplicate URL/revision pairs before evaluation.
         let Some(tree) = self.git_trees.iter().find(|p| p.url == url && p.rev == rev) else {
             // Keep arbitrary locations out of typed requests and diagnostics.
-            FetchPin::shallow_request(&url, &rev, hash.as_deref()).ok_or(REQUEST)?;
+            FetchPin::shallow_request(&url, &rev, hash.as_deref()).ok_or_else(|| {
+                if FetchPin::unsupported_git_host(&url) {
+                    GIT_HOST
+                } else {
+                    REQUEST
+                }
+            })?;
             if self.fetched.fetcher.is_some() {
                 let request = LockedFetch::Git {
                     url,
