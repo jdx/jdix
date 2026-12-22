@@ -6,6 +6,7 @@ use sha2::Sha512;
 
 const YARN_SRC: &str = "/nix/store/55555555555555555555555555555555-source";
 const MISSING: &str = "/nix/store/88888888888888888888888888888888-missing.json";
+const UNCACHED: &str = "/nix/store/99999999999999999999999999999999-missing.json";
 const YARN_BUILDER: &str = "/nix/store/22222222222222222222222222222222-default-builder.sh";
 const FETCHER: &str = "/nix/store/33333333333333333333333333333333-yarn-berry-4-fetcher-1.3.1";
 const ONE_URL: &str = "https://registry.npmjs.org/one/-/one-1.0.0.tgz";
@@ -158,12 +159,16 @@ fn plans_the_first_sibling_whose_inputs_are_all_available() {
     patched["env"]["postPatch"] = json!("touch yarn.lock");
     // TOOL_DRV stands in for a second input that this host cannot build.
     let from_tool = yarn_deps(TOOL, Some(TOOL_DRV));
+    // The binary cache does not have this second input.
+    let uncached = yarn_deps(UNCACHED, None);
     for (first, second, chosen) in [
         (good.clone(), good.clone(), SRC_DRV),
         (patched, good.clone(), SRC2_DRV),
-        (from_tool, good, SRC2_DRV),
+        (from_tool, good.clone(), SRC2_DRV),
+        (uncached, good, SRC2_DRV),
     ] {
         let mut closure = siblings(first, second);
+        closure.sources.insert(UNCACHED.into());
         let tool = closure.derivations.get_mut(TOOL_DRV).unwrap();
         tool.json["env"]["requiredSystemFeatures"] = json!("kvm");
         // The package itself does not need the tool here.
