@@ -72,7 +72,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
 /// must reproduce the exact root-relative input path in the lock.
-/// At the root, an empty follows string names the root itself. When a
+/// Empty components of that path are ignored, so at the root both `""` and
+/// `"/"` name the root itself. When a
 /// parent replaces an input, the target determines its flake status even
 /// if the child declared a different literal `flake` flag.
 ///
@@ -346,18 +347,17 @@ fn stale_nested_overrides(
     Ok(true)
 }
 
+// Nix ignores empty path components, so `""` and `"/"` both name the declaring
+// flake itself. Every other component must equal the locked path's.
 fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
     if declaration.len() != 1 || !declaration.contains_key("follows") {
         return Ok(false);
     }
+    let components = literal(declaration, "follows")?
+        .split('/')
+        .filter(|component| !component.is_empty());
     let path = path.iter().map(String::as_str);
-    let prefix = prefix.iter().copied();
-    let value = literal(declaration, "follows")?;
-    Ok(if value.is_empty() {
-        prefix.eq(path)
-    } else {
-        prefix.chain(value.split('/')).eq(path)
-    })
+    Ok(prefix.iter().copied().chain(components).eq(path))
 }
 
 // An input overridden via `--override-input` may originally have been declared

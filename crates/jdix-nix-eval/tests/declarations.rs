@@ -153,7 +153,25 @@ fn follows_must_match_the_exact_path_even_through_an_alias() {
     );
     let graph = reconcile(&source, &lock.to_string()).unwrap();
     assert_eq!(graph.nodes["app"].inputs["chosen"], "leaf");
-    for path in ["lib/child", "alias", "alias//child", "", "/alias/child"] {
+    // Nix ignores empty components, so these name the same locked path.
+    for path in ["/alias/child", "alias/child/", "alias//child"] {
+        let source = source.replace("alias/child", path);
+        assert_eq!(reconcile(&source, &lock.to_string()).unwrap(), graph);
+    }
+    for path in [
+        "lib/child",
+        "alias",
+        "",
+        "/",
+        "/alias",
+        "alias/",
+        "child/alias",
+        "/lib/child",
+        "aliaschild",
+        "alias/./child",
+        "alias/child/child",
+        "alias /child",
+    ] {
         assert_eq!(
             reconcile(&source.replace("alias/child", path), &lock.to_string()),
             Err(Error::DeclarationMismatch("chosen".into()))
