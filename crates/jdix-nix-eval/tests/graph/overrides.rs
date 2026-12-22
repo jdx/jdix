@@ -64,6 +64,48 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
     }
+    // Nix 2.36.0 never resolves a follows path that the parent replaces, even
+    // when it names nothing. karamel declares one that eurydice replaces.
+    for path in ["other/nixpkgs", "missing", "a/b-c.d_e", "dep", ""] {
+        for extra in [
+            "",
+            "inputs.dep.flake = false;",
+            r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs";"#,
+        ] {
+            let child = consumer
+                .replace(
+                    "dep.url = \"github:sample/original\"",
+                    &format!("dep.follows = \"{path}\""),
+                )
+                .replace("outputs =", &format!("{extra} outputs ="));
+            assert_eq!(
+                check(&helpers, &child).unwrap(),
+                check(&helpers, consumer).unwrap(),
+                "{child}"
+            );
+            // Without the parent's replacement the path must match the lock.
+            let parent = helpers.replace("inputs.consumer.inputs.dep.follows = \"copy\";", "");
+            assert!(matches!(check(&parent, &child), Err(Error::Inputs(_))));
+        }
+    }
+    for declaration in [
+        r#"dep.follows = "../nixpkgs""#,
+        r#"dep.follows = "a//b""#,
+        r#"dep.follows = "nixpkgs/""#,
+        r#"dep.follows = "a..b/c""#,
+        r#"dep.follows = (throw "computed")"#,
+        r#"dep = { follows = "nixpkgs"; url = "github:sample/original"; }"#,
+        r#"dep = { follows = "nixpkgs"; extra = "x"; }"#,
+        r#"dep = { follows = "nixpkgs"; flake = 0; }"#,
+        r#"dep = { follows = "nixpkgs"; inputs.lib.url = "github:sample/lib"; }"#,
+        r#"dep = { flake = false; }"#,
+    ] {
+        let child = consumer.replace("dep.url = \"github:sample/original\"", declaration);
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{child}"
+        );
+    }
     let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;
     assert_eq!(check(&helpers, implicit).unwrap().args, ["ok"]);
     for child in [

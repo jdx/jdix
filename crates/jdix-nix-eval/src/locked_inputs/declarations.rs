@@ -54,6 +54,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// input. [super::reconcile_all] still checks every child declaration.
 /// [super::reconcile_all] also checks the replaced literal forge URL in the
 /// child, including an optional revision, supported GitHub ref or subdirectory.
+/// A replaced literal `follows` path only needs valid input names, as Nix
+/// never resolves it.
 /// As in Nix, the child's literal follows overrides of that replaced input's
 /// own dependencies are inert.
 /// A checked parent override may supply a required child output parameter
@@ -412,6 +414,11 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     if declaration.len() != 1 + usize::from(original_flag) + usize::from(overrides) {
         return Ok(false);
     }
+    // Nix 2.36 never resolves the replaced path either, even when it names
+    // nothing, so it is as inert as a replaced URL.
+    if declaration.contains_key("follows") {
+        return Ok(follows_path(literal(declaration, "follows")?));
+    }
     let url = literal(declaration, "url")?;
     if let Some(locator) = url.strip_prefix("git+") {
         return Ok(super::git::replaced_url(locator));
@@ -490,8 +497,7 @@ fn sourcehut_replaced_query(query: &str) -> Option<bool> {
 }
 
 // The overrides of a replaced input: a non-empty set of
-// `NAME = { follows = "PATH"; }` where PATH is empty or slash-separated
-// input names.
+// `NAME = { follows = "PATH"; }`.
 fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
     let overrides = nested_fields(inputs)?;
     if overrides.is_empty() {
@@ -502,12 +508,16 @@ fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
         if !input_name(name) || fields.len() != 1 || !fields.contains_key("follows") {
             return Ok(false);
         }
-        let path = literal(fields, "follows")?;
-        if !path.is_empty() && !path.split('/').all(input_name) {
+        if !follows_path(literal(fields, "follows")?) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// A follows path is empty, for the root, or slash-separated input names.
+fn follows_path(path: &str) -> bool {
+    path.is_empty() || path.split('/').all(input_name)
 }
 
 /// The documented input names: dots only singly and inside the name.
