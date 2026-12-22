@@ -15,6 +15,7 @@
 //! SQLite database.
 
 use super::npm_deps::{Attributes, Integrity, normal_url, read_lock, write_file};
+use super::tar::{MAX_NAMES, MAX_TEXT, TarKind, TarRules, decompress, invalid, walk_tar};
 use super::yaml::Yaml;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
@@ -23,13 +24,12 @@ use super::{
 use crate::derivation::store::Pool;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
-use flate2::bufread::GzDecoder;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const PNPM_LOCK: &str = "pnpm-lock.yaml";
@@ -80,10 +80,6 @@ const TRUE_SETTINGS: &[&str] = &[
 const SOURCE_DATE_EPOCH: u64 = 315_532_800;
 
 const MAX_PACKAGES: usize = 10_000;
-/// Files of one package.
-const MAX_FILES: usize = 100_000;
-/// Their names, which are held in memory.
-const MAX_NAMES: usize = 32 << 20;
 /// Files of all packages, as many as a flake's fetched inputs may have.
 const MAX_ALL_FILES: usize = 2_000_000;
 /// One downloaded tarball.
@@ -97,9 +93,6 @@ const MAX_TAR: u64 = 4 << 30;
 /// 4.4 GB that compresses to 1.5 GB.
 const MAX_DOWNLOADS: u64 = 4 << 30;
 const MAX_UNPACKED: u64 = 16 << 30;
-/// A `package.json`, a tar header's extension and a project's settings file,
-/// which are held in memory.
-const MAX_TEXT: u64 = 16 << 20;
 
 /// Lines nixpkgs' `fetchPnpmDeps` has generated for its `installPhase`, without
 /// indentation, blank lines and comments. `@v@` is the fetcher version and `@m@`
@@ -448,7 +441,7 @@ fn filter_names(words: &str) -> Option<Result<Vec<String>, String>> {
 }
 
 /// Whether `name` is a package name with an optional scope.
-fn is_package_name(name: &str) -> bool {
+pub(super) fn is_package_name(name: &str) -> bool {
     let part = |part: &str| {
         !part.is_empty()
             && !part.starts_with('.')
@@ -1036,10 +1029,6 @@ fn read_text(path: &Path) -> Result<Option<String>, Failure> {
     read().map_err(|err| Failure::Build(err.into()))
 }
 
-fn invalid(reason: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, reason.into())
-}
-
 /// A pnpm store that holds nothing but packages.
 struct Store<'a> {
     pnpm: Pnpm,
@@ -1230,33 +1219,6 @@ fn requires_build<'f>(manifest: &Value, mut files: impl Iterator<Item = &'f Stri
         })
 }
 
-/// Write the tar archive in `tarball`, which may be compressed, to `path`.
-fn decompress(tarball: &Path, path: &Path, limit: u64) -> io::Result<u64> {
-    let mut input = BufReader::new(fs::File::open(tarball)?);
-    let mut output = fs::File::create(path)?;
-    let mut size = 0;
-    let mut copy = |input: &mut dyn Read| {
-        size += io::copy(&mut input.take(limit - size + 1), &mut output)?;
-        if size > limit {
-            return Err(invalid("exceeds the unpacked size limit"));
-        }
-        Ok(())
-    };
-    let is_gzip = |input: &mut BufReader<fs::File>| {
-        input
-            .fill_buf()
-            .map(|bytes| bytes.starts_with(&[0x1f, 0x8b]))
-    };
-    if !is_gzip(&mut input)? {
-        copy(&mut input)?;
-    }
-    // There may be several members. Other bytes after one are ignored.
-    while is_gzip(&mut input)? {
-        copy(&mut GzDecoder::new(&mut input))?;
-    }
-    Ok(size)
-}
-
 /// Where a file's contents are in a tar archive.
 #[derive(Debug, PartialEq, Eq)]
 struct TarEntry {
@@ -1276,116 +1238,48 @@ fn tar_entries(
 ) -> io::Result<BTreeMap<String, TarEntry>> {
     let mut files = BTreeMap::new();
     let mut names_len = 0;
-    let mut long_name: Option<String> = None;
-    let mut pax_name: Option<String> = None;
-    let mut pax_size = None;
-    let mut at = 0;
-    let mut count = 0;
-    while at < len {
-        let mut header = [0u8; 512];
-        tar.seek(SeekFrom::Start(at))?;
-        // An archive ends with an empty block.
-        tar.read_exact(&mut header[..1])?;
-        if header[0] == 0 {
-            break;
-        }
-        tar.read_exact(&mut header[1..])?;
-        let sum: u64 = header[..148]
-            .iter()
-            .chain(&header[156..])
-            .map(|&byte| u64::from(byte))
-            .sum::<u64>()
-            + 8 * u64::from(b' ');
-        if octal(&header[148..156])? != sum {
-            return Err(invalid("invalid tar header checksum"));
-        }
-        let mut size = match pax_size.take() {
-            Some(size) => size,
-            None => octal(&header[124..136])?,
+    // pnpm ignores an empty name from an extension. Before `directories` it looks
+    // at what is left without the first directory.
+    let used = |name: &str| {
+        let name = if names.directories {
+            name
+        } else {
+            strip_root(name)
         };
-        let (name, slash) = match long_name.take().or_else(|| pax_name.take()) {
-            Some(name) => (strip_root(&name).to_owned(), name.ends_with('/')),
-            None => header_name(&header)?,
-        };
-        let mut kind = header[156];
-        if names.directories {
-            if matches!(kind, 0 | b'0') && slash {
-                kind = b'5';
-            }
-            if kind == b'5' {
-                size = 0;
-            }
-        }
-        let offset = at + 512;
-        if size > len - offset.min(len) {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        at = offset + size.next_multiple_of(512);
-        count += 1;
-        if count > MAX_FILES {
-            return Err(invalid(format!("more than {MAX_FILES} tar entries")));
-        }
-        let mut extension = || {
-            if size > MAX_TEXT {
-                return Err(invalid("tar extension exceeds 16 MiB"));
-            }
-            let mut text = String::new();
-            tar.take(size).read_to_string(&mut text)?;
-            Ok(text)
-        };
-        match kind {
-            0 | b'0' | b'1' => {
-                let mode = u32::try_from(octal(&header[100..108])?)
-                    .map_err(|_| invalid("invalid tar mode"))?;
-                let name = file_name(name, names)?;
-                names_len += name.len();
-                if names_len > MAX_NAMES {
-                    return Err(invalid("tar entry names exceed 32 MiB"));
+        !name.is_empty()
+    };
+    // pnpm does not use the targets of links.
+    let rules = TarRules {
+        refused: &["path", "size"],
+        directories: names.directories,
+        keep_extensions: false,
+    };
+    walk_tar(tar, len, rules, used, |entry| {
+        if matches!(entry.kind, TarKind::File | TarKind::HardLink) {
+            let mode = entry.mode()?;
+            let name = match &entry.extended_name {
+                Some(name) => strip_root(name).to_owned(),
+                None => {
+                    let (prefix, name) = entry.header_name()?;
+                    header_name(prefix, name)
                 }
-                files.insert(name, TarEntry { offset, size, mode });
+            };
+            let name = file_name(name, names)?;
+            names_len += name.len();
+            if names_len > MAX_NAMES {
+                return Err(invalid("tar entry names exceed 32 MiB"));
             }
-            b'2' | b'5' => {}
-            b'x' => {
-                for (key, value) in pax_records(&extension()?)? {
-                    match key.as_str() {
-                        "path" => pax_name = Some(value),
-                        "size" => {
-                            let size = value.parse();
-                            pax_size = Some(size.map_err(|_| invalid("invalid pax size"))?);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            b'g' => {
-                if pax_records(&extension()?)?
-                    .iter()
-                    .any(|(key, _)| matches!(key.as_str(), "path" | "size"))
-                {
-                    return Err(invalid("unexpected global pax record"));
-                }
-            }
-            b'L' => {
-                let text = extension()?;
-                let text = text.split('\0').next().unwrap_or_default();
-                long_name = Some(text.to_owned());
-            }
-            kind => return Err(invalid(format!("unsupported tar entry type {kind}"))),
+            files.insert(
+                name,
+                TarEntry {
+                    offset: entry.offset,
+                    size: entry.size,
+                    mode,
+                },
+            );
         }
-        // pnpm ignores an empty name from an extension. Before `directories` it
-        // looks at what is left without the first directory.
-        let used = |name: &String| {
-            let name = name.as_str();
-            !(if names.directories {
-                name
-            } else {
-                strip_root(name)
-            })
-            .is_empty()
-        };
-        long_name = long_name.filter(used);
-        pax_name = pax_name.filter(used);
-    }
+        Ok(())
+    })?;
     Ok(files)
 }
 
@@ -1395,26 +1289,18 @@ fn strip_root(path: &str) -> &str {
     path.split_once('/').map_or(path, |(_, rest)| rest)
 }
 
-/// The name in a tar header without the first directory, which a backslash can
-/// also end, and whether its name field ends with a slash.
-fn header_name(header: &[u8; 512]) -> io::Result<(String, bool)> {
-    let field = |bytes: &[u8]| {
-        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        std::str::from_utf8(&bytes[..end])
-            .map(str::to_owned)
-            .map_err(|_| invalid("tar entry name is not UTF-8"))
-    };
-    let name = field(&header[..100])?;
-    let slash = name.ends_with('/');
-    let prefix = field(&header[345..500])?;
-    let name = match prefix.split_once(['/', '\\']) {
-        Some((_, rest)) if !rest.is_empty() => format!("{rest}/{name}"),
-        None if prefix.is_empty() => name
+/// The name in a tar header, without the first directory.
+fn header_name(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        return name
             .split_once(['/', '\\'])
-            .map_or(name.clone(), |(_, rest)| rest.to_owned()),
-        _ => name,
-    };
-    Ok((name, slash))
+            .map_or(name, |(_, rest)| rest)
+            .to_owned();
+    }
+    match prefix.split_once(['/', '\\']) {
+        Some((_, rest)) if !rest.is_empty() => format!("{rest}/{name}"),
+        _ => name.to_owned(),
+    }
 }
 
 /// The name pnpm records for a file.
@@ -1441,41 +1327,6 @@ fn file_name(mut name: String, names: TarNames) -> io::Result<String> {
         return Err(invalid(format!("unsupported tar entry name {name:?}")));
     }
     Ok(name)
-}
-
-/// An octal number, which spaces or NULs may precede and end.
-fn octal(field: &[u8]) -> io::Result<u64> {
-    let text = field.trim_ascii();
-    let start = text.iter().position(|&b| b != 0).unwrap_or(text.len());
-    let text = &text[start..];
-    let end = text
-        .iter()
-        .position(|b| matches!(b, 0 | b' '))
-        .unwrap_or(text.len());
-    text[..end].iter().try_fold(0u64, |value, &digit| {
-        if !(b'0'..=b'7').contains(&digit) || value >> 60 != 0 {
-            return Err(invalid("invalid number in a tar header"));
-        }
-        Ok(value * 8 + u64::from(digit - b'0'))
-    })
-}
-
-/// The `<length> <key>=<value>` records of a pax header.
-fn pax_records(mut text: &str) -> io::Result<Vec<(String, String)>> {
-    let mut records = Vec::new();
-    while !text.is_empty() {
-        let record = text
-            .split_once(' ')
-            .and_then(|(digits, _)| {
-                let len = digits.parse().ok()?;
-                let record = text.get(digits.len() + 1..len)?;
-                text = text.get(len..)?;
-                record.strip_suffix('\n')?.split_once('=')
-            })
-            .ok_or_else(|| invalid("invalid pax record"))?;
-        records.push((record.0.to_owned(), record.1.to_owned()));
-    }
-    Ok(records)
 }
 
 /// A tar archive as `tar --format=posix --sort=name` writes it, with the
@@ -1595,6 +1446,7 @@ impl<W: Write> Archive<W> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tar::tests::{Raw, archive, pax};
     use super::*;
 
     const SRC: &str = "44444444444444444444444444444444-source";
@@ -1743,6 +1595,30 @@ mod tests {
             );
             assert_eq!(names(version, long), ok(&["n", "p/q", r"package\o", "r"]));
         }
+        // An extension counts for the next header, even if that is another one.
+        let pax: (&str, u8, &[u8]) = ("package/pax", b'x', b"20 path=package/pax\n");
+        let comment: (&str, u8, &[u8]) = ("package/pax", b'x', b"14 comment=hi\n");
+        let long: (&str, u8, &[u8]) = ("././@LongLink", b'L', b"package/long");
+        let target: (&str, u8, &[u8]) = ("././@LongLink", b'K', b"z");
+        let file: (&str, u8, &[u8]) = ("package/x", b'0', b"x");
+        for version in ["9.0.6", "10.0.0", "10.34.10"] {
+            for (extensions, name) in [
+                ([long, pax], "pax"),
+                ([pax, long], "long"),
+                ([long, comment], "x"),
+                ([pax, comment], "x"),
+            ] {
+                assert_eq!(
+                    names(version, &[extensions[0], extensions[1], file]),
+                    ok(&[name])
+                );
+            }
+            assert_eq!(
+                names(version, &[long, target, file]),
+                Err("unsupported tar entry type 75".into())
+            );
+        }
+
         // Until 10.34.9 the store has files with these names.
         for version in ["9.15.9", "10.34.9"] {
             assert_eq!(names(version, slash), refused("dir/"));
@@ -1769,6 +1645,36 @@ mod tests {
         // No name leaves the package.
         let outside: &[(&str, u8, &[u8])] = &[(r"package/..\..\.\a", b'0', b"")];
         assert_eq!(names("10.28.1", outside), ok(&["a"]));
+    }
+
+    #[test]
+    fn reads_only_the_header_fields_it_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tar");
+        let read = |members: &[Raw<'_>]| {
+            fs::write(&path, archive(members)).unwrap();
+            let len = fs::metadata(&path).unwrap().len();
+            tar_entries(
+                &mut fs::File::open(&path).unwrap(),
+                len,
+                TarNames::default(),
+            )
+        };
+        // GNU tar cuts a long name in the middle of a character.
+        let name = format!("package/{}éé.txt", "a".repeat(91));
+        let files = read(&[
+            (b"pax", b"644", b"", b'g', &pax("linkpath", "other")),
+            (b"package/dir\xff", b"rwx", b"\xff", b'5', b""),
+            (b"package/link\xff", b"rwx", b"\xff", b'2', b""),
+            (b"pax", b"644", b"", b'x', &pax("path", &name)),
+            (&name.as_bytes()[..100], b"644", b"\xff", b'0', b""),
+        ])
+        .unwrap();
+        assert_eq!(files.keys().collect::<Vec<_>>(), [&name[8..]]);
+        for key in ["path", "size"] {
+            let error = read(&[(b"pax", b"644", b"", b'g', &pax(key, "1"))]).unwrap_err();
+            assert_eq!(error.to_string(), "unexpected global pax record");
+        }
     }
 
     #[test]
