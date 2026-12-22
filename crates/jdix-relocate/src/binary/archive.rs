@@ -417,10 +417,17 @@ fn cstrings(header: &macho::MachHeader64<LE>, object: &[u8]) -> Option<Range<usi
     while let Some(command) = commands.next().ok()? {
         used = used.checked_add(command.cmdsize())?;
         match (command.cmd(), command.cmdsize()) {
-            (macho::LC_BUILD_VERSION, 24) if command.raw_data()[20..] == [0; 4] => {}
-            (macho::LC_LINKER_OPTIMIZATION_HINT, 16) => {
-                let hint = command.data::<macho::LinkeditDataCommand<LE>>().ok()?;
-                outside(hint.dataoff.get(LE), hint.datasize.get(LE).into())?;
+            // Platform, versions and, from `ld -r`, one tool id and version
+            // per counted entry. Nothing else fits.
+            (macho::LC_BUILD_VERSION, size @ 24..) => {
+                let count = command.raw_data()[20..24].try_into().ok()?;
+                let tools = u64::from(u32::from_le_bytes(count));
+                (24 + tools * 8 == u64::from(size)).then_some(())?;
+            }
+            // `ld -r` writes the second even when it lists nothing.
+            (macho::LC_LINKER_OPTIMIZATION_HINT | macho::LC_DATA_IN_CODE, 16) => {
+                let table = command.data::<macho::LinkeditDataCommand<LE>>().ok()?;
+                outside(table.dataoff.get(LE), table.datasize.get(LE).into())?;
             }
             (macho::LC_SYMTAB, 24) => {
                 let sym = command.symtab().ok()??;
