@@ -467,6 +467,12 @@ impl CopyState {
         if renamed.len != size {
             return Err(invalid("file size changed during relocation"));
         }
+        if renamed.words {
+            return Err(unsupported(format!(
+                "shell script that names the store directory exceeds the {} MiB file limit",
+                input_limit() >> 20
+            )));
+        }
         if renamed.changed {
             if let Some(kind) = archive {
                 return Err(binary::stale_archive(kind));
@@ -1461,6 +1467,9 @@ pub(crate) struct Renamed {
     pub(crate) changed: bool,
     /// Whether the file is NUL-free UTF-8.
     pub(crate) text: bool,
+    /// Whether it is a shell script with words that only the whole-file
+    /// rename changes.
+    pub(crate) words: bool,
     pub(crate) head: Vec<u8>,
     pub(crate) len: u64,
 }
@@ -1477,9 +1486,11 @@ pub(crate) fn rename_stream(
     let mut renamed = Renamed {
         changed: false,
         text: true,
+        words: false,
         head: Vec::new(),
         len: 0,
     };
+    let mut words = paths.words();
     loop {
         let start = buffer.len();
         buffer.resize(start + CHUNK, 0);
@@ -1512,10 +1523,14 @@ pub(crate) fn rename_stream(
             }
             renamed.text &= !buffer[..emit].contains(&0);
         }
+        if let Some(words) = &mut words {
+            words.read(&buffer[..emit]);
+        }
         hash.update(&buffer[..emit]);
         writer.write_all(&buffer[..emit])?;
         buffer.drain(..emit);
         if last {
+            renamed.words = renamed.text && words.is_some_and(crate::shell::Words::finish);
             return Ok(renamed);
         }
     }

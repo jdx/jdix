@@ -113,24 +113,6 @@ pub(crate) fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)
 }
 
-/// Whether a path that follows `b` in a script continues the word before it.
-fn continues_path(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"+-._})~@".contains(&b)
-}
-
-/// Whether a `quote` after `before` ends a string that started on its line.
-fn closes_quote(before: &[u8], quote: u8) -> bool {
-    let mut open = false;
-    let mut escaped = false;
-    for &b in before.rsplit(|&b| b == b'\n').next().unwrap_or_default() {
-        if b == quote && !escaped {
-            open = !open;
-        }
-        escaped = b == b'\\' && !escaped;
-    }
-    open
-}
-
 fn is_store_object_name(name: &str) -> bool {
     let Some((hash, rest)) = name.split_once('-') else {
         return false;
@@ -488,43 +470,23 @@ impl Paths {
         Ok(changed)
     }
 
-    /// Rename the store directory where a script names it alone, not as part
-    /// of a reference: nixpkgs' `remove-references-to` matches its argument
-    /// against `^/nix/store/` followed by a pattern for the hash part, and
-    /// the arguments of a build name the renamed directory. Returns whether
-    /// anything changed. Only for a store rename, after [Self::rewrite].
-    ///
-    /// `$out/nix/store`, `"$out"/nix/store`, `${root}/nix/store` and
-    /// `/nix/store-backup` name other directories. The letter of an escape
-    /// such as Perl's `\Q` is not part of a path, nor is the prefix of a
-    /// Python string such as `r"/nix/store"`.
-    pub(super) fn rename_mentions(&self, bytes: &mut [u8]) -> bool {
+    /// Rename the store directory where the shell script `bytes` names it
+    /// alone, not as part of a reference: nixpkgs' `remove-references-to`
+    /// matches its argument against `^/nix/store/` and a pattern for the hash
+    /// part, and the arguments of a build name the renamed directory. Returns
+    /// whether anything changed. Only for a store rename, after
+    /// [Self::rewrite].
+    pub(super) fn rename_words(&self, bytes: &mut [u8]) -> bool {
         let Some(store) = &self.store else {
             return false;
         };
-        let directory = &STORE.as_bytes()[..STORE.len() - 1];
-        let store = store.as_os_str().as_bytes();
-        let mut changed = false;
-        let mut offset = 0;
-        while let Some(pos) = memmem::find(&bytes[offset..], directory) {
-            let start = offset + pos;
-            let end = start + directory.len();
-            offset = end;
-            let continues = match bytes[..start] {
-                [.., b'\\', _] => false,
-                [.., last, quote @ (b'"' | b'\'')] => {
-                    continues_path(last) && closes_quote(&bytes[..start - 1], quote)
-                }
-                [.., last] => continues_path(last),
-                [] => false,
-            };
-            if continues || bytes.get(end).is_some_and(|&b| name_byte(b)) {
-                continue;
-            }
-            bytes[start..end].copy_from_slice(store);
-            changed = true;
-        }
-        changed
+        crate::shell::rename(bytes, store.as_os_str().as_bytes())
+    }
+
+    /// Whether [Self::rename_words] would change a script, read in pieces.
+    pub(super) fn words(&self) -> Option<crate::shell::Words> {
+        let store = self.store.as_ref()?;
+        Some(crate::shell::Words::new(store.as_os_str().as_bytes()))
     }
 
     pub fn link(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {

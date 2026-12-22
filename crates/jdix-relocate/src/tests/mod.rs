@@ -17,6 +17,7 @@ mod jimage;
 mod link;
 mod nixpkgs;
 mod sealed;
+mod shell;
 #[cfg(target_os = "macos")]
 mod sign;
 mod stale;

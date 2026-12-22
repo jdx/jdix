@@ -56,9 +56,10 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
     fs::write(
         tool.join("bin/check"),
         format!(
-            "#!{TOOL}/bin/sh\ncase \"$1\" in\n  \
-             /nix/store/*-*) echo /nix/store ;;\n  \
-             *) exit 4 ;;\nesac\n"
+            "#!{TOOL}/bin/sh\nfor store in /nix/store; do\n  \
+             case \"$1\" in\n    \
+             \"$store\"/*-*) echo \"$store\" ;;\n    \
+             *) exit 4 ;;\n  esac\ndone\n"
         ),
     )
     .unwrap();

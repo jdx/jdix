@@ -314,8 +314,8 @@ fn tar_header(header: &[u8; 512]) -> bool {
 /// with Nix's own hash rewriting. Mach-O signatures and the checksums of
 /// ZIP and tar archives cover the bytes.
 ///
-/// A script may also match store paths by the directory alone, so its
-/// mentions of the directory are renamed too. In any other file they stay:
+/// A shell script may also match store paths by the directory alone, so words
+/// that name just the directory are renamed too. In any other file they stay:
 /// nothing tells a path from data there.
 fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Rewritten> {
     // Strings the marshal walk renamed before the stream failed to parse.
@@ -346,11 +346,7 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
     {
         return Ok(rewritten);
     }
-    let mut changed = paths.rewrite(bytes)? || walked;
-    if is_script(bytes) {
-        changed |= paths.rename_mentions(bytes);
-    }
-    if !changed {
+    if !(rename_text(bytes, paths)? | walked) {
         return Ok(Rewritten::UNCHANGED);
     }
     if is_macho(bytes) {
@@ -366,6 +362,13 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         report,
     )?;
     Ok(Rewritten::changed(true))
+}
+
+/// Rename the references in a file, and the words of a shell script that name
+/// the store directory. Returns whether anything changed.
+fn rename_text(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
+    let changed = paths.rewrite(bytes)?;
+    Ok(is_script(bytes) && paths.rename_words(bytes) || changed)
 }
 
 /// Whether `bytes` is text that starts with an interpreter line.
@@ -483,7 +486,7 @@ fn python_source_hash(bytes: &mut [u8], source: &[u8], paths: &Paths) -> io::Res
         return Ok(false);
     }
     let mut relocated = source.to_vec();
-    if !paths.rewrite(&mut relocated)? {
+    if !rename_text(&mut relocated, paths)? {
         return Ok(false);
     }
     bytes[8..16].copy_from_slice(&python::source_hash(magic, &relocated));

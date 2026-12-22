@@ -8,6 +8,7 @@ mod binary;
 mod fingerprint;
 mod paths;
 mod restore;
+mod shell;
 mod terminfo;
 #[cfg(test)]
 mod tests;

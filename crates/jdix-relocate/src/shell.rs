@@ -1,0 +1,529 @@
+//! Finding the shell words that name the store directory alone.
+//!
+//! A script for `sh`, `bash` or `dash` is read once, forward, with a stack of
+//! the constructs the scan is inside. It knows only part of the language and
+//! gives up on whatever it cannot follow: heredocs, substitutions inside
+//! double quotes, and quotes or parentheses that do not balance. Such a script
+//! keeps every word, as a missed word does less harm than changing part of
+//! another path.
+
+const DIRECTORY: &[u8] = b"/nix/store";
+
+/// The longest interpreter line and the deepest nesting that the scan reads.
+const MAX_LINE: usize = 1024;
+const MAX_DEPTH: usize = 32;
+
+/// Rename the store directory in the shell script `bytes` where it is a whole
+/// word, the whole default in `${name:-…}` or `${name:+…}`, or what a quoted
+/// pattern such as `s|^/nix/store/…` is anchored to. Returns whether anything
+/// changed.
+pub(crate) fn rename(bytes: &mut [u8], store: &[u8]) -> bool {
+    debug_assert_eq!(store.len(), DIRECTORY.len());
+    // An error can come after any word, so read the whole script first.
+    let mut words = Words::new(store);
+    words.read(bytes);
+    if !words.finish() {
+        return false;
+    }
+    let mut scanner = Scanner::new();
+    for at in 0..=bytes.len() {
+        let found = match bytes.get(at) {
+            Some(&byte) => scanner.push(byte),
+            None => scanner.finish(),
+        };
+        if let Ok(Some(start)) = found {
+            bytes[start..start + store.len()].copy_from_slice(store);
+        }
+    }
+    true
+}
+
+/// Whether [rename] would change a script, read in pieces.
+pub(crate) struct Words {
+    scanner: Option<Scanner>,
+    found: bool,
+}
+
+impl Words {
+    pub(crate) fn new(store: &[u8]) -> Self {
+        // The new directory replaces text inside words and patterns. Of these
+        // characters only `.` means more in a pattern, where it matches any
+        // character: `/tmp/a.bcd` also matches `/tmp/axbcd`.
+        let plain = |b: &u8| b.is_ascii_alphanumeric() || b"/._-".contains(b);
+        Self {
+            scanner: store.iter().all(plain).then(Scanner::new),
+            found: false,
+        }
+    }
+
+    pub(crate) fn read(&mut self, bytes: &[u8]) {
+        let Some(scanner) = &mut self.scanner else {
+            return;
+        };
+        for &byte in bytes {
+            match scanner.push(byte) {
+                Ok(found) => self.found |= found.is_some(),
+                Err(Unsure) => {
+                    self.scanner = None;
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> bool {
+        self.scanner
+            .and_then(|mut scanner| scanner.finish().ok())
+            .is_some_and(|last| self.found || last.is_some())
+    }
+}
+
+/// The scan cannot follow the script.
+#[derive(Debug)]
+struct Unsure;
+
+type Found = Result<Option<usize>, Unsure>;
+
+/// How much of [DIRECTORY] the current word is.
+#[derive(Clone, Copy, PartialEq)]
+enum Path {
+    Empty,
+    /// Its first `len` bytes, next to each other in the file.
+    Part {
+        start: usize,
+        len: usize,
+    },
+    Other,
+}
+
+/// How much of `s|^/nix/store/` a quoted string at the start of a word is.
+#[derive(Clone, Copy)]
+enum Pattern {
+    None,
+    Part(usize),
+    /// All of it, with the directory at this offset.
+    Found(usize),
+    /// The string ended, and so must the word.
+    Closed(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Word {
+    path: Path,
+    pattern: Pattern,
+    /// Whether the word began, if only with an empty string.
+    started: bool,
+    /// The first bytes, to recognize `case` and `=~`.
+    head: [u8; 4],
+    len: usize,
+    /// Whether the last byte is an unquoted `=`, which an array can follow.
+    assigns: bool,
+}
+
+impl Word {
+    const NEW: Self = Self {
+        path: Path::Empty,
+        pattern: Pattern::None,
+        started: false,
+        head: [0; 4],
+        len: 0,
+        assigns: false,
+    };
+
+    fn is(&self, text: &[u8]) -> bool {
+        self.len == text.len() && self.head[..text.len()] == *text
+    }
+
+    /// A byte that stands for itself.
+    fn literal(&mut self, byte: u8, at: usize, quoted: bool) {
+        self.path = match self.path {
+            Path::Empty if byte == DIRECTORY[0] => Path::Part { start: at, len: 1 },
+            Path::Part { start, len } if at == start + len && DIRECTORY.get(len) == Some(&byte) => {
+                Path::Part {
+                    start,
+                    len: len + 1,
+                }
+            }
+            _ => Path::Other,
+        };
+        self.pattern = match self.pattern {
+            Pattern::Part(0) if matches!(byte, b's' | b'm') => Pattern::Part(1),
+            Pattern::Part(1) if matches!(byte, b'|' | b',' | b'#') => Pattern::Part(2),
+            Pattern::Part(2) if byte == b'^' => Pattern::Part(3),
+            Pattern::Part(len) if DIRECTORY.get(len.wrapping_sub(3)) == Some(&byte) => {
+                Pattern::Part(len + 1)
+            }
+            Pattern::Part(len) if len == 3 + DIRECTORY.len() && byte == b'/' => {
+                Pattern::Found(at - DIRECTORY.len())
+            }
+            Pattern::Found(start) => Pattern::Found(start),
+            _ => Pattern::None,
+        };
+        if let Some(slot) = self.head.get_mut(self.len) {
+            *slot = byte;
+        }
+        self.len += 1;
+        self.started = true;
+        self.assigns = byte == b'=' && !quoted;
+    }
+
+    /// Anything else in the word, such as an expansion or an escape.
+    fn other(&mut self) {
+        self.path = Path::Other;
+        self.close_pattern();
+        self.len += 1;
+        self.started = true;
+        self.assigns = false;
+    }
+
+    fn close_pattern(&mut self) {
+        if !matches!(self.pattern, Pattern::Found(_)) {
+            self.pattern = Pattern::None;
+        }
+    }
+}
+
+/// What the scan is inside.
+#[derive(Clone, Copy, PartialEq)]
+enum Context {
+    /// The script, or a substitution up to its `)`, with the parentheses
+    /// opened in it.
+    Commands(usize),
+    Single,
+    Double,
+    /// `$((…))`, with the parentheses still open.
+    Arithmetic(usize),
+    /// `${`, up to the end of the name and whether a `:` follows it.
+    Name {
+        any: bool,
+        colon: bool,
+    },
+    /// The rest of `${…}`.
+    Value,
+}
+
+/// What the previous byte left open.
+#[derive(Clone, Copy, PartialEq)]
+enum Pending {
+    None,
+    Escape,
+    Dollar,
+    /// `$(`
+    Substitution,
+    /// `<`
+    Input,
+    /// `<<`
+    Heredoc,
+    /// `>`
+    Output,
+    /// A `(` after a word, which only a function definition allows.
+    Function,
+    Comment,
+}
+
+struct Scanner {
+    at: usize,
+    /// The interpreter line, until it ends.
+    line: Option<Vec<u8>>,
+    /// The script itself and what is open in it.
+    stack: Vec<Context>,
+    /// The words that hold the open substitutions.
+    outer: Vec<Word>,
+    word: Word,
+    pending: Pending,
+}
+
+impl Scanner {
+    fn new() -> Self {
+        Self {
+            at: 0,
+            line: Some(Vec::new()),
+            stack: vec![Context::Commands(0)],
+            outer: Vec::new(),
+            word: Word::NEW,
+            pending: Pending::None,
+        }
+    }
+
+    /// Read the next byte. Returns the offset of the directory in the word
+    /// that the byte ends.
+    fn push(&mut self, byte: u8) -> Found {
+        let at = self.at;
+        self.at += 1;
+        if let Some(line) = &mut self.line {
+            if byte != b'\n' {
+                line.push(byte);
+                return if line.len() > MAX_LINE {
+                    Err(Unsure)
+                } else {
+                    Ok(None)
+                };
+            }
+            if !is_shell(line) {
+                return Err(Unsure);
+            }
+            self.line = None;
+            return Ok(None);
+        }
+        let context = self.context();
+        let commands = matches!(context, Context::Commands(_));
+        match std::mem::replace(&mut self.pending, Pending::None) {
+            // The shell drops an escaped newline.
+            Pending::Escape if byte == b'\n' => return Ok(None),
+            Pending::Escape => {
+                self.word.other();
+                return Ok(None);
+            }
+            Pending::Comment if byte != b'\n' => {
+                self.pending = Pending::Comment;
+                return Ok(None);
+            }
+            Pending::None | Pending::Comment => {}
+            // An escaped newline can hide the rest of an operator.
+            _ if byte == b'\\' => return Err(Unsure),
+            Pending::Dollar => match byte {
+                b'{' => {
+                    self.enter(Context::Name {
+                        any: false,
+                        colon: false,
+                    })?;
+                    return Ok(None);
+                }
+                // Quotes start over in a substitution, also inside quotes.
+                b'(' if !commands => return Err(Unsure),
+                b'(' => {
+                    self.word.other();
+                    self.pending = Pending::Substitution;
+                    return Ok(None);
+                }
+                b'\'' if commands => return Err(Unsure),
+                _ => {
+                    self.word.other();
+                    // The names of parameters that other bytes do not begin.
+                    if b"$#?!*@-".contains(&byte) {
+                        return Ok(None);
+                    }
+                }
+            },
+            Pending::Substitution if byte == b'(' => {
+                self.enter(Context::Arithmetic(2))?;
+                return Ok(None);
+            }
+            Pending::Substitution => self.substitution()?,
+            Pending::Input if byte == b'<' => {
+                self.pending = Pending::Heredoc;
+                return Ok(None);
+            }
+            Pending::Input | Pending::Output if byte == b'(' => {
+                self.word.other();
+                self.substitution()?;
+                return Ok(None);
+            }
+            // `<<<` precedes a word.
+            Pending::Heredoc if byte == b'<' => return Ok(None),
+            Pending::Heredoc => return Err(Unsure),
+            Pending::Function if byte == b')' => {
+                self.word = Word::NEW;
+                return Ok(None);
+            }
+            Pending::Function => return Err(Unsure),
+            Pending::Input | Pending::Output => {}
+        }
+        match self.context() {
+            Context::Commands(open) => return self.command(byte, at, open),
+            Context::Single if byte == b'\'' => self.close_quote(),
+            Context::Single => self.word.literal(byte, at, true),
+            Context::Double => match byte {
+                b'"' => self.close_quote(),
+                b'\\' => self.pending = Pending::Escape,
+                b'$' => self.pending = Pending::Dollar,
+                b'`' => return Err(Unsure),
+                _ => self.word.literal(byte, at, true),
+            },
+            Context::Arithmetic(open) => match byte {
+                b'(' => self.replace(Context::Arithmetic(open + 1)),
+                b')' if open == 1 => self.leave(),
+                b')' => self.replace(Context::Arithmetic(open - 1)),
+                b'$' => self.pending = Pending::Dollar,
+                b'\'' | b'"' | b'`' | b'\\' => return Err(Unsure),
+                _ => {}
+            },
+            Context::Name { any, colon } => self.name(byte, any, colon)?,
+            Context::Value => match byte {
+                b'}' => {
+                    // The variable's own value comes before what follows.
+                    if self.word.path == Path::Empty {
+                        self.word.other();
+                    }
+                    self.leave();
+                }
+                b'$' => self.pending = Pending::Dollar,
+                b'\'' | b'"' | b'`' | b'\\' => return Err(Unsure),
+                _ => self.word.literal(byte, at, true),
+            },
+        }
+        Ok(None)
+    }
+
+    /// The end of the script, which can end a word too.
+    fn finish(&mut self) -> Found {
+        if self.line.is_some()
+            || !matches!(self.stack[..], [Context::Commands(_)])
+            || !matches!(self.pending, Pending::None | Pending::Comment)
+        {
+            return Err(Unsure);
+        }
+        self.end_word()
+    }
+
+    /// A byte outside quotes, with `open` parentheses around it.
+    fn command(&mut self, byte: u8, at: usize, open: usize) -> Found {
+        let nested = self.stack.len() > 1;
+        match byte {
+            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' => return self.end_word(),
+            b'<' => {
+                self.pending = Pending::Input;
+                return self.end_word();
+            }
+            b'>' => {
+                self.pending = Pending::Output;
+                return self.end_word();
+            }
+            b'(' if self.word.started && !self.word.assigns => {
+                self.pending = Pending::Function;
+            }
+            b'(' => {
+                self.word = Word::NEW;
+                self.replace(Context::Commands(open + 1));
+            }
+            b')' => {
+                let found = self.end_word()?;
+                if nested && open == 0 {
+                    self.leave();
+                    self.word = self.outer.pop().ok_or(Unsure)?;
+                } else {
+                    // The script's own can also end a pattern of `case`.
+                    self.replace(Context::Commands(open.saturating_sub(1)));
+                }
+                return Ok(found);
+            }
+            b'#' if !self.word.started => self.pending = Pending::Comment,
+            b'\'' => self.open_quote(Context::Single)?,
+            b'"' => self.open_quote(Context::Double)?,
+            b'\\' => self.pending = Pending::Escape,
+            b'$' => self.pending = Pending::Dollar,
+            b'`' => return Err(Unsure),
+            _ => self.word.literal(byte, at, false),
+        }
+        Ok(None)
+    }
+
+    /// A byte after `${`.
+    fn name(&mut self, byte: u8, any: bool, colon: bool) -> Result<(), Unsure> {
+        match byte {
+            b'-' | b'+' if colon => {
+                // A default is the word if nothing comes before it.
+                if self.word.path != Path::Empty {
+                    self.word.other();
+                }
+                self.word.close_pattern();
+                self.word.started = true;
+                self.replace(Context::Value);
+            }
+            b':' if any && !colon => self.replace(Context::Name { any, colon: true }),
+            b'_' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' if !colon => {
+                self.replace(Context::Name { any: true, colon });
+            }
+            b'}' => {
+                self.word.other();
+                self.leave();
+            }
+            b'\'' | b'"' | b'`' | b'\\' => return Err(Unsure),
+            _ => {
+                self.word.other();
+                self.replace(Context::Value);
+                if byte == b'$' && any {
+                    self.pending = Pending::Dollar;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn end_word(&mut self) -> Found {
+        let word = std::mem::replace(&mut self.word, Word::NEW);
+        // Patterns of `case` close parentheses that nothing opened, and those
+        // of a regular expression are part of its word.
+        if word.is(b"=~") || word.is(b"case") && self.stack.len() > 1 {
+            return Err(Unsure);
+        }
+        Ok(match (word.path, word.pattern) {
+            (Path::Part { start, len }, _) if len == DIRECTORY.len() => Some(start),
+            (_, Pattern::Closed(start)) => Some(start),
+            _ => None,
+        })
+    }
+
+    fn open_quote(&mut self, quote: Context) -> Result<(), Unsure> {
+        self.word.pattern = if self.word.started {
+            Pattern::None
+        } else {
+            Pattern::Part(0)
+        };
+        self.word.started = true;
+        self.word.assigns = false;
+        self.enter(quote)
+    }
+
+    fn close_quote(&mut self) {
+        self.word.pattern = match self.word.pattern {
+            Pattern::Found(start) => Pattern::Closed(start),
+            _ => Pattern::None,
+        };
+        self.leave();
+    }
+
+    /// Read the commands of a substitution, which is part of the word.
+    fn substitution(&mut self) -> Result<(), Unsure> {
+        self.outer.push(self.word);
+        self.word = Word::NEW;
+        self.enter(Context::Commands(0))
+    }
+
+    fn context(&self) -> Context {
+        self.stack[self.stack.len() - 1]
+    }
+
+    fn replace(&mut self, context: Context) {
+        let last = self.stack.len() - 1;
+        self.stack[last] = context;
+    }
+
+    fn enter(&mut self, context: Context) -> Result<(), Unsure> {
+        if self.stack.len() == MAX_DEPTH {
+            return Err(Unsure);
+        }
+        self.stack.push(context);
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.stack.pop();
+    }
+}
+
+/// Whether an interpreter line names a shell whose quoting the scan knows.
+fn is_shell(line: &[u8]) -> bool {
+    let Some(command) = line.strip_prefix(b"#!") else {
+        return false;
+    };
+    let mut words = command
+        .split(|b| matches!(b, b' ' | b'\t'))
+        .filter(|word| !word.is_empty())
+        .map(|word| word.rsplit(|&b| b == b'/').next().unwrap_or_default());
+    let mut program = words.next();
+    if program == Some(b"env") {
+        program = words.next();
+    }
+    matches!(program, Some(b"sh" | b"bash" | b"dash"))
+}

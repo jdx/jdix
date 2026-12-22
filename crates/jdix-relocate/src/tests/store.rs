@@ -4,8 +4,8 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const TOOL: &str = "/nix/store/0000000000000000000000000000000a-tool";
-const LIB: &str = "/nix/store/0000000000000000000000000000000b-lib-1.0";
+pub(super) const TOOL: &str = "/nix/store/0000000000000000000000000000000a-tool";
+pub(super) const LIB: &str = "/nix/store/0000000000000000000000000000000b-lib-1.0";
 const OUT: &str = "/nix/store/0000000000000000000000000000000c-out";
 
 fn object(store_path: &str) -> StoreObject {
@@ -16,7 +16,7 @@ fn object(store_path: &str) -> StoreObject {
 }
 
 /// A fresh directory exactly as long as `/nix/store`, like the builder uses.
-fn store_dir() -> super::Temp {
+pub(super) fn store_dir() -> super::Temp {
     tempfile::Builder::new()
         .prefix("")
         .rand_bytes(5)
@@ -26,7 +26,7 @@ fn store_dir() -> super::Temp {
         .into()
 }
 
-fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {
+pub(super) fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {
     let tool = root.join("tool");
     fs::create_dir_all(tool.join("bin")).unwrap();
     fs::write(
@@ -47,63 +47,6 @@ fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {
     vec![(object(TOOL), tool), (object(LIB), lib)]
 }
 
-/// nixpkgs' `remove-references-to` and `nuke-refs` match store paths by the
-/// directory they were built for, and a build passes them renamed ones.
-#[test]
-fn scripts_know_the_renamed_store_directory() {
-    let source = tempfile::tempdir().unwrap();
-    let trees = sources(source.path());
-    let bin = trees[0].1.join("bin");
-    let script = concat!(
-        "#! /bin/sh -e\n",
-        "id=$(echo \"$1\" | sed -n \"s|^/nix/store/\\\\([a-z0-9]*\\\\)-.*|\\1|p\")\n",
-        "perl -pe 's|\\Q/nix/store\\E/x|/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-|' \n",
-        "NIX_STORE=/nix/store\n",
-        "case $1 in /nix/store) ;; esac\n",
-        "grep \"^/nix/store\" '/nix/store' file:///nix/store\n",
-        "echo \"to \\\"/nix/store\\\"\" '\"/nix/store\"'\n",
-        "re.compile(r\"/nix/store/x\") + b'/nix/store'\n",
-    );
-    // Other directories, each on its own line.
-    let others = concat!(
-        "$out/nix/store/x ${root}/nix/store $(pwd)/nix/store ./nix/store\n",
-        "/nix/store-backup /nix/store.old /nix/stores\n",
-        "\"$out\"/nix/store/x '/mnt'/nix/store \"${out}\"/nix/store\n",
-        "r\"$out\"/nix/store ~/nix/store @out@/nix/store\n",
-    );
-    let write = |name: &str, text: &[u8]| fs::write(bin.join(name), text).unwrap();
-    write("script", format!("{script}{others}").as_bytes());
-    // Nothing tells a path from data in any other file.
-    write("text", &script.as_bytes()[2..]);
-    write("binary", format!("{script}\0").as_bytes());
-    write("latin1", &[script.as_bytes(), b"\xe9\n"].concat());
-
-    let store = store_dir();
-    let dir = store.path();
-    let report = relocate_store(&trees, dir).unwrap();
-    assert_eq!(report.text_files_changed, 2);
-    let copied = report.objects[0].path.join("bin");
-    let renamed = script.replace("/nix/store", dir.to_str().unwrap());
-    assert_eq!(
-        fs::read_to_string(copied.join("script")).unwrap(),
-        format!("{renamed}{others}")
-    );
-    for name in ["text", "binary", "latin1"] {
-        assert_eq!(
-            fs::read(copied.join(name)).unwrap(),
-            fs::read(bin.join(name)).unwrap(),
-            "{name}"
-        );
-    }
-    // An output that carries the script gets the original back.
-    let target = source.path().join("restored");
-    restore_store(&copied, &target, dir, &[]).unwrap();
-    assert_eq!(
-        fs::read(target.join("script")).unwrap(),
-        fs::read(bin.join("script")).unwrap()
-    );
-}
-
 #[test]
 fn store_relocation_keeps_names_and_restores_outputs() {
     let source = tempfile::tempdir().unwrap();
@@ -121,10 +64,9 @@ fn store_relocation_keeps_names_and_restores_outputs() {
     assert_eq!(
         fs::read_to_string(tool.join("bin/run")).unwrap(),
         format!(
-            "#!{}/bin/sh\nexec {}/bin/lib \"$@\" # {}\n",
+            "#!{}/bin/sh\nexec {}/bin/lib \"$@\" # /nix/store\n",
             local(TOOL),
-            local(LIB),
-            dir.display()
+            local(LIB)
         )
     );
     assert_eq!(
