@@ -213,7 +213,10 @@ fn path_exists_reports_a_renamed_copy_as_missing() {
     // Only pathExists has an answer for a missing entry.
     for op in ["import", "builtins.readFile", "builtins.readDir"] {
         assert!(
-            test(&format!(r#"{op} "${{./name.nix}}-x""#)).is_err(),
+            test(&format!(
+                r#"builtins.seq ({op} "${{./name.nix}}-x") "exists""#
+            ))
+            .is_err(),
             "{op}"
         );
     }
