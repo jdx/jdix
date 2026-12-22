@@ -188,6 +188,11 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     if paths::next_reference(bytes, 0).is_none() {
         return Ok(Rewritten::UNCHANGED);
     }
+    if archive::is_object(bytes) {
+        let changed = archive::rewrite_object(bytes, paths)?;
+        report.elf_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
     if let Some(format) = ocaml::format(bytes) {
         let changed = ocaml::rewrite(bytes, format, |string| paths.rewrite(string))?;
         report.ocaml_files_changed += usize::from(changed);
@@ -890,6 +895,10 @@ fn check_segments<Elf: FileHeader<Endian = LittleEndian>>(
     // 32-bit x86 programs and libraries, as in nixpkgs' pkgsi686Linux.
     if !header.is_class_64() && header.e_machine(endian) != elf::EM_386 {
         return Err(unsupported("32-bit ELF for a machine other than x86"));
+    }
+    // Only [archive::rewrite_object] checks these, and it needs all the bytes.
+    if header.e_type(endian) == elf::ET_REL {
+        return Err(unsupported("unsupported ELF relocatable object"));
     }
     let count = match header.e_phnum(endian) {
         // Section header zero holds a count this field cannot.
