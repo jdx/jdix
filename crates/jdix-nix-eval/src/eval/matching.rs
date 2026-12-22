@@ -144,6 +144,10 @@ enum Step {
 const NO_MATCH: u32 = u32::MAX;
 // At most 64 MiB of search table, whatever the work budget.
 const MAX_SEARCH_CELLS: usize = 1 << 24;
+// At most 64 MiB for the record of a match's visits, whatever the work budget.
+const MAX_VISIT_CELLS: usize = 1 << 29;
+// Untried edges and set captures a match may hold at once, 12 bytes at most each.
+const MAX_PATH_ENTRIES: usize = 1 << 24;
 
 /// The leftmost match at or after a position: its byte range, each
 /// capture's range, and the number of steps its path took.
@@ -307,6 +311,7 @@ impl Pattern {
         let stride = self.steps.len();
         let words = (text.len() + 1)
             .checked_mul(stride)
+            .filter(|&cells| cells <= MAX_VISIT_CELLS)
             .ok_or(Error::Limit)?
             .div_ceil(64);
         charge(words.checked_mul(8).ok_or(Error::Limit)?)?;
@@ -320,6 +325,9 @@ impl Pattern {
         loop {
             // Pays for the visit and the one entry it can add below.
             charge(16)?;
+            if untried.len() + saved.len() >= MAX_PATH_ENTRIES {
+                return Err(Error::Limit);
+            }
             let cell = pos * stride + i;
             let bit = 1 << (cell % 64);
             let fresh = seen[cell / 64] & bit == 0;
@@ -547,4 +555,33 @@ pub(super) fn bytes(text: &str, range: Range<usize>) -> Option<&str> {
         return Some("");
     }
     text.get(range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_the_memory_of_a_match_whatever_the_work_budget() {
+        let free = |_| Ok(());
+        let run = |pattern: &str, len: usize| {
+            let pattern = Pattern::parse(pattern, false, free).unwrap();
+            let cells = (len + 1) * pattern.steps.len();
+            (cells, pattern.boundaries(&vec![b'a'; len], free))
+        };
+        // The first byte fails, so only the record of visits is large.
+        let wide = format!("b{}", "a?".repeat(400));
+        let (cells, fits) = run(&wide, 1 << 19);
+        assert!(cells <= MAX_VISIT_CELLS);
+        assert!(matches!(fits, Ok(None)));
+        let (cells, refused) = run(&wide, 1 << 20);
+        assert!(cells > MAX_VISIT_CELLS);
+        assert!(matches!(refused, Err(Error::Limit)));
+
+        // Each repetition leaves one untried edge behind.
+        assert!(matches!(run("a*", 1 << 20).1, Ok(Some(_))));
+        let (cells, refused) = run("a*", MAX_PATH_ENTRIES);
+        assert!(cells <= MAX_VISIT_CELLS);
+        assert!(matches!(refused, Err(Error::Limit)));
+    }
 }

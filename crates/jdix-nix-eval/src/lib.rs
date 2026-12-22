@@ -78,9 +78,12 @@
 //! byte. Each capture returns its last participating match, including the
 //! empty string, or null when skipped throughout.
 //! The 1024-byte pattern limit counts each additional copy of an atom in
-//! a bounded repetition. Matching charges the shared work budget for each
-//! pattern step and subject offset it visits, at most once per pair, and for
-//! the record of those visits before allocating it.
+//! a bounded repetition. Matching charges the shared work budget for the
+//! record of its visits before allocating it, then for every attempt to visit
+//! a pattern step at a subject offset. Each pair is expanded at most once; a
+//! repeated attempt is charged and goes no further. Whatever the budget, the
+//! record takes at most 64 MiB, and a match holds at most 16,777,216 untried
+//! edges and capture positions at once.
 //!
 //! `builtins.hashString` and `__hashString` accept context-free algorithm
 //! names `md5`, `sha1`, `sha256` and `sha512` and a string. They return
