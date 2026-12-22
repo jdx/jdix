@@ -22,6 +22,9 @@ struct Source<'a> {
     // bytes hold the same cell.
     #[cfg(feature = "verified-sources")]
     large: OnceCell<Rc<OnceCell<parse::large::Module>>>,
+    // A large import whose text no readFile has paid for.
+    #[cfg(feature = "verified-sources")]
+    unread: std::cell::Cell<bool>,
 }
 
 // A slot is local to this arena. It is never a lock label or a path
@@ -181,6 +184,8 @@ impl<'a> Bundle<'a> {
                     expr: OnceCell::new(),
                     #[cfg(feature = "verified-sources")]
                     large: OnceCell::new(),
+                    #[cfg(feature = "verified-sources")]
+                    unread: std::cell::Cell::new(false),
                 },
             );
         }

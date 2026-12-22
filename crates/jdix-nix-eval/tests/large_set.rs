@@ -277,6 +277,38 @@ fn files_with_equal_bytes_share_one_allowance_in_any_order() {
 }
 
 #[test]
+fn reads_of_equal_files_cost_the_same_in_any_order() {
+    // Twelve MiB of ordinary source pay for one of these files, not for two.
+    let [a, b] = ["a", "b"].map(|x| format!(r#"{{x="{x}";}}{}"#, " ".repeat(7 << 20)));
+    let files = [("a", &a), ("a2", &a), ("b", &b)].map(|(path, data)| (path, data.as_bytes()));
+    let sum = |uses: &[&str]| {
+        let uses = uses.iter().map(|name| match name.strip_prefix("read ") {
+            Some(name) => format!("builtins.substring 0 1 (builtins.readFile ./{name})"),
+            None => format!("(import ./{name}).x"),
+        });
+        plan(&uses.collect::<Vec<_>>().join(" + "), &files)
+    };
+    for (uses, expected) in [
+        (["a", "a2", "read a", "b"], "aa{b"),
+        (["a2", "a", "read a", "b"], "aa{b"),
+        (["a", "read a", "b", "a2"], "a{ba"),
+        (["read a", "a", "b", "a2"], "{aba"),
+        (["a", "b", "a2", "read a"], "aba{"),
+        (["a2", "b", "a", "read a"], "aba{"),
+    ] {
+        assert_eq!(sum(&uses), Ok(expected.into()), "{uses:?}");
+    }
+    for uses in [
+        ["a", "a2", "read a", "read a2"],
+        ["a", "read a", "a2", "read a2"],
+        ["read a2", "read a", "a", "a2"],
+    ] {
+        let error = sum(&uses).unwrap_err();
+        assert_eq!(error.root(), &Error::Limit, "{uses:?}");
+    }
+}
+
+#[test]
 fn files_with_equal_bytes_keep_their_own_paths_positions_and_errors() {
     let module = padded(
         r#"{ prefix, header ? __curPos }:
